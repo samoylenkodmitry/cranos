@@ -57,53 +57,54 @@ use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
     write_uefi_unexpected_vmexit_err_into, write_uefi_vmexit_shutdown_reason_into,
     write_uefi_warm_reset_limit_err_into,
 };
-use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
-use cranos_runtime::page_copies::StartPages;
-use cranos_runtime::pci_passthrough::AccessWidth;
-use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
-use cranos_runtime::time_zone::Zone;
 use cranos_runtime::kernel_svmuefi_syscfg_policies_hotpath::{
     InlineFmtBuf, InlineUefiVcpuStates, format_uefi_core_waits_inline,
 };
-use cranos_runtime::vcpu_sched::{UEFI_SLOT, YieldOutcome};
+use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
+use cranos_runtime::page_copies::StartPages;
+use cranos_runtime::pci_passthrough::AccessWidth;
+use cranos_runtime::read_blocks::ReadBlocks;
+use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
+use cranos_runtime::time_zone::Zone;
 use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
+use cranos_runtime::vcpu_sched::{UEFI_SLOT, YieldOutcome};
 use cranos_runtime::virtual_e1000::{
     VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
 };
-use cranos_runtime::read_blocks::ReadBlocks;
 use cranos_runtime::virtual_nvme::{
-    CowBudget, CowReject, CowRejectReason, Doorbells, FrozenCowLayer, LayeredCowOverlay, NVME_SECTOR_BYTES,
-    NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+    CowBudget, CowReject, CowRejectReason, Doorbells, FrozenCowLayer, LayeredCowOverlay,
+    NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE,
+    VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
 use cranos_runtime::vlapic::{
-    APIC_BASE_EN, APIC_BASE_EXTD, VcpuEntryAction, VcpuHltController, X2APIC_MSR_BASE, X2APIC_MSR_END,
+    APIC_BASE_EN, APIC_BASE_EXTD, VcpuEntryAction, VcpuHltController, X2APIC_MSR_BASE,
+    X2APIC_MSR_END,
 };
 use cranos_runtime::win_lifecycle::{
     ActiveWindowsBacking, TempDiskContainer, TempDiskOverlayId, TempDiskUsage, TempDiskWarning,
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
+use cranos_runtime::win_platform::{
+    AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, CLOCK_PAGE, CRASH_NOTIFY,
+    DEFAULT_MAX_WARM_RESETS, FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT,
+    FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_CRASH_CTL, HV_X64_MSR_EOI,
+    HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR, HV_X64_MSR_REFERENCE_TSC, HV_X64_MSR_TPR,
+    HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, Ps2Controller, RtcUtc, VBE_DISPI_DATA_PORT,
+    VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet, WarmResetBudget, WarmResetOutcome,
+    WarmResetSource, WinPointerRouter, clock_page, ovmf_varstore_header_len, ovmf_varstore_len,
+};
 use cranos_runtime::win_snapshot::{BinReader, BinWriter};
 use cranos_runtime::windows_container::{GiveWay, MOST_PROCESSORS, Next, Preparation, Work};
-use cranos_runtime::win_platform::{
-    AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
-    FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
-    CLOCK_PAGE, HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
-    CRASH_NOTIFY, HV_X64_MSR_CRASH_CTL, HV_X64_MSR_REFERENCE_TSC,
-    HV_X64_MSR_TPR, HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, Ps2Controller, RtcUtc,
-    VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet, WarmResetBudget,
-    WarmResetOutcome, WarmResetSource, WinPointerRouter, clock_page, ovmf_varstore_header_len,
-    ovmf_varstore_len,
-};
 
 use crate::ended_programs::MemoryQuestion;
 use crate::npt::NptTable;
 use crate::svm::{
     ControlPagesLease, EFER_LMA, EFER_SVME, GuestRegs, HostXsaveCaps, INTERCEPT_XSETBV, MSR_EFER,
-    MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DR6, SAVE_DR7,
-    SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_IDTR, SAVE_LDTR,
-    SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, SAVE_TR, SvmProbePages, Uart16550, V_INTR_MASKING,
+    MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DR6, SAVE_DR7, SAVE_DS,
+    SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_IDTR, SAVE_LDTR, SAVE_RAX,
+    SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, SAVE_TR, SvmProbePages, Uart16550, V_INTR_MASKING,
     VMCB_CLEAN, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_EXITINTINFO,
     VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
@@ -129,8 +130,6 @@ pub mod windows_base;
 const MAX_OVMF_BYTES: usize = 8 << 20;
 const LAPIC_BASE: u64 = 0xFEE0_0000;
 const LAPIC_END: u64 = LAPIC_BASE + 0x1000;
-/// A device writes the data of one request into this much new memory at most: 32 pages of 4 KiB, and each
-/// of them can lie in its own piece of 2 MiB.
 const ROOM_FOR_DEVICES: usize = 32 * PAGE_2M as usize;
 const BOCHS_FB_FRAMES: usize = (BOCHS_FB_SIZE / PAGE_2M) as usize;
 const MAX_DEBUG_LOG_BYTES: usize = 32 * 1024;
@@ -140,23 +139,15 @@ const INTERCEPT_VINTR: u32 = 1 << 4;
 const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop stays 60+ fps
-/// Each event for a sleeping guest comes with [`wake`], so this is only a limit for a mistake. The status counts
-/// the mistakes (`unseen_events`).
 const LONGEST_REST_NS: u64 = 100_000_000;
-/// The log shows so many mistakes of one guest.
 const MOST_UNSEEN_LINES: u64 = 8;
-/// The guest cannot take a waiting event yet, for example because its network card has no free buffer.
 const LOOK_AGAIN_NS: u64 = 1_000_000;
-/// A guest that stands still for memory looks for free memory so often.
 const LOOK_FOR_MEMORY_NS: u64 = 10_000_000;
 const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never starve Core 0)
-/// The guest waits long for a lock. The answer needs no work.
 const HV_CALL_NOTIFY_LONG_SPIN_WAIT: u16 = 0x0008;
 const HV_STATUS_INVALID_HYPERCALL_CODE: u64 = 2;
 const X2APIC_MSR_ICR: u32 = 0x830;
-/// An event of the type 2 with the number 2.
 const INJECT_NMI: u64 = 1 << 31 | 2 << 8 | 2;
-/// Windows knows fewer calls. A faulty guest could try all numbers.
 const MOST_HYPERCALLS: usize = 32;
 const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
 const NET_RX_POLL_INTERVAL_NS: u64 = 250_000; // 4 kHz active-loop RX poll; HLT/refill polls immediately
@@ -178,17 +169,13 @@ pub fn resolve_default_firmware_path() -> Option<&'static str> {
 }
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
-/// The session of the guest that the cores of the pool run. Without one it is 0.
 static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
-/// All wakes of each processor: the calls of [`wake`] and the interrupts from the other processor.
 static UEFI_WAKES: [AtomicU64; MOST_PROCESSORS] = [const { AtomicU64::new(0) }; MOST_PROCESSORS];
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_STORE_REQ: AtomicBool = AtomicBool::new(false);
-/// CranOS prepares Windows in the background.
 static UEFI_NOBODY_WAITS: AtomicBool = AtomicBool::new(false);
-/// This preparation ends, because a program of a person needs its memory.
 static UEFI_GIVES_MEMORY: AtomicBool = AtomicBool::new(false);
 
 const OTHERS_NEED_MEMORY: &str = "other programs use the memory";
@@ -196,16 +183,15 @@ const OTHERS_NEED_MEMORY: &str = "other programs use the memory";
 /// Ends a preparation of Windows that nobody waits for. Returns false when none runs. CranOS prepares it
 /// again later.
 pub fn gives_memory() -> bool {
-    let runs = UEFI_NOBODY_WAITS.load(Ordering::Acquire) && crate::win_agent_host::pending_launches().is_empty();
+    let runs = UEFI_NOBODY_WAITS.load(Ordering::Acquire)
+        && crate::win_agent_host::pending_launches().is_empty();
     if runs {
         UEFI_GIVES_MEMORY.store(true, Ordering::Release);
         wake();
     }
     runs
 }
-/// How often the guest asked for the time of CranOS since its start, see `win_platform::CLOCK_PAGE`.
 static UEFI_CLOCK_READS: AtomicU64 = AtomicU64::new(0);
-/// The time of the last read.
 static UEFI_CLOCK_READ_NS: AtomicU64 = AtomicU64::new(0);
 static UEFI_ROLE: SpinMutex<Role> = SpinMutex::new(Role::Desktop);
 static UEFI_ACPI_POWER_BUTTON_READY: AtomicBool = AtomicBool::new(false);
@@ -372,7 +358,6 @@ pub enum Role {
     Programs,
 }
 
-/// Why a guest for programs did not start: the reason follows.
 const NO_COPY: &str = "no stored Windows fits: ";
 
 /// Launch parameters for a bare-metal AMD SVM UEFI / Windows 11 guest VM.
@@ -402,7 +387,11 @@ pub struct UefiVmLaunchConfig {
 
 impl UefiVmLaunchConfig {
     /// The container for the programs of a person.
-    pub fn programs(disk: String, backing: Option<ActiveWindowsBacking>, label: Option<String>) -> Self {
+    pub fn programs(
+        disk: String,
+        backing: Option<ActiveWindowsBacking>,
+        label: Option<String>,
+    ) -> Self {
         Self {
             firmware_path: None,
             disk_spec: Some(disk),
@@ -431,10 +420,9 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         ));
     }
     crate::session_end::may_start()?;
-    let backing = cfg
-        .backing_override
-        .clone()
-        .unwrap_or_else(|| classify_uefi_disk_spec_with_mode(cfg.disk_spec.as_deref(), cfg.agent_mode));
+    let backing = cfg.backing_override.clone().unwrap_or_else(|| {
+        classify_uefi_disk_spec_with_mode(cfg.disk_spec.as_deref(), cfg.agent_mode)
+    });
     *UEFI_ACTIVE_BACKING.lock() = Some(backing);
     UEFI_AGENT_MODE.store(cfg.agent_mode, Ordering::Release);
     *UEFI_ROLE.lock() = cfg.role;
@@ -515,9 +503,7 @@ struct UefiStatus {
     nvme_writes: u64,
     nvme_read_us: u64,
     nvme_write_us: u64,
-    /// The bytes that came from the image. The other ones were in the RAM.
     nvme_image_bytes: u64,
-    /// The part of them that a guest of this stored system read before.
     nvme_image_bytes_again: u64,
     nvme_doorbells: Doorbells,
     cow_pages: usize,
@@ -535,20 +521,13 @@ struct UefiStatus {
     max_yield_gap_us: u64,
     warm_resets: u32,
     last_reset_source: String,
-    /// "firmware" or "copy".
     started_from: &'static str,
-    /// Why this start could not use the stored guest.
     copy_refused: String,
-    /// Why CranOS could not store this guest.
     store_error: String,
     processors: usize,
-    /// The guest stands still until another program gives memory back.
     waits_for_memory: bool,
-    /// The last stop error of Windows. A restart of the guest keeps it.
     stop_error: String,
-    /// The time from the call to the first instruction of the guest.
     start_us: u64,
-    /// Pieces of 2 MiB that this container copied before its first write to them.
     memory_copies: u64,
     memory_copied_bytes: u64,
     shutdown_reason: String,
@@ -633,7 +612,11 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     nvme_write_us: 0,
     nvme_image_bytes: 0,
     nvme_image_bytes_again: 0,
-    nvme_doorbells: Doorbells { count: 0, requests: 0, most: 0 },
+    nvme_doorbells: Doorbells {
+        count: 0,
+        requests: 0,
+        most: 0,
+    },
     cow_pages: 0,
     cow_cap_pages: 0,
     cow_allocated_bytes: 0,
@@ -762,8 +745,7 @@ pub fn status_json() -> String {
             obj.get("count").and_then(|v| v.as_u64()),
             obj.get("longest_us").and_then(|v| v.as_u64()),
             obj.get("us").and_then(|v| v.as_u64()),
-        )
-    {
+        ) {
         format_uefi_core_waits_inline(cw_count, longest_us, us)
     } else {
         let mut fallback = InlineFmtBuf::new();
@@ -788,116 +770,116 @@ pub fn status_json() -> String {
         write_uefi_status_json_into(
             &mut out,
             &UefiStatusJsonView {
-            running: running || st.running,
-            in_pool,
-            core_waits_json: core_waits,
-            firmware: &st.firmware,
-            disk: &st.disk,
-            mem_mib: st.mem_mib,
-            exits: st.exits,
-            elapsed_ms: st.elapsed_ms,
-            vbe: UefiVbeView {
-                enabled: st.vbe_enabled,
-                width: st.vbe_width,
-                height: st.vbe_height,
-                bpp: st.vbe_bpp,
-            },
-            bochs_fb_gpa: st.bochs_fb_gpa,
-            nvme_bar_gpa: st.nvme_bar_gpa,
-            nvme_reads: st.nvme_reads,
-            nvme_writes: st.nvme_writes,
-            nvme_read_us: st.nvme_read_us,
-            nvme_write_us: st.nvme_write_us,
-            nvme_image_bytes: st.nvme_image_bytes,
-            nvme_image_bytes_again: st.nvme_image_bytes_again,
-            nvme_doorbells: st.nvme_doorbells.count,
-            nvme_requests: st.nvme_doorbells.requests,
-            nvme_requests_most: u64::from(st.nvme_doorbells.most),
-            cow_pages: st.cow_pages,
-            cow_cap_pages: st.cow_cap_pages,
-            cow_allocated_bytes: st.cow_allocated_bytes,
-            cow_overflows: st.cow_overflows,
-            cow_first_reject: st.cow_first_reject.map(cow_reject_view),
-            frames_presented: st.frames_presented,
-            fb_blits_skipped: st.fb_blits_skipped,
-            halted: st.halted,
-            hlt_count: st.hlt_count,
-            clock_reads,
-            hlt_immediate_wakes: st.hlt_immediate_wakes,
-            yield_count: st.yield_count,
-            yield_wait_us: st.yield_wait_us,
-            max_yield_gap_us: st.max_yield_gap_us,
-            warm_resets: st.warm_resets,
-            last_reset_source: &st.last_reset_source,
-            shutdown_reason: &st.shutdown_reason,
-            last_error: &st.last_error,
-            last_exit_code: st.last_exit_code,
-            last_rip: st.last_rip,
-            regs: UefiRegsView {
-                rax: st.last_rax,
-                rcx: st.last_rcx,
-                rdx: st.last_rdx,
-                rsp: st.last_rsp,
-                r8: st.last_r8,
-                r9: st.last_r9,
-                rflags: st.last_rflags,
-                cr0: st.last_cr0,
-                cr2: st.last_cr2,
-                cr3: st.last_cr3,
-                cr4: st.last_cr4,
-            },
-            started_from: st.started_from,
-            windows_state,
-            copy_refused: &st.copy_refused,
-            store_error: &st.store_error,
-            waits_for_memory: st.waits_for_memory,
-            stop_error: &st.stop_error,
-            start_us: st.start_us,
-            memory_copies: st.memory_copies,
-            memory_copied_mib: st.memory_copied_bytes >> 20,
-            last_pre_code_hex: &st.last_pre_code_hex,
-            last_code_hex: &st.last_code_hex,
-            stack_top: &st.stack_top,
-            bugcheck_data: &st.bugcheck_data,
-            xhci_bar_gpa: st.xhci_bar_gpa,
-            tablet_active: st.tablet_active,
-            tablet_reports: st.tablet_reports,
-            xhci_cmds: st.xhci_cmds,
-            xhci_ep0: st.xhci_ep0,
-            xhci_port_resets: u64::from(st.xhci_port_resets),
-            e1000_bar_gpa: st.e1000_bar_gpa,
-            e1000_io_bar: u32::from(st.e1000_io_bar),
-            e1000_link_up: st.e1000_link_up,
-            e1000_tx_frames: st.e1000_tx_frames,
-            e1000_rx_frames: st.e1000_rx_frames,
-            e1000_irqs: st.e1000_irqs,
-            e1000_dhcp_acks: st.e1000_dhcp_acks,
-            e1000_arp_replies: st.e1000_arp_replies,
-            net_lease_active: st.net_lease_active,
-            net_lease_recoveries: st.net_lease_recoveries,
-            win_agent: UefiWinAgentView {
-                enabled: st.agent.agent_mode,
-                connected: st.agent.agent_connected,
-                phase: &st.agent.agent_phase,
-                input_owner: &st.agent.input_owner,
-                host_file_grants_enabled: st.agent.host_file_grants_enabled,
-                agent_gen: st.agent.agent_gen,
-                session_gen: st.agent.session_gen,
-                mapped_windows: st.agent.mapped_windows,
-                frames_decoded: st.agent.frames_decoded,
-                events_sent: st.agent.events_sent,
-                launches_sent: st.agent.launches_sent,
-                launches_succeeded: st.agent.launches_succeeded,
-                launches_failed: st.agent.launches_failed,
-                clock_off_ms: st.agent.clock_off_ms,
-                forced_resets: st.agent.forced_resets,
-                concurrent_syn_resets: st.agent.concurrent_syn_resets,
-                last_launch_error: &st.agent.last_launch_error,
-            },
-            nvme_pci: &st.nvme_pci_summary,
-            nvme_trace_tail: &st.nvme_trace_tail,
-            hypercalls: &st.hypercalls,
-            unseen_events: st.unseen_events,
+                running: running || st.running,
+                in_pool,
+                core_waits_json: core_waits,
+                firmware: &st.firmware,
+                disk: &st.disk,
+                mem_mib: st.mem_mib,
+                exits: st.exits,
+                elapsed_ms: st.elapsed_ms,
+                vbe: UefiVbeView {
+                    enabled: st.vbe_enabled,
+                    width: st.vbe_width,
+                    height: st.vbe_height,
+                    bpp: st.vbe_bpp,
+                },
+                bochs_fb_gpa: st.bochs_fb_gpa,
+                nvme_bar_gpa: st.nvme_bar_gpa,
+                nvme_reads: st.nvme_reads,
+                nvme_writes: st.nvme_writes,
+                nvme_read_us: st.nvme_read_us,
+                nvme_write_us: st.nvme_write_us,
+                nvme_image_bytes: st.nvme_image_bytes,
+                nvme_image_bytes_again: st.nvme_image_bytes_again,
+                nvme_doorbells: st.nvme_doorbells.count,
+                nvme_requests: st.nvme_doorbells.requests,
+                nvme_requests_most: u64::from(st.nvme_doorbells.most),
+                cow_pages: st.cow_pages,
+                cow_cap_pages: st.cow_cap_pages,
+                cow_allocated_bytes: st.cow_allocated_bytes,
+                cow_overflows: st.cow_overflows,
+                cow_first_reject: st.cow_first_reject.map(cow_reject_view),
+                frames_presented: st.frames_presented,
+                fb_blits_skipped: st.fb_blits_skipped,
+                halted: st.halted,
+                hlt_count: st.hlt_count,
+                clock_reads,
+                hlt_immediate_wakes: st.hlt_immediate_wakes,
+                yield_count: st.yield_count,
+                yield_wait_us: st.yield_wait_us,
+                max_yield_gap_us: st.max_yield_gap_us,
+                warm_resets: st.warm_resets,
+                last_reset_source: &st.last_reset_source,
+                shutdown_reason: &st.shutdown_reason,
+                last_error: &st.last_error,
+                last_exit_code: st.last_exit_code,
+                last_rip: st.last_rip,
+                regs: UefiRegsView {
+                    rax: st.last_rax,
+                    rcx: st.last_rcx,
+                    rdx: st.last_rdx,
+                    rsp: st.last_rsp,
+                    r8: st.last_r8,
+                    r9: st.last_r9,
+                    rflags: st.last_rflags,
+                    cr0: st.last_cr0,
+                    cr2: st.last_cr2,
+                    cr3: st.last_cr3,
+                    cr4: st.last_cr4,
+                },
+                started_from: st.started_from,
+                windows_state,
+                copy_refused: &st.copy_refused,
+                store_error: &st.store_error,
+                waits_for_memory: st.waits_for_memory,
+                stop_error: &st.stop_error,
+                start_us: st.start_us,
+                memory_copies: st.memory_copies,
+                memory_copied_mib: st.memory_copied_bytes >> 20,
+                last_pre_code_hex: &st.last_pre_code_hex,
+                last_code_hex: &st.last_code_hex,
+                stack_top: &st.stack_top,
+                bugcheck_data: &st.bugcheck_data,
+                xhci_bar_gpa: st.xhci_bar_gpa,
+                tablet_active: st.tablet_active,
+                tablet_reports: st.tablet_reports,
+                xhci_cmds: st.xhci_cmds,
+                xhci_ep0: st.xhci_ep0,
+                xhci_port_resets: u64::from(st.xhci_port_resets),
+                e1000_bar_gpa: st.e1000_bar_gpa,
+                e1000_io_bar: u32::from(st.e1000_io_bar),
+                e1000_link_up: st.e1000_link_up,
+                e1000_tx_frames: st.e1000_tx_frames,
+                e1000_rx_frames: st.e1000_rx_frames,
+                e1000_irqs: st.e1000_irqs,
+                e1000_dhcp_acks: st.e1000_dhcp_acks,
+                e1000_arp_replies: st.e1000_arp_replies,
+                net_lease_active: st.net_lease_active,
+                net_lease_recoveries: st.net_lease_recoveries,
+                win_agent: UefiWinAgentView {
+                    enabled: st.agent.agent_mode,
+                    connected: st.agent.agent_connected,
+                    phase: &st.agent.agent_phase,
+                    input_owner: &st.agent.input_owner,
+                    host_file_grants_enabled: st.agent.host_file_grants_enabled,
+                    agent_gen: st.agent.agent_gen,
+                    session_gen: st.agent.session_gen,
+                    mapped_windows: st.agent.mapped_windows,
+                    frames_decoded: st.agent.frames_decoded,
+                    events_sent: st.agent.events_sent,
+                    launches_sent: st.agent.launches_sent,
+                    launches_succeeded: st.agent.launches_succeeded,
+                    launches_failed: st.agent.launches_failed,
+                    clock_off_ms: st.agent.clock_off_ms,
+                    forced_resets: st.agent.forced_resets,
+                    concurrent_syn_resets: st.agent.concurrent_syn_resets,
+                    last_launch_error: &st.agent.last_launch_error,
+                },
+                nvme_pci: &st.nvme_pci_summary,
+                nvme_trace_tail: &st.nvme_trace_tail,
+                hypercalls: &st.hypercalls,
+                unseen_events: st.unseen_events,
                 processors_json: processors,
                 trace_tail: &st.trace_tail,
                 debug_tail: &st.debug_tail,
@@ -957,10 +939,6 @@ impl Drop for SvmEferGuard {
     }
 }
 
-/// One start of a guest, from the firmware or from the copy until a reset or the end.
-///
-/// Rust drops the fields in this order. So the memory goes after its users. The copy goes last, because the
-/// memory of the guest can still use it.
 struct Boot {
     exec: Box<UefiExecBox>,
     guest_mem: Arc<GuestMemTable>,
@@ -972,7 +950,6 @@ struct Boot {
     boot_start_ns: u64,
     fb_buf: BochsFbBuffer,
     last_fb_present_ns: u64,
-    /// The guest ran after the last picture, so its screen can be a different one.
     draws: bool,
     last_net_rx_poll_ns: u64,
     logged_vbe: bool,
@@ -981,13 +958,9 @@ struct Boot {
     logged_e1000: bool,
     looks_at_start: bool,
     apics: Apics,
-    /// Each processor stands still at its next step, because CranOS stores the guest.
     wants_still: bool,
-    /// One bit for each other processor that rests between two instructions. The holder of the lock can read it.
     still: u32,
-    /// One bit for each processor that did not run since its last `HLT`.
     halted: u32,
-    /// See [`Work`].
     halts: u64,
     all_rest: u64,
     shutdown_reason: String,
@@ -996,7 +969,6 @@ struct Boot {
     copy: Option<Arc<stored::StoredGuest>>,
 }
 
-/// The part of a guest that stays over a reset.
 struct Guest<'a> {
     cfg: &'a UefiVmLaunchConfig,
     fw_path: &'a str,
@@ -1041,20 +1013,14 @@ struct Guest<'a> {
     debug_out: Vec<u8>,
     trace_log: Vec<String>,
     nvme_trace: Vec<String>,
-    /// The numbers of the calls to Hyper-V and how often the guest made each of them.
     hypercalls: Vec<(u16, u64)>,
-    /// The last rest of the first processor began without a waiting event.
     rests_empty: bool,
-    /// The first processor rests until this time. Another one that rests then looks for the devices.
     rests_until_ns: Option<u64>,
-    /// The guest found an event after a rest, but nobody called [`wake`] for it.
     unseen_events: u64,
     frames_presented: u64,
     fb_blits_skipped: u64,
     exits: u64,
-    /// The first processor stopped at this time, for a rest or for other work of the core.
     yielded_ns: Option<u64>,
-    /// The preparation stands still since this time, because a program starts.
     stood_ns: Option<u64>,
     hlt_count_base: u64,
     hlt_imm_base: u64,
@@ -1065,8 +1031,6 @@ struct Guest<'a> {
     last_error: String,
     last_exit_code: u64,
     last_rip: u64,
-    /// The last places in the memory of devices that the guest used. A driver that waits forever shows its
-    /// device here.
     device_places: [u64; 8],
     device_uses: usize,
     cow_budget_configured: bool,
@@ -1074,18 +1038,12 @@ struct Guest<'a> {
     warm_resets: WarmResetBudget,
 }
 
-/// Why a processor gives its core back.
 enum Slice {
-    /// It can go on at once.
     Preempted,
-    /// It needs no core before this time.
     Rest { until_ns: u64 },
-    /// [`Boot::reset_req`] or [`Boot::shutdown_reason`] says why.
     Ended,
 }
 
-/// The guest or one of its devices can need new memory now. Without memory the guest stands still before this step,
-/// so it loses nothing. The step runs again when another program gave memory back.
 fn waits_for_memory(
     question: &mut Option<MemoryQuestion>,
     npt: &NptTable,
@@ -1099,12 +1057,17 @@ fn waits_for_memory(
             return Err(String::from(OTHERS_NEED_MEMORY));
         }
         if question.is_none() {
-            kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
+            kprintln!(
+                "[uefi] the guest stands still: {} MiB are free",
+                mem::free_guest_ram_bytes() >> 20
+            );
             *question = Some(MemoryQuestion::new(guest, name));
             UEFI_STATUS.lock().waits_for_memory = true;
         }
         p.hlt.on_yield();
-        return Ok(Some(Slice::Rest { until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS }));
+        return Ok(Some(Slice::Rest {
+            until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS,
+        }));
     }
     if question.take().is_some() {
         kprintln!("[uefi] the guest has memory and goes on");
@@ -1113,7 +1076,6 @@ fn waits_for_memory(
     Ok(None)
 }
 
-/// The emulated devices of a guest.
 struct UefiExecBox {
     pci: VirtualPciBus,
     vbe: BochsVbe,
@@ -1132,15 +1094,20 @@ struct UefiExecBox {
     fw_cfg: FwCfg,
 }
 
-/// Where the unchanged blocks of a disk come from. CranOS never writes there.
 #[derive(Clone)]
 enum DiskSource {
-    /// `vol0:/cranos/win11.img`
-    File { path: String, file: crate::ext4::OpenFile },
-    /// `disk:0`, a disk of the computer.
-    Raw { disk_idx: usize, hw_identity: String },
-    /// A small disk that CranOS makes itself.
-    Memory { name: &'static str, bytes: Arc<Vec<u8>> },
+    File {
+        path: String,
+        file: crate::ext4::OpenFile,
+    },
+    Raw {
+        disk_idx: usize,
+        hw_identity: String,
+    },
+    Memory {
+        name: &'static str,
+        bytes: Arc<Vec<u8>>,
+    },
 }
 
 impl DiskSource {
@@ -1162,47 +1129,33 @@ impl DiskSource {
     }
 }
 
-/// Counts what a guest reads from the image. A second read of a block shows what CranOS could keep in the RAM.
 #[derive(Default)]
 struct ImageReads {
-    /// All containers of a stored guest share it.
     blocks: Arc<SpinMutex<ReadBlocks>>,
     bytes: u64,
     again: u64,
-    /// A second handle of the image. It is away while a processor reads with it.
     reader: Option<DiskSource>,
     away: bool,
-    /// The next read for a command of the guest.
     wanted: Option<(u64, usize)>,
-    /// The blocks that came for the waiting commands.
     here: Vec<Piece>,
-    /// Recycled zeroable piece buffers to avoid per-fetch heap thrash.
     free_bufs: Vec<Vec<u8>>,
-    /// The last command found no block.
     missing: bool,
 }
 
-/// Bytes of an image and their place in it.
 struct Piece {
     at: u64,
     bytes: Vec<u8>,
     good: bool,
-    /// The running command took bytes of it.
     used: bool,
 }
 
-/// How a reader of a disk gets blocks from the image.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Blocks {
-    /// It waits for the disk.
     Now,
-    /// A command of the guest ends without them. It runs again after a processor fetched them, see [`Fetch`].
     Later,
 }
 
-/// One read of an image for a command of the guest. A processor of the guest does it without the lock of the guest.
 struct Fetch {
-    /// The number of the disk.
     disk: usize,
     source: DiskSource,
     piece: Piece,
@@ -1223,7 +1176,11 @@ impl ImageReads {
             return source.read(at, to);
         }
         let end = at + to.len() as u64;
-        if let Some(piece) = self.here.iter_mut().find(|piece| piece.at <= at && end <= piece.at + piece.bytes.len() as u64) {
+        if let Some(piece) = self
+            .here
+            .iter_mut()
+            .find(|piece| piece.at <= at && end <= piece.at + piece.bytes.len() as u64)
+        {
             piece.used = true;
             to.copy_from_slice(&piece.bytes[(at - piece.at) as usize..][..to.len()]);
             return piece.good;
@@ -1244,7 +1201,6 @@ impl ImageReads {
         self.again += self.blocks.lock().note(at, bytes);
     }
 
-    /// A command with an answer needs its blocks no more. The blocks of a waiting command stay.
     fn command_ended(&mut self) {
         let waits = self.missing;
         let mut idx = 0;
@@ -1259,7 +1215,6 @@ impl ImageReads {
     }
 }
 
-/// One disk of the guest. Its changed blocks lie in the RAM above the source.
 struct GuestDisk {
     source: DiskSource,
     image: ImageReads,
@@ -1271,13 +1226,9 @@ struct GuestDisk {
     write_ns: u64,
 }
 
-/// Multi-namespace wrapper exposing 1..=N read-only CoW disks over one NVMe 1.4 controller
-/// backed by a single shared VM-wide [`CowBudget`].
 struct UefiDiskSet {
-    /// Empty for a guest without a disk, such as the UEFI shell.
     namespaces: Vec<GuestDisk>,
     budget: CowBudget,
-    /// Blocks of an image came. The commands can run again.
     arrived: bool,
 }
 
@@ -1292,7 +1243,8 @@ impl UefiDiskSet {
             });
         };
         if raw.eq_ignore_ascii_case("disk:auto") || raw.eq_ignore_ascii_case("auto") {
-            let mut namespaces = Vec::new();
+            let count = crate::nvme::disk_count();
+            let mut namespaces = Vec::with_capacity(count.saturating_add(1));
             // Prefer a dedicated Windows Boot Manager virtual ESP image on NSID 1 when staged
             // so OVMF always chainloads bootmgfw.efi rather than host GRUB/CranOS, followed by
             // all physical NVMe disks (CoW) so BCD locates the real Windows OS partition (`winsys`).
@@ -1305,7 +1257,6 @@ impl UefiDiskSet {
                     break;
                 }
             }
-            let count = crate::nvme::disk_count();
             for idx in 0..count {
                 let disk_spec = format_disk_idx_stack(idx);
                 if let Ok(disk) = GuestDisk::open(disk_spec.as_str()) {
@@ -1313,17 +1264,28 @@ impl UefiDiskSet {
                 }
             }
             if namespaces.is_empty() {
-                return Err(String::from("no NVMe disks or Windows image found for disk:auto"));
+                return Err(String::from(
+                    "no NVMe disks or Windows image found for disk:auto",
+                ));
             }
-            return Ok(Self { namespaces, budget, arrived: false });
+            return Ok(Self {
+                namespaces,
+                budget,
+                arrived: false,
+            });
         }
         // Accept comma-separated multi-disk specs (e.g. "vol0:/cranos/win_boot_esp.img,disk:0,disk:1").
         if raw.contains(',') {
-            let mut namespaces = Vec::new();
+            let parts_est = raw.bytes().filter(|&b| b == b',').count() + 1;
+            let mut namespaces = Vec::with_capacity(parts_est);
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 namespaces.push(GuestDisk::open(part)?);
             }
-            return Ok(Self { namespaces, budget, arrived: false });
+            return Ok(Self {
+                namespaces,
+                budget,
+                arrived: false,
+            });
         }
         Ok(Self {
             namespaces: alloc::vec![GuestDisk::open(raw)?],
@@ -1332,23 +1294,40 @@ impl UefiDiskSet {
         })
     }
 
-    /// A command waits for blocks and nobody reads them.
     fn wants_blocks(&self) -> bool {
-        self.namespaces.iter().any(|disk| disk.image.wanted.is_some())
+        self.namespaces
+            .iter()
+            .any(|disk| disk.image.wanted.is_some())
     }
 
-    /// Takes the next read. The caller drops the lock of the guest, reads and brings the blocks back.
     fn take_fetch(&mut self) -> Option<Fetch> {
-        let (at, disk) = self.namespaces.iter_mut().enumerate().find(|(_, disk)| disk.image.wanted.is_some())?;
+        let (at, disk) = self
+            .namespaces
+            .iter_mut()
+            .enumerate()
+            .find(|(_, disk)| disk.image.wanted.is_some())?;
         let (from, bytes) = disk.image.wanted.take()?;
         disk.image.count(from, bytes);
         disk.image.away = true;
-        let source = disk.image.reader.take().unwrap_or_else(|| disk.source.clone());
+        let source = disk
+            .image
+            .reader
+            .take()
+            .unwrap_or_else(|| disk.source.clone());
         let piece_bytes = take_zeroed_piece_buf(&mut disk.image.free_bufs, bytes);
-        Some(Fetch { disk: at, source, piece: Piece { at: from, bytes: piece_bytes, good: false, used: false }, took_ns: 0 })
+        Some(Fetch {
+            disk: at,
+            source,
+            piece: Piece {
+                at: from,
+                bytes: piece_bytes,
+                good: false,
+                used: false,
+            },
+            took_ns: 0,
+        })
     }
 
-    /// The image never changes, so the blocks are right for each later command too.
     fn bring(&mut self, fetch: Fetch) {
         let disk = &mut self.namespaces[fetch.disk];
         disk.image.reader = Some(fetch.source);
@@ -1358,7 +1337,6 @@ impl UefiDiskSet {
         self.arrived = true;
     }
 
-    /// Lets the disks begin with the changes of a stored guest. New changes go above them.
     fn begin_with(&mut self, changes: &[Arc<FrozenCowLayer>], read: Arc<SpinMutex<ReadBlocks>>) {
         // Only the first disk has an image.
         if let Some(disk) = self.namespaces.first_mut() {
@@ -1369,10 +1347,15 @@ impl UefiDiskSet {
         }
     }
 
-    /// Takes the changes out of the disks. The guest of these disks has ended.
     fn take_changes(&mut self) -> Vec<Arc<FrozenCowLayer>> {
-        let take = |disk: &mut GuestDisk| core::mem::replace(&mut disk.cow, no_changes()).into_private().into_frozen();
-        self.namespaces.iter_mut().map(|disk| Arc::new(take(disk))).collect()
+        let mut out = Vec::with_capacity(self.namespaces.len());
+        for disk in &mut self.namespaces {
+            let frozen = core::mem::replace(&mut disk.cow, no_changes())
+                .into_private()
+                .into_frozen();
+            out.push(Arc::new(frozen));
+        }
+        out
     }
 
     fn configure_budget(&mut self, budget: CowBudget) {
@@ -1381,9 +1364,17 @@ impl UefiDiskSet {
 
     fn namespace_specs(&mut self) -> Vec<NvmeNamespaceSpec> {
         if self.namespaces.is_empty() {
-            return alloc::vec![NvmeNamespaceSpec::from_backing_and_gpt(0, b"cranos:uefi:empty", None)];
+            return alloc::vec![NvmeNamespaceSpec::from_backing_and_gpt(
+                0,
+                b"cranos:uefi:empty",
+                None
+            )];
         }
-        self.namespaces.iter_mut().map(GuestDisk::namespace_spec).collect()
+        let mut out = Vec::with_capacity(self.namespaces.len());
+        for disk in &mut self.namespaces {
+            out.push(disk.namespace_spec());
+        }
+        out
     }
 
     fn stats(&self) -> (u64, u64) {
@@ -1399,9 +1390,10 @@ impl UefiDiskSet {
         (r_ns / 1000, w_ns / 1000)
     }
 
-    /// The bytes from the images, and the part of them that a guest read before.
     fn image_bytes(&self) -> (u64, u64) {
-        self.namespaces.iter().fold((0, 0), |(bytes, again), disk| (bytes + disk.image.bytes, again + disk.image.again))
+        self.namespaces.iter().fold((0, 0), |(bytes, again), disk| {
+            (bytes + disk.image.bytes, again + disk.image.again)
+        })
     }
 
     fn cow_pages(&self) -> usize {
@@ -1428,10 +1420,15 @@ impl UefiDiskSet {
         self.budget.fatal_reject()
     }
 
-    /// Derives the exact reuse classification from the parsed and opened NVMe namespace set,
-    /// including live image size + header revision fingerprint and agent capability.
-    fn active_backing(&mut self, raw_spec: Option<&str>, agent_enabled: bool) -> ActiveWindowsBacking {
-        if let Some(GuestDisk { source: DiskSource::File { path, file }, .. }) = self.namespaces.first_mut()
+    fn active_backing(
+        &mut self,
+        raw_spec: Option<&str>,
+        agent_enabled: bool,
+    ) -> ActiveWindowsBacking {
+        if let Some(GuestDisk {
+            source: DiskSource::File { path, file },
+            ..
+        }) = self.namespaces.first_mut()
             && !raw_spec.is_some_and(|spec| spec.contains(','))
         {
             let rev_tag = managed_image_rev_tag(file);
@@ -1518,27 +1515,44 @@ impl NvmeBackend for UefiDiskSet {
     }
 
     fn take_missing(&mut self) -> bool {
-        self.namespaces.iter_mut().any(|disk| core::mem::take(&mut disk.image.missing))
+        self.namespaces
+            .iter_mut()
+            .any(|disk| core::mem::take(&mut disk.image.missing))
     }
 
-    /// The guest dropped files. Their changed blocks go out of the memory of the computer.
     fn deallocate_ns_sectors(&mut self, nsid: u32, lba: u64, sector_count: u32) -> bool {
-        let Some(disk) = (nsid as usize).checked_sub(1).and_then(|at| self.namespaces.get_mut(at)) else { return false };
+        let Some(disk) = (nsid as usize)
+            .checked_sub(1)
+            .and_then(|at| self.namespaces.get_mut(at))
+        else {
+            return false;
+        };
         let bytes = u64::from(sector_count) * NVME_SECTOR_BYTES;
-        disk.cow.drop_range(lba * NVME_SECTOR_BYTES, bytes, &mut self.budget);
+        disk.cow
+            .drop_range(lba * NVME_SECTOR_BYTES, bytes, &mut self.budget);
         true
     }
 }
 
 impl GuestDisk {
     fn new(source: DiskSource, total_sectors: u64) -> Self {
-        Self { source, image: ImageReads::default(), total_sectors, cow: no_changes(), reads: 0, writes: 0, read_ns: 0, write_ns: 0 }
+        Self {
+            source,
+            image: ImageReads::default(),
+            total_sectors,
+            cow: no_changes(),
+            reads: 0,
+            writes: 0,
+            read_ns: 0,
+            write_ns: 0,
+        }
     }
 
     fn open(raw: &str) -> Result<Self, String> {
-        let disk_idx_str = raw
-            .strip_prefix("disk:")
-            .or_else(|| raw.strip_prefix("nvme").map(|s| s.strip_suffix(":cow").unwrap_or(s)));
+        let disk_idx_str = raw.strip_prefix("disk:").or_else(|| {
+            raw.strip_prefix("nvme")
+                .map(|s| s.strip_suffix(":cow").unwrap_or(s))
+        });
         if let Some(idx_str) = disk_idx_str
             && idx_str.bytes().all(|b| b.is_ascii_digit())
             && !idx_str.is_empty()
@@ -1548,26 +1562,42 @@ impl GuestDisk {
                 .map_err(|_| format_joined_3("invalid disk index in '", raw, "'"))?;
             let info = crate::nvme::disk_info(disk_idx)
                 .ok_or_else(|| format_uefi_nvme_not_found_err(disk_idx))?;
-            let total_sectors = (info.total_sectors * (info.sector_size as u64)) / NVME_SECTOR_BYTES;
-            let mut hw_identity = String::new();
+            let total_sectors =
+                (info.total_sectors * (info.sector_size as u64)) / NVME_SECTOR_BYTES;
+            let serial = info.serial.trim();
+            let model = info.model.trim();
+            let mut hw_identity = String::with_capacity(48 + serial.len() + model.len());
             write_uefi_raw_hw_identity_into(
                 &mut hw_identity,
-                info.serial.trim(),
-                info.model.trim(),
+                serial,
+                model,
                 info.nsid,
                 total_sectors,
             );
-            return Ok(Self::new(DiskSource::Raw { disk_idx, hw_identity }, total_sectors));
+            return Ok(Self::new(
+                DiskSource::Raw {
+                    disk_idx,
+                    hw_identity,
+                },
+                total_sectors,
+            ));
         }
         let file = crate::ext4::OpenFile::open(raw)
             .map_err(|e| format_joined_5("failed to open disk image '", raw, "': ", e, ""))?;
         let total_sectors = file.size() / NVME_SECTOR_BYTES;
-        Ok(Self::new(DiskSource::File { path: String::from(raw), file }, total_sectors))
+        Ok(Self::new(
+            DiskSource::File {
+                path: String::from(raw),
+                file,
+            },
+            total_sectors,
+        ))
     }
 
     fn namespace_spec(&mut self) -> NvmeNamespaceSpec {
         let mut page0 = [0u8; 4096];
-        let gpt_lba1 = (self.total_sectors >= 2 && self.source.read(0, &mut page0)).then_some(&page0[512..1024]);
+        let gpt_lba1 = (self.total_sectors >= 2 && self.source.read(0, &mut page0))
+            .then_some(&page0[512..1024]);
         let (prefix, tail) = match &self.source {
             DiskSource::File { path, .. } => ("file:", path.as_str()),
             DiskSource::Raw { hw_identity, .. } => ("", hw_identity.as_str()),
@@ -1591,11 +1621,17 @@ impl GuestDisk {
         }
         let t0 = cpu::now_nanos();
         let (source, image) = (&mut self.source, &mut self.image);
-        let res = self.cow.write_range_budgeted(lba * NVME_SECTOR_BYTES, src, budget, mem::heap_free_bytes, |off, buf| {
-            image.read(source, off, buf, blocks)
-        });
+        let res = self.cow.write_range_budgeted(
+            lba * NVME_SECTOR_BYTES,
+            src,
+            budget,
+            mem::heap_free_bytes,
+            |off, buf| image.read(source, off, buf, blocks),
+        );
         self.image.command_ended();
-        self.write_ns = self.write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+        self.write_ns = self
+            .write_ns
+            .saturating_add(cpu::now_nanos().saturating_sub(t0));
         self.writes = self.writes.saturating_add(u64::from(res.is_ok()));
         res
     }
@@ -1607,9 +1643,15 @@ impl GuestDisk {
         }
         let t0 = cpu::now_nanos();
         let (source, image) = (&mut self.source, &mut self.image);
-        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| image.read(source, off, buf, blocks));
+        let ok = self
+            .cow
+            .read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| {
+                image.read(source, off, buf, blocks)
+            });
         self.image.command_ended();
-        self.read_ns = self.read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+        self.read_ns = self
+            .read_ns
+            .saturating_add(cpu::now_nanos().saturating_sub(t0));
         self.reads = self.reads.saturating_add(u64::from(ok));
         ok
     }
@@ -1632,9 +1674,6 @@ fn read_ext4_range(file: &mut crate::ext4::OpenFile, byte_off: u64, dst: &mut [u
     true
 }
 
-/// Writes into the memory of the guest. A container of a stored guest first gets a private piece here.
-/// Each write of CranOS into the RAM of a guest goes through this function. The loop flushes the TLB
-/// before the next entry when a piece moved.
 fn write_guest(
     npt: &mut NptTable,
     mem: &GuestMemTable,
@@ -1643,12 +1682,11 @@ fn write_guest(
     bytes: &[u8],
 ) -> bool {
     let frame = || mem::alloc_sparse_guest_frame(vm_id);
-    npt.ensure_ram_range_writable_with(gpa, bytes.len(), frame, || {}).is_ok()
+    npt.ensure_ram_range_writable_with(gpa, bytes.len(), frame, || {})
+        .is_ok()
         && unsafe { mem.write_bytes(gpa, bytes) }
 }
 
-/// Demand-paging wrapper around `NptTable` + `GuestMemTable` so `NvmeGuestMem`
-/// can fault demand-zeroed guest RAM chunks cleanly during NVMe DMA completions.
 struct SharedNvmeMem<'a> {
     npt: &'a mut NptTable,
     mem: &'a GuestMemTable,
@@ -1688,7 +1726,6 @@ impl NvmeGuestMem for SharedNvmeMem<'_> {
     }
 }
 
-/// Minimal 8259 PIC + 8254 PIT + i8042 PS/2 keyboard & auxiliary mouse state for OVMF & Windows.
 struct LegacyPcState {
     pic_imr_master: u8,
     pic_imr_slave: u8,
@@ -1724,9 +1761,14 @@ impl LegacyPcState {
         }
     }
 
-    /// Everything except the keyboard and the mouse.
     fn save(&self, out: &mut BinWriter) {
-        out.put_raw(&[self.pic_imr_master, self.pic_imr_slave, self.port61, self.a20_port92, self.cf9]);
+        out.put_raw(&[
+            self.pic_imr_master,
+            self.pic_imr_slave,
+            self.port61,
+            self.a20_port92,
+            self.cf9,
+        ]);
         out.put_raw(&[self.vga_misc, self.vga_seq_idx, self.vga_crtc_idx]);
         out.put_bool(self.vga_attr_flip);
         for (latch, toggle) in self.pit_latch.into_iter().zip(self.pit_toggle) {
@@ -1736,7 +1778,13 @@ impl LegacyPcState {
     }
 
     fn load(&mut self, from: &mut BinReader<'_>) -> Result<(), &'static str> {
-        [self.pic_imr_master, self.pic_imr_slave, self.port61, self.a20_port92, self.cf9] = from.take_array()?;
+        [
+            self.pic_imr_master,
+            self.pic_imr_slave,
+            self.port61,
+            self.a20_port92,
+            self.cf9,
+        ] = from.take_array()?;
         [self.vga_misc, self.vga_seq_idx, self.vga_crtc_idx] = from.take_array()?;
         self.vga_attr_flip = from.take_bool()?;
         for (latch, toggle) in self.pit_latch.iter_mut().zip(&mut self.pit_toggle) {
@@ -1783,7 +1831,11 @@ impl LegacyPcState {
             0x03DA => {
                 self.vga_attr_flip = false;
                 // Toggle retrace bits so VGA/OVMF waits never spin forever.
-                if ((now_ns / 8_000_000) & 1) == 0 { 0x09 } else { 0x00 }
+                if ((now_ns / 8_000_000) & 1) == 0 {
+                    0x09
+                } else {
+                    0x00
+                }
             }
             _ => 0x00,
         }
@@ -1833,7 +1885,6 @@ impl LegacyPcState {
     }
 }
 
-/// Shadow MTRR state so OVMF `MtrrLib` configures cache attributes cleanly without `#GP`.
 struct ShadowMtrrs {
     def_type: u64,
     var_base: [u64; 8],
@@ -1852,14 +1903,22 @@ impl ShadowMtrrs {
     }
 
     fn save(&self, out: &mut BinWriter) {
-        let ranges = self.var_base.iter().chain(&self.var_mask).chain(&self.fixed);
+        let ranges = self
+            .var_base
+            .iter()
+            .chain(&self.var_mask)
+            .chain(&self.fixed);
         for &value in core::iter::once(&self.def_type).chain(ranges) {
             out.put_u64(value);
         }
     }
 
     fn load(&mut self, from: &mut BinReader<'_>) -> Result<(), &'static str> {
-        let ranges = self.var_base.iter_mut().chain(&mut self.var_mask).chain(&mut self.fixed);
+        let ranges = self
+            .var_base
+            .iter_mut()
+            .chain(&mut self.var_mask)
+            .chain(&mut self.fixed);
         for value in core::iter::once(&mut self.def_type).chain(ranges) {
             *value = from.take_u64()?;
         }
@@ -1919,7 +1978,6 @@ impl ShadowMtrrs {
     }
 }
 
-/// Reads guest physical bytes from either guest RAM (`GuestMemTable`) or the OVMF flash buffer.
 unsafe fn read_phys_u8(
     mem: &GuestMemTable,
     flash_gpa: u64,
@@ -1935,11 +1993,6 @@ unsafe fn read_phys_u8(
     unsafe { mem.read_u8(gpa) }
 }
 
-/// Translates a guest linear address (`gva`) to GPA across ALL x86 execution modes:
-/// - Real mode / 32-bit flat protected mode (`CR0.PG == 0`): identity `gva`
-/// - 64-bit long mode (`EFER.LMA == 1`): 4-level page-table walk
-/// - 32-bit PAE paging (`CR4.PAE == 1`): 3-level 64-bit PTE walk
-/// - 32-bit legacy paging: 2-level 32-bit PDE/PTE walk
 unsafe fn translate_any_mode(
     mem: &GuestMemTable,
     cr0: u64,
@@ -2012,7 +2065,8 @@ unsafe fn fetch_uefi_insn(
     };
     let mut buf = [0u8; 15];
     for (i, slot) in buf.iter_mut().enumerate() {
-        let gpa = unsafe { translate_any_mode(mem, cr0, cr3, cr4, efer, linear.wrapping_add(i as u64))? };
+        let gpa =
+            unsafe { translate_any_mode(mem, cr0, cr3, cr4, efer, linear.wrapping_add(i as u64))? };
         *slot = unsafe { read_phys_u8(mem, flash_gpa, flash_frames, gpa)? };
     }
     Some(buf)
@@ -2020,8 +2074,8 @@ unsafe fn fetch_uefi_insn(
 
 fn regs_to_array(rax: u64, rsp: u64, r: &GuestRegs) -> [u64; 16] {
     [
-        rax, r.rcx, r.rdx, r.rbx, rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12,
-        r.r13, r.r14, r.r15,
+        rax, r.rcx, r.rdx, r.rbx, rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13,
+        r.r14, r.r15,
     ]
 }
 
@@ -2140,7 +2194,10 @@ where
             off += chunk;
         }
         for &(pa, seg_off, chunk) in &segs[..n_segs] {
-            if !unsafe { self.guest_mem.write_bytes(pa, &src[seg_off..seg_off + chunk]) } {
+            if !unsafe {
+                self.guest_mem
+                    .write_bytes(pa, &src[seg_off..seg_off + chunk])
+            } {
                 return false;
             }
         }
@@ -2164,7 +2221,9 @@ fn tail_string(bytes: &[u8], max_chars: usize) -> String {
 }
 
 fn read_firmware_bytes(path: &str) -> Result<Vec<u8>, String> {
-    let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
+    let esp_path = path
+        .strip_prefix("esp:")
+        .or_else(|| path.strip_prefix("esp0:"));
     if esp_path.is_some() || !path.contains(':') {
         crate::fat32::read_file(esp_path.unwrap_or(path), MAX_OVMF_BYTES)
             .map_err(|e| format_fs_read_err("fat32", path, e))
@@ -2174,7 +2233,6 @@ fn read_firmware_bytes(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Maps the 16 MiB Bochs linear framebuffer across `BOCHS_FB_FRAMES` sparse 2 MiB frames at `gpa`.
 fn remap_bochs_fb(
     npt: &mut NptTable,
     old_gpa: u64,
@@ -2186,7 +2244,8 @@ fn remap_bochs_fb(
     }
     let mut diff = NptDiff::default();
     if old_gpa != 0 {
-        diff.unmap_guest_ranges.push(old_gpa..old_gpa + BOCHS_FB_SIZE);
+        diff.unmap_guest_ranges
+            .push(old_gpa..old_gpa + BOCHS_FB_SIZE);
     }
     diff.map_spans.reserve(BOCHS_FB_FRAMES);
     for (i, &hpa) in fb_frames.iter().enumerate() {
@@ -2210,9 +2269,6 @@ enum FbBlitOutcome {
     Presented,
 }
 
-/// Copies the guest's active 32bpp Bochs VBE framebuffer out of sparse 2 MiB frames into
-/// `fb_buf` (converting BGRX -> RGBA opaque) and publishes to `live_window` only when pixels
-/// or mode geometry changed (or `force_publish` is set).
 fn blit_bochs_fb_to_window(
     id: cranos_runtime::surface::Binding,
     vbe: &BochsVbe,
@@ -2623,11 +2679,19 @@ impl UefiDebugView<'_> {
                 let cand = start_cand.wrapping_sub(step * 0x20_0000);
                 // `cand` is 2 MiB-aligned, so `cand` and `cand + 1` always share one 4 KiB page.
                 let Some(gpa) = (unsafe {
-                    translate_any_mode(self.guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand)
+                    translate_any_mode(
+                        self.guest_mem,
+                        snap_cr0,
+                        snap_cr3,
+                        snap_cr4,
+                        snap_efer,
+                        cand,
+                    )
                 }) else {
                     continue;
                 };
-                let b0 = unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) };
+                let b0 =
+                    unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) };
                 let b1 = unsafe {
                     read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa + 1)
                 };
@@ -2667,7 +2731,6 @@ impl UefiDebugView<'_> {
     }
 }
 
-/// What the computer of a guest has before its start.
 struct Machine<'a> {
     fw_path: &'a str,
     fw_bytes: Vec<u8>,
@@ -2694,24 +2757,25 @@ impl<'a> Machine<'a> {
         }
         let mem_mib = cfg.mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
         let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
-        Ok(Self { fw_path, fw_bytes, disk, mem_mib, ram_bytes })
+        Ok(Self {
+            fw_path,
+            fw_bytes,
+            disk,
+            mem_mib,
+            ram_bytes,
+        })
     }
 
-    /// The memory beside the RAM of the guest.
     fn own_bytes(&self) -> usize {
         let firmware = self.fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize;
         firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES
     }
 
-    /// A container shares the memory of the copy until it writes there.
     fn one_container(&self) -> usize {
         self.ram_bytes / 4 + self.own_bytes()
     }
 }
 
-/// Boots an x86-64 UEFI (`OVMF.fd`) / Windows 11 guest VM under bare-metal AMD SVM.
-///
-/// [`spawn_background`] starts it, and [`poll`] runs it beside the desktop.
 async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let called_ns = cpu::now_nanos();
     let disk_spec = cfg.disk_spec.as_deref();
@@ -2720,7 +2784,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let title = cfg.title.as_deref();
     let agent_mode = cfg.agent_mode;
     if agent_mode && cfg.network == GuestNetwork::NoCard {
-        return Err(String::from("the agent of CranOS needs the network card of the guest"));
+        return Err(String::from(
+            "the agent of CranOS needs the network card of the guest",
+        ));
     }
     // Without a window the guest would run for nobody.
     if open_window {
@@ -2732,7 +2798,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Err(String::from("A UEFI / Windows VM is already running (POST /vm/uefi/stop first)."));
+        return Err(String::from(
+            "A UEFI / Windows VM is already running (POST /vm/uefi/stop first).",
+        ));
     }
     let _running_guard = RunningFlagGuard;
     UEFI_AGENT_MODE.store(agent_mode, Ordering::Release);
@@ -2747,7 +2815,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
 
     let machine = Machine::open(&cfg)?;
     let (one_container, own) = (machine.one_container(), machine.own_bytes());
-    let Machine { fw_path, fw_bytes, mut disk, mem_mib, ram_bytes } = machine;
+    let Machine {
+        fw_path,
+        fw_bytes,
+        mut disk,
+        mem_mib,
+        ram_bytes,
+    } = machine;
     // Live overlay lifetime ID stays fixed across warm resets (which retain dirty CoW pages)
     // and advances on every fresh overlay boot so a new VM warns independently.
     let overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.fetch_add(1, Ordering::Relaxed));
@@ -2755,11 +2829,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         resolve_overlay_container(overlay_id, ov, cfg.container_label.as_deref())
     } else {
         let active_backing = disk.active_backing(disk_spec, agent_mode);
-        let container = resolve_overlay_container(
-            overlay_id,
-            &active_backing,
-            cfg.container_label.as_deref(),
-        );
+        let container =
+            resolve_overlay_container(overlay_id, &active_backing, cfg.container_label.as_deref());
         *UEFI_ACTIVE_BACKING.lock() = Some(active_backing);
         container
     };
@@ -2792,19 +2863,30 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let uses_copy = !matches!(cfg.role, Role::Desktop | Role::Preparation);
     let _copy = uses_copy.then(stored::current).flatten();
     // Nobody waits for a preparation in the background, so other programs keep their copies.
-    let _room = if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
-        // A container holds the same reserve from its start until its end.
-        let need = Need { start: (need - one_container) as u64, growth: one_container as u64 };
-        let room = crate::guest_room::claim(session_id, need, &[], true).await?;
-        crate::vm_snapshot_host::make_room(&[], room.room).await;
-        Some(room)
-    } else {
-        crate::guest_room::check(Need { start: need as u64, growth: 0 })?;
-        UEFI_NOBODY_WAITS.store(true, Ordering::Release);
-        None
-    };
+    let _room =
+        if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
+            // A container holds the same reserve from its start until its end.
+            let need = Need {
+                start: (need - one_container) as u64,
+                growth: one_container as u64,
+            };
+            let room = crate::guest_room::claim(session_id, need, &[], true).await?;
+            crate::vm_snapshot_host::make_room(&[], room.room).await;
+            Some(room)
+        } else {
+            crate::guest_room::check(Need {
+                start: need as u64,
+                growth: 0,
+            })?;
+            UEFI_NOBODY_WAITS.store(true, Ordering::Release);
+            None
+        };
     // A new copy comes from a start of its own, also when an early one is there.
-    let found = if cfg.role == Role::Preparation { Ok(None) } else { stored::find(&fw_bytes, &disk, ram_bytes, &cfg) };
+    let found = if cfg.role == Role::Preparation {
+        Ok(None)
+    } else {
+        stored::find(&fw_bytes, &disk, ram_bytes, &cfg)
+    };
     let (copy, copy_refused) = match found {
         Ok(copy) => (copy, String::new()),
         Err(why) => {
@@ -2824,7 +2906,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let pages = control.pages;
     let host_xsave = probe_host_xsave_avx();
     let use_v_intr_masking = crate::smp::lapic_timer_ready();
-    let base_int_ctl = if use_v_intr_masking { V_INTR_MASKING } else { 0 };
+    let base_int_ctl = if use_v_intr_masking {
+        V_INTR_MASKING
+    } else {
+        0
+    };
     let host_ucode_rev = unsafe { rdmsr(0x8B) };
 
     let fw_aligned_len = (fw_bytes.len() as u64).div_ceil(PAGE_2M) * PAGE_2M;
@@ -2840,7 +2926,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let start_ns = cpu::now_nanos();
     let tsc_hz = cpu::tsc_hz().max(1_000_000_000);
     // The copy of Windows knows its processors.
-    let processors = copy.as_ref().map_or_else(|| count_for_firmware(cfg.processors), |copy| copy.processors());
+    let processors = copy.as_ref().map_or_else(
+        || count_for_firmware(cfg.processors),
+        |copy| copy.processors(),
+    );
     let processors = Processors::new(processors, pages.vmcb_pa)?;
     let acpi_cfg = GuestAcpiConfig::new(processors.count() as u8, ram_layout);
     let deadline_ns = if max_ms > 0 {
@@ -2857,7 +2946,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     );
     // Another program can have taken the last place since the first look.
     let window_sess = if open_window {
-        Some(live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs)?)
+        Some(live_window::Lease::fixed_mode_group(
+            session_id,
+            win_title.clone(),
+            cfg.role == Role::Programs,
+        )?)
     } else {
         None
     };
@@ -2866,7 +2959,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         surface: 0,
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
-    let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
+    let mut agent_host = WinAgentHost::new(
+        session_id,
+        win_binding,
+        agent_mode,
+        cfg.role != Role::Preparation,
+    );
     UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
     if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
@@ -2947,7 +3045,16 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         cfg: &cfg,
     };
 
-    let guest = PooledRun::new(Run { guest, copy, now: None, starts: 0, result: None }, processors);
+    let guest = PooledRun::new(
+        Run {
+            guest,
+            copy,
+            now: None,
+            starts: 0,
+            result: None,
+        },
+        processors,
+    );
     let in_pool = InPool::new(session_id);
     // The first processor starts the guest and wakes the other ones.
     let states = InlineUefiVcpuStates::<16>::new_first_runnable(guest.count());
@@ -2956,7 +3063,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             while !guest.ended.load(Ordering::Acquire) {
                 let _ = svm_smp::reap_drained_workers();
                 // Nobody sees the work of a preparation, so the programs go first.
-                place.set_background(cfg.role == Role::Preparation && !crate::win_agent_host::is_waited_for());
+                place.set_background(
+                    cfg.role == Role::Preparation && !crate::win_agent_host::is_waited_for(),
+                );
                 cranos_runtime::checkpoint().await;
             }
         }
@@ -2987,7 +3096,6 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     guest.into_result()
 }
 
-/// The pool has the guest. `/vm/uefi/status` shows it.
 struct InPool;
 
 impl InPool {
@@ -3004,9 +3112,13 @@ impl Drop for InPool {
 }
 
 impl Guest<'_> {
-    /// The step of the processor `p` up to its entry into the guest. The processor holds the lock of the guest.
-    /// `None`: it can enter.
-    fn before(&mut self, b: &mut Boot, all: &Processors, p: &mut Processor, core: &mut Turn) -> Result<Option<Slice>, String> {
+    fn before(
+        &mut self,
+        b: &mut Boot,
+        all: &Processors,
+        p: &mut Processor,
+        core: &mut Turn,
+    ) -> Result<Option<Slice>, String> {
         let (s, me) = (self, p.id);
         let cfg = s.cfg;
         let (vmcb, vm_id, boot_start_ns) = (p.vmcb, b.vm_id, b.boot_start_ns);
@@ -3049,18 +3161,27 @@ impl Guest<'_> {
             ref window_sess,
             ..
         } = *s;
-        let Boot { ref mut npt, ref guest_mem, ref mut exec, ref mut apics, ref flash_frames, ref fb_frames, ref mut fb_buf, .. } = *b;
+        let Boot {
+            ref mut npt,
+            ref guest_mem,
+            ref mut exec,
+            ref mut apics,
+            ref flash_frames,
+            ref fb_frames,
+            ref mut fb_buf,
+            ..
+        } = *b;
         let exec = &mut **exec;
-            if UEFI_STOP_REQ.load(Ordering::Acquire) {
-                b.shutdown_reason = String::from("stopped by user");
-                return Ok(Some(Slice::Ended));
-            }
-            if let Some(reject) = disk.fatal_cow_reject() {
-                let (reason, diag) = record_fatal_cow_stop(overlay_id, reject, disk);
-                b.shutdown_reason = reason;
-                *last_error = diag;
-                return Ok(Some(Slice::Ended));
-            }
+        if UEFI_STOP_REQ.load(Ordering::Acquire) {
+            b.shutdown_reason = String::from("stopped by user");
+            return Ok(Some(Slice::Ended));
+        }
+        if let Some(reject) = disk.fatal_cow_reject() {
+            let (reason, diag) = record_fatal_cow_stop(overlay_id, reject, disk);
+            b.shutdown_reason = reason;
+            *last_error = diag;
+            return Ok(Some(Slice::Ended));
+        }
         // A program that starts needs this memory. It has no window yet, so the preparation would stand
         // still below and never see the request.
         if UEFI_GIVES_MEMORY.load(Ordering::Acquire) {
@@ -3107,12 +3228,18 @@ impl Guest<'_> {
             let wanted = crate::win_agent_host::is_waited_for() && !stored::is_there();
             // No program is open, so only the clock service reads this page.
             let asked_ns = UEFI_CLOCK_READ_NS.load(Ordering::Relaxed);
-            let work = Work { requests: reads + writes, halts: b.halts, all_rest: b.all_rest };
+            let work = Work {
+                requests: reads + writes,
+                halts: b.halts,
+                all_rest: b.all_rest,
+            };
             match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, work) {
                 Next::Wait => {}
                 Next::Store { quiet: now_quiet } => {
                     s.quiet = now_quiet;
-                    if !preparation.clock_works(now_ns, asked_ns) && !UEFI_STORE_REQ.load(Ordering::Acquire) {
+                    if !preparation.clock_works(now_ns, asked_ns)
+                        && !UEFI_STORE_REQ.load(Ordering::Acquire)
+                    {
                         kprintln!("[windows-base] Windows did not start the clock service");
                     }
                     UEFI_STORE_REQ.store(true, Ordering::Release);
@@ -3145,7 +3272,9 @@ impl Guest<'_> {
 
         if let Some(sess) = window_sess {
             // Keep pointer route synchronized (one-shot PS/2 mouse release on USB tablet handoff).
-            let _ = exec.pointer_route.sync_route(&mut exec.legacy.ps2, &mut exec.xhci);
+            let _ = exec
+                .pointer_route
+                .sync_route(&mut exec.legacy.ps2, &mut exec.xhci);
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                 && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
             {
@@ -3189,12 +3318,10 @@ impl Guest<'_> {
                         &mut exec.legacy.ps2,
                         &mut exec.xhci,
                     ),
-                    WHEEL => exec.pointer_route.push_wheel(
-                        a,
-                        b,
-                        &mut exec.legacy.ps2,
-                        &mut exec.xhci,
-                    ),
+                    WHEEL => {
+                        exec.pointer_route
+                            .push_wheel(a, b, &mut exec.legacy.ps2, &mut exec.xhci)
+                    }
                     FOCUS => exec.pointer_route.on_focus_change(
                         a != 0,
                         &mut exec.legacy.ps2,
@@ -3320,7 +3447,11 @@ impl Guest<'_> {
         }
 
         // An interrupt of the network card that had to wait for its turn.
-        if exec.e1000.irq_due_ns().is_some_and(|due_ns| now_ns >= due_ns) {
+        if exec
+            .e1000
+            .irq_due_ns()
+            .is_some_and(|due_ns| now_ns >= due_ns)
+        {
             apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
         }
 
@@ -3346,21 +3477,27 @@ impl Guest<'_> {
             p.hlt.on_yield();
             return Ok(Some(Slice::Rest { until_ns: u64::MAX }));
         }
-        let Apic { lapic, irr, nmi, .. } = &mut apics[me];
+        let Apic {
+            lapic, irr, nmi, ..
+        } = &mut apics[me];
         if *nmi && !eventinj_valid && shadow & 1 == 0 {
             *nmi = false;
             unsafe { wr_u64(vmcb, VMCB_EVENTINJ, INJECT_NMI) };
             eventinj_valid = true;
         }
-        let entry = p.hlt.prepare_entry(
-            lapic,
-            irr,
-            rflags,
-            shadow,
-            eventinj_valid,
-        );
+        let entry = p
+            .hlt
+            .prepare_entry(lapic, irr, rflags, shadow, eventinj_valid);
         // A guest without an event on its way is between two instructions, so CranOS can store it now.
-        let between = shadow & 1 == 0 && !eventinj_valid && !matches!(entry, VcpuEntryAction::Run { inject_vector: Some(_), .. });
+        let between = shadow & 1 == 0
+            && !eventinj_valid
+            && !matches!(
+                entry,
+                VcpuEntryAction::Run {
+                    inject_vector: Some(_),
+                    ..
+                }
+            );
         if me != 0 && between && entry == VcpuEntryAction::StayHalted {
             b.still |= 1 << me;
         }
@@ -3376,7 +3513,6 @@ impl Guest<'_> {
             let done = if s.started_from != "firmware" {
                 Err(String::from("this guest came from a stored one"))
             } else {
-                let mut varstore = Vec::new();
                 let mut chunk_buf = [0u8; 4096];
                 let mut flash_changed = false;
                 let mut off = fw_varstore_len;
@@ -3395,7 +3531,7 @@ impl Guest<'_> {
                 if flash_changed {
                     Err(String::from("the guest changed its firmware"))
                 } else {
-                    varstore.resize(fw_varstore_len, 0);
+                    let mut varstore = vec![0u8; fw_varstore_len];
                     read_chunk(fw_start_off, &mut varstore);
                     let quiet = s.quiet;
                     let stopped = stored::Stopped {
@@ -3456,7 +3592,8 @@ impl Guest<'_> {
                 s.yielded_ns = Some(yield_t0);
                 s.rests_empty = !s.has_event();
                 let until_ns = s.next_work_ns(b, p, yield_t0);
-                p.long_rest = Some(yield_t0 + LONGEST_REST_NS).filter(|&ends_ns| ends_ns < until_ns);
+                p.long_rest =
+                    Some(yield_t0 + LONGEST_REST_NS).filter(|&ends_ns| ends_ns < until_ns);
                 p.overslept = false;
                 s.rests_until_ns = Some(until_ns);
                 return Ok(Some(Slice::Rest { until_ns }));
@@ -3482,10 +3619,13 @@ impl Guest<'_> {
                     }
                 } else if let Some((vec, ignore_tpr)) = arm_vintr {
                     let ign = if ignore_tpr { 1 << 20 } else { 0 };
-                    let arm =
-                        base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | ign | v_tpr;
+                    let arm = base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | ign | v_tpr;
                     unsafe {
-                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
+                        wr_u32(
+                            vmcb,
+                            VMCB_INTERCEPT_MISC1,
+                            BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR,
+                        );
                         wr_u32(vmcb, VMCB_INT_CTL, arm);
                     }
                 } else {
@@ -3526,10 +3666,20 @@ impl Guest<'_> {
         Ok(None)
     }
 
-    /// The blocks of an image are there. The commands of the guest that waited for them go on.
-    fn go_on_with_disk(&mut self, b: &mut Boot, p: &mut Processor) -> Result<Option<Slice>, String> {
+    fn go_on_with_disk(
+        &mut self,
+        b: &mut Boot,
+        p: &mut Processor,
+    ) -> Result<Option<Slice>, String> {
         let question = &mut self.memory_question;
-        if let Some(slice) = waits_for_memory(question, &b.npt, self.cfg.role, self.net_binding, &self.win_title, p)? {
+        if let Some(slice) = waits_for_memory(
+            question,
+            &b.npt,
+            self.cfg.role,
+            self.net_binding,
+            &self.win_title,
+            p,
+        )? {
             return Ok(Some(slice));
         }
         self.disk.arrived = false;
@@ -3543,13 +3693,23 @@ impl Guest<'_> {
             nvme_trace: &mut self.nvme_trace,
             exits: self.exits,
         }
-        .go_on_nvme(&mut SharedNvmeMem { npt: &mut b.npt, mem: &b.guest_mem, vm_id }, &mut self.disk);
+        .go_on_nvme(
+            &mut SharedNvmeMem {
+                npt: &mut b.npt,
+                mem: &b.guest_mem,
+                vm_id,
+            },
+            &mut self.disk,
+        );
         Ok(None)
     }
 
-    /// What the guest wants after it ran. The processor holds the lock of the guest again. `None`: it goes on
-    /// with [`Self::before`].
-    fn after(&mut self, b: &mut Boot, p: &mut Processor, core: &mut Turn) -> Result<Option<Slice>, String> {
+    fn after(
+        &mut self,
+        b: &mut Boot,
+        p: &mut Processor,
+        core: &mut Turn,
+    ) -> Result<Option<Slice>, String> {
         let (s, me) = (self, p.id);
         let cfg = s.cfg;
         let (vmcb, vm_id) = (p.vmcb, b.vm_id);
@@ -3573,7 +3733,15 @@ impl Guest<'_> {
             ref win_title,
             ..
         } = *s;
-        let Boot { ref mut npt, ref guest_mem, ref mut exec, ref mut apics, ref flash_frames, ref fb_frames, .. } = *b;
+        let Boot {
+            ref mut npt,
+            ref guest_mem,
+            ref mut exec,
+            ref mut apics,
+            ref flash_frames,
+            ref fb_frames,
+            ..
+        } = *b;
         let exec = &mut **exec;
         b.draws = true;
 
@@ -3593,7 +3761,8 @@ impl Guest<'_> {
         s.last_rip = rip;
 
         if matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO)
-            && let Some(slice) = waits_for_memory(memory_question, npt, cfg.role, net_binding, win_title, p)?
+            && let Some(slice) =
+                waits_for_memory(memory_question, npt, cfg.role, net_binding, win_title, p)?
         {
             return Ok(Some(slice));
         }
@@ -3706,7 +3875,11 @@ impl Guest<'_> {
                 p.gives_way = call == HV_CALL_NOTIFY_LONG_SPIN_WAIT && apics.count() > 1;
                 // CranOS offers the guest no other call. An answer "done" without the work would lose a flush
                 // or an interrupt for another processor.
-                let hv_status = if call == HV_CALL_NOTIFY_LONG_SPIN_WAIT { 0 } else { HV_STATUS_INVALID_HYPERCALL_CODE };
+                let hv_status = if call == HV_CALL_NOTIFY_LONG_SPIN_WAIT {
+                    0
+                } else {
+                    HV_STATUS_INVALID_HYPERCALL_CODE
+                };
                 if hv_status != 0 {
                     push_capped_trace_with(trace_log, 32, |line| {
                         write_vmmcall_trace_into(line, rip, p.regs.rcx, p.regs.rdx, p.regs.r8);
@@ -3736,13 +3909,18 @@ impl Guest<'_> {
                             // TSC stays monotonic and cpu::now_nanos() is never corrupted.
                             let shown = crate::guest_clock::guest_tsc(vmcb, now_tsc);
                             let offset = rd_u64(vmcb, VMCB_TSC_OFFSET);
-                            wr_u64(vmcb, VMCB_TSC_OFFSET, offset.wrapping_add(val.wrapping_sub(shown)));
+                            wr_u64(
+                                vmcb,
+                                VMCB_TSC_OFFSET,
+                                offset.wrapping_add(val.wrapping_sub(shown)),
+                            );
                         },
                         0xC000_0103 => {
                             p.tsc_aux = val & 0xFFFF_FFFF;
                         }
                         0x1B => {
-                            apics[me].base = (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
+                            apics[me].base =
+                                (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
                             apics[me].lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
                         }
                         X2APIC_MSR_BASE..=X2APIC_MSR_END => {
@@ -3761,7 +3939,11 @@ impl Guest<'_> {
                             if msr == 0x808 {
                                 unsafe {
                                     let cur = rd_u32(vmcb, VMCB_INT_CTL);
-                                    wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | (((val as u32) >> 4) & 0xF));
+                                    wr_u32(
+                                        vmcb,
+                                        VMCB_INT_CTL,
+                                        (cur & !0xFF) | (((val as u32) >> 4) & 0xF),
+                                    );
                                 }
                             }
                         }
@@ -3780,15 +3962,21 @@ impl Guest<'_> {
                             let _ = apics[me].lapic.write32(0x80, val as u32, now_tsc);
                             unsafe {
                                 let cur = rd_u32(vmcb, VMCB_INT_CTL);
-                                wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | (((val as u32) >> 4) & 0xF));
+                                wr_u32(
+                                    vmcb,
+                                    VMCB_INT_CTL,
+                                    (cur & !0xFF) | (((val as u32) >> 4) & 0xF),
+                                );
                             }
                         }
                         HV_X64_MSR_ICR => {
                             let lapic = &mut apics[me].lapic;
-                            let act = lapic.x2apic_write_msr(X2APIC_MSR_ICR, val, now_tsc).unwrap_or_else(|| {
-                                let _ = lapic.write32(0x310, (val >> 32) as u32, now_tsc);
-                                lapic.write32(0x300, val as u32, now_tsc)
-                            });
+                            let act = lapic
+                                .x2apic_write_msr(X2APIC_MSR_ICR, val, now_tsc)
+                                .unwrap_or_else(|| {
+                                    let _ = lapic.write32(0x310, (val >> 32) as u32, now_tsc);
+                                    lapic.write32(0x300, val as u32, now_tsc)
+                                });
                             apics.send(act);
                         }
                         HV_X64_MSR_HYPERCALL => {
@@ -3815,13 +4003,14 @@ impl Guest<'_> {
                             let _ = exec.hyperv.write_msr(msr, val);
                             if (val & 1) != 0 {
                                 let now = cpu::moment();
-                                let guest_tsc = unsafe { crate::guest_clock::guest_tsc(vmcb, now.tsc) };
+                                let guest_tsc =
+                                    unsafe { crate::guest_clock::guest_tsc(vmcb, now.tsc) };
                                 let page = exec.hyperv.reference_tsc_page(now.ns, guest_tsc);
                                 write_guest(npt, guest_mem, vm_id, val & !0xFFF, &page);
                             }
                         }
                         HV_X64_MSR_CRASH_CTL if (val & CRASH_NOTIFY) != 0 => {
-                            let mut stop_error = String::new();
+                            let mut stop_error = String::with_capacity(64);
                             write_uefi_stop_error_into(&mut stop_error, exec.hyperv.stop_error());
                             kprintln!("[uefi] the guest stopped with the error {stop_error}");
                             UEFI_STATUS.lock().stop_error = stop_error;
@@ -3860,7 +4049,8 @@ impl Guest<'_> {
                                 let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
                                 let _ = apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
                             }
-                            apics[me].lapic
+                            apics[me]
+                                .lapic
                                 .x2apic_read_msr(msr, now_tsc, &apics[me].irr)
                                 .unwrap_or(0)
                         }
@@ -3871,8 +4061,10 @@ impl Guest<'_> {
                             u64::from(apics[me].lapic.read32(0x80, now_tsc, &apics[me].irr))
                         }
                         HV_X64_MSR_ICR => {
-                            let lo = u64::from(apics[me].lapic.read32(0x300, now_tsc, &apics[me].irr));
-                            let hi = u64::from(apics[me].lapic.read32(0x310, now_tsc, &apics[me].irr));
+                            let lo =
+                                u64::from(apics[me].lapic.read32(0x300, now_tsc, &apics[me].irr));
+                            let hi =
+                                u64::from(apics[me].lapic.read32(0x310, now_tsc, &apics[me].irr));
                             lo | (hi << 32)
                         }
                         0x0048 => p.spec_ctrl,
@@ -4135,12 +4327,7 @@ impl Guest<'_> {
                         let off = port - e1000_io;
                         let shift = ((off & 3) * 8) as u32;
                         let v = exec.e1000.io_read32(off) >> shift;
-                        apply_e1000_irq(
-                            &mut exec.pci,
-                            &mut exec.e1000,
-                            &mut exec.ioapic,
-                            apics,
-                        );
+                        apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
                         v
                     } else {
                         uefi_io_read(
@@ -4180,11 +4367,8 @@ impl Guest<'_> {
                             vm_id,
                         };
                         let mut lease_lost = false;
-                        exec.e1000.io_write32(
-                            port - e1000_io,
-                            val,
-                            &mut e1000_mem,
-                            |frame| {
+                        exec.e1000
+                            .io_write32(port - e1000_io, val, &mut e1000_mem, |frame| {
                                 if forward_e1000_tx_frame(
                                     frame,
                                     &mut exec.eth_bridge,
@@ -4196,17 +4380,11 @@ impl Guest<'_> {
                                 ) {
                                     lease_lost = true;
                                 }
-                            },
-                        );
+                            });
                         if lease_lost {
                             exec.e1000.set_link_up(false);
                         }
-                        apply_e1000_irq(
-                            &mut exec.pci,
-                            &mut exec.e1000,
-                            &mut exec.ioapic,
-                            apics,
-                        );
+                        apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
                         false
                     } else {
                         let remapped = uefi_io_write(
@@ -4297,7 +4475,11 @@ impl Guest<'_> {
                             return Ok(Some(Slice::Ended));
                         }
                         WarmResetOutcome::LimitReached { limit, source } => {
-                            write_uefi_warm_reset_limit_err_into(last_error, limit, source.as_str());
+                            write_uefi_warm_reset_limit_err_into(
+                                last_error,
+                                limit,
+                                source.as_str(),
+                            );
                             if cfg.role != Role::Programs {
                                 *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
                             }
@@ -4389,8 +4571,10 @@ impl Guest<'_> {
                     let xhci_bar = exec.pci.xhci_bar();
                     let e1000_bar = exec.pci.e1000_bar();
                     let bochs_mmio_bar = exec.pci.bochs_mmio_bar();
-                    let (ecam_base, ecam_size) =
-                        exec.pci.pciexbar().unwrap_or((ACPI_ECAM_BASE, ACPI_ECAM_SIZE));
+                    let (ecam_base, ecam_size) = exec
+                        .pci
+                        .pciexbar()
+                        .unwrap_or((ACPI_ECAM_BASE, ACPI_ECAM_SIZE));
                     let mut pci_bar_changed = false;
                     let mmio_ctx = UefiMmioContext {
                         long_mode,
@@ -4417,168 +4601,74 @@ impl Guest<'_> {
                             efer,
                             ram_tlb_flush: false,
                             mmio_fn: |op, npt: &mut NptTable| match op {
-                            UefiMmioOp::Read64(addr) => {
-                                if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
-                                    .contains(&addr)
-                                {
-                                    Some(exec.hpet.read64((addr - HPET_MMIO_BASE) & !7, mmio_now))
-                                } else if nvme_bar != 0
-                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                UefiMmioOp::Read64(addr) => {
+                                    if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
                                         .contains(&addr)
-                                {
-                                    let off = (addr - nvme_bar) & !3;
-                                    let lo = u64::from(exec.nvme.read32(off));
-                                    let hi = u64::from(exec.nvme.read32(off + 4));
-                                    Some((hi << 32) | lo)
-                                } else if xhci_bar != 0
-                                    && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - xhci_bar) & !3;
-                                    let lo = u64::from(exec.xhci.read32(off, mmio_now));
-                                    let hi = u64::from(exec.xhci.read32(off + 4, mmio_now));
-                                    Some((hi << 32) | lo)
-                                } else if e1000_bar != 0
-                                    && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - e1000_bar) & !3;
-                                    let lo = u64::from(exec.e1000.read32(off));
-                                    let hi = u64::from(exec.e1000.read32(off + 4));
-                                    apply_e1000_irq(
-                                        &mut exec.pci,
-                                        &mut exec.e1000,
-                                        &mut exec.ioapic,
-                                        apics,
-                                    );
-                                    Some((hi << 32) | lo)
-                                } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    let lo = u64::from(exec.pci.read_ecam(addr - ecam_base, 4));
-                                    let hi = u64::from(exec.pci.read_ecam(addr + 4 - ecam_base, 4));
-                                    Some((hi << 32) | lo)
-                                } else {
-                                    Some(0)
+                                    {
+                                        Some(
+                                            exec.hpet
+                                                .read64((addr - HPET_MMIO_BASE) & !7, mmio_now),
+                                        )
+                                    } else if nvme_bar != 0
+                                        && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - nvme_bar) & !3;
+                                        let lo = u64::from(exec.nvme.read32(off));
+                                        let hi = u64::from(exec.nvme.read32(off + 4));
+                                        Some((hi << 32) | lo)
+                                    } else if xhci_bar != 0
+                                        && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - xhci_bar) & !3;
+                                        let lo = u64::from(exec.xhci.read32(off, mmio_now));
+                                        let hi = u64::from(exec.xhci.read32(off + 4, mmio_now));
+                                        Some((hi << 32) | lo)
+                                    } else if e1000_bar != 0
+                                        && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - e1000_bar) & !3;
+                                        let lo = u64::from(exec.e1000.read32(off));
+                                        let hi = u64::from(exec.e1000.read32(off + 4));
+                                        apply_e1000_irq(
+                                            &mut exec.pci,
+                                            &mut exec.e1000,
+                                            &mut exec.ioapic,
+                                            apics,
+                                        );
+                                        Some((hi << 32) | lo)
+                                    } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                        let lo = u64::from(exec.pci.read_ecam(addr - ecam_base, 4));
+                                        let hi =
+                                            u64::from(exec.pci.read_ecam(addr + 4 - ecam_base, 4));
+                                        Some((hi << 32) | lo)
+                                    } else {
+                                        Some(0)
+                                    }
                                 }
-                            }
-                            UefiMmioOp::Write64(addr, val64) => {
-                                if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
-                                    .contains(&addr)
-                                {
-                                    exec.hpet
-                                        .write64((addr - HPET_MMIO_BASE) & !7, val64, mmio_now);
-                                    Some(0)
-                                } else if nvme_bar != 0
-                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                UefiMmioOp::Write64(addr, val64) => {
+                                    if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
                                         .contains(&addr)
-                                {
-                                    let off = (addr - nvme_bar) & !3;
-                                    let mut nvme_mem = SharedNvmeMem {
-                                        npt,
-                                        mem: guest_mem,
-                                        vm_id,
-                                    };
-                                    NvmeIrqCtx {
-                                        pci: &mut exec.pci,
-                                        nvme: &mut exec.nvme,
-                                        xhci: &mut exec.xhci,
-                                        ioapic: &mut exec.ioapic,
-                                        apics,
-                                        nvme_trace,
-                                        exits,
-                                    }
-                                    .write_nvme_qword(off, val64, &mut nvme_mem, &mut *disk);
-                                    Some(0)
-                                } else if xhci_bar != 0
-                                    && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - xhci_bar) & !7;
-                                    let mut xhci_mem = SharedNvmeMem {
-                                        npt,
-                                        mem: guest_mem,
-                                        vm_id,
-                                    };
-                                    NvmeIrqCtx {
-                                        pci: &mut exec.pci,
-                                        nvme: &mut exec.nvme,
-                                        xhci: &mut exec.xhci,
-                                        ioapic: &mut exec.ioapic,
-                                        apics,
-                                        nvme_trace,
-                                        exits,
-                                    }
-                                    .write_xhci_qword(off, val64, &mut xhci_mem);
-                                    Some(0)
-                                } else if e1000_bar != 0
-                                    && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - e1000_bar) & !3;
-                                    let mut e1000_mem = SharedNvmeMem {
-                                        npt,
-                                        mem: guest_mem,
-                                        vm_id,
-                                    };
-                                    let mut lease_lost = false;
-                                    let mut on_tx = |frame: &[u8]| {
-                                        if forward_e1000_tx_frame(
-                                            frame,
-                                            &mut exec.eth_bridge,
-                                            agent_host,
-                                            win_binding,
-                                            net_lease,
-                                            net_recovery,
+                                    {
+                                        exec.hpet.write64(
+                                            (addr - HPET_MMIO_BASE) & !7,
+                                            val64,
                                             mmio_now,
-                                        ) {
-                                            lease_lost = true;
-                                        }
-                                    };
-                                    exec.e1000.write32(off, val64 as u32, &mut e1000_mem, &mut on_tx);
-                                    exec.e1000.write32(
-                                        off + 4,
-                                        (val64 >> 32) as u32,
-                                        &mut e1000_mem,
-                                        &mut on_tx,
-                                    );
-                                    if lease_lost {
-                                        exec.e1000.set_link_up(false);
-                                    }
-                                    apply_e1000_irq(
-                                        &mut exec.pci,
-                                        &mut exec.e1000,
-                                        &mut exec.ioapic,
-                                        apics,
-                                    );
-                                    Some(0)
-                                } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    let eoff = addr - ecam_base;
-                                    exec.pci.write_ecam(eoff, 4, val64 as u32);
-                                    exec.pci.write_ecam(eoff + 4, 4, (val64 >> 32) as u32);
-                                    pci_bar_changed = true;
-                                    let bus = (eoff >> 20) & 0xFF;
-                                    let dev = (eoff >> 15) & 0x1F;
-                                    let func = (eoff >> 12) & 0x07;
-                                    if bus == 0 && func == 0 && dev == 5 {
-                                        let mut e1000_mem = SharedNvmeMem {
+                                        );
+                                        Some(0)
+                                    } else if nvme_bar != 0
+                                        && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - nvme_bar) & !3;
+                                        let mut nvme_mem = SharedNvmeMem {
                                             npt,
                                             mem: guest_mem,
                                             vm_id,
                                         };
-                                        sync_e1000_pci_write(
-                                            &mut exec.pci,
-                                            &mut exec.e1000,
-                                            &mut exec.eth_bridge,
-                                            agent_host,
-                                            win_binding,
-                                            net_lease,
-                                            net_recovery,
-                                            mmio_now,
-                                            &mut e1000_mem,
-                                            &mut exec.ioapic,
-                                            apics,
-                                        );
-                                    } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
-                                        let mut ctx = NvmeIrqCtx {
+                                        NvmeIrqCtx {
                                             pci: &mut exec.pci,
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
@@ -4586,133 +4676,25 @@ impl Guest<'_> {
                                             apics,
                                             nvme_trace,
                                             exits,
-                                        };
-                                        if dev == 3 {
-                                            ctx.after_pci_write(
-                                                "ecam64_nvme",
-                                                (eoff & 0xFFF) as u16,
-                                                8,
-                                                val64,
-                                            );
-                                        } else {
-                                            ctx.after_xhci_pci_write();
                                         }
-                                    }
-                                    Some(0)
-                                } else {
-                                    Some(0)
-                                }
-                            }
-                            UefiMmioOp::Read(addr, width) => {
-                                let w_bytes = match width {
-                                    AccessWidth::Byte => 1,
-                                    AccessWidth::Word => 2,
-                                    AccessWidth::Dword => 4,
-                                };
-                                let v32 = if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    exec.pci.read_ecam(addr - ecam_base, w_bytes)
-                                } else if nvme_bar != 0
-                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - nvme_bar) & !3;
-                                    let shift = ((addr & 3) * 8) as u32;
-                                    exec.nvme.read32(off) >> shift
-                                } else if xhci_bar != 0
-                                    && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - xhci_bar) & !3;
-                                    let shift = ((addr & 3) * 8) as u32;
-                                    exec.xhci.read32(off, mmio_now) >> shift
-                                } else if e1000_bar != 0
-                                    && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - e1000_bar) & !3;
-                                    let shift = ((addr & 3) * 8) as u32;
-                                    let v = exec.e1000.read32(off) >> shift;
-                                    apply_e1000_irq(
-                                        &mut exec.pci,
-                                        &mut exec.e1000,
-                                        &mut exec.ioapic,
-                                        apics,
-                                    );
-                                    v
-                                } else if bochs_mmio_bar != 0
-                                    && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = addr - bochs_mmio_bar;
-                                    if (0x0500..0x0520).contains(&off) {
-                                        let reg = ((off - 0x0500) / 2) as u16;
-                                        exec.vbe.write_index(reg);
-                                        u32::from(exec.vbe.read_data())
-                                    } else {
-                                        0
-                                    }
-                                } else if (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
-                                    .contains(&addr)
-                                {
-                                    exec.ioapic.read32(addr - IOAPIC_MMIO_BASE)
-                                } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
-                                    .contains(&addr)
-                                {
-                                    let off = addr - HPET_MMIO_BASE;
-                                    let val64 = exec.hpet.read64(off & !7, mmio_now);
-                                    if (off & 4) != 0 {
-                                        (val64 >> 32) as u32
-                                    } else {
-                                        val64 as u32
-                                    }
-                                } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
-                                    let off = (addr - LAPIC_BASE) as u32;
-                                    if off == 0x80 {
-                                        let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                                        let _ = apics[me].lapic.write32(0x80, v_tpr << 4, mmio_tsc);
-                                    }
-                                    apics[me].lapic.read32(off, mmio_tsc, &apics[me].irr)
-                                } else if (0x000A_0000..0x000C_0000).contains(&addr) {
-                                    0
-                                } else {
-                                    0xFFFF_FFFF
-                                };
-                                Some(u64::from(v32))
-                            }
-                            UefiMmioOp::Write(addr, width, val) => {
-                                let w_bytes = match width {
-                                    AccessWidth::Byte => 1,
-                                    AccessWidth::Word => 2,
-                                    AccessWidth::Dword => 4,
-                                };
-                                if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    let eoff = addr - ecam_base;
-                                    exec.pci.write_ecam(eoff, w_bytes, val);
-                                    pci_bar_changed = true;
-                                    let bus = (eoff >> 20) & 0xFF;
-                                    let dev = (eoff >> 15) & 0x1F;
-                                    let func = (eoff >> 12) & 0x07;
-                                    if bus == 0 && func == 0 && dev == 5 {
-                                        let mut e1000_mem = SharedNvmeMem {
+                                        .write_nvme_qword(
+                                            off,
+                                            val64,
+                                            &mut nvme_mem,
+                                            &mut *disk,
+                                        );
+                                        Some(0)
+                                    } else if xhci_bar != 0
+                                        && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - xhci_bar) & !7;
+                                        let mut xhci_mem = SharedNvmeMem {
                                             npt,
                                             mem: guest_mem,
                                             vm_id,
                                         };
-                                        sync_e1000_pci_write(
-                                            &mut exec.pci,
-                                            &mut exec.e1000,
-                                            &mut exec.eth_bridge,
-                                            agent_host,
-                                            win_binding,
-                                            net_lease,
-                                            net_recovery,
-                                            mmio_now,
-                                            &mut e1000_mem,
-                                            &mut exec.ioapic,
-                                            apics,
-                                        );
-                                    } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
-                                        let mut ctx = NvmeIrqCtx {
+                                        NvmeIrqCtx {
                                             pci: &mut exec.pci,
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
@@ -4720,181 +4702,417 @@ impl Guest<'_> {
                                             apics,
                                             nvme_trace,
                                             exits,
-                                        };
-                                        if dev == 3 {
-                                            ctx.after_pci_write(
-                                                "ecam_nvme",
-                                                (eoff & 0xFFF) as u16,
-                                                w_bytes,
-                                                u64::from(val),
-                                            );
-                                        } else {
-                                            ctx.after_xhci_pci_write();
                                         }
-                                    }
-                                    Some(0)
-                                } else if nvme_bar != 0
-                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - nvme_bar) & !3;
-                                    let mut nvme_mem = SharedNvmeMem {
-                                        npt,
-                                        mem: guest_mem,
-                                        vm_id,
-                                    };
-                                    NvmeIrqCtx {
-                                        pci: &mut exec.pci,
-                                        nvme: &mut exec.nvme,
-                                        xhci: &mut exec.xhci,
-                                        ioapic: &mut exec.ioapic,
-                                        apics,
-                                        nvme_trace,
-                                        exits,
-                                    }
-                                    .write_nvme_dword(off, val, &mut nvme_mem, &mut *disk);
-                                    Some(0)
-                                } else if xhci_bar != 0
-                                    && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - xhci_bar) & !3;
-                                    let mut xhci_mem = SharedNvmeMem {
-                                        npt,
-                                        mem: guest_mem,
-                                        vm_id,
-                                    };
-                                    NvmeIrqCtx {
-                                        pci: &mut exec.pci,
-                                        nvme: &mut exec.nvme,
-                                        xhci: &mut exec.xhci,
-                                        ioapic: &mut exec.ioapic,
-                                        apics,
-                                        nvme_trace,
-                                        exits,
-                                    }
-                                    .write_xhci_dword(off, val, &mut xhci_mem);
-                                    Some(0)
-                                } else if e1000_bar != 0
-                                    && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = (addr - e1000_bar) & !3;
-                                    let shift = ((addr & 3) * 8) as u32;
-                                    let wval = match width {
-                                        AccessWidth::Dword => val,
-                                        AccessWidth::Byte | AccessWidth::Word => {
-                                            let mask = if width == AccessWidth::Byte {
-                                                0xFFu32 << shift
-                                            } else {
-                                                0xFFFFu32 << shift
-                                            };
-                                            if matches!(
-                                                off,
-                                                0x0014
-                                                    | 0x0020
-                                                    | 0x00C0
-                                                    | 0x00C8
-                                                    | 0x00D0
-                                                    | 0x00D8
-                                                    | 0x2818
-                                                    | 0x3818
+                                        .write_xhci_qword(
+                                            off,
+                                            val64,
+                                            &mut xhci_mem,
+                                        );
+                                        Some(0)
+                                    } else if e1000_bar != 0
+                                        && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - e1000_bar) & !3;
+                                        let mut e1000_mem = SharedNvmeMem {
+                                            npt,
+                                            mem: guest_mem,
+                                            vm_id,
+                                        };
+                                        let mut lease_lost = false;
+                                        let mut on_tx = |frame: &[u8]| {
+                                            if forward_e1000_tx_frame(
+                                                frame,
+                                                &mut exec.eth_bridge,
+                                                agent_host,
+                                                win_binding,
+                                                net_lease,
+                                                net_recovery,
+                                                mmio_now,
                                             ) {
-                                                (val << shift) & mask
+                                                lease_lost = true;
+                                            }
+                                        };
+                                        exec.e1000.write32(
+                                            off,
+                                            val64 as u32,
+                                            &mut e1000_mem,
+                                            &mut on_tx,
+                                        );
+                                        exec.e1000.write32(
+                                            off + 4,
+                                            (val64 >> 32) as u32,
+                                            &mut e1000_mem,
+                                            &mut on_tx,
+                                        );
+                                        if lease_lost {
+                                            exec.e1000.set_link_up(false);
+                                        }
+                                        apply_e1000_irq(
+                                            &mut exec.pci,
+                                            &mut exec.e1000,
+                                            &mut exec.ioapic,
+                                            apics,
+                                        );
+                                        Some(0)
+                                    } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                        let eoff = addr - ecam_base;
+                                        exec.pci.write_ecam(eoff, 4, val64 as u32);
+                                        exec.pci.write_ecam(eoff + 4, 4, (val64 >> 32) as u32);
+                                        pci_bar_changed = true;
+                                        let bus = (eoff >> 20) & 0xFF;
+                                        let dev = (eoff >> 15) & 0x1F;
+                                        let func = (eoff >> 12) & 0x07;
+                                        if bus == 0 && func == 0 && dev == 5 {
+                                            let mut e1000_mem = SharedNvmeMem {
+                                                npt,
+                                                mem: guest_mem,
+                                                vm_id,
+                                            };
+                                            sync_e1000_pci_write(
+                                                &mut exec.pci,
+                                                &mut exec.e1000,
+                                                &mut exec.eth_bridge,
+                                                agent_host,
+                                                win_binding,
+                                                net_lease,
+                                                net_recovery,
+                                                mmio_now,
+                                                &mut e1000_mem,
+                                                &mut exec.ioapic,
+                                                apics,
+                                            );
+                                        } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
+                                            let mut ctx = NvmeIrqCtx {
+                                                pci: &mut exec.pci,
+                                                nvme: &mut exec.nvme,
+                                                xhci: &mut exec.xhci,
+                                                ioapic: &mut exec.ioapic,
+                                                apics,
+                                                nvme_trace,
+                                                exits,
+                                            };
+                                            if dev == 3 {
+                                                ctx.after_pci_write(
+                                                    "ecam64_nvme",
+                                                    (eoff & 0xFFF) as u16,
+                                                    8,
+                                                    val64,
+                                                );
                                             } else {
-                                                (exec.e1000.read32(off) & !mask)
-                                                    | ((val << shift) & mask)
+                                                ctx.after_xhci_pci_write();
                                             }
                                         }
-                                    };
-                                    let mut e1000_mem = SharedNvmeMem {
-                                        npt,
-                                        mem: guest_mem,
-                                        vm_id,
-                                    };
-                                    let mut lease_lost = false;
-                                    exec.e1000.write32(off, wval, &mut e1000_mem, |frame| {
-                                        if forward_e1000_tx_frame(
-                                            frame,
-                                            &mut exec.eth_bridge,
-                                            agent_host,
-                                            win_binding,
-                                            net_lease,
-                                            net_recovery,
-                                            mmio_now,
-                                        ) {
-                                            lease_lost = true;
-                                        }
-                                    });
-                                    if lease_lost {
-                                        exec.e1000.set_link_up(false);
+                                        Some(0)
+                                    } else {
+                                        Some(0)
                                     }
-                                    apply_e1000_irq(
-                                        &mut exec.pci,
-                                        &mut exec.e1000,
-                                        &mut exec.ioapic,
-                                        apics,
-                                    );
-                                    Some(0)
-                                } else if bochs_mmio_bar != 0
-                                    && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
-                                        .contains(&addr)
-                                {
-                                    let off = addr - bochs_mmio_bar;
-                                    if (0x0500..0x0520).contains(&off) {
-                                        let reg = ((off - 0x0500) / 2) as u16;
-                                        exec.vbe.write_index(reg);
-                                        exec.vbe.write_data(val as u16);
-                                    }
-                                    Some(0)
-                                } else if (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
-                                    .contains(&addr)
-                                {
-                                    if let Some(deliv) =
-                                        exec.ioapic.write32(addr - IOAPIC_MMIO_BASE, val)
-                                    {
-                                        apics.from_ioapic(deliv);
-                                    }
-                                    Some(0)
-                                } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
-                                    .contains(&addr)
-                                {
-                                    let off = addr - HPET_MMIO_BASE;
-                                    exec.hpet.write32(off, val, mmio_now);
-                                    Some(0)
-                                } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
-                                    let off = (addr - LAPIC_BASE) as u32;
-                                    if off == 0xB0
-                                        && let Some(vec) = apics[me].lapic.highest_isr()
-                                        && let Some(deliv) = exec.ioapic.eoi(vec)
-                                    {
-                                        apics.from_ioapic(deliv);
-                                        push_capped_trace_with(nvme_trace, 64, |line| {
-                                            write_eoi_retrigger_trace_into(
-                                                line,
-                                                exits,
-                                                "mmio",
-                                                deliv.vector,
-                                            );
-                                        });
-                                    }
-                                    let act = apics[me].lapic.write32(off, val, mmio_tsc);
-                                    apics.send(act);
-                                    if off == 0x80 {
-                                        unsafe {
-                                            let cur = rd_u32(vmcb, VMCB_INT_CTL);
-                                            wr_u32(
-                                                vmcb,
-                                                VMCB_INT_CTL,
-                                                (cur & !0xFF) | ((val >> 4) & 0xF),
-                                            );
-                                        }
-                                    }
-                                    Some(0)
-                                } else {
-                                    Some(0)
                                 }
-                            }
+                                UefiMmioOp::Read(addr, width) => {
+                                    let w_bytes = match width {
+                                        AccessWidth::Byte => 1,
+                                        AccessWidth::Word => 2,
+                                        AccessWidth::Dword => 4,
+                                    };
+                                    let v32 = if (ecam_base..ecam_base + ecam_size).contains(&addr)
+                                    {
+                                        exec.pci.read_ecam(addr - ecam_base, w_bytes)
+                                    } else if nvme_bar != 0
+                                        && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - nvme_bar) & !3;
+                                        let shift = ((addr & 3) * 8) as u32;
+                                        exec.nvme.read32(off) >> shift
+                                    } else if xhci_bar != 0
+                                        && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - xhci_bar) & !3;
+                                        let shift = ((addr & 3) * 8) as u32;
+                                        exec.xhci.read32(off, mmio_now) >> shift
+                                    } else if e1000_bar != 0
+                                        && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - e1000_bar) & !3;
+                                        let shift = ((addr & 3) * 8) as u32;
+                                        let v = exec.e1000.read32(off) >> shift;
+                                        apply_e1000_irq(
+                                            &mut exec.pci,
+                                            &mut exec.e1000,
+                                            &mut exec.ioapic,
+                                            apics,
+                                        );
+                                        v
+                                    } else if bochs_mmio_bar != 0
+                                        && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = addr - bochs_mmio_bar;
+                                        if (0x0500..0x0520).contains(&off) {
+                                            let reg = ((off - 0x0500) / 2) as u16;
+                                            exec.vbe.write_index(reg);
+                                            u32::from(exec.vbe.read_data())
+                                        } else {
+                                            0
+                                        }
+                                    } else if (IOAPIC_MMIO_BASE
+                                        ..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
+                                        .contains(&addr)
+                                    {
+                                        exec.ioapic.read32(addr - IOAPIC_MMIO_BASE)
+                                    } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
+                                        .contains(&addr)
+                                    {
+                                        let off = addr - HPET_MMIO_BASE;
+                                        let val64 = exec.hpet.read64(off & !7, mmio_now);
+                                        if (off & 4) != 0 {
+                                            (val64 >> 32) as u32
+                                        } else {
+                                            val64 as u32
+                                        }
+                                    } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
+                                        let off = (addr - LAPIC_BASE) as u32;
+                                        if off == 0x80 {
+                                            let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
+                                            let _ =
+                                                apics[me].lapic.write32(0x80, v_tpr << 4, mmio_tsc);
+                                        }
+                                        apics[me].lapic.read32(off, mmio_tsc, &apics[me].irr)
+                                    } else if (0x000A_0000..0x000C_0000).contains(&addr) {
+                                        0
+                                    } else {
+                                        0xFFFF_FFFF
+                                    };
+                                    Some(u64::from(v32))
+                                }
+                                UefiMmioOp::Write(addr, width, val) => {
+                                    let w_bytes = match width {
+                                        AccessWidth::Byte => 1,
+                                        AccessWidth::Word => 2,
+                                        AccessWidth::Dword => 4,
+                                    };
+                                    if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                        let eoff = addr - ecam_base;
+                                        exec.pci.write_ecam(eoff, w_bytes, val);
+                                        pci_bar_changed = true;
+                                        let bus = (eoff >> 20) & 0xFF;
+                                        let dev = (eoff >> 15) & 0x1F;
+                                        let func = (eoff >> 12) & 0x07;
+                                        if bus == 0 && func == 0 && dev == 5 {
+                                            let mut e1000_mem = SharedNvmeMem {
+                                                npt,
+                                                mem: guest_mem,
+                                                vm_id,
+                                            };
+                                            sync_e1000_pci_write(
+                                                &mut exec.pci,
+                                                &mut exec.e1000,
+                                                &mut exec.eth_bridge,
+                                                agent_host,
+                                                win_binding,
+                                                net_lease,
+                                                net_recovery,
+                                                mmio_now,
+                                                &mut e1000_mem,
+                                                &mut exec.ioapic,
+                                                apics,
+                                            );
+                                        } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
+                                            let mut ctx = NvmeIrqCtx {
+                                                pci: &mut exec.pci,
+                                                nvme: &mut exec.nvme,
+                                                xhci: &mut exec.xhci,
+                                                ioapic: &mut exec.ioapic,
+                                                apics,
+                                                nvme_trace,
+                                                exits,
+                                            };
+                                            if dev == 3 {
+                                                ctx.after_pci_write(
+                                                    "ecam_nvme",
+                                                    (eoff & 0xFFF) as u16,
+                                                    w_bytes,
+                                                    u64::from(val),
+                                                );
+                                            } else {
+                                                ctx.after_xhci_pci_write();
+                                            }
+                                        }
+                                        Some(0)
+                                    } else if nvme_bar != 0
+                                        && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - nvme_bar) & !3;
+                                        let mut nvme_mem = SharedNvmeMem {
+                                            npt,
+                                            mem: guest_mem,
+                                            vm_id,
+                                        };
+                                        NvmeIrqCtx {
+                                            pci: &mut exec.pci,
+                                            nvme: &mut exec.nvme,
+                                            xhci: &mut exec.xhci,
+                                            ioapic: &mut exec.ioapic,
+                                            apics,
+                                            nvme_trace,
+                                            exits,
+                                        }
+                                        .write_nvme_dword(
+                                            off,
+                                            val,
+                                            &mut nvme_mem,
+                                            &mut *disk,
+                                        );
+                                        Some(0)
+                                    } else if xhci_bar != 0
+                                        && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - xhci_bar) & !3;
+                                        let mut xhci_mem = SharedNvmeMem {
+                                            npt,
+                                            mem: guest_mem,
+                                            vm_id,
+                                        };
+                                        NvmeIrqCtx {
+                                            pci: &mut exec.pci,
+                                            nvme: &mut exec.nvme,
+                                            xhci: &mut exec.xhci,
+                                            ioapic: &mut exec.ioapic,
+                                            apics,
+                                            nvme_trace,
+                                            exits,
+                                        }
+                                        .write_xhci_dword(
+                                            off,
+                                            val,
+                                            &mut xhci_mem,
+                                        );
+                                        Some(0)
+                                    } else if e1000_bar != 0
+                                        && (e1000_bar..e1000_bar + VIRTUAL_E1000_BAR0_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = (addr - e1000_bar) & !3;
+                                        let shift = ((addr & 3) * 8) as u32;
+                                        let wval = match width {
+                                            AccessWidth::Dword => val,
+                                            AccessWidth::Byte | AccessWidth::Word => {
+                                                let mask = if width == AccessWidth::Byte {
+                                                    0xFFu32 << shift
+                                                } else {
+                                                    0xFFFFu32 << shift
+                                                };
+                                                if matches!(
+                                                    off,
+                                                    0x0014
+                                                        | 0x0020
+                                                        | 0x00C0
+                                                        | 0x00C8
+                                                        | 0x00D0
+                                                        | 0x00D8
+                                                        | 0x2818
+                                                        | 0x3818
+                                                ) {
+                                                    (val << shift) & mask
+                                                } else {
+                                                    (exec.e1000.read32(off) & !mask)
+                                                        | ((val << shift) & mask)
+                                                }
+                                            }
+                                        };
+                                        let mut e1000_mem = SharedNvmeMem {
+                                            npt,
+                                            mem: guest_mem,
+                                            vm_id,
+                                        };
+                                        let mut lease_lost = false;
+                                        exec.e1000.write32(off, wval, &mut e1000_mem, |frame| {
+                                            if forward_e1000_tx_frame(
+                                                frame,
+                                                &mut exec.eth_bridge,
+                                                agent_host,
+                                                win_binding,
+                                                net_lease,
+                                                net_recovery,
+                                                mmio_now,
+                                            ) {
+                                                lease_lost = true;
+                                            }
+                                        });
+                                        if lease_lost {
+                                            exec.e1000.set_link_up(false);
+                                        }
+                                        apply_e1000_irq(
+                                            &mut exec.pci,
+                                            &mut exec.e1000,
+                                            &mut exec.ioapic,
+                                            apics,
+                                        );
+                                        Some(0)
+                                    } else if bochs_mmio_bar != 0
+                                        && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
+                                            .contains(&addr)
+                                    {
+                                        let off = addr - bochs_mmio_bar;
+                                        if (0x0500..0x0520).contains(&off) {
+                                            let reg = ((off - 0x0500) / 2) as u16;
+                                            exec.vbe.write_index(reg);
+                                            exec.vbe.write_data(val as u16);
+                                        }
+                                        Some(0)
+                                    } else if (IOAPIC_MMIO_BASE
+                                        ..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
+                                        .contains(&addr)
+                                    {
+                                        if let Some(deliv) =
+                                            exec.ioapic.write32(addr - IOAPIC_MMIO_BASE, val)
+                                        {
+                                            apics.from_ioapic(deliv);
+                                        }
+                                        Some(0)
+                                    } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
+                                        .contains(&addr)
+                                    {
+                                        let off = addr - HPET_MMIO_BASE;
+                                        exec.hpet.write32(off, val, mmio_now);
+                                        Some(0)
+                                    } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
+                                        let off = (addr - LAPIC_BASE) as u32;
+                                        if off == 0xB0
+                                            && let Some(vec) = apics[me].lapic.highest_isr()
+                                            && let Some(deliv) = exec.ioapic.eoi(vec)
+                                        {
+                                            apics.from_ioapic(deliv);
+                                            push_capped_trace_with(nvme_trace, 64, |line| {
+                                                write_eoi_retrigger_trace_into(
+                                                    line,
+                                                    exits,
+                                                    "mmio",
+                                                    deliv.vector,
+                                                );
+                                            });
+                                        }
+                                        let act = apics[me].lapic.write32(off, val, mmio_tsc);
+                                        apics.send(act);
+                                        if off == 0x80 {
+                                            unsafe {
+                                                let cur = rd_u32(vmcb, VMCB_INT_CTL);
+                                                wr_u32(
+                                                    vmcb,
+                                                    VMCB_INT_CTL,
+                                                    (cur & !0xFF) | ((val >> 4) & 0xF),
+                                                );
+                                            }
+                                        }
+                                        Some(0)
+                                    } else {
+                                        Some(0)
+                                    }
+                                }
                             },
                         };
                         let len = emulate_uefi_mmio(&code, &mmio_ctx, &mut gprs, &mut mmio_bus);
@@ -4909,21 +5127,23 @@ impl Guest<'_> {
 
                     if pci_bar_changed {
                         let new_fb = exec.pci.bochs_fb_bar();
-                        let ecam_hit = exec
-                            .pci
-                            .pciexbar()
-                            .is_some_and(|(eb, es)| new_fb < eb + es && new_fb + BOCHS_FB_SIZE > eb);
+                        let ecam_hit = exec.pci.pciexbar().is_some_and(|(eb, es)| {
+                            new_fb < eb + es && new_fb + BOCHS_FB_SIZE > eb
+                        });
                         if !ecam_hit
                             && new_fb != b.bochs_fb_gpa
                             && new_fb != 0
                             && new_fb.is_multiple_of(PAGE_2M)
+                            && remap_bochs_fb(npt, b.bochs_fb_gpa, new_fb, fb_frames).is_ok()
                         {
-                            if remap_bochs_fb(npt, b.bochs_fb_gpa, new_fb, fb_frames).is_ok() {
-                                kprintln!("[uefi] Bochs FB BAR0 remapped {:#x} -> {:#x}", b.bochs_fb_gpa, new_fb);
-                                b.bochs_fb_gpa = new_fb;
-                                unsafe {
-                                    wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
-                                }
+                            kprintln!(
+                                "[uefi] Bochs FB BAR0 remapped {:#x} -> {:#x}",
+                                b.bochs_fb_gpa,
+                                new_fb
+                            );
+                            b.bochs_fb_gpa = new_fb;
+                            unsafe {
+                                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
                             }
                         }
                     }
@@ -4950,11 +5170,7 @@ impl Guest<'_> {
             }
             other => {
                 write_uefi_unexpected_vmexit_err_into(
-                    last_error,
-                    other,
-                    exit_info1,
-                    exit_info2,
-                    rip,
+                    last_error, other, exit_info1, exit_info2, rip,
                 );
                 write_uefi_vmexit_shutdown_reason_into(&mut b.shutdown_reason, other);
                 return Ok(Some(Slice::Ended));
@@ -5011,7 +5227,11 @@ impl Guest<'_> {
         // stay responsive even under tight guest spin/MMIO loops.
         let post_ns = cpu::now_nanos();
         let ran_ns = post_ns.saturating_sub(p.slice_start_ns);
-        if p.slice_exits >= SLICE_MAX_EXITS || ran_ns >= SLICE_BUDGET_NS || core.must_leave(ran_ns) || p.gives_way {
+        if p.slice_exits >= SLICE_MAX_EXITS
+            || ran_ns >= SLICE_BUDGET_NS
+            || core.must_leave(ran_ns)
+            || p.gives_way
+        {
             p.gives_way = false;
             if me != 0 {
                 p.hlt.on_yield();
@@ -5028,17 +5248,23 @@ impl Guest<'_> {
         Ok(None)
     }
 
-    /// Builds the computer of the guest. With a copy the guest goes on where the copy stopped. Without one its
-    /// first processor stands at the reset vector, and the other ones wait for a message.
-    fn start(&mut self, copy: Option<Arc<stored::StoredGuest>>, all: &Processors) -> Result<Boot, String> {
+    fn start(
+        &mut self,
+        copy: Option<Arc<stored::StoredGuest>>,
+        all: &Processors,
+    ) -> Result<Boot, String> {
         // Fresh sparse VM ID per boot generation. An error below frees the frames last, because the guard is
         // the first one here.
         let vm_id = mem::next_sparse_vm_id();
         let frames_guard = SparseVmFramesGuard(vm_id);
         let pages = self.pages;
         let (host_vmcb, hsave) = (pages.host_vmcb_pa, pages.hsave_pa);
-        let (cfg, flash_gpa, fw_start_off, started_from) =
-            (self.cfg, self.flash_gpa, self.fw_start_off, self.started_from);
+        let (cfg, flash_gpa, fw_start_off, started_from) = (
+            self.cfg,
+            self.flash_gpa,
+            self.fw_start_off,
+            self.started_from,
+        );
 
         // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
         let mut npt = match &copy {
@@ -5085,7 +5311,9 @@ impl Guest<'_> {
         if let Some(copy) = &copy {
             unsafe { copy.draw_picture(&fb_frames) };
         }
-        let bochs_fb_gpa = copy.as_ref().map_or(BOCHS_FB_GPA, |copy| copy.picture_gpa());
+        let bochs_fb_gpa = copy
+            .as_ref()
+            .map_or(BOCHS_FB_GPA, |copy| copy.picture_gpa());
 
         // Install OVMF flash + the Bochs FB into NPT.
         {
@@ -5117,7 +5345,8 @@ impl Guest<'_> {
         // setup so it accounts for post-allocation host heap free space and stays consistent across
         // in-place guest warm resets.
         if !self.cow_budget_configured {
-            self.disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
+            self.disk
+                .configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
             self.cow_budget_configured = true;
             // The disk of a stored container has these settings already.
             if cfg.role != Role::Desktop && copy.is_none() {
@@ -5235,7 +5464,6 @@ impl Guest<'_> {
             // NEVER overwrite the physical host Ryzen TSC!
             let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
             cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
-
         }
         // All processors have the same clock.
         let tsc_offset = 0u64.wrapping_sub(unsafe { _rdtsc() });
@@ -5251,7 +5479,13 @@ impl Guest<'_> {
                 wr_u32(
                     vmcb,
                     VMCB_INTERCEPT_MISC2,
-                    (1 << 0) | (1 << 1) | if self.host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
+                    (1 << 0)
+                        | (1 << 1)
+                        | if self.host_xsave.is_some() {
+                            INTERCEPT_XSETBV
+                        } else {
+                            0
+                        },
                 );
                 wr_u64(vmcb, VMCB_IOPM_BASE_PA, pages.iopm_pa);
                 wr_u64(vmcb, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
@@ -5303,7 +5537,6 @@ impl Guest<'_> {
         })
     }
 
-    /// The processor goes on after a rest or after other work of the core.
     fn go_on(&mut self, p: &mut Processor) {
         let now_ns = cpu::now_nanos();
         (p.slice_start_ns, p.slice_exits) = (now_ns, 0);
@@ -5314,7 +5547,8 @@ impl Guest<'_> {
         if p.id != 0 {
             return;
         }
-        self.unseen_events += u64::from(core::mem::take(&mut self.rests_empty) && !woken && has_event);
+        self.unseen_events +=
+            u64::from(core::mem::take(&mut self.rests_empty) && !woken && has_event);
         self.rests_until_ns = None;
         if let Some(since) = self.yielded_ns.take() {
             let gap_ns = now_ns.saturating_sub(since);
@@ -5328,16 +5562,21 @@ impl Guest<'_> {
     }
 
     fn has_event(&self) -> bool {
-        self.window_sess.as_ref().is_some_and(|sess| live_window::has_events(sess.0))
-            || self.net_lease.as_ref().is_some_and(|lease| crate::net::guest::readable(lease.binding()))
+        self.window_sess
+            .as_ref()
+            .is_some_and(|sess| live_window::has_events(sess.0))
+            || self
+                .net_lease
+                .as_ref()
+                .is_some_and(|lease| crate::net::guest::readable(lease.binding()))
     }
 
-    /// The time at which a halted guest or one of its devices has work without a [`wake`].
     fn next_work_ns(&self, b: &Boot, p: &Processor, now_ns: u64) -> u64 {
-        self.timer_ns(b, p, now_ns).unwrap_or(u64::MAX).min(self.device_work_ns(b, now_ns))
+        self.timer_ns(b, p, now_ns)
+            .unwrap_or(u64::MAX)
+            .min(self.device_work_ns(b, now_ns))
     }
 
-    /// The timer of one processor.
     fn timer_ns(&self, b: &Boot, p: &Processor, now_ns: u64) -> Option<u64> {
         b.apics[p.id].lapic.next_timer_deadline().map(|tsc| {
             let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
@@ -5346,7 +5585,9 @@ impl Guest<'_> {
     }
 
     fn device_work_ns(&self, b: &Boot, now_ns: u64) -> u64 {
-        let waits = b.exec.eth_bridge.has_local_rx() || self.agent_host.has_pending_work() || !self.rests_empty;
+        let waits = b.exec.eth_bridge.has_local_rx()
+            || self.agent_host.has_pending_work()
+            || !self.rests_empty;
         let shows_screen = self.window_sess.is_some()
             && (b.exec.vbe.enable & 1) != 0
             && (self.cfg.role != Role::Programs || self.agent_host.shows_desktop());
@@ -5362,14 +5603,13 @@ impl Guest<'_> {
             self.deadline_ns,
             waits.then(|| now_ns + LOOK_AGAIN_NS),
             (shows_screen && b.draws).then(|| b.last_fb_present_ns + FB_PRESENT_INTERVAL_NS),
-            b.looks_at_start.then(|| b.boot_start_ns + StartPages::LOOK_NS),
+            b.looks_at_start
+                .then(|| b.boot_start_ns + StartPages::LOOK_NS),
             (self.cfg.role == Role::Preparation).then(|| self.preparation.next_look_ns()),
         ];
         times.into_iter().flatten().min().unwrap_or(u64::MAX)
     }
 
-    /// Writes the state of the guest for `/vm/uefi/status`. The parts from the memory of the guest take
-    /// longer, so without `all` they come only from time to time.
     fn report(&mut self, b: &Boot, p: &Processor, now_ns: u64, all: bool) {
         let snap = UefiScalarSnap {
             exits: self.exits,
@@ -5379,7 +5619,9 @@ impl Guest<'_> {
             fb_blits_skipped: self.fb_blits_skipped,
             halted: p.hlt.is_halted(),
             hlt_count: self.hlt_count_base.saturating_add(p.hlt.hlt_count()),
-            hlt_immediate_wakes: self.hlt_imm_base.saturating_add(p.hlt.hlt_immediate_wakes()),
+            hlt_immediate_wakes: self
+                .hlt_imm_base
+                .saturating_add(p.hlt.hlt_immediate_wakes()),
             yield_count: self.yield_count,
             yield_wait_us: self.yield_wait_ns / 1000,
             max_yield_gap_us: self.max_yield_gap_ns / 1000,
@@ -5417,12 +5659,15 @@ impl Guest<'_> {
             }
         }
         if !all {
-            sync_temp_disk_tracker(self.overlay_id, self.cfg.agent_mode, self.net_binding, &self.disk);
+            sync_temp_disk_tracker(
+                self.overlay_id,
+                self.cfg.agent_mode,
+                self.net_binding,
+                &self.disk,
+            );
         }
     }
 
-    /// Ends one start of the guest before the next one. The disk, the settings of the firmware and the place in
-    /// the network stay.
     fn reset(&mut self, b: &Boot, p: &Processor, source: WarmResetSource) {
         let exits = self.exits;
         let mut preserved_nvram_len = 0usize;
@@ -5443,7 +5688,9 @@ impl Guest<'_> {
             self.serial_out.drain(..keep);
         }
         self.hlt_count_base = self.hlt_count_base.saturating_add(p.hlt.hlt_count());
-        self.hlt_imm_base = self.hlt_imm_base.saturating_add(p.hlt.hlt_immediate_wakes());
+        self.hlt_imm_base = self
+            .hlt_imm_base
+            .saturating_add(p.hlt.hlt_immediate_wakes());
         let reset_ns = cpu::now_nanos();
         let (nr, nw) = self.disk.stats();
         kprintln!(
@@ -5462,7 +5709,12 @@ impl Guest<'_> {
         write_warm_reset_trace_into(&mut reset_line, self.warm_resets.count(), source.as_str());
         push_trace(&mut self.trace_log, reset_line);
         push_capped_trace_with(&mut self.nvme_trace, 64, |line| {
-            write_warm_reset_nvme_trace_into(line, exits, self.warm_resets.count(), source.as_str());
+            write_warm_reset_nvme_trace_into(
+                line,
+                exits,
+                self.warm_resets.count(),
+                source.as_str(),
+            );
         });
         {
             let mut st = UEFI_STATUS.lock();
@@ -5481,7 +5733,6 @@ impl Guest<'_> {
         self.agent_host.on_warm_reset(self.win_binding);
     }
 
-    /// Closes the windows of the guest and returns its last state as JSON.
     fn end(&mut self, b: &mut Boot, p: &Processor) -> String {
         // Final framebuffer blit before teardown if VBE was enabled.
         let end_ns = cpu::now_nanos();
@@ -5514,7 +5765,9 @@ impl Guest<'_> {
         let (nr_us, nw_us) = self.disk.io_timing_us();
         let elapsed_ms = end_ns.saturating_sub(self.start_ns) / 1_000_000;
         let total_hlt_count = self.hlt_count_base.saturating_add(p.hlt.hlt_count());
-        let total_hlt_imm = self.hlt_imm_base.saturating_add(p.hlt.hlt_immediate_wakes());
+        let total_hlt_imm = self
+            .hlt_imm_base
+            .saturating_add(p.hlt.hlt_immediate_wakes());
         let debug_tail = tail_string(&self.debug_out, 4096);
         let serial_tail = tail_string(&self.serial_out, 2048);
         self.report(b, p, end_ns, true);
@@ -5620,10 +5873,12 @@ impl Guest<'_> {
     }
 }
 
-/// The zone of the clock of the computer. Windows reads this clock as local time in its normal settings, and
-/// as UTC with the settings of a container (`windows_container::set_clock`).
 fn clock_zone(role: Role) -> Zone {
-    if role == Role::Desktop { crate::local_time::zone() } else { Zone::UTC }
+    if role == Role::Desktop {
+        crate::local_time::zone()
+    } else {
+        Zone::UTC
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5643,9 +5898,9 @@ fn uefi_io_read(
     match port {
         0x03F8..=0x03FF => uart.read_port(port) as u32,
         0x0402 => 0xE9, // QEMU/OVMF debugcon presence probe!
-        0x0071 => u32::from(
-            cmos.answer(crate::local_time::unix_now().map(|unix| RtcUtc::from_local(unix, clock_zone))),
-        ),
+        0x0071 => u32::from(cmos.answer(
+            crate::local_time::unix_now().map(|unix| RtcUtc::from_local(unix, clock_zone)),
+        )),
         0x0CF8 => pci.read_cf8(),
         0x0CFC..=0x0CFF => pci.read_cfc(port - 0x0CFC, width),
         p if p == VBE_DISPI_DATA_PORT => u32::from(vbe.read_data()),
@@ -5702,11 +5957,14 @@ fn uefi_io_write(
             let ecam_hit = pci
                 .pciexbar()
                 .is_some_and(|(eb, es)| new_fb < eb + es && new_fb + BOCHS_FB_SIZE > eb);
-            if !ecam_hit && new_fb != *bochs_fb_gpa && new_fb != 0 && new_fb.is_multiple_of(PAGE_2M) {
-                if remap_bochs_fb(npt, *bochs_fb_gpa, new_fb, fb_frames).is_ok() {
-                    *bochs_fb_gpa = new_fb;
-                    fb_remapped = true;
-                }
+            if !ecam_hit
+                && new_fb != *bochs_fb_gpa
+                && new_fb != 0
+                && new_fb.is_multiple_of(PAGE_2M)
+                && remap_bochs_fb(npt, *bochs_fb_gpa, new_fb, fb_frames).is_ok()
+            {
+                *bochs_fb_gpa = new_fb;
+                fb_remapped = true;
             }
         }
         p if p == VBE_DISPI_INDEX_PORT => vbe.write_index(val as u16),
@@ -5718,11 +5976,12 @@ fn uefi_io_write(
             fw_cfg.execute_dma(
                 val,
                 |gpa, dst| {
-                    let _ = npt_cell.borrow_mut().ensure_ram_range_mapped_with(
-                        gpa,
-                        dst.len(),
-                        || mem::alloc_sparse_guest_frame(vm_id),
-                    );
+                    let _ =
+                        npt_cell
+                            .borrow_mut()
+                            .ensure_ram_range_mapped_with(gpa, dst.len(), || {
+                                mem::alloc_sparse_guest_frame(vm_id)
+                            });
                     unsafe { guest_mem.read_bytes(gpa, dst) }
                 },
                 |gpa, src| write_guest(&mut npt_cell.borrow_mut(), guest_mem, vm_id, gpa, src),

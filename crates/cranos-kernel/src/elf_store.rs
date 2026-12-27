@@ -92,7 +92,9 @@ pub fn install_verified(
         write_elf_gate_mismatch_err_into(run.rax, want, &mut msg);
         return Err(msg);
     }
-    let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
+    let mut guard = REGISTRY
+        .lock()
+        .map_err(|_| String::from("registry lock poisoned"))?;
     let mods = ensure_loaded(&mut guard);
     let existing_idx = mods.iter().position(|m| m.name == name);
     if existing_idx.is_none() && mods.len() >= ELF_STORE_MAX_MODULES {
@@ -132,7 +134,7 @@ pub fn install_verified(
             elf: shared_elf,
         });
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(128 + name.len());
     write_elf_store_install_ok_json(name, elf.len(), run.rax, mods.len(), blob.len(), &mut out);
     Ok(out)
 }
@@ -141,7 +143,9 @@ pub fn install_verified(
 pub fn run_module(name: &str, a0: u64, a1: u64) -> Result<String, String> {
     let name = valid_elf_module_name(name).map_err(String::from)?;
     let elf = {
-        let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
+        let mut guard = REGISTRY
+            .lock()
+            .map_err(|_| String::from("registry lock poisoned"))?;
         let mods = ensure_loaded(&mut guard);
         mods.iter()
             .find(|m| m.name == name)
@@ -153,7 +157,7 @@ pub fn run_module(name: &str, a0: u64, a1: u64) -> Result<String, String> {
         write_prefixed_debug_err_into("ring-3 execution failed: ", &e, &mut msg);
         msg
     })?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(112 + name.len());
     write_elf_store_run_ok_json(name, run.rax, run.code_bytes, run.elapsed_ns, &mut out);
     Ok(out)
 }
@@ -161,7 +165,9 @@ pub fn run_module(name: &str, a0: u64, a1: u64) -> Result<String, String> {
 /// Removes a persisted Ring-3 ELF64 module and commits the updated `/esp/CRANOS.MOD`.
 pub fn remove_module(name: &str) -> Result<String, String> {
     let name = valid_elf_module_name(name).map_err(String::from)?;
-    let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
+    let mut guard = REGISTRY
+        .lock()
+        .map_err(|_| String::from("registry lock poisoned"))?;
     let mods = ensure_loaded(&mut guard);
     if !mods.iter().any(|m| m.name == name) {
         return Err(join3("module '", name, "' not found"));
@@ -183,7 +189,7 @@ pub fn remove_module(name: &str) -> Result<String, String> {
         msg
     })?;
     mods.retain(|m| m.name != name);
-    let mut out = String::new();
+    let mut out = String::with_capacity(96 + name.len());
     write_elf_store_remove_ok_json(name, mods.len(), &mut out);
     Ok(out)
 }

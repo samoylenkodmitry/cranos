@@ -50,9 +50,9 @@ struct WinAgentCommandQueue {
     recovery_desktop_req: Option<bool>,
     recovery_ui_rev: u64,
     launches: WindowsLaunchInbox,
-    /// The running guest opens the programs of `launches`. Without such a guest they wait for the next one.
+    // The running guest opens the programs of `launches`. Without such a guest they wait for the next one.
     serves: bool,
-    /// The programs of the person that did not open, with the reason.
+    // The programs of the person that did not open, with the reason.
     not_opened: Option<String>,
 }
 
@@ -131,12 +131,13 @@ pub fn pending_launch_revision() -> u64 {
 }
 
 pub fn pending_launches() -> Vec<(RunId, String)> {
-    QUEUE
-        .lock()
-        .launches
-        .pending()
-        .map(|(run, label)| (run, String::from(label)))
-        .collect()
+    let q = QUEUE.lock();
+    let iter = q.launches.pending();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for (run, label) in iter {
+        out.push((run, String::from(label)));
+    }
+    out
 }
 
 /// A person opened a program that did not start yet.
@@ -152,7 +153,9 @@ pub fn cancel_launch(run: RunId) -> bool {
 
 pub fn take_launch_failure_notice() -> Option<String> {
     let mut q = QUEUE.lock();
-    q.not_opened.take().or_else(|| q.launches.take_failure_notice())
+    q.not_opened
+        .take()
+        .or_else(|| q.launches.take_failure_notice())
 }
 
 /// No guest comes for the waiting programs. The desktop names the first one and the reason.
@@ -169,7 +172,10 @@ pub fn drop_waiting(why: &str) {
 pub fn has_work() -> bool {
     let (binding, waits) = {
         let q = QUEUE.lock();
-        (q.active_binding, q.launches.is_busy() || q.recovery_desktop_active)
+        (
+            q.active_binding,
+            q.launches.is_busy() || q.recovery_desktop_active,
+        )
     };
     waits || binding.is_some_and(live_window::has_v2_windows)
 }
@@ -280,7 +286,7 @@ pub fn clear_global_state() {
 /// [`WindowsEnvController`], and CranOS's shared `live_window` Wire ABI v2 table.
 pub struct WinAgentHost {
     enabled: bool,
-    /// The guest opens the programs that a person starts.
+    // The guest opens the programs that a person starts.
     serves: bool,
     binding: Option<Binding>,
     tcp: LocalTcpServer,
@@ -303,7 +309,7 @@ pub struct WinAgentHost {
     rx_scratch: Vec<u8>,
     tx_scratch: Vec<u8>,
     last_heartbeat_tx_ns: u64,
-    /// The look of the desktop that the agent has, or 0.
+    // The look of the desktop that the agent has, or 0.
     look: u64,
     frames_decoded: u64,
     events_sent: u64,
@@ -432,8 +438,16 @@ impl WinAgentHost {
 
     /// The time of the next work of [`Self::poll`] that no event brings.
     pub fn next_work_ns(&self) -> Option<u64> {
-        let heartbeat = self.is_ready().then(|| self.last_heartbeat_tx_ns.saturating_add(HEARTBEAT_INTERVAL_NS));
-        self.tcp.next_timer_ns().into_iter().chain(heartbeat).min().filter(|_| self.enabled)
+        let heartbeat = self.is_ready().then(|| {
+            self.last_heartbeat_tx_ns
+                .saturating_add(HEARTBEAT_INTERVAL_NS)
+        });
+        self.tcp
+            .next_timer_ns()
+            .into_iter()
+            .chain(heartbeat)
+            .min()
+            .filter(|_| self.enabled)
     }
 
     /// Returns `true` when multi-window agent currently owns keyboard/pointer input (so direct
@@ -505,12 +519,7 @@ impl WinAgentHost {
 
     /// Advances the Windows agent state machine: drains queued launches/recovery toggles,
     /// decodes inbound wire frames, bridges `live_window` v2 events, and polls TCP timers.
-    pub fn poll(
-        &mut self,
-        binding: Option<Binding>,
-        eth_bridge: &mut GuestEthBridge,
-        now_ns: u64,
-    ) {
+    pub fn poll(&mut self, binding: Option<Binding>, eth_bridge: &mut GuestEthBridge, now_ns: u64) {
         if !self.enabled {
             return;
         }
@@ -582,7 +591,8 @@ impl WinAgentHost {
         //    complete buffered frames on subsequent polls even when no new TCP bytes arrived
         //    (preventing >32-frame coalesced bursts from stalling in the decoder buffer).
         if self.tcp.has_rx_bytes() {
-            self.tcp.take_rx_bytes_into(256 * 1024, &mut self.rx_scratch);
+            self.tcp
+                .take_rx_bytes_into(256 * 1024, &mut self.rx_scratch);
             if let Err(err) = self.decoder.push_bytes(&self.rx_scratch) {
                 kprintln!("[win-agent] stream error on push ({err:?}) — resetting TCP");
                 self.rx_scratch.clear();
@@ -872,8 +882,7 @@ impl WinAgentHost {
                         live_windows,
                         completed_receipts,
                         |proofs, receipts| {
-                            self.ctrl
-                                .on_agent_reconnected(sgen, agen, proofs, receipts)
+                            self.ctrl.on_agent_reconnected(sgen, agen, proofs, receipts)
                         },
                     );
                     if let Some(b) = binding {
@@ -986,7 +995,8 @@ impl WinAgentHost {
                             host_id,
                             host_token,
                         });
-                        let reply = encode_win_mapped_frame(meta.local_win_id, host_id.0, host_token, 0);
+                        let reply =
+                            encode_win_mapped_frame(meta.local_win_id, host_id.0, host_token, 0);
                         let _ = self.tcp.send_urgent(&reply, now_ns);
                         kprintln!(
                             "[win-agent] mapped local={} host={} launch={} kind={} modal={} title='{}'",

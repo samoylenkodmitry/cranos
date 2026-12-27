@@ -271,7 +271,12 @@ impl NativeVulkanDevice {
             .map_err(|r| format_debug_err("VRAM sub-allocator free failed: ", &r))
     }
 
-    pub fn upload_memory(&self, mem: VkDeviceMemory, offset: u64, bytes: &[u8]) -> Result<(), String> {
+    pub fn upload_memory(
+        &self,
+        mem: VkDeviceMemory,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), String> {
         let alloc = self
             .state
             .memories
@@ -306,6 +311,7 @@ impl NativeVulkanDevice {
         nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(alloc.gpu_va + offset, out))
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn create_graphics_pipeline(
         &mut self,
         vs_hdr: &[u32; 32],
@@ -481,7 +487,8 @@ impl NativeVulkanDevice {
         }
         let prog_mem = self.alloc_vram((kernel.code.len() + 255) as u64, 256)?;
         let prog_va = self.state.memories.get(&prog_mem).unwrap().gpu_va;
-        if let Err(e) = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(prog_va, kernel.code)) {
+        if let Err(e) = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(prog_va, kernel.code))
+        {
             let _ = self.free_vram(prog_mem);
             return Err(e);
         }
@@ -619,7 +626,9 @@ impl NativeVulkanDevice {
                     skipped_busy: true,
                     present_seq: partial.present_seq,
                 }),
-                Err((r, _)) => Err(last_err.unwrap_or_else(|| format_debug_err("present failed: ", &r))),
+                Err((r, _)) => {
+                    Err(last_err.unwrap_or_else(|| format_debug_err("present failed: ", &r)))
+                }
             }
         })();
         calls.clear();
@@ -768,198 +777,188 @@ impl NativeVulkanDevice {
         let mut exec_err: Option<String> = None;
         for &cmd in &cb.cmds {
             let step_res: Result<(), String> = (|| -> Result<(), String> {
-            match cmd {
-                RecordedCmd::BeginRenderPass {
-                    color_image,
-                    load_op,
-                    clear_rgba,
-                    width,
-                    height,
-                    depth_image,
-                    clear_depth,
-                } => {
-                    let (img_va, img) = self
-                        .state
-                        .image_gpu_va(color_image)
-                        .ok_or_else(|| String::from("unbound color VkImage"))?;
-                    let has_depth = depth_image.is_some();
-                    emit_init_3d_context(&mut pb);
-                    GraphicsPipelineState {
+                match cmd {
+                    RecordedCmd::BeginRenderPass {
+                        color_image,
+                        load_op,
+                        clear_rgba,
                         width,
                         height,
-                        alpha_blend: false,
-                        depth_test: has_depth,
-                        depth_write: has_depth,
-                        msaa_mode: 0,
-                    }
-                    .emit_pushbuffer(&mut pb);
-                    emit_bind_color_target_pitch(&mut pb, img_va, width, height, img.pitch_bytes);
-                    if let Some(d_img) = depth_image {
-                        let (d_va, _) = self
+                        depth_image,
+                        clear_depth,
+                    } => {
+                        let (img_va, img) = self
                             .state
-                            .image_gpu_va(d_img)
-                            .ok_or_else(|| String::from("unbound depth VkImage"))?;
-                        emit_bind_depth_target(&mut pb, d_va, width, height, 4, ZT_FORMAT_ZF32);
-                        emit_depth_func(&mut pb, 0x0203); // GL_LEQUAL
-                        if let Some(z) = clear_depth {
-                            emit_clear_depth_stencil(&mut pb, Some(z), None);
+                            .image_gpu_va(color_image)
+                            .ok_or_else(|| String::from("unbound color VkImage"))?;
+                        let has_depth = depth_image.is_some();
+                        emit_init_3d_context(&mut pb);
+                        GraphicsPipelineState {
+                            width,
+                            height,
+                            alpha_blend: false,
+                            depth_test: has_depth,
+                            depth_write: has_depth,
+                            msaa_mode: 0,
                         }
+                        .emit_pushbuffer(&mut pb);
+                        emit_bind_color_target_pitch(
+                            &mut pb,
+                            img_va,
+                            width,
+                            height,
+                            img.pitch_bytes,
+                        );
+                        if let Some(d_img) = depth_image {
+                            let (d_va, _) = self
+                                .state
+                                .image_gpu_va(d_img)
+                                .ok_or_else(|| String::from("unbound depth VkImage"))?;
+                            emit_bind_depth_target(&mut pb, d_va, width, height, 4, ZT_FORMAT_ZF32);
+                            emit_depth_func(&mut pb, 0x0203); // GL_LEQUAL
+                            if let Some(z) = clear_depth {
+                                emit_clear_depth_stencil(&mut pb, Some(z), None);
+                            }
+                        }
+                        if load_op == VkAttachmentLoadOp::Clear {
+                            emit_clear_color(&mut pb, clear_rgba);
+                        }
+                        render_passes += 1;
                     }
-                    if load_op == VkAttachmentLoadOp::Clear {
-                        emit_clear_color(&mut pb, clear_rgba);
+                    RecordedCmd::EndRenderPass => {
+                        flush_pb(&mut pb, "cranos_vk_render_pass")?;
                     }
-                    render_passes += 1;
-                }
-                RecordedCmd::EndRenderPass => {
-                    flush_pb(&mut pb, "cranos_vk_render_pass")?;
-                }
-                RecordedCmd::BindPipeline {
-                    bind_point,
-                    pipeline,
-                } => {
-                    let pipe = *self
-                        .pipelines
-                        .get(pipeline.0)
-                        .ok_or_else(|| String::from("invalid VkPipeline"))?;
-                    match (bind_point, pipe) {
-                        (
-                            VkPipelineBindPoint::Graphics,
-                            NativePipeline::Graphics {
-                                vs_va,
-                                vs_gprs,
-                                fs_va,
-                                fs_gprs,
-                                alpha_blend,
-                                ..
-                            },
-                        ) => {
-                            if alpha_blend {
-                                crate::nvgpu_3d::emit_blend_state(
+                    RecordedCmd::BindPipeline {
+                        bind_point,
+                        pipeline,
+                    } => {
+                        let pipe = *self
+                            .pipelines
+                            .get(pipeline.0)
+                            .ok_or_else(|| String::from("invalid VkPipeline"))?;
+                        match (bind_point, pipe) {
+                            (
+                                VkPipelineBindPoint::Graphics,
+                                NativePipeline::Graphics {
+                                    vs_va,
+                                    vs_gprs,
+                                    fs_va,
+                                    fs_gprs,
+                                    alpha_blend,
+                                    ..
+                                },
+                            ) => {
+                                if alpha_blend {
+                                    crate::nvgpu_3d::emit_blend_state(
+                                        &mut pb,
+                                        Some(crate::nvgpu_3d::BlendState {
+                                            color_op: 0x8006,
+                                            color_src: 0x0302,
+                                            color_dst: 0x0303,
+                                            alpha_op: 0x8006,
+                                            alpha_src: 0x0001,
+                                            alpha_dst: 0x0303,
+                                        }),
+                                    );
+                                }
+                                emit_invalidate_shaders(&mut pb);
+                                emit_bind_shader_stage(
                                     &mut pb,
-                                    Some(crate::nvgpu_3d::BlendState {
-                                        color_op: 0x8006,
-                                        color_src: 0x0302,
-                                        color_dst: 0x0303,
-                                        alpha_op: 0x8006,
-                                        alpha_src: 0x0001,
-                                        alpha_dst: 0x0303,
-                                    }),
+                                    SHADER_TYPE_VERTEX,
+                                    BIND_GROUP_VERTEX,
+                                    vs_va,
+                                    vs_gprs,
+                                );
+                                emit_bind_shader_stage(
+                                    &mut pb,
+                                    SHADER_TYPE_PIXEL,
+                                    BIND_GROUP_PIXEL,
+                                    fs_va,
+                                    fs_gprs,
                                 );
                             }
-                            emit_invalidate_shaders(&mut pb);
-                            emit_bind_shader_stage(
-                                &mut pb,
-                                SHADER_TYPE_VERTEX,
-                                BIND_GROUP_VERTEX,
-                                vs_va,
-                                vs_gprs,
-                            );
-                            emit_bind_shader_stage(
-                                &mut pb,
-                                SHADER_TYPE_PIXEL,
-                                BIND_GROUP_PIXEL,
-                                fs_va,
-                                fs_gprs,
-                            );
+                            (VkPipelineBindPoint::Compute, p @ NativePipeline::Compute { .. }) => {
+                                active_compute = Some(p);
+                            }
+                            _ => return Err(String::from("pipeline bind point mismatch")),
                         }
-                        (VkPipelineBindPoint::Compute, p @ NativePipeline::Compute { .. }) => {
-                            active_compute = Some(p);
-                        }
-                        _ => return Err(String::from("pipeline bind point mismatch")),
                     }
-                }
-                RecordedCmd::SetViewport {
-                    x,
-                    y,
-                    width,
-                    height,
-                } => {
-                    emit_viewport(&mut pb, x, y, width, height, 0.0, 1.0);
-                }
-                RecordedCmd::SetScissor {
-                    x,
-                    y,
-                    width,
-                    height,
-                } => {
-                    emit_scissor(&mut pb, x, y, width, height);
-                }
-                RecordedCmd::BindVertexBuffer {
-                    binding,
-                    buffer,
-                    offset,
-                    stride,
-                } => {
-                    let (va, len) = self
-                        .state
-                        .buffer_gpu_va(buffer)
-                        .ok_or_else(|| String::from("unbound vertex VkBuffer"))?;
-                    emit_bind_vertex_stream(
-                        &mut pb,
+                    RecordedCmd::SetViewport {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        emit_viewport(&mut pb, x, y, width, height, 0.0, 1.0);
+                    }
+                    RecordedCmd::SetScissor {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        emit_scissor(&mut pb, x, y, width, height);
+                    }
+                    RecordedCmd::BindVertexBuffer {
                         binding,
-                        va + offset,
-                        len.saturating_sub(offset) as u32,
+                        buffer,
+                        offset,
                         stride,
-                    );
-                    emit_vertex_attr(
-                        &mut pb,
-                        0,
-                        encode_vertex_attr(binding, 0, ATTR_FMT_R32_G32, ATTR_NUM_FLOAT),
-                    );
-                    emit_vertex_attr(
-                        &mut pb,
-                        1,
-                        encode_vertex_attr(binding, 8, ATTR_FMT_R32_G32_B32_A32, ATTR_NUM_FLOAT),
-                    );
-                }
-                RecordedCmd::BindIndexBuffer {
-                    buffer,
-                    offset,
-                    is_u32,
-                } => {
-                    let (va, len) = self
-                        .state
-                        .buffer_gpu_va(buffer)
-                        .ok_or_else(|| String::from("unbound index VkBuffer"))?;
-                    emit_bind_index_buffer(
-                        &mut pb,
-                        va + offset,
-                        len.saturating_sub(offset) as u32,
+                    } => {
+                        let (va, len) = self
+                            .state
+                            .buffer_gpu_va(buffer)
+                            .ok_or_else(|| String::from("unbound vertex VkBuffer"))?;
+                        emit_bind_vertex_stream(
+                            &mut pb,
+                            binding,
+                            va + offset,
+                            len.saturating_sub(offset) as u32,
+                            stride,
+                        );
+                        emit_vertex_attr(
+                            &mut pb,
+                            0,
+                            encode_vertex_attr(binding, 0, ATTR_FMT_R32_G32, ATTR_NUM_FLOAT),
+                        );
+                        emit_vertex_attr(
+                            &mut pb,
+                            1,
+                            encode_vertex_attr(
+                                binding,
+                                8,
+                                ATTR_FMT_R32_G32_B32_A32,
+                                ATTR_NUM_FLOAT,
+                            ),
+                        );
+                    }
+                    RecordedCmd::BindIndexBuffer {
+                        buffer,
+                        offset,
                         is_u32,
-                    );
-                }
-                RecordedCmd::BindUniformBuffer {
-                    pixel_stage,
-                    slot,
-                    buffer,
-                    offset,
-                    size,
-                } => {
-                    let (va, _) = self
-                        .state
-                        .buffer_gpu_va(buffer)
-                        .ok_or_else(|| String::from("unbound uniform VkBuffer"))?;
-                    let group = if pixel_stage {
-                        BIND_GROUP_PIXEL
-                    } else {
-                        BIND_GROUP_VERTEX
-                    };
-                    emit_bind_cbuf(&mut pb, group, slot, va + offset, size);
-                }
-                RecordedCmd::BindDescriptorSet {
-                    pixel_stage,
-                    descriptor_set,
-                } => {
-                    let ds = *self
-                        .state
-                        .descriptor_sets
-                        .get(&descriptor_set)
-                        .ok_or_else(|| String::from("invalid VkDescriptorSet"))?;
-                    if let Some((slot, buf, offset, size)) = ds.uniform_buffer {
+                    } => {
+                        let (va, len) = self
+                            .state
+                            .buffer_gpu_va(buffer)
+                            .ok_or_else(|| String::from("unbound index VkBuffer"))?;
+                        emit_bind_index_buffer(
+                            &mut pb,
+                            va + offset,
+                            len.saturating_sub(offset) as u32,
+                            is_u32,
+                        );
+                    }
+                    RecordedCmd::BindUniformBuffer {
+                        pixel_stage,
+                        slot,
+                        buffer,
+                        offset,
+                        size,
+                    } => {
                         let (va, _) = self
                             .state
-                            .buffer_gpu_va(buf)
-                            .ok_or_else(|| String::from("unbound descriptor UBO"))?;
+                            .buffer_gpu_va(buffer)
+                            .ok_or_else(|| String::from("unbound uniform VkBuffer"))?;
                         let group = if pixel_stage {
                             BIND_GROUP_PIXEL
                         } else {
@@ -967,147 +966,181 @@ impl NativeVulkanDevice {
                         };
                         emit_bind_cbuf(&mut pb, group, slot, va + offset, size);
                     }
-                    if let Some((img_h, samp_h)) = ds.sampled_image {
-                        let (img_va, img) = self
+                    RecordedCmd::BindDescriptorSet {
+                        pixel_stage,
+                        descriptor_set,
+                    } => {
+                        let ds = *self
                             .state
-                            .image_gpu_va(img_h)
-                            .ok_or_else(|| String::from("unbound descriptor VkImage"))?;
-                        let samp = *self
-                            .state
-                            .samplers
-                            .get(&samp_h)
-                            .ok_or_else(|| String::from("invalid VkSampler"))?;
-                        let bgra = matches!(img.format, VkFormat::B8G8R8A8Unorm | VkFormat::B8G8R8A8Srgb);
-                        let tic = TicDesc::pitch_2d_rgba8(img_va, img.width, img.height, img.pitch_bytes, bgra);
-                        let addr = if samp.clamp_to_edge {
-                            SamplerAddress::ClampToEdge
-                        } else {
-                            SamplerAddress::Wrap
-                        };
-                        let filt = if samp.linear_filter {
-                            SamplerFilter::Linear
-                        } else {
-                            SamplerFilter::Nearest
-                        };
-                        let tsc = TscDesc::new(addr, addr, filt, filt, false);
-                        let pool_mem = self.alloc_vram(512, 256)?;
-                        transient_vram.push(pool_mem);
-                        let pool_va = self.state.memories.get(&pool_mem).unwrap().gpu_va;
-                        let mut pool_bytes = [0u8; 512];
-                        pool_bytes[0..32].copy_from_slice(&tic.to_bytes());
-                        pool_bytes[256..288].copy_from_slice(&tsc.to_bytes());
-                        self.upload_memory(pool_mem, 0, &pool_bytes)?;
-                        emit_bind_tex_pools(&mut pb, pool_va, 1, pool_va + 256, 1);
+                            .descriptor_sets
+                            .get(&descriptor_set)
+                            .ok_or_else(|| String::from("invalid VkDescriptorSet"))?;
+                        if let Some((slot, buf, offset, size)) = ds.uniform_buffer {
+                            let (va, _) = self
+                                .state
+                                .buffer_gpu_va(buf)
+                                .ok_or_else(|| String::from("unbound descriptor UBO"))?;
+                            let group = if pixel_stage {
+                                BIND_GROUP_PIXEL
+                            } else {
+                                BIND_GROUP_VERTEX
+                            };
+                            emit_bind_cbuf(&mut pb, group, slot, va + offset, size);
+                        }
+                        if let Some((img_h, samp_h)) = ds.sampled_image {
+                            let (img_va, img) = self
+                                .state
+                                .image_gpu_va(img_h)
+                                .ok_or_else(|| String::from("unbound descriptor VkImage"))?;
+                            let samp = *self
+                                .state
+                                .samplers
+                                .get(&samp_h)
+                                .ok_or_else(|| String::from("invalid VkSampler"))?;
+                            let bgra = matches!(
+                                img.format,
+                                VkFormat::B8G8R8A8Unorm | VkFormat::B8G8R8A8Srgb
+                            );
+                            let tic = TicDesc::pitch_2d_rgba8(
+                                img_va,
+                                img.width,
+                                img.height,
+                                img.pitch_bytes,
+                                bgra,
+                            );
+                            let addr = if samp.clamp_to_edge {
+                                SamplerAddress::ClampToEdge
+                            } else {
+                                SamplerAddress::Wrap
+                            };
+                            let filt = if samp.linear_filter {
+                                SamplerFilter::Linear
+                            } else {
+                                SamplerFilter::Nearest
+                            };
+                            let tsc = TscDesc::new(addr, addr, filt, filt, false);
+                            let pool_mem = self.alloc_vram(512, 256)?;
+                            transient_vram.push(pool_mem);
+                            let pool_va = self.state.memories.get(&pool_mem).unwrap().gpu_va;
+                            let mut pool_bytes = [0u8; 512];
+                            pool_bytes[0..32].copy_from_slice(&tic.to_bytes());
+                            pool_bytes[256..288].copy_from_slice(&tsc.to_bytes());
+                            self.upload_memory(pool_mem, 0, &pool_bytes)?;
+                            emit_bind_tex_pools(&mut pb, pool_va, 1, pool_va + 256, 1);
+                        }
                     }
-                }
-                RecordedCmd::Draw {
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    first_instance,
-                } => {
-                    emit_draw_arrays_instanced(
-                        &mut pb,
-                        BEGIN_OP_TRIANGLES,
-                        first_vertex,
+                    RecordedCmd::Draw {
                         vertex_count,
-                        first_instance,
                         instance_count,
-                    );
-                }
-                RecordedCmd::DrawIndexed {
-                    index_count,
-                    instance_count,
-                    first_index,
-                    vertex_offset,
-                    first_instance,
-                } => {
-                    emit_draw_indexed_instanced(
-                        &mut pb,
-                        BEGIN_OP_TRIANGLES,
-                        first_index,
+                        first_vertex,
+                        first_instance,
+                    } => {
+                        emit_draw_arrays_instanced(
+                            &mut pb,
+                            BEGIN_OP_TRIANGLES,
+                            first_vertex,
+                            vertex_count,
+                            first_instance,
+                            instance_count,
+                        );
+                    }
+                    RecordedCmd::DrawIndexed {
                         index_count,
+                        instance_count,
+                        first_index,
                         vertex_offset,
                         first_instance,
-                        instance_count,
-                    );
-                }
-                RecordedCmd::Dispatch { group_x, .. } => {
-                    flush_pb(&mut pb, "cranos_vk_pre_compute")?;
-                    let Some(NativePipeline::Compute {
-                        prog_va,
-                        kernel,
-                        param_bytes,
-                        param_len,
-                        block_x,
-                        ..
-                    }) = active_compute
-                    else {
-                        return Err(String::from("no compute pipeline bound"));
-                    };
-                    nvgpu_exec::with_compute(|st| {
-                        st.launch_single_sync(
-                            kernel,
+                    } => {
+                        emit_draw_indexed_instanced(
+                            &mut pb,
+                            BEGIN_OP_TRIANGLES,
+                            first_index,
+                            index_count,
+                            vertex_offset,
+                            first_instance,
+                            instance_count,
+                        );
+                    }
+                    RecordedCmd::Dispatch { group_x, .. } => {
+                        flush_pb(&mut pb, "cranos_vk_pre_compute")?;
+                        let Some(NativePipeline::Compute {
                             prog_va,
-                            group_x.max(1),
-                            block_x.max(1),
-                            &param_bytes[..param_len],
-                        )?;
-                        st.fb_flush();
-                        Ok(())
-                    })?;
-                    dispatches += 1;
+                            kernel,
+                            param_bytes,
+                            param_len,
+                            block_x,
+                            ..
+                        }) = active_compute
+                        else {
+                            return Err(String::from("no compute pipeline bound"));
+                        };
+                        nvgpu_exec::with_compute(|st| {
+                            st.launch_single_sync(
+                                kernel,
+                                prog_va,
+                                group_x.max(1),
+                                block_x.max(1),
+                                &param_bytes[..param_len],
+                            )?;
+                            st.fb_flush();
+                            Ok(())
+                        })?;
+                        dispatches += 1;
+                    }
+                    RecordedCmd::CopyBuffer {
+                        src,
+                        src_offset,
+                        dst,
+                        dst_offset,
+                        size,
+                    } => {
+                        flush_pb(&mut pb, "cranos_vk_pre_copy")?;
+                        let (src_va, _) = self
+                            .state
+                            .buffer_gpu_va(src)
+                            .ok_or_else(|| String::from("unbound src VkBuffer"))?;
+                        let (dst_va, _) = self
+                            .state
+                            .buffer_gpu_va(dst)
+                            .ok_or_else(|| String::from("unbound dst VkBuffer"))?;
+                        nvgpu_exec::with_compute(|st| {
+                            st.dma_copy_sync(
+                                dst_va + dst_offset,
+                                src_va + src_offset,
+                                size as usize,
+                            )?;
+                            st.fb_flush();
+                            Ok(())
+                        })?;
+                        dma_copies += 1;
+                    }
+                    RecordedCmd::CopyImageToBuffer {
+                        src_image,
+                        dst_buffer,
+                        dst_offset,
+                    } => {
+                        flush_pb(&mut pb, "cranos_vk_pre_img_copy")?;
+                        let (src_va, img) = self
+                            .state
+                            .image_gpu_va(src_image)
+                            .ok_or_else(|| String::from("unbound src VkImage"))?;
+                        let (dst_va, _) = self
+                            .state
+                            .buffer_gpu_va(dst_buffer)
+                            .ok_or_else(|| String::from("unbound dst VkBuffer"))?;
+                        let bytes = (img.pitch_bytes as usize).saturating_mul(img.height as usize);
+                        nvgpu_exec::with_compute(|st| {
+                            st.dma_copy_sync(dst_va + dst_offset, src_va, bytes)?;
+                            st.fb_flush();
+                            Ok(())
+                        })?;
+                        dma_copies += 1;
+                    }
+                    RecordedCmd::PipelineBarrier { .. } => {
+                        flush_pb(&mut pb, "cranos_vk_barrier")?;
+                    }
                 }
-                RecordedCmd::CopyBuffer {
-                    src,
-                    src_offset,
-                    dst,
-                    dst_offset,
-                    size,
-                } => {
-                    flush_pb(&mut pb, "cranos_vk_pre_copy")?;
-                    let (src_va, _) = self
-                        .state
-                        .buffer_gpu_va(src)
-                        .ok_or_else(|| String::from("unbound src VkBuffer"))?;
-                    let (dst_va, _) = self
-                        .state
-                        .buffer_gpu_va(dst)
-                        .ok_or_else(|| String::from("unbound dst VkBuffer"))?;
-                    nvgpu_exec::with_compute(|st| {
-                        st.dma_copy_sync(dst_va + dst_offset, src_va + src_offset, size as usize)?;
-                        st.fb_flush();
-                        Ok(())
-                    })?;
-                    dma_copies += 1;
-                }
-                RecordedCmd::CopyImageToBuffer {
-                    src_image,
-                    dst_buffer,
-                    dst_offset,
-                } => {
-                    flush_pb(&mut pb, "cranos_vk_pre_img_copy")?;
-                    let (src_va, img) = self
-                        .state
-                        .image_gpu_va(src_image)
-                        .ok_or_else(|| String::from("unbound src VkImage"))?;
-                    let (dst_va, _) = self
-                        .state
-                        .buffer_gpu_va(dst_buffer)
-                        .ok_or_else(|| String::from("unbound dst VkBuffer"))?;
-                    let bytes = (img.pitch_bytes as usize).saturating_mul(img.height as usize);
-                    nvgpu_exec::with_compute(|st| {
-                        st.dma_copy_sync(dst_va + dst_offset, src_va, bytes)?;
-                        st.fb_flush();
-                        Ok(())
-                    })?;
-                    dma_copies += 1;
-                }
-                RecordedCmd::PipelineBarrier { .. } => {
-                    flush_pb(&mut pb, "cranos_vk_barrier")?;
-                }
-            }
-            Ok(())
+                Ok(())
             })();
             if let Err(e) = step_res {
                 exec_err = Some(e);
@@ -1430,7 +1463,12 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
 
     let mut rt_readback = vec![0u8; rt_bytes as usize];
     dev.download_memory(rt_mem, 0, &mut rt_readback)?;
-    let corner_px = [rt_readback[0], rt_readback[1], rt_readback[2], rt_readback[3]];
+    let corner_px = [
+        rt_readback[0],
+        rt_readback[1],
+        rt_readback[2],
+        rt_readback[3],
+    ];
     let center_off = ((H / 2) * W + (W / 2)) as usize * 4;
     let center_px = [
         rt_readback[center_off],
@@ -1453,7 +1491,8 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     comp_params[16..20].copy_from_slice(&W.to_le_bytes());
     comp_params[20..24].copy_from_slice(&42u32.to_le_bytes());
     comp_params[24..28].copy_from_slice(&u32::from(is_bgrx).to_le_bytes());
-    let comp_pipe = dev.create_compute_pipeline(&nvgpu_ui_kernels::K_UI_AURORA_1080P, &comp_params, 256)?;
+    let comp_pipe =
+        dev.create_compute_pipeline(&nvgpu_ui_kernels::K_UI_AURORA_1080P, &comp_params, 256)?;
 
     let mut cb_comp = CommandBuffer::new();
     cb_comp.begin();
@@ -1562,8 +1601,14 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
             height: 56,
         }]),
     );
-    let comp_passes =
-        dev.composite_swapchain_to_vram(swapchain, sc_idx0, comp_dst_va, W, comp_bind, &comp_slots)?;
+    let comp_passes = dev.composite_swapchain_to_vram(
+        swapchain,
+        sc_idx0,
+        comp_dst_va,
+        W,
+        comp_bind,
+        &comp_slots,
+    )?;
     dev.download_memory(comp_dst_mem, 0, &mut comp_readback)?;
     let _ = dev.free_vram(comp_dst_mem);
     let below_off = (200 * W + (W / 2)) as usize * 4;
@@ -1576,7 +1621,8 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     let (right_sc, right_pairs) = dev.create_swapchain_vram(64, 64, VkFormat::R8G8B8A8Unorm, 2)?;
     let mut stereo = dev.create_stereo_swapchain(left_sc, right_sc)?;
     let eye_pair = dev.acquire_stereo_pair(&mut stereo)?;
-    let stereo_frame = dev.submit_stereo_pair(&mut stereo, eye_pair.left_index, eye_pair.right_index)?;
+    let stereo_frame =
+        dev.submit_stereo_pair(&mut stereo, eye_pair.left_index, eye_pair.right_index)?;
     let stereo_ok = stereo_frame.seq == 1
         && stereo_frame.left_va != stereo_frame.right_va
         && stereo_frame.pitch_bytes == 64 * 4;
@@ -1645,7 +1691,9 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     LAST_VENUS_US.store(venus_us, Ordering::Relaxed);
     let venus_replies = decode_venus_replies(&venus_reply_bytes).map_err(String::from)?;
     let venus_all_success = venus_replies.len() == venus_cmds
-        && venus_replies.iter().all(|&(_, res, _)| res == VkResult::Success.as_i32());
+        && venus_replies
+            .iter()
+            .all(|&(_, res, _)| res == VkResult::Success.as_i32());
 
     let sem_val = dev.state.semaphore_value(timeline).unwrap_or(0);
     let fence_sig = dev.state.fences.get(&fence).is_some_and(|f| f.signaled);
@@ -1682,11 +1730,7 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         && vram_reclaimed
         && sem_val == 3
         && fence_sig;
-    let dma_mbs = if dma_1mib_us > 0 {
-        1_000_000u64 / dma_1mib_us
-    } else {
-        0
-    };
+    let dma_mbs = 1_000_000u64.checked_div(dma_1mib_us).unwrap_or(0);
     let head_vline = nvgpu_ui::raster_head_pos().map_or(0, |p| p.vline);
 
     let mut out = String::with_capacity(768);

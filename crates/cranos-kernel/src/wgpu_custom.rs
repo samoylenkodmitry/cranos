@@ -57,6 +57,8 @@ use crate::nvgpu_3d::{
     TicDesc, TscDesc,
 };
 use crate::nvgpu_3d_shaders;
+use crate::nvgpu_exec;
+use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
     quote_to_single_quote_cow, resolve_stage_entry_key, write_nak_sm_mismatch_err_into,
 };
@@ -66,23 +68,21 @@ use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     ByteBufferPool, WgpuExtProbeJsonView, WgpuProbeJsonView, WgslHttpResponseView,
     copy_strided_rows, format_debug_err, format_display_err, strip_row_padding,
-    write_nak_compile_script_into, write_slm_alloc_err_into,
-    write_wgpu_ext_probe_json_into, write_wgpu_probe_json_into, write_wgsl_http_response_into,
+    write_nak_compile_script_into, write_slm_alloc_err_into, write_wgpu_ext_probe_json_into,
+    write_wgpu_probe_json_into, write_wgsl_http_response_into,
 };
-use cranos_runtime::vr_livewin_gpucomp_hotpath::{
-    WgpuCustomStatusSnapshot, push_pte_kv_into, push_pte_tslot_into,
-    write_nvidia_adapter_name_into, write_nvidia_driver_info_into, write_pci_bus_id_into,
-    write_shader_stage_tag_into, write_virtio_adapter_name_into,
-    write_wgpu_custom_status_json_into,
-};
-use crate::nvgpu_exec;
-use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::shader_handles::{
     CrnpHeader, OpaqueShaderHandle, ResolveStageError, ShaderHandleAttribution,
     ShaderHandleRegistry, ShaderRegistryError, ShaderSourceKind, StageLookupResult, SurfaceId,
     SurfaceScope, TrustedShaderOrigin, UnifiedShaderKey, wgsl_source_hash,
 };
 pub use cranos_runtime::shader_handles::{ShaderPackId, ShaderPackScope};
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    WgpuCustomStatusSnapshot, push_pte_kv_into, push_pte_tslot_into,
+    write_nvidia_adapter_name_into, write_nvidia_driver_info_into, write_pci_bus_id_into,
+    write_shader_stage_tag_into, write_virtio_adapter_name_into,
+    write_wgpu_custom_status_json_into,
+};
 use cranos_runtime::wgpu_batch::{
     CbufBindingCache, DynOffsets, PassBatchScratch, RenderPassStateTracker, SSBO_SNAP_BYTES,
     TEX_POOL_BYTES, encode_spirv_words_le, resolve_buffer_binding,
@@ -161,7 +161,8 @@ static EXPECTED_COMPILER_ID: AtomicU64 = AtomicU64::new(PINNED_COMPILER_ID);
 static TRUSTED_PASSTHROUGH_NONCE: AtomicU64 = AtomicU64::new(0);
 static NEXT_PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROBE_SURFACE: AtomicU64 = AtomicU64::new(1);
-static SHADER_REGISTRY: Mutex<Option<ShaderHandleRegistry<Option<UploadedStage>>>> = Mutex::new(None);
+static SHADER_REGISTRY: Mutex<Option<ShaderHandleRegistry<Option<UploadedStage>>>> =
+    Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassthroughCapability {
@@ -216,8 +217,7 @@ fn with_shader_registry<R>(
     let mut guard = SHADER_REGISTRY
         .lock()
         .map_err(|_| "shader pack registry lock poisoned")?;
-    let reg = guard
-        .get_or_insert_with(|| ShaderHandleRegistry::new(active_sm, PINNED_COMPILER_ID));
+    let reg = guard.get_or_insert_with(|| ShaderHandleRegistry::new(active_sm, PINNED_COMPILER_ID));
     let stale_sm = reg.set_active_sm(active_sm);
     let out = f(reg);
     EXPECTED_COMPILER_ID.store(reg.expected_compiler_id(), Ordering::Release);
@@ -269,7 +269,9 @@ fn registry_err_msg(err: ShaderRegistryError) -> &'static str {
         }
         ShaderRegistryError::StageNotFound => "shader stage not found in verified CRNP packs",
         ShaderRegistryError::InvalidOrRevokedHandle => "invalid or revoked shader handle",
-        ShaderRegistryError::CrossSurfaceAccessDenied { .. } => "cross-surface shader access denied",
+        ShaderRegistryError::CrossSurfaceAccessDenied { .. } => {
+            "cross-surface shader access denied"
+        }
     }
 }
 
@@ -333,8 +335,9 @@ pub fn register_shader_pack_for_surface(
             SurfaceScope::Surface(sid)
         }
     };
-    let (id, entries, reclaimed) = with_shader_registry(|reg| reg.register_pack(scope, owner, bytes))?
-        .map_err(registry_err_msg)?;
+    let (id, entries, reclaimed) =
+        with_shader_registry(|reg| reg.register_pack(scope, owner, bytes))?
+            .map_err(registry_err_msg)?;
     reclaim_uploaded_stages(reclaimed);
     Ok((id, entries))
 }
@@ -382,8 +385,8 @@ pub fn revoke_surface_shaders(surface_id: u64) -> usize {
 /// Replaces the `Base` scope `CRNP` shader archive, populating `EXPECTED_COMPILER_ID` from
 /// pinned v2 metadata and rejecting mismatched packs fail-closed once pinned.
 pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
-    let (entries, reclaimed) = with_shader_registry(|reg| reg.load_base_pack(bytes))?
-        .map_err(registry_err_msg)?;
+    let (entries, reclaimed) =
+        with_shader_registry(|reg| reg.load_base_pack(bytes))?.map_err(registry_err_msg)?;
     reclaim_uploaded_stages(reclaimed);
     Ok(entries)
 }
@@ -463,17 +466,13 @@ fn run_nak_builder_guest(
 }
 
 fn bind_crnv_session_stage(
-    owner: SurfaceId,
-    wgsl_hash: u64,
+    validated: &cranos_runtime::wgsl_pipeline::ValidatedWgslRequest<'_>,
     naga_hash: Option<u64>,
-    stage: ShaderStage,
-    entry: &str,
-    target_sm: u32,
-    policy: ShaderCompilePolicy,
     crnv: &[u8],
 ) -> Result<(u64, u64), WgslPipelineError> {
-    let parsed = nvgpu_3d::parse_crnv(crnv)
-        .ok_or(WgslPipelineError::Registry(ShaderRegistryError::InvalidCrnvBlob))?;
+    let parsed = nvgpu_3d::parse_crnv(crnv).ok_or(WgslPipelineError::Registry(
+        ShaderRegistryError::InvalidCrnvBlob,
+    ))?;
     let uploaded = if nvgpu_exec::is_compute_ready() {
         upload_crnv_blob_parsed(&parsed)
     } else {
@@ -481,13 +480,8 @@ fn bind_crnv_session_stage(
     };
     let mut stage_slot = Some(uploaded);
     let validated = cranos_runtime::wgsl_pipeline::ValidatedWgslRequest {
-        owner,
         source: "",
-        wgsl_hash,
-        stage,
-        entry,
-        target_sm,
-        policy,
+        ..*validated
     };
     let bind_res = with_shader_registry(|reg| {
         bind_session_shader(reg, &validated, naga_hash, crnv, |_| {
@@ -500,7 +494,11 @@ fn bind_crnv_session_stage(
     let (binding, reclaimed) = match bind_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => return Err(err),
-        Err(msg) => return Err(WgslPipelineError::BuilderCompilationFailed(String::from(msg))),
+        Err(msg) => {
+            return Err(WgslPipelineError::BuilderCompilationFailed(String::from(
+                msg,
+            )));
+        }
     };
     reclaim_uploaded_stages(reclaimed);
     Ok((binding.pack_id.raw(), binding.compiler_id))
@@ -543,18 +541,10 @@ pub fn compile_wgsl_in_builder_guest(
         },
         active_sm,
     )?;
-    let lowering = wgsl_compiler::compile_wgsl_to_spirv(req.source, req.stage, req.entry, req.policy)?;
+    let lowering =
+        wgsl_compiler::compile_wgsl_to_spirv(req.source, req.stage, req.entry, req.policy)?;
     let crnv = run_nak_builder_guest(req.target_sm, req.stage, req.entry, &lowering.spirv)?;
-    let (pack_id, compiler_id) = bind_crnv_session_stage(
-        req.owner,
-        req.wgsl_hash,
-        Some(lowering.naga_hash),
-        req.stage,
-        req.entry,
-        req.target_sm,
-        req.policy,
-        &crnv,
-    )?;
+    let (pack_id, compiler_id) = bind_crnv_session_stage(&req, Some(lowering.naga_hash), &crnv)?;
     Ok(CompiledWgslSessionShader {
         pack_id,
         surface_id: req.owner.get(),
@@ -572,7 +562,10 @@ pub fn compile_wgsl_in_builder_guest(
 
 /// Parses and executes a `POST /gpu/compile_wgsl` HTTP request, formatting the HTTP 200 JSON body
 /// or returning a fail-closed [`WgslPipelineError`] for HTTP 422 JSON error serialization.
-pub fn compile_wgsl_http_request(path_or_query: &str, body: &str) -> Result<String, WgslPipelineError> {
+pub fn compile_wgsl_http_request(
+    path_or_query: &str,
+    body: &str,
+) -> Result<String, WgslPipelineError> {
     let input = parse_compile_wgsl_http_input(path_or_query, body)?;
     let compiled = compile_wgsl_in_builder_guest(
         input.surface_id,
@@ -624,17 +617,17 @@ pub fn compile_spirv_in_builder_guest(
         .map_err(|e| format_display_err("", &e))?;
     let crnv = run_nak_builder_guest(target_sm, parsed_stage, entry, spirv)
         .map_err(|e| format_display_err("", &e))?;
-    let (pack_id, _) = bind_crnv_session_stage(
+    let validated = cranos_runtime::wgsl_pipeline::ValidatedWgslRequest {
         owner,
+        source: "",
         wgsl_hash,
-        None,
-        parsed_stage,
+        stage: parsed_stage,
         entry,
         target_sm,
-        ShaderCompilePolicy::Standard,
-        &crnv,
-    )
-    .map_err(|e| format_display_err("", &e))?;
+        policy: ShaderCompilePolicy::Standard,
+    };
+    let (pack_id, _) =
+        bind_crnv_session_stage(&validated, None, &crnv).map_err(|e| format_display_err("", &e))?;
     Ok((pack_id, target_sm, crnv.len()))
 }
 
@@ -649,7 +642,9 @@ pub fn compile_spirv_from_path(
     requested_sm: Option<u32>,
 ) -> Result<(u64, u32, usize), String> {
     if SurfaceId::new(surface_id).is_none() {
-        return Err(String::from("session shader compilation requires a non-zero surface_id"));
+        return Err(String::from(
+            "session shader compilation requires a non-zero surface_id",
+        ));
     }
     ShaderStage::parse(stage).map_err(|e| format_display_err("", &e))?;
     validate_entry_identifier(entry).map_err(|e| format_display_err("", &e))?;
@@ -722,7 +717,15 @@ pub fn clear_last_render_err() {
 
 /// Creates a `wgpu` instance, adapter, device, and queue wired to CranOS's custom backend
 /// with `Global` shared base/app shader visibility (raw caller passthrough SASS is disabled).
-pub fn create_gpu_context() -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+pub fn create_gpu_context() -> Result<
+    (
+        wgpu::Instance,
+        wgpu::Adapter,
+        Arc<wgpu::Device>,
+        Arc<wgpu::Queue>,
+    ),
+    String,
+> {
     create_gpu_context_scoped(SurfaceScope::Global, PassthroughCapability::Denied)
 }
 
@@ -731,7 +734,15 @@ pub fn create_gpu_context() -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::
 #[allow(dead_code)]
 pub fn create_gpu_context_for_surface(
     surface_id: u64,
-) -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+) -> Result<
+    (
+        wgpu::Instance,
+        wgpu::Adapter,
+        Arc<wgpu::Device>,
+        Arc<wgpu::Queue>,
+    ),
+    String,
+> {
     let sid = SurfaceId::new(surface_id)
         .ok_or_else(|| String::from("surface GPU context requires non-zero surface_id"))?;
     create_gpu_context_scoped(SurfaceScope::Surface(sid), PassthroughCapability::Denied)
@@ -740,7 +751,15 @@ pub fn create_gpu_context_for_surface(
 fn create_gpu_context_scoped(
     owner_surface: SurfaceScope,
     passthrough_cap: PassthroughCapability,
-) -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+) -> Result<
+    (
+        wgpu::Instance,
+        wgpu::Adapter,
+        Arc<wgpu::Device>,
+        Arc<wgpu::Queue>,
+    ),
+    String,
+> {
     let instance = wgpu::Instance::from_custom(CranosScopedInstance {
         owner_surface,
         passthrough_cap,
@@ -781,7 +800,12 @@ pub struct DoubleBufferedTarget {
 
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
 impl DoubleBufferedTarget {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Self {
         let make = |label| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -834,7 +858,11 @@ impl DoubleBufferedTarget {
         self.flips += 1;
     }
 
-    pub fn flip_paced(&mut self, present_gop: bool, pace_vsync: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
+    pub fn flip_paced(
+        &mut self,
+        present_gop: bool,
+        pace_vsync: bool,
+    ) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
         let completed = self.back_idx;
         if !present_gop {
             self.advance_front(completed);
@@ -842,7 +870,12 @@ impl DoubleBufferedTarget {
         }
         if !crate::nvgpu_ui::is_ready() {
             read_texture_bgra_into(&self.textures[completed], &mut self.readback_scratch);
-            match crate::virtio_gpu::present_2d(self.width, self.height, &self.readback_scratch, true) {
+            match crate::virtio_gpu::present_2d(
+                self.width,
+                self.height,
+                &self.readback_scratch,
+                true,
+            ) {
                 Ok(elapsed_us) => {
                     self.advance_front(completed);
                     return Ok(Some(crate::nvgpu_ui::PresentStats {
@@ -863,7 +896,9 @@ impl DoubleBufferedTarget {
         let is_bl = ct.inner.active_bl.load(Ordering::Acquire);
         let (src_va, stride) = if is_bl {
             let Some(bl) = ct.inner.bl_vram.lock().ok().and_then(|g| *g) else {
-                return Err(String::from("swapchain slot missing block-linear VRAM backing"));
+                return Err(String::from(
+                    "swapchain slot missing block-linear VRAM backing",
+                ));
             };
             (bl.gpu_va, ct.inner.bl_row_stride)
         } else {
@@ -872,7 +907,14 @@ impl DoubleBufferedTarget {
             };
             (v.gpu_va, ct.inner.pitch_bytes)
         };
-        let stats = crate::nvgpu_ui::present_vram_to_gop_paced(src_va, stride, self.width, self.height, is_bl, pace_vsync)?;
+        let stats = crate::nvgpu_ui::present_vram_to_gop_paced(
+            src_va,
+            stride,
+            self.width,
+            self.height,
+            is_bl,
+            pace_vsync,
+        )?;
         // Commit front_idx and flips ONLY AFTER presentation actually succeeded!
         if stats.skipped_busy {
             self.skipped_presents += 1;
@@ -924,7 +966,9 @@ fn read_texture_bgra_into(tex: &wgpu::Texture, out: &mut Vec<u8>) {
         }
         let pitch_bytes = inner.pitch_bytes as usize;
         if pitch_bytes == row_bytes {
-            if nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(pitch_slice.gpu_va, out)).is_ok() {
+            if nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(pitch_slice.gpu_va, out))
+                .is_ok()
+            {
                 return;
             }
         } else {
@@ -1002,7 +1046,9 @@ pub fn composite_texture_over(
         dst.as_custom::<CranosTexture>(),
         src.as_custom::<CranosTexture>(),
     ) else {
-        return Err(String::from("composite_texture_over: non-CranosTexture surface"));
+        return Err(String::from(
+            "composite_texture_over: non-CranosTexture surface",
+        ));
     };
     let (dw, dh) = (dct.inner.width as i32, dct.inner.height as i32);
     let (sw, sh) = (sct.inner.width as i32, sct.inner.height as i32);
@@ -1022,10 +1068,14 @@ pub fn composite_texture_over(
     // write only RAM shadow while `flip_paced` still scans out VRAM.
     if crate::nvgpu_ui::is_ready() {
         if !vram_arbiter::can_submit_ui_gpu() {
-            return Err(String::from("composite_texture_over: GPU busy with LLM compute"));
+            return Err(String::from(
+                "composite_texture_over: GPU busy with LLM compute",
+            ));
         }
         let (Some(dst_vram), Some(src_vram)) = (dct.inner.vram, sct.inner.vram) else {
-            return Err(String::from("composite_texture_over: missing VRAM texture backing"));
+            return Err(String::from(
+                "composite_texture_over: missing VRAM texture backing",
+            ));
         };
         // Ensure pitch-linear copies are up to date if either texture last rendered as block-linear.
         nvgpu_exec::with_compute(|st| {
@@ -1156,11 +1206,14 @@ fn upload_crnv_blob_parsed(blob: &nvgpu_3d::CrnvBlob<'_>) -> Option<UploadedStag
         let upload_res = if cneed_usize <= 1024 {
             let mut stack_padded = [0u8; 1024];
             stack_padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
-            nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &stack_padded[..cneed_usize]))
+            nvgpu_exec::with_compute(|st| {
+                st.upload_bytes_to_vram(cslice.gpu_va, &stack_padded[..cneed_usize])
+            })
         } else {
             let mut padded = take_byte_scratch(cneed_usize, true);
             padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
-            let res = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded));
+            let res =
+                nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded));
             recycle_byte_scratch(padded);
             res
         };
@@ -1379,7 +1432,8 @@ fn acquire_pass_scratch() -> Option<UiVramSlice> {
     if guard.is_none() {
         // 2 KiB TIC + 2 KiB TSC + 12 KiB SSBO snapshots (24 * 512 B) + 4 KiB zero substitute page.
         if let Ok(slice) = vram_arbiter::alloc_ui_vram(20 * 1024, 256) {
-            let _ = nvgpu_exec::with_compute(|st| st.zero_vram_range(slice.gpu_va + 16 * 1024, 4096));
+            let _ =
+                nvgpu_exec::with_compute(|st| st.zero_vram_range(slice.gpu_va + 16 * 1024, 4096));
             *guard = Some(slice);
         }
     }
@@ -1388,9 +1442,16 @@ fn acquire_pass_scratch() -> Option<UiVramSlice> {
 
 fn acquire_slm_area(max_slm_per_lane: u32) -> Result<(u64, u64, u32, u64), String> {
     // Mesa NVK `nvk_device.c` Turing 3D alignment rules (32 lanes/warp, 64 warps/TPC, up to 24 TPCs).
-    let bytes_per_warp = ((max_slm_per_lane as u64).saturating_mul(32).saturating_add(1024)).div_ceil(0x200) * 0x200;
-    let bytes_per_warp_u32 = u32::try_from(bytes_per_warp).map_err(|_| String::from("3D SLM per-warp overflow"))?;
-    let mut guard = SLM_AREA.lock().map_err(|_| String::from("SLM_AREA lock poisoned"))?;
+    let bytes_per_warp = ((max_slm_per_lane as u64)
+        .saturating_mul(32)
+        .saturating_add(1024))
+    .div_ceil(0x200)
+        * 0x200;
+    let bytes_per_warp_u32 =
+        u32::try_from(bytes_per_warp).map_err(|_| String::from("3D SLM per-warp overflow"))?;
+    let mut guard = SLM_AREA
+        .lock()
+        .map_err(|_| String::from("SLM_AREA lock poisoned"))?;
     if let Some((slice, cur_bpw, cur_bpt)) = *guard
         && cur_bpw >= bytes_per_warp_u32
     {
@@ -1404,14 +1465,8 @@ fn acquire_slm_area(max_slm_per_lane: u32) -> Result<(u64, u64, u32, u64), Strin
 }
 
 fn block_ready<F: core::future::Future>(fut: F) -> F::Output {
-    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-    fn clone_fn(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VTABLE)
-    }
-    fn noop(_: *const ()) {}
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, noop, noop, noop);
-    let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
+    use core::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = core::pin::pin!(fut);
     match fut.as_mut().poll(&mut cx) {
         Poll::Ready(v) => v,
@@ -1513,8 +1568,14 @@ enum BoundResource {
         storage: bool,
         dynamic_offset: bool,
     },
-    Texture { binding: u32, tex: Arc<TextureInner> },
-    Sampler { binding: u32, tsc: TscDesc },
+    Texture {
+        binding: u32,
+        tex: Arc<TextureInner>,
+    },
+    Sampler {
+        binding: u32,
+        tsc: TscDesc,
+    },
 }
 
 const MAX_POOLED_CMD_VECS: usize = 8;
@@ -1550,7 +1611,7 @@ fn take_batch_scratch() -> PassBatchScratch {
         .lock()
         .ok()
         .and_then(|mut pool| pool.pop())
-        .unwrap_or_else(PassBatchScratch::new)
+        .unwrap_or_default()
 }
 
 fn recycle_batch_scratch(mut scratch: PassBatchScratch) {
@@ -1904,12 +1965,43 @@ enum PassCmd {
         entries: Arc<InlineItemList<BoundResource, 8>>,
         dyn_offsets: DynOffsets,
     },
-    SetVertexBuffer { slot: u32, va: u64, size: u32 },
-    SetIndexBuffer { va: u64, size: u32, is_u32: bool },
-    SetScissor { x: u32, y: u32, w: u32, h: u32 },
-    SetViewport { x: f32, y: f32, w: f32, h: f32, min_d: f32, max_d: f32 },
-    Draw { first: u32, count: u32, first_inst: u32, inst_count: u32 },
-    DrawIndexed { first: u32, count: u32, base_vertex: i32, first_inst: u32, inst_count: u32 },
+    SetVertexBuffer {
+        slot: u32,
+        va: u64,
+        size: u32,
+    },
+    SetIndexBuffer {
+        va: u64,
+        size: u32,
+        is_u32: bool,
+    },
+    SetScissor {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    },
+    SetViewport {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        min_d: f32,
+        max_d: f32,
+    },
+    Draw {
+        first: u32,
+        count: u32,
+        first_inst: u32,
+        inst_count: u32,
+    },
+    DrawIndexed {
+        first: u32,
+        count: u32,
+        base_vertex: i32,
+        first_inst: u32,
+        inst_count: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -2028,11 +2120,17 @@ impl RenderPassInterface for CranosRenderPass {
         if let Some(p) = pipeline.as_custom::<CranosRenderPipeline>() {
             let ptr = Arc::as_ptr(&p.0) as usize;
             if self.state.update_pipeline(ptr) {
-                self.cmds.push(PassCmd::SetPipeline(CranosRenderPipeline(Arc::clone(&p.0))));
+                self.cmds
+                    .push(PassCmd::SetPipeline(CranosRenderPipeline(Arc::clone(&p.0))));
             }
         }
     }
-    fn set_bind_group(&mut self, index: u32, bind_group: Option<&DispatchBindGroup>, offsets: &[u32]) {
+    fn set_bind_group(
+        &mut self,
+        index: u32,
+        bind_group: Option<&DispatchBindGroup>,
+        offsets: &[u32],
+    ) {
         if let Some(bg) = bind_group.and_then(|g| g.as_custom::<CranosBindGroup>()) {
             let ptr = Arc::as_ptr(&bg.0).cast::<()>() as usize;
             if let Some(dyn_offsets) = self.state.update_bind_group(index, ptr, offsets) {
@@ -2099,7 +2197,14 @@ impl RenderPassInterface for CranosRenderPass {
     }
     fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_d: f32, max_d: f32) {
         if self.state.update_viewport(x, y, w, h, min_d, max_d) {
-            self.cmds.push(PassCmd::SetViewport { x, y, w, h, min_d, max_d });
+            self.cmds.push(PassCmd::SetViewport {
+                x,
+                y,
+                w,
+                h,
+                min_d,
+                max_d,
+            });
         }
     }
     fn set_stencil_reference(&mut self, _: u32) {}
@@ -2140,16 +2245,37 @@ impl RenderPassInterface for CranosRenderPass {
     fn multi_draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: u64, c: u32) {
         self.draws += c as u64;
     }
-    fn multi_draw_indirect_count(&mut self, _: &DispatchBuffer, _: u64, _: &DispatchBuffer, _: u64, c: u32) {
+    fn multi_draw_indirect_count(
+        &mut self,
+        _: &DispatchBuffer,
+        _: u64,
+        _: &DispatchBuffer,
+        _: u64,
+        c: u32,
+    ) {
         self.draws += c as u64;
     }
     fn multi_draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: u64, c: u32) {
         self.draws += c as u64;
     }
-    fn multi_draw_indexed_indirect_count(&mut self, _: &DispatchBuffer, _: u64, _: &DispatchBuffer, _: u64, c: u32) {
+    fn multi_draw_indexed_indirect_count(
+        &mut self,
+        _: &DispatchBuffer,
+        _: u64,
+        _: &DispatchBuffer,
+        _: u64,
+        c: u32,
+    ) {
         self.draws += c as u64;
     }
-    fn multi_draw_mesh_tasks_indirect_count(&mut self, _: &DispatchBuffer, _: u64, _: &DispatchBuffer, _: u64, c: u32) {
+    fn multi_draw_mesh_tasks_indirect_count(
+        &mut self,
+        _: &DispatchBuffer,
+        _: u64,
+        _: &DispatchBuffer,
+        _: u64,
+        c: u32,
+    ) {
         self.draws += c as u64;
     }
     fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) {}
@@ -2165,7 +2291,14 @@ struct CranosBundleEncoder;
 impl RenderBundleEncoderInterface for CranosBundleEncoder {
     fn set_pipeline(&mut self, _: &DispatchRenderPipeline) {}
     fn set_bind_group(&mut self, _: u32, _: Option<&DispatchBindGroup>, _: &[u32]) {}
-    fn set_index_buffer(&mut self, _: &DispatchBuffer, _: wgpu::IndexFormat, _: u64, _: Option<u64>) {}
+    fn set_index_buffer(
+        &mut self,
+        _: &DispatchBuffer,
+        _: wgpu::IndexFormat,
+        _: u64,
+        _: Option<u64>,
+    ) {
+    }
     fn set_vertex_buffer(&mut self, _: u32, _: Option<&DispatchBuffer>, _: u64, _: Option<u64>) {}
     fn set_immediates(&mut self, _: u32, _: &[u8]) {}
     fn insert_debug_marker(&mut self, _: &str) {}
@@ -2178,7 +2311,10 @@ impl RenderBundleEncoderInterface for CranosBundleEncoder {
     fn finish(self, _: &wgpu::RenderBundleDescriptor<'_>) -> DispatchRenderBundle {
         DispatchRenderBundle::custom(StubHandle)
     }
-    fn finish_boxed(self: Box<Self>, desc: &wgpu::RenderBundleDescriptor<'_>) -> DispatchRenderBundle {
+    fn finish_boxed(
+        self: Box<Self>,
+        desc: &wgpu::RenderBundleDescriptor<'_>,
+    ) -> DispatchRenderBundle {
         (*self).finish(desc)
     }
 }
@@ -2227,9 +2363,16 @@ impl CommandEncoderInterface for CranosCommandEncoder {
             });
         }
     }
-    fn copy_buffer_to_texture(&self, src: wgpu::TexelCopyBufferInfo<'_>, dst: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) {
-        if let (Some(sb), Some(dt)) = (src.buffer.as_custom::<CranosBuffer>(), dst.texture.as_custom::<CranosTexture>())
-            && let Ok(mut ops) = self.ops.lock()
+    fn copy_buffer_to_texture(
+        &self,
+        src: wgpu::TexelCopyBufferInfo<'_>,
+        dst: wgpu::TexelCopyTextureInfo<'_>,
+        size: wgpu::Extent3d,
+    ) {
+        if let (Some(sb), Some(dt)) = (
+            src.buffer.as_custom::<CranosBuffer>(),
+            dst.texture.as_custom::<CranosTexture>(),
+        ) && let Ok(mut ops) = self.ops.lock()
         {
             ops.push(RecordedOp::CopyBufToTex {
                 src: Arc::clone(&sb.0),
@@ -2240,9 +2383,16 @@ impl CommandEncoderInterface for CranosCommandEncoder {
             });
         }
     }
-    fn copy_texture_to_buffer(&self, src: wgpu::TexelCopyTextureInfo<'_>, dst: wgpu::TexelCopyBufferInfo<'_>, size: wgpu::Extent3d) {
-        if let (Some(st), Some(db)) = (src.texture.as_custom::<CranosTexture>(), dst.buffer.as_custom::<CranosBuffer>())
-            && let Ok(mut ops) = self.ops.lock()
+    fn copy_texture_to_buffer(
+        &self,
+        src: wgpu::TexelCopyTextureInfo<'_>,
+        dst: wgpu::TexelCopyBufferInfo<'_>,
+        size: wgpu::Extent3d,
+    ) {
+        if let (Some(st), Some(db)) = (
+            src.texture.as_custom::<CranosTexture>(),
+            dst.buffer.as_custom::<CranosBuffer>(),
+        ) && let Ok(mut ops) = self.ops.lock()
         {
             ops.push(RecordedOp::CopyTexToBuf {
                 src: Arc::clone(&st.inner),
@@ -2253,9 +2403,16 @@ impl CommandEncoderInterface for CranosCommandEncoder {
             });
         }
     }
-    fn copy_texture_to_texture(&self, src: wgpu::TexelCopyTextureInfo<'_>, dst: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) {
-        if let (Some(st), Some(dt)) = (src.texture.as_custom::<CranosTexture>(), dst.texture.as_custom::<CranosTexture>())
-            && let Ok(mut ops) = self.ops.lock()
+    fn copy_texture_to_texture(
+        &self,
+        src: wgpu::TexelCopyTextureInfo<'_>,
+        dst: wgpu::TexelCopyTextureInfo<'_>,
+        size: wgpu::Extent3d,
+    ) {
+        if let (Some(st), Some(dt)) = (
+            src.texture.as_custom::<CranosTexture>(),
+            dst.texture.as_custom::<CranosTexture>(),
+        ) && let Ok(mut ops) = self.ops.lock()
         {
             let w = size
                 .width
@@ -2320,11 +2477,18 @@ impl CommandEncoderInterface for CranosCommandEncoder {
             state: RenderPassStateTracker::new(),
         })
     }
-    fn begin_ray_tracing_pass(&self, _: &wgpu::RayTracingPassDescriptor<'_>) -> DispatchRayTracingPass {
+    fn begin_ray_tracing_pass(
+        &self,
+        _: &wgpu::RayTracingPassDescriptor<'_>,
+    ) -> DispatchRayTracingPass {
         DispatchRayTracingPass::custom(CranosRayPass)
     }
     fn finish(&mut self) -> DispatchCommandBuffer {
-        let taken = self.ops.lock().map(|mut g| core::mem::take(&mut *g)).unwrap_or_default();
+        let taken = self
+            .ops
+            .lock()
+            .map(|mut g| core::mem::take(&mut *g))
+            .unwrap_or_default();
         DispatchCommandBuffer::custom(CranosCommandBuffer(Mutex::new(taken)))
     }
     fn clear_texture(&self, _: &DispatchTexture, _: &wgpu::ImageSubresourceRange) {}
@@ -2342,8 +2506,18 @@ impl CommandEncoderInterface for CranosCommandEncoder {
     fn pop_debug_group(&self) {}
     fn write_timestamp(&self, _: &DispatchQuerySet, _: u32) {}
     fn resolve_query_set(&self, _: &DispatchQuerySet, _: u32, _: u32, _: &DispatchBuffer, _: u64) {}
-    fn mark_acceleration_structures_built<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::Blas>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {}
-    fn build_acceleration_structures<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {}
+    fn mark_acceleration_structures_built<'a>(
+        &self,
+        _: &mut dyn Iterator<Item = &'a wgpu::Blas>,
+        _: &mut dyn Iterator<Item = &'a wgpu::Tlas>,
+    ) {
+    }
+    fn build_acceleration_structures<'a>(
+        &self,
+        _: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>,
+        _: &mut dyn Iterator<Item = &'a wgpu::Tlas>,
+    ) {
+    }
     fn transition_resources<'a>(
         &mut self,
         _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
@@ -2371,9 +2545,8 @@ impl QueueInterface for CranosQueue {
         }
         if let Some(v) = b.0.vram {
             if vram_arbiter::can_submit_ui_gpu() {
-                let _ = nvgpu_exec::with_compute(|st| {
-                    st.upload_bytes_to_vram(v.gpu_va + offset, data)
-                });
+                let _ =
+                    nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(v.gpu_va + offset, data));
             } else {
                 GLOBAL_STATS.llm_yields.fetch_add(1, Ordering::Relaxed);
             }
@@ -2387,12 +2560,23 @@ impl QueueInterface for CranosQueue {
     fn validate_write_buffer(&self, _: &DispatchBuffer, _: u64, _: wgpu::BufferSize) -> Option<()> {
         Some(())
     }
-    fn write_staging_buffer(&self, buffer: &DispatchBuffer, offset: u64, staging: DispatchQueueWriteBuffer) {
+    fn write_staging_buffer(
+        &self,
+        buffer: &DispatchBuffer,
+        offset: u64,
+        staging: DispatchQueueWriteBuffer,
+    ) {
         if let Some(s) = staging.as_custom::<CranosStaging>() {
             self.write_buffer(buffer, offset, &s.0);
         }
     }
-    fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
+    fn write_texture(
+        &self,
+        dst: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
         let Some(t) = dst.texture.as_custom::<CranosTexture>() else {
             return;
         };
@@ -2461,16 +2645,29 @@ impl QueueInterface for CranosQueue {
             }
         }
     }
-    fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> Option<u64> {
+    fn submit(
+        &self,
+        command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>,
+    ) -> Option<u64> {
         let seq = GLOBAL_STATS.submits.fetch_add(1, Ordering::AcqRel) + 1;
         for cb in command_buffers {
             let Some(ccb) = cb.as_custom::<CranosCommandBuffer>() else {
                 continue;
             };
-            let mut ops = ccb.0.lock().map(|mut g| core::mem::take(&mut *g)).unwrap_or_default();
+            let mut ops = ccb
+                .0
+                .lock()
+                .map(|mut g| core::mem::take(&mut *g))
+                .unwrap_or_default();
             for op in ops.drain(..) {
                 match op {
-                    RecordedOp::CopyBuf { src, src_off, dst, dst_off, len } => {
+                    RecordedOp::CopyBuf {
+                        src,
+                        src_off,
+                        dst,
+                        dst_off,
+                        len,
+                    } => {
                         let mut used_dma = false;
                         if let (Some(sv), Some(dv)) = (src.vram, dst.vram) {
                             if vram_arbiter::can_submit_ui_gpu() {
@@ -2517,12 +2714,25 @@ impl QueueInterface for CranosQueue {
                             GLOBAL_STATS.cpu_copies.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    RecordedOp::CopyBufToTex { src, src_off, src_bpr, dst, rows } => {
+                    RecordedOp::CopyBufToTex {
+                        src,
+                        src_off,
+                        src_bpr,
+                        dst,
+                        rows,
+                    } => {
                         let line_bytes = dst.width.saturating_mul(dst.bpp).min(src_bpr);
                         if let (Some(sv), Some(dv)) = (src.vram, dst.vram)
                             && vram_arbiter::can_submit_ui_gpu()
                             && nvgpu_exec::with_compute(|st| {
-                                st.dma_copy_2d_sync(dv.gpu_va, dst.pitch_bytes, sv.gpu_va + src_off, src_bpr, line_bytes, rows)
+                                st.dma_copy_2d_sync(
+                                    dv.gpu_va,
+                                    dst.pitch_bytes,
+                                    sv.gpu_va + src_off,
+                                    src_bpr,
+                                    line_bytes,
+                                    rows,
+                                )
                             })
                             .is_ok()
                         {
@@ -2530,14 +2740,24 @@ impl QueueInterface for CranosQueue {
                             GLOBAL_STATS.dma_copies.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    RecordedOp::CopyTexToBuf { src, dst, dst_off, dst_bpr, rows } => {
+                    RecordedOp::CopyTexToBuf {
+                        src,
+                        dst,
+                        dst_off,
+                        dst_bpr,
+                        rows,
+                    } => {
                         let pitch = src.pitch_bytes as usize;
                         let dbpr = dst_bpr as usize;
                         let rows = rows as usize;
                         let total = rows * pitch;
                         let mut copied_vram = false;
                         let src_bl = src.active_bl.load(Ordering::Acquire);
-                        let src_bl_slice = if src_bl { src.bl_vram.lock().ok().and_then(|g| *g) } else { None };
+                        let src_bl_slice = if src_bl {
+                            src.bl_vram.lock().ok().and_then(|g| *g)
+                        } else {
+                            None
+                        };
                         if let (Some(sv), Some(dv)) = (src_bl_slice.or(src.vram), dst.vram)
                             && vram_arbiter::can_submit_ui_gpu()
                         {
@@ -2575,14 +2795,15 @@ impl QueueInterface for CranosQueue {
                             let mut filled = false;
                             if let Some(sv) = src.vram
                                 && vram_arbiter::can_submit_ui_gpu()
-                                && nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(sv.gpu_va, &mut tmp)).is_ok()
+                                && nvgpu_exec::with_compute(|st| {
+                                    st.download_bytes_from_vram(sv.gpu_va, &mut tmp)
+                                })
+                                .is_ok()
                             {
                                 GLOBAL_STATS.dma_copies.fetch_add(1, Ordering::Relaxed);
                                 filled = true;
                             }
-                            if !filled
-                                && let Ok(sh) = src.shadow.lock()
-                            {
+                            if !filled && let Ok(sh) = src.shadow.lock() {
                                 let n = total.min(sh.len());
                                 tmp[..n].copy_from_slice(&sh[..n]);
                                 if n < total {
@@ -2599,14 +2820,24 @@ impl QueueInterface for CranosQueue {
                                 for y in 0..rows {
                                     let doff = dst_off as usize + y * dbpr;
                                     if doff + cw <= dsh.len() {
-                                        dsh[doff..doff + cw].copy_from_slice(&tmp[y * pitch..y * pitch + cw]);
+                                        dsh[doff..doff + cw]
+                                            .copy_from_slice(&tmp[y * pitch..y * pitch + cw]);
                                     }
                                 }
                             }
                             recycle_byte_scratch(tmp);
                         }
                     }
-                    RecordedOp::CopyTexToTex { src, src_x, src_y, dst, dst_x, dst_y, width, rows } => {
+                    RecordedOp::CopyTexToTex {
+                        src,
+                        src_x,
+                        src_y,
+                        dst,
+                        dst_x,
+                        dst_y,
+                        width,
+                        rows,
+                    } => {
                         let bpp = src.bpp as u64;
                         let line_bytes = width.saturating_mul(src.bpp);
                         if let (Some(sv), Some(dv)) = (src.vram, dst.vram)
@@ -2617,8 +2848,12 @@ impl QueueInterface for CranosQueue {
                             } else {
                                 None
                             };
-                            let s_va = sv.gpu_va + (src_y as u64) * (src.pitch_bytes as u64) + (src_x as u64) * bpp;
-                            let d_va = dv.gpu_va + (dst_y as u64) * (dst.pitch_bytes as u64) + (dst_x as u64) * bpp;
+                            let s_va = sv.gpu_va
+                                + (src_y as u64) * (src.pitch_bytes as u64)
+                                + (src_x as u64) * bpp;
+                            let d_va = dv.gpu_va
+                                + (dst_y as u64) * (dst.pitch_bytes as u64)
+                                + (dst_x as u64) * bpp;
                             if nvgpu_exec::with_compute(|st| {
                                 if let Some(bl) = src_bl {
                                     st.dma_copy_bl_to_pitch_sync(
@@ -2630,7 +2865,14 @@ impl QueueInterface for CranosQueue {
                                         src.height,
                                     )?;
                                 }
-                                st.dma_copy_2d_sync(d_va, dst.pitch_bytes, s_va, src.pitch_bytes, line_bytes, rows)
+                                st.dma_copy_2d_sync(
+                                    d_va,
+                                    dst.pitch_bytes,
+                                    s_va,
+                                    src.pitch_bytes,
+                                    line_bytes,
+                                    rows,
+                                )
                             })
                             .is_ok()
                             {
@@ -2643,9 +2885,19 @@ impl QueueInterface for CranosQueue {
                         if !vram_arbiter::can_submit_ui_gpu() && nvgpu_exec::is_compute_ready() {
                             GLOBAL_STATS.llm_yields.fetch_add(1, Ordering::Relaxed);
                         }
-                        GLOBAL_STATS.compute_dispatches.fetch_add(1, Ordering::Relaxed);
+                        GLOBAL_STATS
+                            .compute_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
                     }
-                    RecordedOp::RenderPass { target, clear_rgba, depth_target, clear_depth, clear_stencil, cmds, draws } => {
+                    RecordedOp::RenderPass {
+                        target,
+                        clear_rgba,
+                        depth_target,
+                        clear_depth,
+                        clear_stencil,
+                        cmds,
+                        draws,
+                    } => {
                         GLOBAL_STATS.render_passes.fetch_add(1, Ordering::Relaxed);
                         GLOBAL_STATS.draws.fetch_add(draws, Ordering::Relaxed);
                         if target.is_some() || depth_target.is_some() {
@@ -2705,13 +2957,15 @@ impl DeviceInterface for CranosDevice {
             owner_surface: self.owner_surface,
         })
     }
-    fn create_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>, _: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
+    fn create_shader_module(
+        &self,
+        desc: wgpu::ShaderModuleDescriptor<'_>,
+        _: wgpu::ShaderRuntimeChecks,
+    ) -> DispatchShaderModule {
         GLOBAL_STATS.shaders.fetch_add(1, Ordering::Relaxed);
         let label = String::from(desc.label.unwrap_or("unnamed"));
         let source = match &desc.source {
-            wgpu::ShaderSource::Wgsl(src) => {
-                Some((ShaderSourceKind::Wgsl, wgsl_source_hash(src)))
-            }
+            wgpu::ShaderSource::Wgsl(src) => Some((ShaderSourceKind::Wgsl, wgsl_source_hash(src))),
             wgpu::ShaderSource::Naga(module) => {
                 GLOBAL_STATS.naga_shaders.fetch_add(1, Ordering::Relaxed);
                 Some((ShaderSourceKind::Naga, naga_hash::hash_naga_module(module)))
@@ -2726,10 +2980,17 @@ impl DeviceInterface for CranosDevice {
             handle: None,
         })
     }
-    unsafe fn create_shader_module_passthrough(&self, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> DispatchShaderModule {
+    unsafe fn create_shader_module_passthrough(
+        &self,
+        desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>,
+    ) -> DispatchShaderModule {
         let spirv = desc.spirv.as_deref().unwrap_or(&[]);
-        GLOBAL_STATS.passthrough_shaders.fetch_add(1, Ordering::Relaxed);
-        GLOBAL_STATS.passthrough_words.fetch_add(spirv.len() as u64, Ordering::Relaxed);
+        GLOBAL_STATS
+            .passthrough_shaders
+            .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_STATS
+            .passthrough_words
+            .fetch_add(spirv.len() as u64, Ordering::Relaxed);
         let label = String::from(desc.label.unwrap_or("passthrough"));
         let handle = if !spirv.is_empty()
             && let PassthroughCapability::InternalProbe(probe_nonce) = self.passthrough_cap
@@ -2791,11 +3052,15 @@ impl DeviceInterface for CranosDevice {
             handle,
         })
     }
-    fn create_bind_group_layout(&self, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> DispatchBindGroupLayout {
+    fn create_bind_group_layout(
+        &self,
+        desc: &wgpu::BindGroupLayoutDescriptor<'_>,
+    ) -> DispatchBindGroupLayout {
         let mut dyn_bindings = InlineCopyList::new(0u32);
         for e in desc.entries {
             if let wgpu::BindingType::Buffer {
-                has_dynamic_offset: true, ..
+                has_dynamic_offset: true,
+                ..
             } = e.ty
             {
                 dyn_bindings.push(e.binding);
@@ -2823,7 +3088,10 @@ impl DeviceInterface for CranosDevice {
                     if let Some(b) = bb.buffer.as_custom::<CranosBuffer>()
                         && let Some((base_va, span_size)) = buffer_gpu_span(b.0.vram, b.0.size)
                     {
-                        let sz = bb.size.map_or_else(|| b.0.size.saturating_sub(bb.offset), |s| s.get()) as u32;
+                        let sz = bb
+                            .size
+                            .map_or_else(|| b.0.size.saturating_sub(bb.offset), |s| s.get())
+                            as u32;
                         let uniform = b.0.usage.contains(wgpu::BufferUsages::UNIFORM);
                         let storage = b.0.usage.contains(wgpu::BufferUsages::STORAGE);
                         let dynamic_offset = dyn_bindings.binary_search(&e.binding).is_ok();
@@ -2860,11 +3128,19 @@ impl DeviceInterface for CranosDevice {
         }
         DispatchBindGroup::custom(CranosBindGroup(Arc::new(entries)))
     }
-    fn create_pipeline_layout(&self, _: &wgpu::PipelineLayoutDescriptor<'_>) -> DispatchPipelineLayout {
+    fn create_pipeline_layout(
+        &self,
+        _: &wgpu::PipelineLayoutDescriptor<'_>,
+    ) -> DispatchPipelineLayout {
         DispatchPipelineLayout::custom(StubHandle)
     }
-    fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
-        GLOBAL_STATS.render_pipelines.fetch_add(1, Ordering::Relaxed);
+    fn create_render_pipeline(
+        &self,
+        desc: &wgpu::RenderPipelineDescriptor<'_>,
+    ) -> DispatchRenderPipeline {
+        GLOBAL_STATS
+            .render_pipelines
+            .fetch_add(1, Ordering::Relaxed);
         let resolve_and_tag =
             |m: &wgpu::ShaderModule,
              ep: Option<&str>,
@@ -2930,7 +3206,10 @@ impl DeviceInterface for CranosDevice {
                 vertex_streams.push((0, false));
                 continue;
             };
-            vertex_streams.push((layout.array_stride as u32, layout.step_mode == wgpu::VertexStepMode::Instance));
+            vertex_streams.push((
+                layout.array_stride as u32,
+                layout.step_mode == wgpu::VertexStepMode::Instance,
+            ));
             for a in layout.attributes {
                 if let Some((bw, nt)) = map_vertex_format(a.format) {
                     vertex_attrs.push((
@@ -2955,10 +3234,16 @@ impl DeviceInterface for CranosDevice {
                 alpha_dst: map_blend_factor(b.alpha.dst_factor),
             });
         let (depth_test, depth_write, depth_func) =
-            desc.depth_stencil.as_ref().map_or((false, false, 0x0207), |d| {
-                let cmp = d.depth_compare.unwrap_or(wgpu::CompareFunction::Always);
-                (cmp != wgpu::CompareFunction::Always, d.depth_write_enabled.unwrap_or(false), map_compare(cmp))
-            });
+            desc.depth_stencil
+                .as_ref()
+                .map_or((false, false, 0x0207), |d| {
+                    let cmp = d.depth_compare.unwrap_or(wgpu::CompareFunction::Always);
+                    (
+                        cmp != wgpu::CompareFunction::Always,
+                        d.depth_write_enabled.unwrap_or(false),
+                        map_compare(cmp),
+                    )
+                });
         let topology = match desc.primitive.topology {
             wgpu::PrimitiveTopology::PointList => 0,
             wgpu::PrimitiveTopology::LineList => 1,
@@ -2984,17 +3269,30 @@ impl DeviceInterface for CranosDevice {
         })))
     }
     fn create_mesh_pipeline(&self, _: &wgpu::MeshPipelineDescriptor<'_>) -> DispatchRenderPipeline {
-        GLOBAL_STATS.render_pipelines.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_STATS
+            .render_pipelines
+            .fetch_add(1, Ordering::Relaxed);
         DispatchRenderPipeline::custom(StubHandle)
     }
-    fn create_compute_pipeline(&self, _: &wgpu::ComputePipelineDescriptor<'_>) -> DispatchComputePipeline {
-        GLOBAL_STATS.compute_pipelines.fetch_add(1, Ordering::Relaxed);
+    fn create_compute_pipeline(
+        &self,
+        _: &wgpu::ComputePipelineDescriptor<'_>,
+    ) -> DispatchComputePipeline {
+        GLOBAL_STATS
+            .compute_pipelines
+            .fetch_add(1, Ordering::Relaxed);
         DispatchComputePipeline::custom(StubHandle)
     }
-    fn create_ray_tracing_pipeline(&self, _: &wgpu::RayTracingPipelineDescriptor<'_>) -> DispatchRayTracingPipeline {
+    fn create_ray_tracing_pipeline(
+        &self,
+        _: &wgpu::RayTracingPipelineDescriptor<'_>,
+    ) -> DispatchRayTracingPipeline {
         DispatchRayTracingPipeline::custom(StubHandle)
     }
-    unsafe fn create_pipeline_cache(&self, _: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache {
+    unsafe fn create_pipeline_cache(
+        &self,
+        _: &wgpu::PipelineCacheDescriptor<'_>,
+    ) -> DispatchPipelineCache {
         DispatchPipelineCache::custom(StubHandle)
     }
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
@@ -3022,7 +3320,13 @@ impl DeviceInterface for CranosDevice {
             Some((f, b, k)) => (Some(f), b, k),
             None => (
                 None,
-                if matches!(desc.format, wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm | wgpu::TextureFormat::R8Uint | wgpu::TextureFormat::R8Sint) {
+                if matches!(
+                    desc.format,
+                    wgpu::TextureFormat::R8Unorm
+                        | wgpu::TextureFormat::R8Snorm
+                        | wgpu::TextureFormat::R8Uint
+                        | wgpu::TextureFormat::R8Sint
+                ) {
                     1u32
                 } else {
                     4u32
@@ -3053,7 +3357,10 @@ impl DeviceInterface for CranosDevice {
         if vram.is_some() {
             GLOBAL_STATS.vram_textures.fetch_add(1, Ordering::Relaxed);
         }
-        let bgra = matches!(desc.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let bgra = matches!(
+            desc.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
         let shadow_len = if depth_format.is_some() {
             0
         } else {
@@ -3082,10 +3389,18 @@ impl DeviceInterface for CranosDevice {
             }),
         })
     }
-    fn create_external_texture(&self, _: &wgpu::ExternalTextureDescriptor<'_>, _: &[&wgpu::TextureView]) -> DispatchExternalTexture {
+    fn create_external_texture(
+        &self,
+        _: &wgpu::ExternalTextureDescriptor<'_>,
+        _: &[&wgpu::TextureView],
+    ) -> DispatchExternalTexture {
         DispatchExternalTexture::custom(StubHandle)
     }
-    fn create_blas(&self, _: &wgpu::CreateBlasDescriptor<'_>, _: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
+    fn create_blas(
+        &self,
+        _: &wgpu::CreateBlasDescriptor<'_>,
+        _: wgpu::BlasGeometrySizeDescriptors,
+    ) -> (Option<u64>, DispatchBlas) {
         (None, DispatchBlas::custom(StubHandle))
     }
     fn create_tlas(&self, _: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas {
@@ -3120,12 +3435,18 @@ impl DeviceInterface for CranosDevice {
             count: desc.count,
         })
     }
-    fn create_command_encoder(&self, _: &wgpu::CommandEncoderDescriptor<'_>) -> DispatchCommandEncoder {
+    fn create_command_encoder(
+        &self,
+        _: &wgpu::CommandEncoderDescriptor<'_>,
+    ) -> DispatchCommandEncoder {
         DispatchCommandEncoder::custom(CranosCommandEncoder {
             ops: Arc::new(Mutex::new(take_ops_vec())),
         })
     }
-    fn create_render_bundle_encoder(&self, _: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
+    fn create_render_bundle_encoder(
+        &self,
+        _: &wgpu::RenderBundleEncoderDescriptor<'_>,
+    ) -> DispatchRenderBundleEncoder {
         DispatchRenderBundleEncoder::custom(CranosBundleEncoder)
     }
     fn set_device_lost_callback(&self, _: BoxDeviceLostCallback) {}
@@ -3158,7 +3479,10 @@ struct CranosAdapter {
 }
 
 impl AdapterInterface for CranosAdapter {
-    fn request_device(&self, desc: &wgpu::DeviceDescriptor<'_>) -> Pin<Box<dyn RequestDeviceFuture>> {
+    fn request_device(
+        &self,
+        desc: &wgpu::DeviceDescriptor<'_>,
+    ) -> Pin<Box<dyn RequestDeviceFuture>> {
         let dev = CranosDevice {
             info: self.info.clone(),
             features: desc.required_features | wgpu::Features::PASSTHROUGH_SHADERS,
@@ -3191,9 +3515,14 @@ impl AdapterInterface for CranosAdapter {
     fn get_info(&self) -> wgpu::AdapterInfo {
         self.info.clone()
     }
-    fn get_texture_format_features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
+    fn get_texture_format_features(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::TextureFormatFeatures {
         wgpu::TextureFormatFeatures {
-            allowed_usages: format.guaranteed_format_features(wgpu::Features::empty()).allowed_usages
+            allowed_usages: format
+                .guaranteed_format_features(wgpu::Features::empty())
+                .allowed_usages
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
@@ -3294,10 +3623,16 @@ impl InstanceInterface for CranosScopedInstance {
             passthrough_cap: PassthroughCapability::Denied,
         }
     }
-    unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
+    unsafe fn create_surface(
+        &self,
+        _: wgpu::SurfaceTargetUnsafe,
+    ) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
         unreachable!("CranOS uses headless offscreen/GOP targets")
     }
-    fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> Pin<Box<dyn RequestAdapterFuture>> {
+    fn request_adapter(
+        &self,
+        _: &wgpu::RequestAdapterOptions<'_, '_>,
+    ) -> Pin<Box<dyn RequestAdapterFuture>> {
         Box::pin(ready(Ok(DispatchAdapter::custom(CranosAdapter {
             info: CranosInstance::detect_info(),
             owner_surface: self.owner_surface,
@@ -3323,10 +3658,16 @@ impl InstanceInterface for CranosInstance {
     fn new(_: wgpu::InstanceDescriptor) -> Self {
         Self
     }
-    unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
+    unsafe fn create_surface(
+        &self,
+        _: wgpu::SurfaceTargetUnsafe,
+    ) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
         unreachable!("CranOS uses headless offscreen/GOP targets")
     }
-    fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> Pin<Box<dyn RequestAdapterFuture>> {
+    fn request_adapter(
+        &self,
+        _: &wgpu::RequestAdapterOptions<'_, '_>,
+    ) -> Pin<Box<dyn RequestAdapterFuture>> {
         Box::pin(ready(Ok(DispatchAdapter::custom(CranosAdapter {
             info: Self::detect_info(),
             owner_surface: SurfaceScope::Global,
@@ -3436,7 +3777,9 @@ fn depth_format_info(fmt: wgpu::TextureFormat) -> Option<(u32, u32, u8)> {
         wgpu::TextureFormat::Depth16Unorm => Some((nvgpu_3d::ZT_FORMAT_Z16, 2, 0x01)),
         wgpu::TextureFormat::Depth24Plus => Some((nvgpu_3d::ZT_FORMAT_X8Z24, 4, 0x03)),
         wgpu::TextureFormat::Depth24PlusStencil8 => Some((nvgpu_3d::ZT_FORMAT_S8Z24, 4, 0x03)),
-        wgpu::TextureFormat::Depth32FloatStencil8 => Some((nvgpu_3d::ZT_FORMAT_ZF32_X24S8, 8, 0x04)),
+        wgpu::TextureFormat::Depth32FloatStencil8 => {
+            Some((nvgpu_3d::ZT_FORMAT_ZF32_X24S8, 8, 0x04))
+        }
         _ => None,
     }
 }
@@ -3486,6 +3829,16 @@ fn map_blend_factor(f: wgpu::BlendFactor) -> u32 {
     }
 }
 
+type PassFaultMeta = (
+    u32,
+    u32,
+    u32,
+    Option<(u64, u64, u32, u64)>,
+    usize,
+    usize,
+    usize,
+);
+
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn format_pass_fault(
@@ -3495,7 +3848,7 @@ fn format_pass_fault(
     rt_vram: Option<UiVramSlice>,
     bl_target: Option<UiVramSlice>,
     depth_target: Option<&TextureInner>,
-    meta: (u32, u32, u32, Option<(u64, u64, u32, u64)>, usize, usize, usize),
+    meta: PassFaultMeta,
     cur_pipe: Option<&CranosRenderPipeline>,
     last_t0: Option<(usize, u64, u64, bool)>,
     last_u0: Option<(u64, u32)>,
@@ -3514,7 +3867,8 @@ fn format_pass_fault(
     let rd_words = |src: &[u8]| -> [u32; 8] {
         let mut w = [0u32; 8];
         for (i, slot) in w.iter_mut().enumerate() {
-            *slot = u32::from_le_bytes([src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3]]);
+            *slot =
+                u32::from_le_bytes([src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3]]);
         }
         w
     };
@@ -3532,8 +3886,12 @@ fn format_pass_fault(
     );
     match cur_pipe {
         Some(p) => {
-            let v = p.vs.map_or((0, 0, 0, 0), |s| (s.hdr_va, s.code_bytes, s.const_va, s.const_size));
-            let f = p.fs.map_or((0, 0, 0, 0), |s| (s.hdr_va, s.code_bytes, s.const_va, s.const_size));
+            let v = p.vs.map_or((0, 0, 0, 0), |s| {
+                (s.hdr_va, s.code_bytes, s.const_va, s.const_size)
+            });
+            let f = p.fs.map_or((0, 0, 0, 0), |s| {
+                (s.hdr_va, s.code_bytes, s.const_va, s.const_size)
+            });
             let _ = core::fmt::write(
                 &mut out,
                 format_args!(
@@ -3544,7 +3902,10 @@ fn format_pass_fault(
         }
         None => out.push_str("none"),
     }
-    let _ = core::fmt::write(&mut out, format_args!(") tic0={tic0:x?} tsc1={tsc1:x?} ptes=("));
+    let _ = core::fmt::write(
+        &mut out,
+        format_args!(") tic0={tic0:x?} tsc1={tsc1:x?} ptes=("),
+    );
     if let Some((slot, _, sz, bl)) = last_t0 {
         push_pte_tslot_into(&mut out, slot, bl, sz);
     }
@@ -3603,23 +3964,63 @@ fn describe_pass_cmds_into(out: &mut String, cmds: &[PassCmd]) {
                 let fslm = p.fs.map_or(0, |s| s.slm_size);
                 let _ = core::fmt::write(
                     out,
-                    format_args!("P(vs={vs:#x}/{vslm},fs={fs:#x}/{fslm},a={},s={})", p.vertex_attrs.len(), p.vertex_streams.len()),
+                    format_args!(
+                        "P(vs={vs:#x}/{vslm},fs={fs:#x}/{fslm},a={},s={})",
+                        p.vertex_attrs.len(),
+                        p.vertex_streams.len()
+                    ),
                 );
             }
-            PassCmd::SetBindGroup { group, entries, dyn_offsets } => {
+            PassCmd::SetBindGroup {
+                group,
+                entries,
+                dyn_offsets,
+            } => {
                 let _ = core::fmt::write(out, format_args!("BG{group}("));
                 let mut cur = 0usize;
                 let offs = dyn_offsets.as_slice();
                 for e in entries.iter() {
                     match e {
-                        BoundResource::Buffer { binding, va, buf_end, size, explicit_size, uniform, storage, dynamic_offset } => {
-                            let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut cur);
-                            let tag = if *storage { "S" } else if *uniform { "U" } else { "B" };
-                            let _ = core::fmt::write(out, format_args!("{tag}{binding}={rva:#x}:{rsz}/{buf_end:#x},"));
+                        BoundResource::Buffer {
+                            binding,
+                            va,
+                            buf_end,
+                            size,
+                            explicit_size,
+                            uniform,
+                            storage,
+                            dynamic_offset,
+                        } => {
+                            let (rva, rsz) = resolve_buffer_binding(
+                                *va,
+                                *buf_end,
+                                *size,
+                                *explicit_size,
+                                *dynamic_offset,
+                                offs,
+                                &mut cur,
+                            );
+                            let tag = if *storage {
+                                "S"
+                            } else if *uniform {
+                                "U"
+                            } else {
+                                "B"
+                            };
+                            let _ = core::fmt::write(
+                                out,
+                                format_args!("{tag}{binding}={rva:#x}:{rsz}/{buf_end:#x},"),
+                            );
                         }
                         BoundResource::Texture { binding, tex } => {
                             let tva = tex.vram.map_or(0, |v| v.gpu_va);
-                            let _ = core::fmt::write(out, format_args!("T{binding}={tva:#x}({}x{}p{}b{}),", tex.width, tex.height, tex.pitch_bytes, tex.bpp));
+                            let _ = core::fmt::write(
+                                out,
+                                format_args!(
+                                    "T{binding}={tva:#x}({}x{}p{}b{}),",
+                                    tex.width, tex.height, tex.pitch_bytes, tex.bpp
+                                ),
+                            );
                         }
                         BoundResource::Sampler { binding, .. } => {
                             let _ = core::fmt::write(out, format_args!("M{binding},"));
@@ -3632,7 +4033,10 @@ fn describe_pass_cmds_into(out: &mut String, cmds: &[PassCmd]) {
                 let _ = core::fmt::write(out, format_args!("VB{slot}({va:#x}:{size})"));
             }
             PassCmd::SetIndexBuffer { va, size, is_u32 } => {
-                let _ = core::fmt::write(out, format_args!("IB({va:#x}:{size},u{})", if *is_u32 { 32 } else { 16 }));
+                let _ = core::fmt::write(
+                    out,
+                    format_args!("IB({va:#x}:{size},u{})", if *is_u32 { 32 } else { 16 }),
+                );
             }
             PassCmd::SetScissor { x, y, w, h } => {
                 let _ = core::fmt::write(out, format_args!("SC({x},{y},{w},{h})"));
@@ -3640,11 +4044,28 @@ fn describe_pass_cmds_into(out: &mut String, cmds: &[PassCmd]) {
             PassCmd::SetViewport { w, h, .. } => {
                 let _ = core::fmt::write(out, format_args!("VP({},{})", *w as u32, *h as u32));
             }
-            PassCmd::Draw { first, count, first_inst, inst_count } => {
-                let _ = core::fmt::write(out, format_args!("D({first}+{count}x{inst_count}@{first_inst})"));
+            PassCmd::Draw {
+                first,
+                count,
+                first_inst,
+                inst_count,
+            } => {
+                let _ = core::fmt::write(
+                    out,
+                    format_args!("D({first}+{count}x{inst_count}@{first_inst})"),
+                );
             }
-            PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
-                let _ = core::fmt::write(out, format_args!("DI({first}+{count}bv{base_vertex}x{inst_count}@{first_inst})"));
+            PassCmd::DrawIndexed {
+                first,
+                count,
+                base_vertex,
+                first_inst,
+                inst_count,
+            } => {
+                let _ = core::fmt::write(
+                    out,
+                    format_args!("DI({first}+{count}bv{base_vertex}x{inst_count}@{first_inst})"),
+                );
             }
         }
     }
@@ -3665,7 +4086,8 @@ fn execute_render_pass_0xc597(
         (None, None) => return,
     };
     let rt_vram = rt_opt.and_then(|rt| rt.vram);
-    let has_depth_vram = depth_target.is_some_and(|dt| dt.vram.is_some() && dt.depth_format.is_some());
+    let has_depth_vram =
+        depth_target.is_some_and(|dt| dt.vram.is_some() && dt.depth_format.is_some());
     if rt_vram.is_none() && !has_depth_vram {
         if DRY_RUN_PB_ENCODE.load(Ordering::Relaxed) {
             let words = emit_pass_dry_run_0xc597(pass_w, pass_h, clear_rgba, cmds);
@@ -3681,8 +4103,8 @@ fn execute_render_pass_0xc597(
                 (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                 (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
             ];
-            for dst in sh.chunks_exact_mut(4) {
-                dst.copy_from_slice(&px);
+            for dst in sh.as_chunks_mut::<4>().0 {
+                *dst = px;
             }
         }
         return;
@@ -3693,11 +4115,18 @@ fn execute_render_pass_0xc597(
     }
 
     let scratch = acquire_pass_scratch();
-    let bl_target = if has_depth_vram { rt_opt.and_then(|rt| rt.ensure_bl_vram()) } else { None };
+    let bl_target = if has_depth_vram {
+        rt_opt.and_then(|rt| rt.ensure_bl_vram())
+    } else {
+        None
+    };
     let max_slm = cmds
         .iter()
         .filter_map(|c| match c {
-            PassCmd::SetPipeline(p) => Some(p.vs.map_or(0, |s| s.slm_size).max(p.fs.map_or(0, |s| s.slm_size))),
+            PassCmd::SetPipeline(p) => Some(
+                p.vs.map_or(0, |s| s.slm_size)
+                    .max(p.fs.map_or(0, |s| s.slm_size)),
+            ),
             _ => None,
         })
         .max()
@@ -3725,22 +4154,37 @@ fn execute_render_pass_0xc597(
     }
     let encode_tex_desc = |tex: &TextureInner| -> Option<[u8; 32]> {
         if tex.depth_format == Some(nvgpu_3d::ZT_FORMAT_ZF32) {
-            return tex.vram.map(|tv| TicDesc::block_linear_2d_r32f(tv.gpu_va, tex.width, tex.height, 0).to_bytes());
+            return tex.vram.map(|tv| {
+                TicDesc::block_linear_2d_r32f(tv.gpu_va, tex.width, tex.height, 0).to_bytes()
+            });
         }
         let use_bl = tex.active_bl.load(Ordering::Acquire);
-        let bl_s = if use_bl { tex.bl_vram.lock().ok().and_then(|g| *g) } else { None };
+        let bl_s = if use_bl {
+            tex.bl_vram.lock().ok().and_then(|g| *g)
+        } else {
+            None
+        };
         if let Some(tv) = bl_s {
             Some(if tex.bpp == 1 {
                 TicDesc::block_linear_2d_r8(tv.gpu_va, tex.width, tex.height, 0).to_bytes()
             } else {
-                TicDesc::block_linear_2d_rgba8(tv.gpu_va, tex.width, tex.height, 0, tex.bgra).to_bytes()
+                TicDesc::block_linear_2d_rgba8(tv.gpu_va, tex.width, tex.height, 0, tex.bgra)
+                    .to_bytes()
             })
         } else {
             tex.vram.map(|tv| {
                 if tex.bpp == 1 {
-                    TicDesc::pitch_2d_r8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes).to_bytes()
+                    TicDesc::pitch_2d_r8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes)
+                        .to_bytes()
                 } else {
-                    TicDesc::pitch_2d_rgba8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes, tex.bgra).to_bytes()
+                    TicDesc::pitch_2d_rgba8(
+                        tv.gpu_va,
+                        tex.width,
+                        tex.height,
+                        tex.pitch_bytes,
+                        tex.bgra,
+                    )
+                    .to_bytes()
                 }
             })
         }
@@ -3784,7 +4228,13 @@ fn execute_render_pass_0xc597(
             nvgpu_3d::emit_vertex_stream_substitute(&mut pb, pool.gpu_va + 16 * 1024);
         }
         if let Some((slm_va, slm_size, bytes_per_warp, bytes_per_tpc)) = slm_binding {
-            nvgpu_3d::emit_bind_shader_local_memory(&mut pb, slm_va, slm_size, bytes_per_warp, bytes_per_tpc);
+            nvgpu_3d::emit_bind_shader_local_memory(
+                &mut pb,
+                slm_va,
+                slm_size,
+                bytes_per_warp,
+                bytes_per_tpc,
+            );
         }
         GraphicsPipelineState {
             width: pass_w,
@@ -3798,14 +4248,24 @@ fn execute_render_pass_0xc597(
         match (rt_opt, rt_vram, bl_target) {
             (Some(rt), _, Some(bl)) => {
                 rt.active_bl.store(true, Ordering::Release);
-                nvgpu_3d::emit_bind_color_target_block_linear(&mut pb, bl.gpu_va, rt.width, rt.height, rt.bpp, rt.bgra);
+                nvgpu_3d::emit_bind_color_target_block_linear(
+                    &mut pb, bl.gpu_va, rt.width, rt.height, rt.bpp, rt.bgra,
+                );
                 if let Some(rgba) = clear_rgba {
                     nvgpu_3d::emit_clear_color(&mut pb, rgba);
                 }
             }
             (Some(rt), Some(rv), None) => {
                 rt.active_bl.store(false, Ordering::Release);
-                nvgpu_3d::emit_bind_color_target_pitch_bpp(&mut pb, rv.gpu_va, rt.width, rt.height, rt.pitch_bytes, rt.bpp, rt.bgra);
+                nvgpu_3d::emit_bind_color_target_pitch_bpp(
+                    &mut pb,
+                    rv.gpu_va,
+                    rt.width,
+                    rt.height,
+                    rt.pitch_bytes,
+                    rt.bpp,
+                    rt.bgra,
+                );
                 if let Some(rgba) = clear_rgba {
                     nvgpu_3d::emit_clear_color(&mut pb, rgba);
                 }
@@ -3840,7 +4300,12 @@ fn execute_render_pass_0xc597(
             batch.begin_batch();
             let mut end = start;
             while end < cmds.len() {
-                if let PassCmd::SetBindGroup { group, entries, dyn_offsets } = &cmds[end] {
+                if let PassCmd::SetBindGroup {
+                    group,
+                    entries,
+                    dyn_offsets,
+                } = &cmds[end]
+                {
                     let mut conflict = false;
                     let mut needs_ssbo = false;
                     let mut cached_tics: [Option<[u8; 32]>; 16] = [None; 16];
@@ -3908,14 +4373,34 @@ fn execute_render_pass_0xc597(
                                     batch.write_tsc(slot, &desc);
                                 }
                             }
-                            BoundResource::Buffer { binding, va, buf_end, size, explicit_size, storage: true, dynamic_offset, .. } => {
-                                let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut dyn_cur);
+                            BoundResource::Buffer {
+                                binding,
+                                va,
+                                buf_end,
+                                size,
+                                explicit_size,
+                                storage: true,
+                                dynamic_offset,
+                                ..
+                            } => {
+                                let (rva, rsz) = resolve_buffer_binding(
+                                    *va,
+                                    *buf_end,
+                                    *size,
+                                    *explicit_size,
+                                    *dynamic_offset,
+                                    offs,
+                                    &mut dyn_cur,
+                                );
                                 let slot = (*group as usize) * 8 + (*binding as usize);
                                 if batch.write_ssbo_entry(slot, rva, rsz) {
                                     touched_ssbo = true;
                                 }
                             }
-                            BoundResource::Buffer { dynamic_offset: true, .. } => {
+                            BoundResource::Buffer {
+                                dynamic_offset: true,
+                                ..
+                            } => {
                                 dyn_cur += 1;
                             }
                             BoundResource::Buffer { .. } => {}
@@ -3939,10 +4424,19 @@ fn execute_render_pass_0xc597(
                     )?;
                 }
                 if batch.has_dirty_tex_pools() {
-                    nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + TEX_POOL_BYTES as u64, 63);
+                    nvgpu_3d::emit_bind_tex_pools(
+                        &mut pb,
+                        pool.gpu_va,
+                        63,
+                        pool.gpu_va + TEX_POOL_BYTES as u64,
+                        63,
+                    );
                 }
                 for (si, snap) in batch.ssbo_snaps().iter().enumerate() {
-                    st.upload_bytes_to_vram(pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64, snap)?;
+                    st.upload_bytes_to_vram(
+                        pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64,
+                        snap,
+                    )?;
                 }
             }
             for (ci, cmd) in cmds.iter().enumerate().take(end).skip(start) {
@@ -3957,8 +4451,8 @@ fn execute_render_pass_0xc597(
                         } else {
                             (None, None)
                         };
-                        pipeline_ready = live_vs.is_some()
-                            && (rt_opt.is_none() || live_fs.is_some());
+                        pipeline_ready =
+                            live_vs.is_some() && (rt_opt.is_none() || live_fs.is_some());
                         topology = p.topology;
                         streams = p.vertex_streams.as_slice();
                         GraphicsPipelineState {
@@ -3987,65 +4481,136 @@ fn execute_render_pass_0xc597(
                         }
                         for loc in 0..16u32 {
                             if (active_mask & (1u32 << loc)) == 0 {
-                                nvgpu_3d::emit_vertex_attr(&mut pb, loc, nvgpu_3d::encode_vertex_attr_inactive());
+                                nvgpu_3d::emit_vertex_attr(
+                                    &mut pb,
+                                    loc,
+                                    nvgpu_3d::encode_vertex_attr_inactive(),
+                                );
                             }
                         }
                         let zero_cb = scratch.map(|s| s.gpu_va + 16 * 1024);
                         if let Some(vs) = live_vs {
                             if vs.const_size > 0 {
                                 if cbuf_cache.bind_vs(0, vs.const_va, vs.const_size) {
-                                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
+                                    nvgpu_3d::emit_bind_cbuf(
+                                        &mut pb,
+                                        BIND_GROUP_VERTEX,
+                                        0,
+                                        vs.const_va,
+                                        vs.const_size,
+                                    );
                                 }
                             } else if let Some(zva) = zero_cb
                                 && cbuf_cache.bind_vs(0, zva, 256)
                             {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, zva, 256);
                             }
-                            nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
+                            nvgpu_3d::emit_bind_shader_stage(
+                                &mut pb,
+                                SHADER_TYPE_VERTEX,
+                                BIND_GROUP_VERTEX,
+                                vs.hdr_va,
+                                vs.num_gprs,
+                            );
                         }
                         if let Some(fs) = live_fs {
                             if fs.const_size > 0 {
                                 if cbuf_cache.bind_fs(0, fs.const_va, fs.const_size) {
-                                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
+                                    nvgpu_3d::emit_bind_cbuf(
+                                        &mut pb,
+                                        BIND_GROUP_PIXEL,
+                                        0,
+                                        fs.const_va,
+                                        fs.const_size,
+                                    );
                                 }
                             } else if let Some(zva) = zero_cb
                                 && cbuf_cache.bind_fs(0, zva, 256)
                             {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, zva, 256);
                             }
-                            nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
+                            nvgpu_3d::emit_bind_shader_stage(
+                                &mut pb,
+                                SHADER_TYPE_PIXEL,
+                                BIND_GROUP_PIXEL,
+                                fs.hdr_va,
+                                fs.num_gprs,
+                            );
                         } else {
                             nvgpu_3d::emit_disable_shader_stage(&mut pb, SHADER_TYPE_PIXEL);
                         }
-                        for slot in 0..16usize {
+                        for (slot, bound_vb) in bound_vbs.iter().enumerate() {
                             if let Some(&(stride, per_inst)) = streams.get(slot)
-                                && let Some((va, size)) = bound_vbs[slot]
+                                && let Some((va, size)) = *bound_vb
                             {
-                                nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, slot as u32, va, size, stride, per_inst);
+                                nvgpu_3d::emit_bind_vertex_stream_ex(
+                                    &mut pb,
+                                    slot as u32,
+                                    va,
+                                    size,
+                                    stride,
+                                    per_inst,
+                                );
                             } else {
                                 nvgpu_3d::emit_disable_vertex_stream(&mut pb, slot as u32);
                             }
                         }
                     }
-                    PassCmd::SetBindGroup { group, entries, dyn_offsets } => {
+                    PassCmd::SetBindGroup {
+                        group,
+                        entries,
+                        dyn_offsets,
+                    } => {
                         let mut dyn_cur = 0usize;
                         let offs = dyn_offsets.as_slice();
                         for e in entries.iter() {
                             match e {
-                                BoundResource::Buffer { binding, va, buf_end, size, explicit_size, uniform: true, dynamic_offset, .. } => {
-                                    let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut dyn_cur);
+                                BoundResource::Buffer {
+                                    binding,
+                                    va,
+                                    buf_end,
+                                    size,
+                                    explicit_size,
+                                    uniform: true,
+                                    dynamic_offset,
+                                    ..
+                                } => {
+                                    let (rva, rsz) = resolve_buffer_binding(
+                                        *va,
+                                        *buf_end,
+                                        *size,
+                                        *explicit_size,
+                                        *dynamic_offset,
+                                        offs,
+                                        &mut dyn_cur,
+                                    );
                                     if *binding == 0 {
                                         last_u0 = Some((rva, rsz));
                                     }
                                     let cbuf_slot = (2 + group * 3 + binding) % 14;
                                     if cbuf_cache.bind_vs(cbuf_slot, rva, rsz) {
-                                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, rva, rsz);
+                                        nvgpu_3d::emit_bind_cbuf(
+                                            &mut pb,
+                                            BIND_GROUP_VERTEX,
+                                            cbuf_slot,
+                                            rva,
+                                            rsz,
+                                        );
                                     }
                                     if cbuf_cache.bind_fs(cbuf_slot, rva, rsz) {
-                                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, rva, rsz);
+                                        nvgpu_3d::emit_bind_cbuf(
+                                            &mut pb,
+                                            BIND_GROUP_PIXEL,
+                                            cbuf_slot,
+                                            rva,
+                                            rsz,
+                                        );
                                     }
                                 }
-                                BoundResource::Buffer { dynamic_offset: true, .. } => {
+                                BoundResource::Buffer {
+                                    dynamic_offset: true,
+                                    ..
+                                } => {
                                     dyn_cur += 1;
                                 }
                                 _ => {}
@@ -4054,10 +4619,22 @@ fn execute_render_pass_0xc597(
                         if let (Some(pool), Some(si)) = (scratch, batch.cmd_ssbo_index(ci)) {
                             let table_va = pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64;
                             if cbuf_cache.bind_vs(15, table_va, SSBO_SNAP_BYTES as u32) {
-                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 15, table_va, SSBO_SNAP_BYTES as u32);
+                                nvgpu_3d::emit_bind_cbuf(
+                                    &mut pb,
+                                    BIND_GROUP_VERTEX,
+                                    15,
+                                    table_va,
+                                    SSBO_SNAP_BYTES as u32,
+                                );
                             }
                             if cbuf_cache.bind_fs(15, table_va, SSBO_SNAP_BYTES as u32) {
-                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 15, table_va, SSBO_SNAP_BYTES as u32);
+                                nvgpu_3d::emit_bind_cbuf(
+                                    &mut pb,
+                                    BIND_GROUP_PIXEL,
+                                    15,
+                                    table_va,
+                                    SSBO_SNAP_BYTES as u32,
+                                );
                             }
                         }
                     }
@@ -4069,7 +4646,9 @@ fn execute_render_pass_0xc597(
                             bound_vbs[*slot as usize] = Some((*va, *size));
                         }
                         if let Some(&(stride, per_inst)) = streams.get(*slot as usize) {
-                            nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, *slot, *va, *size, stride, per_inst);
+                            nvgpu_3d::emit_bind_vertex_stream_ex(
+                                &mut pb, *slot, *va, *size, stride, per_inst,
+                            );
                         }
                     }
                     PassCmd::SetIndexBuffer { va, size, is_u32 } => {
@@ -4079,18 +4658,51 @@ fn execute_render_pass_0xc597(
                         cur_scissor = Some((*x, *y, *w, *h));
                         nvgpu_3d::emit_scissor(&mut pb, *x, *y, *w, *h);
                     }
-                    PassCmd::SetViewport { x, y, w, h, min_d, max_d } => {
+                    PassCmd::SetViewport {
+                        x,
+                        y,
+                        w,
+                        h,
+                        min_d,
+                        max_d,
+                    } => {
                         cur_viewport = Some((*x, *y, *w, *h, *min_d, *max_d));
                         nvgpu_3d::emit_viewport(&mut pb, *x, *y, *w, *h, *min_d, *max_d);
                     }
-                    PassCmd::Draw { first, count, first_inst, inst_count } => {
+                    PassCmd::Draw {
+                        first,
+                        count,
+                        first_inst,
+                        inst_count,
+                    } => {
                         if pipeline_ready {
-                            nvgpu_3d::emit_draw_arrays_instanced(&mut pb, topology, *first, *count, *first_inst, *inst_count);
+                            nvgpu_3d::emit_draw_arrays_instanced(
+                                &mut pb,
+                                topology,
+                                *first,
+                                *count,
+                                *first_inst,
+                                *inst_count,
+                            );
                         }
                     }
-                    PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
+                    PassCmd::DrawIndexed {
+                        first,
+                        count,
+                        base_vertex,
+                        first_inst,
+                        inst_count,
+                    } => {
                         if pipeline_ready {
-                            nvgpu_3d::emit_draw_indexed_instanced(&mut pb, topology, *first, *count, *base_vertex, *first_inst, *inst_count);
+                            nvgpu_3d::emit_draw_indexed_instanced(
+                                &mut pb,
+                                topology,
+                                *first,
+                                *count,
+                                *base_vertex,
+                                *first_inst,
+                                *inst_count,
+                            );
                         }
                     }
                 }
@@ -4109,7 +4721,12 @@ fn execute_render_pass_0xc597(
                                     tex.vram
                                 };
                                 sl.map(|v| {
-                                    ((*group as usize) * 16 + (*binding as usize), v.gpu_va, v.size, bl)
+                                    (
+                                        (*group as usize) * 16 + (*binding as usize),
+                                        v.gpu_va,
+                                        v.size,
+                                        bl,
+                                    )
                                 })
                             }
                             _ => None,
@@ -4124,7 +4741,15 @@ fn execute_render_pass_0xc597(
                     rt_vram,
                     bl_target,
                     depth_target,
-                    (pass_w, pass_h, max_slm, slm_binding, start, end, total_words),
+                    (
+                        pass_w,
+                        pass_h,
+                        max_slm,
+                        slm_binding,
+                        start,
+                        end,
+                        total_words,
+                    ),
                     cur_pipe,
                     last_t0,
                     last_u0,
@@ -4159,7 +4784,6 @@ fn execute_render_pass_0xc597(
 /// Mesa NAK `sm_75` vertex and fragment shaders, clearing a `64x64 RGBA8` texture, drawing a
 /// shaded RGB triangle on `TURING_A` (`0xC597`), copying back to a mapped buffer, and verifying pixels.
 pub fn run_3d_probe() -> Result<String, String> {
-
     const W: u32 = 64;
     const H: u32 = 64;
     const BPR: u32 = W * 4;
@@ -4175,8 +4799,18 @@ pub fn run_3d_probe() -> Result<String, String> {
         PassthroughCapability::InternalProbe(trusted.nonce),
     )?;
 
-    let vs_words = nvgpu_3d::encode_crnv_words(0, nvgpu_3d_shaders::TRI_VS_NUM_GPRS, &nvgpu_3d_shaders::TRI_VS_HDR, nvgpu_3d_shaders::TRI_VS_CODE);
-    let fs_words = nvgpu_3d::encode_crnv_words(4, nvgpu_3d_shaders::TRI_FS_NUM_GPRS, &nvgpu_3d_shaders::TRI_FS_HDR, nvgpu_3d_shaders::TRI_FS_CODE);
+    let vs_words = nvgpu_3d::encode_crnv_words(
+        0,
+        nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_VS_HDR,
+        nvgpu_3d_shaders::TRI_VS_CODE,
+    );
+    let fs_words = nvgpu_3d::encode_crnv_words(
+        4,
+        nvgpu_3d_shaders::TRI_FS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_FS_HDR,
+        nvgpu_3d_shaders::TRI_FS_CODE,
+    );
     let vs_mod = unsafe {
         device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
             label: Some("crnv-tri-vs"),
@@ -4215,7 +4849,11 @@ pub fn run_3d_probe() -> Result<String, String> {
     });
     let rt = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("crnv-tri-rt"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -4241,7 +4879,12 @@ pub fn run_3d_probe() -> Result<String, String> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 16.0 / 255.0, g: 24.0 / 255.0, b: 48.0 / 255.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 16.0 / 255.0,
+                        g: 24.0 / 255.0,
+                        b: 48.0 / 255.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -4263,7 +4906,11 @@ pub fn run_3d_probe() -> Result<String, String> {
                 rows_per_image: Some(H),
             },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
     );
     let _ = queue.submit([enc.finish()]);
 
@@ -4275,12 +4922,26 @@ pub fn run_3d_probe() -> Result<String, String> {
     let bg = [16u8, 24, 48, 255];
     let corner = [mapped[0], mapped[1], mapped[2], mapped[3]];
     let c_off = ((32 * W + 32) * 4) as usize;
-    let center = [mapped[c_off], mapped[c_off + 1], mapped[c_off + 2], mapped[c_off + 3]];
-    let shaded_px = mapped.chunks_exact(4).filter(|p| *p != bg).count();
+    let center = [
+        mapped[c_off],
+        mapped[c_off + 1],
+        mapped[c_off + 2],
+        mapped[c_off + 3],
+    ];
+    let shaded_px = mapped
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p != bg)
+        .count();
     drop(mapped);
     readback.unmap();
 
-    let ok = if hw { corner == bg && shaded_px == 1152 } else { corner == bg };
+    let ok = if hw {
+        corner == bg && shaded_px == 1152
+    } else {
+        corner == bg
+    };
     let mut out = String::with_capacity(160);
     write_wgpu_probe_json_into(
         &mut out,
@@ -4372,8 +5033,30 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     // Instance 0: inner green square at z=0.25 (drawn first).
     // Instance 1: larger red square at z=0.75 (drawn second; depth Less keeps center green).
     let inst_floats: [f32; 24] = [
-        -0.5, -0.5, 0.5, 0.5, 40.0 / 255.0, 210.0 / 255.0, 80.0 / 255.0, 1.0, 0.25, 0.0, 0.0, 0.0,
-        -0.85, -0.85, 0.85, 0.85, 220.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0, 1.0, 0.75, 0.0, 0.0, 0.0,
+        -0.5,
+        -0.5,
+        0.5,
+        0.5,
+        40.0 / 255.0,
+        210.0 / 255.0,
+        80.0 / 255.0,
+        1.0,
+        0.25,
+        0.0,
+        0.0,
+        0.0,
+        -0.85,
+        -0.85,
+        0.85,
+        0.85,
+        220.0 / 255.0,
+        40.0 / 255.0,
+        40.0 / 255.0,
+        1.0,
+        0.75,
+        0.0,
+        0.0,
+        0.0,
     ];
     let mut inst_bytes = [0u8; 96];
     for (i, f) in inst_floats.iter().enumerate() {
@@ -4444,7 +5127,11 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     });
     let rt = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ext-rt"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -4455,7 +5142,11 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     });
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ext-depth"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -4483,7 +5174,12 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 16.0 / 255.0, g: 24.0 / 255.0, b: 48.0 / 255.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 16.0 / 255.0,
+                        g: 24.0 / 255.0,
+                        b: 48.0 / 255.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -4506,7 +5202,11 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
                 rows_per_image: Some(H),
             },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
     );
     let _ = queue.submit([enc_nd.finish()]);
     let raw_nd_err = LAST_RENDER_ERR
@@ -4539,7 +5239,12 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 16.0 / 255.0, g: 24.0 / 255.0, b: 48.0 / 255.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 16.0 / 255.0,
+                        g: 24.0 / 255.0,
+                        b: 48.0 / 255.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -4569,7 +5274,11 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
                 rows_per_image: Some(H),
             },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
     );
     let _ = queue.submit([enc.finish()]);
 
@@ -4585,14 +5294,28 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     let corner = at(0, 0);
     let outer = at(10, 32);
     let center = at(32, 32);
-    let green_px = mapped.chunks_exact(4).filter(|p| *p == [40, 210, 80, 255]).count();
-    let red_px = mapped.chunks_exact(4).filter(|p| *p == [220, 40, 40, 255]).count();
+    let green_px = mapped
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p == [40, 210, 80, 255])
+        .count();
+    let red_px = mapped
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p == [220, 40, 40, 255])
+        .count();
     drop(mapped);
     readback.unmap();
 
     let _ = unregister_shader_pack(pack_id);
 
-    let last_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
+    let last_err = LAST_RENDER_ERR
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_default();
     let mut err_escaped = String::new();
     let err_esc = quote_to_single_quote_cow(&last_err, &mut err_escaped);
     let pack_hits_delta = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) - hits_before;
@@ -4632,10 +5355,15 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
 }
 
 pub fn status_json() -> String {
-    let ((pack_count, pack_entries), handle_count, expected_compiler) = with_shader_registry(|reg| {
-        (reg.pack_stats(), reg.handle_count(), reg.expected_compiler_id())
-    })
-    .unwrap_or(((0, 0), 0, expected_compiler_id()));
+    let ((pack_count, pack_entries), handle_count, expected_compiler) =
+        with_shader_registry(|reg| {
+            (
+                reg.pack_stats(),
+                reg.handle_count(),
+                reg.expected_compiler_id(),
+            )
+        })
+        .unwrap_or(((0, 0), 0, expected_compiler_id()));
     let mut out = String::with_capacity(512);
     write_wgpu_custom_status_json_into(
         &mut out,
@@ -4739,7 +5467,11 @@ fn emit_pass_dry_run_0xc597(
                 }
                 for loc in 0..16u32 {
                     if (active_mask & (1u32 << loc)) == 0 {
-                        nvgpu_3d::emit_vertex_attr(&mut pb, loc, nvgpu_3d::encode_vertex_attr_inactive());
+                        nvgpu_3d::emit_vertex_attr(
+                            &mut pb,
+                            loc,
+                            nvgpu_3d::encode_vertex_attr_inactive(),
+                        );
                     }
                 }
                 let vs = p.vs.unwrap_or(stub);
@@ -4747,35 +5479,91 @@ fn emit_pass_dry_run_0xc597(
                 if cbuf_cache.bind_vs(0, 0x2001_0000, 256) {
                     nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, 0x2001_0000, 256);
                 }
-                nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
+                nvgpu_3d::emit_bind_shader_stage(
+                    &mut pb,
+                    SHADER_TYPE_VERTEX,
+                    BIND_GROUP_VERTEX,
+                    vs.hdr_va,
+                    vs.num_gprs,
+                );
                 if cbuf_cache.bind_fs(0, 0x2001_0000, 256) {
                     nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, 0x2001_0000, 256);
                 }
-                nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
+                nvgpu_3d::emit_bind_shader_stage(
+                    &mut pb,
+                    SHADER_TYPE_PIXEL,
+                    BIND_GROUP_PIXEL,
+                    fs.hdr_va,
+                    fs.num_gprs,
+                );
                 for (slot, vb) in bound_vbs.iter().enumerate() {
-                    if let (Some(&(stride, per_inst)), Some((va, size))) = (streams.get(slot), *vb) {
-                        nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, slot as u32, va, size, stride, per_inst);
+                    if let (Some(&(stride, per_inst)), Some((va, size))) = (streams.get(slot), *vb)
+                    {
+                        nvgpu_3d::emit_bind_vertex_stream_ex(
+                            &mut pb,
+                            slot as u32,
+                            va,
+                            size,
+                            stride,
+                            per_inst,
+                        );
                     } else {
                         nvgpu_3d::emit_disable_vertex_stream(&mut pb, slot as u32);
                     }
                 }
             }
-            PassCmd::SetBindGroup { group, entries, dyn_offsets } => {
+            PassCmd::SetBindGroup {
+                group,
+                entries,
+                dyn_offsets,
+            } => {
                 let mut dyn_cur = 0usize;
                 let offs = dyn_offsets.as_slice();
                 for e in entries.iter() {
                     match e {
-                        BoundResource::Buffer { binding, va, buf_end, size, explicit_size, uniform: true, dynamic_offset, .. } => {
-                            let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut dyn_cur);
+                        BoundResource::Buffer {
+                            binding,
+                            va,
+                            buf_end,
+                            size,
+                            explicit_size,
+                            uniform: true,
+                            dynamic_offset,
+                            ..
+                        } => {
+                            let (rva, rsz) = resolve_buffer_binding(
+                                *va,
+                                *buf_end,
+                                *size,
+                                *explicit_size,
+                                *dynamic_offset,
+                                offs,
+                                &mut dyn_cur,
+                            );
                             let cbuf_slot = (2 + group * 3 + binding) % 14;
                             if cbuf_cache.bind_vs(cbuf_slot, rva, rsz) {
-                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, rva, rsz);
+                                nvgpu_3d::emit_bind_cbuf(
+                                    &mut pb,
+                                    BIND_GROUP_VERTEX,
+                                    cbuf_slot,
+                                    rva,
+                                    rsz,
+                                );
                             }
                             if cbuf_cache.bind_fs(cbuf_slot, rva, rsz) {
-                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, rva, rsz);
+                                nvgpu_3d::emit_bind_cbuf(
+                                    &mut pb,
+                                    BIND_GROUP_PIXEL,
+                                    cbuf_slot,
+                                    rva,
+                                    rsz,
+                                );
                             }
                         }
-                        BoundResource::Buffer { dynamic_offset: true, .. } => {
+                        BoundResource::Buffer {
+                            dynamic_offset: true,
+                            ..
+                        } => {
                             dyn_cur += 1;
                         }
                         _ => {}
@@ -4787,7 +5575,9 @@ fn emit_pass_dry_run_0xc597(
                     bound_vbs[*slot as usize] = Some((*va, *size));
                 }
                 if let Some(&(stride, per_inst)) = streams.get(*slot as usize) {
-                    nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, *slot, *va, *size, stride, per_inst);
+                    nvgpu_3d::emit_bind_vertex_stream_ex(
+                        &mut pb, *slot, *va, *size, stride, per_inst,
+                    );
                 }
             }
             PassCmd::SetIndexBuffer { va, size, is_u32 } => {
@@ -4797,15 +5587,48 @@ fn emit_pass_dry_run_0xc597(
                 cur_scissor = Some((*x, *y, *w, *h));
                 nvgpu_3d::emit_scissor(&mut pb, *x, *y, *w, *h);
             }
-            PassCmd::SetViewport { x, y, w, h, min_d, max_d } => {
+            PassCmd::SetViewport {
+                x,
+                y,
+                w,
+                h,
+                min_d,
+                max_d,
+            } => {
                 cur_viewport = Some((*x, *y, *w, *h, *min_d, *max_d));
                 nvgpu_3d::emit_viewport(&mut pb, *x, *y, *w, *h, *min_d, *max_d);
             }
-            PassCmd::Draw { first, count, first_inst, inst_count } => {
-                nvgpu_3d::emit_draw_arrays_instanced(&mut pb, topology, *first, *count, *first_inst, *inst_count);
+            PassCmd::Draw {
+                first,
+                count,
+                first_inst,
+                inst_count,
+            } => {
+                nvgpu_3d::emit_draw_arrays_instanced(
+                    &mut pb,
+                    topology,
+                    *first,
+                    *count,
+                    *first_inst,
+                    *inst_count,
+                );
             }
-            PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
-                nvgpu_3d::emit_draw_indexed_instanced(&mut pb, topology, *first, *count, *base_vertex, *first_inst, *inst_count);
+            PassCmd::DrawIndexed {
+                first,
+                count,
+                base_vertex,
+                first_inst,
+                inst_count,
+            } => {
+                nvgpu_3d::emit_draw_indexed_instanced(
+                    &mut pb,
+                    topology,
+                    *first,
+                    *count,
+                    *base_vertex,
+                    *first_inst,
+                    *inst_count,
+                );
             }
         }
     }
@@ -4997,7 +5820,15 @@ pub fn bench_direct_0xc597_keys(keys: usize, frames: usize) -> BenchLegStats {
     let mut emit_one = || -> usize {
         pb.clear();
         nvgpu_3d::emit_init_3d_context(&mut pb);
-        nvgpu_3d::emit_bind_color_target_pitch_bpp(&mut pb, 0x3000_0000, 800, 320, 800 * 4, 4, true);
+        nvgpu_3d::emit_bind_color_target_pitch_bpp(
+            &mut pb,
+            0x3000_0000,
+            800,
+            320,
+            800 * 4,
+            4,
+            true,
+        );
         nvgpu_3d::emit_clear_color(&mut pb, [0.0, 0.0, 0.0, 0.0]);
         nvgpu_3d::emit_invalidate_shaders(&mut pb);
         GraphicsPipelineState {
@@ -5017,9 +5848,21 @@ pub fn bench_direct_0xc597_keys(keys: usize, frames: usize) -> BenchLegStats {
             nvgpu_3d::emit_vertex_attr(&mut pb, loc, inactive);
         }
         nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, 0x2001_0000, 256);
-        nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, 0x2000_0000, 16);
+        nvgpu_3d::emit_bind_shader_stage(
+            &mut pb,
+            SHADER_TYPE_VERTEX,
+            BIND_GROUP_VERTEX,
+            0x2000_0000,
+            16,
+        );
         nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, 0x2001_0000, 256);
-        nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, 0x2000_0000, 16);
+        nvgpu_3d::emit_bind_shader_stage(
+            &mut pb,
+            SHADER_TYPE_PIXEL,
+            BIND_GROUP_PIXEL,
+            0x2000_0000,
+            16,
+        );
         nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, 0, 0x1000_0000, 96, 16, false);
         for slot in 1..16u32 {
             nvgpu_3d::emit_disable_vertex_stream(&mut pb, slot);

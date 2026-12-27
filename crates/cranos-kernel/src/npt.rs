@@ -12,7 +12,6 @@
 
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,7 +39,6 @@ use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 const NPT_PRESENT: u64 = 1 << 0;
 const NPT_WRITABLE: u64 = 1 << 1;
 const NPT_USER: u64 = 1 << 2;
-/// The processor sets this bit when the guest writes to the page.
 const NPT_DIRTY: u64 = 1 << 6;
 const NPT_PS_HUGE: u64 = 1 << 7;
 const NPT_TABLE_FLAGS: u64 = NPT_PRESENT | NPT_WRITABLE | NPT_USER;
@@ -233,18 +231,59 @@ impl DemandRamBitmap {
 
 const NO_MEMORY: &str = "out of physical 2 MiB frames for CoW write fault";
 
-/// Copies one page of a stored guest or of its container to a place that no guest uses.
 fn copy_page(table: &GuestMemTable, piece: usize, page: usize, to: u64) -> Result<(), String> {
-    let from = table.page_hpa(piece, page).ok_or("internal NPT error: a shared page has no place")?;
+    let from = table
+        .page_hpa(piece, page)
+        .ok_or("internal NPT error: a shared page has no place")?;
     unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_4K as usize) };
     Ok(())
+}
+
+// Flat sorted directory of owned 4 KiB NPT hierarchy pages keyed by physical address.
+// Eliminates tree internal-node allocations and pointer chasing on
+// `VMEXIT_NPF`, CoW faults, and `dynamic_hpa` walks.
+struct NptPageDir(Vec<(u64, Box<NptPage>)>);
+
+impl NptPageDir {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn get(&self, pa: &u64) -> Option<&NptPage> {
+        let idx = self.0.binary_search_by_key(pa, |&(k, _)| k).ok()?;
+        Some(&self.0[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, pa: &u64) -> Option<&mut NptPage> {
+        let idx = self.0.binary_search_by_key(pa, |&(k, _)| k).ok()?;
+        Some(&mut self.0[idx].1)
+    }
+
+    fn insert(&mut self, pa: u64, page: Box<NptPage>) {
+        match self.0.binary_search_by_key(&pa, |&(k, _)| k) {
+            Ok(idx) => self.0[idx].1 = page,
+            Err(idx) => self.0.insert(idx, (pa, page)),
+        }
+    }
+
+    fn remove(&mut self, pa: &u64) -> Option<Box<NptPage>> {
+        let idx = self.0.binary_search_by_key(pa, |&(k, _)| k).ok()?;
+        Some(self.0.remove(idx).1)
+    }
 }
 
 /// Owned 4-level AMD NPT hierarchy supporting mixed 2 MiB and 4 KiB mappings across 48-bit GPAs.
 pub struct NptTable {
     pml4: Box<NptPage>,
-    pages: BTreeMap<u64, Box<NptPage>>,
-    /// Pages that left the table. A processor can read them until the next `flush_tlb` returns.
+    pages: NptPageDir,
+    // Pages that left the table. A processor can read them until the next `flush_tlb` returns.
     old_pages: Vec<Box<NptPage>>,
     ram: GuestRamLayout,
     mem_table: Arc<GuestMemTable>,
@@ -252,11 +291,8 @@ pub struct NptTable {
     cow_shared: Option<Arc<DemandRamBitmap>>,
     demand_faults: u64,
     cow_faults: u64,
-    /// For a container that copies pages and not whole pieces.
     small: Option<PageCopies>,
-    /// The pieces of memory that the copies took.
     copy_frames: u64,
-    /// Brings the other processors out of the guest, see [`Self::with_others`].
     others_leave: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -295,9 +331,15 @@ impl NptTable {
         let pre_chunks = ((clamped / PAGE_2M) as usize).max(1).min(total_chunks);
         let mem_table = Arc::new(GuestMemTable::sparse(size_bytes));
         let demand = Some(Arc::new(DemandRamBitmap::new(ram, pre_chunks)));
+        let low_gibs = ram.low_bytes().div_ceil(1u64 << 30) as usize;
+        let high_gibs = if ram.has_high_ram() {
+            ram.high_bytes().div_ceil(1u64 << 30) as usize
+        } else {
+            0
+        };
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
-            pages: BTreeMap::new(),
+            pages: NptPageDir::with_capacity(1 + low_gibs + high_gibs),
             old_pages: Vec::new(),
             ram,
             mem_table,
@@ -357,9 +399,15 @@ impl NptTable {
         let mem_table = Arc::new(GuestMemTable::sparse(size_bytes));
         let demand = Arc::new(DemandRamBitmap::new(ram, 0));
         let cow_shared = Arc::new(DemandRamBitmap::new(ram, 0));
+        let low_gibs = ram.low_bytes().div_ceil(1u64 << 30) as usize;
+        let high_gibs = if ram.has_high_ram() {
+            ram.high_bytes().div_ceil(1u64 << 30) as usize
+        } else {
+            0
+        };
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
-            pages: BTreeMap::new(),
+            pages: NptPageDir::with_capacity(1 + low_gibs + high_gibs),
             old_pages: Vec::new(),
             ram,
             mem_table,
@@ -428,11 +476,18 @@ impl NptTable {
             }
             None => total_chunks,
         };
-        let demand = (pre_chunks < total_chunks).then(|| Arc::new(DemandRamBitmap::new(ram, pre_chunks)));
+        let demand =
+            (pre_chunks < total_chunks).then(|| Arc::new(DemandRamBitmap::new(ram, pre_chunks)));
         let mem_table = Arc::new(GuestMemTable::linear(guest_hpa, size_bytes));
+        let low_gibs = ram.low_bytes().div_ceil(1u64 << 30) as usize;
+        let high_gibs = if ram.has_high_ram() {
+            ram.high_bytes().div_ceil(1u64 << 30) as usize
+        } else {
+            0
+        };
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
-            pages: BTreeMap::new(),
+            pages: NptPageDir::with_capacity(1 + low_gibs + high_gibs),
             old_pages: Vec::new(),
             ram,
             mem_table,
@@ -502,15 +557,24 @@ impl NptTable {
 
     /// The guest can still ask CranOS for memory: a piece is new or belongs to a copy.
     pub fn can_grow(&self) -> bool {
-        let new = self.demand.as_deref().is_some_and(DemandRamBitmap::has_any_unmapped);
-        new || self.cow_shared.as_deref().is_some_and(DemandRamBitmap::has_any_mapped)
+        let new = self
+            .demand
+            .as_deref()
+            .is_some_and(DemandRamBitmap::has_any_unmapped);
+        new || self
+            .cow_shared
+            .as_deref()
+            .is_some_and(DemandRamBitmap::has_any_mapped)
     }
 
     /// The guest can read and write this page. Two processors can meet the same missing page, and the second
     /// one finds it here.
     pub fn is_private_ram(&self, gpa: u64) -> bool {
         self.ram.gpa_to_offset(gpa, 1).is_some_and(|offset| {
-            self.demand.as_ref().is_none_or(|demand| demand.is_chunk_mapped(offset >> 21)) && !self.is_cow_gpa(gpa)
+            self.demand
+                .as_ref()
+                .is_none_or(|demand| demand.is_chunk_mapped(offset >> 21))
+                && !self.is_cow_gpa(gpa)
         })
     }
 
@@ -562,7 +626,12 @@ impl NptTable {
         if let Some(ref bm) = self.demand {
             let limit = total.min(bm.chunk_count);
             for (word_idx, word) in bm.bits.iter().enumerate() {
-                npt_visit_set_bits_in_word(word_idx, word.load(Ordering::Acquire), limit, &mut emit);
+                npt_visit_set_bits_in_word(
+                    word_idx,
+                    word.load(Ordering::Acquire),
+                    limit,
+                    &mut emit,
+                );
             }
         } else {
             for chunk_idx in 0..total {
@@ -623,14 +692,14 @@ impl NptTable {
         self.copy_frames * PAGE_2M
     }
 
-    /// Makes the pages around `gpa` private. The piece of `gpa` is shared at least in part.
     fn copy_pages(
         &mut self,
         gpa: u64,
         alloc_frame: impl FnOnce() -> Option<u64>,
         mut flush_tlb: impl FnMut(),
     ) -> Result<bool, String> {
-        let (Some(offset), Some(small)) = (self.ram.gpa_to_offset(gpa, 1), self.small.as_mut()) else {
+        let (Some(offset), Some(small)) = (self.ram.gpa_to_offset(gpa, 1), self.small.as_mut())
+        else {
             return Ok(false);
         };
         let piece = offset >> 21;
@@ -654,7 +723,6 @@ impl NptTable {
         }
     }
 
-    /// Copies a whole piece. `gpa` lies in it.
     fn copy_piece(
         &mut self,
         piece: usize,
@@ -674,8 +742,6 @@ impl NptTable {
         self.commit_cow_frame(gpa, to, flush_tlb)
     }
 
-    /// Copies pages of a piece that are not private yet. `gpa` lies in this piece. Without enough memory
-    /// nothing changes. The caller flushes the TLB.
     fn copy_some(
         &mut self,
         piece: usize,
@@ -690,13 +756,22 @@ impl NptTable {
         let pt_pa = self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, None)?;
         let mut took_frame = false;
         let counted = || alloc_frame().inspect(|_| took_frame = true);
-        let has_place = self.small.as_mut().ok_or(NO_TABLE)?.reserve(pages.len(), counted);
+        let has_place = self
+            .small
+            .as_mut()
+            .ok_or(NO_TABLE)?
+            .reserve(pages.len(), counted);
         self.copy_frames += u64::from(took_frame);
         if !has_place || !(self.mem_table.is_split(piece) || self.mem_table.split_chunk(piece)) {
             return Err(String::from(NO_MEMORY));
         }
         for page in pages {
-            let to = self.small.as_mut().ok_or(NO_TABLE)?.take(piece, page).ok_or_else(|| String::from(NO_MEMORY))?;
+            let to = self
+                .small
+                .as_mut()
+                .ok_or(NO_TABLE)?
+                .take(piece, page)
+                .ok_or_else(|| String::from(NO_MEMORY))?;
             copy_page(&self.mem_table, piece, page, to)?;
             let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
             self.page_mut(pt_pa)?[page] = entry;
@@ -707,22 +782,30 @@ impl NptTable {
         Ok(())
     }
 
-    /// The place of a piece in the memory of the guest.
     fn piece_gpa(&self, piece: usize) -> u64 {
         let low = (self.ram.low_bytes() / PAGE_2M) as usize;
-        if piece < low { piece as u64 * PAGE_2M } else { HIGH_RAM_GPA_BASE + (piece - low) as u64 * PAGE_2M }
+        if piece < low {
+            piece as u64 * PAGE_2M
+        } else {
+            HIGH_RAM_GPA_BASE + (piece - low) as u64 * PAGE_2M
+        }
     }
 
     /// Copies pages before the first step of the guest, see [`cranos_runtime::page_copies::StartPages`].
     /// Without enough memory the rest stays shared, and the container copies it at its first write.
-    pub fn copy_before_start(&mut self, known: &PageSet, mut alloc_frame: impl FnMut() -> Option<u64>) {
+    pub fn copy_before_start(
+        &mut self,
+        known: &PageSet,
+        mut alloc_frame: impl FnMut() -> Option<u64>,
+    ) {
         for (piece, pages) in known.pieces() {
             let gpa = self.piece_gpa(piece);
             if self.small.is_none() || !self.is_cow_gpa(gpa) {
                 continue;
             }
             let done = if pages.len() > PageCopies::MANY {
-                self.copy_piece(piece, gpa, &mut alloc_frame, || {}).map(|_| ())
+                self.copy_piece(piece, gpa, &mut alloc_frame, || {})
+                    .map(|_| ())
             } else {
                 self.copy_some(piece, gpa, pages.into_iter(), &mut alloc_frame)
             };
@@ -736,15 +819,20 @@ impl NptTable {
     /// example with the data of a disk. The processor marks a whole piece only once, so all its pages count.
     pub fn changed_pages(&self) -> PageSet {
         let mut changed = PageSet::default();
-        let Some(small) = &self.small else { return changed };
+        let Some(small) = &self.small else {
+            return changed;
+        };
         let (parts, whole) = small.private();
         let entry = |table: u64, at: usize| {
             // SAFETY: the page lives as long as `self`. The processor of the guest can write into it.
-            self.pages.get(&table).map_or(0, |table| unsafe { core::ptr::read_volatile(&table.0[at]) })
+            self.pages
+                .get(&table)
+                .map_or(0, |table| unsafe { core::ptr::read_volatile(&table.0[at]) })
         };
         let in_directory = |piece: usize| {
             let gpa = self.piece_gpa(piece);
-            self.lookup_pd_pa(gpa).map_or(0, |pd| entry(pd, ((gpa >> 21) & 511) as usize))
+            self.lookup_pd_pa(gpa)
+                .map_or(0, |pd| entry(pd, ((gpa >> 21) & 511) as usize))
         };
         for (piece, pages) in parts.pieces() {
             let table = in_directory(piece) & NPT_ADDR_MASK;
@@ -758,7 +846,10 @@ impl NptTable {
                 changed.insert(piece, page);
             }
         }
-        for &piece in whole.iter().filter(|&&piece| in_directory(piece) & NPT_DIRTY != 0) {
+        for &piece in whole
+            .iter()
+            .filter(|&&piece| in_directory(piece) & NPT_DIRTY != 0)
+        {
             changed.insert_piece(piece);
         }
         changed
@@ -912,7 +1003,9 @@ impl NptTable {
             Some(_) => {}
         }
         if !self.mem_table.is_sparse() {
-            return Err(String::from("commit_demand_frame requires sparse GuestMemTable"));
+            return Err(String::from(
+                "commit_demand_frame requires sparse GuestMemTable",
+            ));
         }
         if !chunk_hpa.is_multiple_of(PAGE_2M) {
             return Err(fmt_npt_sparse_frame_align_err(chunk_hpa));
@@ -951,8 +1044,9 @@ impl NptTable {
         let chunk_hpa = if let Some(base) = self.mem_table.linear_base() {
             base + (chunk_idx as u64) * PAGE_2M
         } else {
-            let hpa = alloc_frame()
-                .ok_or_else(|| String::from("out of physical 2 MiB frames for guest demand fault"))?;
+            let hpa = alloc_frame().ok_or_else(|| {
+                String::from("out of physical 2 MiB frames for guest demand fault")
+            })?;
             if !hpa.is_multiple_of(PAGE_2M) {
                 return Err(fmt_npt_sparse_frame_align_err(hpa));
             }
@@ -1058,14 +1152,18 @@ impl NptTable {
                 .is_some_and(|cbm| cbm.is_chunk_mapped(chunk))
             {
                 if self.small.is_none() {
-                    let _ = self.fault_cow_write_with(chunk_gpa, &mut alloc_frame, &mut flush_tlb)?;
+                    let _ =
+                        self.fault_cow_write_with(chunk_gpa, &mut alloc_frame, &mut flush_tlb)?;
                     continue;
                 }
                 let begin = start_off.max(chunk << 21) >> 12;
                 let end = (start_off + len - 1).min((chunk << 21) + PAGE_2M as usize - 1) >> 12;
                 for page in begin..=end {
                     let page_gpa = chunk_gpa + (page % PAGES) as u64 * PAGE_4K;
-                    let private = self.small.as_ref().is_some_and(|small| small.is_private(chunk, page % PAGES));
+                    let private = self
+                        .small
+                        .as_ref()
+                        .is_some_and(|small| small.is_private(chunk, page % PAGES));
                     if !private && self.is_cow_gpa(page_gpa) {
                         let _ = self.copy_pages(page_gpa, &mut alloc_frame, &mut flush_tlb)?;
                     }
@@ -1266,7 +1364,6 @@ impl NptTable {
         Ok(pa)
     }
 
-    /// The page left the table.
     fn take_out(&mut self, pa: u64) {
         self.old_pages.extend(self.pages.remove(&pa));
     }
@@ -1310,9 +1407,7 @@ impl NptTable {
     /// Resolve a dynamic guest mapping without ever dereferencing a guest
     /// address. The caller must separately verify the active allocation grant.
     pub fn dynamic_hpa(&self, gpa: u64) -> Option<u64> {
-        if gpa >= MAX_CANONICAL_GPA
-            || self.ram.overlaps_guest_ram(&(gpa..gpa.saturating_add(1)))
-        {
+        if gpa >= MAX_CANONICAL_GPA || self.ram.overlaps_guest_ram(&(gpa..gpa.saturating_add(1))) {
             return None;
         }
         let pd = self.pages.get(&self.lookup_pd_pa(gpa)?)?;
@@ -1513,8 +1608,6 @@ impl NptTable {
         Ok(())
     }
 
-    /// Reclaims empty PD and PDPT hierarchy pages along `gpa` so repeated BAR relocations across
-    /// distinct 1 GiB / 512 GiB regions never leak intermediate page-table pages.
     fn prune_empty_ancestors(&mut self, gpa: u64) {
         let i4 = ((gpa >> 39) & 0x1FF) as usize;
         let i3 = ((gpa >> 30) & 0x1FF) as usize;

@@ -27,7 +27,9 @@ use cranpose::prelude::*;
 
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, SYSTEM_APPS, TOOL_APPS, TOP_BAR_H};
 use crate::input::KeyCode;
-use crate::shell_ui::{GAP, MenuPopover, Popover, Shared, act, app_icon, named_programs, open_settings, program_icon};
+use crate::shell_ui::{
+    GAP, MenuPopover, Popover, Shared, act, app_icon, named_programs, open_settings, program_icon,
+};
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiShared};
 
@@ -191,17 +193,30 @@ fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> (Vec<Laun
     for open in crate::dock_ui::open_apps(&s.desktop) {
         open_mask |= 1u16 << (open as u8);
     }
-    for id in SYSTEM_APPS.into_iter().chain(TOOL_APPS).chain([AppId::Guest]) {
+    for id in SYSTEM_APPS
+        .into_iter()
+        .chain(TOOL_APPS)
+        .chain([AppId::Guest])
+    {
         items.push(builtin(shared, open_mask, id));
     }
     let sectioned_len = items.len();
     if include_settings {
         for (tab, words) in [
-            (SystemTab::General, "about computer startup boot performance memory"),
-            (SystemTab::Appearance, "dark light mode theme accent color wallpaper"),
+            (
+                SystemTab::General,
+                "about computer startup boot performance memory",
+            ),
+            (
+                SystemTab::Appearance,
+                "dark light mode theme accent color wallpaper",
+            ),
             (SystemTab::Apps, "linux windows programs steam"),
             (SystemTab::Storage, "containers disk share folder"),
-            (SystemTab::Keyboard, "layout language input german french spanish polish russian ukrainian"),
+            (
+                SystemTab::Keyboard,
+                "layout language input german french spanish polish russian ukrainian",
+            ),
             (SystemTab::Shortcuts, "keyboard hotkey keys"),
             (SystemTab::Audio, "audio volume speaker microphone"),
             (SystemTab::Network, "wifi wlan ethernet internet address"),
@@ -239,7 +254,7 @@ fn empty_query_section_counts() -> [usize; 2] {
     [apps_count, sys_count]
 }
 
-/// Appends commands that pass the query to an app directly into `out`.
+// Appends commands that pass the query to an app directly into `out`.
 fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, query: &str) {
     let extra = if s.sys.has_model { 3 } else { 2 };
     out.reserve(extra);
@@ -281,7 +296,11 @@ fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, 
         LauncherCommandKind::Files,
         "Files",
         AppIcon::Files,
-        with(AppId::Files, |s, q| s.files.search_query = q, UiAction::FilesQuery),
+        with(
+            AppId::Files,
+            |s, q| s.files.search_query = q,
+            UiAction::FilesQuery,
+        ),
     ));
     if s.sys.has_model {
         let (shared, query) = (Rc::clone(shared), shared_query);
@@ -319,12 +338,18 @@ fn collect_matched_items(mut all: Vec<LaunchItem>, query: &str) -> Vec<LaunchIte
     search_indices_into(&all, query, &mut scored, &mut indices);
     let mut out = Vec::with_capacity(indices.len() + 3);
     let noop = Action::new(|| {});
-    move_indexed_items_into(&mut all, &indices, &mut out, || dummy_launch_item(noop.clone()));
+    move_indexed_items_into(&mut all, &indices, &mut out, || {
+        dummy_launch_item(noop.clone())
+    });
     out
 }
 
 // Computes visible items, layout board, and empty-query grid height in one pass over `all_items`.
-fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board, f32) {
+fn visible_with_grid_height(
+    shared: &Shared,
+    s: &UiShared,
+    query: &str,
+) -> (Vec<LaunchItem>, Board, f32) {
     let query = query.trim();
     if query.is_empty() {
         let (all, _) = all_items(shared, s, false);
@@ -340,7 +365,7 @@ fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<
     (items, board, grid_height)
 }
 
-/// Items that the panel shows and their places.
+// Items that the panel shows and their places.
 fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board) {
     let query = query.trim();
     if query.is_empty() {
@@ -424,8 +449,10 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
             KeyCode::Enter => {
                 if let Some(state) = s.desktop.launcher.as_ref() {
                     let selected = state.selected;
-                    let (items, _) = visible(shared, &s, &state.query);
-                    open = selected.and_then(|at| items.get(at)).map(|item| item.open.clone());
+                    let (mut items, _) = visible(shared, &s, &state.query);
+                    open = selected
+                        .filter(|&at| at < items.len())
+                        .map(|at| items.swap_remove(at).open);
                 }
             }
             KeyCode::Backspace => {
@@ -511,8 +538,8 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
             let tag = {
                 let s = shared.borrow();
                 s.desktop.launcher.as_ref().and_then(|st| {
-                    let (items, _) = visible(&shared, &s, &st.query);
-                    items.get(index).map(|item| item.tag.clone())
+                    let (mut items, _) = visible(&shared, &s, &st.query);
+                    (index < items.len()).then(|| items.swap_remove(index).tag)
                 })
             };
             if let Some(tag) = tag {
@@ -553,15 +580,21 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
     }
 }
 
-/// Menu of one item: open it, open it in another way, keep it in the dock, open it at startup.
+// Menu of one item: open it, open it in another way, keep it in the dock, open it at startup.
 fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> {
     let Some(item) = items.iter().find(|item| item.tag == tag) else {
         return Vec::new();
     };
     let open = item.open.clone();
     let mut menu: Vec<MenuItem> = Vec::with_capacity(6);
-    menu.push(Command::new("Open", move || open.run()).tag("item:open").into());
-    let container = tag.strip_prefix("launcher:container:").and_then(|index| index.parse::<usize>().ok());
+    menu.push(
+        Command::new("Open", move || open.run())
+            .tag("item:open")
+            .into(),
+    );
+    let container = tag
+        .strip_prefix("launcher:container:")
+        .and_then(|index| index.parse::<usize>().ok());
     let boot = if let Some(index) = container {
         let catalog = crate::live_window::catalog();
         let Some(entry) = catalog.get(index) else {
@@ -577,7 +610,11 @@ fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> 
             }
         }
         let edit = act(shared, UiAction::OpenContainerEditor(Some(index)));
-        menu.push(Command::new("Folders and Settings…", edit).tag("item:settings").into());
+        menu.push(
+            Command::new("Folders and Settings…", edit)
+                .tag("item:settings")
+                .into(),
+        );
         Some(BootApp::Container(container_key(entry)))
     } else if tag == INSTALLER {
         Some(BootApp::Builtin(BuiltinBootApp::Installer))

@@ -151,7 +151,10 @@ impl CranosPreferences {
     }
 
     fn persist_locked(map: &BTreeMap<String, String>) -> Result<(), PreferencesError> {
-        let est: usize = 2 + map.iter().map(|(k, v)| k.len() + v.len() + 8).sum::<usize>();
+        let est: usize = 2 + map
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 8)
+            .sum::<usize>();
         let mut out = String::with_capacity(est);
         write_string_map_json_into(&mut out, map);
         fat32::save(PREFS_ESP_PATH, out.as_bytes())
@@ -193,7 +196,12 @@ impl PreferencesStore for CranosPreferences {
     }
 
     fn keys(&self) -> Vec<String> {
-        self.data.lock().keys().cloned().collect()
+        let map = self.data.lock();
+        let mut out = Vec::with_capacity(map.len());
+        for key in map.keys() {
+            out.push(key.clone());
+        }
+        out
     }
 
     fn clear(&self) -> Result<(), PreferencesError> {
@@ -315,8 +323,7 @@ pub fn copy_image_to_clipboard(source: &str, image: &ImageBitmap) -> Result<(), 
 
 /// Name of a capture with the local date and time.
 pub fn default_capture_filename(prefix: &str, ext: &str) -> String {
-    let dt = crate::local_time::now()
-        .map(|d| (d.year, d.month, d.day, d.hour, d.minute, d.second));
+    let dt = crate::local_time::now().map(|d| (d.year, d.month, d.day, d.hour, d.minute, d.second));
     let mut out = String::with_capacity(prefix.len() + ext.len() + 26);
     write_capture_filename_into(&mut out, prefix, ext, dt);
     out

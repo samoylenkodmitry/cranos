@@ -19,7 +19,7 @@ use crate::cpu::now_nanos;
 use crate::store_key::{self, State};
 use crate::sync::SpinMutex;
 
-/// The keys come this long after the right password at most. A slow computer needs about a second.
+// The keys come this long after the right password at most. A slow computer needs about a second.
 const KEY_WAIT_NS: u64 = 15_000_000_000;
 
 type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -28,15 +28,19 @@ static LOOK: SpinMutex<Option<Work>> = SpinMutex::new(None);
 
 fn open_store<T>(number: u64, act: impl FnOnce(&mut StoreBacking) -> T) -> Option<T> {
     let mut guard = STORE.lock();
-    ensure_store_open(&mut guard).filter(|store| store.number == number).map(act)
+    ensure_store_open(&mut guard)
+        .filter(|store| store.number == number)
+        .map(act)
 }
 
-/// The number of the main key of a copy. `Ok(None)`: the copy lies open. An error says that the disk does not give its
-/// start.
+// The number of the main key of a copy. `Ok(None)`: the copy lies open. An error says that the disk does not give its
+// start.
 async fn key_id(number: u64, slot: &SnapshotStoreSlot) -> Result<Option<Id>, ()> {
     // After a fault one more read shows if the disk has it. The start of a program does the same.
     for _ in 0..2 {
-        let job = open_store(number, |store| store.read(slot.offset, sealed::PREFIX)).and_then(Result::ok).ok_or(())?;
+        let job = open_store(number, |store| store.read(slot.offset, sealed::PREFIX))
+            .and_then(Result::ok)
+            .ok_or(())?;
         if let Ok(head) = run(job).await.1 {
             return Ok(sealed::key_id(&head));
         }
@@ -44,20 +48,30 @@ async fn key_id(number: u64, slot: &SnapshotStoreSlot) -> Result<Option<Id>, ()>
     Err(())
 }
 
-/// Finds the copies without a key before the first change of the store. The copies of a person stay, see
-/// [`cranos_runtime::vm_snapshot::SnapshotStoreIndex::held`]. CranOS makes a prepared program again, so its copy
-/// leaves.
+// Finds the copies without a key before the first change of the store. The copies of a person stay, see
+// [`cranos_runtime::vm_snapshot::SnapshotStoreIndex::held`]. CranOS makes a prepared program again, so its copy
+// leaves.
 pub(super) async fn look(number: u64) {
     // The answer needs all keys.
     if store_key::state() != State::Ready {
         return;
     }
     let programs = |store: &mut StoreBacking| {
-        let slots = store.index.slots.iter().filter(|slot| !slot.app_key.starts_with("base:"));
-        (!store.looked).then(|| slots.cloned().collect::<Vec<_>>())
+        if store.looked {
+            return None;
+        }
+        let mut out = Vec::with_capacity(store.index.slots.len());
+        for slot in &store.index.slots {
+            if !slot.app_key.starts_with("base:") {
+                out.push(slot.clone());
+            }
+        }
+        Some(out)
     };
-    let Some(slots) = open_store(number, programs).flatten() else { return };
-    let (mut copies, mut has_unread) = (Vec::new(), false);
+    let Some(slots) = open_store(number, programs).flatten() else {
+        return;
+    };
+    let (mut copies, mut has_unread) = (Vec::with_capacity(slots.len()), false);
     for slot in slots {
         match key_id(number, &slot).await {
             Ok(Some(id)) => copies.push((slot, id)),
@@ -66,13 +80,13 @@ pub(super) async fn look(number: u64) {
         }
     }
     // A key can come during the reads. Nothing waits from here on.
-    let without: Vec<_> = copies
-        .into_iter()
-        .filter_map(|(slot, id)| {
-            let found = store_key::find(&id);
-            (found != Found::Key(())).then_some((slot, id, found))
-        })
-        .collect();
+    let mut without = Vec::with_capacity(copies.len());
+    for (slot, id) in copies {
+        let found = store_key::find(&id);
+        if found != Found::Key(()) {
+            without.push((slot, id, found));
+        }
+    }
     let removed = open_store(number, |store| {
         if core::mem::replace(&mut store.looked, true) {
             return false;
@@ -80,17 +94,21 @@ pub(super) async fn look(number: u64) {
         store.has_unread = has_unread;
         let mut removed = false;
         for (slot, id, found) in without {
-            let key = slot.app_key.clone();
             if !store.index.slots.contains(&slot) {
                 continue;
             }
-            if store.index.is_prepared(&key) && found == Found::Nothing {
-                removed |= store.remove(&key);
+            if store.index.is_prepared(&slot.app_key) && found == Found::Nothing {
+                removed |= store.remove(&slot.app_key);
             } else {
-                store.index.held.push(key.clone());
-                crate::kprintln!("[vm-snapshot-store] '{key}' stays on the disk, but this computer has no key for it");
+                crate::kprintln!(
+                    "[vm-snapshot-store] '{}' stays on the disk, but this computer has no key for it",
+                    slot.app_key
+                );
                 if found == Found::Nothing {
+                    store.index.held.push(slot.app_key.clone());
                     store.without_key.push((slot, id));
+                } else {
+                    store.index.held.push(slot.app_key);
                 }
             }
         }
@@ -109,16 +127,26 @@ pub async fn look_now() {
     }
 }
 
-/// Does a part of [`look`]. Returns false when CranOS knows all copies.
+// Does a part of [`look`]. Returns false when CranOS knows all copies.
 pub(super) fn step() -> bool {
     let work = LOOK.lock().take();
     let begin = || -> Option<Work> {
         let is_ready = store_key::state() == State::Ready;
-        let number = STORE.lock().as_ref().filter(|store| is_ready && !store.looked)?.number;
+        let number = STORE
+            .lock()
+            .as_ref()
+            .filter(|store| is_ready && !store.looked)?
+            .number;
         Some(Box::pin(look(number)))
     };
-    let Some(mut work) = work.or_else(begin) else { return false };
-    if work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending() {
+    let Some(mut work) = work.or_else(begin) else {
+        return false;
+    };
+    if work
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending()
+    {
         *LOOK.lock() = Some(work);
     }
     true
@@ -140,17 +168,29 @@ pub fn look_again() {
 pub fn without_key() -> Option<Vec<(String, bool)>> {
     let store = STORE.lock();
     let store = store.as_ref().filter(|store| store.looked)?;
-    let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
-    Some(copies.map(|(slot, id)| (slot.app_key.clone(), store_key::is_behind_old(id))).collect())
+    let mut out = Vec::with_capacity(store.without_key.len());
+    for (slot, id) in &store.without_key {
+        if store.index.slots.contains(slot) {
+            out.push((slot.app_key.clone(), store_key::is_behind_old(id)));
+        }
+    }
+    Some(out)
 }
 
 /// The numbers of the keys that a copy still needs. `None`: CranOS does not know them, or the disk did not give the
 /// start of each copy.
 pub fn needed_keys() -> Option<Vec<Id>> {
     let store = STORE.lock();
-    let store = store.as_ref().filter(|store| store.looked && !store.has_unread)?;
-    let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
-    Some(copies.map(|(_, id)| *id).collect())
+    let store = store
+        .as_ref()
+        .filter(|store| store.looked && !store.has_unread)?;
+    let mut out = Vec::with_capacity(store.without_key.len());
+    for (slot, id) in &store.without_key {
+        if store.index.slots.contains(slot) {
+            out.push(*id);
+        }
+    }
+    Some(out)
 }
 
 /// Waits for the key of the saved memory of a program that starts now. An error says that the key needs the
@@ -164,10 +204,24 @@ pub async fn key_comes(app_key: &str) -> Result<(), String> {
     let copy = {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard);
-        store.and_then(|store| Some((store.number, store.index.slots.iter().find(|slot| slot.app_key == app_key)?.clone())))
+        store.and_then(|store| {
+            Some((
+                store.number,
+                store
+                    .index
+                    .slots
+                    .iter()
+                    .find(|slot| slot.app_key == app_key)?
+                    .clone(),
+            ))
+        })
     };
-    let Some((number, slot)) = copy else { return Ok(()) };
-    let Ok(Some(id)) = key_id(number, &slot).await else { return Ok(()) };
+    let Some((number, slot)) = copy else {
+        return Ok(());
+    };
+    let Ok(Some(id)) = key_id(number, &slot).await else {
+        return Ok(());
+    };
     let limit = now_nanos() + KEY_WAIT_NS;
     let mut tried = false;
     loop {
@@ -175,7 +229,9 @@ pub async fn key_comes(app_key: &str) -> Result<(), String> {
             Found::Key(()) => return Ok(()),
             Found::Nothing if super::is_prepared(app_key) => return Ok(()),
             Found::Nothing => return Err(MEMORY_NO_KEY.into()),
-            Found::Later if store_key::state() == State::Opening && now_nanos() < limit => checkpoint().await,
+            Found::Later if store_key::state() == State::Opening && now_nanos() < limit => {
+                checkpoint().await
+            }
             Found::Later => return Err(MEMORY_LOCKED.into()),
             Found::Unreadable if tried => return Err(KEY_UNREADABLE.into()),
             Found::Unreadable => {

@@ -41,14 +41,17 @@ impl VrSpatialKernelState {
 
     fn ensure_local_host(&mut self, desktop_px: [u32; 2]) -> SpatialHostId {
         if let Some(id) = self.local_host_id
-            && self.workspace.host(id).is_some_and(|h| h.connected)
+            && let Some(host) = self.workspace.host(id)
+            && host.connected
         {
-            let _ = self.workspace.register_host(
-                LOCAL_HOST_KEY,
-                LOCAL_HOST_LABEL,
-                HostTransport::LocalCranOs,
-                desktop_px,
-            );
+            if host.desktop_size_px != desktop_px {
+                let _ = self.workspace.register_host(
+                    LOCAL_HOST_KEY,
+                    LOCAL_HOST_LABEL,
+                    HostTransport::LocalCranOs,
+                    desktop_px,
+                );
+            }
             return id;
         }
         let id = self
@@ -120,17 +123,14 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
     let req_h = req.height.and_then(|n| u32::try_from(n).ok());
     let req_curvature = req.curvature_rad.map(|f| f as f32);
 
-    let mut local_win = if req_title.is_none()
-        || req_container.is_none()
-        || req_w.is_none()
-        || req_h.is_none()
-    {
-        desktop_bridge::local_windows()
-            .into_iter()
-            .find(|w| w.window_id == window_id)
-    } else {
-        None
-    };
+    let mut local_win =
+        if req_title.is_none() || req_container.is_none() || req_w.is_none() || req_h.is_none() {
+            desktop_bridge::local_windows()
+                .into_iter()
+                .find(|w| w.window_id == window_id)
+        } else {
+            None
+        };
 
     let size_px = [
         req_w
@@ -190,7 +190,11 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
                 return ("400 Bad Request", err_body);
             }
             let mut body = String::with_capacity(448);
-            write_spatial_lift_ok_json(&mut body, st.workspace.panel(panel_id), st.workspace.revision());
+            write_spatial_lift_ok_json(
+                &mut body,
+                st.workspace.panel(panel_id),
+                st.workspace.revision(),
+            );
             ("200 OK", body)
         }
         Err(err) => {

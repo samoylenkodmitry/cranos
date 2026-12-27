@@ -77,6 +77,12 @@ pub struct NtfsDirEntry {
 static mut NTFS_VOLUMES: Vec<NtfsVolume> = Vec::new();
 
 #[inline]
+fn volumes() -> &'static [NtfsVolume] {
+    let ptr = &raw const NTFS_VOLUMES;
+    unsafe { &*ptr }
+}
+
+#[inline]
 fn le16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
 }
@@ -109,13 +115,9 @@ impl<D: Disk> NtfsVolume<D> {
             rem_skip = 0;
             let avail = (run_bytes - in_run_off).min((dst.len() - written) as u64) as usize;
             if let Some(lcn) = run.lcn {
-                let disk_off = ntfs_checked_run_disk_offset(
-                    self.part_byte_start,
-                    lcn,
-                    csz,
-                    in_run_off,
-                )
-                .ok_or("NTFS data run offset overflow")?;
+                let disk_off =
+                    ntfs_checked_run_disk_offset(self.part_byte_start, lcn, csz, in_run_off)
+                        .ok_or("NTFS data run offset overflow")?;
                 self.disk_idx
                     .read(disk_off, &mut dst[written..written + avail])?;
             } else {
@@ -129,7 +131,12 @@ impl<D: Disk> NtfsVolume<D> {
         Ok(())
     }
 
-    fn read_runs_range(&self, runs: &[DataRun], offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
+    fn read_runs_range(
+        &self,
+        runs: &[DataRun],
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), &'static str> {
         self.read_runs_iter(runs.iter().copied(), offset, dst)
     }
 
@@ -141,7 +148,12 @@ impl<D: Disk> NtfsVolume<D> {
     }
 
     // Collects child MFT references from an optional `$ATTRIBUTE_LIST` (`0x20`) matching `target_type`.
-    fn attr_list_extra_records(&self, base_rec: &[u8], base_num: u64, target_type: u32) -> NtfsExtraRecordIds {
+    fn attr_list_extra_records(
+        &self,
+        base_rec: &[u8],
+        base_num: u64,
+        target_type: u32,
+    ) -> NtfsExtraRecordIds {
         let mut extra = NtfsExtraRecordIds::new();
         for a in NtfsAttrIter::new(base_rec) {
             if a.attr_type != ATTR_ATTRIBUTE_LIST {
@@ -198,7 +210,11 @@ impl<D: Disk> NtfsVolume<D> {
     }
 
     // Zero-String child lookup inside one NTFS directory, stopping on the first matching block.
-    fn find_child_mft(&self, mft_num: u64, target: &str) -> Result<Option<(u64, bool)>, &'static str> {
+    fn find_child_mft(
+        &self,
+        mft_num: u64,
+        target: &str,
+    ) -> Result<Option<(u64, bool)>, &'static str> {
         let mut base_buf = StackOrHeapBuf::<1024>::new(self.mft_record_size);
         self.read_mft_record_into(mft_num, base_buf.as_mut_slice())?;
         let base_rec = base_buf.as_slice();
@@ -217,7 +233,8 @@ impl<D: Disk> NtfsVolume<D> {
                 {
                     return Ok(Some(hit));
                 }
-            } else if a.attr_type == ATTR_INDEX_ALLOCATION && is_index_attr_name(a.name_utf16le)
+            } else if a.attr_type == ATTR_INDEX_ALLOCATION
+                && is_index_attr_name(a.name_utf16le)
                 && let Some((run_bytes, sz)) = ntfs_non_resident_run_slice(&a)
             {
                 decode_ntfs_data_runs_inline(run_bytes, &mut alloc_runs);
@@ -229,7 +246,10 @@ impl<D: Disk> NtfsVolume<D> {
         if !extra_ids.is_empty() {
             let mut extra_buf = StackOrHeapBuf::<1024>::new(self.mft_record_size);
             for &extra_id in extra_ids.as_slice() {
-                if self.read_mft_record_into(extra_id, extra_buf.as_mut_slice()).is_err() {
+                if self
+                    .read_mft_record_into(extra_id, extra_buf.as_mut_slice())
+                    .is_err()
+                {
                     continue;
                 }
                 for a in NtfsAttrIter::new(extra_buf.as_slice()) {
@@ -316,7 +336,10 @@ impl<D: Disk> NtfsVolume<D> {
         if !extra_ids.is_empty() {
             let mut extra_buf = StackOrHeapBuf::<1024>::new(self.mft_record_size);
             for &extra_id in extra_ids.as_slice() {
-                if self.read_mft_record_into(extra_id, extra_buf.as_mut_slice()).is_ok() {
+                if self
+                    .read_mft_record_into(extra_id, extra_buf.as_mut_slice())
+                    .is_ok()
+                {
                     visit_rec(extra_buf.as_slice());
                 }
             }
@@ -426,7 +449,10 @@ impl<D: Disk> NtfsVolume<D> {
         if !extra_ids.is_empty() {
             let mut extra_buf = StackOrHeapBuf::<1024>::new(self.mft_record_size);
             for &extra_id in extra_ids.as_slice() {
-                if self.read_mft_record_into(extra_id, extra_buf.as_mut_slice()).is_err() {
+                if self
+                    .read_mft_record_into(extra_id, extra_buf.as_mut_slice())
+                    .is_err()
+                {
                     continue;
                 }
                 for a in NtfsAttrIter::new(extra_buf.as_slice()) {
@@ -527,14 +553,25 @@ pub struct Places {
 
 /// Finds a file on the volume that starts at `part_byte_start`. `None` means that no such file is there.
 /// A file that Windows packs or encrypts has no places.
-pub fn places<D: Disk>(disk: D, part_byte_start: u64, path: &str) -> Result<Option<Places>, &'static str> {
+pub fn places<D: Disk>(
+    disk: D,
+    part_byte_start: u64,
+    path: &str,
+) -> Result<Option<Places>, &'static str> {
     const SPECIAL: &str = "Windows keeps this file in a special form";
-    let Some(volume) = try_mount_ntfs(disk, 0, part_byte_start) else { return Ok(None) };
-    let Ok((record, false)) = volume.resolve_path(path) else { return Ok(None) };
+    let Some(volume) = try_mount_ntfs(disk, 0, part_byte_start) else {
+        return Ok(None);
+    };
+    let Ok((record, false)) = volume.resolve_path(path) else {
+        return Ok(None);
+    };
     let mut base_buf = StackOrHeapBuf::<1024>::new(volume.mft_record_size);
     volume.read_mft_record_into(record, base_buf.as_mut_slice())?;
     let base_rec = base_buf.as_slice();
-    let mut places = Places { parts: Vec::with_capacity(4), size: 0 };
+    let mut places = Places {
+        parts: Vec::with_capacity(4),
+        size: 0,
+    };
     let cluster = volume.cluster_size as u64;
     let mut collect_rec = |rec: &[u8]| -> Result<(), &'static str> {
         for attr in NtfsAttrIter::new(rec) {
@@ -571,7 +608,11 @@ pub fn places<D: Disk>(disk: D, part_byte_start: u64, path: &str) -> Result<Opti
     Ok(Some(places))
 }
 
-fn try_mount_ntfs<D: Disk>(disk_idx: D, part_num: usize, part_byte_start: u64) -> Option<NtfsVolume<D>> {
+fn try_mount_ntfs<D: Disk>(
+    disk_idx: D,
+    part_num: usize,
+    part_byte_start: u64,
+) -> Option<NtfsVolume<D>> {
     let mut vbr = [0u8; 512];
     disk_idx.read(part_byte_start, &mut vbr).ok()?;
     let geom = ntfs_parse_vbr_geometry(&vbr)?;
@@ -660,25 +701,36 @@ pub fn init() -> usize {
 
 /// Number of the volume on this partition.
 pub fn volume_at(disk_idx: usize, part_num: usize) -> Option<usize> {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
-    vols.iter().position(|v| v.disk_idx == disk_idx && v.part_num == part_num)
+    volumes()
+        .iter()
+        .position(|v| v.disk_idx == disk_idx && v.part_num == part_num)
 }
 
 /// Reads the start of the hibernation file on this partition.
 pub fn hiberfile(disk_idx: usize, part_num: usize) -> Hiberfile {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
-    volume_at(disk_idx, part_num).and_then(|index| vols.get(index)).map_or(Hiberfile::Unknown, NtfsVolume::hiberfile)
+    let vols = volumes();
+    volume_at(disk_idx, part_num)
+        .and_then(|index| vols.get(index))
+        .map_or(Hiberfile::Unknown, NtfsVolume::hiberfile)
 }
 
 /// What Windows left on the volume at this place of an NVMe disk. The list of the volumes knows only
 /// partitions with a type of Windows, so this function opens the volume itself.
 pub fn windows_disk<D: Disk>(disk_idx: D, part_num: usize, byte_start: u64) -> WindowsDisk {
-    let Some(vol) = try_mount_ntfs(disk_idx, part_num, byte_start) else { return WindowsDisk::Unknown };
+    let Some(vol) = try_mount_ntfs(disk_idx, part_num, byte_start) else {
+        return WindowsDisk::Unknown;
+    };
     let mut rec_buf = StackOrHeapBuf::<1024>::new(vol.mft_record_size);
-    let flags = vol.read_mft_record_into(VOLUME_MFT_REC, rec_buf.as_mut_slice()).ok().and_then(|()| {
-        let info = NtfsAttrIter::new(rec_buf.as_slice()).find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;
-        ntfs_resident_payload(&info).filter(|info| info.len() >= 12).map(|info| le16(info, 10))
-    });
+    let flags = vol
+        .read_mft_record_into(VOLUME_MFT_REC, rec_buf.as_mut_slice())
+        .ok()
+        .and_then(|()| {
+            let info = NtfsAttrIter::new(rec_buf.as_slice())
+                .find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;
+            ntfs_resident_payload(&info)
+                .filter(|info| info.len() >= 12)
+                .map(|info| le16(info, 10))
+        });
     let mut log_buf = StackOrHeapBuf::<8192>::new(windows_disk::LOG_BYTES);
     let log_len = vol
         .read_file_range_mft_into(LOG_MFT_REC, 0, log_buf.as_mut_slice())
@@ -692,15 +744,18 @@ pub fn windows_disk<D: Disk>(disk_idx: D, part_num: usize, byte_start: u64) -> W
 /// have a number that only grows.
 pub fn restart_pages<D: Disk>(disk: D, part_byte_start: u64) -> Option<Vec<u8>> {
     let volume = try_mount_ntfs(disk, 0, part_byte_start)?;
-    volume.read_file_range_mft(LOG_MFT_REC, 0, windows_disk::LOG_BYTES).ok().map(|(bytes, _)| bytes)
+    volume
+        .read_file_range_mft(LOG_MFT_REC, 0, windows_disk::LOG_BYTES)
+        .ok()
+        .map(|(bytes, _)| bytes)
 }
 
 pub fn volume_count() -> usize {
-    unsafe { (*(&raw const NTFS_VOLUMES)).len() }
+    volumes().len()
 }
 
 pub fn summary_line() -> String {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    let vols = volumes();
     if vols.is_empty() {
         return String::from("no NTFS volumes");
     }
@@ -714,10 +769,10 @@ pub fn summary_line() -> String {
     if vols.len() <= refs.len() {
         write_ntfs_summary_line_into(&refs[..n], &mut s);
     } else {
-        let all: Vec<_> = vols
-            .iter()
-            .map(|v| (v.disk_idx, v.part_num, v.label.as_str()))
-            .collect();
+        let mut all = Vec::with_capacity(vols.len());
+        for v in vols {
+            all.push((v.disk_idx, v.part_num, v.label.as_str()));
+        }
         write_ntfs_summary_line_into(&all, &mut s);
     }
     s
@@ -729,7 +784,7 @@ fn parse_ntfs_path(raw: &str) -> Result<(Option<usize>, &str), &'static str> {
 
 /// Resolves `path` to `(is_dir, size_bytes)` with zero directory-listing or `String` allocations.
 pub fn stat_path(path: &str) -> Result<(bool, u64), &'static str> {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    let vols = volumes();
     if vols.is_empty() {
         return Err("no NTFS volumes mounted");
     }
@@ -747,7 +802,7 @@ pub fn stat_path(path: &str) -> Result<(bool, u64), &'static str> {
 }
 
 pub fn list_dir(path: &str) -> Result<Vec<NtfsDirEntry>, &'static str> {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    let vols = volumes();
     if vols.is_empty() {
         return Err("no NTFS volumes mounted");
     }
@@ -774,8 +829,12 @@ pub fn list_dir(path: &str) -> Result<Vec<NtfsDirEntry>, &'static str> {
     vol.list_dir_mft(mft_ref)
 }
 
-pub fn read_file_range(path: &str, offset: u64, max_len: usize) -> Result<(Vec<u8>, u64), &'static str> {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+pub fn read_file_range(
+    path: &str,
+    offset: u64,
+    max_len: usize,
+) -> Result<(Vec<u8>, u64), &'static str> {
+    let vols = volumes();
     if vols.is_empty() {
         return Err("no NTFS volumes mounted");
     }
@@ -792,7 +851,7 @@ pub fn read_file_range(path: &str, offset: u64, max_len: usize) -> Result<(Vec<u
 /// Reads up to `max_bytes` of a regular NTFS file directly into one destination buffer without
 /// repeated MFT lookups or 4 MiB temporary chunk copies. Returns `(bytes, total_file_size)`.
 pub fn read_file_all(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), &'static str> {
-    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    let vols = volumes();
     if vols.is_empty() {
         return Err("no NTFS volumes mounted");
     }

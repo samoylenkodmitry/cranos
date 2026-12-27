@@ -4,9 +4,14 @@
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use cranos_runtime::desktop_services_hotpath::write_unseen_count_into;
-use cranos_runtime::notices::{MAX_BANNERS, Notice, NoticeList, Request, Source, age};
+use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
+    NoticePanelBoundsSpec, NoticeProjectionKey, compute_notice_panel_rect,
+    notice_age_display_bucket,
+};
+use cranos_runtime::notices::{MAX_BANNERS, Notice, NoticeList, Request, Source, age_into};
 use cranos_shell::controls::Action;
 use cranos_shell::notices::{NoticeBanner, NoticePanel, NoticeText, WIDTH, banner_height};
 use cranpose::prelude::*;
@@ -89,44 +94,126 @@ fn show_files(shared: &Shared, id: u64, folder: String) {
     s.notify();
 }
 
-fn text_of(shared: &Shared, notice: &Notice) -> NoticeText {
+#[derive(Clone)]
+struct CachedNotice {
+    key: NoticeProjectionKey,
+    height: f32,
+    text: NoticeText,
+}
+
+#[derive(Default)]
+struct NoticePanelCache {
+    entries: Vec<CachedNotice>,
+    texts: Vec<NoticeText>,
+}
+
+fn notice_projection_key(notice: &Notice, now_ns: u64) -> NoticeProjectionKey {
+    let running = matches!(notice.source, Source::Program { guest, .. } if live_window::is_running(guest));
+    let (has_picture, picture_w, picture_h) = match notice.picture.as_ref() {
+        Some(p) => (true, p.width, p.height),
+        None => (false, 0, 0),
+    };
+    NoticeProjectionKey {
+        id: notice.id,
+        age_bucket: notice_age_display_bucket(notice.at_ns, now_ns),
+        has_open: running || notice.setting.is_some(),
+        has_picture,
+        picture_w,
+        picture_h,
+    }
+}
+
+fn open_action(shared: &Shared, id: u64) -> Action {
+    let shared = Rc::clone(shared);
+    Action::new(move || open(&shared, id))
+}
+
+fn build_notice_entry(
+    shared: &Shared,
+    notice: &Notice,
+    now_ns: u64,
+    prev: Option<&CachedNotice>,
+    measure_banner_height: bool,
+) -> CachedNotice {
+    let key = notice_projection_key(notice, now_ns);
+    if let Some(cached) = prev {
+        if cached.key == key && (!measure_banner_height || cached.height > 0.0) {
+            return cached.clone();
+        }
+        if cached.key.same_picture(&key) {
+            let mut text = cached.text.clone();
+            if cached.key.age_bucket != key.age_bucket {
+                age_into(notice.at_ns, now_ns, &mut text.time);
+            }
+            if cached.key.has_open != key.has_open {
+                text.open = key.has_open.then(|| open_action(shared, notice.id));
+            }
+            let height = if measure_banner_height {
+                banner_height(&text)
+            } else {
+                0.0
+            };
+            return CachedNotice { key, height, text };
+        }
+    }
     let id = notice.id;
     let folder = (!notice.folder.is_empty()).then(|| notice.folder.clone());
-    let running = matches!(notice.source, Source::Program { guest, .. } if live_window::is_running(guest));
-    NoticeText {
+    let mut time = String::with_capacity(20);
+    age_into(notice.at_ns, now_ns, &mut time);
+    let text = NoticeText {
         id,
         name: notice.name.clone(),
         own: notice.source == Source::Desktop,
-        time: age(notice.at_ns, now_nanos()),
+        time,
         title: notice.title.clone(),
         text: notice.text.clone(),
         picture: notice
             .picture
             .as_ref()
             .and_then(|p| ImageBitmap::from_rgba8(p.width, p.height, p.rgba.clone()).ok()),
-        open: (running || notice.setting.is_some()).then(|| {
-            let shared = Rc::clone(shared);
-            Action::new(move || open(&shared, id))
-        }),
+        open: key.has_open.then(|| open_action(shared, id)),
         show_files: folder.map(|folder| {
             let shared = Rc::clone(shared);
             Action::new(move || show_files(&shared, id, folder.clone()))
         }),
-    }
+    };
+    let height = if measure_banner_height {
+        banner_height(&text)
+    } else {
+        0.0
+    };
+    CachedNotice { key, height, text }
 }
 
 /// The banners of new messages below the other banners. `y` is the first free place.
 #[composable(no_skip)]
 pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
-    for (name, notice) in BANNERS.into_iter().zip(d.notices.list.banners()) {
-        let text = text_of(shared, notice);
-        let height = banner_height(&text);
+    let cache = remember(|| Rc::new(RefCell::new([const { None::<CachedNotice> }; MAX_BANNERS])))
+        .with(Rc::clone);
+    let now_ns = now_nanos();
+    let mut prev_slots = [const { None::<CachedNotice> }; MAX_BANNERS];
+    {
+        let mut guard = cache.borrow_mut();
+        for (dst, src) in prev_slots.iter_mut().zip(guard.iter_mut()) {
+            *dst = src.take();
+        }
+    }
+    let mut next_slots = [const { None::<CachedNotice> }; MAX_BANNERS];
+    for (slot_idx, (name, notice)) in BANNERS.into_iter().zip(d.notices.list.banners()).enumerate() {
+        let prev = prev_slots
+            .iter()
+            .flatten()
+            .find(|c| c.key.id == notice.id);
+        let projected = build_notice_entry(shared, notice, now_ns, prev, true);
+        let height = projected.height;
+        next_slots[slot_idx] = Some(projected.clone());
         let place = Rect { x: d.screen_w - WIDTH - 2.0 * GAP, y, width: WIDTH, height };
         y += height + 2.0 * GAP;
         if y > d.screen_h - DOCK_AREA_H {
             break;
         }
         let shared = Rc::clone(shared);
+        let text = projected.text;
         let id = text.id;
         Banner(String::from(name), place, move || {
             let shared = Rc::clone(&shared);
@@ -138,22 +225,47 @@ pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
             NoticeBanner(text.clone(), hide);
         });
     }
+    *cache.borrow_mut() = next_slots;
 }
 
 /// The panel with the last messages.
 #[composable(no_skip)]
 pub fn Panel(shared: &Shared, d: &DesktopState) {
-    let place = Rect {
-        x: d.screen_w - WIDTH - GAP,
-        y: TOP_BAR_H + GAP,
+    let (px, py, pw, ph) = compute_notice_panel_rect(&NoticePanelBoundsSpec {
+        screen_w: d.screen_w,
+        screen_h: d.screen_h,
         width: WIDTH,
-        height: PANEL_HEIGHT.min(d.screen_h - TOP_BAR_H - DOCK_AREA_H - 2.0 * GAP),
+        top_bar_h: TOP_BAR_H,
+        dock_area_h: DOCK_AREA_H,
+        gap: GAP,
+        panel_max_h: PANEL_HEIGHT,
+    });
+    let place = Rect { x: px, y: py, width: pw, height: ph };
+    let cache = remember(|| Rc::new(RefCell::new(NoticePanelCache::default()))).with(Rc::clone);
+    let now_ns = now_nanos();
+    let notices = {
+        let mut cache_ref = cache.borrow_mut();
+        let recent_count = d.notices.list.recent().size_hint().0;
+        let unchanged = cache_ref.entries.len() == recent_count
+            && cache_ref
+                .entries
+                .iter()
+                .zip(d.notices.list.recent())
+                .all(|(c, n)| c.key == notice_projection_key(n, now_ns));
+        if !unchanged {
+            let prev = core::mem::take(&mut cache_ref.entries);
+            cache_ref.entries.reserve(recent_count);
+            cache_ref.texts.clear();
+            cache_ref.texts.reserve(recent_count);
+            for n in d.notices.list.recent() {
+                let old = prev.iter().find(|c| c.key.id == n.id);
+                let built = build_notice_entry(shared, n, now_ns, old, false);
+                cache_ref.texts.push(built.text.clone());
+                cache_ref.entries.push(built);
+            }
+        }
+        cache_ref.texts.clone()
     };
-    let recent = d.notices.list.recent();
-    let mut notices = Vec::with_capacity(recent.size_hint().0);
-    for n in recent {
-        notices.push(text_of(shared, n));
-    }
     let clear = Action::new(change(shared, |d| {
         d.notices.list.clear();
         d.notices.open = true;

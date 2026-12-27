@@ -3,7 +3,7 @@
 
 use alloc::rc::Rc;
 use alloc::string::String;
-use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::guest_request::{AnswerGate, LinkRequest, link_page, must_ask};
@@ -12,6 +12,9 @@ use cranos_runtime::kernel_apps_bridge_hotpath::{
     write_link_open_error_into, write_link_page_rel_into,
 };
 use cranos_runtime::kernel_audio_acpi_native_hotpath::link_missing_handler_note;
+use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
+    LinkDialogMeta, compute_link_dialog_rect, link_dialog_cache_matches,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::opens_of;
 use cranos_runtime::system_config::container_key_eq;
@@ -21,7 +24,7 @@ use cranpose::prelude::*;
 
 use crate::desktop::AppId;
 use crate::open_wait::{self, Image, Open};
-use crate::shell_ui::{Popover, Shared, act, change};
+use crate::shell_ui::{Popover, Shared, change};
 use crate::ui::UiAction;
 use crate::{app_registry, guest_requests, intents, live_window, system_config, tools};
 
@@ -192,7 +195,7 @@ fn open_in_container(index: usize, entry: &Entry, image: Image, request: &LinkRe
         // An image from an older builder takes files and no links.
         let mut rel = String::with_capacity(36);
         write_link_page_rel_into(&mut rel, cranos_runtime::lifecycle::allocate_id());
-        let page = Vec::from(link_page(&request.link));
+        let page = link_page(&request.link).into_bytes();
         match live_window::deliver_open_file_to_running(index, &rel, page) {
             Ok(_) => return Ok(()),
             Err(page) => {
@@ -204,36 +207,82 @@ fn open_in_container(index: usize, entry: &Entry, image: Image, request: &LinkRe
     started.strip_prefix("error: ").map_or(Ok(()), |reason| Err(reason.into()))
 }
 
+struct CachedQuestionView {
+    sender_surface: u64,
+    launch_id: u32,
+    text: LinkText,
+    answers: LinkAnswers,
+}
+
 /// The panel with the question.
 #[composable(no_skip)]
 pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
-    let place = Rect {
-        x: libm::roundf((screen.width - WIDTH) * 0.5),
-        y: libm::roundf((screen.height - HEIGHT) * 0.38),
-        width: WIDTH,
-        height: HEIGHT,
+    let (px, py, pw, ph) = compute_link_dialog_rect(screen.width, screen.height, WIDTH, HEIGHT);
+    let place = Rect { x: px, y: py, width: pw, height: ph };
+    let ready = question.gate.is_open();
+    let meta = LinkDialogMeta {
+        sender_surface: question.request.sender.surface,
+        launch_id: question.request.launch_id,
+        sender_name: &question.sender,
+        program: &question.program,
+        place: &question.request.link.place,
+        address: &question.request.link.address,
+        ready,
     };
-    let text = LinkText {
-        sender: question.sender.clone(),
-        program: question.program.clone(),
-        place: question.request.link.place.clone(),
-        address: question.request.link.address.clone(),
-    };
-    let answer = |allow: bool| {
-        let run = act(shared, UiAction::OpenLink { question: question.clone(), allow });
-        let shared = Rc::clone(shared);
-        Action::new(move || {
-            let takes = shared.borrow().desktop.link_question.as_ref().is_some_and(|q| takes_press(&q.gate));
-            if takes {
-                run();
+    let cache = remember(|| Rc::new(RefCell::new(None::<CachedQuestionView>))).with(Rc::clone);
+    let (text, answers) = {
+        let mut slot = cache.borrow_mut();
+        let reuse = slot.as_ref().is_some_and(|c| {
+            link_dialog_cache_matches(
+                (c.sender_surface, c.launch_id, c.answers.ready),
+                (&c.text.sender, &c.text.program, &c.text.place, &c.text.address),
+                &meta,
+            )
+        });
+        if !reuse {
+            let make_answer = |allow: bool| {
+                let shared = Rc::clone(shared);
+                Action::new(move || {
+                    let mut s = shared.borrow_mut();
+                    if !s.desktop.link_question.as_ref().is_some_and(|q| takes_press(&q.gate)) {
+                        return;
+                    }
+                    let Some(question) = s.desktop.link_question.take() else {
+                        return;
+                    };
+                    s.desktop.close_popovers();
+                    s.actions.push(UiAction::OpenLink { question, allow });
+                    s.notify();
+                })
+            };
+            let existing_strings = slot.as_ref().is_some_and(|c| {
+                (c.sender_surface, c.launch_id) == (meta.sender_surface, meta.launch_id)
+                    && (&*c.text.sender, &*c.text.program, &*c.text.place, &*c.text.address)
+                        == (meta.sender_name, meta.program, meta.place, meta.address)
+            });
+            if existing_strings && let Some(c) = slot.as_mut() {
+                c.answers.ready = ready;
+            } else {
+                *slot = Some(CachedQuestionView {
+                    sender_surface: meta.sender_surface,
+                    launch_id: meta.launch_id,
+                    text: LinkText {
+                        sender: question.sender.clone(),
+                        program: question.program.clone(),
+                        place: question.request.link.place.clone(),
+                        address: question.request.link.address.clone(),
+                    },
+                    answers: LinkAnswers {
+                        ready,
+                        cancel: Action::new(change(shared, |_| {})),
+                        open: make_answer(false),
+                        allow: make_answer(true),
+                    },
+                });
             }
-        })
-    };
-    let answers = LinkAnswers {
-        ready: question.gate.is_open(),
-        cancel: Action::new(change(shared, |_| {})),
-        open: answer(false),
-        allow: answer(true),
+        }
+        let c = slot.as_ref().expect("populated above");
+        (c.text.clone(), c.answers.clone())
     };
     Popover("__link", place, move || cranos_shell::link::LinkQuestion(text.clone(), answers.clone()));
 }

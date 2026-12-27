@@ -11,6 +11,10 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::{
     kernel_audio_acpi_native_hotpath::clamp_native_window_size,
+    kernel_dock_native_vr_storage_pass2_hotpath::{
+        clamp_native_pointer_pos, native_window_place_step,
+    },
+    kernel_wifi_pci_naga_tls_hotpath::SmallItemList,
     lifecycle::{Command, Lifecycle},
     scheduler::FrameClock,
     surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
@@ -402,25 +406,15 @@ pub fn shown(visible: impl Iterator<Item = WindowState>) {
         return;
     }
     let now = cpu::now_nanos();
-    let mut inline: [Option<WindowState>; 16] = [None; 16];
-    let mut inline_len = 0usize;
-    let mut overflow: Vec<WindowState> = Vec::new();
+    let mut visible_windows: SmallItemList<WindowState, 16> = SmallItemList::new();
     for w in visible {
-        if inline_len < inline.len() {
-            inline[inline_len] = Some(w);
-            inline_len += 1;
-        } else {
-            overflow.push(w);
-        }
+        visible_windows.push(w);
     }
-    let is_visible = |target: WindowState| -> bool {
-        inline[..inline_len].contains(&Some(target)) || overflow.contains(&target)
-    };
     for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
         let Some((window, seq)) = v.sampled else {
             continue;
         };
-        if !is_visible(window) {
+        if !visible_windows.iter().any(|&w| w == window) {
             // The window is minimized or on another workspace.
             SAMPLED.store(true, Ordering::Release);
             continue;
@@ -481,25 +475,41 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
         PointerEventKind::Move => None,
         _ => return,
     };
+    let Some((px, py)) = clamp_native_pointer_pos(pos.x, pos.y, v.width, v.height) else {
+        return;
+    };
     let now = cpu::now_nanos();
-    v.channel.push(
-        id,
-        MOTION,
-        (pos.x as u32).min(v.width - 1),
-        (pos.y as u32).min(v.height - 1),
-        now,
-    );
+    v.channel.push(id, MOTION, px, py, now);
     if let Some(down) = pressed {
         v.channel.push(id, BUTTON, 272, down, now);
     }
 }
 
+struct NativeWindowSnapshot {
+    index: usize,
+    adaptive: bool,
+    has_files: bool,
+    handle: u64,
+    name: String,
+    id: Binding,
+    focus_gen: u64,
+    w: f32,
+    h: f32,
+    image: ImageBitmap,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct CachedNativeCallbacks {
+    key: (u64, Binding),
+    on_close: Action,
+    on_resized: Rc<dyn Fn(f32, f32)>,
+}
+
 #[composable(no_skip)]
 pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let mut stack_windows = [const { None }; 4];
-    let mut stack_len = 0usize;
-    let mut overflow_windows = Vec::new();
+    let mut snapshots: SmallItemList<NativeWindowSnapshot, 8> = SmallItemList::new();
     {
         let list = apps();
         for (n, app) in list.iter().enumerate() {
@@ -510,54 +520,79 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                 continue;
             };
             let (width, height) = v.requested.unwrap_or((v.width, v.height));
-            let item = (
-                n,
-                process.adaptive,
-                process.services.files.is_ok(),
-                app.life.status().handle,
-                app.name.clone(),
-                v.channel.id,
-                v.focus_gen,
-                width as f32,
-                height as f32,
-                front_img,
-                v.channel.frames,
-            );
-            if stack_len < stack_windows.len() {
-                stack_windows[stack_len] = Some(item);
-                stack_len += 1;
-            } else {
-                overflow_windows.push(item);
-            }
+            snapshots.push(NativeWindowSnapshot {
+                index: n,
+                adaptive: process.adaptive,
+                has_files: process.services.files.is_ok(),
+                handle: app.life.status().handle,
+                name: app.name.clone(),
+                id: v.channel.id,
+                focus_gen: v.focus_gen,
+                w: width as f32,
+                h: height as f32,
+                image: front_img,
+                seq: v.channel.frames,
+            });
         }
     }
-    for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in
-        stack_windows
-            .into_iter()
-            .take(stack_len)
-            .flatten()
-            .chain(overflow_windows)
-    {
+    for snap in snapshots.iter() {
+        let NativeWindowSnapshot {
+            index,
+            adaptive,
+            has_files,
+            handle,
+            ref name,
+            id,
+            focus_gen,
+            w,
+            h,
+            ref image,
+            seq,
+        } = *snap;
+        let name = name.clone();
+        let image = image.clone();
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
-            let place = first_place(100.0 + index as f32 * 50., w, h + HEADER_H);
+            let place = first_place(native_window_place_step(index), w, h + HEADER_H);
             let state = rememberWindowStateAt(place.x, place.y, w, h + HEADER_H);
             bind_window(id, state);
-            let hide = move || {
-                let _ = dispatch(
-                    handle,
-                    Command::Close {
-                        run: id.instance,
-                        surface: id.surface,
-                    },
-                );
-            };
             let focus = remember(FocusRequester::new).with(Clone::clone);
             let last_focus = remember(|| Cell::new(0u64));
             if adaptive && last_focus.with(Cell::get) != focus_gen {
                 last_focus.with(|c| c.set(focus_gen));
                 let _ = focus.request_focus();
             }
-            let bitmap = image.clone();
+            let cb_cache = remember(|| {
+                std::cell::RefCell::new(CachedNativeCallbacks {
+                    key: (handle, id),
+                    on_close: Action::new(move || {
+                        let _ = dispatch(
+                            handle,
+                            Command::Close {
+                                run: id.instance,
+                                surface: id.surface,
+                            },
+                        );
+                    }),
+                    on_resized: Rc::new(move |w, h| resize(id, w, h)),
+                })
+            });
+            let (on_close, on_resized) = cb_cache.with(|cell| {
+                let mut cb = cell.borrow_mut();
+                if cb.key != (handle, id) {
+                    cb.key = (handle, id);
+                    cb.on_close = Action::new(move || {
+                        let _ = dispatch(
+                            handle,
+                            Command::Close {
+                                run: id.instance,
+                                surface: id.surface,
+                            },
+                        );
+                    });
+                    cb.on_resized = Rc::new(move |w, h| resize(id, w, h));
+                }
+                (cb.on_close.clone(), Rc::clone(&cb.on_resized))
+            });
             let window = AppWindow {
                 id: name.clone(),
                 title: name.clone(),
@@ -568,8 +603,8 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                     min: Size::new(300., 120. + HEADER_H),
                     max: Size::new(1920., 1080. + HEADER_H),
                 }),
-                on_close: Action::new(hide),
-                on_resized: Rc::new(move |w, h| resize(id, w, h)),
+                on_close,
+                on_resized,
                 inset: 96.,
             };
             AppWindow(
@@ -591,7 +626,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                     });
                 },
                 move || {
-                    let pixels = bitmap.clone();
+                    let pixels = image.clone();
                     let target = if adaptive {
                         Modifier::empty().focus_requester(&focus).focus_target()
                     } else {

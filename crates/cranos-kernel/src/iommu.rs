@@ -2088,11 +2088,6 @@ impl GpuIsolationGuard {
         self.session.read_window()
     }
 
-    /// Isolates the host NVIDIA GPU slot into AMD-Vi domain `1` without a custom quarantine hook.
-    pub fn attach(info: &IommuInfo, guest_hpa: u64, guest_bytes: usize) -> Result<Self, String> {
-        Self::attach_with_quarantine(info, guest_hpa, guest_bytes, |_, _, _| {})
-    }
-
     /// Quiesces DMA across all slot functions, runs `reset` while AMD-Vi still isolates the slot,
     /// restores passthrough DTEs on success (or quarantines the domain and RAM on failure), and
     /// returns telemetry.

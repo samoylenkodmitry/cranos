@@ -17,6 +17,9 @@ use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
     build_is_expected_elf_output, build_plan_native_resources, build_probe_bin_text_stub,
     build_probe_lib_text_stub, build_select_native_entry_path, build_validate_out_rel_path,
 };
+use cranos_runtime::kernel_pass3_build_drv_vr_dock_audio_hotpath::{
+    finalize_combined_build_log_in_place, probe_elf64_rel_capacity,
+};
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
     append_capped_compiler_log_into, build_probe_elf64_rel_into, write_linux_vm_metrics_into,
@@ -209,7 +212,7 @@ pub fn unpin_build(id: u64) -> Result<(), String> {
 pub fn pinned_builds_report() -> String {
     let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
     let list = builds.pinned_summary();
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 + list.len().saturating_mul(96));
     write_pinned_builds_report(
         &mut out,
         list.iter().map(|(id, items)| {
@@ -225,13 +228,13 @@ pub fn pinned_builds_report() -> String {
 }
 
 fn format_linux_serial(raw: &[u8]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len());
     format_linux_serial_into(raw, &mut out);
     out
 }
 
 fn from_linux_vm(res: VmExecOutput) -> BuildExecution {
-    let mut metrics = String::new();
+    let mut metrics = String::with_capacity(96);
     write_linux_vm_metrics_into(
         res.exit_code,
         u64::from(res.total_exits),
@@ -290,7 +293,7 @@ async fn run_native_workspace(
         } else {
             (0, 0)
         };
-        let mut info = String::new();
+        let mut info = String::with_capacity(192);
         write_frozen_provenance(
             &mut info,
             &FrozenProvenance {
@@ -616,15 +619,10 @@ async fn run_native_workspace(
     let ld_proc = HeadlessProcess::load(&ld_elf, ld_cfg)?;
     drop(ld_elf);
     let (linked, ws) = worker::run_loaded_worker(ld_proc, ws).await?;
-    let mut combined_log = String::with_capacity(compiler_log.len() + linked.stdout.len() + linked.stderr.len() + 2);
-    append_capped_compiler_log_into(&mut combined_log, compiler_log.as_bytes(), usize::MAX);
-    append_capped_compiler_log_into(&mut combined_log, &linked.stdout, usize::MAX);
-    append_capped_compiler_log_into(&mut combined_log, &linked.stderr, usize::MAX);
-    if combined_log.ends_with('\n') {
-        combined_log.pop();
-    }
+    let combined_log =
+        finalize_combined_build_log_in_place(compiler_log, &linked.stdout, &linked.stderr);
     let arena_after = mem::vm_arena_used_bytes();
-    let mut metrics = String::new();
+    let mut metrics = String::with_capacity(192 + provenance.len());
     write_native_build_metrics_into(
         spec.layout.as_str(),
         rustc_slices,
@@ -748,7 +746,12 @@ fn build_probe_elf64_rel(
     sym_defs: &[(&str, u8, u16, u64, u64)],
     relas: &[(u64, u32, u32, i64)],
 ) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(probe_elf64_rel_capacity(
+        text.len(),
+        rodata.len(),
+        sym_defs.len(),
+        relas.len(),
+    ));
     build_probe_elf64_rel_into(text, rodata, sym_defs, relas, &mut out);
     out
 }
@@ -992,7 +995,7 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         .as_ref()
         .map_or(0, |s| s.archive_members_loaded);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(640 + ring3_stdout.len());
     write_cargo_pipeline_probe_json(
         &mut out,
         &CargoPipelineProbeView {

@@ -262,7 +262,6 @@ pub fn snapshot() -> AudioUiSnapshot {
     let headset_connected = vr_runtime::is_connected();
     let hda_summary = hda::summary_line();
     let stream = hda::stream::status();
-    let (speakers_active, headset_active) = effective_sinks();
     let (cfg, mic_peak_pct, mic_packets, mic_buffered_bytes) = {
         let st = AUDIO.lock();
         (
@@ -272,6 +271,8 @@ pub fn snapshot() -> AudioUiSnapshot {
             st.mic.buffered_bytes(),
         )
     };
+    let route = Route::new(&cfg, headset_connected, hda::is_usable());
+    let (speakers_active, headset_active) = (route.speakers, route.headset);
     AudioUiSnapshot {
         cfg,
         hda_ready,
@@ -300,7 +301,6 @@ pub fn status_json() -> String {
     let headset_connected = vr_runtime::is_connected();
     let hda_summary = hda::summary_line();
     let stream = hda::stream::status();
-    let (speakers_active, headset_active) = effective_sinks();
     let spare = hda::stream::spare_core();
     let (cfg, mic_peak_pct, mic_packets, mic_buffered_bytes) = {
         let st = AUDIO.lock();
@@ -311,6 +311,8 @@ pub fn status_json() -> String {
             st.mic.buffered_bytes(),
         )
     };
+    let route = Route::new(&cfg, headset_connected, hda::is_usable());
+    let (speakers_active, headset_active) = (route.speakers, route.headset);
     let view = AudioStatusView {
         cfg,
         speakers_active,

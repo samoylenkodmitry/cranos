@@ -192,7 +192,7 @@ pub fn build_tcp_ipv4_eth_frame_into(
     data: &[u8],
     frame: &mut [u8],
 ) -> Option<usize> {
-    if opts.len() % 4 != 0 {
+    if !opts.len().is_multiple_of(4) {
         return None;
     }
     let tcp_hdr_len = 20usize.checked_add(opts.len())?;

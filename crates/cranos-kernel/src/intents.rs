@@ -17,6 +17,9 @@ use cranos_runtime::kernel_driver_build_intents_hotpath::{
     assign_str_reusing_capacity, format_intent_launched_grant, format_intent_launched_tmp,
     format_intent_legacy_cap_err, format_intent_opened_grant, format_intent_opened_tmp,
 };
+use cranos_runtime::kernel_pass3_build_drv_vr_dock_audio_hotpath::{
+    assign_join2_reusing_capacity, assign_join3_reusing_capacity,
+};
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     IntentDefaultTarget, join2, join3, parse_intent_default_json, parse_intent_dispatch_json,
 };
@@ -177,10 +180,10 @@ fn preview_text(path: &str, media: MediaType) -> Result<String, String> {
 }
 
 pub fn show_preview(path: &str, media: MediaType, text: String, s: &mut UiShared) {
-    s.files.preview_path = String::from(path);
+    assign_str_reusing_capacity(&mut s.files.preview_path, path);
     s.files.preview_text = text;
     s.files.reading = true;
-    s.files.status = String::from(media.mime());
+    assign_str_reusing_capacity(&mut s.files.status, media.mime());
     if let Some(st) = s.files_preview_scroll {
         st.scroll_to(0.0);
     }
@@ -249,7 +252,7 @@ fn dispatch(
             let base = p.rsplit(['/', ':']).next().unwrap_or("file.txt");
             let is_asm = base.ends_with(".asm") || base.ends_with(".s");
             let mut s = shared.borrow_mut();
-            s.files.status = join3("Opened ", base, " in Code Studio");
+            assign_join3_reusing_capacity(&mut s.files.status, "Opened ", base, " in Code Studio");
             s.actions.push(UiAction::OpenSnippetInEditor {
                 name: String::from(base),
                 code: text,
@@ -261,8 +264,8 @@ fn dispatch(
         IntentTarget::Native(NativeHandler::KiwixReader) => {
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             let mut s = shared.borrow_mut();
-            s.kiwix.selected_archive = String::from(base);
-            s.files.status = join3("Opened ", base, " in Kiwix");
+            assign_str_reusing_capacity(&mut s.kiwix.selected_archive, base);
+            assign_join3_reusing_capacity(&mut s.files.status, "Opened ", base, " in Kiwix");
             s.desktop.open_or_focus(AppId::Kiwix);
             s.notify();
             join3("opened ", base, " in Kiwix")
@@ -270,14 +273,14 @@ fn dispatch(
         IntentTarget::Native(NativeHandler::ModelsLoader) => {
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             let mut s = shared.borrow_mut();
-            s.files.status = join2("Opened Models for ", base);
+            assign_join2_reusing_capacity(&mut s.files.status, "Opened Models for ", base);
             s.desktop.open_or_focus(AppId::Models);
             s.notify();
             join2("opened Models for ", base)
         }
         IntentTarget::Native(NativeHandler::WebReader) => {
             let mut s = shared.borrow_mut();
-            s.files.status = String::from("Opened Web Search");
+            assign_str_reusing_capacity(&mut s.files.status, "Opened Web Search");
             s.desktop.open_or_focus(AppId::Web);
             s.notify();
             String::from("opened Web Search")
@@ -288,7 +291,7 @@ fn dispatch(
                 excerpt.truncate(end);
             }
             let mut s = shared.borrow_mut();
-            s.files.status = join3("Sent ", p, " excerpt to AI Chat");
+            assign_join3_reusing_capacity(&mut s.files.status, "Sent ", p, " excerpt to AI Chat");
             s.actions.push(UiAction::AskAiAbout {
                 title: String::from(p),
                 excerpt,

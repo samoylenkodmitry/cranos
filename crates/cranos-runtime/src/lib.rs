@@ -253,6 +253,7 @@ pub mod kernel_wregs_gsp_nvbg_vrb_hotpath;
 pub mod kernel_queues_rpc_svc_hotpath;
 pub mod kernel_submod_snap_mmio_blk_hotpath;
 pub mod kernel_zim_config_hotpath;
+pub mod kernel_pass3_build_drv_vr_dock_audio_hotpath;
 pub mod kept_memory;
 pub mod keyboard;
 pub mod lan_discovery_policy;

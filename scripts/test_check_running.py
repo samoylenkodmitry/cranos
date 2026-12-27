@@ -32,12 +32,14 @@ class Fake:
         self.programs = {OWNER: dict(host=100, text="", focused=True, asks=False, began=0)}
         self.next, self.model, self.windows = 2, None, None
         self.open, self.frames, self.dead = {"files"}, 0, False
-        self.rows = [dict(label=LINUX, image="tools", program="calc", kind="linux", has_home="home" in faults,
-                          web=False, audio=True, render="cpu", memory_mib=0, vcpus=0)]
+        home = "home" in faults
+        self.rows = [dict(label=LINUX, image="tools", program="calc", kind="linux", has_home=home, web=False,
+                          audio=True, render="venus" if home else None, memory_mib=0, vcpus=0,
+                          key="tools/calc+venus" if home else "tools/calc")]
         # CranOS prepares a program that somebody opened. `quiet` is the time of the last request.
         self.used, self.copy, self.quiet = False, False, time.monotonic()
         if "left over" in faults:
-            self.rows.append(self.rows[0] | dict(label=c.OWN_ENTRY, has_home=False))
+            self.rows.append(self.rows[0] | dict(label=c.OWN_ENTRY, has_home=False, render=None, key="tools/calc"))
             self.copy = True
         if "owner windows" in faults:
             self.windows = dict(began=0, own=False)
@@ -153,7 +155,8 @@ class Fake:
                 assert self.rows[body["index"]]["label"] == c.OWN_ENTRY, "the script removed an entry of the person"
                 del self.rows[body["index"]]
             else:
-                self.rows.append(dict(kind="linux", has_home=False) | body)
+                assert body["render"] != self.rows[0]["render"], "duplicate Linux entry"
+                self.rows.append(dict(kind="linux", has_home=False, key="tools/calc") | body)
             return dict(ok=True)
         if path == "/vr/desktop/grant" or path == "/vr/desktop/revoke":
             return dict(ok=True)
@@ -256,7 +259,7 @@ def serve(fake):
 
         def do_DELETE(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert body == dict(name="app:tools/calc"), body
+            assert body == dict(name="app:tools/calc") and fake.copy, body
             fake.copy = False
             self.reply(b"{}")
 

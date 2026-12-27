@@ -163,17 +163,15 @@ class Live(Machine):
         """Give a program an own entry without a home. Return its label.
 
         CranOS prepares a program for its entry in the launcher. The entry of a person can have a home, and a start
-        from its prepared memory would change this home."""
+        from its prepared memory would change this home. Two entries of one program must draw in different ways. The
+        own one never uses the graphics card."""
         entry = next(e for e in self.catalog() if e["label"] == label and e.get("kind") != "windows")
         same = [e for e in self.catalog() if (e["image"], e["program"]) == (entry["image"], entry["program"])]
         if bare := [e["label"] for e in same if not e["has_home"]]:
             return bare[0]
-        key = f"{entry['image']}/{entry['program']}"
-        if self.memory(key):
-            raise NotRun("CranOS keeps the memory of this program without its home")
-        self.own_copy = key
-        settings = ("image", "program", "web", "audio", "render", "memory_mib", "vcpus")
-        self.d.post("/config/containers", dict(action="upsert", label=OWN_ENTRY) | {k: entry[k] for k in settings})
+        settings = {k: entry[k] for k in ("image", "program", "web", "audio", "memory_mib", "vcpus")}
+        self.d.post("/config/containers", settings | dict(
+            action="upsert", label=OWN_ENTRY, render=None if entry["render"] else "cpu"))
         return OWN_ENTRY
 
     def remove_entry(self):
@@ -181,7 +179,7 @@ class Live(Machine):
         def removed():
             found = [(i, e) for i, e in enumerate(self.catalog()) if e["label"] == OWN_ENTRY and not e["has_home"]]
             for index, entry in found[:1]:
-                self.own_copy = f"{entry['image']}/{entry['program']}"
+                self.own_copy = entry["key"]
                 # CranOS keeps the entry of a program that still ends.
                 return self.d.client.post_json("/config/containers", dict(action="remove", index=index))[0] == 200
             return True
@@ -189,7 +187,8 @@ class Live(Machine):
         if self.own_copy:
             # CranOS can prepare the program at this moment.
             wait_for("end of the preparation", lambda: not self.is_preparing(self.own_copy), 60)
-            self.d.client.delete_copy(self.own_copy)
+            if self.memory(self.own_copy) == "CranOS":
+                self.d.client.delete_copy(self.own_copy)
             self.own_copy = None
 
     def start(self, label):
@@ -199,7 +198,7 @@ class Live(Machine):
         assert len(found) == 1, f"{len(found)} programs have the name {label}"
         entry = catalog[found[0]]
         # A temporary session has no home, so a program without a home has the same name for its memory.
-        copy = self.memory(f"{entry['image']}/{entry['program']}")
+        copy = self.memory(entry["key"])
         if copy == "a person":
             raise NotRun("CranOS keeps the memory of this program for a person. This check would delete it")
         if self.d.get("/vr/desktop/status")["granted"]:
@@ -463,8 +462,7 @@ def linux_program(m, args):
 def prepared_program(m, args):
     """Open a program that CranOS started before the click."""
     label = m.add_entry(args.linux)
-    entry = next(e for e in m.catalog() if e["label"] == label)
-    key = f"{entry['image']}/{entry['program']}"
+    key = next(e["key"] for e in m.catalog() if e["label"] == label)
     if m.memory(key) != "CranOS":
         # CranOS prepares only programs that a person opened.
         m.end(m.start(label)[0])

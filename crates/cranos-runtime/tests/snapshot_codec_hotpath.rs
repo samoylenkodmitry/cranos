@@ -344,6 +344,7 @@ fn sample_store_index_30() -> SnapshotStoreIndex {
         version: 300,
         mib: 80,
         prepared: false,
+        holds_card: false,
         refused: 0,
         settings: 1,
         installed: true,

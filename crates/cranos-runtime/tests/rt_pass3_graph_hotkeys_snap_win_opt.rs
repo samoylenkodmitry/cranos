@@ -178,6 +178,7 @@ fn build_store_index(slot_count: usize) -> SnapshotStoreIndex {
             version: 1,
             mib: 2,
             prepared: (i % 2) == 1,
+            holds_card: false,
             refused: 0,
             settings: 0,
             installed: true,

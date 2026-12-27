@@ -177,6 +177,7 @@ fn sample_notes(count: usize) -> Vec<ProgramNote> {
             version: 100 + i as u64,
             mib: (i as u32 % 40) + 1,
             prepared: i % 3 == 0,
+            holds_card: false,
             refused: if i % 7 == 0 { 11 } else { 0 },
             settings: (i as u32) * 3,
             installed: i % 2 == 0,

@@ -80,8 +80,6 @@ static NEXT_SEARCH_NS: AtomicU64 = AtomicU64::new(0);
 static NEXT_PASS_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_PENDING_USES: AtomicBool = AtomicBool::new(false);
 static TRIED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
-/// The programs that hold the card themselves: the key of the copy and the own name.
-static CARDS: SpinMutex<Vec<(String, String)>> = SpinMutex::new(Vec::new());
 /// The guest that asked to leave its card when no prepared program could.
 static WITHOUT_PLACE: AtomicU64 = AtomicU64::new(0);
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
@@ -103,16 +101,13 @@ pub fn note_no_place(surface: u64) {
 
 /// CranOS took the card of this prepared program for something else. The program gets another try later.
 pub fn try_again(key: &str) {
-    for (_, own) in CARDS.lock().iter().filter(|(other, _)| other == key) {
-        forget_try(own);
+    for entry in catalog().iter().filter(|entry| memory_name(entry) == key) {
+        forget_try(&own_name(entry));
     }
 }
 
-fn note_card(job: &Job) {
-    let mut cards = CARDS.lock();
-    if cards.iter().all(|(_, own)| *own != job.own) {
-        cards.push((job.key.clone(), job.own.clone()));
-    }
+fn note_card(job: &Job, holds_card: bool) {
+    store::change_note(&job.own, |note| note.set_holds_card(job.version, holds_card));
 }
 
 /// Somebody controls this computer from another one.
@@ -392,9 +387,6 @@ async fn next_program() -> Option<Candidate> {
         }
         let (key, own) = (memory_name(entry), own_name(entry));
         drop_changed(&key);
-        if !has_place && CARDS.lock().iter().any(|(_, other)| *other == own) {
-            continue;
-        }
         let disk = entry.disk();
         let image = crate::read_later::read_later(|| {
             crate::svm_mmio::GuestDiskFile::open(&disk)
@@ -407,6 +399,9 @@ async fn next_program() -> Option<Candidate> {
         let version = image.version();
         if TRIED.lock().iter().any(|(tried, of)| *tried == own && *of == version)
             || !store::can_prepare(&key, version)
+            || (!has_place && store::with_notes(|notes| {
+                notes.iter().any(|note| note.key == own && note.needs_card_place(version))
+            }))
             // A closed program waits with its card. A preparation would end this card.
             || crate::gpu_bridge::parking::waits_for(&key)
             || has_copy(entry, &key, image).await
@@ -579,7 +574,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
             if wait.update(now, home_mark::save_order(job.surface)) == Step::Quit {
                 if WITHOUT_PLACE.load(Ordering::Acquire) == job.surface {
                     crate::kprintln!("[prepare] '{label}' finds no place on the graphics card now");
-                    note_card(job);
+                    note_card(job, true);
                     forget_try(&job.own);
                     end(job);
                 } else {
@@ -667,9 +662,7 @@ fn finish(job: &Job, now: u64) {
         crate::kprintln!("[prepare] '{label}' left no copy");
         return;
     };
-    if snap.is_prepared_with_card() {
-        note_card(job);
-    }
+    note_card(job, snap.is_prepared_with_card());
     crate::kprintln!(
         "[prepare] '{label}' is ready after {} ms ({} MiB)",
         now.saturating_sub(job.began_ns) / 1_000_000,

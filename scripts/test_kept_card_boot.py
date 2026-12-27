@@ -352,7 +352,7 @@ def prepare(session):
     print("PASS three programs wait with their card before a person opens them", flush=True)
 
     # A program counts its rounds from its start. A new one begins with the first round.
-    surface, _ = session.start(ready[0], 20)
+    surface, _ = session.start("pair2" if ready[0] == "zygote" else ready[0], 20)
     assert session.first > 5, session.first
     session.close(surface)
     before.append(ready[0])
@@ -456,8 +456,13 @@ def second_boot(session):
         surface, runs[name] = session.start(name)
         session.close(surface)
     assert session.starts() == "3" and not session.told("gears"), session.starts()
+    # The program with a home and without a session is the next one for a preparation.
+    surface, _ = session.start("pair2")
+    session.desktop.post("/desktop", {"action": "quit", "app": "guest", "surface_id": surface})
+    session.gone(surface)
+    wait_for("prepared program with a home", lambda: "zygote" in session.prepared(), 120)
     wait_for("copy on the disk", lambda: not session.desktop.get("/vm/snapshots")["saving"], 120)
-    print("  the power fails while the program waits", flush=True)
+    print(f"  the power fails while {session.kept()} and the prepared {session.prepared()} wait", flush=True)
     return runs
 
 
@@ -470,6 +475,8 @@ def third_boot(session, before):
         surface, again = session.start(name, 20)
         assert again == run and session.starts() == number, session.starts()
         session.close(surface)
+    told = [name for name in PROGRAMS if session.told(name)]
+    assert told == ["cube1", "gears"], told
     print("PASS after a power cut the program starts new, and the desktop says why", flush=True)
 
 

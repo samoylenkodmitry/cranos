@@ -33,6 +33,7 @@ use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
 };
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
+use cranos_runtime::start_record::StartRecord;
 use cranos_runtime::storage_service::{
     LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE,
 };
@@ -728,6 +729,13 @@ impl<'a> MmioBus<'a> {
                 .vr_bus
                 .as_ref()
                 .is_some_and(|(dev, _)| (dev.irq_status & 1) != 0)
+    }
+
+    /// The requests of the program to the card belong to this start.
+    pub fn record_card(&mut self, start: &Arc<StartRecord>) {
+        if let Some(venus) = &mut self.venus {
+            venus.start = Some(start.clone());
+        }
     }
 
     /// Returns the guest-side Venus client grant when VirtIO-GPU Venus is attached.

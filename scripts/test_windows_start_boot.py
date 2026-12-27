@@ -266,6 +266,18 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
         f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copied_mib']} MiB of memory in {state['memory_copies']} copies, the clock is {off} ms off")
     say("steps after the click: " + ", ".join(f"{step} {at:.2f} s" for step, at in steps.items()))
+    # These lines hold numbers and no names. The newest record belongs to this start.
+    lines = [line.split("[start] ", 1)[1] for line in guest.fetch("/logs").decode(errors="replace").splitlines() if "[start] " in line]
+    first = max((nr for nr, line in enumerate(lines) if line.startswith("first picture after ")), default=0)
+    record = lines[first:]
+    for line in record:
+        say(f"  {line}")
+    kinds = [line[:20] for line in record]
+    # Only a processor with a count of its cycles has the fourth line.
+    assert kinds[:3] == ["first picture after ", "work of CranOS for t", "no processor worked "], f"record of the start: {kinds}"
+    assert kinds[3:] in ([], ["the processors worke"]), f"record of the start: {kinds}"
+    inside = int(record[0].split()[3])
+    assert "told the system -" not in record[0] and now * 1000 - 1000 < inside < now * 1000 + 50, f"{inside} ms in the record, {now:.2f} s here"
     if state["elapsed_ms"]:
         rests = state["yield_wait_us"] / 10 / state["elapsed_ms"]
         say(f"the processor of Windows worked {100 - rests:.0f} % of {state['elapsed_ms'] / 1000:.1f} s, "

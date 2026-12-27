@@ -3089,6 +3089,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 host_vmcb_pa: pages.host_vmcb_pa,
                 asid: 1,
                 flush: true,
+                policy_epoch: 0,
             };
             // One core runs all processors in turns. They share the number of the address space.
             for id in (0..guest.count()).cycle() {
@@ -5242,14 +5243,14 @@ impl Guest<'_> {
             || p.gives_way
         {
             p.gives_way = false;
+            if p.slice_exits > 0 {
+                crate::power::note_guest_activity(false);
+            }
             if me != 0 {
                 p.hlt.on_yield();
                 return Ok(Some(Slice::Preempted));
             }
             s.report(b, p, post_ns, false);
-            if p.slice_exits > 0 {
-                crate::power::note_guest_activity(false);
-            }
             p.hlt.on_yield();
             s.yielded_ns = Some(cpu::now_nanos());
             return Ok(Some(Slice::Preempted));

@@ -451,8 +451,11 @@ impl<'a> PooledRun<'a> {
     pub(super) fn step(&self, id: usize, core: &mut Turn) -> Slice {
         // SAFETY: see above.
         let began = unsafe { _rdtsc() };
+        let cycles = self.start.cycles(cpu::cycles);
+        self.start.wants(svm_smp::wanted_clock);
         let slice = self.work(id, core);
-        self.start.ran(self.ns_since(began));
+        self.start
+            .ran(self.ns_since(began), cpu::cycles_since(cycles));
         if matches!(slice, Slice::Rest { .. }) {
             self.start.sleeps(id as u8, cpu::now_nanos);
         }
@@ -547,6 +550,7 @@ impl<'a> PooledRun<'a> {
 impl PooledGuest for PooledRun<'_> {
     fn run(&self, id: usize, turn: &mut Turn) -> YieldOutcome {
         while !self.stop.load(Ordering::Acquire) {
+            turn.sync_clock();
             match self.step(id, turn) {
                 Slice::Preempted if turn.must_leave(u64::MAX) => {
                     // A preparation has a time limit. The time without a core does not count.

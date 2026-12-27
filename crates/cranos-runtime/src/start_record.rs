@@ -7,6 +7,10 @@
 use alloc::string::String;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
+use crate::venus_bridge::{
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, VIRTIO_GPU_CMD_SUBMIT_3D,
+};
+
 /// Each step counts once, at its first time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -106,6 +110,67 @@ impl Stop {
             _ => Self::Other,
         }
     }
+}
+
+/// A request of a program to the graphics card. The driver of the card runs in another guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// The program gets memory of the card.
+    Memory,
+    /// The memory of the card appears in the program.
+    Map,
+    /// Commands. One with a fence has its answer after the work of the card.
+    Commands,
+    Other,
+}
+
+const REQUESTS: [(Request, &str); 4] = [
+    (Request::Memory, "memory"),
+    (Request::Map, "map"),
+    (Request::Commands, "commands"),
+    (Request::Other, "other"),
+];
+
+impl Request {
+    /// `kind` is the number of a request in the virtio standard.
+    pub fn of(kind: u32) -> Self {
+        match kind {
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => Self::Memory,
+            VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => Self::Map,
+            VIRTIO_GPU_CMD_SUBMIT_3D => Self::Commands,
+            _ => Self::Other,
+        }
+    }
+}
+
+type Counts = (AtomicU64, AtomicU64);
+
+/// Writes each kind of work with its count and its time. The one with the most time comes first.
+fn push_counts<const N: usize>(line: &mut String, counts: &[Counts; N], names: [&str; N]) {
+    let mut nr = 0;
+    let mut all = names.map(|name| {
+        let (count, time) = &counts[nr];
+        nr += 1;
+        (time.load(Relaxed), count.load(Relaxed), name)
+    });
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    for (time, count, name) in all.into_iter().filter(|(_, count, _)| *count != 0) {
+        line.push(' ');
+        line.push_str(name);
+        line.push(' ');
+        push_u64_dec(line, count);
+        line.push_str(" in ");
+        push_ms(line, time);
+        line.push(',');
+    }
+    line.pop();
+}
+
+fn push_ms(line: &mut String, ns: u64) {
+    push_u64_dec(line, ns / 1_000_000);
+    line.push('.');
+    push_u64_dec(line, ns / 100_000 % 10);
+    line.push_str(" ms");
 }
 
 const WAITS: usize = 8;
@@ -210,13 +275,48 @@ pub struct StartRecord {
     read_bytes: AtomicU64,
     read_ns: AtomicU64,
     ran_ns: AtomicU64,
-    parts: [(AtomicU64, AtomicU64); PARTS.len()],
-    answers: [(AtomicU64, AtomicU64); STOPS.len()],
+    /// The work of the cores that count their cycles, in cycles and in time.
+    counted: Counts,
+    clocks: [AtomicU64; 2],
+    parts: [Counts; PARTS.len()],
+    answers: [Counts; STOPS.len()],
+    requests: [Counts; REQUESTS.len()],
+    card_ns: AtomicU64,
     awake: AtomicU64,
     asleep_since: AtomicU64,
     waited_ns: AtomicU64,
     waits: [AtomicU64; WAITS],
     last: LastWait,
+}
+
+/// The clock that CranOS wants from the cores. The heat of the processor limits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub mhz: u32,
+    /// The cores can go above `mhz`.
+    pub boost: bool,
+    pub celsius: u8,
+}
+
+impl Clock {
+    fn pack(self) -> u64 {
+        1 << 63 | u64::from(self.boost) << 40 | u64::from(self.celsius) << 32 | u64::from(self.mhz)
+    }
+
+    fn unpack(value: u64) -> Option<Self> {
+        (value != 0).then_some(Self {
+            mhz: value as u32,
+            boost: value >> 40 & 1 != 0,
+            celsius: (value >> 32) as u8,
+        })
+    }
+
+    fn write_into(self, out: &mut String) {
+        push_u64_dec(out, u64::from(self.mhz));
+        out.push_str(if self.boost { " MHz or more at " } else { " MHz at " });
+        push_u64_dec(out, u64::from(self.celsius));
+        out.push_str(" C");
+    }
 }
 
 #[derive(Default)]
@@ -246,7 +346,7 @@ impl StartRecord {
 
     /// The whole description of a start that reached its first picture.
     pub fn lines(&self) -> impl Iterator<Item = String> {
-        [self.line(), self.stops(), self.waits()].into_iter().flatten()
+        [self.line(), self.stops(), self.waits(), self.clock(), self.card()].into_iter().flatten()
     }
 
     /// Costs one load after the first time. Returns true at the first time.
@@ -363,13 +463,54 @@ impl StartRecord {
         self.read_ns.fetch_add(ns, Relaxed);
     }
 
-    /// A processor of the guest worked for `ns`. Two processors count twice.
+    /// The count of this core for [`StartRecord::ran`]. Nobody reads it after the first picture.
     #[inline]
-    pub fn ran(&self, ns: u64) {
+    pub fn cycles(&self, count: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        (!self.is_over()).then(count).flatten()
+    }
+
+    /// A processor of the guest worked for `ns`. Two processors count twice. `cycles` is the count of its core
+    /// for the same time, if the core has one.
+    #[inline]
+    pub fn ran(&self, ns: u64, cycles: Option<u64>) {
         if self.is_over() {
             return;
         }
         self.ran_ns.fetch_add(ns, Relaxed);
+        if let Some(cycles) = cycles {
+            self.counted.0.fetch_add(cycles, Relaxed);
+            self.counted.1.fetch_add(ns, Relaxed);
+        }
+    }
+
+    /// The wanted clock now. The record keeps the first one and the last one before the picture.
+    #[inline]
+    pub fn wants(&self, clock: impl FnOnce() -> Clock) {
+        if self.is_over() {
+            return;
+        }
+        let clock = clock().pack();
+        let _ = self.clocks[0].compare_exchange(0, clock, Relaxed, Relaxed);
+        self.clocks[1].store(clock, Relaxed);
+    }
+
+    /// Describes the real clock of the cores next to the wanted one. A core without a count has no line.
+    pub fn clock(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        let (cycles, ns) = (self.counted.0.load(Relaxed), self.counted.1.load(Relaxed));
+        let mhz = (u128::from(cycles) * 1000).checked_div(u128::from(ns))?;
+        let mut line = String::with_capacity(128);
+        line.push_str("the processors worked at ");
+        push_u64_dec(&mut line, mhz as u64);
+        line.push_str(" MHz");
+        let [first, last] = [&self.clocks[0], &self.clocks[1]].map(|clock| Clock::unpack(clock.load(Relaxed)));
+        if let (Some(first), Some(last)) = (first, last) {
+            line.push_str(", CranOS wanted first ");
+            first.write_into(&mut line);
+            line.push_str(" and last ");
+            last.write_into(&mut line);
+        }
+        Some(line)
     }
 
     /// `ns` is the time since the begin of this part. After the first picture this costs one load.
@@ -397,25 +538,38 @@ impl StartRecord {
     /// Describes the stops of a start that reached its first picture. The one with the most work comes first.
     pub fn stops(&self) -> Option<String> {
         self.at(Step::Picture).filter(|_| self.asked != 0)?;
-        let mut stops = STOPS.map(|(stop, name)| {
-            let (count, time) = &self.answers[stop as usize];
-            (time.load(Relaxed), count.load(Relaxed), name)
-        });
-        stops.sort_unstable_by(|a, b| b.cmp(a));
         let mut line = String::with_capacity(256);
         line.push_str("work of CranOS for the stops of the guest:");
-        for (time, count, name) in stops.into_iter().filter(|(_, count, _)| *count != 0) {
-            line.push(' ');
-            line.push_str(name);
-            line.push(' ');
-            push_u64_dec(&mut line, count);
-            line.push_str(" in ");
-            push_u64_dec(&mut line, time / 1_000_000);
-            line.push('.');
-            push_u64_dec(&mut line, time / 100_000 % 10);
-            line.push_str(" ms,");
+        push_counts(&mut line, &self.answers, STOPS.map(|(_, name)| name));
+        Some(line)
+    }
+
+    /// The program has the answer of the card `ns` after its request.
+    pub fn requested(&self, request: Request, ns: u64) {
+        if self.is_over() {
+            return;
         }
-        line.pop();
+        let (count, time) = &self.requests[request as usize];
+        count.fetch_add(1, Relaxed);
+        time.fetch_add(ns, Relaxed);
+    }
+
+    /// The program had at least one request without an answer for the last `ns`.
+    pub fn card_worked(&self, ns: u64) {
+        if !self.is_over() {
+            self.card_ns.fetch_add(ns, Relaxed);
+        }
+    }
+
+    /// Describes the requests to the card. A program without the card has no line.
+    pub fn card(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        self.requests.iter().find(|(count, _)| count.load(Relaxed) != 0)?;
+        let mut line = String::with_capacity(160);
+        line.push_str("the card had a request for ");
+        push_ms(&mut line, self.card_ns.load(Relaxed));
+        line.push(':');
+        push_counts(&mut line, &self.requests, REQUESTS.map(|(_, name)| name));
         Some(line)
     }
 

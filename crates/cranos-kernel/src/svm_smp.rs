@@ -47,7 +47,7 @@ use cranos_runtime::vm_snapshot::{
 pub(crate) use pool::{
     Attached, PooledGuest, Turn, core_waits_json, ensure_pool_workers_for_demand,
     reap_drained_workers, reap_drained_workers_if_any, vcpu_pool_stats_json, wake_sleeper,
-    wake_vm_vcpu as wake_processor,
+    wake_vm_vcpu as wake_processor, wanted_clock,
 };
 pub use pool::{
     LlmComputePoolClaim, guests_run, reclaim_idle_pool_aps_nonblocking,
@@ -1028,7 +1028,7 @@ pub(super) struct SmpShared<'a> {
     tsc_hz: u64,
     pub(crate) window: Option<Window>,
     pub(crate) surface: Option<Binding>,
-    start: StartRecord,
+    start: Arc<StartRecord>,
     pub(crate) direct_gpu: bool,
     pub(crate) gpu_service_ctrl: bool,
     pub(crate) storage_service: Option<&'static Service>,
@@ -4638,6 +4638,8 @@ pub(crate) async fn run_smp_guest<'a>(
     }
     // The console of a storage guest gets a byte only after a wake, so nobody looks at it each millisecond.
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl() && args.storage_service.is_none();
+    let start = Arc::new(StartRecord::new(args.asked_ns));
+    args.devices.mmio_bus.record_card(&start);
     let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
     let cow_bitmap = args.npt.as_ref().and_then(NptTable::cow_bitmap);
     let tsc_hz = crate::cpu::tsc_hz();
@@ -4694,7 +4696,7 @@ pub(crate) async fn run_smp_guest<'a>(
         tsc_hz,
         window: args.window,
         surface: args.surface,
-        start: StartRecord::new(args.asked_ns),
+        start,
         direct_gpu: args.direct_gpu,
         gpu_service_ctrl: args.gpu_service_ctrl,
         storage_service: args.storage_service,

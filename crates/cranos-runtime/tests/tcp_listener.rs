@@ -115,6 +115,10 @@ impl NetStack {
             self.vr_closed += 1;
         }
     }
+    fn reset_api_conn(&mut self, idx: usize) {
+        self.on_vr_close(idx);
+        self.api_conns[idx].reset();
+    }
 
     fn send_tcp_opts_on(
         &mut self,

@@ -401,7 +401,7 @@ impl NetStack {
                                 (old.tuple, old.our_una, old.peer_seq);
                             self.send_tcp_on(old_tuple, old_seq, old_ack, TCP_ACK | TCP_FIN, &[]);
                         }
-                        self.api_conns[i].reset();
+                        self.reset_api_conn(i);
                         i
                     }
                 },
@@ -449,8 +449,7 @@ impl NetStack {
             return;
         };
         if (flags & TCP_RST) != 0 {
-            self.on_vr_close(idx);
-            self.api_conns[idx].reset();
+            self.reset_api_conn(idx);
             return;
         }
         self.api_conns[idx].last_ns = now;
@@ -486,8 +485,7 @@ impl NetStack {
                         let reply_tuple = c.tuple;
                         self.send_tcp_on(reply_tuple, our_seq, fin_ack, TCP_ACK, &[]);
                     }
-                    self.on_vr_close(idx);
-                    self.api_conns[idx].reset();
+                    self.reset_api_conn(idx);
                     return;
                 }
             } else {
@@ -584,8 +582,7 @@ impl NetStack {
                 let our_seq = c.our_nxt();
                 let peer_seq = c.peer_seq;
                 let reply_tuple = c.tuple;
-                self.on_vr_close(idx);
-                self.api_conns[idx].reset();
+                self.reset_api_conn(idx);
                 self.send_tcp_on(reply_tuple, our_seq, peer_seq, TCP_RST | TCP_ACK, &[]);
                 return;
             }
@@ -611,8 +608,7 @@ impl NetStack {
             if self.api_conns[idx].state == ApiConnState::FinWait {
                 let our_seq = self.api_conns[idx].our_una;
                 self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK, &[]);
-                self.on_vr_close(idx);
-                self.api_conns[idx].reset();
+                self.reset_api_conn(idx);
             } else if !matches!(
                 self.api_conns[idx].state,
                 ApiConnState::WaitingLlm | ApiConnState::Streaming
@@ -620,8 +616,7 @@ impl NetStack {
             {
                 let our_seq = self.api_conns[idx].our_una;
                 self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK | TCP_FIN, &[]);
-                self.on_vr_close(idx);
-                self.api_conns[idx].reset();
+                self.reset_api_conn(idx);
             } else {
                 let our_seq = self.api_conns[idx].our_nxt();
                 self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK, &[]);

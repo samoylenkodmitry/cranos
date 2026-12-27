@@ -5,7 +5,7 @@
 //! copies stay where they are. A power cut leaves a file with some more zeros.
 
 use alloc::boxed::Box;
-use alloc::vec;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,10 +87,10 @@ fn is_time() -> bool {
         && LOADS.load(Ordering::Acquire) == 0
         && !STORE_COMES.load(Ordering::Acquire);
     rests
-        && !wipe::is_due()
-        && !starts(now)
         && !create::is_ending()
         && !crate::prepare::is_running()
+        && !wipe::is_due()
+        && !starts(now)
         && storage_bridge::active_service_vol(STORE_VOL).is_some_and(|(_, writable)| writable)
         && crate::file_claim::service_protects_files()
 }
@@ -179,8 +179,9 @@ async fn write_zeros(mut at: u64, end: u64) -> Result<(), StoreInitError> {
     let path = STORE_PATH.as_bytes();
     while at < end && !create::is_ending() && !starts(now_nanos()) {
         let len = (end - at).min(WRITE_CHUNK_BYTES as u64) as usize;
-        let mut payload = vec![0u8; path.len() + len];
-        payload[..path.len()].copy_from_slice(path);
+        let mut payload = Vec::with_capacity(path.len() + len);
+        payload.extend_from_slice(path);
+        payload.resize(path.len() + len, 0);
         let reply =
             storage_bridge::execute_vfs2_rpc_async(STORE_VOL, true, OP_WRITE, at, 0, path.len() as u32, 0, payload)
                 .await

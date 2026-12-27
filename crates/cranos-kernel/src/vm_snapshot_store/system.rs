@@ -65,7 +65,7 @@ impl Reader {
     }
 
     async fn head(&self) -> Result<Vec<u8>, Missing> {
-        let (mut head, mut len) = (Vec::new(), sealed::PREFIX);
+        let (mut head, mut len) = (Vec::with_capacity(sealed::PREFIX), sealed::PREFIX);
         while head.len() < len {
             let at = head.len();
             let job = self.store(|store| {
@@ -75,6 +75,9 @@ impl Reader {
             head.extend_from_slice(&part);
             if at == 0 {
                 len = sealed::head_len(&head).ok_or(Missing::Useless("it has no head"))?;
+                if len > head.len() {
+                    head.reserve(len - head.len());
+                }
             }
         }
         Ok(head)

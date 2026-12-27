@@ -232,7 +232,7 @@ impl ApBlkChannel {
                     result.map_err(|_| ())
                 }
             };
-            if volume.failed() {
+            if !self.failed() && volume.failed() {
                 self.failed.store(true, Ordering::Release);
             }
             Some(reply)

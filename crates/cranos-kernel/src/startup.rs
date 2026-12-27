@@ -224,19 +224,18 @@ impl Startup {
             self.next,
             Probe::Disks | Probe::Sata | Probe::CoreVolumes | Probe::Audio | Probe::Ethernet | Probe::Usb { .. }
         );
-        let mut out = String::new();
-        let (ctrls, hids) = if scanning {
-            (0, 0)
-        } else {
-            (xhci::controller_count(), xhci::hid_device_count())
-        };
-        write_startup_input_summary_into(scanning, ctrls, hids, &mut out);
+        if scanning {
+            return String::from("Scanning USB + PS/2");
+        }
+        let mut out = String::with_capacity(48);
+        let (ctrls, hids) = (xhci::controller_count(), xhci::hid_device_count());
+        write_startup_input_summary_into(false, ctrls, hids, &mut out);
         out
     }
 
     pub fn storage_summary(&self) -> String {
         let (nvme, esp) = (nvme::disk_count(), fat32::esp_count());
-        let mut out = String::new();
+        let mut out = String::with_capacity(64);
         write_startup_storage_summary_into(
             self.pending(),
             nvme,
@@ -249,14 +248,16 @@ impl Startup {
     }
 
     pub fn audio_summary(&self) -> String {
-        let mut out = String::new();
         let pending = self.pending();
-        if !pending && self.audio {
-            let line = hda::summary_line();
-            write_startup_audio_summary_into(false, true, &line, &mut out);
-        } else {
-            write_startup_audio_summary_into(pending, self.audio, "", &mut out);
+        if pending {
+            return String::from("Checking audio");
         }
+        if !self.audio {
+            return String::from("No HDA audio");
+        }
+        let line = hda::summary_line();
+        let mut out = String::with_capacity(16 + line.len());
+        write_startup_audio_summary_into(false, true, &line, &mut out);
         out
     }
 

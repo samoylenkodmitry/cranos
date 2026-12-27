@@ -5,6 +5,9 @@
 //! Only a quiet copy goes to the disk. An early one would repeat the work after a start of Windows in each
 //! container, on every day.
 
+use cranos_runtime::kernel_submod_snap_mmio_blk_hotpath::{
+    StoredDiskPageCursor, compute_processor_fingerprint,
+};
 use cranos_runtime::kept_memory::WINDOWS;
 use cranos_runtime::packed_chunk::CHUNK;
 use cranos_runtime::virtual_nvme::{COW_PAGE_BYTES, LayerBuilder};
@@ -23,8 +26,21 @@ const WRONG: Missing = Missing::Useless("its record does not fit its memory");
 
 /// What Windows found out about the processor at its start.
 fn processor() -> [u8; 32] {
-    let mut all = Vec::new();
-    for leaf in [0, 1, 7, 0xD, 0x8000_0001, 0x8000_0002, 0x8000_0003, 0x8000_0004, 0x8000_0008, 0x8000_000A, 0x8000_0021] {
+    const LEAVES: [u32; 11] = [
+        0,
+        1,
+        7,
+        0xD,
+        0x8000_0001,
+        0x8000_0002,
+        0x8000_0003,
+        0x8000_0004,
+        0x8000_0008,
+        0x8000_000A,
+        0x8000_0021,
+    ];
+    let mut words = [[0u32; 4]; 11];
+    for (dst, &leaf) in words.iter_mut().zip(&LEAVES) {
         let (a, mut b, mut c, d) = crate::ring0::cpuid_read(leaf, 0);
         match leaf {
             // The number of the processor that asks, and what CranOS has switched on.
@@ -32,9 +48,9 @@ fn processor() -> [u8; 32] {
             0xD => b = 0,
             _ => {}
         }
-        [a, b, c, d].iter().for_each(|word| all.extend_from_slice(&word.to_le_bytes()));
+        *dst = [a, b, c, d];
     }
-    sha256_bytes(&all)
+    compute_processor_fingerprint(&words)
 }
 
 /// The parts of the stored guest in the order of the chunks.
@@ -46,29 +62,50 @@ struct Parts {
 
 impl Parts {
     fn new(copy: Arc<StoredGuest>) -> Self {
-        let pages = copy.disks.iter().enumerate();
-        let pages = pages.flat_map(|(disk, layer)| layer.places().into_iter().map(move |place| (disk, place))).collect();
+        let mut pages = Vec::new();
+        let mut scratch = Vec::new();
+        for (disk, layer) in copy.disks.iter().enumerate() {
+            layer.places_into(&mut scratch);
+            pages.reserve(scratch.len());
+            for &place in &scratch {
+                pages.push((disk, place));
+            }
+        }
         Self { copy, pages }
     }
 
-    fn frames(&self) -> impl Iterator<Item = u64> {
-        self.copy.ram.iter().chain(&self.copy.picture).map(|&(_, frame)| frame)
+    #[inline]
+    fn frame_count(&self) -> usize {
+        self.copy.ram.len() + self.copy.picture.len()
+    }
+
+    #[inline]
+    fn frame_at(&self, number: usize) -> Option<u64> {
+        let ram_len = self.copy.ram.len();
+        if number < ram_len {
+            Some(self.copy.ram[number].1)
+        } else {
+            self.copy.picture.get(number - ram_len).map(|&(_, frame)| frame)
+        }
     }
 }
 
 impl Memory for Parts {
     fn chunks(&self) -> usize {
-        self.frames().count() + self.pages.len().div_ceil(PAGES)
+        self.frame_count() + self.pages.len().div_ceil(PAGES)
     }
 
     fn chunk(&self, number: usize) -> Option<&[u8]> {
         // SAFETY: the copy keeps the frame, and nobody writes into it.
-        self.frames().nth(number).map(|frame| unsafe { core::slice::from_raw_parts(frame as *const u8, CHUNK) })
+        self.frame_at(number)
+            .map(|frame| unsafe { core::slice::from_raw_parts(frame as *const u8, CHUNK) })
     }
 
     fn collect(&self, number: usize) -> Vec<u8> {
         let mut all = Vec::with_capacity(CHUNK);
-        for &(disk, place) in self.pages.iter().skip((number - self.frames().count()) * PAGES).take(PAGES) {
+        let start = (number - self.frame_count()) * PAGES;
+        let end = (start + PAGES).min(self.pages.len());
+        for &(disk, place) in &self.pages[start..end] {
             all.extend_from_slice(self.copy.disks[disk].page_at(place));
         }
         all.resize(CHUNK, 0);
@@ -206,23 +243,37 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
     let count = manifest.ram_chunks.len() + manifest.fb_chunks.len();
     let (memory, changes) = loaded.frames.split_at_checked(count).ok_or(WRONG)?;
     let mut layers: Vec<_> = record.disks.into_iter().map(LayerBuilder::new).collect();
-    let order: Vec<_> = layers.iter().enumerate().flat_map(|(disk, layer)| core::iter::repeat_n(disk, layer.pages())).collect();
-    if order.len().div_ceil(PAGES) != changes.len() {
+    let total_pages: usize = layers.iter().map(LayerBuilder::pages).sum();
+    if total_pages.div_ceil(PAGES) != changes.len() {
         return Err(WRONG);
     }
-    for (disks, &frame) in order.chunks(PAGES).zip(changes) {
-        for (at, &disk) in disks.iter().enumerate() {
-            // SAFETY: the frame belongs to `owner`, and nobody else knows it.
-            let page = unsafe { &*((frame as usize + at * COW_PAGE_BYTES) as *const [u8; COW_PAGE_BYTES]) };
-            if !layers[disk].add(page) {
-                return Err(FULL);
-            }
-        }
+    let mut cursor = StoredDiskPageCursor::new(layers.first().map_or(0, LayerBuilder::pages));
+    let disk_count = layers.len();
+    for &frame in changes {
+        cursor.step_chunk(
+            &mut layers,
+            disk_count,
+            PAGES,
+            |layers, disk| layers[disk].pages(),
+            |layers, disk, start_slot, count| {
+                for at in start_slot..(start_slot + count) {
+                    // SAFETY: the frame belongs to `owner`, and nobody else knows it.
+                    let page = unsafe {
+                        &*((frame as usize + at * COW_PAGE_BYTES) as *const [u8; COW_PAGE_BYTES])
+                    };
+                    if !layers[disk].add(page) {
+                        return Err(FULL);
+                    }
+                }
+                Ok(())
+            },
+        )?;
         mem::free_sparse_guest_frame(owner.0, frame);
         cranos_runtime::checkpoint().await;
     }
     let disks = layers.into_iter().map(|layer| layer.finish().map(Arc::new)).collect::<Option<Vec<_>>>().ok_or(WRONG)?;
-    let mut ram: Vec<_> = numbers.zip(memory.iter().copied()).collect();
+    let mut ram = Vec::with_capacity(count);
+    ram.extend(numbers.zip(memory.iter().copied()));
     if !mem::keep_guest_frames(owner.0, &ram) {
         return Err(FULL);
     }

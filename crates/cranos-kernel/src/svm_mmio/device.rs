@@ -2,6 +2,7 @@
 use core::sync::atomic::{Ordering, fence};
 
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::kernel_submod_snap_mmio_blk_hotpath::vring_slot_index;
 use cranos_runtime::vm_snapshot::{VirtioDevSnapshot, VirtioQueueSnapshot};
 
 const VIRTIO_MAGIC: u32 = 0x7472_6976;
@@ -38,7 +39,7 @@ impl SplitQueue {
         if self.last_avail == avail_idx {
             return None;
         }
-        let slot = (self.last_avail % self.num) as u64;
+        let slot = vring_slot_index(self.last_avail, self.num) as u64;
         let head = unsafe { mem.read_u16(self.driver.checked_add(4 + slot * 2)?)? };
         self.last_avail = self.last_avail.wrapping_add(1);
         (head < self.num).then_some(head)
@@ -61,7 +62,10 @@ impl SplitQueue {
         if self.num == 0 {
             return false;
         }
-        let Some(slot_off) = self.device.checked_add(4 + ((self.used_idx % self.num) as u64) * 8) else {
+        let Some(slot_off) = self
+            .device
+            .checked_add(4 + (vring_slot_index(self.used_idx, self.num) as u64) * 8)
+        else {
             return false;
         };
         let Some(idx_off) = self.device.checked_add(2) else {

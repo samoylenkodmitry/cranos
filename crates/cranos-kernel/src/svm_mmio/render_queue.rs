@@ -12,6 +12,7 @@ pub(super) struct Control {
     clear: Clear,
     owner: Binding,
     backend: Backend,
+    request_scratch: Vec<u8>,
 }
 
 impl Control {
@@ -25,6 +26,7 @@ impl Control {
                 Backend::Reference | Backend::Venus | Backend::DirectGpu => reference_clear,
                 Backend::Hardware => crate::nvgpu_3d::clear_guest_texture,
             },
+            request_scratch: Vec::new(),
         }
     }
 
@@ -37,6 +39,7 @@ impl Control {
     ) {
         if offset == 0x70 && value == 0 {
             self.device = Device::default();
+            self.request_scratch.clear();
         }
         let Some(index) = self.dev.write32(offset, value) else {
             return;
@@ -56,7 +59,8 @@ impl Control {
         }
 
         // A malformed ring cannot keep control of a scheduler slice.
-        for _ in 0..self.dev.queues[index].num {
+        let limit = self.dev.queues[index].num;
+        for _ in 0..limit {
             let Some(head) = (unsafe { self.dev.queues[index].pop_avail(mem) }) else {
                 break;
             };
@@ -78,22 +82,23 @@ impl Control {
         mem: &GuestMemTable,
         prepare: &mut impl FnMut(u64, usize) -> bool,
     ) -> Option<u32> {
-        let (bytes, out) = unsafe { read_request(&self.dev.queues[0], head, mem) }?;
+        let out = unsafe { read_request_into(&self.dev.queues[0], head, mem, &mut self.request_scratch) }?;
         let written = unsafe {
             self.device
-                .service_guest(&bytes, out, mem, self.clear, prepare)
+                .service_guest(&self.request_scratch, out, mem, self.clear, prepare)
         }?;
         crate::live_window::record_render(self.owner, self.backend, self.device.stats());
         Some(written)
     }
 }
 
-unsafe fn read_request(
+unsafe fn read_request_into(
     q: &SplitQueue,
     mut index: u16,
     mem: &GuestMemTable,
-) -> Option<(Vec<u8>, u64)> {
-    let mut request = Vec::new();
+    request: &mut Vec<u8>,
+) -> Option<u64> {
+    request.clear();
     let layout = mem.layout();
     for _ in 0..q.num {
         let (addr, len, flags, next) = unsafe { q.read_desc(mem, index) }?;
@@ -103,7 +108,7 @@ unsafe fn read_request(
         }
         layout.gpa_to_offset(addr, len)?;
         if flags == VRING_DESC_F_WRITE && len >= 24 && request.len() >= 24 {
-            return Some((request, addr));
+            return Some(addr);
         }
         if flags != VRING_DESC_F_NEXT || request.len().checked_add(len)? > MAX_REQUEST {
             return None;

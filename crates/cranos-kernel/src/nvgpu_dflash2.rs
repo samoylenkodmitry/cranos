@@ -11,7 +11,10 @@ use alloc::vec::Vec;
 
 use cranos_llm::math::build_rope_tables_recurrence;
 use cranos_llm::{DFlash2Mat, DFlash2Model, GgufFile, Qwen4ExpModel, Qwen4Mat};
-use cranos_runtime::vr_host_hotpath::contains_ascii_ignore_case;
+use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::{
+    DFLASH_MAX_LAYERS, DFLASH_TARGET_TAPS, DflashOffsetList, DflashPatchBatch,
+    dflash2_pick_drafter_index, dflash2_validate_target_layers,
+};
 
 use crate::cpu;
 use crate::ext4;
@@ -30,43 +33,44 @@ use crate::nvgpu_qwen4_v2_kernels as qk2;
 const MAX_BLOCK: usize = 8;
 const TOPK_CHUNKS: u32 = 64;
 
+#[derive(Clone, Copy)]
 struct InjCached {
     built: bool,
     sem_abs_off: usize,
     tap_abs_off: usize,
-    pos_abs_offs: Vec<usize>,
+    pos_abs_offs: DflashOffsetList,
 }
 
 impl InjCached {
-    fn new(n_layers: usize) -> Self {
+    const fn new() -> Self {
         Self {
             built: false,
             sem_abs_off: 0,
             tap_abs_off: 0,
-            pos_abs_offs: Vec::with_capacity(n_layers),
+            pos_abs_offs: DflashOffsetList::new(),
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct DftCached {
     built: bool,
     sem_abs_off: usize,
-    pos_abs_offs: Vec<usize>,
-    win_abs_offs: Vec<usize>,
+    pos_abs_offs: DflashOffsetList,
+    win_abs_offs: DflashOffsetList,
 }
 
 impl DftCached {
-    fn new(n_layers: usize) -> Self {
+    const fn new() -> Self {
         Self {
             built: false,
             sem_abs_off: 0,
-            pos_abs_offs: Vec::with_capacity(n_layers),
-            win_abs_offs: Vec::with_capacity(n_layers),
+            pos_abs_offs: DflashOffsetList::new(),
+            win_abs_offs: DflashOffsetList::new(),
         }
     }
 }
 
-/// Non-blocking loader for the 412 MiB DFlash2 companion drafter GGUF into [`CACHED_DRAFTER`].
 pub(crate) struct DFlash2DiskLoader {
     streamer: Option<DiskModelStreamer>,
     ptr: *mut u8,
@@ -78,23 +82,15 @@ pub(crate) struct DFlash2DiskLoader {
 }
 
 impl DFlash2DiskLoader {
-    /// Starts streaming the companion drafter from disk if not already cached in RAM.
-    /// Returns `None` if already cached or no drafter exists on disk.
     pub(crate) fn start_if_needed() -> Option<Self> {
         unsafe {
             if (*core::ptr::addr_of!(CACHED_DRAFTER)).is_some() {
                 return None;
             }
         }
-        let drafters = ext4::discovered_drafters();
-        let picked = drafters
-            .iter()
-            .find(|d| {
-                contains_ascii_ignore_case(&d.filename, "qwen4")
-                    && contains_ascii_ignore_case(&d.filename, "dflash")
-            })
-            .or_else(|| drafters.first())?
-            .clone();
+        let mut drafters = ext4::discovered_drafters();
+        let idx = dflash2_pick_drafter_index(drafters.iter().map(|d| d.filename.as_str()))?;
+        let picked = drafters.swap_remove(idx);
         let sz = picked.size_bytes as usize;
         if sz < 1024 * 1024 || sz > (1024 << 20) {
             return None;
@@ -123,7 +119,6 @@ impl DFlash2DiskLoader {
         })
     }
 
-    /// Advances disk streaming within `budget_ns`. Returns `true` once complete (or skipped on error).
     pub(crate) fn poll(&mut self, budget_ns: u64) -> bool {
         let Some(streamer) = self.streamer.as_mut() else {
             return true;
@@ -166,7 +161,6 @@ impl Drop for DFlash2DiskLoader {
     }
 }
 
-/// Incremental GPU uploader for [`NvGpuDFlash2`] (5 layers, stepped non-blockingly).
 pub(crate) struct DFlash2UploadJob {
     filename: String,
     model: Option<DFlash2Model<'static>>,
@@ -247,7 +241,8 @@ impl DFlash2UploadJob {
             || c.selector_top_k != 16
             || c.block_size < 2
             || c.block_size > MAX_BLOCK
-            || c.target_layers.len() != 5
+            || c.n_layers > DFLASH_MAX_LAYERS
+            || c.target_layers.len() != DFLASH_TARGET_TAPS
             || c.vocab_size != target.config.vocab_size
         {
             kprintln!(
@@ -368,8 +363,6 @@ impl DFlash2UploadJob {
         self.alloc_waiting
     }
 
-    /// Advances DFlash2 upload by one bounded step. Returns `Some(Ok(df))` on finish,
-    /// `Some(Err(e))` on failure, or `None` while more steps remain.
     pub(crate) fn step(
         &mut self,
         st: &mut ComputeState,
@@ -579,7 +572,8 @@ impl DFlash2UploadJob {
         emb_host.fill(0.0);
 
         let vram_mib = st.vram_used_mib().saturating_sub(self.before_mib);
-        let target_layers = c.target_layers.clone();
+        let target_layers = dflash2_validate_target_layers(&c.target_layers)
+            .ok_or_else(|| String::from("dflash2 invalid target layer taps"))?;
         let max_draft = c.block_size - 1;
         let rank = c.selector_rank;
         let top_k = c.selector_top_k;
@@ -643,9 +637,9 @@ impl DFlash2UploadJob {
             graph_sys,
             inj_cap,
             dft_cap,
-            inj_cache: (0..MAX_BLOCK).map(|_| InjCached::new(n_layers)).collect(),
-            dft_cache: (0..MAX_BLOCK).map(|_| DftCached::new(n_layers)).collect(),
-            patch_copies: Vec::with_capacity(16),
+            inj_cache: [InjCached::new(); MAX_BLOCK],
+            dft_cache: [DftCached::new(); MAX_BLOCK],
+            patch_copies: DflashPatchBatch::new(),
             emb_sys,
             gates_sys,
             cand_ids_sys,
@@ -661,7 +655,6 @@ impl DFlash2UploadJob {
     }
 }
 
-/// Cached companion drafter GGUF bytes in identity-mapped RAM (survives target model reloads).
 static mut CACHED_DRAFTER: Option<(&'static [u8], String)> = None;
 
 #[inline]
@@ -692,7 +685,6 @@ struct DfLayerGpu {
     attn_norm: u64,
     attn_conv_base: u64,
     attn_conv_proj: DenseMat,
-    /// Fused `[wk(256); wv(256); wq(2048)]` (`2560` rows); first `512` rows serve `inject` directly.
     wqkv: DenseMat,
     wo: DenseMat,
     q_norm: u64,
@@ -707,7 +699,7 @@ struct DfLayerGpu {
 }
 
 pub(crate) struct NvGpuDFlash2 {
-    pub(crate) target_layers: Vec<usize>,
+    pub(crate) target_layers: [usize; DFLASH_TARGET_TAPS],
     pub(crate) win_cap: usize,
     pub(crate) max_draft: usize,
     pub(crate) vram_mib: u64,
@@ -752,9 +744,9 @@ pub(crate) struct NvGpuDFlash2 {
     graph_sys: GpuSysBuf,
     inj_cap: usize,
     dft_cap: usize,
-    inj_cache: Vec<InjCached>,
-    dft_cache: Vec<DftCached>,
-    patch_copies: Vec<(u64, u64, usize)>,
+    inj_cache: [InjCached; MAX_BLOCK],
+    dft_cache: [DftCached; MAX_BLOCK],
+    patch_copies: DflashPatchBatch,
     // Coherent sysmem handoff cluster (emb + gates + top-16 candidates).
     emb_sys: GpuSysBuf,
     gates_sys: GpuSysBuf,
@@ -853,8 +845,6 @@ impl NvGpuDFlash2 {
         cb.push(&qk2::K_Q4_DFLASH2_CONV, self.k.conv, (dim * bs).div_ceil(128), 128, &p);
     }
 
-    /// Encodes `n_tok` (`1..=8`) target `attn_mix.cur` tap rows (`[n_tok, 10240]` f32 at `tap_va`)
-    /// through `fc -> enc.output_norm -> per-layer wk/wv -> k_norm -> NeoX RoPE` into the F16 ring KV.
     pub(crate) fn inject(
         &mut self,
         st: &mut ComputeState,
@@ -878,8 +868,7 @@ impl NvGpuDFlash2 {
         let iv = self.graph_vram_va + inj_off as u64;
         if !self.inj_cache[slot_idx].built {
             let inj_sys = self.graph_sys.slice(inj_off, self.inj_cap * SLOT_STRIDE);
-            let mut pos_abs_offs = core::mem::take(&mut self.inj_cache[slot_idx].pos_abs_offs);
-            pos_abs_offs.clear();
+            let mut pos_abs_offs = DflashOffsetList::new();
             let mut cb = ChainBuilder::new(iv, inj_sys.clone(), self.inj_cap);
             self.push_quant(&mut cb, tap_va, bt == 1 && self.fc.is_q4, bt * (enc / 32));
             let tap_abs_off = inj_off + cb.param_off(0, 0);
@@ -914,7 +903,7 @@ impl NvGpuDFlash2 {
                     128,
                     &rp,
                 );
-                pos_abs_offs.push(inj_off + cb.param_off(sl, 72));
+                let _ = pos_abs_offs.push(inj_off + cb.param_off(sl, 72));
             }
             cb.check()?;
             let last = cb.end_segment();
@@ -941,14 +930,14 @@ impl NvGpuDFlash2 {
             if !shared {
                 gsys.flush(ent.tap_abs_off, 8);
             }
-            pc.push((gv + ent.tap_abs_off as u64, sv + ent.tap_abs_off as u64, 8));
+            let _ = pc.push(gv + ent.tap_abs_off as u64, sv + ent.tap_abs_off as u64, 8);
             let pos_u = pos0 as u32;
-            for &off in &ent.pos_abs_offs {
+            for &off in ent.pos_abs_offs.as_slice() {
                 gsys.write_u32(off, pos_u)?;
                 if !shared {
                     gsys.flush(off, 4);
                 }
-                pc.push((gv + off as u64, sv + off as u64, 4));
+                let _ = pc.push(gv + off as u64, sv + off as u64, 4);
             }
             gsys.write_u32(ent.sem_abs_off, target)?;
             if !shared {
@@ -956,8 +945,8 @@ impl NvGpuDFlash2 {
             } else {
                 gsys.flush(0, 4);
             }
-            pc.push((gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4));
-            st.dma_copy_batch_sync(pc)?;
+            let _ = pc.push(gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4);
+            st.dma_copy_batch_sync(pc.as_slice())?;
         }
         st.submit_qmd_chain_sync(iv, target, 4000, "df2_inject")?;
 
@@ -967,9 +956,6 @@ impl NvGpuDFlash2 {
         Ok(())
     }
 
-    /// Runs the 5-layer DFlash2 block-diffusion drafter on `[anchor_tok, MASK * n_draft]` at
-    /// positions `pos0..=pos0+n_draft`, computes top-16 candidates via target `lm_head`, and
-    /// performs the low-rank CPU selector walk with optional `p_min` early truncation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draft(
         &mut self,
@@ -1012,10 +998,8 @@ impl NvGpuDFlash2 {
         let dv = self.graph_vram_va + dft_off as u64;
         if !self.dft_cache[slot_idx].built {
             let dft_sys = self.graph_sys.slice(dft_off, self.dft_cap * SLOT_STRIDE);
-            let mut pos_abs_offs = core::mem::take(&mut self.dft_cache[slot_idx].pos_abs_offs);
-            pos_abs_offs.clear();
-            let mut win_abs_offs = core::mem::take(&mut self.dft_cache[slot_idx].win_abs_offs);
-            win_abs_offs.clear();
+            let mut pos_abs_offs = DflashOffsetList::new();
+            let mut win_abs_offs = DflashOffsetList::new();
             let mut cb = ChainBuilder::new(dv, dft_sys.clone(), self.dft_cap);
 
             for l in &self.layers {
@@ -1050,7 +1034,7 @@ impl NvGpuDFlash2 {
                     128,
                     &rp,
                 );
-                pos_abs_offs.push(dft_off + cb.param_off(sl_rp, 72));
+                let _ = pos_abs_offs.push(dft_off + cb.param_off(sl_rp, 72));
 
                 let mut ap = [0u8; 80];
                 wr64(&mut ap, 0, q_va);
@@ -1073,7 +1057,7 @@ impl NvGpuDFlash2 {
                     256,
                     &ap,
                 );
-                win_abs_offs.push(dft_off + cb.param_off(sl_ap, 56));
+                let _ = win_abs_offs.push(dft_off + cb.param_off(sl_ap, 56));
 
                 self.push_dense(&mut cb, l.wo, self.conv_va, dim_u, dim_u, bs_u);
                 self.push_conv(&mut cb, self.conv_va, l.attn_conv_base, self.hid_a, 0, bs_u, 1);
@@ -1146,25 +1130,25 @@ impl NvGpuDFlash2 {
             let sv = gsys.gpu_va();
             let pc = &mut self.patch_copies;
             pc.clear();
-            pc.push((self.hid_a, self.emb_sys.gpu_va(), emb_bytes));
+            let _ = pc.push(self.hid_a, self.emb_sys.gpu_va(), emb_bytes);
             let shared = st.is_shared_card();
             let pos_u = pos0 as u32;
-            for &off in &ent.pos_abs_offs {
+            for &off in ent.pos_abs_offs.as_slice() {
                 gsys.write_u32(off, pos_u)?;
                 if !shared {
                     gsys.flush(off, 4);
                 }
-                pc.push((gv + off as u64, sv + off as u64, 4));
+                let _ = pc.push(gv + off as u64, sv + off as u64, 4);
             }
             let ws_u = win_start as u32;
             let wl_u = win_len as u32;
-            for &off in &ent.win_abs_offs {
+            for &off in ent.win_abs_offs.as_slice() {
                 gsys.write_u32(off, ws_u)?;
                 gsys.write_u32(off + 4, wl_u)?;
                 if !shared {
                     gsys.flush(off, 8);
                 }
-                pc.push((gv + off as u64, sv + off as u64, 8));
+                let _ = pc.push(gv + off as u64, sv + off as u64, 8);
             }
             gsys.write_u32(ent.sem_abs_off, sem_t)?;
             if !shared {
@@ -1172,8 +1156,8 @@ impl NvGpuDFlash2 {
             } else {
                 gsys.flush(0, 4);
             }
-            pc.push((gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4));
-            st.dma_copy_batch_sync(pc)?;
+            let _ = pc.push(gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4);
+            st.dma_copy_batch_sync(pc.as_slice())?;
         }
         st.submit_qmd_chain_sync(dv, sem_t, 4000, "df2_draft")?;
 

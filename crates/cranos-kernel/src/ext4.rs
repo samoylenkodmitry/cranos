@@ -11,9 +11,13 @@ use alloc::vec::Vec;
 
 use cranos_runtime::disk_look::DiskPartition;
 use cranos_runtime::fs_hotpath::{
-    EXT4_EXT_MAGIC, ext4_range_start_index, ext4_upper_bound, find_ext4_dir_entry_in_block,
+    ext4_range_start_index, ext4_upper_bound, find_ext4_dir_entry_in_block,
     parse_ext4_extent_header, parse_ext4_extent_idx, parse_ext4_extent_leaf,
     push_coalesced_disk_extent,
+};
+use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::{
+    StackOrHeapBuf, ext4_inode_table_offsets, ext4_nested_leaf_extent,
+    ext4_parse_bgdt_inode_table_blk, ext4_should_skip_binary_sample,
 };
 use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     ModelSourcePrefix, for_each_ext4_dir_entry, write_ext4_home_subpath_into,
@@ -22,10 +26,9 @@ use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     write_model_display_path_into,
 };
 use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
-    ext4_bytes_to_string_lossy_zero_copy, ext4_is_gguf_filename, ext4_is_skipped_search_dir,
-    ext4_is_valid_container_ident, ext4_parse_label_str, ext4_truncate_utf8_at_max,
-    ext4_write_joined_components_into, ext4_write_joined_path_into,
-    write_ext4_grep_hit_line_into, write_ext4_grep_hits_summary_into,
+    ext4_is_gguf_filename, ext4_is_skipped_search_dir, ext4_is_valid_container_ident,
+    ext4_parse_label_str, ext4_truncate_utf8_at_max, ext4_write_joined_components_into,
+    ext4_write_joined_path_into, write_ext4_grep_hit_line_into, write_ext4_grep_hits_summary_into,
     write_ext4_grep_zero_summary_into,
 };
 use cranos_runtime::linux_app::image_disk;
@@ -67,6 +70,7 @@ pub struct Ext4Volume {
 #[derive(Clone, Debug)]
 pub struct FsDirEntry {
     pub name: String,
+    #[expect(dead_code)]
     pub inode: u32,
     pub is_dir: bool,
     pub size: u64,
@@ -111,12 +115,10 @@ struct Inode {
     size: u64,
     flags: u32,
     block_data: [u8; 60],
-    /// The generation, the two times of the last change and their finer parts.
     age: [u32; 5],
 }
 
 impl Inode {
-    /// `raw` holds 256 bytes. A small inode ends earlier, and the rest is zero.
     fn parse(raw: &[u8; 256]) -> Self {
         let mode = le16(raw, 0x00);
         let size_hi = if (mode & 0xF000) == 0x8000 { le32(raw, 0x6C) as u64 } else { 0 };
@@ -154,8 +156,6 @@ fn le32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-/// Logical holes have no disk extent. The destination can be a reused
-/// model arena, so zero only the uncovered bytes, including a sparse tail.
 fn zero_gap(
     dst_phys: u64,
     done: &mut u64,
@@ -185,29 +185,76 @@ impl Ext4Volume {
     }
 
     fn read_inode(&self, ino: u32) -> Result<Inode, &'static str> {
-        if ino == 0 {
-            return Err("invalid inode 0");
-        }
-        let group = (ino - 1) / self.sb.inodes_per_group;
-        let index = (ino - 1) % self.sb.inodes_per_group;
-
-        let bgdt_block = if self.sb.block_size == 1024 { 2u64 } else { 1u64 };
-        let desc_off = bgdt_block * self.sb.block_size + (group as u64) * (self.sb.desc_size as u64);
+        let (desc_off, ino_in_table) = ext4_inode_table_offsets(
+            ino,
+            self.sb.inodes_per_group,
+            self.sb.block_size,
+            self.sb.desc_size,
+            self.sb.inode_size,
+        )
+        .ok_or("invalid inode 0")?;
         let mut desc = [0u8; 64];
-        self.read_bytes(desc_off, &mut desc[..self.sb.desc_size.min(64) as usize])?;
-
-        let mut inode_table_blk = le32(&desc, 8) as u64;
-        if self.sb.is_64bit && self.sb.desc_size >= 64 {
-            inode_table_blk |= (le32(&desc, 40) as u64) << 32;
-        }
-
-        let inode_off =
-            inode_table_blk * self.sb.block_size + (index as u64) * (self.sb.inode_size as u64);
+        let want_d = self.sb.desc_size.min(64) as usize;
+        self.read_bytes(desc_off, &mut desc[..want_d])?;
+        let inode_table_blk =
+            ext4_parse_bgdt_inode_table_blk(&desc[..want_d], self.sb.is_64bit, self.sb.desc_size)
+                .ok_or("truncated ext4 block group descriptor")?;
+        let inode_off = inode_table_blk
+            .checked_mul(self.sb.block_size)
+            .and_then(|b| b.checked_add(ino_in_table))
+            .ok_or("ext4 inode offset overflow")?;
         let mut raw = [0u8; 256];
         let to_read = (self.sb.inode_size as usize).min(256);
         self.read_bytes(inode_off, &mut raw[..to_read])?;
 
         Ok(Inode::parse(&raw))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn read_extent_internal_children(
+        &self,
+        node: &[u8],
+        entries: usize,
+        start_blk: u64,
+        range_start: u64,
+        range_end: u64,
+        dst_phys: u64,
+        done: &mut u64,
+        total: u64,
+        level: usize,
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let bs = self.sb.block_size;
+        let mut child_buf = StackOrHeapBuf::<4096>::new(bs as usize);
+        let start_idx = ext4_range_start_index(node, entries, start_blk);
+        for i in start_idx..entries {
+            let Some(idx_entry) = parse_ext4_extent_idx(node, i) else {
+                break;
+            };
+            if idx_entry.logical_block.saturating_mul(bs) >= range_end {
+                break;
+            }
+            if let Some(next_entry) = (i + 1 < entries)
+                .then(|| parse_ext4_extent_idx(node, i + 1))
+                .flatten()
+                && next_entry.logical_block.saturating_mul(bs) <= range_start
+            {
+                continue;
+            }
+            self.read_bytes(idx_entry.child_block * bs, child_buf.as_mut_slice())?;
+            self.read_extent_node_range(
+                child_buf.as_slice(),
+                range_start,
+                range_end,
+                dst_phys,
+                done,
+                total,
+                level + 1,
+                on_progress,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -220,7 +267,6 @@ impl Ext4Volume {
         done: &mut u64,
         total: u64,
         level: usize,
-        depth_bufs: &mut [Vec<u8>; MAX_EXT4_EXTENT_DEPTH],
         on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let hdr = parse_ext4_extent_header(node)?;
@@ -274,40 +320,40 @@ impl Ext4Volume {
         if level >= MAX_EXT4_EXTENT_DEPTH {
             return Err("ext4 extent tree too deep");
         }
-        let start_idx = ext4_range_start_index(node, hdr.entries, start_blk);
-        for i in start_idx..hdr.entries {
+        self.read_extent_internal_children(
+            node,
+            hdr.entries,
+            start_blk,
+            range_start,
+            range_end,
+            dst_phys,
+            done,
+            total,
+            level,
+            on_progress,
+        )
+    }
+
+    #[inline(never)]
+    fn collect_extent_internal_children(
+        &self,
+        node: &[u8],
+        entries: usize,
+        total: u64,
+        level: usize,
+        out: &mut Vec<cranos_runtime::model_load::DiskExtent>,
+    ) -> Result<(), &'static str> {
+        let bs = self.sb.block_size;
+        let mut child_buf = StackOrHeapBuf::<4096>::new(bs as usize);
+        for i in 0..entries {
             let Some(idx_entry) = parse_ext4_extent_idx(node, i) else {
                 break;
             };
-            if idx_entry.logical_block.saturating_mul(bs) >= range_end {
+            if idx_entry.logical_block.saturating_mul(bs) >= total {
                 break;
             }
-            if let Some(next_entry) = (i + 1 < hdr.entries)
-                .then(|| parse_ext4_extent_idx(node, i + 1))
-                .flatten()
-                && next_entry.logical_block.saturating_mul(bs) <= range_start
-            {
-                continue;
-            }
-            let bs_usize = bs as usize;
-            if depth_bufs[level].len() != bs_usize {
-                depth_bufs[level].resize(bs_usize, 0);
-            }
-            self.read_bytes(idx_entry.child_block * bs, &mut depth_bufs[level])?;
-            let child = core::mem::take(&mut depth_bufs[level]);
-            let res = self.read_extent_node_range(
-                &child,
-                range_start,
-                range_end,
-                dst_phys,
-                done,
-                total,
-                level + 1,
-                depth_bufs,
-                on_progress,
-            );
-            depth_bufs[level] = child;
-            res?;
+            self.read_bytes(idx_entry.child_block * bs, child_buf.as_mut_slice())?;
+            self.collect_extent_node(child_buf.as_slice(), total, level + 1, out)?;
         }
         Ok(())
     }
@@ -317,7 +363,6 @@ impl Ext4Volume {
         node: &[u8],
         total: u64,
         level: usize,
-        depth_bufs: &mut [Vec<u8>; MAX_EXT4_EXTENT_DEPTH],
         out: &mut Vec<cranos_runtime::model_load::DiskExtent>,
     ) -> Result<(), &'static str> {
         let hdr = parse_ext4_extent_header(node)?;
@@ -356,24 +401,7 @@ impl Ext4Volume {
         if level >= MAX_EXT4_EXTENT_DEPTH {
             return Err("ext4 extent tree too deep");
         }
-        for i in 0..hdr.entries {
-            let Some(idx_entry) = parse_ext4_extent_idx(node, i) else {
-                break;
-            };
-            if idx_entry.logical_block.saturating_mul(bs) >= total {
-                break;
-            }
-            let bs_usize = bs as usize;
-            if depth_bufs[level].len() != bs_usize {
-                depth_bufs[level].resize(bs_usize, 0);
-            }
-            self.read_bytes(idx_entry.child_block * bs, &mut depth_bufs[level])?;
-            let child = core::mem::take(&mut depth_bufs[level]);
-            let res = self.collect_extent_node(&child, total, level + 1, depth_bufs, out);
-            depth_bufs[level] = child;
-            res?;
-        }
-        Ok(())
+        self.collect_extent_internal_children(node, hdr.entries, total, level, out)
     }
 
     fn collect_inode_extents(
@@ -413,8 +441,7 @@ impl Ext4Volume {
             }
             return Ok(out);
         }
-        let mut depth_bufs: [Vec<u8>; MAX_EXT4_EXTENT_DEPTH] = Default::default();
-        self.collect_extent_node(&inode.block_data, inode.size, 0, &mut depth_bufs, &mut out)?;
+        self.collect_extent_node(&inode.block_data, inode.size, 0, &mut out)?;
         Ok(out)
     }
 
@@ -457,7 +484,6 @@ impl Ext4Volume {
 
         // Track logical progress across leaves, including sparse ranges.
         let mut done = 0u64;
-        let mut depth_bufs: [Vec<u8>; MAX_EXT4_EXTENT_DEPTH] = Default::default();
         self.read_extent_node_range(
             &inode.block_data,
             offset,
@@ -466,7 +492,6 @@ impl Ext4Volume {
             &mut done,
             actual_len as u64,
             0,
-            &mut depth_bufs,
             on_progress,
         )?;
         zero_gap(dst_phys, &mut done, actual_len as u64, actual_len as u64, on_progress)?;
@@ -490,12 +515,6 @@ impl Ext4Volume {
         Ok(())
     }
 
-    fn read_inode_prefix(&self, inode: &Inode, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
-        let mut buf = Vec::new();
-        self.read_inode_prefix_into(inode, max_bytes, &mut buf)?;
-        Ok(buf)
-    }
-
     fn visit_dir_inode<F>(&self, dir_ino: u32, mut on_entry: F) -> Result<(), &'static str>
     where
         F: FnMut(u32, &str, u8) -> bool,
@@ -507,21 +526,12 @@ impl Ext4Volume {
         let total = (inode.size as usize).min(4 * 1024 * 1024);
         let bs = (self.sb.block_size as usize).max(1024);
         let mut noop = |_, _| Ok(());
-        let mut stack_blk = [0u8; 4096];
-        let mut heap_blk = if bs > stack_blk.len() {
-            vec![0u8; bs]
-        } else {
-            Vec::new()
-        };
+        let mut blk_buf = StackOrHeapBuf::<4096>::new(bs);
         let mut off = 0usize;
         let mut keep_going = true;
         while off < total && keep_going {
             let chunk = bs.min(total - off);
-            let buf = if bs <= stack_blk.len() {
-                &mut stack_blk[..chunk]
-            } else {
-                &mut heap_blk[..chunk]
-            };
+            let buf = &mut blk_buf.as_mut_slice()[..chunk];
             let got = self.read_inode_range_phys(
                 &inode,
                 off as u64,
@@ -589,20 +599,11 @@ impl Ext4Volume {
         let bs = (self.sb.block_size as usize).max(1024);
         let target_bytes = target.as_bytes();
         let mut noop = |_, _| Ok(());
-        let mut stack_blk = [0u8; 4096];
-        let mut heap_blk = if bs > stack_blk.len() {
-            vec![0u8; bs]
-        } else {
-            Vec::new()
-        };
+        let mut blk_buf = StackOrHeapBuf::<4096>::new(bs);
         let mut off = 0usize;
         while off < total {
             let chunk = bs.min(total - off);
-            let buf = if bs <= stack_blk.len() {
-                &mut stack_blk[..chunk]
-            } else {
-                &mut heap_blk[..chunk]
-            };
+            let buf = &mut blk_buf.as_mut_slice()[..chunk];
             let got = self.read_inode_range_phys(
                 &inode,
                 off as u64,
@@ -646,7 +647,6 @@ impl Ext4Volume {
         Ok(String::from(s))
     }
 
-    /// Returns the inode and the path without links.
     fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<(u32, Vec<String>), &'static str> {
         if depth > 8 {
             return Err("symlink loop");
@@ -755,7 +755,6 @@ fn peek_gguf_metadata_with_scratch(
 
 static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
 
-/// Opens a volume that the kernel can read.
 fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
     let Ext4Part { number, disk, part, superblock } = found;
     let (sb, label) = (parse_super(&superblock)?, label(&superblock));
@@ -1009,7 +1008,6 @@ pub fn discovered_drafters() -> Vec<DiscoveredModel> {
     unsafe { (*(&raw const DFLASH_DRAFTERS)).clone() }
 }
 
-/// Parses optional `volN:/path` prefix or searches mounted ext4 volumes for `path`.
 fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &'static str> {
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     if vols.is_empty() {
@@ -1032,7 +1030,6 @@ fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &
     Err("path not found on any mounted ext4 volume")
 }
 
-/// Resolves `(vol, rel, inode_number)` in a single directory walk even for unprefixed paths.
 fn resolve_vol_and_inode(raw_path: &str) -> Result<(&'static Ext4Volume, &str, u32), &'static str> {
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     if vols.is_empty() {
@@ -1106,8 +1103,18 @@ pub fn read_text_file(
         return Err("not a regular file");
     }
     let cap = (inode.size as usize).min(256 * 1024);
-    let data = vol.read_inode_prefix(&inode, cap)?;
-    let text = core::str::from_utf8(&data).map_err(|_| "file is binary or invalid UTF-8")?;
+    let mut data_buf = StackOrHeapBuf::<4096>::new(cap);
+    if cap > 0 {
+        let mut noop = |_, _| Ok(());
+        vol.read_inode_range_phys(
+            &inode,
+            0,
+            cap,
+            data_buf.as_mut_slice().as_mut_ptr() as u64,
+            &mut noop,
+        )?;
+    }
+    let text = core::str::from_utf8(data_buf.as_slice()).map_err(|_| "file is binary or invalid UTF-8")?;
     let mut out = String::with_capacity(max_bytes.min(4096));
     write_numbered_text_lines_into(
         text,
@@ -1246,56 +1253,59 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             break;
         }
         dirs_visited += 1;
-        let Ok(entries) = vol.list_dir_inode(ino) else {
-            continue;
-        };
-        for e in entries {
+        let _ = vol.visit_dir_inode(ino, |entry_ino, name, ftype| {
             if hits >= limit || files_scanned >= 256 {
-                break;
+                return false;
             }
-            if ext4_is_skipped_search_dir(&e.name) {
-                continue;
+            if ext4_is_skipped_search_dir(name) {
+                return true;
             }
-            if e.is_dir {
+            if ftype == 2 {
                 if depth < 3 {
                     let mut full = String::new();
-                    ext4_write_joined_path_into(&cur_path, &e.name, false, &mut full);
-                    stack.push((full, e.inode, depth + 1));
+                    ext4_write_joined_path_into(&cur_path, name, false, &mut full);
+                    stack.push((full, entry_ino, depth + 1));
                 }
-                continue;
+                return true;
             }
-            if e.size == 0 || e.size > 512 * 1024 {
-                continue;
-            }
-            let Ok(inode) = vol.read_inode(e.inode) else {
-                continue;
+            let Ok(inode) = vol.read_inode(entry_ino) else {
+                return true;
             };
-            if !inode.is_regular() {
-                continue;
+            if inode.is_dir() {
+                if depth < 3 {
+                    let mut full = String::new();
+                    ext4_write_joined_path_into(&cur_path, name, false, &mut full);
+                    stack.push((full, entry_ino, depth + 1));
+                }
+                return true;
+            }
+            if !inode.is_regular() || inode.size == 0 || inode.size > 512 * 1024 {
+                return true;
             }
             files_scanned += 1;
             let cap = (inode.size as usize).min(128 * 1024);
             if vol.read_inode_prefix_into(&inode, cap, &mut file_scratch).is_err() {
-                continue;
+                return true;
             }
             let data = file_scratch.as_slice();
-            if data.iter().take(512).any(|&b| b == 0) {
-                continue; // skip binary files
+            if ext4_should_skip_binary_sample(data) {
+                return true;
             }
             let Ok(text) = core::str::from_utf8(data) else {
-                continue;
+                return true;
             };
             for (li, line) in text.lines().enumerate() {
                 if ascii_contains_ignore_case(line, pat) {
                     let snippet = ext4_truncate_utf8_at_max(line.trim(), 140);
-                    write_ext4_grep_hit_line_into(&mut out, &cur_path, &e.name, li + 1, snippet);
+                    write_ext4_grep_hit_line_into(&mut out, &cur_path, name, li + 1, snippet);
                     hits += 1;
                     if hits >= limit || out.len() >= 2600 {
                         break;
                     }
                 }
             }
-        }
+            true
+        });
     }
     if hits == 0 {
         write_ext4_grep_zero_summary_into(&mut out, pattern, dir, files_scanned);
@@ -1386,8 +1396,6 @@ impl OpenFile {
         Ok(cache[cache.len() - 1].1.as_slice())
     }
 
-    /// Maps logical file byte offset `pos` to `(ext_start, ext_end, phys_start, is_unwritten)`.
-    /// Returns `None` for sparse holes up to the next allocated extent (or EOF).
     fn lookup_extent(&mut self, vol: &Ext4Volume, pos: u64) -> Result<(u64, u64, u64, bool), &'static str> {
         if let Some(e) = self.last_ext
             && pos >= e.0
@@ -1476,8 +1484,6 @@ impl OpenFile {
         Ok(done)
     }
 
-    /// Returns the place of these bytes in the partition and their number. Bytes without a place are
-    /// zeros.
     fn next_place(&mut self, vol: &Ext4Volume, at: u64, len: usize) -> Result<(Option<u64>, usize), &'static str> {
         let (start, end, phys, unwritten) = self.lookup_extent(vol, at)?;
         let take = ((end - at) as usize).min(len).max(1);
@@ -1628,20 +1634,20 @@ fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     if ino == 0 {
         return None;
     }
-    let group = (ino - 1) / sb.inodes_per_group;
-    let index = (ino - 1) % sb.inodes_per_group;
-    let bgdt_block = if sb.block_size == 1024 { 2u64 } else { 1u64 };
-    let desc_off = bgdt_block * sb.block_size + (group as u64) * (sb.desc_size as u64);
+    let (desc_off, ino_in_table) = ext4_inode_table_offsets(
+        ino,
+        sb.inodes_per_group,
+        sb.block_size,
+        sb.desc_size,
+        sb.inode_size,
+    )?;
     let mut desc = [0u8; 64];
     let want_d = (sb.desc_size as usize).min(64);
     if file.read_at(desc_off, &mut desc[..want_d]).ok()? != want_d {
         return None;
     }
-    let mut inode_table_blk = le32(&desc, 8) as u64;
-    if sb.is_64bit && sb.desc_size >= 64 {
-        inode_table_blk |= (le32(&desc, 40) as u64) << 32;
-    }
-    let inode_off = inode_table_blk * sb.block_size + (index as u64) * (sb.inode_size as u64);
+    let inode_table_blk = ext4_parse_bgdt_inode_table_blk(&desc[..want_d], sb.is_64bit, sb.desc_size)?;
+    let inode_off = inode_table_blk.checked_mul(sb.block_size)?.checked_add(ino_in_table)?;
     let mut raw = [0u8; 256];
     let to_read = (sb.inode_size as usize).min(256);
     if file.read_at(inode_off, &mut raw[..to_read]).ok()? != to_read {
@@ -1650,39 +1656,27 @@ fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     Some(Inode::parse(&raw))
 }
 
-/// Reads the first 256 KiB of a directory or a file in a container image into `out`,
-/// reusing its heap buffer across consecutive directory hops.
-fn nested_read_bytes_into(
+fn nested_read_bytes_slice(
     file: &mut crate::svm_mmio::GuestDiskFile,
     sb: &Ext4Super,
     inode: &Inode,
-    out: &mut Vec<u8>,
+    out: &mut [u8],
 ) -> Option<()> {
-    let total = (inode.size as usize).min(256 * 1024);
-    out.clear();
-    out.resize(total, 0);
+    let total = out.len();
     let bs = sb.block_size;
     if (inode.flags & EXT4_EXTENTS_FL) != 0 {
         let node = &inode.block_data;
-        if le16(node, 0) != EXT4_EXT_MAGIC || le16(node, 6) != 0 {
+        if ext4_nested_leaf_extent(node, 0, bs, total).is_err() {
             return None;
         }
-        let entries = (le16(node, 2) as usize).min(4);
-        for i in 0..entries {
-            let off = 12 + i * 12;
-            let ee_block = le32(node, off) as u64;
-            let raw_len = le16(node, off + 4);
-            if raw_len > 32768 {
+        for i in 0..4usize {
+            let Ok(Some(copy)) = ext4_nested_leaf_extent(node, i, bs, total) else {
                 continue;
-            }
-            let ee_len = raw_len as u64;
-            let phys_blk = (le32(node, off + 8) as u64) | ((le16(node, off + 6) as u64) << 32);
-            let dst_start = (ee_block * bs) as usize;
-            if dst_start >= total {
-                continue;
-            }
-            let len = ((ee_len * bs) as usize).min(total - dst_start);
-            let _ = file.read_at(phys_blk * bs, &mut out[dst_start..dst_start + len]);
+            };
+            let _ = file.read_at(
+                copy.phys_byte_off,
+                &mut out[copy.dst_start..copy.dst_start + copy.copy_len],
+            );
         }
         Some(())
     } else {
@@ -1700,6 +1694,20 @@ fn nested_read_bytes_into(
         }
         Some(())
     }
+}
+
+// Reads the first 256 KiB of a directory or a file in a container image into `out`,
+// reusing its heap buffer across consecutive directory hops.
+fn nested_read_bytes_into(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    inode: &Inode,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let total = (inode.size as usize).min(256 * 1024);
+    out.clear();
+    out.resize(total, 0);
+    nested_read_bytes_slice(file, sb, inode, out)
 }
 
 fn nested_read_dir_bytes_into(
@@ -1763,6 +1771,7 @@ fn inspect_container_image(
     if let Some(aino) = root.apps_ino
         && let Some(entries) = nested_list_dir_with_buf(&mut file, &sb, aino, &mut dir_scratch)
     {
+        let mut open_buf = Vec::new();
         for (name, _) in &entries {
             if let Some(stem) = name.strip_suffix(".sh")
                 && valid_ident(stem)
@@ -1770,17 +1779,24 @@ fn inspect_container_image(
             {
                 programs.push(String::from(stem));
                 if root.has_cran_open_v1 {
-                    let text = entries
+                    let loaded = entries
                         .iter()
                         .find(|(n, _)| n.strip_suffix(".open") == Some(stem))
                         .and_then(|(_, ino)| nested_read_inode(&mut file, &sb, *ino))
                         .filter(|inode| inode.is_regular() && inode.size as usize <= MAX_TYPES_BYTES)
-                        .and_then(|inode| {
-                            let mut open_buf = Vec::new();
-                            nested_read_bytes_into(&mut file, &sb, &inode, &mut open_buf)?;
-                            Some(ext4_bytes_to_string_lossy_zero_copy(open_buf))
-                        });
-                    program_types.push(ProgramTypes::new(&image, stem, text.as_deref()));
+                        .and_then(|inode| nested_read_bytes_into(&mut file, &sb, &inode, &mut open_buf))
+                        .is_some();
+                    if loaded {
+                        match core::str::from_utf8(&open_buf) {
+                            Ok(text) => program_types.push(ProgramTypes::new(&image, stem, Some(text))),
+                            Err(_) => {
+                                let lossy = String::from_utf8_lossy(&open_buf);
+                                program_types.push(ProgramTypes::new(&image, stem, Some(lossy.as_ref())));
+                            }
+                        }
+                    } else {
+                        program_types.push(ProgramTypes::new(&image, stem, None));
+                    }
                 }
             }
         }
@@ -1860,8 +1876,15 @@ pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     let Some(sb) = nested_parse_super(&mut file) else {
         return false;
     };
-    let mut scratch = Vec::new();
-    nested_find_child_with_buf(&mut file, &sb, ROOT_INO, file_name.as_bytes(), &mut scratch)
+    let Some(inode) = nested_read_inode(&mut file, &sb, ROOT_INO).filter(Inode::is_dir) else {
+        return false;
+    };
+    let total = (inode.size as usize).min(256 * 1024);
+    let mut dir_buf = StackOrHeapBuf::<4096>::new(total);
+    if nested_read_bytes_slice(&mut file, &sb, &inode, dir_buf.as_mut_slice()).is_none() {
+        return false;
+    }
+    find_ext4_dir_entry_multi_block(dir_buf.as_slice(), sb.block_size as usize, file_name.as_bytes())
         .is_some()
 }
 

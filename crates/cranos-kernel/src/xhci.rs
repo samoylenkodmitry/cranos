@@ -9,6 +9,10 @@ use cranos_runtime::hda_xhci_hotpath::{
     XhciSlotDispatch, adb_rx_prepare_append, advance_event_ring, decode_hid_boot_keyboard,
     decode_hid_button_changes, decode_xhci_event_trb, format_usb_port_into,
 };
+use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::{
+    XhciConfigDescriptorIter, XhciInlineVec, parse_usb_config_header, parse_usb_device_descriptor,
+    parse_usb_hub_descriptor,
+};
 use cranos_runtime::kernel_io_drivers_hotpath::{
     UsbPortDisplay, XhciHidStatusView, write_xhci_hid_status_line_into,
 };
@@ -202,10 +206,8 @@ struct HubTarget {
     intr_ep: Option<(u8, u16, u8)>,
 }
 
-/// Place of the bitmap with the changes in the page of a hub.
 const HUB_CHANGES_AT: u64 = 1024;
 
-/// The endpoint over which a hub reports the ports with a change.
 struct HubChanges {
     dci: u8,
     len: u32,
@@ -213,26 +215,20 @@ struct HubChanges {
     listens: bool,
 }
 
-/// A hub that the driver watches. `cranos_runtime::usb_hub` has the rules for its ports.
 struct Hub {
     route: UsbRoute,
     speed: u32,
     slot_id: u8,
-    /// The driver takes it for the time of a look.
     ep0_ring: Option<TrbRing>,
-    /// One page for the answers of the hub.
     buf: u64,
     changes: Option<HubChanges>,
     ports: Vec<Port>,
-    /// The hub reported a change of itself.
     has_news: bool,
     next_look: u64,
-    /// The looks without an answer in a row.
     faults: u8,
 }
 
 impl Hub {
-    /// Takes the end of a report. Returns false when the event is not for this hub.
     fn hear(&mut self, slot_id: u8, dci: u8, code: u32, rest: usize) -> bool {
         if self.slot_id != slot_id || self.changes.as_ref().is_none_or(|changes| changes.dci != dci) {
             return false;
@@ -316,7 +312,6 @@ impl TrbRing {
         trb_addr
     }
 
-    /// The place of the next entry for a command that sets the ring of an endpoint.
     fn here(&self) -> u64 {
         (self.phys + (self.enq as u64) * 16) | u64::from(self.cycle)
     }
@@ -337,17 +332,12 @@ enum HidKind {
 
 const HID_IN_SLOTS: usize = 16;
 
-/// Control pipe of a keyboard for its lights.
 struct Lights {
     ep0_ring: TrbRing,
     interface: u8,
-    /// Memory for the report, one byte.
     report: u64,
-    /// The report that the keyboard has. A new keyboard can have a light from the firmware.
     shown: Option<u8>,
-    /// Address of the last TRB of a transfer that runs, and its report.
     sending: Option<(u64, u8)>,
-    /// The keyboard refused the report, so its control pipe stands still.
     refused: bool,
 }
 
@@ -373,7 +363,6 @@ struct HidDevice {
 }
 
 impl HidDevice {
-    /// Releases the keys of a keyboard that is gone. A held key would repeat without an end.
     fn release_keys(&self) {
         if self.kind != HidKind::Keyboard {
             return;
@@ -851,7 +840,6 @@ struct XhciController {
     generic_dma_pool: GenericDmaPool,
     usb_devices: Vec<UsbDeviceInfo>,
     port_bound_slot: [u8; MAX_PORTS_TRACKED],
-    /// The slots of the devices behind hubs.
     port_child_slots: Vec<(Position, u8)>,
     hubs: Vec<Hub>,
     port_probe_attempts: [u8; MAX_PORTS_TRACKED],
@@ -983,7 +971,6 @@ impl XhciController {
         }
     }
 
-    /// Gives an event to its device when nobody waits for it.
     fn pass_on(&mut self, ev: Trb) {
         match decode_xhci_event_trb(ev.param, ev.status, ev.control) {
             XhciEventKind::Transfer { .. } => self.dispatch_transfer_event(ev),
@@ -1261,8 +1248,6 @@ impl XhciController {
         }
     }
 
-    /// Sends the state of Caps Lock to each keyboard and does not wait. The end of the transfer comes as
-    /// an event.
     fn pump_lights(&mut self) {
         let report = usb_lights(input::caps_lock());
         for at in 0..self.hid_devices.len() {
@@ -2315,7 +2300,7 @@ impl XhciController {
         }
         if adb.in_last_err != 0 {
             let cc = core::mem::take(&mut adb.in_last_err);
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48);
             write_xhci_adb_err_into(true, cc, &mut msg);
             return Err(msg);
         }
@@ -2334,7 +2319,7 @@ impl XhciController {
                         }
                         if adb.in_last_err != 0 {
                             let cc = core::mem::take(&mut adb.in_last_err);
-                            let mut msg = String::new();
+                            let mut msg = String::with_capacity(48);
                             write_xhci_adb_err_into(true, cc, &mut msg);
                             return Err(msg);
                         }
@@ -2402,7 +2387,7 @@ impl XhciController {
                         } else if matches!(cc, 3 | 4) {
                             self.stop_and_reset_ep_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
                         }
-                        let mut msg = String::new();
+                        let mut msg = String::with_capacity(48);
                         write_xhci_adb_err_into(false, cc, &mut msg);
                         return Err(msg);
                     }
@@ -2473,7 +2458,6 @@ impl XhciController {
         self.detach(Position { root_port: port, route: 0 });
     }
 
-    /// Forgets the device at this position and all devices behind it.
     fn detach(&mut self, gone: Position) {
         let holds = |root_port: u8, route: u32| gone.holds(Position { root_port, route });
         let name = UsbPortDisplay::new(gone.root_port, gone.route);
@@ -2481,7 +2465,13 @@ impl XhciController {
         self.hid_devices.iter().filter(|d| holds(d.port, d.route)).for_each(HidDevice::release_keys);
         self.hid_devices.retain(|d| !holds(d.port, d.route));
         self.hubs.retain(|hub| !gone.holds(hub.route.position()));
-        let gone_sticks: Vec<Stick> = self.sticks.extract_if(.., |stick| gone.holds(stick.position())).collect();
+        let mut gone_sticks_inline = XhciInlineVec::<Stick, 8>::new();
+        let mut gone_sticks_overflow: Vec<Stick> = Vec::new();
+        for stick in self.sticks.extract_if(.., |stick| gone.holds(stick.position())) {
+            if let Err(stick) = gone_sticks_inline.push(stick) {
+                gone_sticks_overflow.push(stick);
+            }
+        }
         if let Some(ncm) = self.ncm_device.take_if(|d| holds(d.port, d.route)) {
             crate::net::usb::detach_device();
             kprintln!("[xhci] Unplugged USB CDC-NCM device on port {}", UsbPortDisplay::new(ncm.port, ncm.route));
@@ -2490,7 +2480,8 @@ impl XhciController {
             crate::adb::on_usb_detached();
             kprintln!("[xhci] Unplugged USB ADB device on port {}", UsbPortDisplay::new(adb.port, adb.route));
         }
-        let mut detached_generic: Vec<GenericUsbDevice> = Vec::new();
+        let mut detached_generic = XhciInlineVec::<GenericUsbDevice, MAX_GENERIC_USB_DEVICES>::new();
+        let mut detached_generic_overflow: Vec<GenericUsbDevice> = Vec::new();
         for slot_opt in &mut self.generic_usb_devices {
             if let Some(dev) = slot_opt.take_if(|d| holds(d.port, d.route)) {
                 kprintln!(
@@ -2500,7 +2491,9 @@ impl XhciController {
                     dev.instance_id,
                     UsbPortDisplay::new(dev.port, dev.route)
                 );
-                detached_generic.push(dev);
+                if let Err(dev) = detached_generic.push(dev) {
+                    detached_generic_overflow.push(dev);
+                }
             }
         }
         self.usb_devices.retain(|d| !holds(d.port, d.route));
@@ -2527,7 +2520,7 @@ impl XhciController {
                 disabled_slots.record(slot, stopped);
             }
         }
-        for dev in detached_generic {
+        for dev in detached_generic.into_iter().chain(detached_generic_overflow) {
             let hw_stopped = match disabled_slots.lookup(dev.slot_id) {
                 Some(stopped) => stopped,
                 None => self.disable_slot_confirmed(dev.slot_id),
@@ -2535,7 +2528,7 @@ impl XhciController {
             self.generic_dma_pool
                 .release(dev.dma_pages().as_slice(), hw_stopped);
         }
-        for stick in gone_sticks {
+        for stick in gone_sticks_inline.into_iter().chain(gone_sticks_overflow) {
             kprintln!("[xhci] Unplugged USB Mass Storage on port {name}");
             // The controller can still write into the memory of a slot that did not stop.
             if disabled_slots.was_stopped(stick.slot()) {
@@ -2703,18 +2696,13 @@ impl XhciController {
             return ProbeOutcome::Retryable;
         }
         let hd = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, desc_len as usize) };
-        if hd[0] < 7 || (hd[1] != 0x29 && hd[1] != 0x2A) {
+        let Some(hub_desc) = parse_usb_hub_descriptor(hd, speed) else {
             self.disable_slot(slot_id);
             return ProbeOutcome::NonHid;
-        }
-        let num_ports = hd[2].min(15);
-        if num_ports == 0 {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::NonHid;
-        }
-        let chars = u16::from_le_bytes([hd[3], hd[4]]);
-        let ttt = if speed == 3 { ((chars >> 5) & 0x3) as u32 } else { 0 };
-        let pwr_on_us = ((hd[5] as u64) * 2_000).clamp(20_000, 200_000);
+        };
+        let num_ports = hub_desc.num_ports;
+        let ttt = hub_desc.ttt;
+        let pwr_on_us = hub_desc.pwr_on_us;
 
         let intr_cfg = intr_ep.and_then(|(ep_addr, mps, interval)| {
             let dci = (ep_addr & 0x0F) * 2 + 1;
@@ -2807,13 +2795,10 @@ impl XhciController {
         ProbeOutcome::Bound(slot_id)
     }
 
-    /// Asks a hub for something. A hub that does not answer must not stop the desktop for long.
     fn ask_hub(&mut self, slot_id: u8, ring: &mut TrbRing, setup: u64, data: Option<(u64, u16, bool)>) -> bool {
         self.control_transfer_len_timeout(slot_id, ring, setup, data, 50, 50, None, &mut |_| false).is_some()
     }
 
-    /// Does the next step at the ports of the hubs. It takes one port in each pass, so the desktop
-    /// goes on while a device starts.
     fn step_hubs(&mut self, now: u64) {
         for index in 0..self.hubs.len() {
             let hub = &mut self.hubs[index];
@@ -2867,7 +2852,6 @@ impl XhciController {
         }
     }
 
-    /// Returns false when the hub does not answer.
     fn look_at_hub_port(
         &mut self,
         index: usize,
@@ -3033,16 +3017,14 @@ impl XhciController {
             Some((desc_buf, 18, true)),
         ) {
             let dd = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 18) };
-            if dd[0] >= 14 && dd[1] == 1 {
-                usb_info.bcd_usb = u16::from_le_bytes([dd[2], dd[3]]);
-                usb_info.dev_class = dd[4];
-                usb_info.dev_subclass = dd[5];
-                usb_info.dev_proto = dd[6];
-                usb_info.vendor = u16::from_le_bytes([dd[8], dd[9]]);
-                usb_info.product = u16::from_le_bytes([dd[10], dd[11]]);
-                if dd[0] >= 17 {
-                    serial_str_idx = dd[16];
-                }
+            if let Some(hdr) = parse_usb_device_descriptor(dd) {
+                usb_info.bcd_usb = hdr.bcd_usb;
+                usb_info.dev_class = hdr.dev_class;
+                usb_info.dev_subclass = hdr.dev_subclass;
+                usb_info.dev_proto = hdr.dev_proto;
+                usb_info.vendor = hdr.vendor;
+                usb_info.product = hdr.product;
+                serial_str_idx = hdr.serial_str_idx;
             }
         }
 
@@ -3061,13 +3043,13 @@ impl XhciController {
             return ProbeOutcome::NonHid;
         }
         let cfg_hdr = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 9) };
-        let raw_total_len = usize::from(u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]));
-        let fetch_len = raw_total_len.min(GENERIC_USB_MAX_CONFIG_BYTES) as u16;
-        let cfg_val = cfg_hdr[5];
-        if raw_total_len < 9 {
+        let Some(parsed_cfg_hdr) = parse_usb_config_header(cfg_hdr, GENERIC_USB_MAX_CONFIG_BYTES) else {
             self.disable_slot(slot_id);
             return ProbeOutcome::NonHid;
-        }
+        };
+        let raw_total_len = parsed_cfg_hdr.raw_total_len;
+        let fetch_len = parsed_cfg_hdr.fetch_len;
+        let cfg_val = parsed_cfg_hdr.cfg_val;
         let Some(got_cfg_len) = self.control_transfer_len(
             slot_id,
             &mut ep0_ring,
@@ -3090,7 +3072,7 @@ impl XhciController {
             mps: u16,
             interval: u8,
         }
-        let mut found: Vec<FoundHid> = Vec::new();
+        let mut found = XhciInlineVec::<FoundHid, 8>::new();
         let mut descriptor_len = 0;
         let mut cur_hid: Option<(HidKind, u8, bool)> = None;
         let mut cur_msc: Option<FoundMsc> = None;
@@ -3099,19 +3081,16 @@ impl XhciController {
         let mut in_hub_iface = false;
         let mut found_hub_ep: Option<(u8, u16, u8)> = None;
         let mut is_hub = usb_info.dev_class == 9;
-        let mut pos = 0usize;
-        while pos + 2 <= cfg.len() {
-            let len = cfg[pos] as usize;
-            let dtype = cfg[pos + 1];
-            if len < 2 || pos + len > cfg.len() {
-                break;
-            }
+        for desc in XhciConfigDescriptorIter::new(cfg) {
+            let d = desc.raw;
+            let len = d.len();
+            let dtype = desc.dtype;
             if dtype == 4 && len >= 9 {
-                let iface_num = cfg[pos + 2];
-                let alt_setting = cfg[pos + 3];
-                let cls = cfg[pos + 5];
-                let sub = cfg[pos + 6];
-                let proto = cfg[pos + 7];
+                let iface_num = d[2];
+                let alt_setting = d[3];
+                let cls = d[5];
+                let sub = d[6];
+                let proto = d[7];
                 if usb_info.interfaces.len() < 16 {
                     usb_info.interfaces.push((iface_num, cls, sub, proto));
                 }
@@ -3150,10 +3129,10 @@ impl XhciController {
                         });
                     }
                 }
-            } else if dtype == 0x21 && len >= 9 && cur_hid.is_some() && cfg[pos + 6] == 0x22 {
-                descriptor_len = u16::from_le_bytes([cfg[pos + 7], cfg[pos + 8]]);
+            } else if dtype == 0x21 && len >= 9 && cur_hid.is_some() && d[6] == 0x22 {
+                descriptor_len = u16::from_le_bytes([d[7], d[8]]);
             } else if dtype == 0x30 && len >= 6 && last_msc_dir != 0 {
-                let burst = cfg[pos + 2].min(15);
+                let burst = d[2].min(15);
                 if let Some(m) = cur_msc.as_mut().or(found_msc.as_mut()) {
                     if last_msc_dir == 1 {
                         m.bulk_in_burst = burst;
@@ -3164,10 +3143,10 @@ impl XhciController {
                 last_msc_dir = 0;
             } else if dtype == 5 && len >= 7 {
                 last_msc_dir = 0;
-                let ep_addr_raw = cfg[pos + 2];
-                let attrs_raw = cfg[pos + 3];
-                let mps_raw = u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF;
-                let interval_raw = cfg[pos + 6];
+                let ep_addr_raw = d[2];
+                let attrs_raw = d[3];
+                let mps_raw = u16::from_le_bytes([d[4], d[5]]) & 0x7FF;
+                let interval_raw = d[6];
                 if usb_info.endpoints.len() < 24 {
                     usb_info.endpoints.push((ep_addr_raw, attrs_raw, mps_raw, interval_raw));
                 }
@@ -3196,33 +3175,28 @@ impl XhciController {
                     }
                 }
                 if let Some((kind, iface_num, boot_proto)) = cur_hid {
-                    let ep_addr = cfg[pos + 2];
-                    let attrs = cfg[pos + 3];
-                    let mps = u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF;
-                    let interval = cfg[pos + 6];
                     // Interrupt IN endpoint
-                    if (ep_addr & 0x80) != 0 && (attrs & 0x3) == 3 {
+                    if (ep_addr_raw & 0x80) != 0 && (attrs_raw & 0x3) == 3 {
                         // A 5-byte Mouse HID interface (e.g. DMXT KVM gadget) carries
                         // [buttons, abs_x(u16 LE), abs_y(u16 LE)] in 0..=32767.
-                        let resolved_kind = if kind == HidKind::Mouse && mps == 5 && !boot_proto {
+                        let resolved_kind = if kind == HidKind::Mouse && mps_raw == 5 && !boot_proto {
                             HidKind::AbsMouse
                         } else {
                             kind
                         };
-                        found.push(FoundHid {
+                        let _ = found.push(FoundHid {
                             kind: resolved_kind,
                             iface_num,
                             boot_proto,
                             descriptor_len,
-                            ep_addr,
-                            mps: mps.max(4),
-                            interval,
+                            ep_addr: ep_addr_raw,
+                            mps: mps_raw.max(4),
+                            interval: interval_raw,
                         });
                         cur_hid = None;
                     }
                 }
             }
-            pos += len;
         }
 
         let (dev_vendor, dev_product, dev_class) = (usb_info.vendor, usb_info.product, usb_info.dev_class);
@@ -3373,7 +3347,7 @@ impl XhciController {
             xhci_interval: u32,
             interface: u8,
         }
-        let mut pending: Vec<PendingEp> = Vec::new();
+        let mut pending = XhciInlineVec::<PendingEp, 8>::new();
 
         for mut hid in found {
             // Boot mouse reports can omit the wheel. Select report protocol
@@ -3422,7 +3396,7 @@ impl XhciController {
             // Request the full endpoint MPS (up to the 64-byte DMA slot) so devices sending
             // extra trailing report bytes complete cleanly instead of halting with Babble (cc=3).
             let report_len = hid.mps.clamp(4, 64);
-            pending.push(PendingEp {
+            let _ = pending.push(PendingEp {
                 kind: hid.kind,
                 dci,
                 mps: hid.mps,
@@ -3448,7 +3422,7 @@ impl XhciController {
             );
             let mut add_flags = 1u32; // Slot Context
             let mut max_entries = 1u32;
-            for ep in &pending {
+            for ep in pending.iter() {
                 add_flags |= 1u32 << ep.dci;
                 max_entries = max_entries.max(ep.dci as u32);
                 let ep_c = self.ctx_ptr(in_ctx, ep.dci as usize + 1);
@@ -4834,7 +4808,7 @@ pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
                     connected_mask |= 1u64 << port;
                 }
             }
-            let mut connected = Vec::new();
+            let mut connected = Vec::with_capacity(connected_mask.count_ones() as usize);
             xhci_collect_connected_ports(connected_mask, &mut connected);
             out.push((
                 ctrl.pci_loc.0,
@@ -4878,19 +4852,19 @@ pub fn raw_control_transfer(
         (&mut *(&raw mut XHCI_CONTROLLERS))
             .get_mut(ctrl_idx)
             .ok_or_else(|| {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(48);
                 write_xhci_ctrl_index_err_into(ctrl_idx, &mut msg);
                 msg
             })?
     };
     let limit = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
     if port == 0 || port > limit {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(56);
         write_xhci_port_range_err_into(port, limit, &mut msg);
         return Err(msg);
     }
     if ctrl.port_bound_slot[port as usize] != 0 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_xhci_port_bound_err_into(port, &mut msg);
         return Err(msg);
     }
@@ -4900,7 +4874,7 @@ pub fn raw_control_transfer(
     let (slot_id, _speed, mut ep0_ring) = ctrl
         .setup_port_ep0(port, true, dev_ctx, in_ctx, ep0_phys)
         .map_err(|(_, step, detail)| {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(64);
             write_xhci_setup_err_into(port, step, detail, &mut msg);
             msg
         })?;
@@ -4928,7 +4902,7 @@ pub fn raw_control_transfer(
             Ok(Vec::new())
         }
     } else {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_xhci_xfer_err_into(ctrl_idx, port, &mut msg);
         Err(msg)
     };

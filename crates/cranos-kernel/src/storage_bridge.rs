@@ -477,6 +477,12 @@ impl Service {
         self.polling.store(polling, Ordering::SeqCst);
     }
 
+    /// The service has a request, or it ends. Its next question then gets the answer.
+    #[inline]
+    pub(crate) fn has_news(&self) -> bool {
+        self.rpc.pending() || self.is_stopping()
+    }
+
     /// The service has no request and wants to sleep. Returns false when one came in this moment.
     pub(crate) fn may_sleep(&self) -> bool {
         self.bell.sleep(|| self.rpc.pending())
@@ -2129,7 +2135,7 @@ pub fn read_file_range(
 
 /// Reads a file of the storage service while the desktop goes on. The data ends at the end of the file.
 pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
-    let mut data = Vec::with_capacity(len.min(4 * MAX_VFS_BULK_PAYLOAD_BYTES));
+    let mut data = Vec::new();
     while data.len() < len {
         let want = (len - data.len()).min(MAX_VFS_BULK_PAYLOAD_BYTES);
         let at = offset.saturating_add(data.len() as u64);
@@ -2141,6 +2147,13 @@ pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize)
             return Err("storage-service read status error");
         }
         let take = reply.payload.len().min(want);
+        if take == len {
+            // One reply has all bytes, so they need no copy.
+            data = reply.payload;
+            data.truncate(take);
+            break;
+        }
+        data.reserve_exact((len - data.len()).min(4 * MAX_VFS_BULK_PAYLOAD_BYTES));
         data.extend_from_slice(&reply.payload[..take]);
         if take < want {
             break;

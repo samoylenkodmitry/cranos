@@ -1,5 +1,8 @@
 //! Menus of the menu bar, of tray icons and of the desktop.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use cranpose::prelude::*;
 
 use crate::controls::{Action, Label, hover};
@@ -84,16 +87,8 @@ const MARK: f32 = 14.0;
 const NOTE_W: f32 = 260.0;
 const NOTE_LINE_H: f32 = 16.0;
 
-// Splits a note into the lines of a menu with this width.
-fn note_lines(note: &str, menu: f32) -> Vec<String> {
-    let mut out = Vec::new();
-    split_lines_into(
-        note,
-        menu - 2.0 * (PAD + space::S),
-        |line| text_width(line, size::SMALL),
-        &mut out,
-    );
-    out
+std::thread_local! {
+    static NOTE_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn is_single_line_normalized(note: &str) -> bool {
@@ -206,98 +201,103 @@ fn split_lines(note: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String
 }
 
 impl MenuItem {
-    fn height(&self, menu: f32, scratch: &mut String) -> f32 {
-        match self {
-            Self::Command(_) | Self::Title(_) => metric::CONTROL_H,
-            Self::Note(note) => {
-                let count = split_lines_count(
-                    note,
-                    menu - 2.0 * (PAD + space::S),
-                    |line| text_width(line, size::SMALL),
-                    scratch,
-                );
-                count as f32 * NOTE_LINE_H + 2.0 * space::XS
-            }
-            Self::Separator => SEPARATOR_H,
-        }
-    }
-
+    #[cfg(test)]
     fn marked(&self) -> bool {
         matches!(self, Self::Command(c) if c.checked || c.symbol.is_some())
     }
 }
 
-fn compute_menu_width_and_notes(items: &[MenuItem]) -> (f32, bool) {
+fn scan_menu_layout(items: &[MenuItem]) -> (f32, f32, bool, bool) {
+    const MAX_WIDEST: f32 = 380.0 - (2.0 * (PAD + space::S) + space::S);
     let mut has_note = false;
     let mut marked = false;
     let mut widest = 0.0f32;
+    let mut base_height = 2.0 * PAD;
     for item in items {
         match item {
             MenuItem::Command(c) => {
                 if c.checked || c.symbol.is_some() {
                     marked = true;
                 }
-                let hint = if c.hint.is_empty() {
-                    0.0
-                } else {
-                    text_width(&c.hint, size::CAPTION) + space::XL
-                };
-                widest = widest.max(text_width(&c.label, size::BODY) + hint);
+                if widest < MAX_WIDEST {
+                    let hint = if c.hint.is_empty() {
+                        0.0
+                    } else {
+                        text_width(&c.hint, size::CAPTION) + space::XL
+                    };
+                    widest = widest.max(text_width(&c.label, size::BODY) + hint);
+                }
+                base_height += metric::CONTROL_H;
             }
-            MenuItem::Title(label) => widest = widest.max(text_width(label, size::BODY)),
+            MenuItem::Title(label) => {
+                if widest < MAX_WIDEST {
+                    widest = widest.max(text_width(label, size::BODY));
+                }
+                base_height += metric::CONTROL_H;
+            }
             MenuItem::Note(note) => {
                 has_note = true;
-                widest = widest.max(text_width(note, size::SMALL).min(NOTE_W));
+                if widest < NOTE_W {
+                    widest = widest.max(text_width(note, size::SMALL).min(NOTE_W));
+                }
             }
-            MenuItem::Separator => {}
+            MenuItem::Separator => {
+                base_height += SEPARATOR_H;
+            }
         }
     }
     let gutter = if marked { MARK + space::S } else { 0.0 };
     let width =
         libm::ceilf(widest + gutter + 2.0 * (PAD + space::S) + space::S).clamp(180.0, 380.0);
-    (width, has_note)
+    (width, base_height, has_note, marked)
 }
 
-/// Width and height `(width, height)` of `items`, computing menu width in a single pass.
-pub fn menu_bounds(items: &[MenuItem]) -> (f32, f32) {
-    let (width, has_note) = compute_menu_width_and_notes(items);
-    let mut scratch = String::new();
-    let mut height = 2.0 * PAD;
-    if has_note {
-        for item in items {
-            height += item.height(width, &mut scratch);
-        }
-    } else {
-        for item in items {
-            height += match item {
-                MenuItem::Command(_) | MenuItem::Title(_) => metric::CONTROL_H,
-                MenuItem::Note(_) => unreachable!(),
-                MenuItem::Separator => SEPARATOR_H,
-            };
+fn note_height_sum(items: &[MenuItem], menu: f32, scratch: &mut String) -> f32 {
+    let room = menu - 2.0 * (PAD + space::S);
+    let mut extra = 0.0f32;
+    for item in items {
+        if let MenuItem::Note(note) = item {
+            let count =
+                split_lines_count(note, room, |line| text_width(line, size::SMALL), scratch);
+            extra += count as f32 * NOTE_LINE_H + 2.0 * space::XS;
         }
     }
-    (width, height)
+    extra
+}
+
+/// Width and height `(width, height)` of `items`, computing menu width and base height in one pass.
+pub fn menu_bounds(items: &[MenuItem]) -> (f32, f32) {
+    let (width, base_height, has_note, _) = scan_menu_layout(items);
+    if !has_note {
+        return (width, base_height);
+    }
+    let extra = NOTE_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            note_height_sum(items, width, &mut scratch)
+        } else {
+            let mut scratch = String::new();
+            note_height_sum(items, width, &mut scratch)
+        }
+    });
+    (width, base_height + extra)
 }
 
 /// Height of a menu with these lines. The window of a menu needs it before the layout.
 pub fn menu_height(items: &[MenuItem]) -> f32 {
-    if !items.iter().any(|item| matches!(item, MenuItem::Note(_))) {
-        return items
-            .iter()
-            .map(|item| match item {
-                MenuItem::Command(_) | MenuItem::Title(_) => metric::CONTROL_H,
-                MenuItem::Separator => SEPARATOR_H,
-                MenuItem::Note(_) => 0.0,
-            })
-            .sum::<f32>()
-            + 2.0 * PAD;
+    let mut height = 2.0 * PAD;
+    for item in items {
+        match item {
+            MenuItem::Command(_) | MenuItem::Title(_) => height += metric::CONTROL_H,
+            MenuItem::Separator => height += SEPARATOR_H,
+            MenuItem::Note(_) => return menu_bounds(items).1,
+        }
     }
-    menu_bounds(items).1
+    height
 }
 
 /// Width that shows each label and its hint in full, within limits.
 pub fn menu_width(items: &[MenuItem]) -> f32 {
-    compute_menu_width_and_notes(items).0
+    scan_menu_layout(items).0
 }
 
 /// Lines of a menu. The caller gives the panel. A list that is too long for its window scrolls.
@@ -305,12 +305,20 @@ pub fn menu_width(items: &[MenuItem]) -> f32 {
 pub fn Menu(items: Vec<MenuItem>) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     // Check marks and symbols stand in one column, so all labels start at one line.
-    let gutter = items.iter().any(MenuItem::marked);
-    let width = if items.iter().any(|item| matches!(item, MenuItem::Note(_))) {
-        menu_width(&items)
-    } else {
-        0.0
-    };
+    let mut gutter = false;
+    let mut has_note = false;
+    for item in &items {
+        match item {
+            MenuItem::Command(c) if c.checked || c.symbol.is_some() => gutter = true,
+            MenuItem::Note(_) => has_note = true,
+            _ => {}
+        }
+        if gutter && has_note {
+            break;
+        }
+    }
+    let width = if has_note { menu_width(&items) } else { 0.0 };
+    let items: Rc<[MenuItem]> = Rc::from(items);
     Column(
         Modifier::empty()
             .fill_max_size()
@@ -318,11 +326,11 @@ pub fn Menu(items: Vec<MenuItem>) {
             .vertical_scroll(scroll, false),
         ColumnSpec::default(),
         move || {
-            for item in &items {
-                match item {
-                    MenuItem::Command(command) => MenuRow(command.clone(), gutter),
-                    MenuItem::Title(label) => MenuTitle(label.clone()),
-                    MenuItem::Note(note) => MenuNote(note_lines(note, width)),
+            for index in 0..items.len() {
+                match &items[index] {
+                    MenuItem::Command(_) => MenuRow(Rc::clone(&items), index, gutter),
+                    MenuItem::Title(_) => MenuTitle(Rc::clone(&items), index),
+                    MenuItem::Note(_) => MenuNote(Rc::clone(&items), index, width),
                     MenuItem::Separator => MenuSeparator(),
                 }
             }
@@ -332,7 +340,10 @@ pub fn Menu(items: Vec<MenuItem>) {
 
 // One command of a menu. The row under the pointer has the accent color.
 #[composable]
-fn MenuRow(command: Command, gutter: bool) {
+fn MenuRow(items: Rc<[MenuItem]>, index: usize, gutter: bool) {
+    let MenuItem::Command(command) = &items[index] else {
+        return;
+    };
     let p = palette();
     let over = cranpose::rememberMutableStateOf(|| false);
     let enabled = command.enabled;
@@ -367,6 +378,9 @@ fn MenuRow(command: Command, gutter: bool) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
+            let MenuItem::Command(command) = &items[index] else {
+                return;
+            };
             if gutter {
                 let mark = if command.checked {
                     Some(Symbol::Check)
@@ -400,7 +414,7 @@ fn MenuRow(command: Command, gutter: bool) {
 }
 
 #[composable]
-fn MenuTitle(label: String) {
+fn MenuTitle(items: Rc<[MenuItem]>, index: usize) {
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -408,26 +422,62 @@ fn MenuTitle(label: String) {
             .padding_symmetric(space::S, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Label(
-                label.clone(),
-                strong(palette().label_secondary, size::SMALL),
-                Modifier::empty(),
-            )
+            if let MenuItem::Title(label) = &items[index] {
+                Label(
+                    label.clone(),
+                    strong(palette().label_secondary, size::SMALL),
+                    Modifier::empty(),
+                );
+            }
         },
     );
 }
 
+struct NoteCache {
+    note: String,
+    width_bits: u32,
+    lines: Vec<String>,
+}
+
 #[composable]
-fn MenuNote(lines: Vec<String>) {
+fn MenuNote(items: Rc<[MenuItem]>, index: usize, menu_width: f32) {
+    let MenuItem::Note(note) = &items[index] else {
+        return;
+    };
+    let cache = remember(|| {
+        Rc::new(RefCell::new(NoteCache {
+            note: String::new(),
+            width_bits: u32::MAX,
+            lines: Vec::new(),
+        }))
+    })
+    .with(Rc::clone);
+    {
+        let mut entry = cache.borrow_mut();
+        let width_bits = menu_width.to_bits();
+        if entry.width_bits != width_bits || entry.note != *note {
+            entry.note.clear();
+            entry.note.push_str(note);
+            entry.width_bits = width_bits;
+            split_lines_into(
+                note,
+                menu_width - 2.0 * (PAD + space::S),
+                |line| text_width(line, size::SMALL),
+                &mut entry.lines,
+            );
+        }
+    }
     Column(
         Modifier::empty()
             .fill_max_width()
             .padding_symmetric(space::S, space::XS),
         ColumnSpec::default(),
         move || {
-            for line in &lines {
+            let count = cache.borrow().lines.len();
+            for line_idx in 0..count {
+                let line = cache.borrow().lines[line_idx].clone();
                 Label(
-                    line.clone(),
+                    line,
                     text(palette().label_secondary, size::SMALL),
                     Modifier::empty().height(NOTE_LINE_H),
                 );

@@ -1,6 +1,7 @@
 //! Application icons and one-color symbols. All of them are drawn, so they fit any size.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use cranpose::prelude::*;
@@ -56,18 +57,47 @@ fn next_ascii_tok<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
 #[inline]
 fn parse_step_f32(tok: &str) -> Option<f32> {
     let bytes = tok.as_bytes();
-    if !bytes.is_empty() && bytes.len() <= 8 {
-        let (neg, digits) = match bytes[0] {
+    if !bytes.is_empty() && bytes.len() <= 9 {
+        let (neg, body) = match bytes[0] {
             b'-' => (true, &bytes[1..]),
             b'+' => (false, &bytes[1..]),
             _ => (false, bytes),
         };
-        if !digits.is_empty() && digits.len() <= 7 && digits.iter().all(u8::is_ascii_digit) {
+        if !body.is_empty() {
             let mut acc = 0i32;
-            for &b in digits {
-                acc = acc * 10 + i32::from(b - b'0');
+            let mut digits = 0u32;
+            let mut frac_digits = 0u32;
+            let mut seen_dot = false;
+            let mut fast_ok = true;
+            for &b in body {
+                if b.is_ascii_digit() {
+                    if digits >= 7 {
+                        fast_ok = false;
+                        break;
+                    }
+                    acc = acc * 10 + i32::from(b - b'0');
+                    digits += 1;
+                    if seen_dot {
+                        frac_digits += 1;
+                    }
+                } else if b == b'.' && !seen_dot {
+                    seen_dot = true;
+                } else {
+                    fast_ok = false;
+                    break;
+                }
             }
-            return Some((if neg { -acc } else { acc }) as f32);
+            if fast_ok && digits > 0 && frac_digits <= 3 {
+                let signed = (if neg { -acc } else { acc }) as f32;
+                let value = match frac_digits {
+                    0 => signed,
+                    1 => signed / 10.0,
+                    2 => signed / 100.0,
+                    3 => signed / 1000.0,
+                    _ => unreachable!(),
+                };
+                return Some(value);
+            }
         }
     }
     tok.parse::<f32>().ok()
@@ -1228,14 +1258,23 @@ impl AppIcon {
 /// Icon with an optional number that separates two windows with one name.
 #[composable]
 pub fn AppIconView(icon: AppIcon, side: f32, badge: String) {
+    let badge_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    let has_badge = !badge.is_empty();
+    if has_badge {
+        let mut slot = badge_slot.borrow_mut();
+        if *slot != badge {
+            slot.clear();
+            slot.push_str(&badge);
+        }
+    }
     Box(
         Modifier::empty()
             .size_points(side, side)
             .draw_behind(move |scope| icon.draw(scope, 0.0, 0.0, side)),
         BoxSpec::default().content_alignment(Alignment::BOTTOM_END),
         move || {
-            if !badge.is_empty() {
-                let badge = badge.clone();
+            if has_badge {
+                let badge_slot = Rc::clone(&badge_slot);
                 Box(
                     Modifier::empty()
                         .background(palette().accent)
@@ -1243,8 +1282,9 @@ pub fn AppIconView(icon: AppIcon, side: f32, badge: String) {
                         .padding_symmetric(5.0, 1.0),
                     BoxSpec::default(),
                     move || {
+                        let text_str = badge_slot.borrow().clone();
                         Text(
-                            badge.clone(),
+                            text_str,
                             Modifier::empty(),
                             theme::strong(palette().on_accent, theme::size::SMALL),
                         );

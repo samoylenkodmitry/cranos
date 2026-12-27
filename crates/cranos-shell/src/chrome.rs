@@ -183,13 +183,12 @@ impl PartialEq for WindowSetup {
 pub fn WindowSurface(title: String, state: WindowState, setup: WindowSetup, content: Action) {
     let size = state.size();
     let config = (setup.0)(WindowConfig::borderless_for_state(title, state).with_shadow(true));
-    let body = content.clone();
     Box(
         Modifier::empty()
             .window(config)
             .size_points(size.width, size.height),
         BoxSpec::default(),
-        move || WindowBody(body.clone()),
+        move || WindowBody(content.clone()),
     );
 }
 
@@ -216,13 +215,23 @@ pub struct Bar {
 /// Title bar with lights, a centered title and the window's own controls at the right.
 #[composable(no_skip)]
 pub fn TitleBar(height: f32, bar: Bar, trailing: impl Fn() + 'static) {
-    TitleBarInner(height, Rc::new(bar), Rc::new(trailing));
+    let bundle = Rc::new((bar, trailing));
+    TitleBarWith(height, bundle, |b| Some(&b.0), |b| (b.1)());
 }
 
 #[composable(no_skip)]
-fn TitleBarInner<F: Fn() + 'static>(height: f32, bar: Rc<Bar>, trailing: Rc<F>) {
+fn TitleBarWith<B: 'static>(
+    height: f32,
+    bundle: Rc<B>,
+    bar_of: fn(&B) -> Option<&Bar>,
+    run_trailing: fn(&B),
+) {
     let p = palette();
+    let Some(bar) = bar_of(&bundle) else {
+        return;
+    };
     let active = bar.active;
+    let inset = bar.inset;
     Box(
         Modifier::empty()
             .fill_max_width()
@@ -234,24 +243,27 @@ fn TitleBarInner<F: Fn() + 'static>(height: f32, bar: Rc<Bar>, trailing: Rc<F>) 
             }),
         BoxSpec::default(),
         move || {
-            let bar_text = Rc::clone(&bar);
+            let bar_text = Rc::clone(&bundle);
             Row(
                 Modifier::empty()
                     .fill_max_size()
-                    .padding_symmetric(bar_text.inset, 0.0),
+                    .padding_symmetric(inset, 0.0),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::Center)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
+                    let Some(bar) = bar_of(&bar_text) else {
+                        return;
+                    };
                     let ink = if active { p.label } else { p.label_tertiary };
                     Label(
-                        bar_text.title.clone(),
+                        bar.title.clone(),
                         strong(ink, size::BODY),
                         Modifier::empty(),
                     );
-                    if !bar_text.detail.is_empty() {
+                    if !bar.detail.is_empty() {
                         Label(
-                            bar_text.detail.clone(),
+                            bar.detail.clone(),
                             text(
                                 if active {
                                     p.label_secondary
@@ -265,29 +277,31 @@ fn TitleBarInner<F: Fn() + 'static>(height: f32, bar: Rc<Bar>, trailing: Rc<F>) 
                     }
                 },
             );
-            let bar_ctl = Rc::clone(&bar);
-            let trailing = Rc::clone(&trailing);
+            let bar_ctl = Rc::clone(&bundle);
             Row(
                 Modifier::empty().fill_max_size(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    TrafficLights(active, bar_ctl.maximized, bar_ctl.actions.clone());
+                    let Some(bar) = bar_of(&bar_ctl) else {
+                        return;
+                    };
+                    TrafficLights(active, bar.maximized, bar.actions.clone());
                     Box(
                         Modifier::empty()
                             .test_tag("window:title")
                             .weight(1.0)
                             .fill_max_height()
-                            .then(bar_ctl.drag.clone()),
+                            .then(bar.drag.clone()),
                         BoxSpec::default(),
                         || {},
                     );
-                    let trailing = Rc::clone(&trailing);
+                    let trailing = Rc::clone(&bar_ctl);
                     Row(
                         Modifier::empty().padding_each(0.0, 0.0, space::S, 0.0),
                         RowSpec::default()
                             .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || trailing(),
+                        move || run_trailing(&trailing),
                     );
                 },
             );
@@ -308,23 +322,19 @@ pub fn FramedBody(
     content: impl Fn() + 'static,
 ) {
     let corner = corner(bar.as_ref().is_some_and(|bar| bar.maximized));
-    let bar = bar.map(Rc::new);
-    let (trailing, content) = (Rc::new(trailing), Rc::new(content));
+    let has_bar = bar.is_some();
+    let bundle = Rc::new((bar, trailing, content));
     Box(
         body.fill_max_size().background(fill),
         BoxSpec::default(),
         move || {
-            let (bar, trailing, content) = (
-                bar.as_ref().map(Rc::clone),
-                Rc::clone(&trailing),
-                Rc::clone(&content),
-            );
+            let bundle = Rc::clone(&bundle);
             Column(
                 Modifier::empty().fill_max_size(),
                 ColumnSpec::default(),
                 move || {
-                    if let Some(bar) = bar.as_ref().map(Rc::clone) {
-                        TitleBarInner(height, bar, Rc::clone(&trailing));
+                    if has_bar {
+                        TitleBarWith(height, Rc::clone(&bundle), |b| b.0.as_ref(), |b| (b.1)());
                         Box(
                             Modifier::empty()
                                 .fill_max_width()
@@ -334,14 +344,14 @@ pub fn FramedBody(
                             || {},
                         );
                     }
-                    let content = Rc::clone(&content);
+                    let content = Rc::clone(&bundle);
                     Box(
                         Modifier::empty()
                             .fill_max_width()
                             .weight(1.0)
                             .clip_to_bounds(),
                         BoxSpec::default(),
-                        move || content(),
+                        move || (content.2)(),
                     );
                 },
             );

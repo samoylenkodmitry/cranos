@@ -16,24 +16,78 @@ struct Hill {
 
 const DARK_SKY: [Rgb; 2] = [[22.0, 20.0, 52.0], [96.0, 52.0, 128.0]];
 const DARK_HILLS: [Hill; 5] = [
-    Hill { base: 0.40, waves: [(0.090, 3.1, 0.4), (0.030, 7.3, 1.9)], ridge: [232.0, 110.0, 138.0], foot: [118.0, 48.0, 128.0] },
-    Hill { base: 0.52, waves: [(0.080, 2.7, 2.3), (0.034, 6.1, 0.2)], ridge: [196.0, 78.0, 152.0], foot: [84.0, 40.0, 126.0] },
-    Hill { base: 0.63, waves: [(0.074, 3.6, 4.1), (0.026, 8.2, 2.7)], ridge: [124.0, 68.0, 178.0], foot: [48.0, 34.0, 112.0] },
-    Hill { base: 0.75, waves: [(0.066, 2.9, 1.2), (0.026, 6.8, 3.9)], ridge: [66.0, 74.0, 182.0], foot: [24.0, 30.0, 90.0] },
-    Hill { base: 0.88, waves: [(0.058, 3.3, 5.2), (0.020, 7.7, 0.9)], ridge: [34.0, 66.0, 148.0], foot: [12.0, 20.0, 60.0] },
+    Hill {
+        base: 0.40,
+        waves: [(0.090, 3.1, 0.4), (0.030, 7.3, 1.9)],
+        ridge: [232.0, 110.0, 138.0],
+        foot: [118.0, 48.0, 128.0],
+    },
+    Hill {
+        base: 0.52,
+        waves: [(0.080, 2.7, 2.3), (0.034, 6.1, 0.2)],
+        ridge: [196.0, 78.0, 152.0],
+        foot: [84.0, 40.0, 126.0],
+    },
+    Hill {
+        base: 0.63,
+        waves: [(0.074, 3.6, 4.1), (0.026, 8.2, 2.7)],
+        ridge: [124.0, 68.0, 178.0],
+        foot: [48.0, 34.0, 112.0],
+    },
+    Hill {
+        base: 0.75,
+        waves: [(0.066, 2.9, 1.2), (0.026, 6.8, 3.9)],
+        ridge: [66.0, 74.0, 182.0],
+        foot: [24.0, 30.0, 90.0],
+    },
+    Hill {
+        base: 0.88,
+        waves: [(0.058, 3.3, 5.2), (0.020, 7.7, 0.9)],
+        ridge: [34.0, 66.0, 148.0],
+        foot: [12.0, 20.0, 60.0],
+    },
 ];
 
 const LIGHT_SKY: [Rgb; 2] = [[142.0, 190.0, 246.0], [252.0, 214.0, 204.0]];
 const LIGHT_HILLS: [Hill; 5] = [
-    Hill { base: 0.40, waves: [(0.090, 3.1, 0.4), (0.030, 7.3, 1.9)], ridge: [255.0, 212.0, 190.0], foot: [248.0, 156.0, 170.0] },
-    Hill { base: 0.52, waves: [(0.080, 2.7, 2.3), (0.034, 6.1, 0.2)], ridge: [250.0, 170.0, 188.0], foot: [220.0, 128.0, 196.0] },
-    Hill { base: 0.63, waves: [(0.074, 3.6, 4.1), (0.026, 8.2, 2.7)], ridge: [206.0, 150.0, 226.0], foot: [150.0, 128.0, 228.0] },
-    Hill { base: 0.75, waves: [(0.066, 2.9, 1.2), (0.026, 6.8, 3.9)], ridge: [140.0, 162.0, 246.0], foot: [92.0, 138.0, 232.0] },
-    Hill { base: 0.88, waves: [(0.058, 3.3, 5.2), (0.020, 7.7, 0.9)], ridge: [104.0, 172.0, 246.0], foot: [58.0, 120.0, 214.0] },
+    Hill {
+        base: 0.40,
+        waves: [(0.090, 3.1, 0.4), (0.030, 7.3, 1.9)],
+        ridge: [255.0, 212.0, 190.0],
+        foot: [248.0, 156.0, 170.0],
+    },
+    Hill {
+        base: 0.52,
+        waves: [(0.080, 2.7, 2.3), (0.034, 6.1, 0.2)],
+        ridge: [250.0, 170.0, 188.0],
+        foot: [220.0, 128.0, 196.0],
+    },
+    Hill {
+        base: 0.63,
+        waves: [(0.074, 3.6, 4.1), (0.026, 8.2, 2.7)],
+        ridge: [206.0, 150.0, 226.0],
+        foot: [150.0, 128.0, 228.0],
+    },
+    Hill {
+        base: 0.75,
+        waves: [(0.066, 2.9, 1.2), (0.026, 6.8, 3.9)],
+        ridge: [140.0, 162.0, 246.0],
+        foot: [92.0, 138.0, 232.0],
+    },
+    Hill {
+        base: 0.88,
+        waves: [(0.058, 3.3, 5.2), (0.020, 7.7, 0.9)],
+        ridge: [104.0, 172.0, 246.0],
+        foot: [58.0, 120.0, 214.0],
+    },
 ];
 
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 // Whole number colors with 8 bits after the point.
@@ -76,9 +130,12 @@ fn fill_ridges(width: usize, height: usize, hills: &[Hill; 5], out: &mut Vec<[i3
         let u = x as f32 / width as f32;
         core::array::from_fn(|i| {
             let hill = &hills[i];
-            let y = hill.waves.iter().fold(hill.base, |y, &(size, turns, shift)| {
-                y + size * libm::sinf(u * turns + shift)
-            });
+            let y = hill
+                .waves
+                .iter()
+                .fold(hill.base, |y, &(size, turns, shift)| {
+                    y + size * libm::sinf(u * turns + shift)
+                });
             (y * (height as i32 * SUB) as f32) as i32
         })
     }));
@@ -132,7 +189,16 @@ impl Picture {
         fill_shade_table(h, &mut shades);
         let reach = shades.len() as i32 * STEP;
         let top_calm = min_ridge(&ridges).saturating_sub(reach);
-        Self { appearance, width: w, height: h, sky, top_calm, ridges, colors, shades }
+        Self {
+            appearance,
+            width: w,
+            height: h,
+            sky,
+            top_calm,
+            ridges,
+            colors,
+            shades,
+        }
     }
 
     /// Updates `self` for `(appearance, width, height)`, reusing existing table capacities
@@ -170,7 +236,14 @@ impl Picture {
     /// Fills `out` with fresh column tracking state for `draw`, reusing capacity.
     pub fn reset_columns(&self, out: &mut Vec<Column>) {
         out.clear();
-        out.resize(self.width, Column { front: 0, next_ridge: i32::MIN, calm: i32::MIN });
+        out.resize(
+            self.width,
+            Column {
+                front: 0,
+                next_ridge: i32::MIN,
+                calm: i32::MIN,
+            },
+        );
     }
 
     /// Memory that `draw` needs. A processor without an allocator gets it from its caller.
@@ -189,8 +262,12 @@ impl Picture {
     /// Draws whole RGBA rows from row `first` on, with fresh `columns`.
     pub fn draw(&self, first: usize, rows: &mut [u8], columns: &mut [Column]) {
         // An ordered pattern hides the steps of a slow gradient.
-        const PATTERN: [[u32; 4]; 4] =
-            [[8, 136, 41, 169], [200, 72, 233, 105], [56, 184, 23, 151], [248, 120, 215, 87]];
+        const PATTERN: [[u32; 4]; 4] = [
+            [8, 136, 41, 169],
+            [200, 72, 233, 105],
+            [56, 184, 23, 151],
+            [248, 120, 215, 87],
+        ];
         let reach = self.shades.len() as i32 * STEP;
         let row_bytes = self.row_bytes().max(1);
         let sky_cols_clean = (first as i32 * SUB) < self.top_calm
@@ -224,13 +301,34 @@ impl Picture {
             let max_r = at + reach;
             let ridges_row = &self.ridges[..n];
             let cols = &mut columns[..n];
-            for (x, ((px, ridges), col)) in
-                pixels.iter_mut().zip(ridges_row).zip(cols).enumerate()
+            for (x, ((px, ridges), col)) in pixels.iter_mut().zip(ridges_row).zip(cols).enumerate()
             {
+                if at < col.calm {
+                    if col.front == 0 {
+                        *px = sky_px[x & 3];
+                        continue;
+                    }
+                    let c = self.color(col.front - 1, at - ridges[col.front - 1]);
+                    let dither = pattern[x & 3];
+                    *px = [
+                        ((c[0] + dither) >> 8) as u8,
+                        ((c[1] + dither) >> 8) as u8,
+                        ((c[2] + dither) >> 8) as u8,
+                        255,
+                    ];
+                    continue;
+                }
                 if at >= col.next_ridge {
                     // Every hill that has begun hides the hills behind it.
-                    col.front = ridges.iter().rposition(|&ridge| at >= ridge).map_or(0, |i| i + 1);
-                    let next = ridges[col.front..].iter().copied().min().unwrap_or(i32::MAX);
+                    col.front = ridges
+                        .iter()
+                        .rposition(|&ridge| at >= ridge)
+                        .map_or(0, |i| i + 1);
+                    let next = ridges[col.front..]
+                        .iter()
+                        .copied()
+                        .min()
+                        .unwrap_or(i32::MAX);
                     col.next_ridge = next;
                     col.calm = next.saturating_sub(reach);
                 }
@@ -262,7 +360,11 @@ impl Picture {
     fn approach(&self, c: Fixed, hill: usize, above: i32) -> Fixed {
         if above >= EDGE {
             let shade = self.shades[(above as u32 >> 2) as usize];
-            [(c[0] * shade) >> 8, (c[1] * shade) >> 8, (c[2] * shade) >> 8]
+            [
+                (c[0] * shade) >> 8,
+                (c[1] * shade) >> 8,
+                (c[2] * shade) >> 8,
+            ]
         } else {
             let (ridge, rest) = (self.color(hill, 0), above as u32);
             let inv = EDGE as u32 - rest;
@@ -283,18 +385,25 @@ struct RenderCache {
 }
 
 impl RenderCache {
-    fn picture(&mut self, appearance: Appearance, width: u32, height: u32) -> &Picture {
-        let slot = &mut self.pictures[match appearance {
+    fn picture_and_columns(
+        &mut self,
+        appearance: Appearance,
+        width: u32,
+        height: u32,
+    ) -> (&Picture, &mut Vec<Column>) {
+        let RenderCache { pictures, columns } = self;
+        let slot = &mut pictures[match appearance {
             Appearance::Dark => 0,
             Appearance::Light => 1,
         }];
-        match slot {
+        let picture = match slot {
             Some(picture) => {
                 picture.reset(appearance, width, height);
                 picture
             }
             None => slot.insert(Picture::new(appearance, width, height)),
-        }
+        };
+        (picture, columns)
     }
 }
 
@@ -319,7 +428,7 @@ pub fn render_into(
 ) {
     RENDER_CACHE.with(|cell| {
         if let Ok(mut cache) = cell.try_borrow_mut() {
-            let picture = cache.picture(appearance, width, height);
+            let (picture, _) = cache.picture_and_columns(appearance, width, height);
             draw_with_picture(picture, height, columns, out);
             return;
         }
@@ -332,22 +441,8 @@ pub fn render_into(
 pub fn render_into_vec(appearance: Appearance, width: u32, height: u32, out: &mut Vec<u8>) {
     RENDER_CACHE.with(|cell| {
         if let Ok(mut cache) = cell.try_borrow_mut() {
-            let RenderCache { pictures, columns } = &mut *cache;
-            let slot = &mut pictures[match appearance {
-                Appearance::Dark => 0,
-                Appearance::Light => 1,
-            }];
-            let picture = match slot {
-                Some(picture) => {
-                    picture.reset(appearance, width, height);
-                    picture
-                }
-                None => slot.insert(Picture::new(appearance, width, height)),
-            };
-            let len = picture.row_bytes() * height as usize;
-            out.resize(len, 0);
-            picture.reset_columns(columns);
-            picture.draw(0, out, columns);
+            let (picture, columns) = cache.picture_and_columns(appearance, width, height);
+            draw_with_picture(picture, height, columns, out);
             return;
         }
         let picture = Picture::new(appearance, width, height);
@@ -365,18 +460,7 @@ pub fn render_into_slice(appearance: Appearance, width: u32, height: u32, out: &
     }
     RENDER_CACHE.with(|cell| {
         if let Ok(mut cache) = cell.try_borrow_mut() {
-            let RenderCache { pictures, columns } = &mut *cache;
-            let slot = &mut pictures[match appearance {
-                Appearance::Dark => 0,
-                Appearance::Light => 1,
-            }];
-            let picture = match slot {
-                Some(picture) => {
-                    picture.reset(appearance, width, height);
-                    picture
-                }
-                None => slot.insert(Picture::new(appearance, width, height)),
-            };
+            let (picture, columns) = cache.picture_and_columns(appearance, width, height);
             picture.reset_columns(columns);
             picture.draw(0, &mut out[..needed], columns);
             return needed;

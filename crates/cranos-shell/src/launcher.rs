@@ -3,6 +3,7 @@
 //! Without a query the panel shows a grid of icons in sections. With a query it shows a list
 //! with the best match first. The kernel keeps the query and the selected place.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -86,10 +87,54 @@ fn subsequence_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
     true
 }
 
+fn to_lower_into<'a>(s: &'a str, buf: &'a mut String) -> &'a str {
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return s;
+        }
+        buf.clear();
+        buf.push_str(s);
+        buf.make_ascii_lowercase();
+        return buf.as_str();
+    }
+    for (idx, ch) in s.char_indices() {
+        if ch.is_ascii() {
+            if !ch.is_ascii_uppercase() {
+                continue;
+            }
+        } else if ch != '\u{03A3}' {
+            let mut it = ch.to_lowercase();
+            if it.next() == Some(ch) && it.next().is_none() {
+                continue;
+            }
+        }
+        buf.clear();
+        buf.reserve(s.len());
+        buf.push_str(&s[..idx]);
+        if !s[idx..].contains('\u{03A3}') {
+            for c in s[idx..].chars() {
+                if c.is_ascii() {
+                    buf.push((c as u8).to_ascii_lowercase() as char);
+                } else {
+                    for lo in c.to_lowercase() {
+                        buf.push(lo);
+                    }
+                }
+            }
+        } else {
+            buf.push_str(&s[idx..].to_lowercase());
+        }
+        return buf.as_str();
+    }
+    s
+}
+
 fn score_with_query(
     trimmed_query: &str,
     needle_alnum: bool,
-    query_lower: &mut Option<String>,
+    query_lower: &mut Option<(String, bool, bool)>,
+    name_buf: &mut String,
+    words_buf: &mut String,
     name: &str,
     words: &str,
 ) -> Option<u32> {
@@ -133,32 +178,74 @@ fn score_with_query(
         }
         return None;
     }
-    let query = query_lower.get_or_insert_with(|| trimmed_query.to_lowercase());
-    score_unicode(query, name, words)
+    let (query, query_is_ascii, query_multi) = query_lower.get_or_insert_with(|| {
+        let lowered = trimmed_query.to_lowercase();
+        let is_ascii = lowered.is_ascii();
+        let multi = lowered.chars().nth(1).is_some();
+        (lowered, is_ascii, multi)
+    });
+    score_unicode(
+        query,
+        *query_is_ascii,
+        *query_multi,
+        name,
+        words,
+        name_buf,
+        words_buf,
+    )
 }
 
-fn score_unicode(query_lower: &str, name: &str, words: &str) -> Option<u32> {
-    let name = name.to_lowercase();
-    let starts = |text: &str| {
-        text.split(|c: char| !c.is_alphanumeric())
-            .any(|word| !word.is_empty() && word.starts_with(query_lower))
-    };
-    let short = 100u32.saturating_sub(name.chars().count() as u32);
-    if name.starts_with(query_lower) {
-        return Some(500 + short);
+fn word_starts_unicode(text: &str, query_lower: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && word.starts_with(query_lower))
+}
+
+fn score_unicode(
+    query_lower: &str,
+    query_is_ascii: bool,
+    query_multi: bool,
+    name: &str,
+    words: &str,
+    name_buf: &mut String,
+    words_buf: &mut String,
+) -> Option<u32> {
+    // A query containing a non-ASCII char can never match a pure-ASCII string after lowercasing.
+    let name_can_match = query_is_ascii || !name.is_ascii();
+    let words_can_match = !words.is_empty() && (query_is_ascii || !words.is_ascii());
+    if !name_can_match && !words_can_match {
+        return None;
     }
-    if starts(&name) {
-        return Some(400 + short);
+    if !name_can_match {
+        if word_starts_unicode(to_lower_into(words, words_buf), query_lower) {
+            return Some(300 + 100u32.saturating_sub(name.len() as u32));
+        }
+        return None;
     }
-    if !words.is_empty() && starts(&words.to_lowercase()) {
-        return Some(300 + short);
+    let name = to_lower_into(name, name_buf);
+    let short = || 100u32.saturating_sub(name.chars().count() as u32);
+    if let Some(pos) = name.find(query_lower) {
+        if pos == 0 {
+            return Some(500 + short());
+        }
+        if word_starts_unicode(name, query_lower) {
+            return Some(400 + short());
+        }
+        if words_can_match && word_starts_unicode(to_lower_into(words, words_buf), query_lower) {
+            return Some(300 + short());
+        }
+        return Some(200 + short());
     }
-    if name.contains(query_lower) {
-        return Some(200 + short);
+    if words_can_match && word_starts_unicode(to_lower_into(words, words_buf), query_lower) {
+        return Some(300 + short());
+    }
+    if !query_multi {
+        return None;
     }
     let mut rest = name.chars();
-    (query_lower.chars().count() > 1 && query_lower.chars().all(|q| rest.any(|c| c == q)))
-        .then_some(short)
+    query_lower
+        .chars()
+        .all(|q| rest.any(|c| c == q))
+        .then(short)
 }
 
 /// Indices into `items` that match `query`, best first, reusing caller buffers with zero heap churn.
@@ -176,11 +263,15 @@ pub fn search_indices_into(
     }
     let needle_alnum = trimmed.bytes().all(|b| b.is_ascii_alphanumeric());
     let mut query_lower = None;
+    let mut name_buf = String::new();
+    let mut words_buf = String::new();
     for (index, item) in items.iter().enumerate() {
         if let Some(value) = score_with_query(
             trimmed,
             needle_alnum,
             &mut query_lower,
+            &mut name_buf,
+            &mut words_buf,
             &item.name,
             item.words,
         ) {
@@ -439,6 +530,17 @@ pub fn LauncherPanel(state: Launcher) {
         on_edit,
     } = state;
     let items: Rc<[LaunchItem]> = Rc::from(items);
+    let search_cache = remember(|| RefCell::new((Rc::<str>::from(""), Rc::<str>::from(""))));
+    let (query_rc, keys_rc) = search_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &*slot.0 != query.as_str() {
+            slot.0 = Rc::from(query.as_str());
+        }
+        if &*slot.1 != keys.as_str() {
+            slot.1 = Rc::from(keys.as_str());
+        }
+        (Rc::clone(&slot.0), Rc::clone(&slot.1))
+    });
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let seen = remember(|| std::cell::Cell::new(None::<usize>));
     seen.with(|seen| {
@@ -463,7 +565,12 @@ pub fn LauncherPanel(state: Launcher) {
         Modifier::empty().fill_max_size(),
         ColumnSpec::default(),
         move || {
-            SearchField(query.clone(), edit, keys.clone(), on_edit.clone());
+            SearchField(
+                Rc::clone(&query_rc),
+                edit,
+                Rc::clone(&keys_rc),
+                on_edit.clone(),
+            );
             if board.is_empty() {
                 return;
             }
@@ -523,7 +630,7 @@ pub fn LauncherPanel(state: Launcher) {
 // The typed text with its cursor. The keyboard belongs to the panel while it is open,
 // so the field needs no focus and no blinking caret.
 #[composable]
-fn SearchField(query: String, edit: TextEdit, keys: String, on_edit: OnEdit) {
+fn SearchField(query: Rc<str>, edit: TextEdit, keys: Rc<str>, on_edit: OnEdit) {
     let p = palette();
     Row(
         Modifier::empty()
@@ -556,14 +663,14 @@ fn SearchField(query: String, edit: TextEdit, keys: String, on_edit: OnEdit) {
                 let hint = text(p.label_tertiary, size::TITLE);
                 Label("Search".into(), hint, Modifier::empty().weight(1.0));
                 Text(
-                    keys.clone(),
+                    String::from(&*keys),
                     Modifier::empty(),
                     text(p.label_tertiary, size::CAPTION),
                 );
             } else {
                 let place = Modifier::empty().weight(1.0);
                 FieldText(
-                    query.clone(),
+                    String::from(&*query),
                     String::new(),
                     Some(edit),
                     size::TITLE,
@@ -672,7 +779,8 @@ fn Tile(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: MenuSink
         move || {
             let item = &child_items[index];
             AppIconView(item.icon.clone(), 58.0, String::new());
-            let (name, running) = (item.name.clone(), item.running);
+            let label_items = Rc::clone(&child_items);
+            let running = item.running;
             Row(
                 Modifier::empty(),
                 RowSpec::default()
@@ -685,7 +793,7 @@ fn Tile(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: MenuSink
                     let mut style = text(p.label, size::CAPTION);
                     style.paragraph_style.text_align = TextAlign::Center;
                     BasicText(
-                        name.clone(),
+                        label_items[index].name.clone(),
                         Modifier::empty(),
                         style,
                         TextOverflow::Ellipsis,

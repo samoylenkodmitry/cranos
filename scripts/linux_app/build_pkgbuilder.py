@@ -175,6 +175,8 @@ def build_pkgbuilder_image(
             "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
             "basename", "sh", "rmdir", "touch", "xargs", "date", "id", "whoami",
             "glib-compile-schemas", "gdk-pixbuf-query-loaders", "update-mime-database", "unshare",
+            # build.py and aur.py run programs with the folder of the new packages as their root.
+            "chroot",
             # Draws the pictures of the programs for the dock.
             "rsvg-convert",
         ):

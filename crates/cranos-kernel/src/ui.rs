@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::kernel_60hz_pass4_ui_clone_hotpath::{CachedRcSlice, CachedStrRc};
 use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     ui_chat_pinned_to_bottom, ui_cranvr_subtitle, ui_discovered_label_capacity, ui_scroll_moved,
     ui_scroll_needs_advance,
@@ -784,10 +785,17 @@ struct UiFrameSnapshotCache {
     terminal: CachedRcSnapshot<TerminalUiState>,
     editor: CachedRcSnapshot<EditorUiState>,
     models: CachedRcSnapshot<ModelsState>,
+    discovered_models: CachedRcSlice<DiscoveredModel>,
+    ai_scripts: CachedRcSlice<String>,
+    gpu_status: CachedStrRc,
+    power_label: CachedStrRc,
+    installer_query: CachedStrRc,
+    hotkey_recording_id: CachedStrRc,
     storage: CachedRcSnapshot<crate::system_config::StorageSnapshot>,
     container_editor: CachedRcSnapshot<ContainerEditorDraft>,
     triage_report: CachedRcSnapshot<str>,
     sys: CachedRcSnapshot<SystemSummary>,
+    empty_installer: Rc<crate::app_installer::InstallerSnapshot>,
     empty_storage: Rc<crate::system_config::StorageSnapshot>,
     empty_sys: Rc<SystemSummary>,
     empty_str: Rc<str>,
@@ -804,10 +812,17 @@ impl UiFrameSnapshotCache {
             terminal: CachedRcSnapshot::new(),
             editor: CachedRcSnapshot::new(),
             models: CachedRcSnapshot::new(),
+            discovered_models: CachedRcSlice::new(),
+            ai_scripts: CachedRcSlice::new(),
+            gpu_status: CachedStrRc::new(),
+            power_label: CachedStrRc::new(),
+            installer_query: CachedStrRc::new(),
+            hotkey_recording_id: CachedStrRc::new(),
             storage: CachedRcSnapshot::new(),
             container_editor: CachedRcSnapshot::new(),
             triage_report: CachedRcSnapshot::new(),
             sys: CachedRcSnapshot::new(),
+            empty_installer: Rc::new(crate::app_installer::empty_snapshot()),
             empty_storage: Rc::new(crate::system_config::StorageSnapshot::default()),
             empty_sys: Rc::new(SystemSummary::default()),
             empty_str: Rc::from(""),
@@ -864,6 +879,30 @@ fn fp_sys(sys: &SystemSummary) -> UiFingerprint {
 fn fp_str(s: &str) -> UiFingerprint {
     let mut h = UiFingerprintHasher::new();
     h.write_str(s);
+    h.finish()
+}
+
+fn fp_str_slice(items: &[String]) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_usize(items.len());
+    for item in items {
+        h.write_str(item);
+    }
+    h.finish()
+}
+
+fn fp_discovered_models(models: &[DiscoveredModel]) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_usize(models.len());
+    for m in models {
+        h.write_usize(m.vol_idx);
+        h.write_u64(u64::from(m.inode));
+        h.write_str(&m.path);
+        h.write_str(&m.filename);
+        h.write_u64(m.size_bytes);
+        h.write_str(&m.arch);
+        h.write_str(&m.title);
+    }
     h.finish()
 }
 
@@ -1174,15 +1213,15 @@ fn build_system_view_props(
             None
         },
         installer_query: if needs_installer {
-            sh_b.installer_query.clone()
+            cache.installer_query.get_or_update(&sh_b.installer_query)
         } else {
-            String::new()
+            Rc::clone(&cache.empty_str)
         },
-        installer: Rc::new(if needs_installer {
-            crate::app_installer::snapshot()
+        installer: if needs_installer {
+            Rc::new(crate::app_installer::snapshot())
         } else {
-            crate::app_installer::empty_snapshot()
-        }),
+            Rc::clone(&cache.empty_installer)
+        },
         report: if needs_triage {
             cache
                 .triage_report
@@ -1206,9 +1245,9 @@ fn build_system_view_props(
             Rc::clone(&cache.empty_sys)
         },
         power_label: if tab == SystemTab::General {
-            sh_b.power_label.clone()
+            cache.power_label.get_or_update(&sh_b.power_label)
         } else {
-            String::new()
+            Rc::clone(&cache.empty_str)
         },
         ring0_unlocked: sh_b.ring0_unlocked,
         vr_connected: needs_displays && crate::vr_runtime::is_connected(),
@@ -1250,7 +1289,9 @@ fn build_system_view_props(
         },
         input: (active_input, cursor),
         hotkey_recording_id: if needs_hotkeys {
-            sh_b.hotkey_recording_id.clone()
+            cache
+                .hotkey_recording_id
+                .get_or_update_opt(sh_b.hotkey_recording_id.as_deref())
         } else {
             None
         },
@@ -1517,15 +1558,25 @@ pub fn CranosApp(handle: UiHandle) {
                                                     {
                                                         Rc::clone(rc)
                                                     } else {
+                                                        let scripts = cache
+                                                            .ai_scripts
+                                                            .get_or_clone(
+                                                                fp_str_slice(&s.ai_scripts),
+                                                                &s.ai_scripts,
+                                                            );
+                                                        let sys = cache.sys.get_or_build(
+                                                            fp_sys(&s.sys),
+                                                            || s.sys.clone(),
+                                                        );
                                                         let built = Rc::new(ChatState {
                                                             messages: s.messages.clone(),
-                                                            scripts: s.ai_scripts.clone(),
+                                                            scripts,
                                                             draft: s.draft.clone(),
                                                             phase: s.phase,
                                                             thinking: s.thinking,
                                                             tools_enabled: s.tools_enabled,
                                                             loop_label: s.loopcd_label,
-                                                            sys: s.sys.clone(),
+                                                            sys,
                                                             cursor: cur,
                                                         });
                                                         cache.chat =
@@ -1680,18 +1731,27 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let state = {
                                                     let s = sh.borrow();
-                                                    sc_cache.borrow_mut().models.get_or_build(
-                                                        fp_models(&s),
-                                                        || ModelsState {
-                                                            models: s.discovered_models.clone(),
-                                                            active: s.active_model_idx,
-                                                            gpu_ready: s.gpu_ready,
-                                                            gpu_status: s.gpu_status.clone(),
-                                                            loading: s.loading_progress.clone(),
-                                                            error: s.load_error.clone(),
-                                                            scanned: s.models_scanned,
-                                                        },
-                                                    )
+                                                    let mut cache = sc_cache.borrow_mut();
+                                                    let fp = fp_models(&s);
+                                                    let models = cache
+                                                        .discovered_models
+                                                        .get_or_clone(
+                                                            fp_discovered_models(
+                                                                &s.discovered_models,
+                                                            ),
+                                                            &s.discovered_models,
+                                                        );
+                                                    let gpu_status =
+                                                        cache.gpu_status.get_or_update(&s.gpu_status);
+                                                    cache.models.get_or_build(fp, || ModelsState {
+                                                        models: Rc::clone(&models),
+                                                        active: s.active_model_idx,
+                                                        gpu_ready: s.gpu_ready,
+                                                        gpu_status: Rc::clone(&gpu_status),
+                                                        loading: s.loading_progress.clone(),
+                                                        error: s.load_error.clone(),
+                                                        scanned: s.models_scanned,
+                                                    })
                                                 };
                                                 ModelsView(state, sc, Rc::clone(&sh));
                                             },

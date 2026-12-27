@@ -401,6 +401,7 @@ pub mod xhci_quirks;
 pub mod zim_core;
 pub mod zone_search;
 pub mod zygote;
+pub mod kernel_60hz_pass4_ui_clone_hotpath;
 
 /// The caller must deliver the completed effects even when continuation is impossible.
 pub fn continuation_fits(capacity: usize, used: usize, result: usize) -> bool {

@@ -34,6 +34,7 @@ use cranos_runtime::crandesk_wire::{
     encode_probe, encode_reliable_input_into, encode_viewport_size_into,
     make_preamble, parse_android_shell_launch_output, validate_preamble,
 };
+use cranos_runtime::kernel_60hz_pass4_ui_clone_hotpath::SharedArcStrSlot;
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     write_crandesk_detail_into, write_crandesk_host_port_into, write_crandesk_hud_line_into,
     write_crandesk_lan_subtitle_into, write_crandesk_peer_label_into,
@@ -136,7 +137,7 @@ enum SessionPhase {
 struct ViewerSession {
     peer_ip: [u8; 4],
     peer_port: u16,
-    host_name: String,
+    host_name: SharedArcStrSlot,
     phase: SessionPhase,
     media_udp_port: u16,
     media_udp_sub: Option<UdpSubId>,
@@ -172,6 +173,7 @@ struct CranDeskState {
     peers: Vec<DiscoveredPeer>,
     peers_arc: Option<Arc<[DiscoveredPeer]>>,
     status: String,
+    status_arc: SharedArcStrSlot,
     pending_actions: VecDeque<PendingAction>,
     pending_inputs: VecDeque<(InputAction, bool)>,
     pending_tcp_tx: VecDeque<Vec<u8>>,
@@ -203,6 +205,7 @@ impl CranDeskState {
             peers: Vec::new(),
             peers_arc: None,
             status: String::new(),
+            status_arc: SharedArcStrSlot::new(),
             pending_actions: VecDeque::new(),
             pending_inputs: VecDeque::new(),
             pending_tcp_tx: VecDeque::new(),
@@ -234,11 +237,7 @@ fn ensure_identity() -> Identity {
         return id;
     }
     let id = vr_captures::load_or_create_identity();
-    let mut st = STATE.lock();
-    if st.identity.is_none() {
-        st.identity = Some(id.clone());
-    }
-    st.identity.clone().unwrap_or(id)
+    STATE.lock().identity.get_or_insert(id).clone()
 }
 
 fn self_fingerprint() -> [u8; 8] {
@@ -440,10 +439,12 @@ fn start_connect(ip: [u8; 4], port: u16, name: String) {
         let mut st = STATE.lock();
         write_crandesk_connecting_status_into(&mut st.status, &name, ip, port);
         st.connect_fut = Some(fut);
+        let mut host_name_slot = SharedArcStrSlot::new();
+        host_name_slot.set(&name);
         st.session = Some(ViewerSession {
             peer_ip: ip,
             peer_port: port,
-            host_name: name,
+            host_name: host_name_slot,
             phase: SessionPhase::Connecting,
             media_udp_port: local_port,
             media_udp_sub: media_sub,
@@ -876,7 +877,7 @@ fn poll_session() {
                     };
                     st.pending_tcp_tx
                         .push_back(st.pkt_pool.take_copy(&make_preamble()));
-                    write_crandesk_auth_status_into(&mut st.status, &sess.host_name);
+                    write_crandesk_auth_status_into(&mut st.status, sess.host_name.as_str());
                 }
                 bump_rev();
             }
@@ -1175,7 +1176,7 @@ fn poll_session() {
                                     requires_approval,
                                     ..
                                 } => {
-                                    assign_str_reusing_capacity(&mut sess.host_name, &host_name);
+                                    sess.host_name.set(&host_name);
                                     if let Some(d) = displays
                                         .iter()
                                         .find(|d| d.index == active_display)
@@ -1197,8 +1198,9 @@ fn poll_session() {
                                 HostControlEvent::SessionReady { .. } => {
                                     *ready = true;
                                     *awaiting_approval = false;
-                                    let mut msg = String::with_capacity(sess.host_name.len() + 24);
-                                    write_crandesk_streaming_status_into(&mut msg, &sess.host_name);
+                                    let hname = sess.host_name.as_str();
+                                    let mut msg = String::with_capacity(hname.len() + 24);
+                                    write_crandesk_streaming_status_into(&mut msg, hname);
                                     new_status = Some(msg);
                                     // Immediately probe host UDP endpoint and request keyframe + viewport size.
                                     sess.probe_seq = sess.probe_seq.wrapping_add(1);
@@ -1611,7 +1613,7 @@ fn style(size: f32, color: Color, bold: bool) -> TextStyle {
 }
 
 struct ViewerSnapshot {
-    host_name: String,
+    host_name: Option<Arc<str>>,
     ip: [u8; 4],
     port: u16,
     bitmap: Option<ImageBitmap>,
@@ -1637,12 +1639,12 @@ struct CranDeskMountCache {
 fn mount() {
     let _rev = REVISION.load(Ordering::Acquire);
     let (sharing, peers, status, answered, win_w, win_h, viewer) = {
-        let st = STATE.lock();
+        let mut st = STATE.lock();
         if !st.window_open {
             return;
         }
         let viewer = st.session.as_ref().map(|s| ViewerSnapshot {
-            host_name: s.host_name.clone(),
+            host_name: s.host_name.snapshot(),
             ip: s.peer_ip,
             port: s.peer_port,
             bitmap: s.bitmap.clone(),
@@ -1662,9 +1664,14 @@ fn mount() {
             None
         };
         let status = if viewer.as_ref().is_none_or(|v| v.bitmap.is_none()) {
-            st.status.clone()
+            let CranDeskState {
+                status,
+                status_arc,
+                ..
+            } = &mut *st;
+            status_arc.sync_from(status)
         } else {
-            String::new()
+            None
         };
         (
             st.sharing,
@@ -1700,12 +1707,13 @@ fn mount() {
             let mut h = UiFingerprintHasher::new();
             match &viewer {
                 Some(v) => {
+                    let hname = v.host_name.as_deref().unwrap_or("");
                     h.write_u64(1);
-                    h.write_str(&v.host_name);
+                    h.write_str(hname);
                     h.write_bytes(&v.ip);
                     h.write_u64(u64::from(v.port));
                     String::from(c.detail.get_or_write(h.finish(), |buf| {
-                        write_crandesk_detail_into(buf, &v.host_name, v.ip, v.port);
+                        write_crandesk_detail_into(buf, hname, v.ip, v.port);
                     }))
                 }
                 None => {
@@ -1744,7 +1752,7 @@ fn mount() {
                 false
             }
         });
-        let status = Rc::new(status);
+        let status = status.clone();
         AppWindow(
             win,
             key_mod,
@@ -1758,8 +1766,9 @@ fn mount() {
                     let hud_cache = Rc::clone(&cache);
                     {
                         let mut c = hud_cache.borrow_mut();
+                        let hname = v.host_name.as_deref().unwrap_or("");
                         let mut h = UiFingerprintHasher::new();
-                        h.write_str(&v.host_name);
+                        h.write_str(hname);
                         h.write_u64(u64::from(fw));
                         h.write_u64(u64::from(fh));
                         h.write_u64(u64::from(v.fps));
@@ -1767,7 +1776,7 @@ fn mount() {
                         c.hud_line.get_or_write(h.finish(), |buf| {
                             write_crandesk_hud_line_into(
                                 buf,
-                                &v.host_name,
+                                hname,
                                 fw,
                                 fh,
                                 v.fps,
@@ -1781,7 +1790,7 @@ fn mount() {
                     let cur_nx = crandesk_normalize_cursor(v.cursor_x, v.display_w);
                     let cur_ny = crandesk_normalize_cursor(v.cursor_y, v.display_h);
                     let focus_outer = focus.clone();
-                    let status_outer = Rc::clone(&status);
+                    let status_outer = status.clone();
 
                     Column(
                         Modifier::empty()
@@ -1860,7 +1869,7 @@ fn mount() {
 
                             let bmp = bmp_outer.clone();
                             let click_focus = focus_outer.clone();
-                            let status_wait = Rc::clone(&status_outer);
+                            let status_wait = status_outer.clone();
                             Box(
                                 Modifier::empty()
                                     .focus_requester(&focus_outer)
@@ -2013,7 +2022,7 @@ fn mount() {
                                 move || {
                                     if waiting {
                                         Text(
-                                            String::from(status_wait.as_str()),
+                                            String::from(status_wait.as_deref().unwrap_or("")),
                                             Modifier::empty(),
                                             style(14.0, muted, false),
                                         );
@@ -2067,7 +2076,7 @@ fn mount() {
                         .horizontal_alignment(HorizontalAlignment::Start),
                     {
                         let cache_col = Rc::clone(&cache);
-                        let status = Rc::clone(&status);
+                        let status = status.clone();
                         let peers = peers.clone();
                         move || {
                             Row(
@@ -2200,7 +2209,11 @@ fn mount() {
                                 },
                             );
 
-                            Text(String::from(status.as_str()), Modifier::empty(), style(12.0, muted, false));
+                            Text(
+                                String::from(status.as_deref().unwrap_or("")),
+                                Modifier::empty(),
+                                style(12.0, muted, false),
+                            );
 
                             if let Some(ref peer_list) = peers {
                                 for idx in 0..peer_list.len() {

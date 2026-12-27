@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::audio::{FRAME_BYTES, Loopback, PACKET_BYTES};
+use cranos_runtime::kernel_60hz_pass4_ui_clone_hotpath::plan_vr_base_stream_update;
 use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
     DISCONNECTED_VR_BUS_SESSION_STATE, VrStreamParamsSummary, compute_vr_bus_session_state,
 };
@@ -256,29 +257,28 @@ pub fn is_game_running() -> bool {
 /// VR app launch while fps/codec/bitrate trigger an immediate encoder reconfigure).
 pub fn update_base_stream(stream: StreamParams) -> bool {
     let mut st = state();
-    let changed = st.base_stream_params.as_ref() != Some(&stream);
-    if changed {
+    let base_changed = st.base_stream_params.as_ref() != Some(&stream);
+    let active_changed = !st.game_runs && st.active_stream_params.as_ref() != Some(&stream);
+    let plan = plan_vr_base_stream_update(st.game_runs, base_changed, active_changed);
+    if plan.bump_epoch {
         st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
     }
-    if !st.game_runs {
-        let active_changed = st.active_stream_params.as_ref() != Some(&stream);
-        if changed && active_changed {
+    if plan.sync_active_bitrate
+        && let Some(active) = st.active_stream_params.as_mut()
+    {
+        active.bitrate_bps = stream.bitrate_bps;
+    }
+    match (plan.update_base, plan.replace_active) {
+        (true, true) => {
             st.active_stream_params = Some(stream.clone());
             st.base_stream_params = Some(stream);
-            st.eye_stream_update_dirty = true;
-        } else if active_changed {
-            st.active_stream_params = Some(stream);
-            st.eye_stream_update_dirty = true;
-        } else if changed {
-            st.base_stream_params = Some(stream);
         }
-    } else {
-        if let Some(active) = st.active_stream_params.as_mut() {
-            active.bitrate_bps = stream.bitrate_bps;
-        }
-        if changed {
-            st.base_stream_params = Some(stream);
-        }
+        (false, true) => st.active_stream_params = Some(stream),
+        (true, false) => st.base_stream_params = Some(stream),
+        (false, false) => {}
+    }
+    if plan.mark_eye_dirty {
+        st.eye_stream_update_dirty = true;
     }
     st.refresh_bus_state();
     st.game_runs
@@ -651,14 +651,23 @@ pub fn on_game_attached(
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.eye_idr_gate.request_mandatory(crate::cpu::now_nanos());
-    if let Some(mut updated) = st.base_stream_params.clone() {
-        updated.eye_size = [eye_w, eye_h];
-        updated.refresh_hz = fps as f32;
-        updated.codec = codec;
-        if st.active_stream_params.as_ref() != Some(&updated) {
-            st.active_stream_params = Some(updated);
-            st.eye_stream_update_dirty = true;
-            st.refresh_bus_state();
+    if let Some(ref base) = st.base_stream_params {
+        let already_matches = st.active_stream_params.as_ref().is_some_and(|a| {
+            a.eye_size == [eye_w, eye_h]
+                && a.refresh_hz == fps as f32
+                && a.codec == codec
+                && a.bitrate_bps == base.bitrate_bps
+        });
+        if !already_matches {
+            let mut updated = base.clone();
+            updated.eye_size = [eye_w, eye_h];
+            updated.refresh_hz = fps as f32;
+            updated.codec = codec;
+            if st.active_stream_params.as_ref() != Some(&updated) {
+                st.active_stream_params = Some(updated);
+                st.eye_stream_update_dirty = true;
+                st.refresh_bus_state();
+            }
         }
     }
 }

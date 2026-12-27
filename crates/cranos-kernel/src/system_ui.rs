@@ -47,6 +47,7 @@ use cranos_runtime::kernel_ui_sys_appviews_crandesk_hotpath::{
     append_numbered_volume_name_into, append_quoted_earlier_hotkey_into, append_stream_title_into,
     format_prefixed_str_stack, ui_value_wraps_below,
 };
+use cranos_runtime::kernel_vr_drv_build_desk_hotpath::assign_str_reusing_capacity;
 use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
@@ -168,13 +169,13 @@ pub struct SystemViewProps {
     pub cfg: SystemConfig,
     pub storage: Rc<StorageSnapshot>,
     pub container_editor: Option<Rc<ContainerEditorDraft>>,
-    pub installer_query: String,
+    pub installer_query: Rc<str>,
     pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: Rc<str>,
     pub memory: cranos_runtime::memory_check::Report,
     pub has_model: bool,
     pub sys: Rc<SystemSummary>,
-    pub power_label: String,
+    pub power_label: Rc<str>,
     pub ring0_unlocked: bool,
     pub vr_connected: bool,
     pub display_outputs: Option<Rc<DisplayInventory>>,
@@ -187,7 +188,7 @@ pub struct SystemViewProps {
     pub audio: crate::audio::AudioUiSnapshot,
     /// Field that gets the keys, and its text cursor.
     pub input: (InputTarget, TextEdit),
-    pub hotkey_recording_id: Option<String>,
+    pub hotkey_recording_id: Option<Rc<str>>,
 }
 
 impl SystemViewProps {
@@ -219,11 +220,11 @@ impl Rows {
         GroupRow(title.into(), detail.into(), trailing);
     }
 
-    fn switch(&self, tag: &str, title: &str, detail: &str, on: bool, toggle: impl Fn() + 'static) {
-        let (tag, name, toggle) = (String::from(tag), String::from(title), Rc::new(toggle));
+    fn switch(&self, tag: &str, title: &'static str, detail: &str, on: bool, toggle: impl Fn() + 'static) {
+        let (tag, toggle): (Rc<str>, Rc<dyn Fn()>) = (Rc::from(tag), Rc::new(toggle));
         self.row(title, detail, move || {
             let toggle = Rc::clone(&toggle);
-            Switch(tag.clone(), name.clone(), on, move || toggle());
+            Switch(String::from(&*tag), String::from(title), on, move || toggle());
         });
     }
 
@@ -1727,30 +1728,28 @@ fn container_page(d: &Rc<ContainerEditorDraft>, props: &Rc<SystemViewProps>, sha
             }
             PopUp(&sh_row, "container:home", "Home", choices);
         });
-        let explain = dr
+        let explain: Option<Cow<'_, str>> = dr
             .home_dir
             .as_deref()
             .and_then(|dir| home_plan.explain_home_dir(dir))
-            .or_else(|| (!home_plan.has_writable_ext4).then(|| home_plan.fallback_notice.clone()).flatten())
-            .or_else(|| home_plan.ntfs_notice.clone());
+            .map(Cow::Owned)
+            .or_else(|| {
+                (!home_plan.has_writable_ext4)
+                    .then_some(home_plan.fallback_notice.as_deref())
+                    .flatten()
+                    .map(Cow::Borrowed)
+            })
+            .or_else(|| home_plan.ntfs_notice.as_deref().map(Cow::Borrowed));
         if let Some(note) = explain {
-            rows.note(note);
+            rows.note(note.into_owned());
         }
     });
 }
 
 fn sound_page(props: &Rc<SystemViewProps>, shared: &Shared) {
     title(SystemTab::Audio, || {});
-    let set = |change: fn(&mut AudioConfig)| {
-        let mut next = props.audio.cfg;
-        change(&mut next);
-        UiAction::SetAudioConfig(next)
-    };
     SectionTitle("Output".into());
     let (p_out, sh) = (Rc::clone(props), Rc::clone(shared));
-    let mute = set(|cfg| cfg.muted = !cfg.muted);
-    let spk_mute = set(|cfg| cfg.speakers_muted = !cfg.speakers_muted);
-    let vr_mute = set(|cfg| cfg.headset_muted = !cfg.headset_muted);
     Group(move || {
         let audio = &p_out.audio;
         let rows = Rows::default();
@@ -1793,7 +1792,8 @@ fn sound_page(props: &Rc<SystemViewProps>, shared: &Shared) {
             next.volume_pct = v;
             next.muted = false;
         });
-        rows.switch_static("sound:mute", "Mute", "", cfg.muted, act(&sh, mute.clone()));
+        let mute = UiAction::SetAudioConfig(AudioConfig { muted: !cfg.muted, ..cfg });
+        rows.switch_static("sound:mute", "Mute", "", cfg.muted, act(&sh, mute));
         level_row(
             "Speakers level",
             "sound:speakers_volume",
@@ -1804,7 +1804,11 @@ fn sound_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                 next.speakers_muted = false;
             },
         );
-        rows.switch_static("sound:speakers_mute", "Mute speakers", "", cfg.speakers_muted, act(&sh, spk_mute.clone()));
+        let spk_mute = UiAction::SetAudioConfig(AudioConfig {
+            speakers_muted: !cfg.speakers_muted,
+            ..cfg
+        });
+        rows.switch_static("sound:speakers_mute", "Mute speakers", "", cfg.speakers_muted, act(&sh, spk_mute));
         level_row(
             "Headset level",
             "sound:headset_volume",
@@ -1815,17 +1819,24 @@ fn sound_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                 next.headset_muted = false;
             },
         );
-        rows.switch_static("sound:headset_mute", "Mute headset", "", cfg.headset_muted, act(&sh, vr_mute.clone()));
+        let vr_mute = UiAction::SetAudioConfig(AudioConfig {
+            headset_muted: !cfg.headset_muted,
+            ..cfg
+        });
+        rows.switch_static("sound:headset_mute", "Mute headset", "", cfg.headset_muted, act(&sh, vr_mute));
         let sh2 = Rc::clone(&sh);
         rows.row("Test sound", "", move || button(&sh2, "sound:test", "Play", ButtonKind::Normal, UiAction::PlayAudioTestChime));
     });
 
     SectionTitle("Input".into());
     let (cfg, sh) = (props.audio.cfg, Rc::clone(shared));
-    let microphone = set(|cfg| cfg.mic_enabled = !cfg.mic_enabled);
     Group(move || {
         let rows = Rows::default();
-        rows.switch_static("sound:microphone", "Microphone", "", cfg.mic_enabled, act(&sh, microphone.clone()));
+        let microphone = UiAction::SetAudioConfig(AudioConfig {
+            mic_enabled: !cfg.mic_enabled,
+            ..cfg
+        });
+        rows.switch_static("sound:microphone", "Microphone", "", cfg.mic_enabled, act(&sh, microphone));
         let sh2 = Rc::clone(&sh);
         rows.row("Input device", "", move || {
             let sources = [MicSource::Auto, MicSource::Headset, MicSource::Off].map(|source| {
@@ -1900,15 +1911,20 @@ fn network_page(props: &Rc<SystemViewProps>, shared: &Shared) {
 
     SectionTitle("Wi-Fi".into());
     if props.wifi_info.airgap_blocked || !props.wifi_info.available {
-        let airgap = props.wifi_info.airgap_blocked;
-        let reason = if airgap {
-            String::from("The air gap is on, so CranOS does not use the wireless adapter.")
-        } else {
-            props.wifi_info.last_error.clone().unwrap_or_else(|| "No supported Intel AX200 adapter was found.".into())
-        };
+        let p_wifi = Rc::clone(props);
         Group(move || {
+            let airgap = p_wifi.wifi_info.airgap_blocked;
+            let reason = if airgap {
+                "The air gap is on, so CranOS does not use the wireless adapter."
+            } else {
+                p_wifi
+                    .wifi_info
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("No supported Intel AX200 adapter was found.")
+            };
             let color = if airgap { palette().orange } else { palette().gray };
-            Rows::default().row("Wi-Fi is not available", reason.clone(), move || Badge("Off".into(), color));
+            Rows::default().row("Wi-Fi is not available", reason, move || Badge("Off".into(), color));
         });
         return;
     }
@@ -1945,8 +1961,8 @@ fn wifi_state(props: &Rc<SystemViewProps>, shared: &Shared) {
         if let Some(error) = &info.last_error {
             rows.note(join2("Last message: ", error));
         }
-        if let Some(notice) = &notice {
-            rows.note(notice.clone());
+        if let Some(notice) = notice.as_deref() {
+            rows.note(notice);
         }
         let mut stats_line = String::with_capacity(108 + info.fw_version.len());
         append_wifi_counters_line_into(
@@ -2080,7 +2096,7 @@ fn installer_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         move || {
             let focus = type_into(&sh, InputTarget::InstallerQuery);
             let field = Modifier::empty().weight(1.0);
-            TextField("installer:query".into(), Some(Symbol::Search), p_q.installer_query.clone(), "Search Arch packages and the AUR".into(), focused, field, focus);
+            TextField("installer:query".into(), Some(Symbol::Search), String::from(&*p_q.installer_query), "Search Arch packages and the AUR".into(), focused, field, focus);
             let label = if searching { "Searching" } else { "Search" };
             PushButton("installer:search".into(), label.into(), ButtonKind::Primary, !searching, act(&sh, UiAction::InstallerSearch));
         },
@@ -2096,7 +2112,7 @@ fn installer_page(props: &Rc<SystemViewProps>, shared: &Shared) {
             let names = ["keepassxc", "firefox", "vlc", "gimp", "obsidian"];
             for name in names.into_iter().take(if is_narrow() { 3 } else { 5 }) {
                 let search = edit(&sh, move |s| {
-                    s.installer_query = name.into();
+                    assign_str_reusing_capacity(&mut s.installer_query, name);
                     s.actions.push(UiAction::InstallerSearch);
                 });
                 PushButton(join2("installer:example:", name), name.into(), ButtonKind::Normal, true, search);
@@ -2354,10 +2370,10 @@ fn displays_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         button(&sh, "displays:refresh", "Detect Displays", ButtonKind::Normal, UiAction::RefreshDisplays);
     });
     let (width, height) = crate::fb::screen_dims();
-    let mut main_dims = String::with_capacity(24);
-    append_screen_dims_into(&mut main_dims, width, height);
     Group(move || {
-        Rows::default().row("Main display", main_dims.clone(), || {
+        let mut main_dims = String::with_capacity(24);
+        append_screen_dims_into(&mut main_dims, width, height);
+        Rows::default().row("Main display", main_dims, || {
             Badge("In use".into(), palette().green);
         });
     });

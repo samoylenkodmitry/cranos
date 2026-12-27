@@ -1824,6 +1824,84 @@ def run_test(
                     flush=True,
                 )
 
+            # 29. Intel VT-x Phase 30: Track-F Autonomous Offline LLM Driver Loop, 3-Generation
+            #     Transactional Kernel Updates, and Multi-Source App / Declarative Tray / CSD
+            #     Registry (CRNVTX30)!
+            p30_code, raw_p30 = client.post_json("/vm/vtx_autonomous_loop_updates_tray_probe", {})
+            p30_resp = json.loads(raw_p30)
+            print(
+                f"POST /vm/vtx_autonomous_loop_updates_tray_probe -> HTTP {p30_code}: {json.dumps(p30_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p30_code == 200, (p30_code, p30_resp)
+                assert p30_resp["supported"] is True, p30_resp
+                assert p30_resp["ok"] is True, p30_resp
+                assert p30_resp["error"] is None, p30_resp
+                assert p30_resp["arena_bytes_mid"] == 0, p30_resp
+                assert p30_resp["all_4_simultaneous"] is True, p30_resp
+                p30_apics = [
+                    p30_resp["interactive_host_apic"],
+                    p30_resp["ovmf_host_apic"],
+                    p30_resp["autonomous_loop_host_apic"],
+                    p30_resp["kernel_update_host_apic"],
+                ]
+                assert len(set(p30_apics)) == 4, p30_resp
+                assert p30_resp["interactive_vpid"] > 0, p30_resp
+                assert p30_resp["ovmf_vpid"] > 0, p30_resp
+                assert p30_resp["interactive_vpid"] != p30_resp["ovmf_vpid"], p30_resp
+                assert p30_resp["interactive_ok"] is True, p30_resp
+                assert p30_resp["ovmf_ok"] is True, p30_resp
+                assert p30_resp["ovmf_pid"] == 4001, p30_resp
+                assert 0 < p30_resp["interactive_p99_us"] < 8_333, p30_resp
+                assert p30_resp["interactive_budget_violations"] == 0, p30_resp
+                assert p30_resp["network_disabled"] is True, p30_resp
+                assert p30_resp["linux_builder_launches"] == 0, p30_resp
+                assert p30_resp["autonomous_tasks_ok"] >= 10, p30_resp
+                assert p30_resp["post_reboot_persisted_ok"] >= 10, p30_resp
+                assert p30_resp["invalid_probes_rejected"] >= 1000, p30_resp
+                assert p30_resp["unauthorized_accesses"] == 0, p30_resp
+                assert p30_resp["crnvtx30_receipt_ok"] is True, p30_resp
+                assert p30_resp["crnvtx30_tamper_rejected"] is True, p30_resp
+                assert p30_resp["consecutive_promotions_ok"] >= 10, p30_resp
+                assert p30_resp["torn_write_rollbacks_ok"] >= 50, p30_resp
+                assert p30_resp["watchdog_rollbacks_ok"] >= 50, p30_resp
+                assert p30_resp["recovery_immutable"] is True, p30_resp
+                assert p30_resp["lost_stable_slots"] == 0, p30_resp
+                assert p30_resp["update_crash_trapped"] is True, p30_resp
+                assert p30_resp["tray_invocations_ok"] >= 60, p30_resp
+                assert p30_resp["csd_negotiations_ok"] >= 3, p30_resp
+                assert p30_resp["tray_spoofs_rejected"] >= 20, p30_resp
+                assert p30_resp["csd_escalations_rejected"] >= 10, p30_resp
+                assert p30_resp["leaked_app_slots"] == 0, p30_resp
+                assert p30_resp["leaked_tray_slots"] == 0, p30_resp
+                assert p30_resp["arena_bytes_after"] == 0, p30_resp
+                print(
+                    f"PASS Intel VT-x Phase 30 Track-F Autonomous Loop + 3-Gen Updates + App/Tray/CSD (CRNVTX30): "
+                    f"real_linux={p30_resp['real_linux_present']} ovmf={p30_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p30_apics}) p99={p30_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"auto=(tasks:{p30_resp['autonomous_tasks_ok']},reboot:{p30_resp['post_reboot_persisted_ok']},"
+                    f"net_off:True,builders:0,rej:{p30_resp['invalid_probes_rejected']},breaches:0,rcpt:True) "
+                    f"upd=(promos:{p30_resp['consecutive_promotions_ok']},torn:{p30_resp['torn_write_rollbacks_ok']},"
+                    f"wd:{p30_resp['watchdog_rollbacks_ok']},rec_imm:True,lost:0,crash:True) "
+                    f"tray=(inv:{p30_resp['tray_invocations_ok']},csd:{p30_resp['csd_negotiations_ok']},"
+                    f"spoof_rej:{p30_resp['tray_spoofs_rejected']},csd_rej:{p30_resp['csd_escalations_rejected']},"
+                    f"leaks:0/0) arena=(mid:{p30_resp['arena_bytes_mid']},after:{p30_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p30_code == 501, (p30_code, p30_resp)
+                assert p30_resp["supported"] is False, p30_resp
+                assert p30_resp["ok"] is False, p30_resp
+                assert isinstance(p30_resp["error"], str) and p30_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p30_resp
+                print(
+                    f"PASS Intel VT-x Phase 30 Autonomous/Updates/Tray probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p30_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

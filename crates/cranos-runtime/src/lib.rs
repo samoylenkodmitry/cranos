@@ -143,6 +143,7 @@ pub mod vr_livewin_gpucomp_hotpath;
 pub mod vr_presentation;
 pub mod vr_spatial_workspace;
 pub mod vr_stream_policy;
+pub mod vtx_autonomous_loop_updates_tray;
 pub mod vtx_bootstrap_driver_sandbox;
 pub mod vtx_devices;
 pub mod vtx_ept;

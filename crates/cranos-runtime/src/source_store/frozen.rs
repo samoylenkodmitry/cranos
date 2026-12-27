@@ -819,15 +819,25 @@ impl Volume {
             scratch.path_indices.push(idx);
             Ok(())
         })?;
-        let paths: Vec<&str> = scratch
-            .path_indices
-            .iter()
-            .map(|&idx| self.index.files()[idx].path())
-            .collect();
-        workspace
-            .scope_inputs(&paths)
-            .map_err(|_| "overlapping frozen units")?;
-        drop(paths);
+        let n = scratch.path_indices.len();
+        if n <= 128 {
+            let mut stack_paths = [""; 128];
+            for (dst, &idx) in stack_paths[..n].iter_mut().zip(&scratch.path_indices) {
+                *dst = self.index.files()[idx].path();
+            }
+            workspace
+                .scope_inputs(&stack_paths[..n])
+                .map_err(|_| "overlapping frozen units")?;
+        } else {
+            let paths: Vec<&str> = scratch
+                .path_indices
+                .iter()
+                .map(|&idx| self.index.files()[idx].path())
+                .collect();
+            workspace
+                .scope_inputs(&paths)
+                .map_err(|_| "overlapping frozen units")?;
+        }
         self.index
             .grant_indices_with_scratch(
                 &mut store,
@@ -916,6 +926,9 @@ pub struct Plan {
     target_spec: TargetSpec,
     units: Vec<Unit>,
     inline_worker_table: Vec<String>,
+    core_unit_idx: Option<usize>,
+    builtins_unit_idx: Option<usize>,
+    has_self_hosted_runtime: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1191,6 +1204,29 @@ fn ident(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn push_unique_str<'a, const N: usize>(
+    inline: &mut [&'a str; N],
+    len: &mut usize,
+    spill: &mut Vec<&'a str>,
+    s: &'a str,
+) {
+    if spill.is_empty() {
+        if inline[..*len].contains(&s) {
+            return;
+        }
+        if *len < N {
+            inline[*len] = s;
+            *len += 1;
+        } else {
+            spill.reserve(*len + 8);
+            spill.extend_from_slice(&inline[..*len]);
+            spill.push(s);
+        }
+    } else if !spill.contains(&s) {
+        spill.push(s);
+    }
+}
+
 impl Plan {
     fn parse(bytes: &[u8], index: &Index, compiler: Id, scoped: bool) -> Result<Self> {
         let mut rows = core::str::from_utf8(bytes)
@@ -1228,9 +1264,12 @@ impl Plan {
         let snapshot = digest(snapshot)?;
         let mut units: Vec<Unit> = Vec::new();
         let mut target_spec: Option<TargetSpec> = None;
-        let mut macro_outputs: BTreeSet<&str> = BTreeSet::new();
-        let mut referenced_workers: BTreeSet<&str> = BTreeSet::new();
-        let mut aliases: Vec<&str> = Vec::new();
+        let mut macro_outputs = [""; MAX_TOTAL_MACROS];
+        let mut macro_outputs_len = 0usize;
+        let mut ref_workers_inline = [""; 64];
+        let mut ref_workers_len = 0usize;
+        let mut ref_workers_spill: Vec<&str> = Vec::new();
+        let mut aliases = [""; SCOPED_UNIT_ARGS];
         let mut total_macros = 0usize;
         for row in rows {
             if version == "v5"
@@ -1278,7 +1317,7 @@ impl Plan {
                 {
                     return Err("invalid frozen macro request");
                 }
-                let collides = macro_outputs.iter().any(|&existing| {
+                let collides = macro_outputs[..macro_outputs_len].iter().any(|&existing| {
                     existing == output
                         || existing
                             .strip_prefix(output)
@@ -1293,8 +1332,14 @@ impl Plan {
                 {
                     return Err("invalid or duplicate frozen macro output");
                 }
-                macro_outputs.insert(output);
-                referenced_workers.insert(worker);
+                macro_outputs[macro_outputs_len] = output;
+                macro_outputs_len += 1;
+                push_unique_str(
+                    &mut ref_workers_inline,
+                    &mut ref_workers_len,
+                    &mut ref_workers_spill,
+                    worker,
+                );
                 unit.macros.push(MacroExpansion {
                     worker: worker.into(),
                     request: request.into(),
@@ -1364,7 +1409,12 @@ impl Plan {
                 {
                     return Err("invalid frozen macro worker");
                 }
-                referenced_workers.insert(worker);
+                push_unique_str(
+                    &mut ref_workers_inline,
+                    &mut ref_workers_len,
+                    &mut ref_workers_spill,
+                    worker,
+                );
                 unit.proc_macros.push((vis, alias.into(), worker.into()));
                 continue;
             }
@@ -1382,7 +1432,7 @@ impl Plan {
             }
             let mut features = Vec::new();
             let mut deps = Vec::new();
-            aliases.clear();
+            let mut aliases_len = 0usize;
             for field in parts {
                 if let Some(f) = field.strip_prefix('+') {
                     if f.is_empty()
@@ -1408,13 +1458,17 @@ impl Plan {
                         .parse::<usize>()
                         .map_err(|_| "invalid frozen dependency index")?;
                     if !ident(alias)
-                        || aliases.contains(&alias)
+                        || aliases[..aliases_len].contains(&alias)
                         || dep >= units.len()
                         || (alias == "cranos_hosted" && units[dep].name != "cranos_hosted")
                     {
                         return Err("invalid frozen dependency edge");
                     }
-                    aliases.push(alias);
+                    if aliases_len >= max_unit_args {
+                        return Err("too many frozen compiler arguments");
+                    }
+                    aliases[aliases_len] = alias;
+                    aliases_len += 1;
                     deps.push((kind, String::from(alias), dep));
                 }
                 if features.len() + deps.len() > max_unit_args {
@@ -1451,18 +1505,28 @@ impl Plan {
         }
         // Every macro worker in the volume must be reachable from the plan.
         for file in index.dir_files("macros/") {
-            if !referenced_workers.contains(file.path()) {
+            let p = file.path();
+            let referenced = if ref_workers_spill.is_empty() {
+                ref_workers_inline[..ref_workers_len].contains(&p)
+            } else {
+                ref_workers_spill.contains(&p)
+            };
+            if !referenced {
                 return Err("unreferenced frozen macro worker");
             }
         }
-        let mut used = vec![false; units.len()];
-        *used.last_mut().ok_or("empty frozen plan")? = true;
+        if units.is_empty() {
+            return Err("empty frozen plan");
+        }
+        let mut used_bits = [0u64; 4];
+        let last_idx = units.len() - 1;
+        used_bits[last_idx >> 6] |= 1u64 << (last_idx & 63);
         for (i, unit) in units.iter().enumerate().rev() {
-            if !used[i] {
+            if (used_bits[i >> 6] & (1u64 << (i & 63))) == 0 {
                 return Err("unreachable frozen crate");
             }
             for &(_, _, dep) in &unit.deps {
-                used[dep] = true;
+                used_bits[dep >> 6] |= 1u64 << (dep & 63);
             }
         }
         let last = units.len() - 1;
@@ -1512,15 +1576,32 @@ impl Plan {
         }
         let mut inline_worker_table: Vec<String> = Vec::new();
         if units.iter().any(|u| !u.proc_macros.is_empty()) {
-            let mut uniq: BTreeSet<&str> = BTreeSet::new();
+            let mut uniq_inline = [""; 64];
+            let mut uniq_len = 0usize;
+            let mut uniq_spill: Vec<&str> = Vec::new();
             for u in &units {
                 for (_, _, worker) in &u.proc_macros {
-                    uniq.insert(worker.as_str());
+                    push_unique_str(
+                        &mut uniq_inline,
+                        &mut uniq_len,
+                        &mut uniq_spill,
+                        worker.as_str(),
+                    );
                 }
             }
-            inline_worker_table.reserve_exact(uniq.len());
-            for w in uniq {
-                inline_worker_table.push(String::from(w));
+            if uniq_spill.is_empty() {
+                let slice = &mut uniq_inline[..uniq_len];
+                slice.sort_unstable();
+                inline_worker_table.reserve_exact(slice.len());
+                for &w in slice.iter() {
+                    inline_worker_table.push(String::from(w));
+                }
+            } else {
+                uniq_spill.sort_unstable();
+                inline_worker_table.reserve_exact(uniq_spill.len());
+                for w in uniq_spill {
+                    inline_worker_table.push(String::from(w));
+                }
             }
             if inline_worker_table.len() <= 64 {
                 for i in 0..units.len() {
@@ -1551,6 +1632,9 @@ impl Plan {
             target_spec,
             units,
             inline_worker_table,
+            core_unit_idx: core_idx,
+            builtins_unit_idx: builtins_idx,
+            has_self_hosted_runtime: hosted_idx.is_some(),
         })
     }
 
@@ -1574,25 +1658,26 @@ impl Plan {
         self.units.len()
     }
 
+    /// Returns `true` when the plan compiles its own `core` and `compiler_builtins` from source
+    /// without allocating archive path strings.
+    pub const fn has_self_hosted_core(&self) -> bool {
+        self.core_unit_idx.is_some() && self.builtins_unit_idx.is_some()
+    }
+
     /// Returns `(core_rlib, compiler_builtins_rlib)` workspace paths when the plan
     /// compiles its own `core` and `compiler_builtins` from source instead of mounting
     /// prebuilt target libraries from `CRANBLD1`.
     pub fn self_hosted_core_archives(&self) -> Option<(String, String)> {
-        let last = self.units.len().checked_sub(1)?;
-        let core = self.units[..last].iter().position(|u| u.name == "core")?;
-        let builtins = self.units[..last]
-            .iter()
-            .position(|u| u.name == "compiler_builtins")?;
-        Some((self.archive(core), self.archive(builtins)))
+        Some((
+            self.archive(self.core_unit_idx?),
+            self.archive(self.builtins_unit_idx?),
+        ))
     }
 
     /// Returns `true` when the plan compiles `cranos_hosted` from source instead of
     /// linking against `CRANBLD1`'s prebuilt `libcranos_hosted` archive.
-    pub fn has_self_hosted_runtime(&self) -> bool {
-        let Some(last) = self.units.len().checked_sub(1) else {
-            return false;
-        };
-        self.units[..last].iter().any(|u| u.name == "cranos_hosted")
+    pub const fn has_self_hosted_runtime(&self) -> bool {
+        self.has_self_hosted_runtime
     }
 
     fn write_archive_name(&self, i: usize, out: &mut String) {
@@ -1645,6 +1730,34 @@ impl Plan {
         }
         if self.inline_worker_table.len() <= 64 {
             return self.units[i].all_worker_bits != 0;
+        }
+        if self.units.len() <= SCOPED_UNITS {
+            let mut seen_bits = [0u64; 4];
+            let mut stack = [0usize; SCOPED_UNITS];
+            let mut sp = 1usize;
+            stack[0] = i;
+            seen_bits[i >> 6] |= 1u64 << (i & 63);
+            while sp > 0 {
+                sp -= 1;
+                let idx = stack[sp];
+                let unit = &self.units[idx];
+                if unit
+                    .proc_macros
+                    .iter()
+                    .any(|(vis, _, _)| idx == i || *vis == ProcMacroVis::Public)
+                {
+                    return true;
+                }
+                for &(_, _, dep) in &unit.deps {
+                    let bit = 1u64 << (dep & 63);
+                    if (seen_bits[dep >> 6] & bit) == 0 {
+                        seen_bits[dep >> 6] |= bit;
+                        stack[sp] = dep;
+                        sp += 1;
+                    }
+                }
+            }
+            return false;
         }
         let mut seen = vec![false; self.units.len()];
         let mut stack = vec![i];
@@ -1756,6 +1869,9 @@ impl Plan {
                 all_worker_bits: 0,
             }],
             inline_worker_table: Vec::new(),
+            core_unit_idx: None,
+            builtins_unit_idx: None,
+            has_self_hosted_runtime: false,
         }
     }
 
@@ -1900,7 +2016,7 @@ impl Plan {
                 "-Cno-redzone=yes",
             );
         }
-        let has_self_hosted_core = self.self_hosted_core_archives().is_some();
+        let has_self_hosted_core = self.has_self_hosted_core();
         let std_sysroot_unit = has_self_hosted_core && is_std_sysroot_unit(unit);
         if !has_self_hosted_core {
             push_arg(

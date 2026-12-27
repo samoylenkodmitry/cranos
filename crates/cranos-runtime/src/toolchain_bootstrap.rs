@@ -674,6 +674,7 @@ impl DifferentialCorpus {
             return Err(BootstrapError::InvalidDifferentialCorpus { reason });
         }
         let mut seen = [""; MAX_DIFF_CASES];
+        let mut seen_hashes = [0u64; MAX_DIFF_CASES];
         let mut h = Sha256::new();
         h.update(b"CRNBST01:DIFF");
         h.update(self.reference_rustc_sha256);
@@ -681,12 +682,21 @@ impl DifferentialCorpus {
         for (seen_len, case) in self.cases.iter().enumerate() {
             validate_ascii_field("case.name", &case.name, MAX_TEXT_LEN, false)?;
             let name = case.name.as_str();
-            if seen[..seen_len].contains(&name) {
+            let nh = fnv1a_u64(name.as_bytes());
+            let mut duplicate = false;
+            for j in 0..seen_len {
+                if seen_hashes[j] == nh && seen[j] == name {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
                 return Err(BootstrapError::DuplicateDifferentialCase {
                     name: case.name.clone(),
                 });
             }
             seen[seen_len] = name;
+            seen_hashes[seen_len] = nh;
             require_non_zero("case.reference_rustc_sha256", &case.reference_rustc_sha256)?;
             require_non_zero(
                 "case.reference_output_sha256",
@@ -764,7 +774,7 @@ impl BootstrapChain {
 }
 
 /// Verified fixed-point A -> B -> C equivalence and differential verification summary.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EquivalenceVerdict {
     /// Canonical provenance hash uniquely identifying this verified candidate bootstrap chain.
     pub candidate_provenance_hash: [u8; 32],
@@ -796,11 +806,12 @@ pub struct EquivalenceVerdict {
     pub deterministic_flags: String,
 }
 
-/// Strictly verifies A -> B -> C fixed-point compiler equivalence, artifact reproducibility,
-/// input closure integrity, and differential reference `rustc` agreement.
-pub fn verify_bootstrap_equivalence(
+/// Zero-allocation steady-state variant of [`verify_bootstrap_equivalence`] writing the verified
+/// summary into caller-owned `out` while reusing `target_triple` and `deterministic_flags` buffers.
+pub fn verify_bootstrap_equivalence_into(
     chain: &BootstrapChain,
-) -> Result<EquivalenceVerdict, BootstrapError> {
+    out: &mut EquivalenceVerdict,
+) -> Result<(), BootstrapError> {
     if chain.stage_a.stage != BootstrapStage::StageA {
         return Err(BootstrapError::StageOrderMismatch {
             expected: BootstrapStage::StageA,
@@ -920,22 +931,34 @@ pub fn verify_bootstrap_equivalence(
         differential_corpus_sha256,
     );
 
-    Ok(EquivalenceVerdict {
-        candidate_provenance_hash,
-        stage_a_hash,
-        stage_b_hash,
-        stage_c_hash,
-        compiler_sha256: chain.stage_c.compiler_sha256,
-        linker_sha256: chain.stage_c.linker_sha256,
-        sysroot_manifest_sha256: chain.stage_c.sysroot_manifest_sha256,
-        source_closure_sha256: chain.stage_c.source_closure_sha256,
-        built_artifact_sha256: chain.stage_c.built_artifact_sha256,
-        built_kernel_sha256: chain.stage_c.built_kernel_sha256,
-        differential_corpus_sha256,
-        differential_case_count: chain.differential.cases.len() as u32,
-        target_triple: chain.stage_c.target_triple.clone(),
-        deterministic_flags: chain.stage_c.deterministic_flags.clone(),
-    })
+    out.candidate_provenance_hash = candidate_provenance_hash;
+    out.stage_a_hash = stage_a_hash;
+    out.stage_b_hash = stage_b_hash;
+    out.stage_c_hash = stage_c_hash;
+    out.compiler_sha256 = chain.stage_c.compiler_sha256;
+    out.linker_sha256 = chain.stage_c.linker_sha256;
+    out.sysroot_manifest_sha256 = chain.stage_c.sysroot_manifest_sha256;
+    out.source_closure_sha256 = chain.stage_c.source_closure_sha256;
+    out.built_artifact_sha256 = chain.stage_c.built_artifact_sha256;
+    out.built_kernel_sha256 = chain.stage_c.built_kernel_sha256;
+    out.differential_corpus_sha256 = differential_corpus_sha256;
+    out.differential_case_count = chain.differential.cases.len() as u32;
+    out.target_triple.clear();
+    out.target_triple.push_str(&chain.stage_c.target_triple);
+    out.deterministic_flags.clear();
+    out.deterministic_flags
+        .push_str(&chain.stage_c.deterministic_flags);
+    Ok(())
+}
+
+/// Strictly verifies A -> B -> C fixed-point compiler equivalence, artifact reproducibility,
+/// input closure integrity, and differential reference `rustc` agreement.
+pub fn verify_bootstrap_equivalence(
+    chain: &BootstrapChain,
+) -> Result<EquivalenceVerdict, BootstrapError> {
+    let mut verdict = EquivalenceVerdict::default();
+    verify_bootstrap_equivalence_into(chain, &mut verdict)?;
+    Ok(verdict)
 }
 
 /// Persisted metadata for one toolchain generation (`Recovery`, `Stable`, or `Candidate`).
@@ -994,6 +1017,25 @@ impl ToolchainRecord {
             verified_equivalence: false,
             verified_differential: false,
         })
+    }
+
+    fn copy_from_verdict(&mut self, generation: u64, verdict: &EquivalenceVerdict) {
+        self.generation = generation;
+        self.provenance_hash = verdict.candidate_provenance_hash;
+        self.compiler_sha256 = verdict.compiler_sha256;
+        self.linker_sha256 = verdict.linker_sha256;
+        self.sysroot_manifest_sha256 = verdict.sysroot_manifest_sha256;
+        self.source_closure_sha256 = verdict.source_closure_sha256;
+        self.built_artifact_sha256 = verdict.built_artifact_sha256;
+        self.built_kernel_sha256 = verdict.built_kernel_sha256;
+        self.differential_corpus_sha256 = Some(verdict.differential_corpus_sha256);
+        self.target_triple.clear();
+        self.target_triple.push_str(&verdict.target_triple);
+        self.deterministic_flags.clear();
+        self.deterministic_flags
+            .push_str(&verdict.deterministic_flags);
+        self.verified_equivalence = true;
+        self.verified_differential = true;
     }
 
     /// Creates a verified `Candidate` record bound to an [`EquivalenceVerdict`].
@@ -1117,7 +1159,7 @@ fn compute_receipt_entry_hash(f: &ReceiptHashFields<'_>) -> [u8; 32] {
 }
 
 /// Three-generation transactional toolchain bootstrap state persisted across two ESP banks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ToolchainBootstrapStore {
     ledger_generation: u64,
     toolchain_generation: u64,
@@ -1126,11 +1168,21 @@ pub struct ToolchainBootstrapStore {
     stable: Option<ToolchainRecord>,
     previous_stable: Option<ToolchainRecord>,
     candidate: Option<ToolchainRecord>,
+    recycled_record: Option<ToolchainRecord>,
     next_receipt_id: u64,
     chain_anchor_id: u64,
     chain_anchor_hash: [u8; 32],
     receipts: Vec<BootstrapReceipt>,
 }
+
+impl PartialEq for ToolchainBootstrapStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches_with_generation(other, other.ledger_generation)
+            && self.ledger_generation == other.ledger_generation
+    }
+}
+
+impl Eq for ToolchainBootstrapStore {}
 
 impl Default for ToolchainBootstrapStore {
     fn default() -> Self {
@@ -1149,10 +1201,21 @@ impl ToolchainBootstrapStore {
             stable: None,
             previous_stable: None,
             candidate: None,
+            recycled_record: None,
             next_receipt_id: 1,
             chain_anchor_id: 0,
             chain_anchor_hash: ZERO_HASH,
             receipts: Vec::new(),
+        }
+    }
+
+    fn recycle_record(&mut self, rec: ToolchainRecord) {
+        let replace = self.recycled_record.as_ref().is_none_or(|cur| {
+            rec.target_triple.capacity() + rec.deterministic_flags.capacity()
+                > cur.target_triple.capacity() + cur.deterministic_flags.capacity()
+        });
+        if replace {
+            self.recycled_record = Some(rec);
         }
     }
 
@@ -1265,31 +1328,38 @@ impl ToolchainBootstrapStore {
         ))
     }
 
-    /// Verifies A -> B -> C equivalence and differential reference results; stages `Candidate`
-    /// only on 100% pass without mutating `Stable`, `Recovery`, or `active_slot`.
-    pub fn verify_and_stage_candidate(
+    /// Zero-allocation steady-state variant of [`Self::verify_and_stage_candidate`] writing the
+    /// verified [`EquivalenceVerdict`] into `verdict_out` and reusing candidate `String` buffers.
+    pub fn verify_and_stage_candidate_into(
         &mut self,
         chain: &BootstrapChain,
         timestamp_ns: u64,
-    ) -> Result<(EquivalenceVerdict, &BootstrapReceipt), BootstrapError> {
+        verdict_out: &mut EquivalenceVerdict,
+    ) -> Result<&BootstrapReceipt, BootstrapError> {
         if self.recovery.is_none() {
             return Err(BootstrapError::RecoveryNotInitialized);
         }
-        let verdict = verify_bootstrap_equivalence(chain)?;
+        verify_bootstrap_equivalence_into(chain, verdict_out)?;
         let candidate_gen = self
             .toolchain_generation
             .checked_add(1)
             .ok_or(BootstrapError::GenerationOverflow)?;
-        let record = ToolchainRecord::from_verdict(candidate_gen, &verdict);
-        let diff_cases = verdict.differential_case_count;
-        self.candidate = Some(record);
+        if let Some(existing) = self.candidate.as_mut() {
+            existing.copy_from_verdict(candidate_gen, verdict_out);
+        } else if let Some(mut recycled) = self.recycled_record.take() {
+            recycled.copy_from_verdict(candidate_gen, verdict_out);
+            self.candidate = Some(recycled);
+        } else {
+            self.candidate = Some(ToolchainRecord::from_verdict(candidate_gen, verdict_out));
+        }
+        let diff_cases = verdict_out.differential_case_count;
         let receipt = self.push_receipt_with(
             ReceiptDraft {
                 timestamp_ns,
                 action: BootstrapAction::StageCandidate,
                 ok: true,
-                provenance_hash: Some(verdict.candidate_provenance_hash),
-                compiler_sha256: Some(verdict.compiler_sha256),
+                provenance_hash: Some(verdict_out.candidate_provenance_hash),
+                compiler_sha256: Some(verdict_out.compiler_sha256),
                 detail_cap: 64,
             },
             |detail| {
@@ -1299,7 +1369,19 @@ impl ToolchainBootstrapStore {
                 push_trunc_ascii_u64(detail, MAX_TEXT_LEN, u64::from(diff_cases));
             },
         );
-        Ok((verdict, receipt))
+        Ok(receipt)
+    }
+
+    /// Verifies A -> B -> C equivalence and differential reference results; stages `Candidate`
+    /// only on 100% pass without mutating `Stable`, `Recovery`, or `active_slot`.
+    pub fn verify_and_stage_candidate(
+        &mut self,
+        chain: &BootstrapChain,
+        timestamp_ns: u64,
+    ) -> Result<(EquivalenceVerdict, &BootstrapReceipt), BootstrapError> {
+        let mut verdict = EquivalenceVerdict::default();
+        self.verify_and_stage_candidate_into(chain, timestamp_ns, &mut verdict)?;
+        Ok((verdict, self.receipts.last().unwrap()))
     }
 
     /// Appends a tamper-evident failure receipt after a rejected candidate verification without
@@ -1373,7 +1455,10 @@ impl ToolchainBootstrapStore {
         let prov = promoted.provenance_hash;
         let compiler = promoted.compiler_sha256;
         if let Some(old_stable) = self.stable.take() {
-            self.previous_stable = Some(old_stable);
+            let dropped_prev = self.previous_stable.replace(old_stable);
+            if let Some(prev) = dropped_prev {
+                self.recycle_record(prev);
+            }
         }
         self.stable = Some(promoted);
         self.toolchain_generation = next_gen;
@@ -1411,8 +1496,8 @@ impl ToolchainBootstrapStore {
             return Err(BootstrapError::RecoveryNotInitialized);
         }
         let reason_trimmed = clean_detail_slice(reason);
-        if self.candidate.is_some() {
-            self.candidate = None;
+        if let Some(discarded) = self.candidate.take() {
+            self.recycle_record(discarded);
             let (slot, action, prefix) = if self.stable.is_some() {
                 (
                     ToolchainSlot::Stable,
@@ -1484,8 +1569,12 @@ impl ToolchainBootstrapStore {
             return Err(BootstrapError::RecoveryNotInitialized);
         }
         let reason_trimmed = clean_detail_slice(reason);
-        self.candidate = None;
-        self.stable = None;
+        if let Some(cand) = self.candidate.take() {
+            self.recycle_record(cand);
+        }
+        if let Some(old_st) = self.stable.take() {
+            self.recycle_record(old_st);
+        }
         self.active_slot = ToolchainSlot::Recovery;
         let rec = self.recovery.as_ref().unwrap();
         let prov = Some(rec.provenance_hash);
@@ -1605,7 +1694,31 @@ impl ToolchainBootstrapStore {
         ledger_generation: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), BootstrapError> {
-        self.verify_integrity()?;
+        validate_slot_meta(
+            self.recovery.as_ref().map(SlotMeta::from_record),
+            self.stable.as_ref().map(SlotMeta::from_record),
+            self.previous_stable.as_ref().map(SlotMeta::from_record),
+            self.candidate.as_ref().map(SlotMeta::from_record),
+            self.active_slot,
+            self.toolchain_generation,
+        )?;
+        if self.receipts.len() > MAX_RECEIPTS {
+            return Err(BootstrapError::CorruptLedger(String::from(
+                "receipt count exceeds MAX_RECEIPTS",
+            )));
+        }
+        let expected_next = self
+            .chain_anchor_id
+            .checked_add(1)
+            .and_then(|v| v.checked_add(self.receipts.len() as u64))
+            .ok_or(BootstrapError::GenerationOverflow)?;
+        if self.next_receipt_id != expected_next {
+            return Err(BootstrapError::CorruptLedger(err_next_receipt_mismatch(
+                self.next_receipt_id,
+                expected_next,
+            )));
+        }
+        debug_assert!(self.verify_integrity().is_ok());
         let exact_len = self.encoded_byte_len();
         if exact_len > MAX_BOOTSTRAP_STORE_BYTES {
             return Err(BootstrapError::CorruptLedger(err_encoded_len_exceeded(
@@ -1787,6 +1900,8 @@ impl ToolchainBootstrapStore {
                 slot.prev_hash = prev_hash;
                 slot.entry_hash = entry_hash;
             } else {
+                let mut detail = String::with_capacity(detail_slice.len().max(64));
+                detail.push_str(detail_slice);
                 self.receipts.push(BootstrapReceipt {
                     id,
                     timestamp_ns,
@@ -1795,7 +1910,7 @@ impl ToolchainBootstrapStore {
                     ok,
                     provenance_hash,
                     compiler_sha256,
-                    detail: String::from(detail_slice),
+                    detail,
                     prev_hash,
                     entry_hash,
                 });
@@ -1843,7 +1958,8 @@ impl ToolchainBootstrapStore {
         let id = self.next_receipt_id;
         self.next_receipt_id = self.next_receipt_id.saturating_add(1);
         if self.receipts.len() >= MAX_RECEIPTS {
-            let mut reused = self.receipts.remove(0);
+            self.receipts.rotate_left(1);
+            let reused = self.receipts.last_mut().unwrap();
             self.chain_anchor_id = reused.id;
             self.chain_anchor_hash = reused.entry_hash;
             reused.id = id;
@@ -1857,9 +1973,8 @@ impl ToolchainBootstrapStore {
             fill_detail(&mut reused.detail);
             reused.prev_hash = prev_hash;
             reused.entry_hash = reused.compute_entry_hash();
-            self.receipts.push(reused);
         } else {
-            let mut detail = String::with_capacity(draft.detail_cap);
+            let mut detail = String::with_capacity(draft.detail_cap.max(64));
             fill_detail(&mut detail);
             let mut receipt = BootstrapReceipt {
                 id,
@@ -2612,6 +2727,16 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
         receipt_count,
         recovery_bytes,
     })
+}
+
+#[inline]
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[inline]

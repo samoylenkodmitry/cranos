@@ -22,7 +22,6 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Reverse;
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
@@ -612,22 +611,13 @@ impl ServiceDag {
     /// Writes exact reverse topological shutdown order into caller-owned `out` with zero
     /// steady-state heap allocations once `out` has capacity.
     pub fn compute_shutdown_order_into(&self, out: &mut Vec<ServiceId>) {
-        let n = self.ordered_specs.len();
         out.clear();
+        let n = self.ordered_specs.len();
         if n == 0 {
             return;
         }
-        let mut scratch = [(0usize, ServiceTier::BootCritical, ServiceId(0)); MAX_SERVICES];
-        for (i, spec) in self.ordered_specs.iter().enumerate() {
-            scratch[i] = (self.wave_of_slot[i], spec.tier, spec.id);
-        }
-        let active = &mut scratch[..n];
-        active
-            .sort_unstable_by_key(|&(wave, tier, id)| (Reverse(wave), Reverse(tier), Reverse(id)));
         out.reserve(n);
-        for &(_, _, id) in active.iter() {
-            out.push(id);
-        }
+        out.extend(self.ordered_specs.iter().rev().map(|s| s.id));
     }
 
     /// Computes exact reverse topological shutdown order: every dependent appears strictly
@@ -654,6 +644,7 @@ struct ServiceSlot {
     restart: RestartPolicy,
     deps: [Option<ResolvedDep>; MAX_DEPS_PER_SERVICE],
     dep_len: usize,
+    hard_dep_mask: u64,
     state: ServiceState,
     enabled: bool,
     quarantined: bool,
@@ -760,8 +751,7 @@ impl SupervisorPolicyOverlay {
         out
     }
 
-    /// Decodes and validates a `CRNSVC01` payload fail-closed.
-    pub fn decode(bytes: &[u8]) -> Result<Self, SupervisorError> {
+    fn parse_and_validate_header(bytes: &[u8]) -> Result<(&[[u8; 54]], usize), SupervisorError> {
         if bytes.len() < 18 {
             return Err(SupervisorError::MalformedCodec("buffer too short"));
         }
@@ -777,101 +767,263 @@ impl SupervisorPolicyOverlay {
             return Err(SupervisorError::MalformedCodec("crc32 mismatch"));
         }
 
-        let mut reader = CodecReader::new(payload);
-        let magic = reader.read_bytes::<8>()?;
-        if magic != POLICY_CODEC_MAGIC {
+        if payload[0..8] != POLICY_CODEC_MAGIC {
             return Err(SupervisorError::MalformedCodec("bad magic"));
         }
-        let version = reader.read_u16()?;
+        let version = u16::from_le_bytes([payload[8], payload[9]]);
         if version != POLICY_CODEC_VERSION {
             return Err(SupervisorError::MalformedCodec("unsupported version"));
         }
-        let header_flags = reader.read_u16()?;
+        let header_flags = u16::from_le_bytes([payload[10], payload[11]]);
         if header_flags != 0 {
             return Err(SupervisorError::MalformedCodec("unknown header flags"));
         }
-        let count = usize::from(reader.read_u16()?);
+        let count = usize::from(u16::from_le_bytes([payload[12], payload[13]]));
         if count > MAX_SERVICES {
             return Err(SupervisorError::TooManyServices);
         }
+        const OVERRIDE_WIRE_BYTES: usize = 54;
+        let records = &payload[14..];
+        let expected_records_len = count * OVERRIDE_WIRE_BYTES;
+        if records.len() != expected_records_len {
+            return Err(SupervisorError::MalformedCodec(
+                if records.len() < expected_records_len {
+                    "unexpected end of buffer"
+                } else {
+                    "trailing bytes"
+                },
+            ));
+        }
+        let (chunks, _) = records.as_chunks::<OVERRIDE_WIRE_BYTES>();
+        Ok((chunks, count))
+    }
 
-        let mut overrides = Vec::with_capacity(count);
-        for _ in 0..count {
-            let service_id = ServiceId(reader.read_u16()?);
-            if service_id.0 == 0 {
-                return Err(SupervisorError::InvalidServiceId);
+    #[inline]
+    fn decode_override_chunk(rec: &[u8; 54]) -> Result<ServicePolicyOverride, SupervisorError> {
+        let service_id = ServiceId(u16::from_le_bytes([rec[0], rec[1]]));
+        if service_id.0 == 0 {
+            return Err(SupervisorError::InvalidServiceId);
+        }
+        let flags = rec[2];
+        if (flags & !(OVERRIDE_FLAG_ENABLED | OVERRIDE_FLAG_QUARANTINED)) != 0 {
+            return Err(SupervisorError::MalformedCodec("unknown override flags"));
+        }
+        let enabled = (flags & OVERRIDE_FLAG_ENABLED) != 0;
+        let quarantined = (flags & OVERRIDE_FLAG_QUARANTINED) != 0;
+
+        let has_watchdog = rec[3];
+        let interval_ms = u64::from_le_bytes([
+            rec[4], rec[5], rec[6], rec[7], rec[8], rec[9], rec[10], rec[11],
+        ]);
+        let max_missed_heartbeats = rec[12];
+        let startup_timeout_ms = u64::from_le_bytes([
+            rec[13], rec[14], rec[15], rec[16], rec[17], rec[18], rec[19], rec[20],
+        ]);
+        let watchdog = match has_watchdog {
+            0 => {
+                if interval_ms != 0 || max_missed_heartbeats != 0 || startup_timeout_ms != 0 {
+                    return Err(SupervisorError::MalformedCodec(
+                        "non-zero watchdog fields while disabled",
+                    ));
+                }
+                None
             }
-            if overrides
-                .iter()
-                .any(|existing: &ServicePolicyOverride| existing.service_id == service_id)
-            {
+            1 => {
+                let wd = WatchdogConfig {
+                    interval_ms,
+                    max_missed_heartbeats,
+                    startup_timeout_ms,
+                };
+                validate_watchdog(service_id, wd)?;
+                Some(wd)
+            }
+            _ => return Err(SupervisorError::MalformedCodec("invalid watchdog flag")),
+        };
+
+        let restart = RestartPolicy {
+            base_backoff_ms: u64::from_le_bytes([
+                rec[21], rec[22], rec[23], rec[24], rec[25], rec[26], rec[27], rec[28],
+            ]),
+            max_backoff_ms: u64::from_le_bytes([
+                rec[29], rec[30], rec[31], rec[32], rec[33], rec[34], rec[35], rec[36],
+            ]),
+            crash_window_ms: u64::from_le_bytes([
+                rec[37], rec[38], rec[39], rec[40], rec[41], rec[42], rec[43], rec[44],
+            ]),
+            max_restarts_in_window: rec[45],
+            healthy_reset_ms: u64::from_le_bytes([
+                rec[46], rec[47], rec[48], rec[49], rec[50], rec[51], rec[52], rec[53],
+            ]),
+        };
+        validate_restart_policy(service_id, restart)?;
+
+        Ok(ServicePolicyOverride {
+            service_id,
+            enabled,
+            quarantined,
+            watchdog,
+            restart,
+        })
+    }
+
+    #[inline]
+    fn parse_valid_override_chunk(rec: &[u8; 54]) -> ServicePolicyOverride {
+        let service_id = ServiceId(u16::from_le_bytes([rec[0], rec[1]]));
+        let flags = rec[2];
+        let enabled = (flags & OVERRIDE_FLAG_ENABLED) != 0;
+        let quarantined = (flags & OVERRIDE_FLAG_QUARANTINED) != 0;
+        let watchdog = if rec[3] == 1 {
+            Some(WatchdogConfig {
+                interval_ms: u64::from_le_bytes([
+                    rec[4], rec[5], rec[6], rec[7], rec[8], rec[9], rec[10], rec[11],
+                ]),
+                max_missed_heartbeats: rec[12],
+                startup_timeout_ms: u64::from_le_bytes([
+                    rec[13], rec[14], rec[15], rec[16], rec[17], rec[18], rec[19], rec[20],
+                ]),
+            })
+        } else {
+            None
+        };
+        let restart = RestartPolicy {
+            base_backoff_ms: u64::from_le_bytes([
+                rec[21], rec[22], rec[23], rec[24], rec[25], rec[26], rec[27], rec[28],
+            ]),
+            max_backoff_ms: u64::from_le_bytes([
+                rec[29], rec[30], rec[31], rec[32], rec[33], rec[34], rec[35], rec[36],
+            ]),
+            crash_window_ms: u64::from_le_bytes([
+                rec[37], rec[38], rec[39], rec[40], rec[41], rec[42], rec[43], rec[44],
+            ]),
+            max_restarts_in_window: rec[45],
+            healthy_reset_ms: u64::from_le_bytes([
+                rec[46], rec[47], rec[48], rec[49], rec[50], rec[51], rec[52], rec[53],
+            ]),
+        };
+        ServicePolicyOverride {
+            service_id,
+            enabled,
+            quarantined,
+            watchdog,
+            restart,
+        }
+    }
+
+    #[inline]
+    fn check_unique_id(
+        seen_low: &mut [u64; 2],
+        seen_high: &mut [ServiceId; MAX_SERVICES],
+        seen_high_len: &mut usize,
+        service_id: ServiceId,
+    ) -> Result<(), SupervisorError> {
+        let raw_id = usize::from(service_id.0);
+        if raw_id < 128 {
+            let word = raw_id >> 6;
+            let bit = 1u64 << (raw_id & 63);
+            if (seen_low[word] & bit) != 0 {
                 return Err(SupervisorError::DuplicateServiceId(service_id));
             }
-            let flags = reader.read_u8()?;
-            if (flags & !(OVERRIDE_FLAG_ENABLED | OVERRIDE_FLAG_QUARANTINED)) != 0 {
-                return Err(SupervisorError::MalformedCodec("unknown override flags"));
+            seen_low[word] |= bit;
+        } else {
+            if seen_high[..*seen_high_len].contains(&service_id) {
+                return Err(SupervisorError::DuplicateServiceId(service_id));
             }
-            let enabled = (flags & OVERRIDE_FLAG_ENABLED) != 0;
-            let quarantined = (flags & OVERRIDE_FLAG_QUARANTINED) != 0;
+            seen_high[*seen_high_len] = service_id;
+            *seen_high_len += 1;
+        }
+        Ok(())
+    }
 
-            let has_watchdog = reader.read_u8()?;
-            let interval_ms = reader.read_u64()?;
-            let max_missed_heartbeats = reader.read_u8()?;
-            let startup_timeout_ms = reader.read_u64()?;
-            let watchdog = match has_watchdog {
-                0 => {
-                    if interval_ms != 0 || max_missed_heartbeats != 0 || startup_timeout_ms != 0 {
-                        return Err(SupervisorError::MalformedCodec(
-                            "non-zero watchdog fields while disabled",
-                        ));
-                    }
-                    None
+    /// Atomically decodes and validates a `CRNSVC01` payload directly into `self`, reusing
+    /// `self.overrides` capacity with zero steady-state heap allocations. Leaves `self` untouched
+    /// on any validation failure.
+    pub fn decode_into(&mut self, bytes: &[u8]) -> Result<(), SupervisorError> {
+        let (chunks, count) = Self::parse_and_validate_header(bytes)?;
+        let preserve_existing = !self.overrides.is_empty();
+        if preserve_existing {
+            let mut seen_low = [0u64; 2];
+            let mut seen_high = [ServiceId(0); MAX_SERVICES];
+            let mut seen_high_len = 0usize;
+            for rec in chunks {
+                let item = Self::decode_override_chunk(rec)?;
+                Self::check_unique_id(
+                    &mut seen_low,
+                    &mut seen_high,
+                    &mut seen_high_len,
+                    item.service_id,
+                )?;
+            }
+            let shared = self.overrides.len().min(count);
+            for (slot, rec) in self.overrides[..shared].iter_mut().zip(&chunks[..shared]) {
+                *slot = Self::parse_valid_override_chunk(rec);
+            }
+            if count > shared {
+                if self.overrides.capacity() < count {
+                    self.overrides.reserve(count - shared);
                 }
-                1 => {
-                    let wd = WatchdogConfig {
-                        interval_ms,
-                        max_missed_heartbeats,
-                        startup_timeout_ms,
-                    };
-                    validate_watchdog(service_id, wd)?;
-                    Some(wd)
+                for rec in &chunks[shared..] {
+                    self.overrides.push(Self::parse_valid_override_chunk(rec));
                 }
-                _ => return Err(SupervisorError::MalformedCodec("invalid watchdog flag")),
-            };
-
-            let restart = RestartPolicy {
-                base_backoff_ms: reader.read_u64()?,
-                max_backoff_ms: reader.read_u64()?,
-                crash_window_ms: reader.read_u64()?,
-                max_restarts_in_window: reader.read_u8()?,
-                healthy_reset_ms: reader.read_u64()?,
-            };
-            validate_restart_policy(service_id, restart)?;
-
-            overrides.push(ServicePolicyOverride {
-                service_id,
-                enabled,
-                quarantined,
-                watchdog,
-                restart,
-            });
+            } else {
+                self.overrides.truncate(count);
+            }
+            return Ok(());
         }
 
-        if reader.remaining() != 0 {
-            return Err(SupervisorError::MalformedCodec("trailing bytes"));
+        if self.overrides.capacity() < count {
+            self.overrides.reserve(count);
         }
+        let mut seen_low = [0u64; 2];
+        let mut seen_high = [ServiceId(0); MAX_SERVICES];
+        let mut seen_high_len = 0usize;
+        for rec in chunks {
+            let item = match Self::decode_override_chunk(rec) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.overrides.clear();
+                    return Err(e);
+                }
+            };
+            if let Err(e) = Self::check_unique_id(
+                &mut seen_low,
+                &mut seen_high,
+                &mut seen_high_len,
+                item.service_id,
+            ) {
+                self.overrides.clear();
+                return Err(e);
+            }
+            self.overrides.push(item);
+        }
+        Ok(())
+    }
 
-        Ok(Self { overrides })
+    /// Decodes and validates a `CRNSVC01` payload fail-closed.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SupervisorError> {
+        let mut out = Self::default();
+        out.decode_into(bytes)?;
+        Ok(out)
+    }
+
+    /// Decodes a `CRNSVC01` blob into `self` or clears `self` to empty default on corruption.
+    ///
+    /// Returns `true` on clean verification and `false` on error.
+    pub fn decode_or_default_into(&mut self, bytes: &[u8]) -> bool {
+        if self.decode_into(bytes).is_ok() {
+            true
+        } else {
+            self.overrides.clear();
+            false
+        }
     }
 
     /// Decodes a `CRNSVC01` blob or returns an empty default overlay on corruption.
     ///
     /// Returns `(overlay, true)` on clean verification and `(Self::default(), false)` on error.
     pub fn decode_or_default(bytes: &[u8]) -> (Self, bool) {
-        match Self::decode(bytes) {
-            Ok(overlay) => (overlay, true),
-            Err(_) => (Self::default(), false),
-        }
+        let mut out = Self::default();
+        let ok = out.decode_or_default_into(bytes);
+        (out, ok)
     }
 }
 
@@ -910,6 +1062,7 @@ impl ServiceSupervisor {
 
         for spec in ordered {
             let mut deps = [None; MAX_DEPS_PER_SERVICE];
+            let mut hard_dep_mask = 0u64;
             for (idx, edge) in spec.dependencies.iter().enumerate() {
                 let target_slot = if usize::from(edge.target.0) < id_lut.len() {
                     let s = id_lut[usize::from(edge.target.0)];
@@ -929,6 +1082,9 @@ impl ServiceSupervisor {
                         })?;
                     usize::from(id_index[pos].1)
                 };
+                if edge.kind == DependencyKind::HardRequires {
+                    hard_dep_mask |= 1u64 << target_slot;
+                }
                 deps[idx] = Some(ResolvedDep {
                     slot_idx: target_slot,
                     id: edge.target,
@@ -942,6 +1098,7 @@ impl ServiceSupervisor {
                 restart: spec.restart,
                 deps,
                 dep_len: spec.dependencies.len(),
+                hard_dep_mask,
                 state: ServiceState::Stopped,
                 enabled: spec.enabled,
                 quarantined: false,
@@ -1324,13 +1481,26 @@ impl ServiceSupervisor {
         }
     }
 
+    /// Exports all current per-service policy overrides directly into caller-owned `out` with
+    /// zero steady-state heap allocations once `out.overrides` has capacity.
+    pub fn export_policy_overlay_into(&self, out: &mut SupervisorPolicyOverlay) {
+        out.overrides.clear();
+        if out.overrides.capacity() < self.slots.len() {
+            out.overrides.reserve(self.slots.len());
+        }
+        for &(_, slot_idx) in &self.id_index {
+            out.overrides
+                .push(self.slot_override(&self.slots[usize::from(slot_idx)]));
+        }
+    }
+
     /// Exports all current per-service policy overrides into a [`SupervisorPolicyOverlay`].
     pub fn export_policy_overlay(&self) -> SupervisorPolicyOverlay {
-        let mut overrides = Vec::with_capacity(self.slots.len());
-        for &(_, slot_idx) in &self.id_index {
-            overrides.push(self.slot_override(&self.slots[usize::from(slot_idx)]));
-        }
-        SupervisorPolicyOverlay { overrides }
+        let mut out = SupervisorPolicyOverlay {
+            overrides: Vec::with_capacity(self.slots.len()),
+        };
+        self.export_policy_overlay_into(&mut out);
+        out
     }
 
     /// Zero-allocation steady-state encoder that writes the live `CRNSVC01` policy payload directly
@@ -1364,8 +1534,10 @@ impl ServiceSupervisor {
         overlay: &SupervisorPolicyOverlay,
         now_ms: u64,
     ) -> Result<(), SupervisorError> {
+        let mut resolved_slots = [u8::MAX; MAX_SERVICES];
+        let cache_slots = overlay.overrides.len() <= MAX_SERVICES;
         // Validate every override up front so failed overlays never partially mutate state.
-        for item in &overlay.overrides {
+        for (i, item) in overlay.overrides.iter().enumerate() {
             let idx = self
                 .find_slot(item.service_id)
                 .ok_or(SupervisorError::UnknownService(item.service_id))?;
@@ -1383,21 +1555,29 @@ impl ServiceSupervisor {
                 validate_watchdog(item.service_id, wd)?;
             }
             validate_restart_policy(item.service_id, item.restart)?;
+            if cache_slots {
+                resolved_slots[i] = idx as u8;
+            }
         }
 
-        for item in &overlay.overrides {
-            if let Some(idx) = self.find_slot(item.service_id) {
-                self.slots[idx].enabled = item.enabled;
-                self.slots[idx].watchdog = item.watchdog;
-                self.slots[idx].restart = item.restart;
-                self.slots[idx].quarantined = item.quarantined;
-                if item.quarantined {
-                    self.slots[idx].state = ServiceState::QuarantinedCircuitOpen;
-                    self.slots[idx].state_entered_ms = now_ms;
-                } else if self.slots[idx].state == ServiceState::QuarantinedCircuitOpen {
-                    self.slots[idx].state = ServiceState::Stopped;
-                    self.slots[idx].state_entered_ms = now_ms;
-                }
+        for (i, item) in overlay.overrides.iter().enumerate() {
+            let idx = if cache_slots {
+                usize::from(resolved_slots[i])
+            } else if let Some(found) = self.find_slot(item.service_id) {
+                found
+            } else {
+                continue;
+            };
+            self.slots[idx].enabled = item.enabled;
+            self.slots[idx].watchdog = item.watchdog;
+            self.slots[idx].restart = item.restart;
+            self.slots[idx].quarantined = item.quarantined;
+            if item.quarantined {
+                self.slots[idx].state = ServiceState::QuarantinedCircuitOpen;
+                self.slots[idx].state_entered_ms = now_ms;
+            } else if self.slots[idx].state == ServiceState::QuarantinedCircuitOpen {
+                self.slots[idx].state = ServiceState::Stopped;
+                self.slots[idx].state_entered_ms = now_ms;
             }
         }
         Ok(())
@@ -1581,7 +1761,18 @@ impl ServiceSupervisor {
         emitted: &mut usize,
     ) {
         let len = self.slots.len();
+        let mut ready_mask = 0u64;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.state == ServiceState::Ready {
+                ready_mask |= 1u64 << i;
+            }
+        }
         for idx in 0..len {
+            let hard_mask = self.slots[idx].hard_dep_mask;
+            if self.slots[idx].state == ServiceState::Ready && (ready_mask & hard_mask) == hard_mask
+            {
+                continue;
+            }
             let mut permanent_hard_loss: Option<ServiceId> = None;
             let mut temporary_hard_loss: Option<ServiceId> = None;
             let mut soft_dep_starting = false;
@@ -1628,6 +1819,7 @@ impl ServiceSupervisor {
                     ServiceState::Ready | ServiceState::Starting | ServiceState::Degraded => {
                         self.slots[idx].state = ServiceState::Stopping;
                         self.slots[idx].state_entered_ms = now_ms;
+                        ready_mask &= !(1u64 << idx);
                         push_action(
                             out,
                             emitted,
@@ -1650,6 +1842,7 @@ impl ServiceSupervisor {
                 if self.slots[idx].state == ServiceState::Ready {
                     self.slots[idx].state = ServiceState::Degraded;
                     self.slots[idx].state_entered_ms = now_ms;
+                    ready_mask &= !(1u64 << idx);
                     push_action(
                         out,
                         emitted,
@@ -1669,6 +1862,7 @@ impl ServiceSupervisor {
                     self.slots[idx].state_entered_ms = now_ms;
                     self.slots[idx].ready_since_ms = now_ms;
                     self.slots[idx].last_heartbeat_ms = now_ms;
+                    ready_mask |= 1u64 << idx;
                     push_action(
                         out,
                         emitted,
@@ -1838,43 +2032,6 @@ fn validate_restart_policy(id: ServiceId, restart: RestartPolicy) -> Result<(), 
         return Err(SupervisorError::InvalidRestartPolicy(id));
     }
     Ok(())
-}
-
-struct CodecReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> CodecReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N], SupervisorError> {
-        if self.remaining() < N {
-            return Err(SupervisorError::MalformedCodec("unexpected end of buffer"));
-        }
-        let mut out = [0u8; N];
-        out.copy_from_slice(&self.buf[self.pos..self.pos + N]);
-        self.pos += N;
-        Ok(out)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, SupervisorError> {
-        Ok(self.read_bytes::<1>()?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, SupervisorError> {
-        Ok(u16::from_le_bytes(self.read_bytes::<2>()?))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, SupervisorError> {
-        Ok(u64::from_le_bytes(self.read_bytes::<8>()?))
-    }
 }
 
 /// Builds the canonical 10-service CranOS dependency topology spanning `BootCritical`,

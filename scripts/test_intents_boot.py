@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Verify CranOS typed MIME/verb intent routing, Files native binary/text preview,
-secret-file rejection, and persistent user intent overrides across a cold reboot."""
+secret-file rejection, and persistent user intent overrides across a cold reboot.
+
+The programs come from small images. One image tells its types like a new builder. The others are like the images
+of an older builder, with the desktop entries of their packages or without any."""
 import argparse
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +49,43 @@ def post_json(port: int, path: str, payload: dict) -> tuple[int, dict]:
         return err.code, json.loads(err.read().decode("utf-8"))
 
 
+def make_images(tmp: Path) -> Path:
+    """Return a disk with the images. No name of a program or an image tells what the program opens."""
+    folder = tmp / "disk/cranos"
+    folder.mkdir(parents=True)
+    script = '#!/bin/bash\nset -euo pipefail\nif [[ -n ${CRANOS_OPEN_FILE:-} ]]; then\n    exec %s "$CRANOS_OPEN_FILE"\nfi\nexec %s\n'
+    entry = "[Desktop Entry]\nType=Application\nName=Any\nExec=%s\nMimeType=%s\n"
+    images = {
+        "told": {"cran-open-v1": "1\n", "apps/one.sh": script % ("one", "one"),
+                 "apps/one.open": "x-scheme-handler/https\ntext/html\n"},
+        "older": {"apps/two.sh": script % ("/usr/bin/player --quiet", "/usr/bin/player --quiet"),
+                  "usr/share/applications/a.desktop": entry % ("other %U", "image/png;"),
+                  "usr/share/applications/b.desktop": entry % ("player --quiet %U", "audio/mpeg;video/mp4;"),
+                  "usr/share/applications/c.desktop": "no entry\n"},
+        "bare": {"apps/audacious.sh": script % ("audacious", "audacious")},
+    }
+    for name, files in images.items():
+        for path, text in files.items():
+            place = tmp / name / path
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_text(text, encoding="utf-8")
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", tmp / name, folder / f"{name}.img", "8M"], check=True)
+    disk = tmp / "disk.img"
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", tmp / "disk", disk, "64M"], check=True)
+    return disk
+
+
+def wait_for_types(port: int, path: str, target: str) -> dict:
+    """The look at the disks goes on after the start. Return the answer with this default."""
+    end = time.monotonic() + 60
+    while True:
+        code, answer = get_json(port, f"/intents?path={urllib.parse.quote(path, safe='')}")
+        if code == 200 and answer.get("default") == target:
+            return answer
+        assert time.monotonic() < end, (code, answer)
+        time.sleep(1)
+
+
 def exercise_boot1(port: int) -> None:
     client = CranosClient("127.0.0.1", port)
 
@@ -57,7 +99,7 @@ def exercise_boot1(port: int) -> None:
     assert res_rs["is_user_override"] is False, res_rs
     cand_targets = [c["target"] for c in res_rs["candidates"]]
     assert "native:editor" in cand_targets, cand_targets
-    assert "container:venus/chrome+venus" in cand_targets, cand_targets
+    assert "container:told/one+venus" in cand_targets, cand_targets
     assert not any("vrbs" in t for t in cand_targets), cand_targets
 
     q_png = urllib.parse.quote("/esp0/EFI/cranos/SAMPLE.PNG", safe="")
@@ -65,11 +107,12 @@ def exercise_boot1(port: int) -> None:
     assert code == 200 and res_png["media"] == "image/png", (code, res_png)
     assert res_png["default"] == "native:files", res_png
 
-    q_mp3 = urllib.parse.quote("/esp0/EFI/cranos/TRACK.MP3", safe="")
-    code, res_mp3 = get_json(port, f"/intents?path={q_mp3}")
-    assert code == 200 and res_mp3["media"] == "audio/mpeg", (code, res_mp3)
-    assert res_mp3["verb"] == "play", res_mp3
-    assert res_mp3["default"] == "container:music/audacious", res_mp3
+    # The older image names the type in one of its desktop entries. The name of the program without data tells
+    # nothing, so this program comes last.
+    res_mp3 = wait_for_types(port, "/esp0/EFI/cranos/TRACK.MP3", "container:older/two")
+    assert res_mp3["media"] == "audio/mpeg" and res_mp3["verb"] == "play", res_mp3
+    mp3_targets = [c["target"] for c in res_mp3["candidates"]]
+    assert mp3_targets.index("container:bare/audacious") > mp3_targets.index("container:older/two"), mp3_targets
 
     # 2. Dispatch native Files preview for binary PNG + explicit Code Studio override for .rs.
     code, opened_png = post_json(port, "/files/open", {"path": "/esp0/EFI/cranos/SAMPLE.PNG"})
@@ -94,7 +137,7 @@ def exercise_boot1(port: int) -> None:
     code, saved1 = post_json(
         port,
         "/intents/default",
-        {"media": "image/png", "verb": "view", "target": "container:venus/chrome+venus"},
+        {"media": "image/png", "verb": "view", "target": "container:told/one+venus"},
     )
     assert code == 200 and saved1["ok"] is True, (code, saved1)
     code, saved2 = post_json(
@@ -106,7 +149,7 @@ def exercise_boot1(port: int) -> None:
 
     code, res_png_after = get_json(port, f"/intents?path={q_png}")
     assert code == 200 and res_png_after["is_user_override"] is True, res_png_after
-    assert res_png_after["default"] == "container:venus/chrome+venus", res_png_after
+    assert res_png_after["default"] == "container:told/one+venus", res_png_after
 
     # Render Files window to confirm UI draws cleanly with intent strip.
     code, _ = post_json(port, "/desktop", {"action": "open", "app": "files"})
@@ -120,7 +163,7 @@ def exercise_boot2_persisted(port: int) -> None:
     q_png = urllib.parse.quote("/esp0/EFI/cranos/SAMPLE.PNG", safe="")
     code, res_png = get_json(port, f"/intents?path={q_png}")
     assert code == 200 and res_png["is_user_override"] is True, (code, res_png)
-    assert res_png["default"] == "container:venus/chrome+venus", res_png
+    assert res_png["default"] == "container:told/one+venus", res_png
 
     q_rs = urllib.parse.quote("/esp0/EFI/cranos/HELLO.RS", safe="")
     code, res_rs = get_json(port, f"/intents?path={q_rs}")
@@ -149,8 +192,9 @@ def main() -> None:
         tmp = Path(directory)
         cfg_file = tmp / "LINUX.CFG"
         cfg_file.write_text(
-            "venus chrome+web+render=venus Chrome\n"
-            "music audacious Audacious\n"
+            "told one+web+render=venus First\n"
+            "older two Second\n"
+            "bare audacious Third\n"
             "vrbs steam+web+render=venus+nvenc+vrbus+openvr=opencomposite Beat Saber\n",
             encoding="utf-8",
         )
@@ -175,13 +219,14 @@ def main() -> None:
             net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3",
         )
 
+        volumes = [make_images(tmp)]
         b1 = tmp / "b1"
         b1.mkdir()
-        probe(b1, esp, virtual_clock=True, exercise=exercise_boot1)
+        probe(b1, esp, virtual_clock=True, volumes=volumes, exercise=exercise_boot1)
 
         b2 = tmp / "b2"
         b2.mkdir()
-        probe(b2, esp, virtual_clock=True, exercise=exercise_boot2_persisted)
+        probe(b2, esp, virtual_clock=True, volumes=volumes, exercise=exercise_boot2_persisted)
 
 
 if __name__ == "__main__":

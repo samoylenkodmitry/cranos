@@ -3,7 +3,7 @@ use cranos_runtime::intent::{
     resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
-use cranos_runtime::program_types::{Opens, ProgramTypes};
+use cranos_runtime::program_types::{Opens, ProgramTypes, listed_by_entries};
 use cranos_runtime::system_config::SystemConfig;
 
 #[test]
@@ -44,28 +44,28 @@ fn resolves_native_and_linux_container_intents_with_user_overrides() {
     assert_eq!(gguf.verb, IntentVerb::LoadModel);
     assert_eq!(gguf.default, IntentTarget::Native(NativeHandler::ModelsLoader));
 
-    // Audio prefers matching Linux player over generic browser, excludes VR container.
-    let flac = resolve_intent("/ntfs0/track.flac", None, None, &[], &catalog);
+    // The types of the packages decide. A browser shows more than it lists. A VR container opens no file.
+    let programs = [
+        ProgramTypes::new("music", "audacious", Some("audio/flac\n")),
+        ProgramTypes::new("venus", "chrome", Some("x-scheme-handler/https\ntext/html\n")),
+        ProgramTypes::new("vrbs", "steam", Some("audio/flac\n")),
+    ];
+    let open = |path: &str| resolve_intent_for_kind(path, false, None, None, &[], &catalog, &programs);
+    let flac = open("/ntfs0/track.flac");
     assert_eq!(flac.verb, IntentVerb::Play);
-    assert_eq!(
-        flac.default,
-        IntentTarget::Container {
-            key: String::from("music/audacious"),
-        }
-    );
+    assert_eq!(flac.default, container("music/audacious"));
     assert!(
         !flac.candidates.iter().any(|c| matches!(&c.target, IntentTarget::Container { key } if key.contains("vrbs"))),
         "VR-bus containers must not appear as generic file-open targets"
     );
+    assert_eq!(open("/data0/spec.pdf").default, container("venus/chrome+venus"));
 
-    // PDF prefers browser container when installed; falls back to native preview when catalog empty.
-    let pdf = resolve_intent("/data0/spec.pdf", None, None, &[], &catalog);
-    assert_eq!(
-        pdf.default,
-        IntentTarget::Container {
-            key: String::from("venus/chrome+venus"),
-        }
-    );
+    // Without data no name decides. A person can still choose each program.
+    for path in ["/ntfs0/track.flac", "/data0/spec.pdf"] {
+        let unknown = resolve_intent(path, None, None, &[], &catalog);
+        assert_eq!(unknown.default, IntentTarget::Native(NativeHandler::FilesPreview), "{path}");
+        assert_eq!(unknown.candidates.len(), 3, "{path}");
+    }
     let pdf_empty = resolve_intent("/data0/spec.pdf", None, None, &[], &[]);
     assert_eq!(pdf_empty.default, IntentTarget::Native(NativeHandler::FilesPreview));
 
@@ -204,13 +204,14 @@ fn container(key: &str) -> IntentTarget {
 
 #[test]
 fn the_package_of_a_program_decides_what_it_opens() {
-    // No name in this catalog tells what the program does. "webcam" looks like a browser.
+    // No name in this catalog tells what the program does.
     let catalog = parse_catalog(
         b"one alpha Alpha\n\
           two beta Beta\n\
           three webcam Camera\n\
           four gamma+web Gamma\n\
-          five audacious Old Player\n",
+          five audacious Player without data\n\
+          six delta Old Player\n",
     )
     .unwrap();
     let programs = [
@@ -220,6 +221,11 @@ fn the_package_of_a_program_decides_what_it_opens() {
         ProgramTypes::new("two", "beta", Some("audio/x-flac\n  image/png \nBAD\nno-slash\na/b/c\n/x\n")),
         ProgramTypes::new("three", "webcam", None),
         ProgramTypes::new("four", "gamma", Some("x-scheme-handler/https\ntext/html\n")),
+        ProgramTypes {
+            image: "six".into(),
+            program: "delta".into(),
+            opens: Opens::Listed(vec!["audio/x-wav".into()]),
+        },
     ];
     assert_eq!(programs[1].opens, Opens::Types(vec!["audio/x-flac".into(), "image/png".into()]));
     let open = |path: &str| resolve_intent_for_kind(path, false, None, None, &[], &catalog, &programs);
@@ -233,12 +239,16 @@ fn the_package_of_a_program_decides_what_it_opens() {
     }
     assert_eq!(open("table.ods").default, IntentTarget::Native(NativeHandler::FilesPreview));
 
-    // The listed type wins against the name of an old image.
+    // The name of a program without data tells nothing.
     let flac = open("song.flac");
     assert_eq!(flac.default, container("two/beta"));
-    assert!(place(&flac, "five/audacious") < place(&flac, "one/alpha"));
-    // An old image without data keeps its guess.
-    assert_eq!(resolve_intent("song.flac", None, None, &[], &catalog).default, container("five/audacious"));
+    assert!(place(&flac, "one/alpha") < place(&flac, "five/audacious"));
+    assert_eq!(
+        resolve_intent("song.flac", None, None, &[], &catalog).default,
+        IntentTarget::Native(NativeHandler::FilesPreview)
+    );
+    // An older image tells its types with its desktop entries.
+    assert_eq!(open("song.wav").default, container("six/delta"));
 
     // A program that takes no file stays at the end of the list.
     let html = open("page.html");
@@ -274,7 +284,13 @@ fn a_link_goes_only_to_a_program_that_opens_its_scheme() {
 
     let (default, all) = keys(MediaType::WebLink, &[]);
     assert_eq!(default, container("three/gamma"));
+    // Nobody knows what the old program opens. It has the network, so a person can choose it.
     assert_eq!(all, ["container:three/gamma", "native:web", "container:old/chrome"]);
+    let only_old = &catalog[3..4];
+    assert_eq!(
+        resolve_media(MediaType::WebLink, None, &[], only_old, &[]).default,
+        IntentTarget::Native(NativeHandler::WebReader)
+    );
     assert_eq!(keys(MediaType::MailLink, &[]), (container("mail/post"), vec!["container:mail/post".into()]));
 
     // The person chooses the browser. The choice stays after a restart.
@@ -310,4 +326,84 @@ fn a_program_from_kept_memory_has_five_seconds_after_it_runs_again() {
     assert_eq!(open.lost_text("Letters"), text);
     let text = "Reader came back as you left it and cannot open the address. Quit it, then open the address again.";
     assert_eq!(KeptOpen::address().lost_text("Reader"), text);
+}
+
+fn listed(script: &str, entries: &[&str]) -> Option<Vec<String>> {
+    let entries: Vec<String> = entries.iter().map(|text| String::from(*text)).collect();
+    listed_by_entries(script, &entries).map(|opens| match opens {
+        Opens::Listed(types) => types,
+        other => panic!("{other:?}"),
+    })
+}
+
+#[test]
+fn an_older_image_tells_its_types_with_its_desktop_entries() {
+    let entry = |exec: &str, types: &str| {
+        format!("# a comment\n[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\nMimeType={types}\n\n[Desktop Action new]\nExec=other --new\nMimeType=image/png;\n")
+    };
+    // The start script of an older builder.
+    let script = |command: &str| {
+        format!("#!/bin/bash\nset -euo pipefail\n# other is no command here\nif [[ -n ${{CRANOS_OPEN_FILE:-}} && -r $CRANOS_OPEN_FILE ]]; then\n    exec {command} \"$CRANOS_OPEN_FILE\"\nfi\nexec {command}\n")
+    };
+    let writer = entry("suite --writer %U", "application/msword;Text/Plain; ;bad;");
+    let sheets = entry("suite --calc %U", "application/vnd.ms-excel;text/plain;");
+    let player = entry("env HOME=/tmp \"/opt/my player/play\" --fifty%% %f", "audio/flac;");
+    let terminal = entry("term", "inode/directory;");
+    let files = entry("walk %F", "inode/directory;text/x-note;");
+    let all = [&*writer, &*sheets, &*player, &*terminal, &*files];
+
+    // All entries of the same program count. A path in the script does not matter.
+    for command in ["suite --writer", "/usr/bin/suite --writer", "'/usr/bin/suite' \"--writer\""] {
+        assert_eq!(
+            listed(&script(command), &all).unwrap(),
+            ["application/msword", "text/plain", "application/vnd.ms-excel"],
+            "{command}"
+        );
+    }
+    assert_eq!(listed(&script("'/opt/my player/play' --fifty%"), &all).unwrap(), ["audio/flac"]);
+    assert_eq!(listed(&script("env HOME=/tmp '/opt/my player/play' --fifty%"), &all).unwrap(), ["audio/flac"]);
+    let place = entry("show --file=%f", "image/png;");
+    assert_eq!(listed(&script("show --file="), &[&place]).unwrap(), ["image/png"]);
+    // The program in a terminal counts and not the terminal.
+    assert_eq!(listed(&script("term walk"), &all).unwrap(), ["inode/directory", "text/x-note"]);
+    assert_eq!(listed(&script("term -e walk"), &all).unwrap(), ["inode/directory", "text/x-note"]);
+    assert_eq!(listed(&script("term"), &all).unwrap(), ["inode/directory"]);
+
+    // Another command, a word inside a comment, a second section and a broken entry give nothing.
+    assert_eq!(listed(&script("suites --writer"), &all), None);
+    assert_eq!(listed(&script("other"), &["[Desktop Entry]\nName=Other\n", "", "Exec=other\n"]), None);
+    assert_eq!(listed(&script("other --new"), &all), None);
+    assert_eq!(listed(&script("quiet"), &["[Desktop Entry]\nExec=\n", "[Desktop Entry]\nExec=%U\n"]), None);
+    assert_eq!(listed("", &all), None);
+    // A program without types stays a known program.
+    assert_eq!(listed(&script("quiet"), &["[Desktop Entry]\nExec=quiet %f\n"]).unwrap(), [""; 0]);
+}
+
+#[test]
+fn an_older_image_gets_web_links_and_no_mail_links() {
+    let catalog = parse_catalog(b"one reader+web Reader\ntwo offline Offline\n").unwrap();
+    let types = || vec!["x-scheme-handler/https".into(), "x-scheme-handler/mailto".into()];
+    let programs = |opens: fn(Vec<String>) -> Opens| {
+        [("one", "reader"), ("two", "offline")].map(|(image, program)| ProgramTypes {
+            image: image.into(),
+            program: program.into(),
+            opens: opens(types()),
+        })
+    };
+    let targets = |media, programs: &[ProgramTypes]| -> Vec<IntentTarget> {
+        resolve_media(media, None, &[], &catalog, programs).candidates.into_iter().map(|c| c.target).collect()
+    };
+    let web = [container("one/reader"), IntentTarget::Native(NativeHandler::WebReader)];
+    assert_eq!(targets(MediaType::WebLink, &programs(Opens::Listed)), web);
+    assert_eq!(targets(MediaType::WebLink, &programs(Opens::Types)), web);
+    assert_eq!(targets(MediaType::MailLink, &programs(Opens::Listed)), []);
+    assert_eq!(targets(MediaType::MailLink, &programs(Opens::Types)).len(), 2);
+}
+
+#[test]
+fn a_program_of_an_older_image_takes_no_file_while_it_runs() {
+    use cranos_runtime::program_types::cannot_open_while_running;
+    let old = Opens::Listed(vec!["text/plain".into()]);
+    assert!(!old.is_told() && Opens::Nothing.is_told() && Opens::Types(vec![]).is_told());
+    assert_eq!(cannot_open_while_running("Any", Some(&old)), cannot_open_while_running("Any", None));
 }

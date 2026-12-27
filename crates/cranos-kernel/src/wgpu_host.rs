@@ -4,26 +4,27 @@
 //!
 //! Multi-window composition retains each window (and the primary desktop when secondary
 //! windows are active) in its own offscreen `wgpu::Texture` and tracks per-slot dirty
-//! rectangles through [`SurfaceDamageTracker`]:
-//! - When `nvgpu_ui` is attached, opaque damaged sub-rectangles copy directly in GDDR6 VRAM
-//!   via `TURING_DMA_COPY_A` (`copy_texture_to_texture`), translucent layers blend in VRAM via
-//!   `sm_75` `ui_composite_rect` (`composite_texture_over`), and unchanged regions or zero-damage
-//!   frames perform zero redundant renders and zero over-blits.
-//! - When no Turing GPU is attached (QEMU / headless software framebuffer), composition falls
-//!   back cleanly to the CPU shadow path while retaining per-surface redraw and zero-damage skips.
+//! rectangles through [`QuadDamageCompositor`]:
+//! - Every damaged frame composites back-to-front through one ordinary `wgpu::RenderPass`
+//!   issuing hardware-scissored textured-quad draws (`BlendState::REPLACE` for opaque layers,
+//!   `BlendState::PREMULTIPLIED_ALPHA_BLENDING` for translucent layers) with zero CPU
+//!   pixel-blending loops and zero redundant renders or draws for culled/clean regions.
+//! - When no Turing GPU is attached (QEMU / headless software framebuffer), the same
+//!   `wgpu::RenderPass` textured-quad seam executes cleanly into the target shadow buffer
+//!   with bit-exact premultiplied-alpha parity while retaining per-surface redraw and damage skips.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Arc;
 
-use cranos_runtime::compositor::{
-    PixelRect, SWAPCHAIN_SLOTS, SurfaceCompositePlan, SurfaceContentDirty, SurfaceDamageTracker,
-    SurfaceLayerInput,
-};
-use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::wgpu_host_plan_slot_zero_alloc;
+use cranos_runtime::compositor::{PixelRect, SWAPCHAIN_SLOTS, SurfaceContentDirty};
 use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
     wgpu_host_back_slot, wgpu_host_clamp_surface_dims, wgpu_host_union_damage_rects,
     write_wgpu_render_failed_err_into,
+};
+use cranos_runtime::quad_compositor::{
+    QUAD_COMPOSITE_SHADER_LABEL, QUAD_COMPOSITE_UBO_STRIDE, QUAD_COMPOSITE_UNIFORM_BYTES,
+    QUAD_COMPOSITE_WGSL, QuadDamageCompositor, QuadFramePlan, QuadLayerDesc,
 };
 use cranpose::GpuContext;
 use cranpose::window_host::WindowHost;
@@ -41,17 +42,179 @@ use cranpose_ui::{KeyEventType, Modifiers, Point};
 use crate::cranpose_host::WindowRouter;
 use crate::input::KeyCode;
 use crate::nvgpu_ui::PresentStats;
-use crate::wgpu_custom::{DoubleBufferedTarget, composite_texture_over, create_gpu_context};
+use crate::wgpu_custom::{DoubleBufferedTarget, create_gpu_context};
 
 /// Per-host compositing diagnostics for `CranposeWgpuHost`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WgpuCompositeStats {
     pub gpu_composites: u64,
     pub cpu_composites: u64,
+    pub gpu_quad_draws: u64,
+    pub cpu_fallback_blits: u64,
+    pub damage_culled_layers: u64,
     pub layers_composited: u64,
     pub damaged_px: u64,
     pub zero_damage_skips: u64,
     pub last_damage: Option<PixelRect>,
+}
+
+struct QuadCompositorPipelines {
+    bgl: wgpu::BindGroupLayout,
+    opaque_pipeline: wgpu::RenderPipeline,
+    premul_pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    ubo: wgpu::Buffer,
+    ubo_capacity_slots: usize,
+}
+
+impl QuadCompositorPipelines {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = match naga::front::wgsl::parse_str(QUAD_COMPOSITE_WGSL) {
+            Ok(module) => device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(QUAD_COMPOSITE_SHADER_LABEL),
+                source: wgpu::ShaderSource::Naga(alloc::borrow::Cow::Owned(module)),
+            }),
+            Err(_) => device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(QUAD_COMPOSITE_SHADER_LABEL),
+                source: wgpu::ShaderSource::Wgsl(alloc::borrow::Cow::Borrowed(QUAD_COMPOSITE_WGSL)),
+            }),
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cranos_quad_comp_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: core::num::NonZeroU64::new(
+                            QUAD_COMPOSITE_UNIFORM_BYTES as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cranos_quad_comp_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let make_pipe = |label, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("quad_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("quad_fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let opaque_pipeline = make_pipe("cranos_quad_comp_opaque", wgpu::BlendState::REPLACE);
+        let premul_pipeline = make_pipe(
+            "cranos_quad_comp_premul",
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cranos_quad_comp_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let initial_slots = 16usize;
+        let ubo = Self::alloc_ubo(device, initial_slots);
+        Self {
+            bgl,
+            opaque_pipeline,
+            premul_pipeline,
+            sampler,
+            ubo,
+            ubo_capacity_slots: initial_slots,
+        }
+    }
+
+    fn alloc_ubo(device: &wgpu::Device, slots: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cranos_quad_comp_ubo"),
+            size: (slots.max(1) as u64) * u64::from(QUAD_COMPOSITE_UBO_STRIDE),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn ensure_ubo_slots(&mut self, device: &wgpu::Device, needed: usize) -> bool {
+        if needed <= self.ubo_capacity_slots {
+            return false;
+        }
+        let next = needed.next_power_of_two().max(16);
+        self.ubo = Self::alloc_ubo(device, next);
+        self.ubo_capacity_slots = next;
+        true
+    }
+
+    fn create_surface_bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        label: &'static str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.ubo,
+                        offset: 0,
+                        size: core::num::NonZeroU64::new(QUAD_COMPOSITE_UNIFORM_BYTES as u64),
+                    }),
+                },
+            ],
+        })
+    }
 }
 
 struct OffscreenTarget {
@@ -59,6 +222,7 @@ struct OffscreenTarget {
     height: u32,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    quad_bg: Option<wgpu::BindGroup>,
     rendered_once: bool,
     force_redraw: bool,
 }
@@ -97,9 +261,21 @@ impl OffscreenTarget {
             height: h,
             texture,
             view,
+            quad_bg: None,
             rendered_once: false,
             force_redraw: false,
         }
+    }
+
+    fn bind_group<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        quad: &QuadCompositorPipelines,
+        label: &'static str,
+    ) -> &'a wgpu::BindGroup {
+        let view = &self.view;
+        self.quad_bg
+            .get_or_insert_with(|| quad.create_surface_bind_group(device, view, label))
     }
 }
 
@@ -163,26 +339,6 @@ fn format_wgpu_render_err(err: WgpuRendererError) -> String {
     }
 }
 
-fn ensure_encoder<'a>(
-    slot: &'a mut Option<wgpu::CommandEncoder>,
-    device: &wgpu::Device,
-) -> &'a mut wgpu::CommandEncoder {
-    slot.get_or_insert_with(|| {
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("cranos_wgpu_composite"),
-        })
-    })
-}
-
-fn texel_copy_info(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
-    wgpu::TexelCopyTextureInfo {
-        texture,
-        mip_level: 0,
-        origin: wgpu::Origin3d { x, y, z: 0 },
-        aspect: wgpu::TextureAspect::All,
-    }
-}
-
 /// Multi-window Cranpose GPU host backed directly by `AppShell<WgpuRenderer>` and `wgpu::custom`.
 pub struct CranposeWgpuHost {
     shell: AppShell<WgpuRenderer>,
@@ -197,9 +353,10 @@ pub struct CranposeWgpuHost {
     target: DoubleBufferedTarget,
     primary_target: Option<OffscreenTarget>,
     win_targets: Vec<GpuWindowTarget>,
-    damage: SurfaceDamageTracker,
-    layer_inputs: Vec<SurfaceLayerInput>,
-    plan_scratch: SurfaceCompositePlan,
+    quad_pipelines: Option<alloc::boxed::Box<QuadCompositorPipelines>>,
+    damage: QuadDamageCompositor,
+    layer_inputs: Vec<QuadLayerDesc>,
+    plan_scratch: QuadFramePlan,
     stats: WgpuCompositeStats,
     last_gpu_active: bool,
     pending_flip: bool,
@@ -262,11 +419,12 @@ impl CranposeWgpuHost {
             target,
             primary_target: None,
             win_targets: Vec::with_capacity(8),
-            damage: SurfaceDamageTracker::new(w, h),
+            quad_pipelines: None,
+            damage: QuadDamageCompositor::new(w, h),
             layer_inputs: Vec::with_capacity(8),
-            plan_scratch: SurfaceCompositePlan {
-                layers: Vec::with_capacity(8),
-                ..SurfaceCompositePlan::default()
+            plan_scratch: QuadFramePlan {
+                draws: Vec::with_capacity(8),
+                ..QuadFramePlan::default()
             },
             stats: WgpuCompositeStats::default(),
             last_gpu_active: crate::nvgpu_ui::is_ready(),
@@ -372,116 +530,100 @@ impl CranposeWgpuHost {
         }
     }
 
-    fn composite_plan_gpu(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        back_tex: &wgpu::Texture,
-        primary_tex: &wgpu::Texture,
-        win_targets: &[GpuWindowTarget],
-        plan: &SurfaceCompositePlan,
-    ) -> Result<(), String> {
-        if !crate::vram_arbiter::can_submit_ui_gpu() {
+    fn composite_plan_quads(
+        gpu: &GpuContext,
+        gpu_active: bool,
+        quad: &mut QuadCompositorPipelines,
+        back_view: &wgpu::TextureView,
+        primary_target: &mut OffscreenTarget,
+        win_targets: &mut [GpuWindowTarget],
+        plan: &QuadFramePlan,
+    ) -> Result<u64, String> {
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+        if gpu_active && !crate::vram_arbiter::can_submit_ui_gpu() {
             return Err(String::from("wgpu_host: GPU busy with LLM compute"));
         }
-        let mut encoder: Option<wgpu::CommandEncoder> = None;
-
-        if plan.needs_primary {
-            let enc = ensure_encoder(&mut encoder, device);
-            enc.copy_texture_to_texture(
-                texel_copy_info(primary_tex, plan.damage.x, plan.damage.y),
-                texel_copy_info(back_tex, plan.damage.x, plan.damage.y),
-                wgpu::Extent3d {
-                    width: plan.damage.width,
-                    height: plan.damage.height,
-                    depth_or_array_layers: 1,
-                },
+        if plan.draws.is_empty() {
+            return Ok(0);
+        }
+        if quad.ensure_ubo_slots(device, plan.draws.len()) {
+            primary_target.quad_bg = None;
+            for wt in win_targets.iter_mut() {
+                wt.target.quad_bg = None;
+            }
+        }
+        for (idx, draw) in plan.draws.iter().enumerate() {
+            let bytes = draw.uniform.to_le_bytes();
+            queue.write_buffer(
+                &quad.ubo,
+                (idx as u64) * u64::from(QUAD_COMPOSITE_UBO_STRIDE),
+                &bytes,
             );
         }
-
-        for layer in &plan.layers {
-            let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64) else {
-                continue;
-            };
-            let win = &win_targets[idx];
-            if layer.transparent {
-                if let Some(enc) = encoder.take() {
-                    queue.submit([enc.finish()]);
-                }
-                // `composite_texture_over` executes `sm_75` `nvgpu_ui::composite_vram_rect`
-                // directly in GDDR6 VRAM (zero PCIe readback, zero CPU pixel loops); `plan.damage`
-                // was already expanded over intersecting translucent surfaces to prevent double-blending.
-                composite_texture_over(
-                    back_tex,
-                    &win.target.texture,
-                    layer.dst_x,
-                    layer.dst_y,
-                    true,
-                )?;
-            } else {
-                let enc = ensure_encoder(&mut encoder, device);
-                enc.copy_texture_to_texture(
-                    texel_copy_info(&win.target.texture, layer.src_x, layer.src_y),
-                    texel_copy_info(back_tex, layer.clip.x, layer.clip.y),
-                    wgpu::Extent3d {
-                        width: layer.clip.width,
-                        height: layer.clip.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
+        let _ = primary_target.bind_group(device, quad, "cranos_primary_quad_bg");
+        for draw in &plan.draws {
+            if draw.surface_id != 0
+                && let Ok(idx) =
+                    win_targets.binary_search_by_key(&draw.surface_id, |wt| wt.id.0 as u64)
+            {
+                let _ = win_targets[idx]
+                    .target
+                    .bind_group(device, quad, "cranos_window_quad_bg");
             }
         }
 
-        if let Some(enc) = encoder.take() {
-            queue.submit([enc.finish()]);
-        }
-        Ok(())
-    }
-
-    fn composite_plan_cpu(
-        back_tex: &wgpu::Texture,
-        primary_tex: &wgpu::Texture,
-        win_targets: &[GpuWindowTarget],
-        all_layers: &[SurfaceLayerInput],
-        plan: &SurfaceCompositePlan,
-        full_screen: PixelRect,
-    ) -> Result<u64, String> {
-        let full_occluded = !plan.needs_primary && plan.damage == full_screen;
-        if !full_occluded {
-            composite_texture_over(back_tex, primary_tex, 0, 0, false)?;
-            let mut composited = 0u64;
-            for layer in all_layers {
-                let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64)
-                else {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cranos_wgpu_quad_composite"),
+        });
+        let mut drawn = 0u64;
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cranos_wgpu_quad_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: back_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for (idx, draw) in plan.draws.iter().enumerate() {
+                let bg = if draw.surface_id == 0 {
+                    primary_target.quad_bg.as_ref()
+                } else {
+                    win_targets
+                        .binary_search_by_key(&draw.surface_id, |wt| wt.id.0 as u64)
+                        .ok()
+                        .and_then(|i| win_targets[i].target.quad_bg.as_ref())
+                };
+                let Some(bg) = bg else {
                     continue;
                 };
-                let win = &win_targets[idx];
-                composite_texture_over(
-                    back_tex,
-                    &win.target.texture,
-                    layer.dst_x,
-                    layer.dst_y,
-                    layer.transparent,
-                )?;
-                composited += 1;
+                pass.set_pipeline(if draw.transparent {
+                    &quad.premul_pipeline
+                } else {
+                    &quad.opaque_pipeline
+                });
+                pass.set_scissor_rect(
+                    draw.scissor.x,
+                    draw.scissor.y,
+                    draw.scissor.width,
+                    draw.scissor.height,
+                );
+                pass.set_bind_group(0, bg, &[(idx as u32) * QUAD_COMPOSITE_UBO_STRIDE]);
+                pass.draw(0..6, 0..1);
+                drawn += 1;
             }
-            return Ok(composited);
         }
-        let mut composited = 0u64;
-        for layer in &plan.layers {
-            let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64) else {
-                continue;
-            };
-            let win = &win_targets[idx];
-            composite_texture_over(
-                back_tex,
-                &win.target.texture,
-                layer.dst_x,
-                layer.dst_y,
-                layer.transparent,
-            )?;
-            composited += 1;
-        }
-        Ok(composited)
+        queue.submit([enc.finish()]);
+        Ok(drawn)
     }
 
     pub fn render_at_nanos(&mut self, now_nanos: Option<u64>, force: bool) -> Result<bool, String> {
@@ -549,6 +691,7 @@ impl CranposeWgpuHost {
             self.last_gpu_active = gpu_active;
             self.primary_target = None;
             self.win_targets.clear();
+            self.quad_pipelines = None;
             self.damage.mark_full_damage();
         }
 
@@ -680,55 +823,63 @@ impl CranposeWgpuHost {
                     None => {}
                 }
             }
-            self.layer_inputs.push(SurfaceLayerInput {
+            self.layer_inputs.push(QuadLayerDesc {
                 id: win.id.0 as u64,
                 dst_x: win.content_x_px,
                 dst_y: win.content_y_px,
                 width: slot.target.width,
                 height: slot.target.height,
                 transparent: win.transparent,
+                backdrop_margin_px: 0,
                 content_dirty,
             });
         }
 
-        let _ = self.damage.sync_surfaces(&self.layer_inputs);
+        let _ = self.damage.sync_layers(&self.layer_inputs);
         if force {
             self.damage.mark_full_damage();
         }
         let back_slot = self.current_back_slot();
-        if !wgpu_host_plan_slot_zero_alloc(&self.damage, back_slot, true, &mut self.plan_scratch) {
+        if !self
+            .damage
+            .plan_quad_frame_into(back_slot, &mut self.plan_scratch)
+        {
             self.stats.zero_damage_skips += 1;
             crate::gpu_compositor::record_wgpu_zero_damage_skip();
             return Ok(false);
         }
 
-        let (back_tex, _) = self.target.back();
-        let primary_tex = &self.primary_target.as_ref().unwrap().texture;
+        let (_, back_view) = self.target.back();
+        let format = self.format;
+        let gpu = &self.gpu;
+        let quad = self.quad_pipelines.get_or_insert_with(|| {
+            alloc::boxed::Box::new(QuadCompositorPipelines::new(&gpu.device, format))
+        });
+        let primary_target = self.primary_target.as_mut().unwrap();
         let damaged_px = self.plan_scratch.damaged_pixels();
-        let layers_composited = if gpu_active {
-            Self::composite_plan_gpu(
-                &self.gpu.device,
-                &self.gpu.queue,
-                back_tex,
-                primary_tex,
-                &self.win_targets,
-                &self.plan_scratch,
-            )?;
+        let drawn = Self::composite_plan_quads(
+            gpu,
+            gpu_active,
+            quad,
+            back_view,
+            primary_target,
+            &mut self.win_targets,
+            &self.plan_scratch,
+        )?;
+        let layers_composited = self
+            .plan_scratch
+            .total_layers
+            .saturating_sub(self.plan_scratch.culled_layers) as u64;
+        if gpu_active {
             self.stats.gpu_composites += 1;
-            self.plan_scratch.layers.len() as u64
         } else {
-            let count = Self::composite_plan_cpu(
-                back_tex,
-                primary_tex,
-                &self.win_targets,
-                &self.layer_inputs,
-                &self.plan_scratch,
-                PixelRect::new(0, 0, width, height),
-            )?;
             self.stats.cpu_composites += 1;
-            count
-        };
-
+        }
+        self.stats.gpu_quad_draws = self.stats.gpu_quad_draws.saturating_add(drawn);
+        self.stats.damage_culled_layers = self
+            .stats
+            .damage_culled_layers
+            .saturating_add(self.plan_scratch.culled_layers as u64);
         self.stats.layers_composited += layers_composited;
         self.stats.damaged_px = self.stats.damaged_px.saturating_add(damaged_px);
         self.stats.last_damage = Some(self.plan_scratch.damage);

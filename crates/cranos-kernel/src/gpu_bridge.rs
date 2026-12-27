@@ -35,6 +35,10 @@ use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
     GpuServiceActiveHeaderView, GpuServiceActiveMetricsView, write_gpu_service_active_metrics_into,
     write_gpu_service_active_prefix_into, write_gpu_service_fence_tail_into,
 };
+use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
+    gpu_bridge_is_vr_keyframe, gpu_bridge_parked_age_secs, gpu_bridge_resident_idle,
+    gpu_bridge_resolve_vr_eye_dims, gpu_bridge_should_pump_wait, gpu_bridge_wait_deadline_ns,
+};
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
 use cranos_runtime::live_surface_batch::{
     Bar1ConsoleJsonFields, DisplayClientJsonRow, FenceClientJsonRow, GpuTelemetryJsonRow,
@@ -2912,7 +2916,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                         &mut peer.annex_b_params,
                         &mut peer.annex_b_scratch,
                     );
-                    let is_key = info.keyframe || frame.picture_type == 3;
+                    let is_key = gpu_bridge_is_vr_keyframe(info.keyframe, frame.picture_type);
                     if (info.params_changed || is_key) && !peer.annex_b_params.is_empty() {
                         scratch.actions.push(HostVrAction::EyeConfig(
                             codec,
@@ -2923,14 +2927,11 @@ pub fn pump_vr_bus(now_ns: u64) {
                         Some([l, r]) => [pose_from_bus(l), pose_from_bus(r)],
                         None => [cranvr_proto::wire::Pose::IDENTITY; 2],
                     };
-                    let (w, h) = if frame.width > 0 && frame.height > 0 {
-                        (frame.width, frame.height)
-                    } else if let Some([ew, eh]) = peer.attached_eye_size
-                        && ew > 0
-                        && eh > 0
-                    {
-                        (ew.saturating_mul(2), eh)
-                    } else {
+                    let Some((w, h)) = gpu_bridge_resolve_vr_eye_dims(
+                        frame.width,
+                        frame.height,
+                        peer.attached_eye_size,
+                    ) else {
                         scratch.actions.push(HostVrAction::RequestEyeIdr);
                         continue;
                     };
@@ -3473,7 +3474,8 @@ pub fn status_json() -> String {
                 let host_nvenc_frames = svc.host_nvenc.total_completed_frames();
                 let card_open = !svc.card_link.is_closed();
                 let card_lost = svc.card_link.is_lost();
-                let resident_idle = svc.service_vm_alive && !svc.stopping && svc.refcount == 0;
+                let resident_idle =
+                    gpu_bridge_resident_idle(svc.service_vm_alive, svc.stopping, svc.refcount);
                 let now = crate::cpu::now_nanos();
                 if svc.service_vm_alive && !svc.stopping && ready && svc.telemetry.maybe_enqueue(now)
                 {
@@ -3509,7 +3511,7 @@ pub fn status_json() -> String {
                             &mut out,
                             &ParkedCardJsonRow {
                                 program: &card.program,
-                                seconds: now.saturating_sub(card.since_ns) / 1_000_000_000,
+                                seconds: gpu_bridge_parked_age_secs(now, card.since_ns),
                                 blob_bytes: card.blob_bytes,
                             },
                         );
@@ -3864,14 +3866,14 @@ pub fn card_poll_answer(deadline_ns: u64) -> Option<Result<CardAnswer, CardError
 
 fn wait_card_answer(timeout_ms: u64) -> Result<CardAnswer, CardError> {
     let now0 = crate::cpu::now_nanos();
-    let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let deadline = gpu_bridge_wait_deadline_ns(now0, timeout_ms);
     let mut last_pump = now0;
     loop {
         if let Some(ans) = card_poll_answer(deadline) {
             return ans;
         }
         let now = crate::cpu::now_nanos();
-        if now.saturating_sub(last_pump) >= 4_000_000 {
+        if gpu_bridge_should_pump_wait(now, last_pump, 4_000_000) {
             crate::fb::pump_live_without_net();
             crate::input::poll_serial();
             last_pump = now;
@@ -4088,7 +4090,7 @@ pub fn recent_service_serial_lines() -> Vec<String> {
 pub fn card_leave(timeout_ms: u64) -> cranos_runtime::model_arena_reclaim::CardLeavePoll {
     card_leave_start();
     let now0 = crate::cpu::now_nanos();
-    let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let deadline = gpu_bridge_wait_deadline_ns(now0, timeout_ms);
     let mut last_pump = now0;
     loop {
         let outcome = card_leave_poll(deadline);
@@ -4096,7 +4098,7 @@ pub fn card_leave(timeout_ms: u64) -> cranos_runtime::model_arena_reclaim::CardL
             return outcome;
         }
         let now = crate::cpu::now_nanos();
-        if now.saturating_sub(last_pump) >= 4_000_000 {
+        if gpu_bridge_should_pump_wait(now, last_pump, 4_000_000) {
             crate::fb::pump_live_without_net();
             crate::input::poll_serial();
             last_pump = now;

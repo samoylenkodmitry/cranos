@@ -106,6 +106,7 @@ pub mod kernel_audio_acpi_native_hotpath;
 pub mod kernel_core_loop_hotpath;
 pub mod kernel_desktop_reg_wififw_hotpath;
 pub mod kernel_driver_build_intents_hotpath;
+pub mod kernel_gpubridge_shell_files_drv_bld_hotpath;
 pub mod kernel_hda_i2c_pci_boot_hotpath;
 pub mod kernel_gpu_vulkan_livewin_hotpath;
 pub mod kernel_io_drivers_hotpath;

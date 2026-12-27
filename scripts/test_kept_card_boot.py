@@ -416,7 +416,8 @@ def switch_off(session):
 def restart(session):
     d = session.desktop
     waiting = session.kept()
-    assert "cube1" in waiting and "gears" in waiting, waiting
+    # "zygote" has a shared container.
+    assert {"cube1", "gears", "zygote"} <= set(waiting), waiting
     wait_for("a prepared program", session.prepared, 240)
     # The end of the session starts no prepared program.
     ready, woken = [name for name in session.prepared() if name not in waiting], session.text().count("[kept-card] wake")
@@ -428,9 +429,9 @@ def restart(session):
     d.press(tag="restart:confirm")
     wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 90)
     assert session.told("cube1") + session.told("gears") == told
-    for name in ("cube1", "gears"):
-        assert f"wake 'cards/{name}+" in session.text(), session.text()[-3000:]
     wakes = session.text().split("[kept-card] wake")[woken + 1:]
+    for name in waiting:
+        assert sum(wake.startswith(f" 'cards/{name}+") for wake in wakes) == 1, (name, wakes)
     assert ready and not [wake for wake in wakes if any(wake.startswith(f" 'cards/{name}+") for name in ready)], wakes
     print("PASS a restart wakes the waiting programs and asks them to close", flush=True)
 

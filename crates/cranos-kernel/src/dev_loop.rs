@@ -146,6 +146,7 @@ struct DevLoopState {
     pending_test: Option<(u64, [u8; 32])>,
     pending_driver_trial: Option<PendingDriverTrialLink>,
     verified_trial_receipts: Vec<(TrialIdentityKey, u64)>,
+    verified_worker_test_receipts: Vec<([u8; 32], u64)>,
     verified_kernel_guest_receipts: Vec<([u8; 32], u64)>,
     last_build_id: Option<u64>,
     last_test_id: Option<u64>,
@@ -164,6 +165,7 @@ impl DevLoopState {
             pending_test: None,
             pending_driver_trial: None,
             verified_trial_receipts: Vec::new(),
+            verified_worker_test_receipts: Vec::new(),
             verified_kernel_guest_receipts: Vec::new(),
             last_build_id: None,
             last_test_id: None,
@@ -619,6 +621,15 @@ pub fn poll() -> bool {
                 rep.artifact_sha256,
                 rid,
             );
+        } else if rep.kind == "worker"
+            && rep.ok
+            && let Some(rid) = rep.receipt_id
+        {
+            upsert_bounded_receipt(
+                &mut st.verified_worker_test_receipts,
+                rep.artifact_sha256,
+                rid,
+            );
         }
         upsert_bounded_job(&mut st.tests, rep.test_id, rep);
     }
@@ -940,7 +951,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
 pub(crate) fn authorize_llm_driver_action(action: &str, name: Option<&str>) -> Result<(), String> {
     let subject = name.unwrap_or("driver");
     match action {
-        "trial" => check_policy_or_record_denial(
+        "trial" | "fault" => check_policy_or_record_denial(
             DevCaller::Llm,
             DevOp::DriverTrial,
             false,
@@ -988,6 +999,17 @@ pub(crate) fn authorize_llm_driver_action(action: &str, name: Option<&str>) -> R
         .map_err(|(_, e)| e),
         _ => Ok(()),
     }
+}
+
+pub(crate) fn exec_llm_driver_tool(action: &str, json_payload: &str) -> Result<String, String> {
+    let obj = parse_dev_op_object(json_payload).map_err(|(_, e)| e)?;
+    let res = match action {
+        "trial" => handle_driver_trial(DevCaller::Llm, &obj),
+        "install" => handle_driver_install(DevCaller::Llm, &obj),
+        "rollback" => handle_driver_rollback(DevCaller::Llm, &obj),
+        _ => Err((400, String::from("unsupported LLM driver tool action"))),
+    };
+    res.map_err(|(_, e)| e)
 }
 
 pub(crate) fn authorize_llm_boot_slot_action(action: &str) -> Result<(), String> {
@@ -2048,6 +2070,36 @@ fn handle_driver_trial(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String
     Ok(resp)
 }
 
+fn fail_driver_install_with_receipt(
+    caller: DevCaller,
+    name: &str,
+    src_sha: Option<[u8; 32]>,
+    elf_sha: Option<[u8; 32]>,
+    parent_receipt_id: Option<u64>,
+    err: String,
+) -> Result<String, (u16, String)> {
+    match commit_new_receipt(NewReceipt {
+        timestamp_ns: cpu::now_nanos(),
+        op: DevOp::DriverInstall,
+        caller,
+        ok: false,
+        policy_denied: false,
+        subject: name,
+        input_sha256: src_sha,
+        artifact_sha256: elf_sha,
+        parent_receipt_id,
+        detail: &err,
+    }) {
+        Ok(_) => Err((422, err)),
+        Err((503, pe)) => Err((503, pe)),
+        Err((_, pe)) => {
+            let mut msg = String::new();
+            write_dev_err_receipt_unpersisted_into(&mut msg, &err, &pe);
+            Err((422, msg))
+        }
+    }
+}
+
 fn handle_driver_install(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let flush_res = flush_pending_driver_trial(true);
     let name_cow = opt_str(obj, "name")?.ok_or_else(|| {
@@ -2060,6 +2112,9 @@ fn handle_driver_install(caller: DevCaller, obj: &JsonObject<'_>) -> Result<Stri
     let rev_check = opt_u64_id(obj, "revision")?;
     let src_check = opt_hash32(obj, "source_sha256")?;
     let elf_check = opt_hash32(obj, "elf_sha256")?;
+    let trial_receipt_check = opt_u64_id(obj, "trial_receipt_id")?;
+    let test_receipt_check = opt_u64_id(obj, "test_receipt_id")?;
+    let require_test_run = opt_bool(obj, "require_test_run")?.unwrap_or(false);
 
     // Query kernel-authoritative pending trial state so the caller cannot lie about PCI device
     // class or forge a passing trial receipt.
@@ -2073,20 +2128,73 @@ fn handle_driver_install(caller: DevCaller, obj: &JsonObject<'_>) -> Result<Stri
     flush_res?;
 
     // Tie the install receipt strictly to the exact durable passing trial identity (including
-    // revision and digests) rather than scanning older revisions by digest alone.
+    // revision and digests) rather than scanning older revisions by digest alone, and reject any
+    // forged `trial_receipt_id` or missing/forged `test.run` receipt fail-closed.
     let (parent_receipt_id, verified_key) = if let Some((pending_rev, sha, src, _)) = pending_info {
-        let Some(trial_rec_id) = find_trial_receipt(
-            &DEV_STATE.lock().verified_trial_receipts,
-            name,
-            pending_rev,
-            sha,
-            src,
-        ) else {
-            return Err((
-                422,
-                format_no_passing_driver_trial_receipt_err(name, pending_rev),
-            ));
+        let trial_rec_id = {
+            let st = DEV_STATE.lock();
+            find_trial_receipt(&st.verified_trial_receipts, name, pending_rev, sha, src)
         };
+        let Some(trial_rec_id) = trial_rec_id else {
+            return fail_driver_install_with_receipt(
+                caller,
+                name,
+                src_sha,
+                elf_sha,
+                None,
+                format_no_passing_driver_trial_receipt_err(name, pending_rev),
+            );
+        };
+        if let Some(want_trial_id) = trial_receipt_check
+            && want_trial_id != trial_rec_id
+        {
+            return fail_driver_install_with_receipt(
+                caller,
+                name,
+                src_sha,
+                elf_sha,
+                Some(trial_rec_id),
+                String::from(
+                    "declared trial_receipt_id does not match verified kernel driver.trial receipt",
+                ),
+            );
+        }
+        if require_test_run || test_receipt_check.is_some() {
+            let test_ok = {
+                let st = DEV_STATE.lock();
+                match test_receipt_check {
+                    Some(want_tid) => {
+                        st.ledger.passing_test_receipt(want_tid, sha)
+                            || st
+                                .verified_worker_test_receipts
+                                .iter()
+                                .any(|(h, rid)| *h == sha && *rid == want_tid)
+                    }
+                    None => {
+                        st.ledger.latest_passing_test(sha).is_some()
+                            || st
+                                .verified_worker_test_receipts
+                                .iter()
+                                .any(|(h, _)| *h == sha)
+                    }
+                }
+            };
+            if !test_ok {
+                let reason = if test_receipt_check.is_some() {
+                    "declared test_receipt_id does not match a passing kernel test.run receipt for this driver ELF"
+                } else {
+                    "driver.install requires a passing kernel test.run receipt for this driver ELF"
+                };
+                return fail_driver_install_with_receipt(
+                    caller,
+                    name,
+                    src_sha,
+                    elf_sha,
+                    Some(trial_rec_id),
+                    String::from(reason),
+                );
+            }
+        }
         (Some(trial_rec_id), Some((pending_rev, sha, src)))
     } else {
         (None, None)
@@ -2123,26 +2231,9 @@ fn handle_driver_install(caller: DevCaller, obj: &JsonObject<'_>) -> Result<Stri
                 }
             }
         }
-        Err(err) => match commit_new_receipt(NewReceipt {
-            timestamp_ns: cpu::now_nanos(),
-            op: DevOp::DriverInstall,
-            caller,
-            ok: false,
-            policy_denied: false,
-            subject: name,
-            input_sha256: src_sha,
-            artifact_sha256: elf_sha,
-            parent_receipt_id,
-            detail: &err,
-        }) {
-            Ok(_) => Err((422, err)),
-            Err((503, pe)) => Err((503, pe)),
-            Err((_, pe)) => {
-                let mut msg = String::new();
-                write_dev_err_receipt_unpersisted_into(&mut msg, &err, &pe);
-                Err((422, msg))
-            }
-        },
+        Err(err) => {
+            fail_driver_install_with_receipt(caller, name, src_sha, elf_sha, parent_receipt_id, err)
+        }
     }
 }
 
@@ -2396,13 +2487,15 @@ async fn handle_rollback_kernel_later(caller: DevCaller) -> Result<String, (u16,
         None,
     )?;
     let res = boot_slots::clear_slot_b_later().await;
-    finish_rollback_receipt(caller, "kernel", "kernel:recovery", res)
+    finish_rollback_receipt(caller, "kernel", "kernel:recovery", None, None, res)
 }
 
 fn finish_rollback_receipt(
     caller: DevCaller,
     target: &str,
     subject: &str,
+    from_sha: Option<[u8; 32]>,
+    to_sha: Option<[u8; 32]>,
     res: Result<String, String>,
 ) -> Result<String, (u16, String)> {
     match res {
@@ -2416,8 +2509,8 @@ fn finish_rollback_receipt(
                 ok: true,
                 policy_denied: false,
                 subject,
-                input_sha256: None,
-                artifact_sha256: None,
+                input_sha256: from_sha,
+                artifact_sha256: to_sha,
                 parent_receipt_id: None,
                 detail: &detail,
             }) {
@@ -2436,7 +2529,7 @@ fn finish_rollback_receipt(
             ok: false,
             policy_denied: false,
             subject,
-            input_sha256: None,
+            input_sha256: from_sha,
             artifact_sha256: None,
             parent_receipt_id: None,
             detail: &err,
@@ -2452,36 +2545,54 @@ fn finish_rollback_receipt(
     }
 }
 
+fn handle_driver_rollback(
+    caller: DevCaller,
+    obj: &JsonObject<'_>,
+) -> Result<String, (u16, String)> {
+    let driver_name = opt_str(obj, "name")?.ok_or_else(|| {
+        (
+            400,
+            String::from("driver rollback requires string field 'name'"),
+        )
+    })?;
+    let subject = driver_name.as_ref();
+    let from_sha = driver_host::installed_driver_sha256(subject);
+    check_policy_or_record_denial(caller, DevOp::Rollback, false, subject, from_sha, None)?;
+    let res = driver_host::rollback_by_name(subject);
+    let to_sha = if res.is_ok() {
+        driver_host::installed_driver_sha256(subject)
+    } else {
+        None
+    };
+    finish_rollback_receipt(caller, "driver", subject, from_sha, to_sha, res)
+}
+
 fn handle_rollback(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let target_cow = opt_str(obj, "target")?;
     let target = target_cow.as_deref().unwrap_or("driver");
-    let driver_name = match target {
-        "driver" => Some(opt_str(obj, "name")?.ok_or_else(|| {
-            (
-                400,
-                String::from("driver rollback requires string field 'name'"),
-            )
-        })?),
-        "kernel" => None,
-        other => {
-            return Err((
-                400,
-                join3(
-                    "unsupported rollback target '",
-                    other,
-                    "' (expected 'driver' or 'kernel')",
-                ),
-            ));
+    match target {
+        "driver" => handle_driver_rollback(caller, obj),
+        "kernel" => {
+            check_policy_or_record_denial(
+                caller,
+                DevOp::Rollback,
+                false,
+                "kernel:recovery",
+                None,
+                None,
+            )?;
+            let res = boot_slots::clear_slot_b();
+            finish_rollback_receipt(caller, "kernel", "kernel:recovery", None, None, res)
         }
-    };
-    let subject = driver_name.as_deref().unwrap_or("kernel:recovery");
-    check_policy_or_record_denial(caller, DevOp::Rollback, false, subject, None, None)?;
-    let res = match target {
-        "driver" => driver_host::rollback_by_name(subject),
-        "kernel" => boot_slots::clear_slot_b(),
-        _ => unreachable!(),
-    };
-    finish_rollback_receipt(caller, target, subject, res)
+        other => Err((
+            400,
+            join3(
+                "unsupported rollback target '",
+                other,
+                "' (expected 'driver' or 'kernel')",
+            ),
+        )),
+    }
 }
 
 fn inject_receipt_id_owned(mut resp: String, receipt_id: u64) -> String {

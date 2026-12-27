@@ -901,6 +901,26 @@ pub struct NewReceipt<'a> {
     pub detail: &'a str,
 }
 
+/// Parameters for [`DevLedger::verify_install_provenance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallProvenanceQuery<'a> {
+    pub name: &'a str,
+    pub elf_sha256: [u8; 32],
+    pub source_sha256: Option<[u8; 32]>,
+    pub require_test_run: bool,
+    pub expected_trial_receipt_id: Option<u64>,
+    pub expected_test_receipt_id: Option<u64>,
+}
+
+/// Cryptographically verified receipt IDs authorizing a driver installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallProvenance {
+    pub trial_receipt_id: u64,
+    pub test_receipt_id: Option<u64>,
+    pub build_receipt_id: Option<u64>,
+    pub source_patch_receipt_id: Option<u64>,
+}
+
 fn sanitize_bounded_utf8_into(raw: &str, max_bytes: usize, out: &mut String) {
     out.clear();
     if raw.len() <= max_bytes && raw.bytes().all(|b| (0x20..0x7F).contains(&b)) {
@@ -1201,6 +1221,14 @@ impl DevLedger {
         Ok(())
     }
 
+    /// Looks up a retained receipt by its strictly consecutive ID in O(log n) time.
+    pub fn receipt_by_id(&self, id: u64) -> Option<&DevReceipt> {
+        self.receipts
+            .binary_search_by_key(&id, |r| r.id)
+            .ok()
+            .map(|idx| &self.receipts[idx])
+    }
+
     /// Returns the latest passing kernel-issued `driver.trial` receipt ID matching
     /// `(name, elf_sha256, source_sha256)`.
     pub fn latest_passing_driver_trial(
@@ -1235,6 +1263,115 @@ impl DevLedger {
                     && r.artifact_sha256 == Some(artifact_sha256)
             })
             .map(|r| r.id)
+    }
+
+    /// Returns `true` only when `id` is a retained, kernel-issued passing `test.run` receipt
+    /// bound to `artifact_sha256`.
+    pub fn passing_test_receipt(&self, id: u64, artifact_sha256: [u8; 32]) -> bool {
+        self.receipt_by_id(id).is_some_and(|r| {
+            r.op == DevOp::TestRun
+                && r.ok
+                && !r.policy_denied
+                && r.artifact_sha256 == Some(artifact_sha256)
+        })
+    }
+
+    /// Verifies complete cryptographic install provenance for a driver candidate against the
+    /// retained kernel receipt chain (`CRNDEV01`), failing closed on forged, missing, failed,
+    /// wrong-subject, or mismatched-digest trial, build, source-patch, or test receipts.
+    pub fn verify_install_provenance(
+        &self,
+        query: &InstallProvenanceQuery<'_>,
+    ) -> Result<InstallProvenance, &'static str> {
+        self.verify_chain()
+            .map_err(|_| "dev receipt chain integrity verification failed")?;
+        let trial = match query.expected_trial_receipt_id {
+            Some(want_id) => {
+                let rec = self
+                    .receipt_by_id(want_id)
+                    .ok_or("declared trial_receipt_id does not exist in kernel receipt ledger")?;
+                if rec.op != DevOp::DriverTrial || !rec.ok || rec.policy_denied {
+                    return Err("declared trial_receipt_id is not a passing driver.trial receipt");
+                }
+                if rec.subject != query.name
+                    || rec.artifact_sha256 != Some(query.elf_sha256)
+                    || rec.input_sha256 != query.source_sha256
+                {
+                    return Err(
+                        "declared trial_receipt_id does not match driver name, source, or ELF digest",
+                    );
+                }
+                rec
+            }
+            None => {
+                let id = self
+                    .latest_passing_driver_trial(query.name, query.elf_sha256, query.source_sha256)
+                    .ok_or("missing passing kernel driver.trial receipt for driver identity")?;
+                self.receipt_by_id(id)
+                    .ok_or("missing passing kernel driver.trial receipt for driver identity")?
+            }
+        };
+
+        let (build_receipt_id, source_patch_receipt_id) = match query.source_sha256 {
+            Some(src_sha) => {
+                let build_id = trial.parent_receipt_id.ok_or(
+                    "driver.trial receipt with source_sha256 is missing build parent_receipt_id",
+                )?;
+                let build_rec = self
+                    .receipt_by_id(build_id)
+                    .ok_or("parent build.submit receipt missing from ledger")?;
+                if build_rec.op != DevOp::BuildSubmit
+                    || !build_rec.ok
+                    || build_rec.policy_denied
+                    || build_rec.input_sha256 != Some(src_sha)
+                    || build_rec.artifact_sha256 != Some(query.elf_sha256)
+                {
+                    return Err(
+                        "parent build.submit receipt does not match source_sha256 and elf_sha256",
+                    );
+                }
+                let patch_id = build_rec
+                    .parent_receipt_id
+                    .ok_or("build.submit receipt is missing source.patch parent_receipt_id")?;
+                let patch_rec = self
+                    .receipt_by_id(patch_id)
+                    .ok_or("parent source.patch receipt missing from ledger")?;
+                if patch_rec.op != DevOp::SourcePatch
+                    || !patch_rec.ok
+                    || patch_rec.policy_denied
+                    || patch_rec.artifact_sha256 != Some(src_sha)
+                {
+                    return Err("parent source.patch receipt does not match source_sha256");
+                }
+                (Some(build_id), Some(patch_id))
+            }
+            None => (None, None),
+        };
+
+        let test_receipt_id = match query.expected_test_receipt_id {
+            Some(want_tid) => {
+                if !self.passing_test_receipt(want_tid, query.elf_sha256) {
+                    return Err(
+                        "declared test_receipt_id does not match a passing kernel test.run receipt for this driver ELF",
+                    );
+                }
+                Some(want_tid)
+            }
+            None if query.require_test_run => {
+                let tid = self.latest_passing_test(query.elf_sha256).ok_or(
+                    "driver.install requires a passing kernel test.run receipt for this driver ELF",
+                )?;
+                Some(tid)
+            }
+            None => self.latest_passing_test(query.elf_sha256),
+        };
+
+        Ok(InstallProvenance {
+            trial_receipt_id: trial.id,
+            test_receipt_id,
+            build_receipt_id,
+            source_patch_receipt_id,
+        })
     }
 
     /// Exact encoded byte length of this ledger as a `CRNDEV01` binary envelope.

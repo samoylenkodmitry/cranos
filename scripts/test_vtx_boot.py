@@ -2242,6 +2242,92 @@ def run_test(
                     flush=True,
                 )
 
+            # 34. Intel VT-x Phase 35: Drained vCPU Pool AP Reaping & Dekker CC6/HLT Handback Sleep,
+            #     Warm Guest Start Wait-Budget Decomposition & Non-Blocking Files-Window Hibernation
+            #     Probe Isolation (CRNVTX35)!
+            p35_code, raw_p35 = client.post_json("/vm/vtx_ap_handback_wait_hiber_probe", {})
+            p35_resp = json.loads(raw_p35)
+            print(
+                f"POST /vm/vtx_ap_handback_wait_hiber_probe -> HTTP {p35_code}: {json.dumps(p35_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p35_code == 200, (p35_code, p35_resp)
+                assert p35_resp["supported"] is True, p35_resp
+                assert p35_resp["ok"] is True, p35_resp
+                assert p35_resp["error"] is None, p35_resp
+                assert p35_resp["arena_bytes_mid"] == 0, p35_resp
+                assert p35_resp["all_4_simultaneous"] is True, p35_resp
+                p35_apics = [
+                    p35_resp["handback_host_apic"],
+                    p35_resp["ovmf_wait_host_apic"],
+                    p35_resp["hiber_host_apic"],
+                    p35_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p35_apics)) == 4, p35_resp
+                assert p35_resp["interactive_vpid"] > 0, p35_resp
+                assert p35_resp["ovmf_vpid"] > 0, p35_resp
+                assert p35_resp["interactive_vpid"] != p35_resp["ovmf_vpid"], p35_resp
+                assert p35_resp["interactive_ok"] is True, p35_resp
+                assert p35_resp["ovmf_ok"] is True, p35_resp
+                assert p35_resp["ovmf_pid"] == 4001, p35_resp
+                assert 0 < p35_resp["interactive_p99_us"] < 8_333, p35_resp
+                assert p35_resp["interactive_budget_violations"] == 0, p35_resp
+                assert p35_resp["reaped_aps_ok"] >= 120, p35_resp
+                assert p35_resp["dekker_wakes_ok"] == p35_resp["reaped_aps_ok"], p35_resp
+                assert p35_resp["pstate_reconciled_aps"] == p35_resp["reaped_aps_ok"], p35_resp
+                assert p35_resp["max_awake_handback_spin_aps"] == 0, p35_resp
+                assert p35_resp["max_post_handback_idle_delta_mw"] <= 1_500, p35_resp
+                assert p35_resp["unreleased_spin_rejects"] >= 80, p35_resp
+                assert p35_resp["dekker_wake_miss_rejects"] >= 80, p35_resp
+                assert p35_resp["stale_pstate_rejects"] >= 80, p35_resp
+                assert p35_resp["idle_power_jump_rejects"] >= 80, p35_resp
+                assert p35_resp["leaked_unreaped_aps"] == 0, p35_resp
+                assert p35_resp["warm_starts_audited_ok"] >= 120, p35_resp
+                assert 0 < p35_resp["max_desktop_core_wait_us"] <= 12_000, p35_resp
+                assert 0 < p35_resp["max_unattributed_guest_wait_us"] <= 220_000, p35_resp
+                assert p35_resp["desktop_wait_budget_rejects"] >= 80, p35_resp
+                assert p35_resp["unattributed_stall_rejects"] >= 80, p35_resp
+                assert p35_resp["forged_negative_wait_rejects"] >= 80, p35_resp
+                assert p35_resp["unaccounted_gap_rejects"] >= 80, p35_resp
+                assert p35_resp["hiber_probes_ok"] >= 120, p35_resp
+                assert p35_resp["hiber_eject_cleanups_ok"] >= 60, p35_resp
+                assert p35_resp["revoked_pending_hiber_probes"] >= 60, p35_resp
+                assert 0 < p35_resp["max_hiber_desktop_stall_us"] <= 5_000, p35_resp
+                assert p35_resp["non_windows_disk_rejects"] >= 160, p35_resp
+                assert p35_resp["sync_desktop_stall_rejects"] >= 160, p35_resp
+                assert p35_resp["leaked_pending_hiber_probes"] == 0, p35_resp
+                assert p35_resp["total_invalid_probes_rejected"] >= 1000, p35_resp
+                assert p35_resp["prefix_json_preserved_ok"] is True, p35_resp
+                assert p35_resp["crnvtx35_receipt_ok"] is True, p35_resp
+                assert p35_resp["crnvtx35_tamper_rejected"] is True, p35_resp
+                assert p35_resp["arena_bytes_after"] == 0, p35_resp
+                print(
+                    f"PASS Intel VT-x Phase 35 AP Handback CC6/Dekker + Warm Wait Decomp + Hiber Probe Isolation (CRNVTX35): "
+                    f"real_linux={p35_resp['real_linux_present']} ovmf={p35_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p35_apics}) p99={p35_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"reap=(ok:{p35_resp['reaped_aps_ok']},spin:0,delta:{p35_resp['max_post_handback_idle_delta_mw']}mW<=1500,leaks:0) "
+                    f"wait=(ok:{p35_resp['warm_starts_audited_ok']},desk:{p35_resp['max_desktop_core_wait_us']}us<=12ms,"
+                    f"unattr:{p35_resp['max_unattributed_guest_wait_us']}us<=220ms) "
+                    f"hiber=(ok:{p35_resp['hiber_probes_ok']},ejects:{p35_resp['hiber_eject_cleanups_ok']},"
+                    f"stall:{p35_resp['max_hiber_desktop_stall_us']}us<=5ms,leaks:0) "
+                    f"rej={p35_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p35_resp['arena_bytes_mid']},after:{p35_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p35_code == 501, (p35_code, p35_resp)
+                assert p35_resp["supported"] is False, p35_resp
+                assert p35_resp["ok"] is False, p35_resp
+                assert isinstance(p35_resp["error"], str) and p35_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p35_resp
+                print(
+                    f"PASS Intel VT-x Phase 35 AP Handback/Wait/Hiber probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p35_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

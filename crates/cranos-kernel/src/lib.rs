@@ -7392,7 +7392,7 @@ fn kernel_main(
         let busy_loading = active_model_load.is_active();
         let busy_session = session.as_ref().is_some_and(LlmSession::is_busy);
         let _ = svm_smp::reap_drained_workers_if_any();
-        power::note_start(live_window::is_starting());
+        power::note_start(live_window::is_starting() || win_agent_host::is_waited_for());
         let pill_changed = power::tick(busy_session || busy_loading);
         // Poll the sensor while a reply waits, but give the desktop its normal idle loop.
         let busy_streaming = session.as_ref().is_some_and(LlmSession::can_step);

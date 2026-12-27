@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
     InlineCopyBuf, VcpuPoolStatsJsonView, with_initial_vcpu_states, write_vcpu_pool_stats_json_into,
 };
+use cranos_runtime::start_record::Clock;
 use cranos_runtime::vcpu_sched::{
     CoreWaits, DEFAULT_COMPUTE_POOL_FLOOR, DEFAULT_SLICE_US, InitialVcpuState, MAX_POOL_APS,
     MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
@@ -42,14 +43,32 @@ pub(crate) struct Turn {
     pub(crate) host_vmcb_pa: u64,
     pub(crate) asid: u32,
     pub(crate) flush: bool,
+    /// The clock that this core has, see [`Turn::sync_clock`].
+    pub(crate) policy_epoch: u64,
 }
 
 impl Turn {
+    /// Takes over a new clock. The pool does it only between two turns, and a busy processor keeps its turn for
+    /// seconds.
+    #[inline]
+    pub(crate) fn sync_clock(&mut self) {
+        crate::power::sync_current_core_policy(&mut self.policy_epoch);
+    }
+
     pub(crate) fn must_leave(&self, ran_ns: u64) -> bool {
         self.worker.is_some_and(|worker| {
             is_worker_draining_fast(worker)
                 || ran_ns >= DEFAULT_SLICE_US * 1000 && needs_worker_now()
         })
+    }
+}
+
+pub(crate) fn wanted_clock() -> Clock {
+    let power = crate::power::snapshot();
+    Clock {
+        mhz: power.pstate_mhz,
+        boost: power.boost_enabled,
+        celsius: power.temp_c.unwrap_or(0),
     }
 }
 
@@ -1054,8 +1073,12 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     Some(guest),
                 ) => {
                     awake_since = count_ticks(&LOOK_TICKS, awake_since);
+                    let mut cycles = None;
                     let outcome = match guest {
                         PooledVm::Linux { shared, vcpus } => {
+                            let start = &(*shared).start;
+                            start.wants(wanted_clock);
+                            cycles = start.cycles(crate::cpu::cycles);
                             let vc = &mut *(&*vcpus)[key.vcpu_id as usize].get();
                             vc.asid = asid;
                             if force_tlb_flush {
@@ -1083,16 +1106,18 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                                 host_vmcb_pa: ap.host_vmcb_pa,
                                 asid,
                                 flush: force_tlb_flush,
+                                policy_epoch: ap.policy_epoch,
                             };
-                            (*guest).run(key.vcpu_id as usize, &mut turn)
+                            let outcome = (*guest).run(key.vcpu_id as usize, &mut turn);
+                            ap.policy_epoch = turn.policy_epoch;
+                            outcome
                         }
                     };
                     let began = awake_since;
                     awake_since = count_ticks(&GUEST_TICKS, began);
                     if let PooledVm::Linux { shared, .. } = guest {
-                        (*shared)
-                            .start
-                            .ran(awake_since.saturating_sub(began).saturating_mul(1000) / tsc_mhz);
+                        let ns = awake_since.saturating_sub(began).saturating_mul(1000) / tsc_mhz;
+                        (*shared).start.ran(ns, crate::cpu::cycles_since(cycles));
                     }
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
                         let w = inner.sched.yield_vcpu(ap_idx, key, outcome);

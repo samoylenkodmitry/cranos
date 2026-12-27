@@ -210,6 +210,9 @@ pub struct StartRecord {
     read_bytes: AtomicU64,
     read_ns: AtomicU64,
     ran_ns: AtomicU64,
+    /// The work of the cores that count their cycles, in cycles and in time.
+    counted: (AtomicU64, AtomicU64),
+    clocks: [AtomicU64; 2],
     parts: [(AtomicU64, AtomicU64); PARTS.len()],
     answers: [(AtomicU64, AtomicU64); STOPS.len()],
     awake: AtomicU64,
@@ -217,6 +220,36 @@ pub struct StartRecord {
     waited_ns: AtomicU64,
     waits: [AtomicU64; WAITS],
     last: LastWait,
+}
+
+/// The clock that CranOS wants from the cores. The heat of the processor limits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub mhz: u32,
+    /// The cores can go above `mhz`.
+    pub boost: bool,
+    pub celsius: u8,
+}
+
+impl Clock {
+    fn pack(self) -> u64 {
+        1 << 63 | u64::from(self.boost) << 40 | u64::from(self.celsius) << 32 | u64::from(self.mhz)
+    }
+
+    fn unpack(value: u64) -> Option<Self> {
+        (value != 0).then_some(Self {
+            mhz: value as u32,
+            boost: value >> 40 & 1 != 0,
+            celsius: (value >> 32) as u8,
+        })
+    }
+
+    fn write_into(self, out: &mut String) {
+        push_u64_dec(out, u64::from(self.mhz));
+        out.push_str(if self.boost { " MHz or more at " } else { " MHz at " });
+        push_u64_dec(out, u64::from(self.celsius));
+        out.push_str(" C");
+    }
 }
 
 #[derive(Default)]
@@ -246,7 +279,7 @@ impl StartRecord {
 
     /// The whole description of a start that reached its first picture.
     pub fn lines(&self) -> impl Iterator<Item = String> {
-        [self.line(), self.stops(), self.waits()].into_iter().flatten()
+        [self.line(), self.stops(), self.waits(), self.clock()].into_iter().flatten()
     }
 
     /// Costs one load after the first time. Returns true at the first time.
@@ -363,13 +396,54 @@ impl StartRecord {
         self.read_ns.fetch_add(ns, Relaxed);
     }
 
-    /// A processor of the guest worked for `ns`. Two processors count twice.
+    /// The count of this core for [`StartRecord::ran`]. Nobody reads it after the first picture.
     #[inline]
-    pub fn ran(&self, ns: u64) {
+    pub fn cycles(&self, count: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        (!self.is_over()).then(count).flatten()
+    }
+
+    /// A processor of the guest worked for `ns`. Two processors count twice. `cycles` is the count of its core
+    /// for the same time, if the core has one.
+    #[inline]
+    pub fn ran(&self, ns: u64, cycles: Option<u64>) {
         if self.is_over() {
             return;
         }
         self.ran_ns.fetch_add(ns, Relaxed);
+        if let Some(cycles) = cycles {
+            self.counted.0.fetch_add(cycles, Relaxed);
+            self.counted.1.fetch_add(ns, Relaxed);
+        }
+    }
+
+    /// The wanted clock now. The record keeps the first one and the last one before the picture.
+    #[inline]
+    pub fn wants(&self, clock: impl FnOnce() -> Clock) {
+        if self.is_over() {
+            return;
+        }
+        let clock = clock().pack();
+        let _ = self.clocks[0].compare_exchange(0, clock, Relaxed, Relaxed);
+        self.clocks[1].store(clock, Relaxed);
+    }
+
+    /// Describes the real clock of the cores next to the wanted one. A core without a count has no line.
+    pub fn clock(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        let (cycles, ns) = (self.counted.0.load(Relaxed), self.counted.1.load(Relaxed));
+        let mhz = (u128::from(cycles) * 1000).checked_div(u128::from(ns))?;
+        let mut line = String::with_capacity(128);
+        line.push_str("the processors worked at ");
+        push_u64_dec(&mut line, mhz as u64);
+        line.push_str(" MHz");
+        let [first, last] = [&self.clocks[0], &self.clocks[1]].map(|clock| Clock::unpack(clock.load(Relaxed)));
+        if let (Some(first), Some(last)) = (first, last) {
+            line.push_str(", CranOS wanted first ");
+            first.write_into(&mut line);
+            line.push_str(" and last ");
+            last.write_into(&mut line);
+        }
+        Some(line)
     }
 
     /// `ns` is the time since the begin of this part. After the first picture this costs one load.

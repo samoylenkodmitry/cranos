@@ -1,4 +1,4 @@
-use cranos_runtime::start_record::{Part, StartRecord, Step, Stop};
+use cranos_runtime::start_record::{Clock, Part, StartRecord, Step, Stop};
 
 const MS: u64 = 1_000_000;
 
@@ -13,7 +13,7 @@ fn a_start_names_its_steps_and_its_waits() {
     start.read(131_072, 3 * MS);
     std::thread::scope(|all| {
         for _ in 0..4 {
-            all.spawn(|| (0..100).for_each(|_| start.ran(MS)));
+            all.spawn(|| (0..100).for_each(|_| start.ran(MS, None)));
         }
     });
     for (part, count, ms) in [(Part::Inside, 300, 1), (Part::Copy, 40, 2), (Part::Wait, 5, 3), (Part::Taken, 2, 1)] {
@@ -32,7 +32,7 @@ fn a_start_names_its_steps_and_its_waits() {
     assert_eq!(start.line().as_deref(), Some(line));
     // The work of the open program is no part of its start.
     start.read(4096, MS);
-    start.ran(MS);
+    start.ran(MS, None);
     start.part(Part::Copy, || panic!("nobody reads the clock for an open program"));
     start.answered(Stop::Io, MS);
     assert!(!start.mark(Step::Picture, || 9000 * MS));
@@ -98,6 +98,39 @@ fn a_wait_goes_on_after_a_short_work() {
     assert!(start.mark(Step::Picture, || 800 * MS));
     let line = "no processor worked for 193 ms: 190 ms in 50 pieces from 50 until device 2, 3 ms from 260 until the timer";
     assert_eq!(start.waits().as_deref(), Some(line));
+}
+
+#[test]
+fn a_start_names_the_clock_of_its_processors() {
+    let start = StartRecord::new(500 * MS);
+    let slow = Clock { mhz: 2200, boost: false, celsius: 85 };
+    let fast = Clock { mhz: 3500, boost: true, celsius: 83 };
+    // One processor works on a slow core for 3 ms. The other one gets the wanted clock after 1 ms.
+    start.wants(|| slow);
+    start.ran(3 * MS, Some(6_600_000));
+    start.ran(MS, Some(2_200_000));
+    start.wants(|| fast);
+    start.ran(2 * MS, Some(7_000_000));
+    // The mean holds only the time with a count.
+    start.ran(100 * MS, None);
+    assert_eq!(start.clock(), None, "the start has no picture yet");
+    assert!(start.mark(Step::Picture, || 900 * MS));
+    let line = "the processors worked at 2633 MHz, CranOS wanted first 2200 MHz at 85 C and last 3500 MHz or more at 83 C";
+    assert_eq!(start.clock().as_deref(), Some(line));
+    start.ran(MS, Some(1));
+    start.wants(|| panic!("the start is over"));
+    start.cycles(|| panic!("the start is over"));
+    assert_eq!(start.clock().as_deref(), Some(line));
+    assert_eq!(start.lines().last().as_deref(), Some(line));
+}
+
+#[test]
+fn a_core_without_a_count_has_no_clock() {
+    let start = StartRecord::new(500 * MS);
+    start.wants(|| Clock { mhz: 0, boost: false, celsius: 0 });
+    start.ran(MS, None);
+    assert!(start.mark(Step::Picture, || 900 * MS));
+    assert_eq!(start.clock(), None);
 }
 
 #[test]

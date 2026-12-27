@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use cranos_runtime::clock_rate::{self, Check, Clock, First, Moment, Rate, Reading};
 use cranos_runtime::session_end::Goal;
@@ -14,6 +15,23 @@ static REBOOTING: AtomicBool = AtomicBool::new(false);
 const IA32_PAT_MSR: u32 = 0x277;
 const IA32_EFER_MSR: u32 = 0xC000_0080;
 const EFER_NXE_BIT: u64 = 1 << 11;
+
+/// The core counts its cycles while it works (APERF). This number is the real clock, also after a change by the
+/// heat of the processor. A virtual machine usually has no such count.
+pub fn cycles() -> Option<u64> {
+    const MSR_APERF: u32 = 0xE8;
+    static HAS_COUNT: OnceLock<bool> = OnceLock::new();
+    HAS_COUNT
+        .get_or_init(|| __cpuid(0).eax >= 6 && __cpuid(6).ecx & 1 != 0)
+        .then(|| crate::idt::safe_rdmsr_local(MSR_APERF))
+        .flatten()
+}
+
+/// The cycles since `before` on the same core.
+pub fn cycles_since(before: Option<u64>) -> Option<u64> {
+    let before = before?;
+    Some(cycles()?.wrapping_sub(before))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuFeatures {

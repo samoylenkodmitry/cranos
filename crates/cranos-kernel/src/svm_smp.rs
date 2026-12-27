@@ -103,8 +103,8 @@ const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const HALT_POLL_START_US: u64 = 4;
 const HALT_POLL_MAX_US: u64 = 30;
-/// The storage service waits in CranOS for this time at each question without a request. It asks 64 times
-/// before it takes a nap, so a program that reads its files one after the other meets no nap.
+/// The storage service waits in CranOS for this time at a question without a request, see
+/// `Service::waits_for_next`.
 const SERVICE_WAIT_US: u64 = 16;
 
 /// Reusable DMA pages (`vmcb`, `hsave`, `host_vmcb`) per secondary vCPU slot.
@@ -3361,6 +3361,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             if let Some(service) = shared.storage_service
                                 && hc == HC_STORAGE_SVC_RECV
                                 && regs.rcx != 0
+                                && service.waits_for_next()
                             {
                                 // The next request often follows at once.
                                 let limit = SERVICE_WAIT_US * (shared.tsc_hz / 1_000_000).max(1);

@@ -16,7 +16,7 @@ use desktop_app::app::music::{MusicOutput, MusicPlayer, Voicing};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
 };
 
 struct RenderTarget;
@@ -46,12 +46,20 @@ fn play(out: &mut [u8], key: u8, frames: usize) -> u64 {
 const LOAD: u8 = 1;
 const SAVE: u8 = 2;
 const PLAYING: u8 = 3;
+const SAVE_AGAIN: u8 = 4;
 static PENDING: AtomicU8 = AtomicU8::new(0);
 static NOTE: AtomicU8 = AtomicU8::new(69);
 static COLOR: AtomicU32 = AtomicU32::new(0);
+/// The pitch changed during a save, so it needs one more.
+static CHANGED: AtomicBool = AtomicBool::new(false);
 fn name(buf: &mut [u8]) {
     buf[..files::KEY].fill(0);
     buf[..5].copy_from_slice(b"pitch");
+}
+fn save(buf: &mut [u8]) -> u64 {
+    name(buf);
+    buf[files::KEY] = NOTE.load(Relaxed);
+    files::WRITE_LATER | 1
 }
 
 #[unsafe(no_mangle)]
@@ -75,6 +83,7 @@ unsafe extern "C" fn _start(
         PENDING.store(LOAD, Relaxed);
         return files::READ;
     }
+    let saved = files::saved(event);
     match PENDING.swap(0, Relaxed) {
         LOAD => {
             if event == service::OK | 1 && matches!(buf[files::KEY], 69 | 81) {
@@ -84,6 +93,7 @@ unsafe extern "C" fn _start(
             return play(buf, NOTE.load(Relaxed), audio::MAX_FRAMES);
         }
         SAVE => {
+            CHANGED.store(event == files::BUSY, Relaxed);
             PENDING.store(PLAYING, Relaxed);
             return play(buf, NOTE.load(Relaxed), 12_000);
         }
@@ -102,11 +112,14 @@ unsafe extern "C" fn _start(
         _ if event >> 48 == surface::BUTTON as u64 && event & 0xffffff == 1 => {
             let key = if NOTE.load(Relaxed) == 69 { 81 } else { 69 };
             NOTE.store(key, Relaxed);
-            name(buf);
-            buf[files::KEY] = key;
             PENDING.store(SAVE, Relaxed);
-            return files::WRITE | 1;
+            return save(buf);
         }
+        _ if saved.is_some() && CHANGED.swap(false, Relaxed) => {
+            PENDING.store(SAVE_AGAIN, Relaxed);
+            return save(buf);
+        }
+        _ if saved.is_some_and(|result| result != service::OK) => COLOR.store(0xff0000ff, Relaxed),
         _ => {}
     }
     let color = COLOR.load(Relaxed).to_le_bytes();

@@ -1,5 +1,5 @@
 //! Two installations of the same probe produce distinct tones. The installation
-//! with storage writes a file after one second and changes pitch on restart.
+//! with storage writes a file after one second and changes pitch on restart. Its tone goes on during the save.
 #![no_main]
 #[path = "../mem.rs"]
 mod mem;
@@ -46,6 +46,9 @@ unsafe extern "C" fn _start(
         PENDING.store(READ, Relaxed);
         return files::READ;
     }
+    if files::saved(event).is_some_and(|result| result != service::OK) {
+        return 0;
+    }
     match PENDING.swap(0, Relaxed) {
         READ => {
             let period = match event {
@@ -62,7 +65,7 @@ unsafe extern "C" fn _start(
                     name(buf);
                     buf[files::KEY] = 40;
                     PENDING.store(WRITE, Relaxed);
-                    return files::WRITE | 1;
+                    return files::WRITE_LATER | 1;
                 }
             } else if event != audio::BUSY {
                 return 0;

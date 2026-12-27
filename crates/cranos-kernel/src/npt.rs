@@ -13,7 +13,6 @@
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -23,6 +22,14 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::kernel_core_npt_fat32_hotpath::InlineKeySet;
+use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
+    bitmap_word_mask, fmt_npt_cow_frame_align_err, fmt_npt_cow_ram_align_err,
+    fmt_npt_diff_pages_limit_err, fmt_npt_guest_ram_align_err, fmt_npt_invalid_dynamic_range_err,
+    fmt_npt_invalid_page_alloc_err, fmt_npt_live_pages_limit_err, fmt_npt_range_overlaps_ram_err,
+    fmt_npt_snapshot_chunk_oob_err, fmt_npt_snapshot_frame_align_err, fmt_npt_span_too_many_err,
+    fmt_npt_sparse_frame_align_err, fmt_npt_sparse_ram_align_err, fmt_npt_unexpected_1g_leaf_err,
+    fmt_npt_untracked_table_page_err,
+};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 use cranos_runtime::page_change;
 use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
@@ -64,7 +71,7 @@ fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
     if !pa.is_multiple_of(PAGE_4K) || (pa & !NPT_ADDR_MASK) != 0 {
         // Reconstruct Box so allocation is freed before returning error.
         let _ = unsafe { Box::from_raw(ptr) };
-        return Err(format!("NPT page allocation {pa:#x} is not a valid 4 KiB physical frame"));
+        return Err(fmt_npt_invalid_page_alloc_err(pa));
     }
     Ok(unsafe { Box::from_raw(ptr) })
 }
@@ -123,6 +130,43 @@ impl DemandRamBitmap {
         }
     }
 
+    /// Returns `true` when at least one valid 2 MiB chunk `< chunk_count` is currently unmapped.
+    #[inline]
+    pub fn has_any_unmapped(&self) -> bool {
+        for (idx, word) in self.bits.iter().enumerate() {
+            let mask = bitmap_word_mask(idx, self.chunk_count);
+            if mask != 0 && (word.load(Ordering::Acquire) & mask) != mask {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when at least one valid 2 MiB chunk `< chunk_count` is currently mapped.
+    #[inline]
+    pub fn has_any_mapped(&self) -> bool {
+        for (idx, word) in self.bits.iter().enumerate() {
+            let mask = bitmap_word_mask(idx, self.chunk_count);
+            if mask != 0 && (word.load(Ordering::Acquire) & mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Counts how many valid 2 MiB chunks currently have their bit set.
+    #[inline]
+    pub fn count_mapped(&self) -> usize {
+        let mut total = 0usize;
+        for (idx, word) in self.bits.iter().enumerate() {
+            let mask = bitmap_word_mask(idx, self.chunk_count);
+            if mask != 0 {
+                total += (word.load(Ordering::Acquire) & mask).count_ones() as usize;
+            }
+        }
+        total
+    }
+
     /// Returns `true` when every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is already
     /// zeroed and mapped in NPT. Out-of-RAM GPAs return `true` (not demand-paged RAM).
     #[inline]
@@ -134,13 +178,38 @@ impl DemandRamBitmap {
             return true;
         };
         let first = start_off >> 21;
-        let last = (start_off + len - 1) >> 21;
-        for chunk in first..=last {
-            if !self.is_chunk_mapped(chunk) {
+        if first >= self.chunk_count {
+            return true;
+        }
+        let last = ((start_off + len - 1) >> 21).min(self.chunk_count - 1);
+        let w_first = first >> 6;
+        let w_last = last >> 6;
+        if w_first == w_last {
+            let lo = first & 63;
+            let count = (last - first) + 1;
+            let mask = if count >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << lo
+            };
+            return (self.bits[w_first].load(Ordering::Acquire) & mask) == mask;
+        }
+        let head_mask = u64::MAX << (first & 63);
+        if (self.bits[w_first].load(Ordering::Acquire) & head_mask) != head_mask {
+            return false;
+        }
+        for w in (w_first + 1)..w_last {
+            if self.bits[w].load(Ordering::Acquire) != u64::MAX {
                 return false;
             }
         }
-        true
+        let tail_bits = (last & 63) + 1;
+        let tail_mask = if tail_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << tail_bits) - 1
+        };
+        (self.bits[w_last].load(Ordering::Acquire) & tail_mask) == tail_mask
     }
 
     /// Returns `true` when any 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` has its bit set.
@@ -154,16 +223,38 @@ impl DemandRamBitmap {
             return false;
         };
         let first = start_off >> 21;
-        let last = (start_off + len - 1) >> 21;
-        for chunk in first..=last {
-            if chunk < self.chunk_count {
-                let word = self.bits[chunk >> 6].load(Ordering::Acquire);
-                if (word & (1u64 << (chunk & 63))) != 0 {
-                    return true;
-                }
+        if first >= self.chunk_count {
+            return false;
+        }
+        let last = ((start_off + len - 1) >> 21).min(self.chunk_count - 1);
+        let w_first = first >> 6;
+        let w_last = last >> 6;
+        if w_first == w_last {
+            let lo = first & 63;
+            let count = (last - first) + 1;
+            let mask = if count >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << lo
+            };
+            return (self.bits[w_first].load(Ordering::Acquire) & mask) != 0;
+        }
+        let head_mask = u64::MAX << (first & 63);
+        if (self.bits[w_first].load(Ordering::Acquire) & head_mask) != 0 {
+            return true;
+        }
+        for w in (w_first + 1)..w_last {
+            if self.bits[w].load(Ordering::Acquire) != 0 {
+                return true;
             }
         }
-        false
+        let tail_bits = (last & 63) + 1;
+        let tail_mask = if tail_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << tail_bits) - 1
+        };
+        (self.bits[w_last].load(Ordering::Acquire) & tail_mask) != 0
     }
 }
 
@@ -223,9 +314,7 @@ impl NptTable {
     ) -> Result<Self, String> {
         let size_u64 = size_bytes as u64;
         if size_bytes == 0 || !size_u64.is_multiple_of(PAGE_2M) {
-            return Err(format!(
-                "sparse NPT guest RAM ({size_u64:#x} B) must be non-zero and 2 MiB aligned"
-            ));
+            return Err(fmt_npt_sparse_ram_align_err(size_u64));
         }
         let ram = GuestRamLayout::new(size_bytes);
         let total_chunks = (ram.total_bytes() / PAGE_2M) as usize;
@@ -247,13 +336,12 @@ impl NptTable {
             copy_frames: 0,
             others_leave: None,
         };
-        let mut pool = Vec::new();
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
-            table.ensure_pd_pa(gib << 30, &mut pool)?;
+            table.ensure_pd_pa(gib << 30, None)?;
         }
         if ram.has_high_ram() {
             for gib in 0..ram.high_bytes().div_ceil(1u64 << 30) {
-                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), &mut pool)?;
+                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), None)?;
             }
         }
         let low_chunks = (ram.low_bytes() / PAGE_2M) as usize;
@@ -261,7 +349,7 @@ impl NptTable {
             let hpa = alloc_frame()
                 .ok_or_else(|| String::from("insufficient physical 2 MiB frames for guest boot"))?;
             if !hpa.is_multiple_of(PAGE_2M) {
-                return Err(format!("sparse guest frame {hpa:#x} is not 2 MiB aligned"));
+                return Err(fmt_npt_sparse_frame_align_err(hpa));
             }
             unsafe {
                 zero_page_2m(hpa);
@@ -273,7 +361,7 @@ impl NptTable {
                 HIGH_RAM_GPA_BASE + ((i - low_chunks) as u64) * PAGE_2M
             };
             let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-            table.install_2m_leaf(gpa, entry, &mut pool)?;
+            table.install_2m_leaf(gpa, entry, None)?;
         }
         fence(Ordering::SeqCst);
         Ok(table)
@@ -289,9 +377,7 @@ impl NptTable {
     ) -> Result<Self, String> {
         let size_u64 = size_bytes as u64;
         if size_bytes == 0 || !size_u64.is_multiple_of(PAGE_2M) {
-            return Err(format!(
-                "CoW snapshot NPT guest RAM ({size_u64:#x} B) must be non-zero and 2 MiB aligned"
-            ));
+            return Err(fmt_npt_cow_ram_align_err(size_u64));
         }
         let ram = GuestRamLayout::new(size_bytes);
         let total_chunks = (ram.total_bytes() / PAGE_2M) as usize;
@@ -312,22 +398,21 @@ impl NptTable {
             copy_frames: 0,
             others_leave: None,
         };
-        let mut pool = Vec::new();
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
-            table.ensure_pd_pa(gib << 30, &mut pool)?;
+            table.ensure_pd_pa(gib << 30, None)?;
         }
         if ram.has_high_ram() {
             for gib in 0..ram.high_bytes().div_ceil(1u64 << 30) {
-                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), &mut pool)?;
+                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), None)?;
             }
         }
         let low_chunks = (ram.low_bytes() / PAGE_2M) as usize;
         for &(chunk_idx, ro_hpa) in snapshot_chunks {
             if chunk_idx >= total_chunks {
-                return Err(format!("snapshot chunk {chunk_idx} out of guest RAM bounds"));
+                return Err(fmt_npt_snapshot_chunk_oob_err(chunk_idx));
             }
             if !ro_hpa.is_multiple_of(PAGE_2M) {
-                return Err(format!("snapshot frame {ro_hpa:#x} is not 2 MiB aligned"));
+                return Err(fmt_npt_snapshot_frame_align_err(ro_hpa));
             }
             table.mem_table.set_chunk_hpa(chunk_idx, ro_hpa);
             let gpa = if chunk_idx < low_chunks {
@@ -337,7 +422,7 @@ impl NptTable {
             };
             // Map strictly READ-ONLY (no NPT_WRITABLE) so writes fault into CoW!
             let ro_entry = (ro_hpa & NPT_ADDR_MASK) | NPT_PRESENT | NPT_USER | NPT_PS_HUGE;
-            table.install_2m_leaf(gpa, ro_entry, &mut pool)?;
+            table.install_2m_leaf(gpa, ro_entry, None)?;
             if let Some(ref bm) = table.demand {
                 bm.mark_chunk_mapped(chunk_idx);
             }
@@ -359,9 +444,7 @@ impl NptTable {
             || !guest_hpa.is_multiple_of(PAGE_2M)
             || !size_u64.is_multiple_of(PAGE_2M)
         {
-            return Err(format!(
-                "NPT guest RAM {guest_hpa:#x} ({size_u64:#x} B) must be non-zero and 2 MiB aligned"
-            ));
+            return Err(fmt_npt_guest_ram_align_err(guest_hpa, size_u64));
         }
         let ram = GuestRamLayout::new(size_bytes);
         let total_chunks = (ram.total_bytes() / PAGE_2M) as usize;
@@ -388,15 +471,14 @@ impl NptTable {
             copy_frames: 0,
             others_leave: None,
         };
-        let mut pool = Vec::new();
         // Pre-allocate PD pages for every 1 GiB region overlapping guest RAM so lazy 2 MiB
         // `fault_demand_ram` calls perform zero heap allocations inside VMEXIT_NPF.
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
-            table.ensure_pd_pa(gib << 30, &mut pool)?;
+            table.ensure_pd_pa(gib << 30, None)?;
         }
         if ram.has_high_ram() {
             for gib in 0..ram.high_bytes().div_ceil(1u64 << 30) {
-                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), &mut pool)?;
+                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), None)?;
             }
         }
         let low_chunks = (ram.low_bytes() / PAGE_2M) as usize;
@@ -405,7 +487,7 @@ impl NptTable {
             let gpa = (i as u64) * PAGE_2M;
             let hpa = guest_hpa + gpa;
             let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-            table.install_2m_leaf(gpa, entry, &mut pool)?;
+            table.install_2m_leaf(gpa, entry, None)?;
         }
         if pre_chunks > low_chunks {
             let map_high = pre_chunks - low_chunks;
@@ -413,7 +495,7 @@ impl NptTable {
                 let gpa = HIGH_RAM_GPA_BASE + (i as u64) * PAGE_2M;
                 let hpa = guest_hpa + ram.low_bytes() + (i as u64) * PAGE_2M;
                 let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-                table.install_2m_leaf(gpa, entry, &mut pool)?;
+                table.install_2m_leaf(gpa, entry, None)?;
             }
         }
         fence(Ordering::SeqCst);
@@ -447,9 +529,8 @@ impl NptTable {
 
     /// The guest can still ask CranOS for memory: a piece is new or belongs to a copy.
     pub fn can_grow(&self) -> bool {
-        let pieces = (self.ram.total_bytes() / PAGE_2M) as usize;
-        let new = self.demand.as_ref().is_some_and(|bits| (0..pieces).any(|at| !bits.is_chunk_mapped(at)));
-        new || self.cow_shared.as_ref().is_some_and(|bits| (0..pieces).any(|at| bits.is_chunk_mapped(at)))
+        let new = self.demand.as_deref().is_some_and(DemandRamBitmap::has_any_unmapped);
+        new || self.cow_shared.as_deref().is_some_and(DemandRamBitmap::has_any_mapped)
     }
 
     /// The guest can read and write this page. Two processors can meet the same missing page, and the second
@@ -486,11 +567,11 @@ impl NptTable {
         self.mem_table.chunk_hpa(chunk_idx)
     }
 
-    /// Returns all currently mapped `(chunk_idx, gpa, hpa)` 2 MiB guest RAM chunks.
-    pub fn mapped_chunks(&self) -> Vec<(usize, u64, u64)> {
+    /// Visits every currently mapped `(chunk_idx, gpa, hpa)` 2 MiB guest RAM chunk with zero
+    /// heap allocations.
+    pub fn visit_mapped_chunks(&self, mut visitor: impl FnMut(usize, u64, u64)) {
         let total = (self.ram.total_bytes() / PAGE_2M) as usize;
         let low_chunks = (self.ram.low_bytes() / PAGE_2M) as usize;
-        let mut out = Vec::new();
         for chunk_idx in 0..total {
             if let Some(ref bm) = self.demand
                 && !bm.is_chunk_mapped(chunk_idx)
@@ -508,8 +589,26 @@ impl NptTable {
             } else {
                 HIGH_RAM_GPA_BASE + ((chunk_idx - low_chunks) as u64) * PAGE_2M
             };
-            out.push((chunk_idx, gpa, hpa));
+            visitor(chunk_idx, gpa, hpa);
         }
+    }
+
+    /// Populates `out` with all currently mapped `(chunk_idx, gpa, hpa)` 2 MiB guest RAM chunks,
+    /// reusing `out`'s existing heap capacity.
+    pub fn mapped_chunks_into(&self, out: &mut Vec<(usize, u64, u64)>) {
+        out.clear();
+        let expected = match self.demand.as_ref() {
+            Some(bm) => bm.count_mapped(),
+            None => (self.ram.total_bytes() / PAGE_2M) as usize,
+        };
+        out.reserve(expected);
+        self.visit_mapped_chunks(|chunk_idx, gpa, hpa| out.push((chunk_idx, gpa, hpa)));
+    }
+
+    /// Returns all currently mapped `(chunk_idx, gpa, hpa)` 2 MiB guest RAM chunks.
+    pub fn mapped_chunks(&self) -> Vec<(usize, u64, u64)> {
+        let mut out = Vec::new();
+        self.mapped_chunks_into(&mut out);
         out
     }
 
@@ -587,12 +686,12 @@ impl NptTable {
     ) -> Result<bool, String> {
         let to = alloc_frame().ok_or_else(|| String::from(NO_MEMORY))?;
         self.copy_frames += 1;
-        let table = self.mem_table.clone();
         for page in 0..PAGES {
-            copy_page(&table, piece, page, to + page as u64 * PAGE_4K)?;
+            copy_page(&self.mem_table, piece, page, to + page as u64 * PAGE_4K)?;
         }
+        let mem_table = &self.mem_table;
         if let Some(small) = self.small.as_mut() {
-            small.joined(piece, |page| table.page_hpa(piece, page));
+            small.joined(piece, |page| mem_table.page_hpa(piece, page));
         }
         self.commit_cow_frame(gpa, to, flush_tlb)
     }
@@ -608,24 +707,22 @@ impl NptTable {
     ) -> Result<(), String> {
         const NO_TABLE: &str = "internal NPT error: no table of the copies";
         let start = gpa & !(PAGE_2M - 1);
-        let table = self.mem_table.clone();
-        let mut pool = Vec::new();
         // The steps that can fail come first.
-        let pd = self.ensure_pd_pa(start, &mut pool)?;
-        self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, &mut pool)?;
+        let pd = self.ensure_pd_pa(start, None)?;
+        self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, None)?;
         let mut took_frame = false;
         let counted = || alloc_frame().inspect(|_| took_frame = true);
         let has_place = self.small.as_mut().ok_or(NO_TABLE)?.reserve(pages.len(), counted);
         self.copy_frames += u64::from(took_frame);
-        if !has_place || !(table.is_split(piece) || table.split_chunk(piece)) {
+        if !has_place || !(self.mem_table.is_split(piece) || self.mem_table.split_chunk(piece)) {
             return Err(String::from(NO_MEMORY));
         }
         for page in pages {
             let to = self.small.as_mut().ok_or(NO_TABLE)?.take(piece, page).ok_or_else(|| String::from(NO_MEMORY))?;
-            copy_page(&table, piece, page, to)?;
+            copy_page(&self.mem_table, piece, page, to)?;
             let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
-            self.install_4k_leaf(start + page as u64 * PAGE_4K, entry, &mut pool)?;
-            table.set_page_hpa(piece, page, to);
+            self.install_4k_leaf(start + page as u64 * PAGE_4K, entry, None)?;
+            self.mem_table.set_page_hpa(piece, page, to);
         }
         fence(Ordering::SeqCst);
         self.cow_faults += 1;
@@ -704,16 +801,20 @@ impl NptTable {
             return Ok(false);
         }
         if !dst_hpa.is_multiple_of(PAGE_2M) {
-            return Err(format!("CoW private frame {dst_hpa:#x} is not 2 MiB aligned"));
+            return Err(fmt_npt_cow_frame_align_err(dst_hpa));
         }
         let rw_entry = (dst_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-        let pd_pa = self.ensure_pd_pa(gpa, &mut Vec::new())?;
-        let table = self.mem_table.clone();
-        let entry = &mut self.page_mut(pd_pa)?[((gpa >> 21) & 0x1FF) as usize];
+        let pd_pa = self.ensure_pd_pa(gpa, None)?;
+        let mem_table = &self.mem_table;
+        let pd = self
+            .pages
+            .get_mut(&pd_pa)
+            .ok_or_else(|| fmt_npt_untracked_table_page_err(pd_pa))?;
+        let entry = &mut pd.0[((gpa >> 21) & 0x1FF) as usize];
         // SAFETY: the entry stays where it is during the call. The processors of the guest read it.
         let old = page_change::replace(unsafe { AtomicU64::from_ptr(entry) }, rw_entry, || {
             flush_tlb();
-            table.set_chunk_hpa(chunk_idx, dst_hpa);
+            mem_table.set_chunk_hpa(chunk_idx, dst_hpa);
         });
         if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
             self.pages.remove(&(old & NPT_ADDR_MASK));
@@ -746,7 +847,7 @@ impl NptTable {
         let dst_hpa = alloc_frame()
             .ok_or_else(|| String::from("out of physical 2 MiB frames for CoW write fault"))?;
         if !dst_hpa.is_multiple_of(PAGE_2M) {
-            return Err(format!("CoW private frame {dst_hpa:#x} is not 2 MiB aligned"));
+            return Err(fmt_npt_cow_frame_align_err(dst_hpa));
         }
         self.copy_frames += 1;
         self.others_leave();
@@ -830,15 +931,14 @@ impl NptTable {
             return Err(String::from("commit_demand_frame requires sparse GuestMemTable"));
         }
         if !chunk_hpa.is_multiple_of(PAGE_2M) {
-            return Err(format!("sparse guest frame {chunk_hpa:#x} is not 2 MiB aligned"));
+            return Err(fmt_npt_sparse_frame_align_err(chunk_hpa));
         }
         let chunk_gpa = gpa & !(PAGE_2M - 1);
         let entry = (chunk_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-        let mut pool = Vec::new();
-        self.ensure_pd_pa(chunk_gpa, &mut pool)?;
+        self.ensure_pd_pa(chunk_gpa, None)?;
         // The guest can use the piece as soon as it has an entry. The devices of CranOS then need the place.
         self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
-        self.install_2m_leaf(chunk_gpa, entry, &mut pool)?;
+        self.install_2m_leaf(chunk_gpa, entry, None)?;
         fence(Ordering::SeqCst);
         if let Some(ref bitmap) = self.demand {
             bitmap.mark_chunk_mapped(chunk_idx);
@@ -870,7 +970,7 @@ impl NptTable {
             let hpa = alloc_frame()
                 .ok_or_else(|| String::from("out of physical 2 MiB frames for guest demand fault"))?;
             if !hpa.is_multiple_of(PAGE_2M) {
-                return Err(format!("sparse guest frame {hpa:#x} is not 2 MiB aligned"));
+                return Err(fmt_npt_sparse_frame_align_err(hpa));
             }
             hpa
         };
@@ -881,8 +981,7 @@ impl NptTable {
             self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
         }
         let entry = (chunk_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-        let mut pool = Vec::new();
-        self.install_2m_leaf(chunk_gpa, entry, &mut pool)?;
+        self.install_2m_leaf(chunk_gpa, entry, None)?;
         fence(Ordering::SeqCst);
         if let Some(ref bitmap) = self.demand {
             bitmap.mark_chunk_mapped(chunk_idx);
@@ -1007,14 +1106,16 @@ impl NptTable {
         let pages_needed = self.estimate_diff_table_pages(diff)?;
 
         if pages_needed > MAX_DIFF_TABLE_PAGES {
-            return Err(format!(
-                "NPT diff requires {pages_needed} table pages (exceeds limit {MAX_DIFF_TABLE_PAGES})"
+            return Err(fmt_npt_diff_pages_limit_err(
+                pages_needed,
+                MAX_DIFF_TABLE_PAGES,
             ));
         }
         if self.pages.len().saturating_add(pages_needed) > MAX_LIVE_TABLE_PAGES {
-            return Err(format!(
-                "NPT live table pages {} + {pages_needed} exceeds limit {MAX_LIVE_TABLE_PAGES}",
-                self.pages.len()
+            return Err(fmt_npt_live_pages_limit_err(
+                self.pages.len(),
+                pages_needed,
+                MAX_LIVE_TABLE_PAGES,
             ));
         }
 
@@ -1028,7 +1129,7 @@ impl NptTable {
         self.others_leave();
         if !diff.unmap_guest_ranges.is_empty() {
             for range in &diff.unmap_guest_ranges {
-                self.unmap_range(range.clone(), &mut pool)?;
+                self.unmap_range(range.start..range.end, Some(&mut pool))?;
             }
             fence(Ordering::SeqCst);
             flush_tlb();
@@ -1037,7 +1138,7 @@ impl NptTable {
 
         if !diff.map_spans.is_empty() {
             for &span in &diff.map_spans {
-                self.map_span(span, &mut pool)?;
+                self.map_span(span, Some(&mut pool))?;
             }
             fence(Ordering::SeqCst);
             flush_tlb();
@@ -1082,9 +1183,9 @@ impl NptTable {
             let pml4_lo = start >> 39;
             let pml4_hi = end_incl >> 39;
             if pml4_hi - pml4_lo + 1 > MAX_DIFF_TABLE_PAGES as u64 {
-                return Err(format!(
-                    "NPT diff spans too many PML4 entries ({})",
-                    pml4_hi - pml4_lo + 1
+                return Err(fmt_npt_span_too_many_err(
+                    "PML4 entries",
+                    pml4_hi - pml4_lo + 1,
                 ));
             }
             for k in pml4_lo..=pml4_hi {
@@ -1096,9 +1197,9 @@ impl NptTable {
             let pdpt_lo = start >> 30;
             let pdpt_hi = end_incl >> 30;
             if pdpt_hi - pdpt_lo + 1 > MAX_DIFF_TABLE_PAGES as u64 {
-                return Err(format!(
-                    "NPT diff spans too many PDPT entries ({})",
-                    pdpt_hi - pdpt_lo + 1
+                return Err(fmt_npt_span_too_many_err(
+                    "PDPT entries",
+                    pdpt_hi - pdpt_lo + 1,
                 ));
             }
             for k in pdpt_lo..=pdpt_hi {
@@ -1111,9 +1212,9 @@ impl NptTable {
                 let pt_lo = start >> 21;
                 let pt_hi = end_incl >> 21;
                 if pt_hi - pt_lo + 1 > MAX_DIFF_TABLE_PAGES as u64 {
-                    return Err(format!(
-                        "NPT diff spans too many 4 KiB PT tables ({})",
-                        pt_hi - pt_lo + 1
+                    return Err(fmt_npt_span_too_many_err(
+                        "4 KiB PT tables",
+                        pt_hi - pt_lo + 1,
                     ));
                 }
                 for k in pt_lo..=pt_hi {
@@ -1147,25 +1248,21 @@ impl NptTable {
             || !range.end.is_multiple_of(PAGE_4K)
             || range.end > MAX_CANONICAL_GPA
         {
-            return Err(format!(
-                "invalid dynamic NPT range {:#x}..{:#x}",
-                range.start, range.end
-            ));
+            return Err(fmt_npt_invalid_dynamic_range_err(range.start, range.end));
         }
         if self.ram.overlaps_guest_ram(range) {
-            return Err(format!(
-                "dynamic NPT range {:#x}..{:#x} overlaps guest RAM (low=0..{:#x}, high={:?})",
+            return Err(fmt_npt_range_overlaps_ram_err(
                 range.start,
                 range.end,
                 self.ram.low_bytes(),
-                self.ram.high_gpa_range()
+                self.ram.high_gpa_range(),
             ));
         }
         Ok(())
     }
 
-    fn alloc_child_page(&mut self, pool: &mut Vec<Box<NptPage>>) -> Result<u64, String> {
-        let page = match pool.pop() {
+    fn alloc_child_page(&mut self, pool: Option<&mut Vec<Box<NptPage>>>) -> Result<u64, String> {
+        let page = match pool.and_then(Vec::pop) {
             Some(p) => p,
             None => alloc_zeroed_page()?,
         };
@@ -1183,17 +1280,21 @@ impl NptTable {
         self.pages
             .get_mut(&pa)
             .map(|p| &mut p.0)
-            .ok_or_else(|| format!("internal NPT error: untracked table page {pa:#x}"))
+            .ok_or_else(|| fmt_npt_untracked_table_page_err(pa))
     }
 
-    fn ensure_pd_pa(&mut self, gpa: u64, pool: &mut Vec<Box<NptPage>>) -> Result<u64, String> {
+    fn ensure_pd_pa(
+        &mut self,
+        gpa: u64,
+        mut pool: Option<&mut Vec<Box<NptPage>>>,
+    ) -> Result<u64, String> {
         let i4 = ((gpa >> 39) & 0x1FF) as usize;
         let i3 = ((gpa >> 30) & 0x1FF) as usize;
 
         let pdpt_pa = if (self.pml4.0[i4] & NPT_PRESENT) != 0 {
             self.pml4.0[i4] & NPT_ADDR_MASK
         } else {
-            let pa = self.alloc_child_page(pool)?;
+            let pa = self.alloc_child_page(pool.as_deref_mut())?;
             self.pml4.0[i4] = pa | NPT_TABLE_FLAGS;
             pa
         };
@@ -1201,7 +1302,7 @@ impl NptTable {
         let pdpt_entry = self.page_mut(pdpt_pa)?[i3];
         if (pdpt_entry & NPT_PRESENT) != 0 {
             if (pdpt_entry & NPT_PS_HUGE) != 0 {
-                return Err(format!("unexpected 1 GiB NPT leaf at GPA {gpa:#x}"));
+                return Err(fmt_npt_unexpected_1g_leaf_err(gpa));
             }
             Ok(pdpt_entry & NPT_ADDR_MASK)
         } else {
@@ -1251,7 +1352,7 @@ impl NptTable {
         &mut self,
         pd_pa: u64,
         i2: usize,
-        pool: &mut Vec<Box<NptPage>>,
+        pool: Option<&mut Vec<Box<NptPage>>>,
     ) -> Result<u64, String> {
         let pde = self.page_mut(pd_pa)?[i2];
         if (pde & NPT_PRESENT) != 0 && (pde & NPT_PS_HUGE) == 0 {
@@ -1280,7 +1381,7 @@ impl NptTable {
         &mut self,
         gpa: u64,
         leaf_entry: u64,
-        pool: &mut Vec<Box<NptPage>>,
+        pool: Option<&mut Vec<Box<NptPage>>>,
     ) -> Result<(), String> {
         let pd_pa = self.ensure_pd_pa(gpa, pool)?;
         let i2 = ((gpa >> 21) & 0x1FF) as usize;
@@ -1297,9 +1398,9 @@ impl NptTable {
         &mut self,
         gpa: u64,
         leaf_entry: u64,
-        pool: &mut Vec<Box<NptPage>>,
+        mut pool: Option<&mut Vec<Box<NptPage>>>,
     ) -> Result<(), String> {
-        let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+        let pd_pa = self.ensure_pd_pa(gpa, pool.as_deref_mut())?;
         let i2 = ((gpa >> 21) & 0x1FF) as usize;
         let i1 = ((gpa >> 12) & 0x1FF) as usize;
         let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
@@ -1307,7 +1408,11 @@ impl NptTable {
         Ok(())
     }
 
-    fn map_span(&mut self, span: NptSpan, pool: &mut Vec<Box<NptPage>>) -> Result<(), String> {
+    fn map_span(
+        &mut self,
+        span: NptSpan,
+        mut pool: Option<&mut Vec<Box<NptPage>>>,
+    ) -> Result<(), String> {
         let step = span.page_size.bytes();
         let mut idx = 0u64;
         match span.page_size {
@@ -1315,7 +1420,7 @@ impl NptTable {
                 let mut replaced_pts = [0u64; 512];
                 while idx < span.page_count {
                     let gpa = span.guest_gpa + idx * step;
-                    let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+                    let pd_pa = self.ensure_pd_pa(gpa, pool.as_deref_mut())?;
                     let i2 = ((gpa >> 21) & 0x1FF) as usize;
                     let run = (512 - i2).min((span.page_count - idx) as usize);
                     let mut replaced_count = 0usize;
@@ -1343,10 +1448,10 @@ impl NptTable {
             NptPageSize::Page4K => {
                 while idx < span.page_count {
                     let gpa = span.guest_gpa + idx * step;
-                    let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+                    let pd_pa = self.ensure_pd_pa(gpa, pool.as_deref_mut())?;
                     let i2 = ((gpa >> 21) & 0x1FF) as usize;
                     let i1 = ((gpa >> 12) & 0x1FF) as usize;
-                    let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
+                    let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool.as_deref_mut())?;
                     let run = (512 - i1).min((span.page_count - idx) as usize);
                     let pt = self.page_mut(pt_pa)?;
                     for k in 0..run {
@@ -1364,7 +1469,7 @@ impl NptTable {
     fn unmap_range(
         &mut self,
         range: Range<u64>,
-        pool: &mut Vec<Box<NptPage>>,
+        mut pool: Option<&mut Vec<Box<NptPage>>>,
     ) -> Result<(), String> {
         let mut cur = range.start;
         while cur < range.end {
@@ -1390,7 +1495,7 @@ impl NptTable {
                 cur += PAGE_2M;
                 continue;
             }
-            let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
+            let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool.as_deref_mut())?;
             let next_2m = (cur & !(PAGE_2M - 1)).saturating_add(PAGE_2M);
             let sub_end = range.end.min(next_2m);
             let pt = self.page_mut(pt_pa)?;

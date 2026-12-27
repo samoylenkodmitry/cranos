@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::kernel_client_tasks_tray_hotpath::select_first_prepare_candidate;
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::SnapshotCacheNameBuf;
 use cranos_runtime::kernel_zim_config_hotpath::{
     PrepareJobView, prepare_entry_settings_hash, write_prepare_now_prefix,
     write_prepare_tried_suffix,
@@ -30,7 +31,7 @@ use cranos_runtime::linux_app::Entry;
 use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs};
 use cranos_runtime::program_note::{ProgramNote, change, use_now};
 use cranos_runtime::render::Backend;
-use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
+use cranos_runtime::vm_snapshot::SnapshotImage;
 
 const SECOND: u64 = 1_000_000_000;
 /// The time between two looks at the program.
@@ -200,7 +201,7 @@ fn drop_changed(key: &str) {
         return;
     };
     let changed = |note: &ProgramNote| note.key == key && note.settings != 0 && note.settings != now;
-    if store::notes().iter().any(changed) {
+    if store::with_notes(|notes| notes.iter().any(changed)) {
         crate::session_end::delete_memory(key);
     }
 }
@@ -340,7 +341,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
 /// Returns the next program without a copy that its next start can use.
 async fn next_program() -> Option<Candidate> {
     store::look_now().await;
-    let mut found = Vec::new();
+    let mut found: Vec<(usize, String, String, u64)> = Vec::new();
     for (index, entry) in catalog().iter().enumerate() {
         if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
             continue;
@@ -361,16 +362,25 @@ async fn next_program() -> Option<Candidate> {
         {
             continue;
         }
-        found.push(Candidate { entry: entry.clone(), index, key, own, version });
+        found.push((index, key, own, version));
         cranos_runtime::checkpoint().await;
     }
-    let notes = store::notes();
-    let first = select_first_prepare_candidate(
-        found.iter().map(|one| (one.own.as_str(), one.version)),
-        &notes,
-        BUILD,
-    )?;
-    Some(found.swap_remove(first))
+    let first = store::with_notes(|notes| {
+        select_first_prepare_candidate(
+            found.iter().map(|(_, _, own, ver)| (own.as_str(), *ver)),
+            notes,
+            BUILD,
+        )
+    })?;
+    let (index, key, own, version) = found.swap_remove(first);
+    let entry = catalog().get(index)?.clone();
+    Some(Candidate {
+        entry,
+        index,
+        key,
+        own,
+        version,
+    })
 }
 
 /// The usual start of this program does not touch its saved home. A preparation would change the home, and
@@ -399,7 +409,8 @@ fn gets_card(entry: &Entry) -> bool {
 
 /// Returns true when the next start continues a copy. A changed home makes a copy worthless.
 async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
-    let number = match copies::get_snapshot(&cache_name(key)) {
+    let cache_key = SnapshotCacheNameBuf::from_slot(key);
+    let number = match copies::get_snapshot(cache_key.as_str()) {
         Some(snap) => match &snap.manifest.platform {
             Some(platform) if platform.image == image => Some(platform.home_write_seq),
             _ => None,
@@ -576,7 +587,8 @@ fn finish(job: &Job, now: u64) {
         return;
     }
     let label = &job.entry.label;
-    let Some(snap) = copies::get_snapshot(&cache_name(&job.key)) else {
+    let cache_key = SnapshotCacheNameBuf::from_slot(&job.key);
+    let Some(snap) = copies::get_snapshot(cache_key.as_str()) else {
         crate::kprintln!("[prepare] '{label}' left no copy");
         return;
     };

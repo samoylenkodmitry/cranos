@@ -36,6 +36,9 @@ use cranos_runtime::http_wire::{
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     TlsHostBuf, tls_next_read_take, tls_read_deadline_ns, write_tls_connect_err_into,
 };
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::{
+    tcp_io_error_kind_label, tls_bounded_read_cap,
+};
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
     TLS_LEAF_DER_INITIAL_CAP, format_tls13_failed_err, reset_tls_leaf_der,
 };
@@ -429,9 +432,34 @@ impl<CS: TlsCipherSuite> CryptoProvider for CranOsProvider<'_, CS> {
 #[derive(Debug)]
 struct TcpIoErr(embedded_io::ErrorKind);
 
+fn error_kind_tag(kind: embedded_io::ErrorKind) -> u8 {
+    match kind {
+        embedded_io::ErrorKind::Other => 0,
+        embedded_io::ErrorKind::NotFound => 1,
+        embedded_io::ErrorKind::PermissionDenied => 2,
+        embedded_io::ErrorKind::ConnectionRefused => 3,
+        embedded_io::ErrorKind::ConnectionReset => 4,
+        embedded_io::ErrorKind::ConnectionAborted => 5,
+        embedded_io::ErrorKind::NotConnected => 6,
+        embedded_io::ErrorKind::AddrInUse => 7,
+        embedded_io::ErrorKind::AddrNotAvailable => 8,
+        embedded_io::ErrorKind::BrokenPipe => 9,
+        embedded_io::ErrorKind::AlreadyExists => 10,
+        embedded_io::ErrorKind::InvalidInput => 11,
+        embedded_io::ErrorKind::InvalidData => 12,
+        embedded_io::ErrorKind::TimedOut => 13,
+        embedded_io::ErrorKind::Interrupted => 14,
+        embedded_io::ErrorKind::Unsupported => 15,
+        embedded_io::ErrorKind::OutOfMemory => 16,
+        embedded_io::ErrorKind::WriteZero => 17,
+        _ => 0,
+    }
+}
+
 impl fmt::Display for TcpIoErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tcp io error: {:?}", self.0)
+        f.write_str("tcp io error: ")?;
+        f.write_str(tcp_io_error_kind_label(error_kind_tag(self.0)))
     }
 }
 
@@ -517,7 +545,8 @@ async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
     let deadline = tls_read_deadline_ns(cpu::now_nanos(), req.timeout_ms);
     let mut read_err = false;
     while out.len() < req.max_bytes && cpu::now_nanos() < deadline {
-        match conn.read(&mut chunk).await {
+        let read_cap = tls_bounded_read_cap(out.len(), req.max_bytes, chunk.len());
+        match conn.read(&mut chunk[..read_cap]).await {
             Ok(0) => break,
             Ok(n) => {
                 let take = tls_next_read_take(n, out.len(), req.max_bytes);

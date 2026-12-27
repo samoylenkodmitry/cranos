@@ -20,6 +20,9 @@ use cranos_runtime::kernel_client_tasks_tray_hotpath::{
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     nvme_bulk_piece_bytes, nvme_bulk_share, nvme_bulk_transfer_valid,
 };
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::{
+    nvme_bulk_has_queue_room, nvme_bulk_should_use_first_queue,
+};
 use std::sync::{Arc, OnceLock};
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -385,11 +388,8 @@ impl Stream {
             return Ok(None);
         }
         // The second queue can end between the copy of the data and its write.
-        let place = match data.map(|piece| &piece.0) {
-            Some(Data::Place(buffer, _)) => Some(buffer.clone()),
-            Some(Data::Own(_)) | None => None,
-        };
-        if !controller.bulk.works || data.is_some() && place.is_none() {
+        let has_place = matches!(data.map(|piece| &piece.0), Some(Data::Place(..)));
+        if nvme_bulk_should_use_first_queue(controller.bulk.works, data.is_some(), has_place) {
             if Arc::strong_count(&self.turn) > 1 {
                 return Ok(None);
             }
@@ -410,10 +410,13 @@ impl Stream {
         }
         self.limit = None;
         self.disk.check_at(controller.epoch())?;
-        if controller.bulk.commands.len() >= controller.share(urgent) {
+        if !nvme_bulk_has_queue_room(controller.bulk.commands.len(), controller.share(urgent)) {
             return Ok(None);
         }
-        let buffer = place.or_else(|| controller.bulk.free_buffer(controller.piece()));
+        let buffer = match data.map(|piece| &piece.0) {
+            Some(Data::Place(buffer, _)) => Some(buffer.clone()),
+            _ => controller.bulk.free_buffer(controller.piece()),
+        };
         let Some(buffer) = buffer else { return Ok(None) };
         if data.is_some() {
             self.disk.wrote(controller.epoch());

@@ -11,6 +11,7 @@ use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     write_pci_bar_io_line_into, write_pci_bar_mem32_line_into, write_pci_bar_mem64_line_into,
     write_pci_bdf_body_into, write_pci_bdf_header_into, write_pci_cap_item_into,
 };
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::hwids_db_is_empty;
 use cranos_runtime::xapian_hwid_hotpath::{
     IdsIndex, parse_pci_bdf, pci_cap_name, query_ids_substr_into,
 };
@@ -106,6 +107,9 @@ fn lookup_in_db(
     device: Option<u16>,
     subsys: Option<(u16, u16)>,
 ) -> Option<String> {
+    if hwids_db_is_empty(&db.text) {
+        return None;
+    }
     let mut out = String::with_capacity(64);
     db.index
         .lookup_vendor_into(&db.text, vendor, device, subsys, &mut out)
@@ -129,6 +133,9 @@ pub fn lookup_usb(vendor: u16, product: u16) -> Option<String> {
 /// Resolves a USB class and subclass name dynamically from `usb.ids`.
 pub fn lookup_usb_class(class: u8, subclass: u8) -> Option<String> {
     with_db(&USB_DB, USB_IDS_PATHS, |db| {
+        if hwids_db_is_empty(&db.text) {
+            return None;
+        }
         let mut out = String::with_capacity(48);
         db.index
             .lookup_class_into(&db.text, class, subclass, &mut out)
@@ -139,6 +146,9 @@ pub fn lookup_usb_class(class: u8, subclass: u8) -> Option<String> {
 /// Resolves a PCI class and subclass name dynamically from `pci.ids`.
 pub fn lookup_pci_class(class: u8, subclass: u8) -> Option<String> {
     with_db(&PCI_DB, PCI_IDS_PATHS, |db| {
+        if hwids_db_is_empty(&db.text) {
+            return None;
+        }
         let mut out = String::with_capacity(48);
         db.index
             .lookup_class_into(&db.text, class, subclass, &mut out)

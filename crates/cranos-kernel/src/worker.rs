@@ -210,7 +210,7 @@ impl HeadlessProcess {
         let image = worker_image(elf)?;
         let stack_len = cfg.stack_len;
         if !(WORKER_STACK_LEN..=WORKER_STACK_MAX_LEN).contains(&stack_len)
-            || stack_len % WORKER_PAGE != 0
+            || !stack_len.is_multiple_of(WORKER_PAGE)
         {
             return Err(String::from("worker stack size out of range or unaligned"));
         }
@@ -460,12 +460,16 @@ impl HeadlessProcess {
         }
     }
 
-    fn read_path_bytes(&self, ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
-        let len = usize::try_from(len).map_err(|_| ENAMETOOLONG)?;
-        if len > 240 {
-            return Err(ENAMETOOLONG);
+    fn read_path_into_io_scratch(&mut self, ptr: u64, len: u64) -> Result<(), i64> {
+        let len = cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::validate_worker_path_len(
+            len,
+            240,
+            ENAMETOOLONG,
+        )?;
+        if !self.space.read_user_into(ptr, len, &mut self.io_scratch) {
+            return Err(EFAULT);
         }
-        self.space.read_user(ptr, len).ok_or(EFAULT)
+        Ok(())
     }
 
     #[inline]
@@ -478,14 +482,20 @@ impl HeadlessProcess {
     }
 
     fn read_scoped_path_into_scratch(&mut self, ptr: u64, len: u64, secondary: bool) -> Result<(), i64> {
-        let raw = self.read_path_bytes(ptr, len)?;
-        let raw_str = core::str::from_utf8(&raw).map_err(|_| EINVAL)?;
-        let dst = if secondary {
-            &mut self.rename_scratch
-        } else {
-            &mut self.path_scratch
+        self.read_path_into_io_scratch(ptr, len)?;
+        let res = match core::str::from_utf8(&self.io_scratch) {
+            Ok(raw_str) => {
+                let dst = if secondary {
+                    &mut self.rename_scratch
+                } else {
+                    &mut self.path_scratch
+                };
+                resolve_scoped_path_into(&self.cwd, raw_str, dst)
+            }
+            Err(_) => Err(EINVAL),
         };
-        resolve_scoped_path_into(&self.cwd, raw_str, dst)
+        self.trim_io_scratch();
+        res
     }
 
     /// Runs one bounded slice of the worker (or its active child). Fast syscalls batch inside the
@@ -618,17 +628,28 @@ impl HeadlessProcess {
                         return None;
                     }
                 };
-                match self.space.read_user(a1, len) {
-                    None => EFAULT,
-                    Some(data) => match a0 {
-                        FD_STDOUT => append_bounded_stdio(&mut self.stdout, &data, MAX_STDIO_BYTES) as i64,
-                        FD_STDERR => append_bounded_stdio(&mut self.stderr, &data, MAX_STDIO_BYTES) as i64,
+                if !self.space.read_user_into(a1, len, &mut self.io_scratch) {
+                    EFAULT
+                } else {
+                    let res = match a0 {
+                        FD_STDOUT => append_bounded_stdio(
+                            &mut self.stdout,
+                            &self.io_scratch,
+                            MAX_STDIO_BYTES,
+                        ) as i64,
+                        FD_STDERR => append_bounded_stdio(
+                            &mut self.stderr,
+                            &self.io_scratch,
+                            MAX_STDIO_BYTES,
+                        ) as i64,
                         FD_STDIN => EBADF,
-                        fd => match self.fds.write(workspace, fd, &data) {
+                        fd => match self.fds.write(workspace, fd, &self.io_scratch) {
                             Ok(n) => n as i64,
                             Err(e) => e,
                         },
-                    },
+                    };
+                    self.trim_io_scratch();
+                    res
                 }
             }
             SYS_READ => {
@@ -746,14 +767,20 @@ impl HeadlessProcess {
                 Some(arg) => write_sized_reply(&mut self.space, arg.as_bytes(), a1, a2),
                 None => ENOENT,
             },
-            SYS_GETENV => match self.read_path_bytes(a0, a1) {
-                Ok(raw) => match core::str::from_utf8(&raw) {
-                    Ok(key) => match self.env.iter().find(|(k, _)| k == key) {
-                        Some((_, val)) => write_sized_reply(&mut self.space, val.as_bytes(), a2, a3),
-                        None => ENOENT,
-                    },
-                    Err(_) => EINVAL,
-                },
+            SYS_GETENV => match self.read_path_into_io_scratch(a0, a1) {
+                Ok(()) => {
+                    let res = match core::str::from_utf8(&self.io_scratch) {
+                        Ok(key) => match self.env.iter().find(|(k, _)| k == key) {
+                            Some((_, val)) => {
+                                write_sized_reply(&mut self.space, val.as_bytes(), a2, a3)
+                            }
+                            None => ENOENT,
+                        },
+                        Err(_) => EINVAL,
+                    };
+                    self.trim_io_scratch();
+                    res
+                }
                 Err(e) => e,
             },
             SYS_CLOCK_NANOS => cpu::now_nanos() as i64,
@@ -973,12 +1000,18 @@ impl HeadlessProcess {
         {
             return EFAULT;
         }
-        let Some(req_bytes) = self.space.read_user(req_ptr, req_len) else {
+        if !self.space.read_user_into(req_ptr, req_len, &mut self.io_scratch) {
             return EFAULT;
-        };
-        let reply = match crate::services::dispatch_ring3_ipc(self.service_proc_id, &req_bytes) {
-            Ok(reply) => reply,
-            Err(err) => return err.as_errno(),
+        }
+        let reply = match crate::services::dispatch_ring3_ipc(self.service_proc_id, &self.io_scratch) {
+            Ok(reply) => {
+                self.trim_io_scratch();
+                reply
+            }
+            Err(err) => {
+                self.trim_io_scratch();
+                return err.as_errno();
+            }
         };
         if reply.len() > out_cap {
             return ENOSPC;
@@ -1033,12 +1066,18 @@ impl HeadlessProcess {
         if out_cap < SPAWN_REPLY_HEADER {
             return Some(ENOSPC);
         }
-        let Some(raw) = self.space.read_user(req_ptr, req_len) else {
+        if !self.space.read_user_into(req_ptr, req_len, &mut self.io_scratch) {
             return Some(EFAULT);
-        };
-        let req = match decode_spawn_request(&raw) {
-            Ok(req) => req,
-            Err(e) => return Some(e),
+        }
+        let req = match decode_spawn_request(&self.io_scratch) {
+            Ok(req) => {
+                self.trim_io_scratch();
+                req
+            }
+            Err(e) => {
+                self.trim_io_scratch();
+                return Some(e);
+            }
         };
         if self.depth + 1 >= MAX_SPAWN_DEPTH {
             return Some(ELOOP);

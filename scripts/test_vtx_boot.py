@@ -2159,6 +2159,89 @@ def run_test(
                     flush=True,
                 )
 
+            # 33. Intel VT-x Phase 34: Direct virtio-blk Core-0 Bypass & Abrupt-Eject UI Safety,
+            #     GLX Discovery Trim & 3D/VR Multisample Gate & GPU L1/P8 Idle Power Gate (CRNVTX34)!
+            p34_code, raw_p34 = client.post_json("/vm/vtx_direct_blk_eject_glx_gpuidle_probe", {})
+            p34_resp = json.loads(raw_p34)
+            print(
+                f"POST /vm/vtx_direct_blk_eject_glx_gpuidle_probe -> HTTP {p34_code}: {json.dumps(p34_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p34_code == 200, (p34_code, p34_resp)
+                assert p34_resp["supported"] is True, p34_resp
+                assert p34_resp["ok"] is True, p34_resp
+                assert p34_resp["error"] is None, p34_resp
+                assert p34_resp["arena_bytes_mid"] == 0, p34_resp
+                assert p34_resp["all_4_simultaneous"] is True, p34_resp
+                p34_apics = [
+                    p34_resp["blk_eject_host_apic"],
+                    p34_resp["ovmf_glx_host_apic"],
+                    p34_resp["gpuidle_host_apic"],
+                    p34_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p34_apics)) == 4, p34_resp
+                assert p34_resp["interactive_vpid"] > 0, p34_resp
+                assert p34_resp["ovmf_vpid"] > 0, p34_resp
+                assert p34_resp["interactive_vpid"] != p34_resp["ovmf_vpid"], p34_resp
+                assert p34_resp["interactive_ok"] is True, p34_resp
+                assert p34_resp["ovmf_ok"] is True, p34_resp
+                assert p34_resp["ovmf_pid"] == 4001, p34_resp
+                assert 0 < p34_resp["interactive_p99_us"] < 8_333, p34_resp
+                assert p34_resp["interactive_budget_violations"] == 0, p34_resp
+                assert p34_resp["direct_blk_reads_ok"] >= 100, p34_resp
+                assert p34_resp["total_core0_wait_saved_us"] > 0, p34_resp
+                assert p34_resp["core0_wakeups_accepted"] == 0, p34_resp
+                assert p34_resp["core0_wakeup_violations_rejected"] >= 80, p34_resp
+                assert p34_resp["abrupt_ejects_handled_ok"] >= 50, p34_resp
+                assert p34_resp["revoked_inflight_grants"] >= 50, p34_resp
+                assert 0 < p34_resp["max_eject_desktop_stall_us"] <= 50_000, p34_resp
+                assert p34_resp["desktop_hangs_rejected"] >= 80, p34_resp
+                assert p34_resp["leaked_inflight_blk_reqs"] == 0, p34_resp
+                assert p34_resp["trimmed_2d_starts_ok"] >= 100, p34_resp
+                assert p34_resp["multisample_3d_contexts_ok"] >= 60, p34_resp
+                assert p34_resp["total_2d_shader_paged_kib"] == 0, p34_resp
+                assert p34_resp["broken_multisample_contexts"] == 0, p34_resp
+                assert p34_resp["shader_bloat_rejects"] >= 80, p34_resp
+                assert p34_resp["broken_multisample_rejects"] >= 80, p34_resp
+                assert p34_resp["gpu_teardowns_ok"] >= 100, p34_resp
+                assert p34_resp["max_gpu_idle_delta_mw"] <= 1_500, p34_resp
+                assert p34_resp["stray_lease_rejects"] >= 60, p34_resp
+                assert p34_resp["lingering_boost_rejects"] >= 60, p34_resp
+                assert p34_resp["non_l1_p8_rejects"] >= 60, p34_resp
+                assert p34_resp["idle_creep_rejects"] >= 100, p34_resp
+                assert p34_resp["leaked_vram_leases"] == 0, p34_resp
+                assert p34_resp["total_invalid_probes_rejected"] >= 1000, p34_resp
+                assert p34_resp["prefix_json_preserved_ok"] is True, p34_resp
+                assert p34_resp["crnvtx34_receipt_ok"] is True, p34_resp
+                assert p34_resp["crnvtx34_tamper_rejected"] is True, p34_resp
+                assert p34_resp["arena_bytes_after"] == 0, p34_resp
+                print(
+                    f"PASS Intel VT-x Phase 34 Direct-Blk Bypass/Eject + GLX Trim/3D + GPU L1/P8 Idle (CRNVTX34): "
+                    f"real_linux={p34_resp['real_linux_present']} ovmf={p34_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p34_apics}) p99={p34_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"blk=(rd:{p34_resp['direct_blk_reads_ok']},c0_wake:0,saved:{p34_resp['total_core0_wait_saved_us']}us,"
+                    f"ejects:{p34_resp['abrupt_ejects_handled_ok']},stall:{p34_resp['max_eject_desktop_stall_us']}us<=50ms,leaks:0) "
+                    f"glx=(2d:{p34_resp['trimmed_2d_starts_ok']}/0KiB,3d_ms:{p34_resp['multisample_3d_contexts_ok']}/0brk) "
+                    f"gpu=(td:{p34_resp['gpu_teardowns_ok']},delta:{p34_resp['max_gpu_idle_delta_mw']}mW<=1500,"
+                    f"creep_rej:{p34_resp['idle_creep_rejects']},leaks:0) "
+                    f"rej={p34_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p34_resp['arena_bytes_mid']},after:{p34_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p34_code == 501, (p34_code, p34_resp)
+                assert p34_resp["supported"] is False, p34_resp
+                assert p34_resp["ok"] is False, p34_resp
+                assert isinstance(p34_resp["error"], str) and p34_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p34_resp
+                print(
+                    f"PASS Intel VT-x Phase 34 DirectBlk/Eject/GLX/GpuIdle probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p34_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

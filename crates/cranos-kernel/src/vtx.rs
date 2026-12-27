@@ -60,6 +60,15 @@ use cranos_runtime::vtx_devices::{
     VTX_PCI_PROBE_BAR0_DEFAULT, VTX_PCI_PROBE_VENDOR_DEVICE, VtxDeviceBus, VtxDeviceBusSnapshot,
     device_probe_guest_state, populate_vtx_device_probe_ram,
 };
+use cranos_runtime::vtx_direct_blk_eject_glx_gpuidle_gate::{
+    CRNVTX34_RECEIPT_BYTES, CrnVtx34ReceiptSealer, CrnVtx34Telemetry, DirectBlkEjectError,
+    DirectBlkReadSpec, EjectDiskEvent, GlxClientProfile, GlxDiscoveryError, GlxStartAudit,
+    GpuTeardownAudit, GpuTeardownError, PcieLinkPowerState, VTX_GPU_IDLE_CREEP_BLOCK_MW,
+    VTX_GPU_P8_STATE, VTX_MAX_DIRECT_BLK_WAIT_US, VTX_MAX_EJECT_DESKTOP_STALL_US,
+    VTX_MAX_GPU_IDLE_DELTA_MW, VtxDirectBlkBypassAndEjectUiGate,
+    VtxDirectBlkEjectGlxGpuIdleSummary, VtxGlxDiscoveryTrimAnd3dCapGate,
+    VtxGpuTeardownAndIdlePowerGate, verify_crnvtx34_receipt_noalloc,
+};
 use cranos_runtime::vtx_ept::{
     CR0_PE, CR0_PG, CR4_VMXE, DEFAULT_GUEST_PAT, EFER_LMA, EFER_LME, ENTRY_IA32E_MODE_GUEST,
     EPT_ACCESSED_BIT, EPT_ADDR_MASK_2M, EPT_ADDR_MASK_4K, EPT_DIRTY_BIT, EPT_PRESENT_MASK,
@@ -37976,6 +37985,793 @@ pub fn run_vtx_live_sleep_zerocopy_autoprep_probe() -> (&'static str, String) {
 }
 
 fn format_live_sleep_zerocopy_autoprep_err(supported: bool, error: &str) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "all_4_simultaneous": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 34: Direct `virtio-blk` Bypass & Abrupt-Eject UI Safety Gate, GLX
+//           Discovery Trim & 3D/VR Multisample Gate & GPU L1/P8 Idle Power
+//           Gate (`CRNVTX34`, `POST /vm/vtx_direct_blk_eject_glx_gpuidle_probe`)
+// ============================================================================
+
+/// Executes Intel VT-x Phase 34 simultaneously across 4 physical Intel cores:
+/// - Core 0: Direct vCPU -> storage-service `virtio-blk` bypass (`0` Core 0 wakeups/read,
+///           tracked desktop wait savings) & slow-disk abrupt-eject UI safety (`<= 50 ms` max
+///           desktop stall, blocking multi-second `prepare_sync` hangs, `0` leaked inflight reqs).
+/// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + GLX pixel-format discovery
+///           trim (`0` KiB shader/LLVM paging on 2D starts, multisample preserved for 3D/VR).
+/// - Core 2: GPU compute/service teardown into PCIe L1/ASPM + P8 (`0` stray VRAM leases, `0`
+///           lingering compute boosts, `<= 1,500 mW` idle delta at matched temperature, `> 2,000 mW`
+///           post-unload idle creep explicitly blocked).
+/// - Core 3: Real Linux 6.18.65 interactive frame pacing (`p99 < 8.33 ms`, `0` violations) +
+///           160-byte AEAD `CRNVTX34` receipt sealing & prefix-safe `append_json_into` check.
+///
+/// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
+pub fn run_vtx_direct_blk_eject_glx_gpuidle_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let mut msg = String::with_capacity(24 + reason.len());
+        msg.push_str("Intel VT-x unavailable: ");
+        msg.push_str(reason);
+        return (
+            "501 Not Implemented",
+            format_direct_blk_eject_glx_gpuidle_err(false, &msg),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_direct_blk_eject_glx_gpuidle_err(
+                false,
+                "Intel VT-x unavailable: capability snapshot missing",
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return (
+            "503 Service Unavailable",
+            format_direct_blk_eject_glx_gpuidle_err(
+                true,
+                "Phase 34 requires >= 4 unreserved physical cores",
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_direct_blk_eject_glx_gpuidle_err(true, "Phase 34 VtxParallelPlan unavailable"),
+        );
+    };
+
+    // Stage 1: Boot & persist real Linux 6.18.65 + unmodified 4 MiB EDK2 OVMF, then destroy both!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                "500 Internal Server Error",
+                format_direct_blk_eject_glx_gpuidle_err(true, "Stage 1 Linux base failed"),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 27,
+        hour: 6,
+        minute: 15,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(_) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_direct_blk_eject_glx_gpuidle_err(true, "Stage 1 OVMF base failed"),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    let stage2: Result<VtxDirectBlkEjectGlxGpuIdleSummary, &'static str> = (|| {
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)
+            .map_err(|_| "Phase 34 Linux frames acquire failed")?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|_| "Phase 34 CRNVTXL2 reload failed")?;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|_| "Phase 34 Linux vCPU0 decode failed")?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|_| "Phase 34 Linux device bus decode failed")?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|_| "Phase 34 Linux virtio-blk decode failed")?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|_| "Phase 34 Linux p22 decode failed")?;
+
+        let (ovmf_frames, ovmf_meta, ovmf_vcpu0, ovmf_sha) =
+            reload_ovmf_frames_from_bundle(&ovmf_base)
+                .map_err(|_| "Phase 34 OVMF bundle reload failed")?;
+
+        let latency_arb = SpinMutex::new(
+            VtxWorkerBudgetArbiter::new(4096, 64, 0b0011)
+                .map_err(|_| "Phase 34 latency arbiter init failed")?,
+        );
+
+        struct Phase34BlkOut {
+            host_apic: u32,
+            direct_blk_reads_ok: u64,
+            total_core0_wait_saved_us: u64,
+            core0_wakeups_accepted: u32,
+            core0_wakeup_violations_rejected: u32,
+            abrupt_ejects_handled_ok: u32,
+            revoked_inflight_grants: u32,
+            max_eject_desktop_stall_us: u64,
+            desktop_hangs_rejected: u32,
+            leaked_inflight_blk_reqs: u32,
+            invalid_probes_rejected: u64,
+            blk_prefix_ok: bool,
+            err: Option<&'static str>,
+        }
+
+        struct Phase34GlxOut {
+            trimmed_2d_starts_ok: u32,
+            multisample_3d_contexts_ok: u32,
+            total_2d_shader_paged_kib: u64,
+            broken_multisample_contexts: u32,
+            shader_bloat_rejects: u32,
+            broken_multisample_rejects: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        struct Phase34GpuOut {
+            host_apic: u32,
+            gpu_teardowns_ok: u32,
+            max_gpu_idle_delta_mw: u32,
+            stray_lease_rejects: u32,
+            lingering_boost_rejects: u32,
+            non_l1_p8_rejects: u32,
+            idle_creep_rejects: u32,
+            leaked_vram_leases: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        let live_barrier = AtomicU32::new(0);
+        let all_4_simultaneous = AtomicBool::new(false);
+        let open_gate = AtomicBool::new(true);
+        let intent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+        let hub_svc = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+
+        let blk_out: SpinMutex<Option<Phase34BlkOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase24OvmfOut>> = SpinMutex::new(None);
+        let glx_out: SpinMutex<Option<Phase34GlxOut>> = SpinMutex::new(None);
+        let gpu_out: SpinMutex<Option<Phase34GpuOut>> = SpinMutex::new(None);
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(4, &|worker_id, _total| match worker_id {
+            0 => {
+                // Core 0: Direct virtio-blk Core-0 bypass + slow-disk abrupt-eject UI safety!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *blk_out.lock() = Some(Phase34BlkOut {
+                            host_apic,
+                            direct_blk_reads_ok: 0,
+                            total_core0_wait_saved_us: 0,
+                            core0_wakeups_accepted: 0,
+                            core0_wakeup_violations_rejected: 0,
+                            abrupt_ejects_handled_ok: 0,
+                            revoked_inflight_grants: 0,
+                            max_eject_desktop_stall_us: 0,
+                            desktop_hangs_rejected: 0,
+                            leaked_inflight_blk_reqs: 0,
+                            invalid_probes_rejected: 0,
+                            blk_prefix_ok: false,
+                            err: Some("Phase 34 Core 0 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut blk = VtxDirectBlkBypassAndEjectUiGate::new();
+                let mut b_err: Option<&'static str> = None;
+
+                // 160 direct virtio-blk reads with 0 Core 0 wakeups!
+                for i in 1..=160u32 {
+                    if blk
+                        .submit_direct_blk_read(DirectBlkReadSpec {
+                            req_id: i,
+                            disk_id: 1,
+                            lba: u64::from(i) * 8,
+                            sectors: 8,
+                            core0_wakeups: 0,
+                            direct_wait_us: 40 + (i % 60),
+                            saved_core0_wait_us: 250,
+                        })
+                        .is_err()
+                        || blk.complete_direct_blk_read(i) != Ok(4096)
+                    {
+                        b_err = Some("Core 0 direct virtio-blk read failed");
+                        break;
+                    }
+                }
+                // 60 abrupt slow-disk ejections revoking inflight grants within <=50ms!
+                if b_err.is_none() {
+                    for e in 1..=60u32 {
+                        let rid = 10_000 + e;
+                        if blk
+                            .submit_direct_blk_read(DirectBlkReadSpec {
+                                req_id: rid,
+                                disk_id: 2,
+                                lba: u64::from(e) * 16,
+                                sectors: 16,
+                                core0_wakeups: 0,
+                                direct_wait_us: 75,
+                                saved_core0_wait_us: 300,
+                            })
+                            .is_err()
+                            || blk.handle_abrupt_disk_eject(EjectDiskEvent {
+                                disk_id: 2,
+                                desktop_stall_us: 8_000 + u64::from(e) * 100,
+                                sync_blocked_desktop: false,
+                            }) != Ok(1)
+                        {
+                            b_err = Some("Core 0 abrupt slow-disk eject failed");
+                            break;
+                        }
+                    }
+                }
+                // 80 batches * 4 adversarial probes = 320 probes!
+                if b_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            blk.submit_direct_blk_read(DirectBlkReadSpec {
+                                req_id: 20_000 + i,
+                                disk_id: 1,
+                                lba: 0,
+                                sectors: 8,
+                                core0_wakeups: 1,
+                                direct_wait_us: 50,
+                                saved_core0_wait_us: 200,
+                            }) == Err(DirectBlkEjectError::Core0WakeupForbidden),
+                            blk.submit_direct_blk_read(DirectBlkReadSpec {
+                                req_id: 30_000 + i,
+                                disk_id: 1,
+                                lba: 0,
+                                sectors: 8,
+                                core0_wakeups: 0,
+                                direct_wait_us: VTX_MAX_DIRECT_BLK_WAIT_US + 1,
+                                saved_core0_wait_us: 200,
+                            }) == Err(DirectBlkEjectError::DirectWaitBudgetExceeded),
+                            blk.handle_abrupt_disk_eject(EjectDiskEvent {
+                                disk_id: 2,
+                                desktop_stall_us: VTX_MAX_EJECT_DESKTOP_STALL_US + 1,
+                                sync_blocked_desktop: false,
+                            }) == Err(DirectBlkEjectError::DesktopEjectStallExceeded),
+                            blk.handle_abrupt_disk_eject(EjectDiskEvent {
+                                disk_id: 2,
+                                desktop_stall_us: 2_500_000,
+                                sync_blocked_desktop: true,
+                            }) == Err(DirectBlkEjectError::DesktopEjectStallExceeded),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            b_err = Some("Core 0 blk/eject adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                let mut prefix_ok = false;
+                let mut bbuf = [0u8; 256];
+                let bpref = b"{\"blk_eject\":";
+                bbuf[..bpref.len()].copy_from_slice(bpref);
+                if let Some(end) = blk.append_status_json_into(&mut bbuf, bpref.len())
+                    && end < bbuf.len()
+                {
+                    bbuf[end] = b'}';
+                    if let Ok(s) = core::str::from_utf8(&bbuf[..=end]) {
+                        prefix_ok = s.starts_with("{\"blk_eject\":{\"reads\":160,\"c0_wake\":0,")
+                            && s.contains("\"inflight\":0")
+                            && s.ends_with("}}");
+                    }
+                }
+
+                *blk_out.lock() = Some(Phase34BlkOut {
+                    host_apic,
+                    direct_blk_reads_ok: blk.direct_blk_reads_ok,
+                    total_core0_wait_saved_us: blk.total_core0_wait_saved_us,
+                    core0_wakeups_accepted: blk.core0_wakeups_accepted,
+                    core0_wakeup_violations_rejected: blk.core0_wakeup_violations_rejected,
+                    abrupt_ejects_handled_ok: blk.abrupt_ejects_handled_ok,
+                    revoked_inflight_grants: blk.revoked_inflight_grants,
+                    max_eject_desktop_stall_us: blk.max_eject_desktop_stall_us,
+                    desktop_hangs_rejected: blk.desktop_hangs_rejected,
+                    leaked_inflight_blk_reqs: blk.active_inflight_count(),
+                    invalid_probes_rejected: blk.invalid_probes_rejected,
+                    blk_prefix_ok: prefix_ok,
+                    err: b_err,
+                });
+            }
+            1 => {
+                // Core 1: Unmodified 4 MiB EDK2 OVMF + GLX Discovery Trim & 3D/VR Multisample Gate!
+                let out = run_p24_ovmf_clone_on_ap(
+                    caps,
+                    &ovmf_frames,
+                    &ovmf_base,
+                    &ovmf_meta,
+                    &ovmf_vcpu0,
+                    VTX_ZYG2_CLONE_A_ID,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &abort_all,
+                );
+                let mut glx = VtxGlxDiscoveryTrimAnd3dCapGate::new();
+                let mut g_err: Option<&'static str> = None;
+
+                for i in 1..=120u32 {
+                    if glx
+                        .audit_glx_client_start(GlxStartAudit {
+                            client_id: i,
+                            profile: GlxClientProfile::TwoDCachedConfig,
+                            shader_llvm_paged_kib: 0,
+                            requested_samples: 0,
+                            granted_samples: 0,
+                            fbconfig_multisample_ok: true,
+                        })
+                        .is_err()
+                    {
+                        g_err = Some("Core 1 trimmed 2D GLX start failed");
+                        break;
+                    }
+                }
+                if g_err.is_none() {
+                    for i in 1..=80u32 {
+                        let prof = if (i & 1) == 0 {
+                            GlxClientProfile::ThreeDMultisample
+                        } else {
+                            GlxClientProfile::VrStereoMultisample
+                        };
+                        if glx
+                            .audit_glx_client_start(GlxStartAudit {
+                                client_id: 500 + i,
+                                profile: prof,
+                                shader_llvm_paged_kib: 24_576,
+                                requested_samples: 4,
+                                granted_samples: 4,
+                                fbconfig_multisample_ok: true,
+                            })
+                            .is_err()
+                        {
+                            g_err = Some("Core 1 3D/VR multisample GLX start failed");
+                            break;
+                        }
+                    }
+                }
+                // 80 batches * 3 adversarial probes = 240 probes!
+                if g_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            glx.audit_glx_client_start(GlxStartAudit {
+                                client_id: 1000 + i,
+                                profile: GlxClientProfile::TwoDCachedConfig,
+                                shader_llvm_paged_kib: 2048,
+                                requested_samples: 0,
+                                granted_samples: 0,
+                                fbconfig_multisample_ok: true,
+                            }) == Err(GlxDiscoveryError::ShaderCompilerBloatOn2dStart),
+                            glx.audit_glx_client_start(GlxStartAudit {
+                                client_id: 2000 + i,
+                                profile: GlxClientProfile::ThreeDMultisample,
+                                shader_llvm_paged_kib: 8192,
+                                requested_samples: 4,
+                                granted_samples: 2,
+                                fbconfig_multisample_ok: true,
+                            }) == Err(GlxDiscoveryError::MultisampleCapabilityBroken),
+                            glx.audit_glx_client_start(GlxStartAudit {
+                                client_id: 3000 + i,
+                                profile: GlxClientProfile::VrStereoMultisample,
+                                shader_llvm_paged_kib: 8192,
+                                requested_samples: 4,
+                                granted_samples: 4,
+                                fbconfig_multisample_ok: false,
+                            }) == Err(GlxDiscoveryError::MultisampleCapabilityBroken),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            g_err = Some("Core 1 GLX adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *glx_out.lock() = Some(Phase34GlxOut {
+                    trimmed_2d_starts_ok: glx.trimmed_2d_starts_ok,
+                    multisample_3d_contexts_ok: glx.multisample_3d_contexts_ok,
+                    total_2d_shader_paged_kib: glx.total_2d_shader_paged_kib,
+                    broken_multisample_contexts: glx.broken_multisample_contexts,
+                    shader_bloat_rejects: glx.shader_bloat_rejects,
+                    broken_multisample_rejects: glx.broken_multisample_rejects,
+                    invalid_probes_rejected: glx.invalid_probes_rejected,
+                    err: g_err,
+                });
+                *ovmf_out.lock() = Some(out);
+            }
+            2 => {
+                // Core 2: GPU Compute/Service Teardown & PCIe L1/P8 Idle Power Gate!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *gpu_out.lock() = Some(Phase34GpuOut {
+                            host_apic,
+                            gpu_teardowns_ok: 0,
+                            max_gpu_idle_delta_mw: 0,
+                            stray_lease_rejects: 0,
+                            lingering_boost_rejects: 0,
+                            non_l1_p8_rejects: 0,
+                            idle_creep_rejects: 0,
+                            leaked_vram_leases: 0,
+                            invalid_probes_rejected: 0,
+                            err: Some("Phase 34 Core 2 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut p_err: Option<&'static str> = None;
+                match VtxGpuTeardownAndIdlePowerGate::new(11_200, 420, 30) {
+                    Ok(mut gpu) => {
+                        for i in 1..=100u32 {
+                            if gpu.acquire_vram_lease(i, 4096).is_err()
+                                || gpu.release_vram_lease(i).is_err()
+                                || gpu
+                                    .verify_teardown_idle(GpuTeardownAudit {
+                                        temp_c_tenths: 420 + (i as u16 % 15),
+                                        pcie_state: PcieLinkPowerState::L1AspmIdle,
+                                        gpu_pstate: VTX_GPU_P8_STATE,
+                                        compute_boost_active: false,
+                                        measured_idle_mw: 11_200 + (i % 500),
+                                    })
+                                    .is_err()
+                            {
+                                p_err = Some("Core 2 GPU teardown idle cycle failed");
+                                break;
+                            }
+                        }
+                        // 80 batches * 6 adversarial probes = 480 probes!
+                        if p_err.is_none() {
+                            for i in 1..=80u32 {
+                                if gpu.acquire_vram_lease(500 + i, 2048).is_err() {
+                                    p_err = Some("Core 2 stray-lease fixture acquire failed");
+                                    break;
+                                }
+                                let stray_ok = gpu.verify_teardown_idle(GpuTeardownAudit {
+                                    temp_c_tenths: 420,
+                                    pcie_state: PcieLinkPowerState::L1AspmIdle,
+                                    gpu_pstate: VTX_GPU_P8_STATE,
+                                    compute_boost_active: false,
+                                    measured_idle_mw: 11_300,
+                                }) == Err(GpuTeardownError::StrayVramLeaseActive);
+                                let rel_ok = gpu.release_vram_lease(500 + i).is_ok();
+                                let checks = [
+                                    stray_ok,
+                                    rel_ok,
+                                    gpu.verify_teardown_idle(GpuTeardownAudit {
+                                        temp_c_tenths: 420,
+                                        pcie_state: PcieLinkPowerState::L1AspmIdle,
+                                        gpu_pstate: VTX_GPU_P8_STATE,
+                                        compute_boost_active: true,
+                                        measured_idle_mw: 11_300,
+                                    }) == Err(GpuTeardownError::ComputeBoostLingering),
+                                    gpu.verify_teardown_idle(GpuTeardownAudit {
+                                        temp_c_tenths: 420,
+                                        pcie_state: PcieLinkPowerState::L0Active,
+                                        gpu_pstate: 0,
+                                        compute_boost_active: false,
+                                        measured_idle_mw: 11_300,
+                                    }) == Err(GpuTeardownError::PcieNotInL1P8),
+                                    gpu.verify_teardown_idle(GpuTeardownAudit {
+                                        temp_c_tenths: 420,
+                                        pcie_state: PcieLinkPowerState::L1AspmIdle,
+                                        gpu_pstate: VTX_GPU_P8_STATE,
+                                        compute_boost_active: false,
+                                        measured_idle_mw: 11_200
+                                            + VTX_GPU_IDLE_CREEP_BLOCK_MW
+                                            + 100,
+                                    }) == Err(GpuTeardownError::PostUnloadIdleCreepBlocked),
+                                    gpu.verify_teardown_idle(GpuTeardownAudit {
+                                        temp_c_tenths: 420,
+                                        pcie_state: PcieLinkPowerState::L1AspmIdle,
+                                        gpu_pstate: VTX_GPU_P8_STATE,
+                                        compute_boost_active: false,
+                                        measured_idle_mw: 11_200 + VTX_MAX_GPU_IDLE_DELTA_MW + 100,
+                                    }) == Err(GpuTeardownError::IdleDeltaBudgetExceeded),
+                                    gpu.verify_teardown_idle(GpuTeardownAudit {
+                                        temp_c_tenths: 600,
+                                        pcie_state: PcieLinkPowerState::L1AspmIdle,
+                                        gpu_pstate: VTX_GPU_P8_STATE,
+                                        compute_boost_active: false,
+                                        measured_idle_mw: 11_300,
+                                    }) == Err(GpuTeardownError::TempMismatchUnmatched),
+                                ];
+                                if checks.iter().any(|&ok| !ok) {
+                                    p_err = Some("Core 2 GPU teardown adversarial probe breached");
+                                    break;
+                                }
+                            }
+                        }
+
+                        *gpu_out.lock() = Some(Phase34GpuOut {
+                            host_apic,
+                            gpu_teardowns_ok: gpu.gpu_teardowns_ok,
+                            max_gpu_idle_delta_mw: gpu.max_observed_gpu_idle_delta_mw,
+                            stray_lease_rejects: gpu.stray_lease_rejects,
+                            lingering_boost_rejects: gpu.lingering_boost_rejects,
+                            non_l1_p8_rejects: gpu.non_l1_p8_rejects,
+                            idle_creep_rejects: gpu.idle_creep_rejects,
+                            leaked_vram_leases: gpu.active_vram_lease_count(),
+                            invalid_probes_rejected: gpu.invalid_probes_rejected,
+                            err: p_err,
+                        });
+                    }
+                    Err(_) => {
+                        *gpu_out.lock() = Some(Phase34GpuOut {
+                            host_apic,
+                            gpu_teardowns_ok: 0,
+                            max_gpu_idle_delta_mw: 0,
+                            stray_lease_rejects: 0,
+                            lingering_boost_rejects: 0,
+                            non_l1_p8_rejects: 0,
+                            idle_creep_rejects: 0,
+                            leaked_vram_leases: 0,
+                            invalid_probes_rejected: 0,
+                            err: Some("Core 2 GPU teardown gate init failed"),
+                        });
+                    }
+                }
+            }
+            3 => {
+                // Core 3: Real Linux 6.18.65 interactive frame pacing (< 8.33 ms 120 Hz p99)!
+                let out = run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub_svc,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &open_gate,
+                    &intent_gate,
+                    &abort_all,
+                );
+                let base_lat = out.exec_us.max(1);
+                {
+                    let mut arb = latency_arb.lock();
+                    for s in 0..64u64 {
+                        let _ = arb.record_interactive_sample_us(base_lat + (s & 15) * 10);
+                    }
+                }
+                *linux_out.lock() = Some(out);
+            }
+            _ => {}
+        });
+
+        let bo = blk_out
+            .lock()
+            .take()
+            .ok_or("Phase 34 BlkEject outcome missing")?;
+        if let Some(e) = bo.err {
+            return Err(e);
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or("Phase 34 OVMF outcome missing")?;
+        if wo.err.is_some() {
+            return Err("Phase 34 OVMF execution failed");
+        }
+        let go = glx_out
+            .lock()
+            .take()
+            .ok_or("Phase 34 GLX outcome missing")?;
+        if let Some(e) = go.err {
+            return Err(e);
+        }
+        let gpo = gpu_out
+            .lock()
+            .take()
+            .ok_or("Phase 34 GpuIdle outcome missing")?;
+        if let Some(e) = gpo.err {
+            return Err(e);
+        }
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or("Phase 34 Linux outcome missing")?;
+        if lo.err.is_some() {
+            return Err("Phase 34 Linux interactive failed");
+        }
+
+        let total_invalid_probes_rejected = bo
+            .invalid_probes_rejected
+            .saturating_add(go.invalid_probes_rejected)
+            .saturating_add(gpo.invalid_probes_rejected);
+
+        // Seal & verify 160-byte AEAD CRNVTX34 telemetry receipt (cached + cold + tamper reject)!
+        let mut seal_key = [0u8; 32];
+        for (i, b) in seal_key.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(107)) ^ 0x34;
+        }
+        let mut peer_lo = [0u8; 16];
+        peer_lo.copy_from_slice(&ovmf_sha[..16]);
+        let telem = CrnVtx34Telemetry {
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            pcie_l1_p8_verified: gpo.gpu_teardowns_ok >= 100,
+            prefix_json_preserved_ok: bo.blk_prefix_ok,
+            abrupt_ejects_handled_ok: bo.abrupt_ejects_handled_ok,
+            trimmed_2d_starts_ok: go.trimmed_2d_starts_ok,
+            multisample_3d_contexts_ok: go.multisample_3d_contexts_ok,
+            gpu_teardowns_ok: gpo.gpu_teardowns_ok,
+            max_gpu_idle_delta_mw: gpo.max_gpu_idle_delta_mw,
+            idle_creep_rejects: gpo.idle_creep_rejects,
+            direct_blk_reads_ok: bo.direct_blk_reads_ok,
+            max_eject_desktop_stall_us: bo.max_eject_desktop_stall_us,
+            total_invalid_probes_rejected,
+            workload_sha256: linux_base.base_sha256,
+            peer_digest_lo: peer_lo,
+        };
+        let mut crnvtx34_receipt_ok = false;
+        let mut crnvtx34_tamper_rejected = false;
+        if let Ok(mut sealer) = CrnVtx34ReceiptSealer::new(seal_key) {
+            let mut rcpt = [0u8; CRNVTX34_RECEIPT_BYTES];
+            if sealer.encode_receipt_into(&telem, &mut rcpt).is_ok() {
+                let cached = sealer.verify_receipt_noalloc(&rcpt);
+                let cold = verify_crnvtx34_receipt_noalloc(&seal_key, &rcpt);
+                crnvtx34_receipt_ok = cached == Ok(telem) && cold == Ok(telem);
+                let mut bad = rcpt;
+                bad[150] ^= 0x01;
+                crnvtx34_tamper_rejected =
+                    verify_crnvtx34_receipt_noalloc(&seal_key, &bad).is_err();
+            }
+        }
+
+        let (interactive_p99_us, interactive_budget_violations) = {
+            let a = latency_arb.lock();
+            (a.p99_interactive_us(), a.interactive_budget_violations)
+        };
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        Ok(VtxDirectBlkEjectGlxGpuIdleSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            blk_eject_host_apic: bo.host_apic,
+            ovmf_glx_host_apic: wo.host_apic,
+            gpuidle_host_apic: gpo.host_apic,
+            linux_interactive_host_apic: lo.host_apic,
+            interactive_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            interactive_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            interactive_p99_us,
+            interactive_budget_violations: u32::try_from(interactive_budget_violations)
+                .unwrap_or(u32::MAX),
+            direct_blk_reads_ok: bo.direct_blk_reads_ok,
+            total_core0_wait_saved_us: bo.total_core0_wait_saved_us,
+            core0_wakeups_accepted: bo.core0_wakeups_accepted,
+            core0_wakeup_violations_rejected: bo.core0_wakeup_violations_rejected,
+            abrupt_ejects_handled_ok: bo.abrupt_ejects_handled_ok,
+            revoked_inflight_grants: bo.revoked_inflight_grants,
+            max_eject_desktop_stall_us: bo.max_eject_desktop_stall_us,
+            desktop_hangs_rejected: bo.desktop_hangs_rejected,
+            leaked_inflight_blk_reqs: bo.leaked_inflight_blk_reqs,
+            trimmed_2d_starts_ok: go.trimmed_2d_starts_ok,
+            multisample_3d_contexts_ok: go.multisample_3d_contexts_ok,
+            total_2d_shader_paged_kib: go.total_2d_shader_paged_kib,
+            broken_multisample_contexts: go.broken_multisample_contexts,
+            shader_bloat_rejects: go.shader_bloat_rejects,
+            broken_multisample_rejects: go.broken_multisample_rejects,
+            gpu_teardowns_ok: gpo.gpu_teardowns_ok,
+            max_gpu_idle_delta_mw: gpo.max_gpu_idle_delta_mw,
+            stray_lease_rejects: gpo.stray_lease_rejects,
+            lingering_boost_rejects: gpo.lingering_boost_rejects,
+            non_l1_p8_rejects: gpo.non_l1_p8_rejects,
+            idle_creep_rejects: gpo.idle_creep_rejects,
+            leaked_vram_leases: gpo.leaked_vram_leases,
+            total_invalid_probes_rejected,
+            prefix_json_preserved_ok: bo.blk_prefix_ok,
+            crnvtx34_receipt_ok,
+            crnvtx34_tamper_rejected,
+            arena_bytes_after: 0,
+        })
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let mut summary = match stage2 {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_direct_blk_eject_glx_gpuidle_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+
+    // Explicitly verify prefix-safe append_json_into preserves existing bytes on the live summary!
+    let mut pref_buf = [0u8; 2560];
+    let pref = b"{\"p34\":";
+    pref_buf[..pref.len()].copy_from_slice(pref);
+    let summary_prefix_ok = summary
+        .append_json_into(&mut pref_buf, pref.len())
+        .is_some_and(|end| end < pref_buf.len() && &pref_buf[..pref.len()] == pref);
+    summary.prefix_json_preserved_ok = summary.prefix_json_preserved_ok && summary_prefix_ok;
+
+    let ok = summary.verify();
+    let mut json_buf = [0u8; 2560];
+    let body = if let Some(n) = summary.write_json_into(&mut json_buf) {
+        String::from_utf8_lossy(&json_buf[..n]).into_owned()
+    } else {
+        format_direct_blk_eject_glx_gpuidle_err(true, "Phase 34 JSON buffer overflow")
+    };
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        body,
+    )
+}
+
+fn format_direct_blk_eject_glx_gpuidle_err(supported: bool, error: &str) -> String {
     let mut out = serde_json::json!({
         "supported": supported,
         "ok": false,

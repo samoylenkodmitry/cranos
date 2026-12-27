@@ -1819,6 +1819,27 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     query_param_cow(path, key).map(Cow::into_owned)
 }
 
+fn parse_personal_auth(path: &str, body_part: &str) -> (String, String, u64, u64) {
+    let ns = query_param(path, "ns")
+        .or_else(|| crate::tools::extract_json_str(body_part, "ns"))
+        .unwrap_or_default();
+    let handle_ns = query_param(path, "handle_ns")
+        .or_else(|| crate::tools::extract_json_str(body_part, "handle_ns"))
+        .unwrap_or_else(|| ns.clone());
+    let token = query_param(path, "token")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            crate::tools::extract_json_str(body_part, "token").and_then(|s| s.parse::<u64>().ok())
+        })
+        .or_else(|| crate::tools::extract_json_u64(body_part, "token"))
+        .unwrap_or(0);
+    let generation = query_param(path, "generation")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| crate::tools::extract_json_u64(body_part, "generation"))
+        .unwrap_or(1);
+    (ns, handle_ns, token, generation)
+}
+
 fn extract_json_object_field(body: &str, key: &str) -> Option<String> {
     extract_json_object_field_ref(body, key).map(String::from)
 }
@@ -5144,10 +5165,12 @@ impl NetStack {
                 Ok(sum) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    body.reserve(sum.note.len() + 64);
+                    body.reserve(sum.path.len() + sum.note.len() + 80);
+                    body.push_str("{\"ok\":true,\"path\":\"");
+                    let _ = write_json_escaped(&mut body, &sum.path);
                     let _ = write!(
                         body,
-                        "{{\"ok\":true,\"files\":{},\"tools\":{},\"bytes\":{},\"note\":\"",
+                        "\",\"files\":{},\"tools\":{},\"bytes\":{},\"note\":\"",
                         sum.files, sum.tools, sum.bytes
                     );
                     let _ = write_json_escaped(&mut body, &sum.note);
@@ -5156,6 +5179,106 @@ impl NetStack {
                 }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
             }
+        } else if method == "GET" && path_base == "/personal/status" {
+            let (status, body) = crate::private_volume::personal::status_json();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/personal/namespace" {
+            let name = query_param(path, "name")
+                .or_else(|| crate::tools::extract_json_str(body_part, "name"))
+                .unwrap_or_default();
+            let quota_bytes = query_param(path, "quota_bytes")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "quota_bytes"));
+            let max_files = query_param(path, "max_files")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| {
+                    crate::tools::extract_json_u64(body_part, "max_files").map(|v| v as usize)
+                });
+            let (status, body) =
+                crate::private_volume::personal::open_namespace_json(&name, quota_bytes, max_files);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/personal/quota" {
+            let ns =
+                query_param(path, "ns").or_else(|| crate::tools::extract_json_str(body_part, "ns"));
+            let quota_bytes = query_param(path, "quota_bytes")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "quota_bytes"));
+            let max_files = query_param(path, "max_files")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| {
+                    crate::tools::extract_json_u64(body_part, "max_files").map(|v| v as usize)
+                });
+            let volume_quota_bytes = query_param(path, "volume_quota_bytes")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "volume_quota_bytes"));
+            let (status, body) = crate::private_volume::personal::set_quota_json(
+                ns.as_deref(),
+                quota_bytes,
+                max_files,
+                volume_quota_bytes,
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/personal/write" {
+            let (ns, handle_ns, token, generation) = parse_personal_auth(path, body_part);
+            let rel_path = query_param(path, "path")
+                .or_else(|| crate::tools::extract_json_str(body_part, "path"))
+                .unwrap_or_default();
+            let content = crate::tools::extract_json_str(body_part, "content")
+                .unwrap_or_else(|| String::from(body_part));
+            let (status, body) = crate::private_volume::personal::write_file_json(
+                &ns,
+                &handle_ns,
+                token,
+                generation,
+                &rel_path,
+                content.as_bytes(),
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/personal/read" {
+            let (ns, handle_ns, token, generation) = parse_personal_auth(path, "");
+            let rel_path = query_param(path, "path").unwrap_or_default();
+            match crate::private_volume::personal::read_file_bytes(
+                &ns, &handle_ns, token, generation, &rel_path,
+            ) {
+                Ok(bytes) => {
+                    self.send_api_http_bytes(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &bytes,
+                    );
+                }
+                Err((status, body)) => {
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/personal/list" {
+            let (ns, handle_ns, token, generation) = parse_personal_auth(path, "");
+            let (status, body) = crate::private_volume::personal::list_files_json(
+                &ns, &handle_ns, token, generation,
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/personal/delete" {
+            let (ns, handle_ns, token, generation) = parse_personal_auth(path, body_part);
+            let rel_path = query_param(path, "path")
+                .or_else(|| crate::tools::extract_json_str(body_part, "path"))
+                .unwrap_or_default();
+            let (status, body) = crate::private_volume::personal::delete_file_json(
+                &ns, &handle_ns, token, generation, &rel_path,
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/personal/rename" {
+            let (ns, handle_ns, token, generation) = parse_personal_auth(path, body_part);
+            let from_rel = query_param(path, "from")
+                .or_else(|| crate::tools::extract_json_str(body_part, "from"))
+                .unwrap_or_default();
+            let to_rel = query_param(path, "to")
+                .or_else(|| crate::tools::extract_json_str(body_part, "to"))
+                .unwrap_or_default();
+            let (status, body) = crate::private_volume::personal::rename_file_json(
+                &ns, &handle_ns, token, generation, &from_rel, &to_rel,
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/sandbox/modules" {
             let body = crate::elf_store::list_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5273,9 +5396,12 @@ impl NetStack {
                 Ok(sum) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
+                    body.reserve(sum.path.len() + 64);
+                    body.push_str("{\"ok\":true,\"path\":\"");
+                    let _ = write_json_escaped(&mut body, &sum.path);
                     let _ = writeln!(
                         body,
-                        "{{\"ok\":true,\"files\":{},\"tools\":{},\"bytes\":{}}}",
+                        "\",\"files\":{},\"tools\":{},\"bytes\":{}}}",
                         sum.files, sum.tools, sum.bytes
                     );
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);

@@ -2328,6 +2328,93 @@ def run_test(
                     flush=True,
                 )
 
+            # 35. Intel VT-x Phase 36: Guest Startup Coalesced Idle-Wait & RCU Mount Grace-Period Gate,
+            #     Container Fontconfig & Icon Cache Pre-Build Gate & Resident Service-VM Tickless Idle
+            #     Wakeup Budget Gate (CRNVTX36)!
+            p36_code, raw_p36 = client.post_json("/vm/vtx_rcu_wait_cache_wake_probe", {})
+            p36_resp = json.loads(raw_p36)
+            print(
+                f"POST /vm/vtx_rcu_wait_cache_wake_probe -> HTTP {p36_code}: {json.dumps(p36_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p36_code == 200, (p36_code, p36_resp)
+                assert p36_resp["supported"] is True, p36_resp
+                assert p36_resp["ok"] is True, p36_resp
+                assert p36_resp["error"] is None, p36_resp
+                assert p36_resp["arena_bytes_mid"] == 0, p36_resp
+                assert p36_resp["all_4_simultaneous"] is True, p36_resp
+                p36_apics = [
+                    p36_resp["rcu_wait_host_apic"],
+                    p36_resp["ovmf_cache_host_apic"],
+                    p36_resp["tickless_host_apic"],
+                    p36_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p36_apics)) == 4, p36_resp
+                assert p36_resp["interactive_vpid"] > 0, p36_resp
+                assert p36_resp["ovmf_vpid"] > 0, p36_resp
+                assert p36_resp["interactive_vpid"] != p36_resp["ovmf_vpid"], p36_resp
+                assert p36_resp["interactive_ok"] is True, p36_resp
+                assert p36_resp["ovmf_ok"] is True, p36_resp
+                assert p36_resp["ovmf_pid"] == 4001, p36_resp
+                assert 0 < p36_resp["interactive_p99_us"] < 8_333, p36_resp
+                assert p36_resp["interactive_budget_violations"] == 0, p36_resp
+                assert p36_resp["launches_verified_ok"] >= 120, p36_resp
+                assert p36_resp["coalesced_merges_ok"] >= 120, p36_resp
+                assert 0 < p36_resp["max_coalesced_stall_us"] <= 30_000, p36_resp
+                assert 0 < p36_resp["max_launch_total_idle_wait_us"] <= 80_000, p36_resp
+                assert p36_resp["fragmentation_bypass_rejects"] >= 80, p36_resp
+                assert p36_resp["unexpedited_rcu_stall_rejects"] >= 160, p36_resp
+                assert p36_resp["missing_attribution_rejects"] >= 80, p36_resp
+                assert p36_resp["total_idle_budget_rejects"] >= 80, p36_resp
+                assert p36_resp["leaked_open_launches"] == 0, p36_resp
+                assert p36_resp["cached_starts_verified_ok"] >= 120, p36_resp
+                assert 0 < p36_resp["max_font_count_accepted"] <= 128, p36_resp
+                assert 0 < p36_resp["max_font_scan_us"] <= 15_000, p36_resp
+                assert p36_resp["stale_font_cache_rejects"] >= 80, p36_resp
+                assert p36_resp["missing_icon_cache_rejects"] >= 80, p36_resp
+                assert p36_resp["host_font_leak_rejects"] >= 160, p36_resp
+                assert p36_resp["scan_spike_rejects"] >= 80, p36_resp
+                assert p36_resp["gpu_service_audits_ok"] >= 80, p36_resp
+                assert p36_resp["storage_service_audits_ok"] >= 80, p36_resp
+                assert 0 < p36_resp["max_resident_wake_hz_tenths"] <= 150, p36_resp
+                assert 9_900 <= p36_resp["min_cc6_residency_bps"] <= 10_000, p36_resp
+                assert p36_resp["poll_storm_rejects"] >= 80, p36_resp
+                assert p36_resp["residency_drop_rejects"] >= 80, p36_resp
+                assert p36_resp["stale_pstate_rejects"] >= 80, p36_resp
+                assert p36_resp["unretired_timer_rejects"] >= 80, p36_resp
+                assert p36_resp["total_invalid_probes_rejected"] >= 1000, p36_resp
+                assert p36_resp["prefix_json_preserved_ok"] is True, p36_resp
+                assert p36_resp["crnvtx36_receipt_ok"] is True, p36_resp
+                assert p36_resp["crnvtx36_tamper_rejected"] is True, p36_resp
+                assert p36_resp["arena_bytes_after"] == 0, p36_resp
+                print(
+                    f"PASS Intel VT-x Phase 36 RCU Coalesced Wait + Font/Icon Cache + Resident Tickless (CRNVTX36): "
+                    f"real_linux={p36_resp['real_linux_present']} ovmf={p36_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p36_apics}) p99={p36_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"rcu=(ok:{p36_resp['launches_verified_ok']},merges:{p36_resp['coalesced_merges_ok']},"
+                    f"stall:{p36_resp['max_coalesced_stall_us']}us<=30ms,tot:{p36_resp['max_launch_total_idle_wait_us']}us<=80ms,leaks:0) "
+                    f"cache=(ok:{p36_resp['cached_starts_verified_ok']},fonts:{p36_resp['max_font_count_accepted']}<=128,"
+                    f"scan:{p36_resp['max_font_scan_us']}us<=15ms) "
+                    f"tick=(gpu:{p36_resp['gpu_service_audits_ok']},stor:{p36_resp['storage_service_audits_ok']},"
+                    f"hz:{p36_resp['max_resident_wake_hz_tenths']/10:.1f}<=15.0,cc6:{p36_resp['min_cc6_residency_bps']/100:.2f}%>=99%) "
+                    f"rej={p36_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p36_resp['arena_bytes_mid']},after:{p36_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p36_code == 501, (p36_code, p36_resp)
+                assert p36_resp["supported"] is False, p36_resp
+                assert p36_resp["ok"] is False, p36_resp
+                assert isinstance(p36_resp["error"], str) and p36_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p36_resp
+                print(
+                    f"PASS Intel VT-x Phase 36 RCU/Cache/Tickless probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p36_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

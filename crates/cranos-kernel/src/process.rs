@@ -379,6 +379,8 @@ pub struct Process {
     output: usize,
     first: bool,
     pub(crate) services: Services,
+    /// The end of the process drops a save that still runs.
+    pub save: files::Save,
 }
 
 impl Process {
@@ -453,6 +455,7 @@ impl Process {
             output,
             first: true,
             services: Services::open(file, bytes, data_policy, audio_policy, backup),
+            save: files::Save::None,
             work: None,
             spare_context: None,
             stats: Stats::default(),
@@ -592,6 +595,7 @@ impl Process {
             op,
             files::READ
                 | files::WRITE
+                | files::WRITE_LATER
                 | files::READ_SELECTED
                 | audio::PLAY
                 | audio::STREAM
@@ -603,7 +607,21 @@ impl Process {
             }
             let start = cpu::now_nanos();
             let len = (reply & service::LENGTH) as usize;
-            if matches!(op, files::READ | files::WRITE | files::READ_SELECTED) {
+            let is_file = matches!(
+                op,
+                files::READ | files::WRITE | files::WRITE_LATER | files::READ_SELECTED
+            );
+            if is_file && !self.save.is_none() {
+                work.event = files::BUSY;
+            } else if op == files::WRITE_LATER {
+                work.event = match self.services.file_request(files::WRITE, len, buffer) {
+                    Ok(request) => {
+                        self.save = files::Save::Runs(request);
+                        files::OK
+                    }
+                    Err(error) => error,
+                };
+            } else if is_file {
                 match self.services.file_request(op, len, buffer) {
                     Ok(request) => work.io = Some((start, request)),
                     Err(error) => work.event = error,

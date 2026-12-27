@@ -2,7 +2,6 @@
 //! request data can outlive an entry. A stop drops the private reply.
 use crate::nvme;
 use alloc::sync::Arc;
-use core::pin::Pin;
 use cranos_runtime::files::{
     self, AsyncVolume, Config, DENIED, IO, Namespace, PAGE, Result, SIZE, UNAVAILABLE,
 };
@@ -52,7 +51,7 @@ pub struct PrivateFiles {
     backup: Option<Namespace>,
 }
 
-pub type Request = Pin<Box<dyn Future<Output = Result<(u64, Vec<u8>)>> + Send>>;
+pub use files::Request;
 
 impl PrivateFiles {
     pub fn open(file: &str, bytes: &[u8], raw: &[u8], backup: &[u8]) -> Result<Self> {

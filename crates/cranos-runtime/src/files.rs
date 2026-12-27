@@ -1,12 +1,15 @@
 //! A small, dedicated data volume for private application files. Each namespace
 //! owns two complete snapshots. The operator provisions slots outside the OS.
 use alloc::{
+    boxed::Box,
     string::String,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
 use sha2::{Digest, Sha256};
 
 pub const SLOTS: u8 = 16;
@@ -25,11 +28,64 @@ pub const WRITE: u64 = 0x4352_4649_0002_0000;
 pub const READ_SELECTED: u64 = 0x4352_4649_0003_0000;
 /// A new desktop grant or a revocation prompts a fresh service request.
 pub const SELECTION_CHANGED: u64 = 0x4352_4649_0004_0000;
+/// A write that returns at once. `OK` says that CranOS has a copy of the data. The event [`SAVED`] brings the
+/// result. Until then each other file request of the program gets `BUSY`.
+pub const WRITE_LATER: u64 = 0x4352_4649_0005_0000;
+/// The end of a [`WRITE_LATER`]. [`saved`] gives its result.
+pub const SAVED: u64 = 0x4352_4649_0006_0000;
 pub const EXISTS: u64 = 0x4653_0009_0000_0000;
 pub const BUSY: u64 = 0x4653_0008_0000_0000;
 pub use crate::service::{
     DENIED, FULL, INVALID, IO, LENGTH, MAX_REQUESTS, MISSING, OK, Result, UNAVAILABLE,
 };
+
+/// The result of a save, if `event` is its end.
+pub fn saved(event: u64) -> Option<u64> {
+    (event & !LENGTH == SAVED).then_some(OK >> 48 << 48 | (event & LENGTH) << 32)
+}
+
+/// A request owns its message. It returns the result and the message for the program.
+pub type Request = Pin<Box<dyn Future<Output = Result<(u64, Vec<u8>)>> + Send>>;
+
+/// The save of one program that goes on beside its other work.
+#[derive(Default)]
+pub enum Save {
+    #[default]
+    None,
+    Runs(Request),
+    /// The program does not know the result yet.
+    Ended(u64),
+}
+
+impl Save {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn has_ended(&self) -> bool {
+        matches!(self, Self::Ended(_))
+    }
+
+    /// One turn of the desktop core. It never waits.
+    pub fn step(&mut self) {
+        if let Self::Runs(request) = self
+            && let Poll::Ready(result) = request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            *self = Self::Ended(result.map_or_else(|error| error, |_| OK));
+        }
+    }
+
+    /// The event for the program, once after the end of the save.
+    pub fn event(&mut self) -> Option<u64> {
+        let Self::Ended(status) = *self else {
+            return None;
+        };
+        *self = Self::None;
+        Some(SAVED | status >> 32 & LENGTH)
+    }
+}
 
 pub trait Volume {
     fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<()>;

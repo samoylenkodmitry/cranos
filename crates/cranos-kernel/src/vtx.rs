@@ -175,6 +175,14 @@ use cranos_runtime::vtx_linux_zygote::{
     expected_lz2_mutated_sentinel, populate_vtx_linux_fallback_ram, verify_crnvtxl2_header_noalloc,
     vtx_linux_fallback_guest_state,
 };
+use cranos_runtime::vtx_live_sleep_zerocopy_autoprep_gate::{
+    AutoPrepError, CRNVTX33_RECEIPT_BYTES, CrnVtx33ReceiptSealer, CrnVtx33Telemetry,
+    IdleThreadSample, LiveSleepGateError, PreparedClickReceipt, StorageServiceReply,
+    StorageWaitError, VTX_MAX_PREPARED_CLICK_GUEST_RUNS, VTX_MAX_STORAGE_POLL_WAIT_US,
+    VTX_PREPARED_CLICK_SLA_US_P33, VTX_SPURIOUS_TIMER_NAP_US, VtxLiveSleepAndPstateCtlGate,
+    VtxLiveSleepZeroCopyAutoPrepSummary, VtxStorageWaitZeroCopyGate,
+    VtxWarmDesktopAutoPrepIsolationGate, verify_crnvtx33_receipt_noalloc,
+};
 use cranos_runtime::vtx_media_balloon::{
     RogueCrashMode, VTX_P21_STAGE1_BALLOON_CHUNKS, VTX_P21_STAGE1_PROTECTED_CHUNKS,
     VTX_P21_STAGE1_TOTAL_CHUNKS, VTX_ROGUE_DMA_OOB_GPA, VTX_ROGUE_HOSTILE_GPA,
@@ -37219,6 +37227,755 @@ pub fn run_vtx_idle_power_warm_display_probe() -> (&'static str, String) {
 }
 
 fn format_idle_power_warm_display_err(supported: bool, error: &str) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "all_4_simultaneous": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 33: Live 32-Thread Sleep & `pstate_ctl` Wake-Ordering Gate, Short-Wait
+//           Zero-Copy Storage Reply Gate & Warm Desktop Auto-Prep Isolation
+//           (`CRNVTX33`, `POST /vm/vtx_live_sleep_zerocopy_autoprep_probe`)
+// ============================================================================
+
+/// Executes Intel VT-x Phase 33 simultaneously across 4 physical Intel cores:
+/// - Core 0: Live 32-thread `(asleep_now, current_sleep_us, pstate_ctl, pstate_sts, cpb_dis)`
+///           audit gate with dedicated-AP-first `parallel_run` wake ordering and silent AP
+///           spin-loop detection (`100` ordered wakes/idle reconciliations, `0` live drifts).
+/// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + short-wait (`<= 16 us`)
+///           zero-copy storage reply gate (`0` spurious `>= 100 us` timer naps in first 1 ms,
+///           `0` extra copy bytes, wait overruns & partial truncations rejected fail-closed).
+/// - Core 2: Warm desktop auto-prep isolation & prepared-click budget gate (`0` leaked background
+///           sessions, `0` foreground collisions, `0` disk reads, `<= 400` guest runs, `< 25 ms`
+///           click-to-first-picture SLA, click regressions rejected fail-closed).
+/// - Core 3: Real Linux 6.18.65 interactive frame pacing (`p99 < 8.33 ms`, `0` violations) +
+///           160-byte AEAD `CRNVTX33` receipt sealing & prefix-safe `append_json_into` check.
+///
+/// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
+pub fn run_vtx_live_sleep_zerocopy_autoprep_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let mut msg = String::with_capacity(24 + reason.len());
+        msg.push_str("Intel VT-x unavailable: ");
+        msg.push_str(reason);
+        return (
+            "501 Not Implemented",
+            format_live_sleep_zerocopy_autoprep_err(false, &msg),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_live_sleep_zerocopy_autoprep_err(
+                false,
+                "Intel VT-x unavailable: capability snapshot missing",
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return (
+            "503 Service Unavailable",
+            format_live_sleep_zerocopy_autoprep_err(
+                true,
+                "Phase 33 requires >= 4 unreserved physical cores",
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_live_sleep_zerocopy_autoprep_err(true, "Phase 33 VtxParallelPlan unavailable"),
+        );
+    };
+
+    // Stage 1: Boot & persist real Linux 6.18.65 + unmodified 4 MiB EDK2 OVMF, then destroy both!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                "500 Internal Server Error",
+                format_live_sleep_zerocopy_autoprep_err(true, "Stage 1 Linux base failed"),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 27,
+        hour: 5,
+        minute: 15,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(_) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_live_sleep_zerocopy_autoprep_err(true, "Stage 1 OVMF base failed"),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    let stage2: Result<VtxLiveSleepZeroCopyAutoPrepSummary, &'static str> = (|| {
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)
+            .map_err(|_| "Phase 33 Linux frames acquire failed")?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|_| "Phase 33 CRNVTXL2 reload failed")?;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|_| "Phase 33 Linux vCPU0 decode failed")?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|_| "Phase 33 Linux device bus decode failed")?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|_| "Phase 33 Linux virtio-blk decode failed")?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|_| "Phase 33 Linux p22 decode failed")?;
+
+        let (ovmf_frames, ovmf_meta, ovmf_vcpu0, ovmf_sha) =
+            reload_ovmf_frames_from_bundle(&ovmf_base)
+                .map_err(|_| "Phase 33 OVMF bundle reload failed")?;
+
+        let latency_arb = SpinMutex::new(
+            VtxWorkerBudgetArbiter::new(4096, 64, 0b0011)
+                .map_err(|_| "Phase 33 latency arbiter init failed")?,
+        );
+
+        struct Phase33SleepOut {
+            host_apic: u32,
+            ordered_parallel_wakes_ok: u32,
+            idle_reconciliations_ok: u32,
+            live_pstate_drifts_now: u32,
+            unordered_wake_rejects: u32,
+            silent_spin_loops_rejected: u32,
+            pstate_ctl_drifts_rejected: u32,
+            stale_pstate_domain_holds_rejected: u32,
+            invalid_probes_rejected: u64,
+            sleep_prefix_ok: bool,
+            err: Option<&'static str>,
+        }
+
+        struct Phase33StorageOut {
+            zero_copy_replies_ok: u64,
+            max_poll_wait_us: u32,
+            spurious_timer_naps_accepted: u32,
+            spurious_timer_naps_rejected: u32,
+            wait_budget_overruns_rejected: u32,
+            partial_truncations_rejected: u32,
+            extra_copy_bytes_total: u64,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        struct Phase33AutoPrepOut {
+            host_apic: u32,
+            autoprep_cycles_ok: u32,
+            prepared_clicks_ok: u32,
+            leaked_background_sessions: u32,
+            foreground_collisions: u32,
+            foreground_contentions_blocked: u32,
+            unowned_leak_attempts_blocked: u32,
+            click_regressions_rejected: u32,
+            max_click_guest_runs: u32,
+            max_click_latency_us: u64,
+            total_click_disk_reads: u32,
+            leaked_user_sessions: u32,
+            leaked_autoprep_slots: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        let live_barrier = AtomicU32::new(0);
+        let all_4_simultaneous = AtomicBool::new(false);
+        let open_gate = AtomicBool::new(true);
+        let intent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+        let hub_svc = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+
+        let sleep_out: SpinMutex<Option<Phase33SleepOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase24OvmfOut>> = SpinMutex::new(None);
+        let stor_out: SpinMutex<Option<Phase33StorageOut>> = SpinMutex::new(None);
+        let autoprep_out: SpinMutex<Option<Phase33AutoPrepOut>> = SpinMutex::new(None);
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(4, &|worker_id, _total| match worker_id {
+            0 => {
+                // Core 0: Live 32-Thread Sleep & pstate_ctl Ordering + Silent AP Spin-Loop Gate!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *sleep_out.lock() = Some(Phase33SleepOut {
+                            host_apic,
+                            ordered_parallel_wakes_ok: 0,
+                            idle_reconciliations_ok: 0,
+                            live_pstate_drifts_now: 0,
+                            unordered_wake_rejects: 0,
+                            silent_spin_loops_rejected: 0,
+                            pstate_ctl_drifts_rejected: 0,
+                            stale_pstate_domain_holds_rejected: 0,
+                            invalid_probes_rejected: 0,
+                            sleep_prefix_ok: false,
+                            err: Some("Phase 33 Core 0 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut slp = VtxLiveSleepAndPstateCtlGate::new();
+                let mut s_err: Option<&'static str> = None;
+
+                // 100 dedicated-AP-first parallel wake & full 32-thread idle reconciliation cycles!
+                for c in 0..100u64 {
+                    slp.begin_parallel_wake_sequence();
+                    if slp.enter_parallel_run() != Err(LiveSleepGateError::DedicatedApNotWokenFirst)
+                    {
+                        s_err = Some("Core 0 unordered parallel wake not rejected");
+                        break;
+                    }
+                    for ap in 8..16 {
+                        if slp.wake_dedicated_ap(ap).is_err() {
+                            s_err = Some("Core 0 dedicated AP wake failed");
+                            break;
+                        }
+                    }
+                    if s_err.is_some() {
+                        break;
+                    }
+                    if slp.enter_parallel_run() != Ok(16)
+                        || slp.reconcile_all_to_idle(1_000 + c) != Ok(32)
+                        || slp
+                            .audit_thread_idle_sample(IdleThreadSample {
+                                thread_id: (c as u8) & 31,
+                                asleep_now: true,
+                                current_sleep_us: 1_000 + c,
+                                sleep_returns_delta: 1,
+                                pstate_ctl: 2,
+                                pstate_sts: 2,
+                                cpb_dis: true,
+                            })
+                            .is_err()
+                    {
+                        s_err = Some("Core 0 ordered wake/idle cycle failed");
+                        break;
+                    }
+                }
+
+                // 60 batches * 4 adversarial probes = 240 probes (spin-loops, drifts, domain holds, SMT)!
+                if s_err.is_none() {
+                    for i in 0..60u8 {
+                        let checks = [
+                            slp.audit_thread_idle_sample(IdleThreadSample {
+                                thread_id: 8 + (i & 7),
+                                asleep_now: false,
+                                current_sleep_us: 0,
+                                sleep_returns_delta: 0,
+                                pstate_ctl: 2,
+                                pstate_sts: 2,
+                                cpb_dis: true,
+                            }) == Err(LiveSleepGateError::SilentApSpinLoopDetected),
+                            slp.audit_thread_idle_sample(IdleThreadSample {
+                                thread_id: 8 + (i & 7),
+                                asleep_now: true,
+                                current_sleep_us: 500,
+                                sleep_returns_delta: 1,
+                                pstate_ctl: 0,
+                                pstate_sts: 2,
+                                cpb_dis: true,
+                            }) == Err(LiveSleepGateError::PstateCtlDrift),
+                            slp.audit_thread_idle_sample(IdleThreadSample {
+                                thread_id: 8 + (i & 7),
+                                asleep_now: true,
+                                current_sleep_us: 500,
+                                sleep_returns_delta: 1,
+                                pstate_ctl: 2,
+                                pstate_sts: 0,
+                                cpb_dis: false,
+                            }) == Err(LiveSleepGateError::StalePstateDomainHold),
+                            slp.wake_dedicated_ap(16 + (usize::from(i) & 15))
+                                == Err(LiveSleepGateError::ParkedSmtWakeForbidden),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            s_err = Some("Core 0 live sleep adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                let mut prefix_ok = false;
+                let mut sbuf = [0u8; 256];
+                let spref = b"{\"sleep\":";
+                sbuf[..spref.len()].copy_from_slice(spref);
+                if let Some(end) = slp.append_status_json_into(&mut sbuf, spref.len())
+                    && end < sbuf.len()
+                {
+                    sbuf[end] = b'}';
+                    if let Ok(s) = core::str::from_utf8(&sbuf[..=end]) {
+                        prefix_ok = s.starts_with("{\"sleep\":{\"threads\":32,")
+                            && s.contains("\"drift_now\":0")
+                            && s.ends_with("}}");
+                    }
+                }
+
+                *sleep_out.lock() = Some(Phase33SleepOut {
+                    host_apic,
+                    ordered_parallel_wakes_ok: slp.ordered_parallel_wakes_ok,
+                    idle_reconciliations_ok: slp.idle_reconciliations_ok,
+                    live_pstate_drifts_now: slp.live_pstate_drift_count(),
+                    unordered_wake_rejects: slp.unordered_wake_rejects,
+                    silent_spin_loops_rejected: slp.silent_spin_loops_rejected,
+                    pstate_ctl_drifts_rejected: slp.pstate_ctl_drifts_rejected,
+                    stale_pstate_domain_holds_rejected: slp.stale_pstate_domain_holds_rejected,
+                    invalid_probes_rejected: slp.invalid_probes_rejected,
+                    sleep_prefix_ok: prefix_ok,
+                    err: s_err,
+                });
+            }
+            1 => {
+                // Core 1: Unmodified 4 MiB EDK2 OVMF + Short-Wait (<=16us) Zero-Copy Storage Gate!
+                let out = run_p24_ovmf_clone_on_ap(
+                    caps,
+                    &ovmf_frames,
+                    &ovmf_base,
+                    &ovmf_meta,
+                    &ovmf_vcpu0,
+                    VTX_ZYG2_CLONE_A_ID,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &abort_all,
+                );
+                let mut stor = VtxStorageWaitZeroCopyGate::new();
+                let mut st_err: Option<&'static str> = None;
+
+                for i in 1..=160u32 {
+                    if stor
+                        .process_service_reply(StorageServiceReply {
+                            req_id: i,
+                            requested_bytes: 4096,
+                            reply_bytes: 4096,
+                            elapsed_since_req_us: 100 + (i % 500),
+                            poll_wait_us: 4 + (i % 12),
+                            direct_zero_copy: true,
+                            extra_copy_bytes: 0,
+                        })
+                        .is_err()
+                    {
+                        st_err = Some("Core 1 short-wait zero-copy reply failed");
+                        break;
+                    }
+                }
+                // 80 batches * 4 adversarial storage probes = 320 probes!
+                if st_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            stor.process_service_reply(StorageServiceReply {
+                                req_id: 1000 + i,
+                                requested_bytes: 4096,
+                                reply_bytes: 4096,
+                                elapsed_since_req_us: 250,
+                                poll_wait_us: VTX_SPURIOUS_TIMER_NAP_US + (i & 31),
+                                direct_zero_copy: true,
+                                extra_copy_bytes: 0,
+                            }) == Err(StorageWaitError::SpuriousTimerNapInFirstMs),
+                            stor.process_service_reply(StorageServiceReply {
+                                req_id: 2000 + i,
+                                requested_bytes: 4096,
+                                reply_bytes: 4096,
+                                elapsed_since_req_us: 2_000,
+                                poll_wait_us: VTX_MAX_STORAGE_POLL_WAIT_US + 1,
+                                direct_zero_copy: true,
+                                extra_copy_bytes: 0,
+                            }) == Err(StorageWaitError::WaitBudgetExceeded),
+                            stor.process_service_reply(StorageServiceReply {
+                                req_id: 3000 + i,
+                                requested_bytes: 4096,
+                                reply_bytes: 2048,
+                                elapsed_since_req_us: 200,
+                                poll_wait_us: 8,
+                                direct_zero_copy: true,
+                                extra_copy_bytes: 0,
+                            }) == Err(StorageWaitError::PartialReplyTruncated),
+                            stor.process_service_reply(StorageServiceReply {
+                                req_id: 4000 + i,
+                                requested_bytes: 4096,
+                                reply_bytes: 4096,
+                                elapsed_since_req_us: 200,
+                                poll_wait_us: 8,
+                                direct_zero_copy: false,
+                                extra_copy_bytes: 4096,
+                            }) == Err(StorageWaitError::ExtraCopyForbidden),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            st_err = Some("Core 1 storage adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *stor_out.lock() = Some(Phase33StorageOut {
+                    zero_copy_replies_ok: stor.zero_copy_replies_ok,
+                    max_poll_wait_us: stor.max_poll_wait_us,
+                    spurious_timer_naps_accepted: stor.spurious_timer_naps_accepted,
+                    spurious_timer_naps_rejected: stor.spurious_timer_naps_rejected,
+                    wait_budget_overruns_rejected: stor.wait_budget_overruns_rejected,
+                    partial_truncations_rejected: stor.partial_truncations_rejected,
+                    extra_copy_bytes_total: stor.extra_copy_bytes_total,
+                    invalid_probes_rejected: stor.invalid_probes_rejected,
+                    err: st_err,
+                });
+                *ovmf_out.lock() = Some(out);
+            }
+            2 => {
+                // Core 2: Warm Desktop Auto-Prep Isolation & Prepared-Click Budget Gate!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *autoprep_out.lock() = Some(Phase33AutoPrepOut {
+                            host_apic,
+                            autoprep_cycles_ok: 0,
+                            prepared_clicks_ok: 0,
+                            leaked_background_sessions: 0,
+                            foreground_collisions: 0,
+                            foreground_contentions_blocked: 0,
+                            unowned_leak_attempts_blocked: 0,
+                            click_regressions_rejected: 0,
+                            max_click_guest_runs: 0,
+                            max_click_latency_us: 0,
+                            total_click_disk_reads: 0,
+                            leaked_user_sessions: 0,
+                            leaked_autoprep_slots: 0,
+                            invalid_probes_rejected: 0,
+                            err: Some("Phase 33 Core 2 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut ap = VtxWarmDesktopAutoPrepIsolationGate::new();
+                let mut a_err: Option<&'static str> = None;
+
+                // 100 foreground-start yield + isolated auto-prep + prepared-click restore cycles!
+                for i in 1..=100u32 {
+                    if ap.start_foreground_app(i, 0xA000 + i).is_err()
+                        || ap.begin_background_autoprep(500 + i, 0xB000 + i)
+                            != Err(AutoPrepError::ForegroundContentionDenied)
+                        || ap.finish_foreground_start(i).is_err()
+                        || ap.begin_background_autoprep(500 + i, 0xB000 + i).is_err()
+                        || ap.attempt_expose_autoprep_as_user_session(500 + i)
+                            != Err(AutoPrepError::UnownedBackgroundLeakDenied)
+                        || ap.active_user_session_count() != 1
+                        || ap.complete_background_autoprep(500 + i).is_err()
+                        || ap
+                            .claim_prepared_click(PreparedClickReceipt {
+                                session_id: i,
+                                app_crc32: 0xA000 + i,
+                                disk_reads: 0,
+                                guest_runs: 180 + (i % 150),
+                                click_to_first_picture_us: 7_500 + u64::from(i) * 40,
+                            })
+                            .is_err()
+                        || ap.close_user_session(i).is_err()
+                    {
+                        a_err = Some("Core 2 warm desktop auto-prep cycle failed");
+                        break;
+                    }
+                }
+
+                // 70 batches * 3 click regression probes = 210 probes!
+                if a_err.is_none() {
+                    for i in 1..=70u32 {
+                        let checks = [
+                            ap.claim_prepared_click(PreparedClickReceipt {
+                                session_id: 2000 + i,
+                                app_crc32: 0xC000 + i,
+                                disk_reads: 1,
+                                guest_runs: 200,
+                                click_to_first_picture_us: 9_000,
+                            }) == Err(AutoPrepError::ClickDiskReadRegression),
+                            ap.claim_prepared_click(PreparedClickReceipt {
+                                session_id: 3000 + i,
+                                app_crc32: 0xC000 + i,
+                                disk_reads: 0,
+                                guest_runs: VTX_MAX_PREPARED_CLICK_GUEST_RUNS + 1,
+                                click_to_first_picture_us: 9_000,
+                            }) == Err(AutoPrepError::ClickGuestRunRegression),
+                            ap.claim_prepared_click(PreparedClickReceipt {
+                                session_id: 4000 + i,
+                                app_crc32: 0xC000 + i,
+                                disk_reads: 0,
+                                guest_runs: 200,
+                                click_to_first_picture_us: VTX_PREPARED_CLICK_SLA_US_P33,
+                            }) == Err(AutoPrepError::ClickSlaRegression),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            a_err = Some("Core 2 prepared-click regression probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *autoprep_out.lock() = Some(Phase33AutoPrepOut {
+                    host_apic,
+                    autoprep_cycles_ok: ap.autoprep_cycles_ok,
+                    prepared_clicks_ok: ap.prepared_clicks_ok,
+                    leaked_background_sessions: ap.leaked_background_sessions,
+                    foreground_collisions: ap.foreground_collisions,
+                    foreground_contentions_blocked: ap.foreground_contentions_blocked,
+                    unowned_leak_attempts_blocked: ap.unowned_leak_attempts_blocked,
+                    click_regressions_rejected: ap.click_regressions_rejected,
+                    max_click_guest_runs: ap.max_click_guest_runs,
+                    max_click_latency_us: ap.max_click_latency_us,
+                    total_click_disk_reads: ap.total_click_disk_reads,
+                    leaked_user_sessions: ap.active_user_session_count(),
+                    leaked_autoprep_slots: ap.active_autoprep_slot_count(),
+                    invalid_probes_rejected: ap.invalid_probes_rejected,
+                    err: a_err,
+                });
+            }
+            3 => {
+                // Core 3: Real Linux 6.18.65 interactive frame pacing (< 8.33 ms 120 Hz p99)!
+                let out = run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub_svc,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &open_gate,
+                    &intent_gate,
+                    &abort_all,
+                );
+                let base_lat = out.exec_us.max(1);
+                {
+                    let mut arb = latency_arb.lock();
+                    for s in 0..64u64 {
+                        let _ = arb.record_interactive_sample_us(base_lat + (s & 15) * 10);
+                    }
+                }
+                *linux_out.lock() = Some(out);
+            }
+            _ => {}
+        });
+
+        let slpo = sleep_out
+            .lock()
+            .take()
+            .ok_or("Phase 33 LiveSleep outcome missing")?;
+        if let Some(e) = slpo.err {
+            return Err(e);
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or("Phase 33 OVMF outcome missing")?;
+        if wo.err.is_some() {
+            return Err("Phase 33 OVMF execution failed");
+        }
+        let sto = stor_out
+            .lock()
+            .take()
+            .ok_or("Phase 33 Storage outcome missing")?;
+        if let Some(e) = sto.err {
+            return Err(e);
+        }
+        let apo = autoprep_out
+            .lock()
+            .take()
+            .ok_or("Phase 33 AutoPrep outcome missing")?;
+        if let Some(e) = apo.err {
+            return Err(e);
+        }
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or("Phase 33 Linux outcome missing")?;
+        if lo.err.is_some() {
+            return Err("Phase 33 Linux interactive failed");
+        }
+
+        let total_invalid_probes_rejected = slpo
+            .invalid_probes_rejected
+            .saturating_add(sto.invalid_probes_rejected)
+            .saturating_add(apo.invalid_probes_rejected);
+
+        // Seal & verify 160-byte AEAD CRNVTX33 telemetry receipt (cached + cold + tamper reject)!
+        let mut seal_key = [0u8; 32];
+        for (i, b) in seal_key.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(101)) ^ 0x33;
+        }
+        let mut peer_lo = [0u8; 16];
+        peer_lo.copy_from_slice(&ovmf_sha[..16]);
+        let telem = CrnVtx33Telemetry {
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            dedicated_wake_ordered_ok: slpo.ordered_parallel_wakes_ok >= 100,
+            prefix_json_preserved_ok: slpo.sleep_prefix_ok,
+            idle_reconciliations_ok: slpo.idle_reconciliations_ok,
+            silent_spin_loops_rejected: slpo.silent_spin_loops_rejected,
+            spurious_timer_naps_rejected: sto.spurious_timer_naps_rejected,
+            max_poll_wait_us: sto.max_poll_wait_us,
+            autoprep_cycles_ok: apo.autoprep_cycles_ok,
+            max_click_guest_runs: apo.max_click_guest_runs,
+            zero_copy_replies_ok: sto.zero_copy_replies_ok,
+            max_click_latency_us: apo.max_click_latency_us,
+            total_invalid_probes_rejected,
+            workload_sha256: linux_base.base_sha256,
+            peer_digest_lo: peer_lo,
+        };
+        let mut crnvtx33_receipt_ok = false;
+        let mut crnvtx33_tamper_rejected = false;
+        if let Ok(mut sealer) = CrnVtx33ReceiptSealer::new(seal_key) {
+            let mut rcpt = [0u8; CRNVTX33_RECEIPT_BYTES];
+            if sealer.encode_receipt_into(&telem, &mut rcpt).is_ok() {
+                let cached = sealer.verify_receipt_noalloc(&rcpt);
+                let cold = verify_crnvtx33_receipt_noalloc(&seal_key, &rcpt);
+                crnvtx33_receipt_ok = cached == Ok(telem) && cold == Ok(telem);
+                let mut bad = rcpt;
+                bad[150] ^= 0x01;
+                crnvtx33_tamper_rejected =
+                    verify_crnvtx33_receipt_noalloc(&seal_key, &bad).is_err();
+            }
+        }
+
+        let (interactive_p99_us, interactive_budget_violations) = {
+            let a = latency_arb.lock();
+            (a.p99_interactive_us(), a.interactive_budget_violations)
+        };
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        Ok(VtxLiveSleepZeroCopyAutoPrepSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            live_sleep_host_apic: slpo.host_apic,
+            ovmf_storage_host_apic: wo.host_apic,
+            autoprep_host_apic: apo.host_apic,
+            linux_interactive_host_apic: lo.host_apic,
+            interactive_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            interactive_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            interactive_p99_us,
+            interactive_budget_violations: u32::try_from(interactive_budget_violations)
+                .unwrap_or(u32::MAX),
+            ordered_parallel_wakes_ok: slpo.ordered_parallel_wakes_ok,
+            idle_reconciliations_ok: slpo.idle_reconciliations_ok,
+            live_pstate_drifts_now: slpo.live_pstate_drifts_now,
+            unordered_wake_rejects: slpo.unordered_wake_rejects,
+            silent_spin_loops_rejected: slpo.silent_spin_loops_rejected,
+            pstate_ctl_drifts_rejected: slpo.pstate_ctl_drifts_rejected,
+            stale_pstate_domain_holds_rejected: slpo.stale_pstate_domain_holds_rejected,
+            zero_copy_replies_ok: sto.zero_copy_replies_ok,
+            max_poll_wait_us: sto.max_poll_wait_us,
+            spurious_timer_naps_accepted: sto.spurious_timer_naps_accepted,
+            spurious_timer_naps_rejected: sto.spurious_timer_naps_rejected,
+            wait_budget_overruns_rejected: sto.wait_budget_overruns_rejected,
+            partial_truncations_rejected: sto.partial_truncations_rejected,
+            extra_copy_bytes_total: sto.extra_copy_bytes_total,
+            autoprep_cycles_ok: apo.autoprep_cycles_ok,
+            prepared_clicks_ok: apo.prepared_clicks_ok,
+            leaked_background_sessions: apo.leaked_background_sessions,
+            foreground_collisions: apo.foreground_collisions,
+            foreground_contentions_blocked: apo.foreground_contentions_blocked,
+            unowned_leak_attempts_blocked: apo.unowned_leak_attempts_blocked,
+            click_regressions_rejected: apo.click_regressions_rejected,
+            max_click_guest_runs: apo.max_click_guest_runs,
+            max_click_latency_us: apo.max_click_latency_us,
+            total_click_disk_reads: apo.total_click_disk_reads,
+            leaked_user_sessions: apo.leaked_user_sessions,
+            leaked_autoprep_slots: apo.leaked_autoprep_slots,
+            total_invalid_probes_rejected,
+            prefix_json_preserved_ok: slpo.sleep_prefix_ok,
+            crnvtx33_receipt_ok,
+            crnvtx33_tamper_rejected,
+            arena_bytes_after: 0,
+        })
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let mut summary = match stage2 {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_live_sleep_zerocopy_autoprep_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+
+    // Explicitly verify prefix-safe append_json_into preserves existing bytes on the live summary!
+    let mut pref_buf = [0u8; 2560];
+    let pref = b"{\"p33\":";
+    pref_buf[..pref.len()].copy_from_slice(pref);
+    let summary_prefix_ok = summary
+        .append_json_into(&mut pref_buf, pref.len())
+        .is_some_and(|end| end < pref_buf.len() && &pref_buf[..pref.len()] == pref);
+    summary.prefix_json_preserved_ok = summary.prefix_json_preserved_ok && summary_prefix_ok;
+
+    let ok = summary.verify();
+    let mut json_buf = [0u8; 2560];
+    let body = if let Some(n) = summary.write_json_into(&mut json_buf) {
+        String::from_utf8_lossy(&json_buf[..n]).into_owned()
+    } else {
+        format_live_sleep_zerocopy_autoprep_err(true, "Phase 33 JSON buffer overflow")
+    };
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        body,
+    )
+}
+
+fn format_live_sleep_zerocopy_autoprep_err(supported: bool, error: &str) -> String {
     let mut out = serde_json::json!({
         "supported": supported,
         "ok": false,

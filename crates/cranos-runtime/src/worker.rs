@@ -374,7 +374,15 @@ pub fn resolve_scoped_path_into(cwd: &str, raw: &str, out: &mut String) -> Resul
 /// traversal above workspace root, control characters, and lengths above 240 bytes.
 /// Returns `""` for the workspace root directory.
 pub fn resolve_scoped_path(cwd: &str, raw: &str) -> Result<String, i64> {
-    let mut out = String::new();
+    let cap = if raw.starts_with('/') {
+        raw.len().min(MAX_REL_PATH_BYTES)
+    } else {
+        cwd.len()
+            .saturating_add(raw.len())
+            .saturating_add(1)
+            .min(MAX_REL_PATH_BYTES)
+    };
+    let mut out = String::with_capacity(cap);
     resolve_scoped_path_into(cwd, raw, &mut out)?;
     Ok(out)
 }
@@ -419,14 +427,39 @@ pub struct WorkspaceUsage {
     pub sysroot_bytes: usize,
 }
 
+const FILE_FLAG_INPUT: u8 = 1 << 0;
+const FILE_FLAG_MOUNTED: u8 = 1 << 1;
+
+#[derive(Clone, Debug)]
+struct WorkspaceFile {
+    data: Vec<u8>,
+    flags: u8,
+}
+
+impl WorkspaceFile {
+    #[inline]
+    const fn new(data: Vec<u8>, flags: u8) -> Self {
+        Self { data, flags }
+    }
+
+    #[inline]
+    const fn is_input(&self) -> bool {
+        (self.flags & FILE_FLAG_INPUT) != 0
+    }
+
+    #[inline]
+    const fn is_mounted(&self) -> bool {
+        (self.flags & FILE_FLAG_MOUNTED) != 0
+    }
+}
+
 /// Owned, quota-enforced workspace file store shared only with the active worker tree.
 #[derive(Clone, Debug)]
 pub struct Workspace {
-    files: BTreeMap<String, Vec<u8>>,
-    inputs: BTreeSet<String>,
-    mounted: BTreeSet<String>,
+    files: BTreeMap<String, WorkspaceFile>,
     step_inputs: Vec<String>,
     dirs: BTreeSet<String>,
+    input_count: usize,
     total_bytes: usize,
     mounted_bytes: usize,
     max_files: usize,
@@ -444,10 +477,9 @@ impl Workspace {
     pub fn new(max_files: usize, max_bytes: usize) -> Self {
         Self {
             files: BTreeMap::new(),
-            inputs: BTreeSet::new(),
-            mounted: BTreeSet::new(),
             step_inputs: Vec::new(),
             dirs: BTreeSet::new(),
+            input_count: 0,
             total_bytes: 0,
             mounted_bytes: 0,
             max_files,
@@ -480,8 +512,8 @@ impl Workspace {
             total_bytes: self.total_bytes,
             ..WorkspaceUsage::default()
         };
-        for (path, data) in &self.files {
-            let len = data.len();
+        for (path, entry) in &self.files {
+            let len = entry.data.len();
             if path.starts_with("macros/") {
                 usage.macro_worker_files += 1;
                 usage.macro_worker_bytes += len;
@@ -552,26 +584,34 @@ impl Workspace {
     pub fn prune_for_link(&mut self, keep: &[&str]) -> usize {
         let before_bytes = self.total_bytes;
         let mut dropped_mounted_bytes = 0usize;
+        let mut new_total_bytes = 0usize;
+        let mut new_input_count = 0usize;
         let should_drop = |name: &str| {
             (name.starts_with("tmp/") || name.starts_with("lib/") || name.starts_with("macros/"))
                 && !keep.contains(&name)
         };
-        self.files.retain(|name, data| {
+        self.files.retain(|name, entry| {
             if should_drop(name) {
-                if self.mounted.remove(name) {
-                    dropped_mounted_bytes += data.len();
+                if entry.is_mounted() {
+                    dropped_mounted_bytes += entry.data.len();
                 }
                 false
             } else {
+                new_total_bytes += entry.data.len();
+                if entry.is_input() {
+                    new_input_count += 1;
+                }
                 true
             }
         });
-        self.inputs.retain(|name| self.files.contains_key(name));
-        self.step_inputs
-            .retain(|name| self.files.contains_key(name));
+        if !self.step_inputs.is_empty() {
+            self.step_inputs
+                .retain(|name| self.files.contains_key(name));
+        }
+        self.input_count = new_input_count;
         self.mounted_bytes = self.mounted_bytes.saturating_sub(dropped_mounted_bytes);
         self.max_bytes = self.max_bytes.saturating_sub(dropped_mounted_bytes);
-        self.total_bytes = self.files.values().map(Vec::len).sum();
+        self.total_bytes = new_total_bytes;
         before_bytes.saturating_sub(self.total_bytes)
     }
 
@@ -584,7 +624,7 @@ impl Workspace {
             || inputs.has_mount
             || !inputs.step_inputs.is_empty()
             || !inputs.dirs.is_empty()
-            || inputs.files.len() != inputs.inputs.len()
+            || inputs.files.len() != inputs.input_count
         {
             return Err(EINVAL);
         }
@@ -594,9 +634,34 @@ impl Workspace {
         let added_bytes = inputs.total_bytes;
         self.max_bytes = self.max_bytes.checked_add(added_bytes).ok_or(ENOSPC)?;
         self.mounted_bytes = added_bytes;
-        for (name, bytes) in inputs.files {
-            self.insert_input(&name, bytes)?;
-            self.mounted.insert(name);
+        for (name, mut entry) in inputs.files {
+            if !is_valid_rel_path(&name) {
+                return Err(if name.len() > MAX_REL_PATH_BYTES {
+                    ENAMETOOLONG
+                } else {
+                    EINVAL
+                });
+            }
+            if self.files.contains_key(&name)
+                || self.is_dir(&name)
+                || self.has_ancestor_file_excluding(&name, None)
+            {
+                return Err(EEXIST);
+            }
+            if self.files.len() >= self.max_files {
+                return Err(ENOSPC);
+            }
+            let next_total = self
+                .total_bytes
+                .checked_add(entry.data.len())
+                .ok_or(ENOSPC)?;
+            if next_total > self.max_bytes {
+                return Err(ENOSPC);
+            }
+            entry.flags = FILE_FLAG_INPUT | FILE_FLAG_MOUNTED;
+            self.total_bytes = next_total;
+            self.input_count += 1;
+            self.files.insert(name, entry);
         }
         self.has_mount = true;
         Ok(self)
@@ -608,34 +673,60 @@ impl Workspace {
         if self.files.contains_key(path) {
             return Err(EEXIST);
         }
-        self.insert(path, data)?;
-        self.inputs.insert(String::from(path));
+        self.insert_with_flags(path, data, FILE_FLAG_INPUT)?;
+        self.input_count += 1;
         Ok(())
     }
 
     // Reserve new paths for a single compiler step. Existing inputs,
     // including mounted files, must never expire with the step.
     pub(crate) fn scope_inputs(&mut self, paths: &[&str]) -> Result<(), i64> {
-        if !self.step_inputs.is_empty() || paths.iter().any(|p| self.inputs.contains(*p)) {
+        if !self.step_inputs.is_empty()
+            || paths
+                .iter()
+                .any(|p| self.files.get(*p).is_some_and(WorkspaceFile::is_input))
+        {
             return Err(EINVAL);
         }
-        self.step_inputs = paths.iter().map(|p| String::from(*p)).collect();
+        self.step_inputs.reserve(paths.len());
+        for &p in paths {
+            self.step_inputs.push(String::from(p));
+        }
         Ok(())
     }
 
     /// After a worker exits, carry only its declared output into the next
     /// process. No writable scratch files or directories cross this boundary.
     pub fn seal_output(mut self, path: &str) -> Result<Self, i64> {
-        if self.inputs.contains(path) || self.get(path).is_none_or(|data| data.is_empty()) {
-            return Err(EINVAL);
+        match self.files.get(path) {
+            Some(entry) if !entry.is_input() && !entry.data.is_empty() => {}
+            _ => return Err(EINVAL),
         }
         for name in self.step_inputs.drain(..) {
-            self.inputs.remove(&name);
+            if let Some(entry) = self.files.get_mut(&name)
+                && entry.is_input()
+            {
+                entry.flags &= !FILE_FLAG_INPUT;
+                self.input_count = self.input_count.saturating_sub(1);
+            }
         }
-        self.inputs.insert(String::from(path));
-        self.files.retain(|name, _| self.inputs.contains(name));
+        if let Some(entry) = self.files.get_mut(path) {
+            entry.flags |= FILE_FLAG_INPUT;
+        }
+        let mut new_total_bytes = 0usize;
+        let mut new_input_count = 0usize;
+        self.files.retain(|_, entry| {
+            if entry.is_input() {
+                new_total_bytes += entry.data.len();
+                new_input_count += 1;
+                true
+            } else {
+                false
+            }
+        });
         self.dirs.clear();
-        self.total_bytes = self.files.values().map(Vec::len).sum();
+        self.total_bytes = new_total_bytes;
+        self.input_count = new_input_count;
         Ok(self)
     }
 
@@ -644,18 +735,27 @@ impl Workspace {
     }
 
     pub fn get(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(Vec::as_slice)
+        self.files.get(path).map(|e| e.data.as_slice())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        self.files.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+        self.files
+            .iter()
+            .map(|(k, e)| (k.as_str(), e.data.as_slice()))
     }
 
     pub fn into_files(self) -> Vec<(String, Vec<u8>)> {
-        self.files.into_iter().collect()
+        let mut out = Vec::with_capacity(self.files.len());
+        for (k, e) in self.files {
+            out.push((k, e.data));
+        }
+        out
     }
 
     fn has_file_descendant_excluding(&self, dir: &str, skip: Option<&str>) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
         let Some(prefix) = SlashPrefix::from_path(dir) else {
             return false;
         };
@@ -667,6 +767,9 @@ impl Workspace {
     }
 
     fn has_dir_descendant(&self, dir: &str) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
         let Some(prefix) = SlashPrefix::from_path(dir) else {
             return false;
         };
@@ -688,9 +791,7 @@ impl Workspace {
         false
     }
 
-    /// Inserts or replaces a file while enforcing path safety, directory collision checks, and
-    /// file-count / byte quotas.
-    pub fn insert(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
+    fn insert_with_flags(&mut self, path: &str, data: Vec<u8>, flags: u8) -> Result<(), i64> {
         if !is_valid_rel_path(path) {
             return Err(if path.len() > MAX_REL_PATH_BYTES {
                 ENAMETOOLONG
@@ -698,20 +799,20 @@ impl Workspace {
                 EINVAL
             });
         }
-        if self.inputs.contains(path) {
-            return Err(EACCES);
-        }
         if let Some(prev) = self.files.get_mut(path) {
+            if prev.is_input() {
+                return Err(EACCES);
+            }
             let next_total = self
                 .total_bytes
-                .saturating_sub(prev.len())
+                .saturating_sub(prev.data.len())
                 .checked_add(data.len())
                 .ok_or(ENOSPC)?;
             if next_total > self.max_bytes {
                 return Err(ENOSPC);
             }
             self.total_bytes = next_total;
-            *prev = data;
+            prev.data = data;
             return Ok(());
         }
         if self.is_dir(path) {
@@ -728,8 +829,15 @@ impl Workspace {
             return Err(ENOSPC);
         }
         self.total_bytes = next_total;
-        self.files.insert(String::from(path), data);
+        self.files
+            .insert(String::from(path), WorkspaceFile::new(data, flags));
         Ok(())
+    }
+
+    /// Inserts or replaces a file while enforcing path safety, directory collision checks, and
+    /// file-count / byte quotas.
+    pub fn insert(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
+        self.insert_with_flags(path, data, 0)
     }
 
     /// Inserts or replaces a file from borrowed `data`, reusing existing `Vec<u8>` storage with
@@ -742,21 +850,21 @@ impl Workspace {
                 EINVAL
             });
         }
-        if self.inputs.contains(path) {
-            return Err(EACCES);
-        }
         if let Some(prev) = self.files.get_mut(path) {
+            if prev.is_input() {
+                return Err(EACCES);
+            }
             let next_total = self
                 .total_bytes
-                .saturating_sub(prev.len())
+                .saturating_sub(prev.data.len())
                 .checked_add(data.len())
                 .ok_or(ENOSPC)?;
             if next_total > self.max_bytes {
                 return Err(ENOSPC);
             }
             self.total_bytes = next_total;
-            prev.clear();
-            prev.extend_from_slice(data);
+            prev.data.clear();
+            prev.data.extend_from_slice(data);
             return Ok(());
         }
         if self.is_dir(path) {
@@ -773,7 +881,8 @@ impl Workspace {
             return Err(ENOSPC);
         }
         self.total_bytes = next_total;
-        self.files.insert(String::from(path), data.to_vec());
+        self.files
+            .insert(String::from(path), WorkspaceFile::new(data.to_vec(), 0));
         Ok(())
     }
 
@@ -781,21 +890,22 @@ impl Workspace {
         if !is_valid_rel_path(path) {
             return Err(EINVAL);
         }
-        if self.inputs.contains(path) {
-            return Err(EACCES);
+        if let Some(entry) = self.files.get(path) {
+            if entry.is_input() {
+                return Err(EACCES);
+            }
+            let removed = self.files.remove(path).expect("checked present");
+            self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+            return Ok(());
         }
         if self.is_dir(path) {
             return Err(EISDIR);
         }
-        let Some(removed) = self.files.remove(path) else {
-            return Err(ENOENT);
-        };
-        self.total_bytes = self.total_bytes.saturating_sub(removed.len());
-        Ok(())
+        Err(ENOENT)
     }
 
     pub fn is_dir(&self, path: &str) -> bool {
-        if path.is_empty() || self.dirs.contains(path) {
+        if path.is_empty() || (!self.dirs.is_empty() && self.dirs.contains(path)) {
             return true;
         }
         self.has_file_descendant_excluding(path, None) || self.has_dir_descendant(path)
@@ -811,14 +921,14 @@ impl Workspace {
         if !is_valid_rel_path(path) {
             return Err(EINVAL);
         }
-        if let Some(data) = self.files.get(path) {
-            let flags = if self.inputs.contains(path) {
+        if let Some(entry) = self.files.get(path) {
+            let flags = if entry.is_input() {
                 STAT_FLAG_READONLY
             } else {
                 0
             };
             return Ok(StatInfo {
-                size: data.len() as u64,
+                size: entry.data.len() as u64,
                 flags,
             });
         }
@@ -873,11 +983,14 @@ impl Workspace {
         if !is_valid_rel_path(from) || !is_valid_rel_path(to) {
             return Err(EINVAL);
         }
-        if self.inputs.contains(from) || self.inputs.contains(to) {
+        let from_entry = self.files.get(from);
+        if from_entry.is_some_and(WorkspaceFile::is_input)
+            || self.files.get(to).is_some_and(WorkspaceFile::is_input)
+        {
             return Err(EACCES);
         }
         if from == to {
-            return if self.files.contains_key(from) || self.is_dir(from) {
+            return if from_entry.is_some() || self.is_dir(from) {
                 Ok(())
             } else {
                 Err(ENOENT)
@@ -886,7 +999,7 @@ impl Workspace {
         if self.is_dir(to) {
             return Err(EISDIR);
         }
-        if !self.files.contains_key(from) {
+        if from_entry.is_none() {
             return Err(ENOENT);
         }
         if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
@@ -895,12 +1008,12 @@ impl Workspace {
         if !self.files.contains_key(to) && self.has_ancestor_file_excluding(to, Some(from)) {
             return Err(EEXIST);
         }
-        let data = self.files.remove(from).expect("checked present");
+        let entry = self.files.remove(from).expect("checked present");
         if let Some(slot) = self.files.get_mut(to) {
-            self.total_bytes = self.total_bytes.saturating_sub(slot.len());
-            *slot = data;
+            self.total_bytes = self.total_bytes.saturating_sub(slot.data.len());
+            *slot = entry;
         } else {
-            self.files.insert(String::from(to), data);
+            self.files.insert(String::from(to), entry);
         }
         Ok(())
     }
@@ -1070,12 +1183,13 @@ impl Workspace {
     }
 
     fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<usize, i64> {
-        if self.inputs.contains(path) {
-            return Err(EACCES);
-        }
-        let Some(existing) = self.files.get_mut(path) else {
+        let Some(entry) = self.files.get_mut(path) else {
             return Err(ENOENT);
         };
+        if entry.is_input() {
+            return Err(EACCES);
+        }
+        let existing = &mut entry.data;
         let end = offset.checked_add(data.len()).ok_or(ENOSPC)?;
         let growth = end.saturating_sub(existing.len());
         let next_total = self.total_bytes.checked_add(growth).ok_or(ENOSPC)?;
@@ -1103,18 +1217,6 @@ impl Workspace {
         }
         existing[offset..end].copy_from_slice(data);
         Ok(data.len())
-    }
-
-    fn truncate(&mut self, path: &str) -> Result<(), i64> {
-        if self.inputs.contains(path) {
-            return Err(EACCES);
-        }
-        let Some(existing) = self.files.get_mut(path) else {
-            return Err(ENOENT);
-        };
-        self.total_bytes = self.total_bytes.saturating_sub(existing.len());
-        existing.clear();
-        Ok(())
     }
 }
 
@@ -1179,31 +1281,37 @@ impl FdTable {
         let excl = flags & O_EXCL != 0;
         let trunc = flags & O_TRUNC != 0;
         let append = flags & O_APPEND != 0;
-        if ((create || excl || trunc || append) && !writable)
-            || (writable && ws.inputs.contains(path))
-        {
+        if (create || excl || trunc || append) && !writable {
             return Err(EACCES);
         }
-        if ws.is_dir(path) {
-            return Err(EISDIR);
-        }
-        let Some(slot_idx) = self.slots.iter().position(|s| !s.open) else {
-            return Err(EMFILE);
-        };
-        if ws.get(path).is_none() {
+        let (slot_idx, cursor) = if let Some(entry) = ws.files.get_mut(path) {
+            if writable && entry.is_input() {
+                return Err(EACCES);
+            }
+            let Some(slot_idx) = self.slots.iter().position(|s| !s.open) else {
+                return Err(EMFILE);
+            };
+            if create && excl {
+                return Err(EEXIST);
+            }
+            if trunc {
+                ws.total_bytes = ws.total_bytes.saturating_sub(entry.data.len());
+                entry.data.clear();
+            }
+            let cursor = if append { entry.data.len() } else { 0 };
+            (slot_idx, cursor)
+        } else {
+            if ws.is_dir(path) {
+                return Err(EISDIR);
+            }
+            let Some(slot_idx) = self.slots.iter().position(|s| !s.open) else {
+                return Err(EMFILE);
+            };
             if !create {
                 return Err(ENOENT);
             }
             ws.insert(path, Vec::new())?;
-        } else if create && excl {
-            return Err(EEXIST);
-        } else if trunc {
-            ws.truncate(path)?;
-        }
-        let cursor = if append {
-            ws.get(path).map_or(0, <[u8]>::len)
-        } else {
-            0
+            (slot_idx, 0)
         };
         let slot = &mut self.slots[slot_idx];
         slot.path.clear();

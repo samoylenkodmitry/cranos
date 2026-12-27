@@ -3,7 +3,7 @@
 //! The service writes as the administrator of a Linux system. These rules keep it out of the files
 //! of an installed system, out of files in use and off the disks of a Windows that sleeps.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use super::{Disk, Fault, Place, Storage, names, trash::TRASH};
 use crate::storage_service::FsKind;
@@ -291,24 +291,7 @@ const IMAGES: &str = "images";
 // image while the service holds the volume, so the image has to stay. The files in the home folder
 // of a program are free.
 pub(super) fn keeps_programs(place: &Place) -> bool {
-    let mut names = place.names();
-    if !names
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case(PROGRAMS))
-    {
-        return false;
-    }
-    let image = |name: &str| {
-        name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img")
-    };
-    match (names.next(), names.next(), names.next()) {
-        (None, ..) => true,
-        (Some(name), None, _) => listed(&[HOMES, IMAGES], name) || image(name),
-        (Some(folder), Some(name), None) => {
-            folder.eq_ignore_ascii_case(HOMES) || folder.eq_ignore_ascii_case(IMAGES) && image(name)
-        }
-        _ => false,
-    }
+    keeps_programs_with_extra(place, None)
 }
 
 fn listed(names: &[&str], name: &str) -> bool {
@@ -342,14 +325,21 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     let mut systems = Vec::new();
     let root = Place::root(vol);
     for name in LINUX_ROOTS {
+        let sub;
         let base = if name.is_empty() {
-            root.clone()
+            &root
         } else {
-            root.child(name)
+            sub = root.child(name);
+            &sub
         };
         let etc = base.child("etc");
         if disk.exists(&etc.child("os-release")).await? || disk.exists(&etc.child("fstab")).await? {
-            systems.push((System::Linux, base));
+            let owned = if name.is_empty() {
+                Place::root(vol)
+            } else {
+                root.child(name)
+            };
+            systems.push((System::Linux, owned));
         }
     }
     if let Some(windows) = disk.find_folder(&root, "Windows").await?
@@ -379,10 +369,13 @@ impl<S: Storage> Disk<'_, S> {
             return match self.0.hiberfile(&volume.name).await {
                 Hiberfile::Missing => Ok(false),
                 Hiberfile::Found(size, start) => Ok(windows_sleeps(size, &start)),
-                Hiberfile::Unknown => Err(Fault::Refused(format!(
-                    "CranOS cannot read the disk {}, so it cannot see whether Windows is shut down.",
-                    volume.name
-                ))),
+                Hiberfile::Unknown => {
+                    let mut msg = String::with_capacity(78 + volume.name.len());
+                    msg.push_str("CranOS cannot read the disk ");
+                    msg.push_str(&volume.name);
+                    msg.push_str(", so it cannot see whether Windows is shut down.");
+                    Err(Fault::Refused(msg))
+                }
             };
         }
         let root = Place::root(&volume.name);
@@ -419,6 +412,17 @@ pub fn needs_into<'a>(
     out: &mut Vec<Claim>,
 ) {
     out.clear();
+    let folders = folders.into_iter();
+    let trimmed = image.trim();
+    let name = trimmed.trim_end_matches(".img");
+    let extra_img = if name.contains('/') {
+        1
+    } else if !name.is_empty() && name.len() + 4 <= crate::vfs_bridge::MAX_VFS_PATH_BYTES {
+        vols.len().saturating_mul(2)
+    } else {
+        0
+    };
+    out.reserve(folders.size_hint().0.saturating_add(extra_img));
     for path in folders {
         if let Ok(place) = Place::parse(path) {
             out.push(Claim {
@@ -428,8 +432,6 @@ pub fn needs_into<'a>(
             });
         }
     }
-    let trimmed = image.trim();
-    let name = trimmed.trim_end_matches(".img");
     if name.contains('/') {
         if let Ok(place) = Place::parse(trimmed) {
             out.push(Claim {
@@ -487,7 +489,7 @@ pub fn claimed_into(claims: &[Claim], place: &Place, out: &mut String) -> bool {
     for claim in claims {
         if claim.running && (claim.place.holds(place) || place.holds(&claim.place)) {
             out.clear();
-            let need = claim.label.len() + name.len() + 34;
+            let need = claim.label.len() + name.len() + 32;
             if out.capacity() < need {
                 out.reserve(need - out.capacity());
             }
@@ -587,6 +589,26 @@ fn holds_with_extra(a: &Place, extra_a: Option<&str>, b: &Place, extra_b: Option
     }
 }
 
+fn strip_prefix_next<'a>(
+    base: &Place,
+    place: &'a Place,
+    extra: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    if base.vol() != place.vol() {
+        return None;
+    }
+    let mut names = place.names().chain(extra);
+    for seg in base.names() {
+        if !names
+            .next()
+            .is_some_and(|other| other.eq_ignore_ascii_case(seg))
+        {
+            return None;
+        }
+    }
+    Some(names.next())
+}
+
 pub(super) fn refuses_place_into(survey: &Survey, place: &Place, out: &mut String) -> bool {
     refuses_place_with_extra(survey, place, None, out)
 }
@@ -601,7 +623,7 @@ fn refuses_place_with_extra(
     let mut names = place.names().chain(extra);
     let Some(first) = names.next() else {
         out.clear();
-        out.reserve(name.len() + 18);
+        out.reserve(name.len() + 17);
         out.push_str(name);
         out.push_str(" is a whole disk.");
         return true;
@@ -621,18 +643,14 @@ fn refuses_place_with_extra(
     }
     for (system, base) in &survey.systems {
         let holds_system = !base.is_root() && holds_with_extra(place, extra, base, None);
-        let entry = if holds_with_extra(base, None, place, extra) {
-            place.names().chain(extra).nth(base.names().count())
-        } else {
-            None
-        };
+        let entry = strip_prefix_next(base, place, extra).flatten();
         let (known, label): (&[&str], _) = match system {
             System::Linux => (&LINUX_NAMES, "Linux"),
             System::Windows => (&WINDOWS_NAMES, "Windows"),
         };
         if holds_system || entry.is_some_and(|entry| listed(known, entry)) {
             out.clear();
-            out.reserve(name.len() + label.len() + 42);
+            out.reserve(name.len() + label.len() + 44);
             out.push_str(name);
             out.push_str(" belongs to the installed ");
             out.push_str(label);
@@ -647,7 +665,7 @@ fn refuses_place_with_extra(
             out.clear();
             match second {
                 None => {
-                    out.reserve(first.len() + label.len() + 46);
+                    out.reserve(first.len() + label.len() + 42);
                     out.push_str(first);
                     out.push_str(" holds the home folders of the installed ");
                     out.push_str(label);
@@ -670,7 +688,7 @@ fn refuses_place_with_extra(
             && !listed(homes, first)
         {
             out.clear();
-            out.reserve(first.len() + label.len() + 42);
+            out.reserve(first.len() + label.len() + 44);
             out.push_str(first);
             out.push_str(" belongs to the installed ");
             out.push_str(label);

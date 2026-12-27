@@ -1245,33 +1245,33 @@ impl ClientVas {
     }
 
     #[inline]
-    fn map_ceil(&self, gpu_va: u64) -> Option<u32> {
-        let pos = self.sorted_vas.partition_point(|&v| v < gpu_va);
-        self.sorted_nodes.get(pos).copied()
-    }
-
-    #[inline]
     fn map_find_pos(&self, gpu_va: u64) -> Option<usize> {
         self.sorted_vas.binary_search(&gpu_va).ok()
     }
 
     fn va_overlaps_any(&self, map_slots: &[MappingNode], start: u64, end: u64) -> bool {
-        if let Some(prev_idx) = self.map_floor(start)
-            && map_slots[prev_idx as usize].mapping.gpu_va_end() > start
-        {
-            return true;
-        }
-        if let Some(next_idx) = self.map_ceil(start)
-            && map_slots[next_idx as usize].mapping.gpu_va < end
-        {
-            return true;
-        }
-        // `quarantined_va` is sorted ascending by start address.
-        let pos = self.quarantined_va.partition_point(|&(_, qs, _)| qs < end);
-        if pos > 0 {
-            let &(_, q_start, q_size) = &self.quarantined_va[pos - 1];
-            if q_start < end && start < q_start + q_size {
+        if !self.sorted_vas.is_empty() {
+            let pos = self.sorted_vas.partition_point(|&v| v < start);
+            if pos < self.sorted_vas.len() && self.sorted_vas[pos] < end {
                 return true;
+            }
+            if pos > 0
+                && map_slots[self.sorted_nodes[pos - 1] as usize]
+                    .mapping
+                    .gpu_va_end()
+                    > start
+            {
+                return true;
+            }
+        }
+        if !self.quarantined_va.is_empty() {
+            // `quarantined_va` is sorted ascending by start address.
+            let pos = self.quarantined_va.partition_point(|&(_, qs, _)| qs < end);
+            if pos > 0 {
+                let &(_, q_start, q_size) = &self.quarantined_va[pos - 1];
+                if q_start < end && start < q_start + q_size {
+                    return true;
+                }
             }
         }
         false
@@ -1514,6 +1514,14 @@ impl GpuVasManager {
 
     #[inline]
     fn vas_slot_of(&self, vas_id: GpuVasId) -> Option<usize> {
+        if self.vas_lookup.len() <= 8 {
+            for &(id, slot) in &self.vas_lookup {
+                if id == vas_id.0 {
+                    return Some(slot);
+                }
+            }
+            return None;
+        }
         let pos = self
             .vas_lookup
             .binary_search_by_key(&vas_id.0, |&(id, _)| id)
@@ -2583,8 +2591,26 @@ impl GpuVasManager {
         let pdb = vas.pdb_phys;
         let mut ok_count = 0u64;
         let mut fail: Option<GpuVasError> = None;
+        let mut cached_map: Option<&GpuVaMapping> = None;
         for &(gpu_va, len, kind) in accesses {
-            match Self::validate_in_vas_meta(vas, &self.map_slots, gpu_va, len, kind) {
+            let res = if let Some(m) = cached_map
+                && len != 0
+                && gpu_va >= m.gpu_va
+                && gpu_va
+                    .checked_add(len)
+                    .is_some_and(|end| end <= m.gpu_va_end())
+                && (!kind.is_write() || m.flags.writable)
+                && (kind != GpuAccessKind::Execute || !m.flags.privileged)
+            {
+                Ok(m)
+            } else {
+                let r = Self::validate_in_vas_meta(vas, &self.map_slots, gpu_va, len, kind);
+                if let Ok(m) = r {
+                    cached_map = Some(m);
+                }
+                r
+            };
+            match res {
                 Ok(mapping) => {
                     let aligned_off = (gpu_va - mapping.gpu_va) & !mapping.page_size.mask();
                     if aligned_off >= mapping.phys.size {

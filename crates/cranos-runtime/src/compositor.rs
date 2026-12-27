@@ -718,6 +718,7 @@ impl CompositorScene {
     /// once `out` has capacity.
     pub fn write_status_json_into(&self, out: &mut String) {
         out.clear();
+        out.reserve(320);
         out.push_str("{\"scene_id\":");
         push_u64_dec(out, self.scene_id);
         out.push_str(",\"screen_w\":");
@@ -1732,7 +1733,7 @@ impl CompositorScratch {
 /// Premultiplied RGBA8/BGRA8 SrcOver pixel composite of `src` cropped by `src_crop` placed at
 /// `(dst_x, dst_y)` clipped to `clip` inside `dst` (`dst_w x dst_h`).
 /// Matches both the CPU reference compositor and GPU shader blend formula byte-for-byte.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn composite_layer_rgba(
     dst: &mut [u8],
     dst_w: u32,
@@ -2154,27 +2155,25 @@ fn frost_vertical_pass(
             if op == 255 {
                 for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
                     let a = sp[3];
-                    let blurred = [
-                        fast_div_u24(cs[0] + half, recip),
-                        fast_div_u24(cs[1] + half, recip),
-                        fast_div_u24(cs[2] + half, recip),
-                        fast_div_u24(cs[3] + half, recip),
-                    ];
                     if a > 0 && a < 255 {
-                        *dp = blurred;
+                        *dp = [
+                            fast_div_u24(cs[0] + half, recip),
+                            fast_div_u24(cs[1] + half, recip),
+                            fast_div_u24(cs[2] + half, recip),
+                            fast_div_u24(cs[3] + half, recip),
+                        ];
                     }
                 }
             } else {
                 for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
-                    let eff_a = div255_round(u32::from(sp[3]) * op);
-                    let blurred = [
-                        fast_div_u24(cs[0] + half, recip),
-                        fast_div_u24(cs[1] + half, recip),
-                        fast_div_u24(cs[2] + half, recip),
-                        fast_div_u24(cs[3] + half, recip),
-                    ];
-                    if eff_a > 0 {
-                        *dp = blurred;
+                    let a = sp[3];
+                    if a > 0 && div255_round(u32::from(a) * op) > 0 {
+                        *dp = [
+                            fast_div_u24(cs[0] + half, recip),
+                            fast_div_u24(cs[1] + half, recip),
+                            fast_div_u24(cs[2] + half, recip),
+                            fast_div_u24(cs[3] + half, recip),
+                        ];
                     }
                 }
             }
@@ -2194,7 +2193,8 @@ fn frost_vertical_pass(
                 }
             } else {
                 for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
-                    if div255_round(u32::from(sp[3]) * op) > 0 {
+                    let a = sp[3];
+                    if a > 0 && div255_round(u32::from(a) * op) > 0 {
                         *dp = [
                             fast_div_u64(cs[0] + half, recip),
                             fast_div_u64(cs[1] + half, recip),
@@ -2208,109 +2208,63 @@ fn frost_vertical_pass(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn prepare_frost_geometry(
+    buf_w: u32,
+    buf_h: u32,
+    mask: FrostMaskSource<'_>,
+    radius: u8,
+) -> Option<FrostPassGeometry> {
+    if radius == 0 || mask.opacity == 0 || mask.crop.is_empty() || buf_w == 0 || buf_h == 0 {
+        return None;
+    }
+    let vis = PixelRect::clip_signed(
+        mask.dst_x,
+        mask.dst_y,
+        mask.dst_x.saturating_add(mask.crop.width as i32),
+        mask.dst_y.saturating_add(mask.crop.height as i32),
+        buf_w,
+        buf_h,
+    )?;
+    let r = usize::from(radius);
+    let bw = buf_w as usize;
+    let bh = buf_h as usize;
+    Some(FrostPassGeometry {
+        bw,
+        bh,
+        hy0: (vis.y as usize).saturating_sub(r),
+        hy1: (vis.bottom() as usize + r).min(bh),
+        vis,
+        r,
+    })
+}
+
 fn frost_backdrop_from_rgba_inner(
     backdrop_src: &[u8],
     dst: &mut [u8],
     buf_w: u32,
     buf_h: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    src_crop: PixelRect,
-    dst_x: i32,
-    dst_y: i32,
-    opacity: u8,
+    mask: FrostMaskSource<'_>,
     radius: u8,
     scratch: &mut FrostScratch,
 ) {
-    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
-        return;
-    }
-    let Some(vis) = PixelRect::clip_signed(
-        dst_x,
-        dst_y,
-        dst_x.saturating_add(src_crop.width as i32),
-        dst_y.saturating_add(src_crop.height as i32),
-        buf_w,
-        buf_h,
-    ) else {
+    let Some(geom) = prepare_frost_geometry(buf_w, buf_h, mask, radius) else {
         return;
     };
-    let r = usize::from(radius);
-    let bw = buf_w as usize;
-    let bh = buf_h as usize;
-    let geom = FrostPassGeometry {
-        bw,
-        bh,
-        hy0: (vis.y as usize).saturating_sub(r),
-        hy1: (vis.bottom() as usize + r).min(bh),
-        vis,
-        r,
-    };
-    let mask = FrostMaskSource {
-        pixels: src,
-        width: src_w,
-        height: src_h,
-        crop: src_crop,
-        dst_x,
-        dst_y,
-        opacity,
-    };
-
     frost_horizontal_pass(backdrop_src, geom, &mut scratch.horiz);
     frost_vertical_pass(&scratch.horiz, dst, geom, mask, &mut scratch.col_sums);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn frost_backdrop_in_place_inner(
     buf: &mut [u8],
     buf_w: u32,
     buf_h: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    src_crop: PixelRect,
-    dst_x: i32,
-    dst_y: i32,
-    opacity: u8,
+    mask: FrostMaskSource<'_>,
     radius: u8,
     scratch: &mut FrostScratch,
 ) {
-    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
-        return;
-    }
-    let Some(vis) = PixelRect::clip_signed(
-        dst_x,
-        dst_y,
-        dst_x.saturating_add(src_crop.width as i32),
-        dst_y.saturating_add(src_crop.height as i32),
-        buf_w,
-        buf_h,
-    ) else {
+    let Some(geom) = prepare_frost_geometry(buf_w, buf_h, mask, radius) else {
         return;
     };
-    let r = usize::from(radius);
-    let bw = buf_w as usize;
-    let bh = buf_h as usize;
-    let geom = FrostPassGeometry {
-        bw,
-        bh,
-        hy0: (vis.y as usize).saturating_sub(r),
-        hy1: (vis.bottom() as usize + r).min(bh),
-        vis,
-        r,
-    };
-    let mask = FrostMaskSource {
-        pixels: src,
-        width: src_w,
-        height: src_h,
-        crop: src_crop,
-        dst_x,
-        dst_y,
-        opacity,
-    };
-
     // Pass 1 reads `buf` immutably into `scratch.horiz`; Pass 2 reads only `scratch.horiz`
     // and writes `buf` mutably — zero full-framebuffer snapshot clone required.
     frost_horizontal_pass(buf, geom, &mut scratch.horiz);
@@ -2324,7 +2278,7 @@ fn frost_backdrop_in_place_inner(
 /// Separating `backdrop_src` from `dst` allows protected-surface redaction to substitute an
 /// opaque fallback color over protected regions before sampling while keeping uncovered
 /// protected pixels intact in `dst`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn frost_backdrop_from_rgba(
     backdrop_src: &[u8],
     dst: &mut [u8],
@@ -2345,20 +2299,22 @@ pub fn frost_backdrop_from_rgba(
         dst,
         buf_w,
         buf_h,
-        src,
-        src_w,
-        src_h,
-        src_crop,
-        dst_x,
-        dst_y,
-        opacity,
+        FrostMaskSource {
+            pixels: src,
+            width: src_w,
+            height: src_h,
+            crop: src_crop,
+            dst_x,
+            dst_y,
+            opacity,
+        },
         radius,
         &mut scratch,
     );
 }
 
 /// Allocation-free steady-state variant of [`frost_backdrop_from_rgba`] reusing `scratch`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn frost_backdrop_from_rgba_with_scratch(
     backdrop_src: &[u8],
     dst: &mut [u8],
@@ -2379,13 +2335,15 @@ pub fn frost_backdrop_from_rgba_with_scratch(
         dst,
         buf_w,
         buf_h,
-        src,
-        src_w,
-        src_h,
-        src_crop,
-        dst_x,
-        dst_y,
-        opacity,
+        FrostMaskSource {
+            pixels: src,
+            width: src_w,
+            height: src_h,
+            crop: src_crop,
+            dst_x,
+            dst_y,
+            opacity,
+        },
         radius,
         &mut scratch.frost,
     );
@@ -2396,7 +2354,7 @@ pub fn frost_backdrop_from_rgba_with_scratch(
 ///
 /// Opaque pixels (`effective_alpha == 255`) and transparent pixels (`effective_alpha == 0`)
 /// leave `buf` untouched, matching `fb::Framebuffer::frost_shadow_behind_rgba_rect` semantics.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn frost_backdrop_rgba(
     buf: &mut [u8],
     buf_w: u32,
@@ -2415,20 +2373,22 @@ pub fn frost_backdrop_rgba(
         buf,
         buf_w,
         buf_h,
-        src,
-        src_w,
-        src_h,
-        src_crop,
-        dst_x,
-        dst_y,
-        opacity,
+        FrostMaskSource {
+            pixels: src,
+            width: src_w,
+            height: src_h,
+            crop: src_crop,
+            dst_x,
+            dst_y,
+            opacity,
+        },
         radius,
         &mut scratch,
     );
 }
 
 /// Allocation-free steady-state variant of [`frost_backdrop_rgba`] reusing `scratch`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn frost_backdrop_rgba_with_scratch(
     buf: &mut [u8],
     buf_w: u32,
@@ -2447,69 +2407,64 @@ pub fn frost_backdrop_rgba_with_scratch(
         buf,
         buf_w,
         buf_h,
-        src,
-        src_w,
-        src_h,
-        src_crop,
-        dst_x,
-        dst_y,
-        opacity,
+        FrostMaskSource {
+            pixels: src,
+            width: src_w,
+            height: src_h,
+            crop: src_crop,
+            dst_x,
+            dst_y,
+            opacity,
+        },
         radius,
         &mut scratch.frost,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_protected_mask(
     mask: &mut [u8],
     work_w: u32,
     work_h: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    src_crop: PixelRect,
-    dst_x: i32,
-    dst_y: i32,
-    opacity: u8,
+    src: FrostMaskSource<'_>,
     translucent: bool,
     is_protected: bool,
 ) {
-    if opacity == 0 || src_crop.is_empty() {
+    if src.opacity == 0 || src.crop.is_empty() {
         return;
     }
     let Some(vis) = PixelRect::clip_signed(
-        dst_x,
-        dst_y,
-        dst_x.saturating_add(src_crop.width as i32),
-        dst_y.saturating_add(src_crop.height as i32),
+        src.dst_x,
+        src.dst_y,
+        src.dst_x.saturating_add(src.crop.width as i32),
+        src.dst_y.saturating_add(src.crop.height as i32),
         work_w,
         work_h,
     ) else {
         return;
     };
-    let sx0 = src_crop.x.saturating_add((vis.x as i32 - dst_x) as u32);
-    if sx0 >= src_w {
+    let sx0 = src.crop.x.saturating_add((vis.x as i32 - src.dst_x) as u32);
+    if sx0 >= src.width {
         return;
     }
-    let max_row_px = vis.width.min(src_w - sx0) as usize;
+    let max_row_px = vis.width.min(src.width - sx0) as usize;
     if max_row_px == 0 {
         return;
     }
 
-    let op = u32::from(opacity);
-    let blend = translucent || opacity < 255;
+    let op = u32::from(src.opacity);
+    let blend = translucent || src.opacity < 255;
     let ww = work_w as usize;
-    let s_stride = src_w as usize * 4;
+    let s_stride = src.width as usize * 4;
     let sx0_bytes = sx0 as usize * 4;
     let fill_val = u8::from(is_protected);
 
     for y in vis.y..vis.bottom() {
-        let sy = src_crop.y.saturating_add((y as i32 - dst_y) as u32);
-        if sy >= src_h {
+        let sy = src.crop.y.saturating_add((y as i32 - src.dst_y) as u32);
+        if sy >= src.height {
             continue;
         }
         let s_off = sy as usize * s_stride + sx0_bytes;
-        let avail_s = src.len().saturating_sub(s_off) / 4;
+        let avail_s = src.pixels.len().saturating_sub(s_off) / 4;
         let row_px = max_row_px.min(avail_s);
         if row_px == 0 {
             continue;
@@ -2520,7 +2475,7 @@ fn update_protected_mask(
             m_slice.fill(fill_val);
             continue;
         }
-        let src_px = src[s_off..s_off + row_px * 4].as_chunks::<4>().0;
+        let src_px = src.pixels[s_off..s_off + row_px * 4].as_chunks::<4>().0;
         if is_protected {
             if op == 255 {
                 for (sp, m) in src_px.iter().zip(m_slice.iter_mut()) {
@@ -2549,7 +2504,7 @@ fn update_protected_mask(
 /// `read_bounds` as the clean pre-backdrop evaluation window whenever any intersecting layer
 /// requests a scoped backdrop effect, and substituting `protected_fallback_rgba` over any
 /// protected pixels in a backdrop sampler's neighborhood.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn rebuild_damaged_rect<'a, F>(
     dst: &mut [u8],
     dst_w: u32,
@@ -2578,7 +2533,7 @@ pub fn rebuild_damaged_rect<'a, F>(
 
 /// Allocation-free steady-state variant of [`rebuild_damaged_rect`] reusing `scratch` across
 /// frames.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn rebuild_damaged_rect_with_scratch<'a, F>(
     dst: &mut [u8],
     dst_w: u32,
@@ -2724,13 +2679,15 @@ pub fn rebuild_damaged_rect_with_scratch<'a, F>(
                         work,
                         work_w,
                         work_h,
-                        px,
-                        sw,
-                        sh,
-                        layer.src_crop,
-                        lx,
-                        ly,
-                        layer.opacity,
+                        FrostMaskSource {
+                            pixels: px,
+                            width: sw,
+                            height: sh,
+                            crop: layer.src_crop,
+                            dst_x: lx,
+                            dst_y: ly,
+                            opacity: layer.opacity,
+                        },
                         radius,
                         &mut scratch.frost,
                     );
@@ -2786,13 +2743,15 @@ pub fn rebuild_damaged_rect_with_scratch<'a, F>(
                     work,
                     work_w,
                     work_h,
-                    px,
-                    sw,
-                    sh,
-                    layer.src_crop,
-                    lx,
-                    ly,
-                    layer.opacity,
+                    FrostMaskSource {
+                        pixels: px,
+                        width: sw,
+                        height: sh,
+                        crop: layer.src_crop,
+                        dst_x: lx,
+                        dst_y: ly,
+                        opacity: layer.opacity,
+                    },
                     radius,
                     &mut scratch.frost,
                 );
@@ -2817,13 +2776,15 @@ pub fn rebuild_damaged_rect_with_scratch<'a, F>(
                 redacted_mask,
                 work_w,
                 work_h,
-                px,
-                sw,
-                sh,
-                layer.src_crop,
-                lx,
-                ly,
-                layer.opacity,
+                FrostMaskSource {
+                    pixels: px,
+                    width: sw,
+                    height: sh,
+                    crop: layer.src_crop,
+                    dst_x: lx,
+                    dst_y: ly,
+                    opacity: layer.opacity,
+                },
                 layer.translucent,
                 layer.protected,
             );
@@ -3038,6 +2999,8 @@ impl SurfaceDamageTracker {
         // 1. Added, moved, resized, transparency-changed, or content-dirty surfaces.
         self.next_surfaces_scratch.clear();
         self.prev_indices_scratch.clear();
+        self.next_surfaces_scratch.reserve(inputs.len());
+        self.prev_indices_scratch.reserve(inputs.len());
         let mut any_z_reorder = false;
         let mut max_seen_old: Option<usize> = None;
 

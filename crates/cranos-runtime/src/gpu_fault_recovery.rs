@@ -699,10 +699,18 @@ struct InflightSubmission {
     deadline_at_ns: u64,
 }
 
+impl InflightSubmission {
+    const EMPTY: Self = Self {
+        id: SubmissionId(0),
+        submitted_at_ns: 0,
+        deadline_at_ns: 0,
+    };
+}
+
 struct ActiveChannel {
     vas_id: GpuVasId,
     role: GpuClientRole,
-    inflight: [Option<InflightSubmission>; MAX_INFLIGHT_PER_CLIENT],
+    inflight: [InflightSubmission; MAX_INFLIGHT_PER_CLIENT],
     inflight_count: usize,
     earliest_deadline_ns: u64,
     completed_submissions: u64,
@@ -713,60 +721,43 @@ impl ActiveChannel {
         Self {
             vas_id,
             role,
-            inflight: [None; MAX_INFLIGHT_PER_CLIENT],
+            inflight: [InflightSubmission::EMPTY; MAX_INFLIGHT_PER_CLIENT],
             inflight_count: 0,
             earliest_deadline_ns: u64::MAX,
             completed_submissions: 0,
         }
     }
 
+    #[inline]
     fn push_submission(&mut self, sub: InflightSubmission, limit: usize) -> bool {
-        if self.inflight_count >= limit {
+        if self.inflight_count >= limit || self.inflight_count >= MAX_INFLIGHT_PER_CLIENT {
             return false;
         }
-        for slot in self.inflight.iter_mut().take(limit) {
-            if slot.is_none() {
-                *slot = Some(sub);
-                self.inflight_count += 1;
-                if sub.deadline_at_ns < self.earliest_deadline_ns {
-                    self.earliest_deadline_ns = sub.deadline_at_ns;
-                }
-                return true;
-            }
+        self.inflight[self.inflight_count] = sub;
+        self.inflight_count += 1;
+        if sub.deadline_at_ns < self.earliest_deadline_ns {
+            self.earliest_deadline_ns = sub.deadline_at_ns;
         }
-        false
+        true
     }
 
-    fn complete_submission(&mut self, id: SubmissionId, limit: usize) -> bool {
-        let mut removed_deadline = None;
-        for slot in self.inflight.iter_mut().take(limit) {
-            if let Some(sub) = *slot
-                && sub.id == id
-            {
-                *slot = None;
-                self.inflight_count -= 1;
-                self.completed_submissions = self.completed_submissions.saturating_add(1);
-                removed_deadline = Some(sub.deadline_at_ns);
-                break;
-            }
-        }
-        let Some(dead) = removed_deadline else {
+    fn complete_submission(&mut self, id: SubmissionId) -> bool {
+        let len = self.inflight_count;
+        let Some(idx) = self.inflight[..len].iter().position(|sub| sub.id == id) else {
             return false;
         };
-        if self.inflight_count == 0 {
+        let dead = self.inflight[idx].deadline_at_ns;
+        let last = len - 1;
+        self.inflight[idx] = self.inflight[last];
+        self.inflight_count = last;
+        self.completed_submissions = self.completed_submissions.saturating_add(1);
+        if last == 0 {
             self.earliest_deadline_ns = u64::MAX;
         } else if dead == self.earliest_deadline_ns {
             let mut min_deadline = u64::MAX;
-            let mut seen = 0usize;
-            for slot in self.inflight.iter().take(limit) {
-                if let Some(sub) = *slot {
-                    if sub.deadline_at_ns < min_deadline {
-                        min_deadline = sub.deadline_at_ns;
-                    }
-                    seen += 1;
-                    if seen == self.inflight_count {
-                        break;
-                    }
+            for sub in &self.inflight[..last] {
+                if sub.deadline_at_ns < min_deadline {
+                    min_deadline = sub.deadline_at_ns;
                 }
             }
             self.earliest_deadline_ns = min_deadline;
@@ -775,15 +766,17 @@ impl ActiveChannel {
     }
 
     #[inline]
-    fn earliest_expired(&self, now_ns: u64, limit: usize) -> Option<InflightSubmission> {
-        if self.inflight_count == 0 || now_ns < self.earliest_deadline_ns {
+    fn earliest_expired(&self, now_ns: u64) -> Option<InflightSubmission> {
+        let len = self.inflight_count;
+        if len == 0 || now_ns < self.earliest_deadline_ns {
             return None;
         }
         let mut expired: Option<InflightSubmission> = None;
-        for slot in self.inflight.iter().take(limit) {
-            if let Some(sub) = *slot
-                && now_ns >= sub.deadline_at_ns
-                && expired.is_none_or(|best| sub.deadline_at_ns < best.deadline_at_ns)
+        for &sub in &self.inflight[..len] {
+            if now_ns >= sub.deadline_at_ns
+                && expired.is_none_or(|best| {
+                    (sub.deadline_at_ns, sub.id.0) < (best.deadline_at_ns, best.id.0)
+                })
             {
                 expired = Some(sub);
             }
@@ -913,22 +906,32 @@ impl GpuFaultController {
     }
 
     #[inline]
-    fn channel_ref(&self, cid: GpuClientId) -> Option<&ActiveChannel> {
+    fn channel_pos(&self, cid: GpuClientId) -> Option<usize> {
+        if self.channel_index.len() <= 8 {
+            for (pos, &(id, _)) in self.channel_index.iter().enumerate() {
+                if id == cid {
+                    return Some(pos);
+                }
+            }
+            return None;
+        }
         self.channel_index
             .binary_search_by_key(&cid, |&(id, _)| id)
             .ok()
+    }
+
+    #[inline]
+    fn channel_ref(&self, cid: GpuClientId) -> Option<&ActiveChannel> {
+        self.channel_pos(cid)
             .map(|pos| &self.channel_slots[self.channel_index[pos].1])
     }
 
     #[inline]
     fn channel_mut(&mut self, cid: GpuClientId) -> Option<&mut ActiveChannel> {
-        self.channel_index
-            .binary_search_by_key(&cid, |&(id, _)| id)
-            .ok()
-            .map(|pos| {
-                let slot = self.channel_index[pos].1;
-                &mut self.channel_slots[slot]
-            })
+        self.channel_pos(cid).map(|pos| {
+            let slot = self.channel_index[pos].1;
+            &mut self.channel_slots[slot]
+        })
     }
 
     fn insert_channel_at(&mut self, pos: usize, cid: GpuClientId, ch: ActiveChannel) {
@@ -943,24 +946,36 @@ impl GpuFaultController {
         self.channel_index.insert(pos, (cid, slot));
     }
 
-    fn remove_channel_meta(
-        &mut self,
-        cid: GpuClientId,
-    ) -> Option<(GpuVasId, GpuClientRole, usize)> {
-        let pos = self
-            .channel_index
-            .binary_search_by_key(&cid, |&(id, _)| id)
-            .ok()?;
+    fn remove_channel_at(&mut self, pos: usize) -> (GpuVasId, GpuClientRole, usize) {
         let (_, slot) = self.channel_index.remove(pos);
         let ch = &mut self.channel_slots[slot];
         let meta = (ch.vas_id, ch.role, ch.inflight_count);
         ch.inflight_count = 0;
         self.channel_free.push(slot);
-        Some(meta)
+        meta
+    }
+
+    fn remove_channel_meta(
+        &mut self,
+        cid: GpuClientId,
+    ) -> Option<(GpuVasId, GpuClientRole, usize)> {
+        let pos = self.channel_pos(cid)?;
+        Some(self.remove_channel_at(pos))
     }
 
     #[inline]
     fn history_ref(&self, cid: GpuClientId) -> Option<&ClientFaultHistory> {
+        if self.history_index.is_empty() {
+            return None;
+        }
+        if self.history_index.len() <= 8 {
+            for &(id, slot) in &self.history_index {
+                if id == cid {
+                    return Some(&self.history_slots[slot]);
+                }
+            }
+            return None;
+        }
         self.history_index
             .binary_search_by_key(&cid, |&(id, _)| id)
             .ok()
@@ -1122,17 +1137,19 @@ impl GpuFaultController {
             });
         }
 
-        let (vas_id, max_deadline) = {
-            let ch = self
-                .channel_ref(client_id)
+        let (channel_slot, vas_id, max_deadline) = {
+            let pos = self
+                .channel_pos(client_id)
                 .ok_or(FaultRecoveryError::UnknownClient(client_id))?;
+            let slot = self.channel_index[pos].1;
+            let ch = &self.channel_slots[slot];
             if ch.inflight_count >= self.config.max_inflight_per_client {
                 return Err(FaultRecoveryError::InflightLimitReached {
                     client_id,
                     limit: self.config.max_inflight_per_client,
                 });
             }
-            (ch.vas_id, self.config.deadline_for_role(ch.role))
+            (slot, ch.vas_id, self.config.deadline_for_role(ch.role))
         };
 
         let deadline_ns = match requested_deadline_ns {
@@ -1162,9 +1179,7 @@ impl GpuFaultController {
             deadline_at_ns: now_ns.saturating_add(deadline_ns),
         };
         let limit = self.config.max_inflight_per_client;
-        let ch = self
-            .channel_mut(client_id)
-            .ok_or(FaultRecoveryError::UnknownClient(client_id))?;
+        let ch = &mut self.channel_slots[channel_slot];
         if !ch.push_submission(sub, limit) {
             return Err(FaultRecoveryError::InflightLimitReached { client_id, limit });
         }
@@ -1177,11 +1192,10 @@ impl GpuFaultController {
         client_id: GpuClientId,
         submission_id: SubmissionId,
     ) -> Result<(), FaultRecoveryError> {
-        let limit = self.config.max_inflight_per_client;
         let ch = self
             .channel_mut(client_id)
             .ok_or(FaultRecoveryError::UnknownClient(client_id))?;
-        if !ch.complete_submission(submission_id, limit) {
+        if !ch.complete_submission(submission_id) {
             return Err(FaultRecoveryError::UnknownSubmission {
                 client_id,
                 submission_id,
@@ -1259,16 +1273,14 @@ impl GpuFaultController {
         let cid = client_id.ok_or(FaultRecoveryError::InvalidConfig(
             "per-client fault requires a client_id",
         ))?;
-        let vas_id = self
-            .channel_ref(cid)
-            .ok_or(FaultRecoveryError::UnknownClient(cid))?
-            .vas_id;
+        let ch_pos = self
+            .channel_pos(cid)
+            .ok_or(FaultRecoveryError::UnknownClient(cid))?;
+        let vas_id = self.channel_slots[self.channel_index[ch_pos].1].vas_id;
         // Initiate two-phase VAS teardown before mutating channel or strike state so a failed
         // VAS lookup leaves the controller completely untouched for retry.
         let ticket = vas_mgr.begin_destroy_vas(vas_id)?;
-        let (ch_vas_id, ch_role, aborted_submissions) = self
-            .remove_channel_meta(cid)
-            .ok_or(FaultRecoveryError::UnknownClient(cid))?;
+        let (ch_vas_id, ch_role, aborted_submissions) = self.remove_channel_at(ch_pos);
         let siblings_preserved = self.channel_index.len();
         self.total_aborted_submissions = self
             .total_aborted_submissions
@@ -1498,11 +1510,10 @@ impl GpuFaultController {
     ) {
         out.clear();
         self.watchdog_scratch.clear();
-        let limit = self.config.max_inflight_per_client;
         let mut first_expired: Option<(GpuClientId, InflightSubmission)> = None;
         for &(cid, slot) in &self.channel_index {
             let ch = &self.channel_slots[slot];
-            if let Some(sub) = ch.earliest_expired(now_ns, limit) {
+            if let Some(sub) = ch.earliest_expired(now_ns) {
                 if first_expired.is_none() {
                     first_expired = Some((cid, sub));
                 } else {

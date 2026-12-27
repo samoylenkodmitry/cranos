@@ -5,10 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp::Reverse;
+use core::cmp::{Ordering, Reverse};
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
@@ -786,6 +785,16 @@ pub fn evaluate_slot_guard(
     Ok(tier)
 }
 
+#[inline]
+fn cmp_superseded_slots(slots: &[SnapshotSlotMeta<'_>], a: usize, b: usize) -> Ordering {
+    slots[a]
+        .app_key
+        .cmp(slots[b].app_key)
+        .then_with(|| Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation)))
+        .then_with(|| Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq)))
+        .then_with(|| Reverse(a).cmp(&Reverse(b)))
+}
+
 fn record_skip(
     slot: &SnapshotSlotMeta<'_>,
     guard: RetentionGuard,
@@ -837,18 +846,7 @@ pub fn plan_evictions_no_alloc(
         if keep > 0 && sup_len > 0 {
             if sup_len > 1 {
                 sup_idx[..sup_len].sort_unstable_by(|&a_u16, &b_u16| {
-                    let a = a_u16 as usize;
-                    let b = b_u16 as usize;
-                    slots[a]
-                        .app_key
-                        .cmp(slots[b].app_key)
-                        .then_with(|| {
-                            Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation))
-                        })
-                        .then_with(|| {
-                            Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq))
-                        })
-                        .then_with(|| Reverse(a).cmp(&Reverse(b)))
+                    cmp_superseded_slots(slots, a_u16 as usize, b_u16 as usize)
                 });
             }
             let mut current_app: Option<&str> = None;
@@ -989,18 +987,8 @@ impl RetentionPlanner {
         // Group identical non-empty app keys together from newest to oldest so revision floor runs in O(N log N).
         if keep > 0 && !self.superseded_order.is_empty() {
             if self.superseded_order.len() > 1 {
-                self.superseded_order.sort_unstable_by(|&a, &b| {
-                    slots[a]
-                        .app_key
-                        .cmp(slots[b].app_key)
-                        .then_with(|| {
-                            Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation))
-                        })
-                        .then_with(|| {
-                            Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq))
-                        })
-                        .then_with(|| Reverse(a).cmp(&Reverse(b)))
-                });
+                self.superseded_order
+                    .sort_unstable_by(|&a, &b| cmp_superseded_slots(slots, a, b));
             }
 
             let mut current_app: Option<&str> = None;
@@ -1094,18 +1082,7 @@ pub fn evictable_bytes_for_policy(
         if sup_len > 0 {
             if sup_len > 1 {
                 sup_idx[..sup_len].sort_unstable_by(|&a_u16, &b_u16| {
-                    let a = a_u16 as usize;
-                    let b = b_u16 as usize;
-                    slots[a]
-                        .app_key
-                        .cmp(slots[b].app_key)
-                        .then_with(|| {
-                            Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation))
-                        })
-                        .then_with(|| {
-                            Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq))
-                        })
-                        .then_with(|| Reverse(a).cmp(&Reverse(b)))
+                    cmp_superseded_slots(slots, a_u16 as usize, b_u16 as usize)
                 });
             }
             let mut current_app: Option<&str> = None;
@@ -1525,10 +1502,11 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         2 * 1024 * MIB,
         &mut out,
     );
-    let order: Vec<u64> = out[..summary.decisions_written]
-        .iter()
-        .map(EvictionDecision::slot_id)
-        .collect();
+    let mut order = [0u64; 16];
+    for (dst, d) in order.iter_mut().zip(&out[..summary.decisions_written]) {
+        *dst = d.slot_id();
+    }
+    let order = &order[..summary.decisions_written];
     let reclaim_priority_order_verified = order == [8, 6, 5, 4]
         && summary.reclaimed_bytes == 640 * MIB
         && summary.shortfall_bytes == 2 * 1024 * MIB - 640 * MIB
@@ -1542,10 +1520,14 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         2 * 1024 * MIB,
         &mut cache_req_out,
     );
-    let cache_ids: Vec<u64> = cache_req_out[..cache_req_summary.decisions_written]
-        .iter()
-        .map(EvictionDecision::slot_id)
-        .collect();
+    let mut cache_ids = [0u64; 8];
+    for (dst, d) in cache_ids
+        .iter_mut()
+        .zip(&cache_req_out[..cache_req_summary.decisions_written])
+    {
+        *dst = d.slot_id();
+    }
+    let cache_ids = &cache_ids[..cache_req_summary.decisions_written];
     let locked_denied =
         authorize_locked_memory_removal(&slots[1], LockedMemoryRemovalAuth::AutoSpacePressure)
             == Err(RetentionGuard::ProtectedUserData);
@@ -1690,9 +1672,21 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
             "all snapshot retention, compaction, growth-reserve, promotion, and CRNSNP01 checks passed",
         )
     } else {
-        format!(
-            "selftest failed: order={reclaim_priority_order_verified} user_prot={user_memory_protection_verified} compact={compaction_budget_verified} growth={safe_growth_guard_verified} promo={promotion_integrity_verified} codec={codec_crc_verified}"
-        )
+        let b = |v: bool| if v { "true" } else { "false" };
+        let mut s = String::with_capacity(96);
+        s.push_str("selftest failed: order=");
+        s.push_str(b(reclaim_priority_order_verified));
+        s.push_str(" user_prot=");
+        s.push_str(b(user_memory_protection_verified));
+        s.push_str(" compact=");
+        s.push_str(b(compaction_budget_verified));
+        s.push_str(" growth=");
+        s.push_str(b(safe_growth_guard_verified));
+        s.push_str(" promo=");
+        s.push_str(b(promotion_integrity_verified));
+        s.push_str(" codec=");
+        s.push_str(b(codec_crc_verified));
+        s
     };
 
     SnapshotRetentionSelftestReport {

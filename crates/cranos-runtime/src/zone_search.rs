@@ -1,6 +1,8 @@
 //! The time zone of the other Linux systems on this computer, from their link `/etc/localtime`.
 
-use alloc::{format, string::String, vec::Vec};
+#![forbid(unsafe_code)]
+
+use alloc::{string::String, vec::Vec};
 use core::future::Future;
 
 use crate::storage_service::FsKind;
@@ -8,7 +10,7 @@ use crate::time_zone::Zone;
 
 /// The link of a Linux system, below its root.
 pub const LINK: &str = "/etc/localtime";
-/// A Btrfs volume with more folders at its top holds data.
+// A Btrfs volume with more folders at its top holds data.
 const MAX_FOLDERS: usize = 64;
 
 /// The answers of the storage service. A path starts at the root of the volume.
@@ -28,7 +30,7 @@ pub fn needs_service(kind: FsKind) -> bool {
 /// `@`. The mount of the volume shows it as a folder.
 pub async fn zones(disks: &impl Disks, volume: &str, kind: FsKind) -> Vec<Zone> {
     if let Some(target) = disks.link(volume, LINK).await {
-        return Zone::from_link(&target).into_iter().collect();
+        return Zone::from_link(&target).map_or_else(Vec::new, |zone| alloc::vec![zone]);
     }
     if kind != FsKind::Btrfs {
         return Vec::new();
@@ -38,9 +40,20 @@ pub async fn zones(disks: &impl Disks, volume: &str, kind: FsKind) -> Vec<Zone> 
         return Vec::new();
     }
     let mut zones = Vec::new();
+    let mut path = String::new();
     for folder in folders {
-        let target = disks.link(volume, &format!("/{folder}{LINK}")).await;
-        zones.extend(target.and_then(|target| Zone::from_link(&target)));
+        path.clear();
+        let need = 1 + folder.len() + LINK.len();
+        if path.capacity() < need {
+            path.reserve(need - path.capacity());
+        }
+        path.push('/');
+        path.push_str(&folder);
+        path.push_str(LINK);
+        let target = disks.link(volume, &path).await;
+        if let Some(zone) = target.and_then(|target| Zone::from_link(&target)) {
+            zones.push(zone);
+        }
     }
     zones
 }

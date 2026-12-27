@@ -209,7 +209,10 @@ impl SnapshotBaseDescriptor {
                     }
                 }
             } else {
-                let mut sorted: Vec<u64> = self.hot_working_set.iter().map(|g| g.0).collect();
+                let mut sorted = Vec::with_capacity(n);
+                for &g in &self.hot_working_set {
+                    sorted.push(g.0);
+                }
                 sorted.sort_unstable();
                 for pair in sorted.windows(2) {
                     if pair[0] == pair[1] {
@@ -735,12 +738,19 @@ impl GenHashTable {
     }
 
     fn insert(&mut self, key: u64, val: u32) -> bool {
+        let hash = mix64(key) as usize;
         if !self.buckets.is_empty() {
             let mask = self.buckets.len() - 1;
-            let mut pos = (mix64(key) as usize) & mask;
+            let mut pos = hash & mask;
             loop {
                 let (b_epoch, entry_idx) = self.buckets[pos];
                 if b_epoch != self.epoch {
+                    if (self.entries.len() + 1) * 4 <= self.buckets.len() * 3 {
+                        let new_idx = self.entries.len() as u32;
+                        self.entries.push((key, val));
+                        self.buckets[pos] = (self.epoch, new_idx);
+                        return true;
+                    }
                     break;
                 }
                 if self.entries[entry_idx as usize].0 == key {
@@ -754,7 +764,7 @@ impl GenHashTable {
         let entry_idx = self.entries.len() as u32;
         self.entries.push((key, val));
         let mask = self.buckets.len() - 1;
-        let mut pos = (mix64(key) as usize) & mask;
+        let mut pos = hash & mask;
         while self.buckets[pos].0 == self.epoch {
             pos = (pos + 1) & mask;
         }
@@ -1840,7 +1850,11 @@ impl CowSnapshotPool {
             return Err(CowPoolError::GfnOutOfRange { gfn, total_gfns });
         }
         let existing_priv = fork.private_pages.get(gfn.0);
-        let region_split = fork.split_huge_regions.contains_key(gfn.huge_2m_index());
+        let region_split = if existing_priv.is_some() {
+            false
+        } else {
+            fork.split_huge_regions.contains_key(gfn.huge_2m_index())
+        };
         Ok(ForkGfnLookup {
             fork_slot,
             base_slot: fork.base_slot,
@@ -2211,8 +2225,14 @@ pub fn run_selftest() -> Result<CowPoolSelftestReport, CowPoolError> {
 
     let linux_base = SnapshotBaseId(1);
     let win_base = SnapshotBaseId(2);
-    let linux_hot: Vec<Gfn> = (0..32).map(Gfn).collect();
-    let win_hot: Vec<Gfn> = (0..16).map(Gfn).collect();
+    let mut linux_hot = Vec::with_capacity(32);
+    for g in 0..32 {
+        linux_hot.push(Gfn(g));
+    }
+    let mut win_hot = Vec::with_capacity(16);
+    for g in 0..16 {
+        win_hot.push(Gfn(g));
+    }
 
     pool.register_base(SnapshotBaseDescriptor {
         base_id: linux_base,

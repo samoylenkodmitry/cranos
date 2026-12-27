@@ -338,6 +338,7 @@ pub mod secret_vault_policy;
 pub mod serial_fifo;
 pub mod service;
 pub mod service_ipc;
+pub mod service_ipc_client;
 pub mod service_log;
 pub mod service_supervisor;
 pub mod session_end;

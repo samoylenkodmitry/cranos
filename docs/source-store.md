@@ -114,7 +114,8 @@ workspace.
 
 Version 5 accepts up to 256 units with a 256 KiB plan and a 4 MiB index. The
 plan and sources share 256 MiB on disk. Each list can occupy 256 KiB and select
-up to 960 files and 16 MiB of source data. The volume can store up to 24 macro
+up to 960 files and 32 MiB of source data (up to 192 verified `cargo:` settings
+and 64 `generated:` inputs per unit). The volume can store up to 24 macro
 workers (16 MiB per worker, 64 MiB combined on disk), while standard hosted
 builds enforce the 32 MiB combined live macro-worker limit at every compilation
 stage via stage-boundary reclamation (self-hosted `x86_64-cranos-none-elf`

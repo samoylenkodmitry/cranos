@@ -148,6 +148,48 @@ def write_rustc_metadata_obj(rmeta_path, out_obj):
     out_obj.write_bytes(ehdr + packed + shstrtab + (b"\x00" * pad) + sh_null + sh_rustc + sh_strtab)
 
 
+def verify_rustc_metadata_section(elf_path):
+    """Verify a static Ring-3 worker ELF keeps W^X PT_LOAD segments and a non-alloc .rustc section."""
+    raw = Path(elf_path).read_bytes()
+    if len(raw) < 64 or raw[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError(f"invalid ELF64 header in {elf_path}")
+    e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+    if (e_type, e_machine) != (2, 62):
+        raise ValueError(f"expected static x86_64 ET_EXEC in {elf_path}, got ({e_type}, {e_machine})")
+    e_phoff, e_shoff = struct.unpack_from("<QQ", raw, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", raw, 54)
+    if e_phnum == 0 or e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(raw):
+        raise ValueError(f"invalid program header table in {elf_path}")
+    for i in range(e_phnum):
+        p_type, p_flags = struct.unpack_from("<II", raw, e_phoff + i * e_phentsize)
+        if p_type == 1 and (p_flags & 0x3) == 0x3:  # PT_LOAD with PF_W | PF_X
+            raise ValueError(f"worker ELF violates W^X in {elf_path}")
+    if (e_shnum == 0 or e_shentsize < 64 or e_shstrndx >= e_shnum
+            or e_shoff + e_shnum * e_shentsize > len(raw)):
+        raise ValueError(f"invalid section header table in {elf_path}")
+    shstr_off, shstr_sz = struct.unpack_from("<QQ", raw, e_shoff + e_shstrndx * e_shentsize + 24)
+    if shstr_off + shstr_sz > len(raw):
+        raise ValueError(f"corrupt .shstrtab in {elf_path}")
+    shstr = raw[shstr_off:shstr_off + shstr_sz]
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, sh_type, sh_flags, _sh_addr, s_off, s_sz = struct.unpack_from("<IIQQQQ", raw, off)
+        if sh_name >= len(shstr):
+            continue
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name:len(shstr) if end < 0 else end]
+        if name != b".rustc":
+            continue
+        if sh_type != 1 or sh_flags != 0 or s_sz < 24 or s_off + s_sz > len(raw):
+            raise ValueError(f"invalid .rustc section attributes in {elf_path}")
+        sec = raw[s_off:s_off + s_sz]
+        rmeta_len = struct.unpack_from("<Q", sec, 8)[0]
+        if sec[:4] != b"rust" or 16 + rmeta_len != s_sz or sec[16:20] != b"rust":
+            raise ValueError(f"corrupt .rustc metadata header in {elf_path}")
+        return s_sz
+    raise ValueError(f"missing non-SHF_ALLOC .rustc metadata section in {elf_path}")
+
+
 def compile_source_macro(rustc, target, sysroot, remaps, source, work, crate_name="macros"):
     obj, meta = work / "macros.o", work / "libmacros.rmeta"
     common = [*rustc, "--edition=2024", f"--crate-name={crate_name}", "--crate-type=proc-macro",
@@ -505,6 +547,7 @@ def build(rust, source, work, dest, *, manifest=None, package=None, features=Non
         f"-Clink-arg=-T{ROOT}/crates/cranos-user/app.ld",
         f"-Clink-arg={obj}",
         f"-Clink-arg={meta_obj}",
+        "-Cstrip=symbols",
     ]
     if dep_rlibs:
         link_args.append("-Clink-arg=--start-group")
@@ -512,7 +555,8 @@ def build(rust, source, work, dest, *, manifest=None, package=None, features=Non
         link_args.append("-Clink-arg=--end-group")
     events = subprocess.check_output([*cargo, "--bin", "cranos-macro-worker", "--", *link_args], env=env)
     executable, = [e["executable"] for e in map(json.loads, events.splitlines()) if e.get("executable")]
-    # Only publish after the compiler, registry check and link have succeeded.
+    verify_rustc_metadata_section(executable)
+    # Only publish after the compiler, registry check, metadata section check, and link have succeeded.
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as stage:
         output = Path(stage) / "worker.elf"

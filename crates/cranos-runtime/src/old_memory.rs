@@ -12,7 +12,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 /// A program whose copy has no key here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,22 +67,27 @@ pub enum Act {
     ShowPassword,
     Ask(Question),
     /// Deletes these copies and then starts these programs.
-    Delete { names: Vec<String>, starts: Vec<String> },
+    Delete {
+        names: Vec<String>,
+        starts: Vec<String>,
+    },
 }
 
 /// The state since the start of the computer.
 #[derive(Default)]
 pub struct OldMemory {
     seen: bool,
-    /// More than one program can start with the computer.
     starts: Vec<Start>,
-    /// The page for the password is open.
     typing: bool,
 }
 
 impl OldMemory {
     pub const fn new() -> Self {
-        Self { seen: false, starts: Vec::new(), typing: false }
+        Self {
+            seen: false,
+            starts: Vec::new(),
+            typing: false,
+        }
     }
 
     /// A program did not start, because its copy has no key here.
@@ -163,7 +167,12 @@ impl OldMemory {
     }
 
     /// `is_kept`: the copy with this name has no key now. A key can come while the question is open.
-    pub fn answer(&mut self, question: Question, answer: Answer, is_kept: impl Fn(&str) -> bool) -> Act {
+    pub fn answer(
+        &mut self,
+        question: Question,
+        answer: Answer,
+        is_kept: impl Fn(&str) -> bool,
+    ) -> Act {
         self.seen = true;
         match answer {
             Answer::TypePassword => {
@@ -171,11 +180,23 @@ impl OldMemory {
                 self.starts.extend(question.starts);
                 Act::ShowPassword
             }
-            Answer::Delete => Act::Ask(Question { is_second: true, ..question }),
-            Answer::Sure => Act::Delete {
-                names: question.programs.into_iter().map(|one| one.name).filter(|name| is_kept(name)).collect(),
-                starts: question.starts.into_iter().map(|start| start.program).collect(),
-            },
+            Answer::Delete => Act::Ask(Question {
+                is_second: true,
+                ..question
+            }),
+            Answer::Sure => {
+                let mut names = Vec::with_capacity(question.programs.len());
+                for one in question.programs {
+                    if is_kept(&one.name) {
+                        names.push(one.name);
+                    }
+                }
+                let mut starts = Vec::with_capacity(question.starts.len());
+                for start in question.starts {
+                    starts.push(start.program);
+                }
+                Act::Delete { names, starts }
+            }
         }
     }
 }
@@ -205,7 +226,11 @@ fn append_names<'a>(programs: impl Iterator<Item = &'a Kept>, out: &mut String) 
     let mut emitted = 0usize;
     let push_sep = |emitted: &mut usize, out: &mut String| {
         if *emitted > 0 {
-            out.push_str(if *emitted + 1 == total_items { " and " } else { ", " });
+            out.push_str(if *emitted + 1 == total_items {
+                " and "
+            } else {
+                ", "
+            });
         }
         *emitted += 1;
     };
@@ -218,7 +243,8 @@ fn append_names<'a>(programs: impl Iterator<Item = &'a Kept>, out: &mut String) 
         if more == 1 {
             out.push_str("1 more program");
         } else {
-            let _ = write!(out, "{more} more programs");
+            crate::notices::push_u64_dec(out, more as u64);
+            out.push_str(" more programs");
         }
     }
     if unknown_total == 1 {
@@ -226,7 +252,8 @@ fn append_names<'a>(programs: impl Iterator<Item = &'a Kept>, out: &mut String) 
         out.push_str("a program that CranOS does not know");
     } else if unknown_total > 1 {
         push_sep(&mut emitted, out);
-        let _ = write!(out, "{unknown_total} programs that CranOS does not know");
+        crate::notices::push_u64_dec(out, unknown_total as u64);
+        out.push_str(" programs that CranOS does not know");
     }
 }
 
@@ -246,7 +273,11 @@ pub fn names<'a>(programs: impl Iterator<Item = &'a Kept>) -> String {
 impl Question {
     /// The question from Settings, about all programs.
     pub fn about_all(programs: Vec<Kept>) -> Self {
-        Self { programs, starts: Vec::new(), is_second: false }
+        Self {
+            programs,
+            starts: Vec::new(),
+            is_second: false,
+        }
     }
 
     /// A password from before can open at least one copy.
@@ -254,7 +285,6 @@ impl Question {
         self.programs.iter().any(|one| one.has_password)
     }
 
-    /// The question belongs to the start of one program.
     fn is_start(&self) -> bool {
         !self.starts.is_empty() && self.programs.len() == 1
     }
@@ -286,7 +316,11 @@ impl Question {
         if self.is_second {
             out.reserve(96);
             out.push_str("Nobody can bring this memory back. ");
-            out.push_str(if one { "The program starts new." } else { "The programs start new." });
+            out.push_str(if one {
+                "The program starts new."
+            } else {
+                "The programs start new."
+            });
             let files = match self.programs.iter().filter(|one| one.has_files).count() {
                 0 => "",
                 count if count == self.programs.len() && one => " Its files stay.",
@@ -300,7 +334,11 @@ impl Question {
             out.push_str("The file EFI/cranos/STORE.KEY with its key is gone. No password opens this memory.");
             return;
         }
-        let mut lost = self.programs.iter().filter(|one| !one.has_password).peekable();
+        let mut lost = self
+            .programs
+            .iter()
+            .filter(|one| !one.has_password)
+            .peekable();
         if lost.peek().is_none() {
             out.push_str("It needs the password that this computer had before.");
         } else {

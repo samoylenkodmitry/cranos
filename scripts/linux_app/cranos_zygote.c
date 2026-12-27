@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "card_answer.h"
 #include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
@@ -470,6 +471,7 @@ static void start_warm_display_stack(void) {
         setenv("XDG_RUNTIME_DIR", "/tmp/run", 1);
         setenv("CRANOS_WL_DIRECT", "1", 1);
         unlink("/tmp/run/venus-opaque-fd");
+        unlink("/tmp/run/venus-opaque-fd.later");
         if (access("/mnt/etc/cran-venus-core", F_OK) == 0) {
             setenv("CRANOS_WL_OPAQUE_FD_FILE", "/tmp/run/venus-opaque-fd", 1);
         }
@@ -752,9 +754,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         }
         if ((req->flags & SPAWN_FLAG_VENUS) != 0 && (g_caps & CAP_VENUS) != 0) {
             setenv("CRANOS_VENUS", "1", 1);
-            if (access("/tmp/run/venus-opaque-fd", F_OK) == 0) {
-                setenv("CRANOS_VENUS_OPAQUE_FD", "1", 1);
-            }
+            wait_for_card_answer("/mnt/apps", req->program, "/tmp/run/venus-opaque-fd", 20000);
         }
 
         if (use_wayland) {

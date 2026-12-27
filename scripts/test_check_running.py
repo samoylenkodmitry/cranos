@@ -32,6 +32,15 @@ class Fake:
         self.programs = {OWNER: dict(host=100, text="", focused=True, asks=False, began=0)}
         self.next, self.model, self.windows = 2, None, None
         self.open, self.frames, self.dead = {"files"}, 0, False
+        home = "home" in faults
+        self.rows = [dict(label=LINUX, image="tools", program="calc", kind="linux", has_home=home, web=False,
+                          audio=True, render="venus" if home and "software" not in faults else None, memory_mib=0, vcpus=0,
+                          key="tools/calc+venus" if home else "tools/calc")]
+        # CranOS prepares a program that somebody opened. `quiet` is the time of the last request.
+        self.used, self.copy, self.quiet = False, False, time.monotonic()
+        if "left over" in faults:
+            self.rows.append(self.rows[0] | dict(label=c.OWN_ENTRY, has_home=False, render=None, key="tools/calc"))
+            self.copy = True
         if "owner windows" in faults:
             self.windows = dict(began=0, own=False)
         if "owner model" in faults:
@@ -43,7 +52,8 @@ class Fake:
             program["focused"] = False
         self.programs[surface] = dict(host=100 + surface, text="", focused=True, asks=False, began=time.monotonic())
         cold = "cold" in self.faults
-        copy = "app:tools/calc" if {"prepared", "comes back"} & set(self.faults) else "base:@linux"
+        self.used = True
+        copy = "app:tools/calc" if {"prepared", "comes back"} & set(self.faults) or self.copy else "base:@linux"
         self.log += "[guest-boot-ms] role=app\n" if cold else f"[vm-snapshot] forked '{copy}'\n"
         self.log += (f"[start] first picture after {surface} ms: guest runs 1, first read 3, window 4, "
                      "5 reads with 20 KiB took 2 ms, processors worked 7 ms\n")
@@ -52,9 +62,18 @@ class Fake:
 
     def stored(self):
         slots = [] if "nothing stored" in self.faults else [dict(app_key="base:@linux", prepared=False)]
-        if "kept" in self.faults or "prepared" in self.faults:
+        if self.used and not self.bare():
+            self.used = False
+        if self.used and "refuses" not in self.faults and time.monotonic() - self.quiet > 0.3:
+            self.copy = True
+        if self.copy:
+            slots.append(dict(app_key="tools/calc", prepared=True))
+        elif "kept" in self.faults or "prepared" in self.faults:
             slots.append(dict(app_key="tools/calc", prepared="prepared" in self.faults))
         return slots + [dict(app_key="tools/calc~home", prepared=False)]
+
+    def bare(self):
+        return any(not row["has_home"] for row in self.rows)
 
     def opened(self, item):
         return "late" not in self.faults or time.monotonic() - item["began"] > 11
@@ -93,10 +112,12 @@ class Fake:
             "/boot/slots": lambda: dict(active_kernel_sha256=self.version and f"{self.version:0<64}"),
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
             "/vm/snapshots": lambda: dict(
-                store=dict(slots=self.stored()), prepare=dict(now=None),
+                store=dict(slots=self.stored()), prepare=dict(
+                    now=dict(app_key="tools/calc", step="starts") if self.used and not self.copy else None),
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
+            "/vm/status": lambda: dict(smp_exits=dict(hlt=self.next, intr=10 * self.next, msr=0)),
             "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2") | (
                 {} if "older" in self.faults else dict(processors=1 + ("two processors" in self.faults))),
             "/vm/uefi/status": lambda: dict(
@@ -110,7 +131,7 @@ class Fake:
             "/vm/window": lambda: dict(active=True, surface_id=front, presented=0, focused=True, v2_windows=rows,
                                        sessions=[dict(surface_id=s, saved=s == OWNER) for s, p in self.programs.items()
                                                  if s == OWNER or self.opened(p)]),
-            "/config": lambda: dict(catalog=[dict(label=LINUX, image="tools", program="calc", kind="linux")]),
+            "/config": lambda: dict(catalog=self.rows),
             "/vr/desktop/status": lambda: dict(granted=False),
             "/desktop": lambda: dict(windows=[dict(app=app, open=app in self.open)
                                             for app in ("chat", "files", "models")]),
@@ -128,7 +149,16 @@ class Fake:
     def post(self, path, body):
         if path == "/vr/menu/request":
             self.start()
-            return dict(notice=f"Starting {LINUX} (Temporary)")
+            row = self.rows[int(body["subject"].partition(":")[2])]
+            return dict(notice=f"Starting {row['label']} (Temporary)")
+        if path == "/config/containers":
+            if body["action"] == "remove":
+                assert self.rows[body["index"]]["label"] == c.OWN_ENTRY, "the script removed an entry of the person"
+                del self.rows[body["index"]]
+            else:
+                assert body["render"] != self.rows[0]["render"], "duplicate Linux entry"
+                self.rows.append(dict(kind="linux", has_home=False, key="tools/calc") | body)
+            return dict(ok=True)
         if path == "/vr/desktop/grant" or path == "/vr/desktop/revoke":
             return dict(ok=True)
         if path == "/desktop":
@@ -220,12 +250,19 @@ def serve(fake):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             fake.sent.append(self.path)
+            fake.quiet = time.monotonic()
             if fake.sent.count("/vr/menu/request") == 2 and "dies" in fake.faults:
                 fake.dead = True
             if self.path == "/v1/chat/completions" and not fake.dead:
                 self.write_answer(body)
             else:
                 self.work(fake.post, self.path, body)
+
+        def do_DELETE(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body == dict(name="app:tools/calc") and fake.copy, body
+            fake.copy = False
+            self.reply(b"{}")
 
         def write_answer(self, body):
             fake.open.add("chat")
@@ -279,6 +316,8 @@ def run(folder, fake, *words):
         assert not left or "stays open" in fake.faults, f"open programs: {left}"
         assert not fake.windows or not fake.windows["own"], "the own Windows program is open"
         assert fake.model in (None, "large.gguf") and fake.open == {"files"}, (fake.model, fake.open)
+        assert [row["label"] for row in fake.rows] == [LINUX], "the launcher has another entry"
+        assert fake.bare() or not fake.copy, "a copy without a program"
     WAIT(1.05)  # The folder of a run has the name of its second.
     return code, out.getvalue()
 
@@ -308,13 +347,15 @@ def refuses():
     client = c.LiveClient("127.0.0.1", 9, None)
     for call in (lambda: client.get("/reboot"), lambda: client.get("/poweroff?now=1"),
                  lambda: client.post_json("/reboot", {}), lambda: client.post_json("/vm/snapshots", {}),
-                 lambda: client.post_json("/input", dict(type="reboot")), lambda: client.delete("/vm/snapshots")):
+                 lambda: client.post_json("/input", dict(type="reboot")), lambda: client.delete("/vm/snapshots"),
+                 lambda: client.post_json("/config/containers", dict(action="upsert", index=0, label=c.OWN_ENTRY)),
+                 lambda: client.post_json("/config/containers", dict(action="upsert", label="Mail"))):
         try:
             call()
         except AssertionError:
             continue
         raise AssertionError("the client sent a request that it must refuse")
-    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE], ["--processors", "2"]):
+    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE], ["--processors", "2"], ["--need", "prepare"]):
         try:
             c.main(["--host", "x", "--folder", tempfile.gettempdir(), *words])
         except SystemExit as end:
@@ -327,8 +368,10 @@ def versions():
         folder = Path(name)
         code, out = run(folder, Fake(version="a1"), *ALL, "--need", "linux,windows,model")
         assert code == 0 and "PASS" in out, out
-        assert all(state == "pass" for state, _ in states(folder).values()), out
-        assert "guest runs 1, first read 3" in out, out
+        found = states(folder)
+        assert found.pop("a prepared Linux program") == ("not run", "needs --prepare"), out
+        assert all(state == "pass" for state, _ in found.values()), out
+        assert "guest runs 1, first read 3" in out and "leave the guest: intr 30, hlt 3\n" in out, out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
         code, out = run(folder, Fake(version="b2"), *ALL)
         assert code == 0 and "before: a10000000000, now: b20000000000" in out, out
@@ -352,6 +395,9 @@ def versions():
             assert states(folder)["a Windows program"][0] == "pass", (fault, words, out)
         code, out = run(folder, Fake("hot card", version="c3"), *ALL)
         assert code == 0 and "waited for a cooler graphics card" in out, out
+        for faults in ((), ("home",), ("home", "left over")):
+            code, out = run(folder, Fake(*faults, version="f6"), "--prepare", LINUX, "--need", "prepare")
+            assert code == 0 and "prepared Linux program, click" in out, (faults, out)
         code, out = run(folder, Fake("prepared", version="c3"), "--linux", LINUX)
         assert code == 0 and "prepared Linux program, later start" in out, out
     return "good runs, a slow version and a new crash"
@@ -364,6 +410,8 @@ FAULTS = (
     ("comes back", ["--linux", LINUX], "a Linux program", "fail", "came from: kept program"),
     ("other disk", [*ALL, "--disk", "vol0:/x.img"], "a Windows program", "not run", "another disk"),
     ("late", ["--linux", LINUX], "a Linux program", "fail", "no session after 10 s"),
+    ("home software", ["--prepare", LINUX], "a prepared Linux program", "not run", "no second entry"),
+    ("home refuses", ["--prepare", LINUX], "a prepared Linux program", "fail", "preparation of the program"),
     ("deaf", ALL, "a Linux program", "fail", "typed text"),
     ("stays open", ALL, "a Linux program", "fail", "end of the own program"),
     ("nothing stored", ALL, "stored systems", "fail", "no stored Linux"),
@@ -384,8 +432,9 @@ FAULTS = (
 
 
 def finds(fault, words, step, state, reason):
+    parts = fault.split() if fault.startswith("home") else [fault]
     with tempfile.TemporaryDirectory() as name:
-        folder, fake = Path(name), Fake(fault)
+        folder, fake = Path(name), Fake(*parts)
         code, out = run(folder, fake, *words)
         found = states(folder)[step]
         assert found[0] == state and reason in found[1], (fault, found, out)
@@ -396,8 +445,8 @@ def finds(fault, words, step, state, reason):
         if fault == "nothing stored":
             assert "/vm/uefi/launch_app" not in fake.sent, "a start of Windows without a stored system"
         if state == "not run":
-            need = "linux" if fault.startswith("kept") else "model" if "model" in fault else "windows"
-            code, out = run(folder, Fake(fault), *words, "--need", need)
+            need = {"home": "prepare", "kept": "linux"}.get(fault.split()[0], "model" if "model" in fault else "windows")
+            code, out = run(folder, Fake(*parts), *words, "--need", need)
             assert code == 1, ("a needed part did not run", out)
     return f"{fault}: {step}, {state}"
 

@@ -36,6 +36,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "card_answer.h"
 #include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
@@ -961,6 +962,9 @@ struct running_entry {
     char name[64];
 };
 
+/* The file with the answer of the card. It is empty in a session without this question. */
+static char g_card_answer[384];
+
 static pid_t spawn_client_app(
     const struct cranos_init_cfg *cfg,
     const char *prog_name,
@@ -988,6 +992,11 @@ static pid_t spawn_client_app(
             setenv("CRANOS_X11_GEOMETRY", "1280x720", 1);
             setenv("DISPLAY", ":0", 1);
             setenv("GDK_BACKEND", "x11", 1);
+        }
+        if (g_card_answer[0]) {
+            char apps[320];
+            snprintf(apps, sizeof(apps), "%s/apps", cfg->mnt_dir);
+            wait_for_card_answer(apps, prog_name, g_card_answer, DISPLAY_WAIT_MS);
         }
         char *argv[] = { (char *)cfg->bash_bin, script, NULL };
         exec_guest_child(argv);
@@ -1640,15 +1649,17 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     const char *xdg_run = getenv("XDG_RUNTIME_DIR");
     if (!xdg_run || !xdg_run[0]) xdg_run = cfg->run_dir;
 
-    char opaque_path[384];
-    opaque_path[0] = '\0';
+    g_card_answer[0] = '\0';
     unsetenv("CRANOS_WL_OPAQUE_FD_FILE");
     char venus_core_marker[320];
     snprintf(venus_core_marker, sizeof(venus_core_marker), "%s/etc/cran-venus-core", cfg->mnt_dir);
     if (path_is_reg_file(venus_core_marker)) {
-        snprintf(opaque_path, sizeof(opaque_path), "%s/venus-opaque-fd", xdg_run);
-        setenv("CRANOS_WL_OPAQUE_FD_FILE", opaque_path, 1);
-        (void)unlink(opaque_path);
+        char later[400];
+        snprintf(g_card_answer, sizeof(g_card_answer), "%s/venus-opaque-fd", xdg_run);
+        snprintf(later, sizeof(later), "%s.later", g_card_answer);
+        setenv("CRANOS_WL_OPAQUE_FD_FILE", g_card_answer, 1);
+        (void)unlink(g_card_answer);
+        (void)unlink(later);
     }
 
     char *wl_argv[24];
@@ -1707,11 +1718,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
         return 12;
     }
 
-    if (opaque_path[0] && path_is_reg_file(opaque_path)) {
-        setenv("CRANOS_VENUS_OPAQUE_FD", "1", 1);
-    } else {
-        setenv("CRANOS_VENUS_OPAQUE_FD", "0", 1);
-    }
+    setenv(CARD_ANSWER, "0", 1);
     unsetenv("CRANOS_WL_OPAQUE_FD_FILE");
 
     pid_t observer = -1;

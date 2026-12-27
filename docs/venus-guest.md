@@ -395,6 +395,10 @@ starts 250 ms after the last context, because two setups at once take
 longer. A context without a ready process starts one as before. A waiting
 process holds 22 MiB of the service memory and ends with its program.
 
+The first instance after a power-on also waits for the files of the driver
+on the disk. The service makes one instance in a process of its own right
+after its start. This process ends at once, and the files stay in memory.
+
 The first device of a process still takes 80 ms.
 [This test](../scripts/gpu_service/test_ready_instance.py) checks the
 order and the end of the processes with any Vulkan driver.
@@ -527,10 +531,21 @@ signals. Simulated synchronization and timeline semaphores omit this capability.
 The patch also forwards Vulkan optimal image queries for opaque handles to
 the renderer. A dma-buf scanout still needs an explicit modifier.
 
-The Wayland compositor checks the selected Vulkan device before it opens
-the display socket. The check requires import and export of binary
-OPAQUE_FD semaphores and optimal BGRA8 images with the usage flags from
-the `share optimal` test. Each session reports that result to its clients.
+The Wayland compositor opens the display socket at once. A thread makes the
+Vulkan device in the same time, because the first instance and the first
+device of a process take 200 ms and more on a graphics card. A program
+connects, loads its parts and shows a picture from ordinary memory in this
+time. A request for the formats of the card waits for the device. The
+compositor ends with status 1 if the card fails.
+[This test](../scripts/test_card_start.py) uses a driver that answers late.
+
+The thread also checks import and export of binary OPAQUE_FD semaphores and
+optimal BGRA8 images with the usage flags from the `share optimal` test. The
+file `venus-opaque-fd` in the runtime folder says yes. Its absence says no
+after the file `venus-opaque-fd.later` is gone. The session gives the answer
+to a start script that reads `CRANOS_VENUS_OPAQUE_FD`. Only such a script
+waits for it.
+
 Chrome uses the OpenGL ES compatibility adapter over ANGLE and Venus
 when either capability is missing. An Intel UHD 730 KVM comparison
 reproduced a blank canvas despite a successful core WebGPU matrix readback.

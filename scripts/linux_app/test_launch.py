@@ -3068,9 +3068,12 @@ except OSError:
 opaque = os.environ.get("CRANOS_WL_OPAQUE_FD_FILE")
 if opaque and os.environ.get("TEST_WRITE_OPAQUE") == "1":
     pathlib.Path(opaque).write_text("1\\n")
+late = os.environ.get("TEST_LATE_CARD")
+if late:
+    pathlib.Path(opaque + ".later").touch()
 if os.environ.get("WL_EARLY_EXIT") == "1":
     sys.exit(2)
-sock_path = td / "wayland-0"
+sock_path = td / os.environ["WAYLAND_DISPLAY"]
 try:
     sock_path.unlink()
 except FileNotFoundError:
@@ -3078,6 +3081,11 @@ except FileNotFoundError:
 s = socket.socket(socket.AF_UNIX)
 s.bind(str(sock_path))
 s.listen(1)
+if late:
+    time.sleep(0.7)
+    if late == "yes":
+        pathlib.Path(opaque).touch()
+    os.unlink(opaque + ".later")
 time.sleep(float(os.environ.get("WL_SECONDS", "20")))
 sys.exit(int(os.environ.get("WL_EXIT_CODE", "5")))
 """
@@ -3234,6 +3242,23 @@ time.sleep(15)
                 with self.subTest(case=label, runner=runner):
                     rc, lines, err, _ = run_wl_case(runner, "client", clients, observer_body=obs_body, extra_env=extra_env)
                     self.assertEqual([rc, lines], expect, (runner, err))
+
+        # The display opens its socket before the card is ready. Only a script that reads the answer waits.
+        state = "[[ -e $XDG_RUNTIME_DIR/venus-opaque-fd.later ]] && echo early || echo late"
+        reader = 'echo "card $CRANOS_VENUS_OPAQUE_FD"; ' + state
+        for label, late, clients, expect in (
+            ("reader, yes", "yes", {"reader": reader}, ["card 1", "late"]),
+            ("reader, no", "no", {"reader": reader}, ["card 0", "late"]),
+            ("other program", "yes", {"plain": state}, ["early"]),
+            ("group with a reader", "yes", {"shared": state, "member": reader}, ["late"]),
+            ("group without a reader", "yes", {"shared": state, "member": state}, ["early"]),
+        ):
+            for runner in ("session.sh", "cranos_init"):
+                with self.subTest(late_card=label, runner=runner):
+                    rc, lines, err, _ = run_wl_case(
+                        runner, next(iter(clients)), clients, observer_body="sleep 2; exit 0",
+                        venus_core=True, extra_env={"TEST_LATE_CARD": late})
+                    self.assertEqual([rc, lines], [0, expect], err)
 
         # 2. Live-snap + venus-output fd 197 -> fd 198 handoff (and fallback without recursion).
         for venus_mode in ("present", "fallback"):

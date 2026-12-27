@@ -2,15 +2,21 @@
 """A new context takes a process that has an instance of the driver already.
 
 The first instance of a process takes long on a card, see virgl-ready-instance.patch. The test looks at the
-processes of the renderer. A process with a loaded driver has made its instance or makes it now.
+processes of the renderer. A process with a loaded driver has made its instance or makes it now. The service also
+loads the files of the driver at its start.
 
     python3 test_ready_instance.py SERVICE [--driver-files ICD.json]
 """
 import argparse
+import ctypes
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import subprocess
+import tempfile
 import time
 
 from test_gpu_service import CAPSET_VENUS, OK, OP_CLIENT_CLOSE, OP_CTX_CREATE, OP_CTX_DESTROY
@@ -47,6 +53,44 @@ def wait_for(what, check, seconds=20):
         assert time.monotonic() < end, f"no {what} after {seconds} s"
         time.sleep(0.005)
     return seen
+
+
+def pages_in_memory(path):
+    cachestat, whole_file, pages = 451, (ctypes.c_uint64 * 2)(), (ctypes.c_uint64 * 5)()
+    with path.open("rb") as file:
+        assert ctypes.CDLL(None, use_errno=True).syscall(cachestat, file.fileno(), whole_file, pages, 0) == 0
+    return pages[0]
+
+
+def check_files(exe, env, driver_files):
+    icd = json.loads(Path(driver_files).read_text())
+    name = icd["ICD"]["library_path"]
+    if "/" not in name:
+        known = subprocess.run(["ldconfig", "-p"], text=True, stdout=subprocess.PIPE, check=True).stdout
+        name = re.search(rf"{re.escape(name)} .*x86-64.* => (.*)", known)[1]
+    with tempfile.TemporaryDirectory(prefix="cranos-driver-") as folder:
+        # Linux shows the pages of a file only to its owner, so the test has its own driver.
+        driver = Path(folder, Path(name).name)
+        shutil.copyfile(name, driver)
+        icd["ICD"]["library_path"] = str(driver)
+        files = Path(folder, "driver.json")
+        files.write_text(json.dumps(icd))
+        for path, mode in (Path(folder), 0o755), (driver, 0o755), (files, 0o644):
+            path.chmod(mode)
+        with driver.open("rb") as file:
+            os.fsync(file.fileno())
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        if pages_in_memory(driver):
+            print("SKIP the load of the driver at the start: the folder for temporary files is not on a disk")
+            return
+        service = Service(exe, dict(env, VK_DRIVER_FILES=str(files)))
+        try:
+            wait_for("driver in memory", lambda: pages_in_memory(driver))
+            wait_for("end of the process that loads the driver",
+                     lambda: not any(map(alive, children(service.proc.pid))))
+        finally:
+            service.close()
+    print("PASS the service loads the driver at its start, and the process for it ends")
 
 
 class Guest(Program):
@@ -90,6 +134,8 @@ def main():
     if args.driver_files:
         env["VK_DRIVER_FILES"] = args.driver_files
 
+    if driver_files := env.get("VK_DRIVER_FILES"):
+        check_files(args.service, env, driver_files)
     service = Service(args.service, env)
     try:
         first = Guest(service, 1, lambda guest: guest.ready(2))

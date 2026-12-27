@@ -208,11 +208,13 @@ def exercise(tmp, args, stored):
         assert code == 0 and "prepared Linux program, click" in text, "the check of a prepared program failed"
         assert desktop.get("/config")["catalog"] == before, "the check changed the launcher"
         assert name not in {f"app:{slot['app_key']}" for slot in desktop.get("/vm/snapshots")["store"]["slots"]}
+        print("PASS check_running.py, also with a prepared program, beside a kept program and with a program that asks",
+              flush=True)
+        at = log.stat().st_size
         desktop.client.delete("/vm/snapshots", {})
-        code, text = check_running(port, tmp)
-        assert code == 1 and "FAIL stored systems" in text, "a CranOS without its stored Linux passed"
-        print("PASS check_running.py, also with a prepared program, beside a kept program, with a program that asks, "
-              "and without the stored Linux", flush=True)
+        wait_for("a new stored Linux without a restart",
+                 lambda: b"persisted '" + KEY.encode() + b"'" in log.read_bytes()[at:] and checkpoint(desktop))
+        print("PASS CranOS makes a new stored Linux after a person deleted all saved memory", flush=True)
         print("PASS independent containers after power-off, zero new Linux boots", flush=True)
     finally:
         proc.terminate()

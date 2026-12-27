@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -393,6 +394,8 @@ struct server_state {
 };
 
 static struct wl_display *g_display = NULL;
+
+static void take_card(struct server_state *srv);
 
 static void on_signal(int sig) {
     (void)sig;
@@ -5566,6 +5569,7 @@ static void send_dmabuf_feedback(struct server_state *srv, struct wl_resource *f
 
 static void dmabuf_create_params(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct server_state *srv = wl_resource_get_user_data(res);
+    take_card(srv);
     struct dmabuf_params *p = calloc(1, sizeof(*p));
     if (!p) {
         wl_client_post_no_memory(client);
@@ -5593,6 +5597,7 @@ static void dmabuf_get_default_feedback(struct wl_client *client, struct wl_reso
         return;
     }
     wl_resource_set_implementation(fb, &feedback_impl, NULL, NULL);
+    take_card(srv);
     send_dmabuf_feedback(srv, fb);
 }
 
@@ -5628,6 +5633,7 @@ static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, 
         for (size_t i = 0; i < sizeof(k_formats) / sizeof(k_formats[0]); ++i)
             zwp_linux_dmabuf_v1_send_format(res, k_formats[i]);
         if (v >= 3) {
+            take_card(srv);
             for (uint16_t k = 0; k < srv->format_count; ++k) {
                 uint64_t m = srv->format_entries[k].modifier;
                 zwp_linux_dmabuf_v1_send_modifier(res, srv->format_entries[k].format,
@@ -5745,6 +5751,107 @@ static int init_format_table(struct server_state *srv) {
     return 0;
 }
 
+/* The first instance and the first device of a process take 200 ms and more on a graphics card. A
+ * thread makes them on its own copy of the state. In this time a program connects, loads its parts
+ * and draws a picture without the card. The main thread takes the copy before the first request that
+ * needs the card. */
+static struct card_start {
+    struct server_state srv;
+    pthread_t thread;
+    int running, threaded, failed;
+    int done[2];
+    struct wl_event_source *source;
+    const char *opaque;
+    char later[256];
+} card;
+
+static void *make_card(void *data) {
+    struct card_start *c = data;
+    struct server_state *srv = &c->srv;
+    c->failed = 1;
+    if (vk_init(srv) != 0) {
+        fprintf(stderr, "wl_headless: Vulkan init failed\n");
+    } else {
+        if (c->opaque && srv->vk.initialized &&
+            supports_opaque_images(srv->vk.phys, vkGetPhysicalDeviceExternalSemaphoreProperties,
+                                   vkGetPhysicalDeviceImageFormatProperties2)) {
+            int fd = open(c->opaque, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0)
+                close(fd);
+        }
+        if (init_format_table(srv) != 0)
+            perror("wl_headless: format_table");
+        else
+            c->failed = 0;
+    }
+    if (c->later[0])
+        unlink(c->later);
+    if (c->done[1] >= 0)
+        close(c->done[1]);
+    return NULL;
+}
+
+static void take_card(struct server_state *srv) {
+    if (!card.running)
+        return;
+    card.running = 0;
+    if (card.threaded)
+        pthread_join(card.thread, NULL);
+    if (card.source)
+        wl_event_source_remove(card.source);
+    if (card.done[0] >= 0)
+        close(card.done[0]);
+    /* The session reports the end of the display process. */
+    if (card.failed)
+        _exit(1);
+    srv->vk = card.srv.vk;
+    memcpy(srv->format_entries, card.srv.format_entries, sizeof(srv->format_entries));
+    memcpy(srv->blit_source, card.srv.blit_source, sizeof(srv->blit_source));
+    srv->blit_target = card.srv.blit_target;
+    srv->format_table_fd = card.srv.format_table_fd;
+    srv->format_table_size = card.srv.format_table_size;
+    srv->format_count = card.srv.format_count;
+}
+
+static int on_card(int fd, uint32_t mask, void *data) {
+    (void)fd;
+    (void)mask;
+    take_card(data);
+    return 0;
+}
+
+/* The file at `opaque` says that the card shares optimal images. Its absence says no only after the
+ * file with the ending `.later` is gone. A reader that sees the socket of the display sees this rule. */
+static int say_later(const char *opaque) {
+    int n = snprintf(card.later, sizeof(card.later), "%s.later", opaque);
+    int fd = n < (int)sizeof(card.later)
+        ? open(card.later, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
+    if (fd < 0) {
+        card.later[0] = '\0';
+        return -1;
+    }
+    return close(fd);
+}
+
+static void start_card(struct server_state *srv) {
+    card.srv = *srv;
+    card.opaque = getenv("CRANOS_WL_OPAQUE_FD_FILE");
+    card.running = 1;
+    if (pipe2(card.done, O_CLOEXEC) != 0)
+        card.done[0] = card.done[1] = -1;
+    /* The event loop reads the signals. No other thread may take one. */
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    card.threaded = card.done[0] >= 0 && (!card.opaque || say_later(card.opaque) == 0) &&
+                    pthread_create(&card.thread, NULL, make_card, &card) == 0;
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    if (!card.threaded) {
+        make_card(&card);
+        take_card(srv);
+    }
+}
+
 static void configure_desktop(struct server_state *srv) {
     // A VR guest can start a launcher before its companion window.
     // Window selection also applies before connection and with pacing off.
@@ -5819,6 +5926,7 @@ static int on_instant_present(int sig, void *data) {
 static int on_venus_detach(int sig, void *data) {
     (void)sig;
     struct server_state *srv = data;
+    take_card(srv);
     if (srv->fence_timer_fd > 0) {
         struct itimerspec its = {0};
         (void)timerfd_settime(srv->fence_timer_fd - 1, 0, &its, NULL);
@@ -5886,6 +5994,7 @@ static int on_venus_detach(int sig, void *data) {
 static int on_venus_reattach(int sig, void *data) {
     (void)sig;
     struct server_state *srv = data;
+    take_card(srv);
     /* Present cached live canvas (<1 ms) so restored window appears immediately even if
      * SIGHUP was coalesced before reattach. */
     present_cached_canvas(srv);
@@ -6202,20 +6311,9 @@ int main(int argc, char **argv) {
         out->enabled = 1;
         out->probe = srv.dump_path && getenv("CRANOS_WL_OUTPUT_SAMPLES");
     }
-    if (srv.vk.enabled && vk_init(&srv) != 0) {
-        fprintf(stderr, "wl_headless: Vulkan init failed\n");
-        return 1;
-    }
-    // Publish capabilities before the session can observe the Wayland socket.
-    const char *opaque = getenv("CRANOS_WL_OPAQUE_FD_FILE");
-    if (opaque && srv.vk.initialized &&
-        supports_opaque_images(srv.vk.phys, vkGetPhysicalDeviceExternalSemaphoreProperties,
-                               vkGetPhysicalDeviceImageFormatProperties2)) {
-        int fd = open(opaque, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd >= 0)
-            close(fd);
-    }
-    if (init_format_table(&srv) != 0) {
+    if (srv.vk.enabled) {
+        start_card(&srv);
+    } else if (init_format_table(&srv) != 0) {
         perror("wl_headless: format_table");
         return 1;
     }
@@ -6227,7 +6325,7 @@ int main(int argc, char **argv) {
 
     srv.display = wl_display_create();
     if (!srv.display)
-        return 1;
+        _exit(1);
     g_display = srv.display;
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -6235,7 +6333,7 @@ int main(int argc, char **argv) {
     signal(SIGCHLD, SIG_IGN);
 
     if (wl_display_init_shm(srv.display) != 0)
-        return 1;
+        _exit(1);
     wl_display_add_shm_format(srv.display, WL_SHM_FORMAT_XRGB8888);
     wl_display_add_shm_format(srv.display, WL_SHM_FORMAT_ARGB8888);
 
@@ -6257,30 +6355,32 @@ int main(int argc, char **argv) {
 
     if (wl_display_add_socket(srv.display, sock_name) != 0) {
         perror("wl_headless: wl_display_add_socket");
-        return 1;
+        _exit(1);
     }
 
     struct wl_event_loop *loop = wl_display_get_event_loop(srv.display);
     srv.sighup_src = wl_event_loop_add_signal(loop, SIGHUP, on_instant_present, &srv);
     srv.sigusr1_src = wl_event_loop_add_signal(loop, SIGUSR1, on_venus_detach, &srv);
     srv.sigusr2_src = wl_event_loop_add_signal(loop, SIGUSR2, on_venus_reattach, &srv);
+    if (card.running)
+        card.source = wl_event_loop_add_fd(loop, card.done[0], WL_EVENT_READABLE, on_card, &srv);
     configure_desktop(&srv);
     if (srv.hypercall || srv.mirror.interval) {
         srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
         if (!srv.input_timer)
-            return 1;
+            _exit(1);
         wl_event_source_timer_update(srv.input_timer, 2);
     }
     if (srv.event_fifo_path) {
         srv.event_fifo_fd = open(srv.event_fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (srv.event_fifo_fd < 0) {
             perror("wl_headless: open event-fifo");
-            return 1;
+            _exit(1);
         }
         srv.event_fifo_src = wl_event_loop_add_fd(loop, srv.event_fifo_fd,
                                                   WL_EVENT_READABLE, on_event_fifo, &srv);
         if (!srv.event_fifo_src)
-            return 1;
+            _exit(1);
     }
 
     if (srv.ctl_fd >= 0) {
@@ -6293,6 +6393,7 @@ int main(int argc, char **argv) {
 
     wl_display_run(srv.display);
 
+    take_card(&srv);
     srv.shutting_down = 1;
     clip_cancel(&srv);
     clip_bundle_clear(&srv.host_clip);

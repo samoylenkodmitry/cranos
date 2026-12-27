@@ -161,6 +161,27 @@ wait_for_display() {
     [[ -S $path ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# The display process prepares the card while the first program starts. A start script that reads this
+# answer waits for it. Any other program starts at once. `card_answer.h` holds the same rules.
+card_file=
+card_answer() {
+    local script=$1 scripts text
+    [[ -n $card_file ]] || return 0
+    scripts=("$script")
+    # The script of a group starts the scripts of its members.
+    [[ ${script##*/} != shared.sh ]] || scripts=("${script%/*}"/*.sh)
+    for script in "${scripts[@]}"; do
+        text=
+        IFS= read -r -d '' text <"$script" || true
+        [[ $text == *CRANOS_VENUS_OPAQUE_FD* ]] || continue
+        while [[ -e $card_file.later ]] && kill -0 "$wl_pid" 2>/dev/null; do
+            sleep .002
+        done
+        [[ ! -f $card_file ]] || export CRANOS_VENUS_OPAQUE_FD=1
+        return 0
+    done
+}
+
 # A keep-alive session runs until a display process ends. A clean end keeps
 # status 0, because a test observer ends after its last check. Name any other
 # process as the last output line, so that the host log and the window hold
@@ -319,8 +340,9 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         fi
         unset CRANOS_WL_OPAQUE_FD_FILE
         if [[ ${CRANOS_VENUS:-0} == 1 && -f /mnt/etc/cran-venus-core ]]; then
-            export CRANOS_WL_OPAQUE_FD_FILE=$XDG_RUNTIME_DIR/venus-opaque-fd
-            rm -f "$CRANOS_WL_OPAQUE_FD_FILE"
+            card_file=$XDG_RUNTIME_DIR/venus-opaque-fd
+            export CRANOS_WL_OPAQUE_FD_FILE=$card_file
+            rm -f "$card_file" "$card_file.later"
         fi
         /mnt/wl_headless "${wl_args[@]}" &
         wl_pid=$!
@@ -331,14 +353,12 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         fi
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/$wl_socket" || exit 12
         export CRANOS_VENUS_OPAQUE_FD=0
-        if [[ -f ${CRANOS_WL_OPAQUE_FD_FILE:-} ]]; then
-            export CRANOS_VENUS_OPAQUE_FD=1
-        fi
         unset CRANOS_WL_OPAQUE_FD_FILE
         if [[ -x ${CRANOS_WL_OBSERVER:-} ]]; then
             "$CRANOS_WL_OBSERVER" &
             bridge=$!
         fi
+        card_answer "$1"
         set -m
         /usr/bin/bash "$1" > /tmp/output 2>&1 </dev/null &
         start_client "$1"
@@ -384,6 +404,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                         target="/mnt/apps/${ctl_apps[$((idx - 1))]}.sh"
                     fi
                     if [[ -n $target && -f $target ]]; then
+                        card_answer "$target"
                         if [[ -e ${target%.sh}.x11 && -x /usr/bin/Xwayland ]]; then
                             if [[ -z ${xwl_pid:-} ]] || ! kill -0 "$xwl_pid" 2>/dev/null; then
                                 Xwayland :0 -shm -geometry 1280x720 -nolisten tcp -noreset >/tmp/xwayland.log 2>&1 &

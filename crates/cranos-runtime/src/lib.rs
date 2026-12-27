@@ -159,6 +159,7 @@ pub mod vr_presentation;
 pub mod vr_spatial_workspace;
 pub mod vr_stream_policy;
 pub mod vtx_ap_handback_wait_hiber_gate;
+pub mod vtx_async_wl_warm_vk_idle_ap_gate;
 pub mod vtx_autonomous_loop_updates_tray;
 pub mod vtx_bootstrap_driver_sandbox;
 pub mod vtx_devices;

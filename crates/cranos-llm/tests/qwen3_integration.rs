@@ -75,7 +75,8 @@ impl ParallelRunner for SpinPoolRunner {
             return;
         }
         fn trampoline(wid: usize, total: usize, ctx: usize) {
-            let w: &&(dyn Fn(usize, usize) + Sync) = unsafe { &*(ctx as *const &(dyn Fn(usize, usize) + Sync)) };
+            let w: &&(dyn Fn(usize, usize) + Sync) =
+                unsafe { &*(ctx as *const &(dyn Fn(usize, usize) + Sync)) };
             w(wid, total);
         }
         let boxed_ref = &work;
@@ -133,10 +134,17 @@ fn run_model_smoke(path: &str, threads: usize, max_tokens: usize) {
 
     let prompt_tokens = model.tokenizer.encode_chat_turns(
         "You are CranOS, a helpful bare-metal Rust AI assistant. Answer concisely.",
-        &[(true, "What is 2 + 2, and why is bare-metal OS programming in Rust cool?")],
+        &[(
+            true,
+            "What is 2 + 2, and why is bare-metal OS programming in Rust cool?",
+        )],
         false,
     );
-    println!("Prompt tokens ({}): {:?}", prompt_tokens.len(), &prompt_tokens);
+    println!(
+        "Prompt tokens ({}): {:?}",
+        prompt_tokens.len(),
+        prompt_tokens
+    );
 
     let t_prefill = Instant::now();
     model
@@ -225,7 +233,13 @@ fn zeroapp_2b_inference_and_batch_parity() {
     }
     let mut s_batch = InferenceState::new(&model.config);
     model
-        .forward_batch(&prompt_tokens, &mut s_batch, &runner, LogitsMode::Last, false)
+        .forward_batch(
+            &prompt_tokens,
+            &mut s_batch,
+            &runner,
+            LogitsMode::Last,
+            false,
+        )
         .expect("batch prefill");
     let sampler = Sampler::greedy();
     let tok_serial = sampler.sample_greedy(&s_serial.logits);
@@ -241,14 +255,21 @@ fn zeroapp_2b_inference_and_batch_parity() {
         tok_serial, tok_batch, max_diff
     );
     assert_eq!(tok_serial, tok_batch, "batched prefill top-1 mismatch");
-    assert!(max_diff < 1e-3, "batched prefill logit drift too large: {}", max_diff);
+    assert!(
+        max_diff < 1e-3,
+        "batched prefill logit drift too large: {}",
+        max_diff
+    );
 
     // Verify ZeroApp-2B emits a valid native XML `<function name="exec_sandbox">` call
     let mini_tools = r#"[{"description":"Assemble and run x86_64 code in hardware Ring-3 W^X sandbox.","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}]"#;
     let tool_prompt = model.tokenizer.encode_chat_turns_with_tools(
         "You are CranOS, a bare-metal Rust AI OS.",
         Some(mini_tools),
-        &[(true, "Use exec_sandbox with code 'mov rax, rdi; add rax, rsi; ret', a0=19, a1=23.")],
+        &[(
+            true,
+            "Use exec_sandbox with code 'mov rax, rdi; add rax, rsi; ret', a0=19, a1=23.",
+        )],
         false,
     );
     let mut s_tool = InferenceState::new(&model.config);
@@ -281,7 +302,9 @@ fn zeroapp_2b_inference_and_batch_parity() {
     }
     println!("[zeroapp-xml-tool] {}", raw_out);
     assert!(
-        raw_out.contains("<function") && raw_out.contains("exec_sandbox") && raw_out.contains("</function>"),
+        raw_out.contains("<function")
+            && raw_out.contains("exec_sandbox")
+            && raw_out.contains("</function>"),
         "expected ZeroApp-2B XML tool call, got: {}",
         raw_out
     );

@@ -809,6 +809,7 @@ pub enum TargetedButtonAction {
 /// Evaluates a single targeted window button edge against active grabbing popups and
 /// modal-blocking state so CranVR targeted panel clicks follow the exact same grab-dismissal
 /// rules as physical and desktop pointer input.
+#[expect(clippy::too_many_arguments)]
 pub fn decide_targeted_window_button(
     gate: &mut GrabDismissGate,
     host_id: HostWindowId,

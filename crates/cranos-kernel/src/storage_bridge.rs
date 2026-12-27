@@ -25,11 +25,16 @@ use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::disk_look::{self, Look};
 use cranos_runtime::document;
+use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
+    append_host_vfs_readdir_footer_into, append_host_vfs_readdir_page_into, copy_str_stack,
+    partition_owner_status, write_guest_folder_child_rel_into, write_host_vfs_readdir_prefix_into,
+};
 use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     build_guest_folder_child_payload_into, build_guest_folder_rename_payload_into,
     format_storage_service_image_path_into,
 };
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::vec_into_utf8_lossy;
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::SmallItemList;
 use cranos_runtime::ld_userdrv_zygote_hotpath::copy_utf8_prefix_into;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     validate_readdir_page, write_disk_fallback_name_into, write_host_vfs_path_ok_json_into,
@@ -45,13 +50,13 @@ use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, DirectRead, Ext4Part, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc,
-    PartitionOwner, Restarts, StorageLeaseTable,
+    CLAIMED_WRITE, DirectRead, Ext4Part, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS,
+    PartitionDesc, PartitionOwner, Restarts, StorageLeaseTable,
 };
 use cranos_runtime::storage_vfs_hotpath::{
-    ReaddirWireEntry, StoragePartitionView, decode_vfs2_reply_header, iter_readdir_page,
+    StoragePartitionView, decode_vfs2_reply_header, iter_readdir_page,
     normalize_service_host_path_into, parse_storage_hello, split_normalized_service_path,
-    write_host_vfs_read_json, write_host_vfs_readdir_json, write_storage_status_json,
+    write_host_vfs_read_json, write_storage_status_json,
 };
 use cranos_runtime::unsaved_files::{self, Unsaved};
 use cranos_runtime::user_message;
@@ -823,7 +828,7 @@ pub fn last_crash(vol_name: &str) -> Option<unsaved_files::Time> {
 pub fn names_after(vol_name: &str) -> unsaved_files::Time {
     let ext4 = LEASES
         .lock()
-        .file_map_by_vol(vol_name)
+        .file_map_by_vol_ref(vol_name)
         .is_some_and(|(desc, _)| desc.fs_kind == FsKind::Ext4);
     if ext4 { unsaved_files::EXT4_NAMES_AFTER } else { unsaved_files::WRITTEN_AFTER }
 }
@@ -840,8 +845,8 @@ pub fn service_volumes() -> Vec<(String, FsKind)> {
 pub fn volume_id(vol_name: &str) -> Vec<u8> {
     LEASES
         .lock()
-        .file_map_by_vol(vol_name)
-        .map(|(desc, _)| desc.volume_id)
+        .file_map_by_vol_ref(vol_name)
+        .map(|(desc, _)| desc.volume_id.clone())
         .unwrap_or_default()
 }
 
@@ -860,9 +865,12 @@ pub fn vol_file_map(
 
 /// Why a file of this volume cannot open now, when its disk gives no answer.
 pub fn why_silent(vol_name: &str) -> Option<String> {
-    let (part, _) = vol_file_map(vol_name)?;
-    let silent = nvme::is_silent(part.disk_idx) || main_service().opens_late(part.disk_idx);
-    silent.then(|| user_message::silent_disk(&disk_name(part.disk_idx)))
+    let disk_idx = LEASES
+        .lock()
+        .file_map_by_vol_ref(vol_name)
+        .map(|(part, _)| part.disk_idx)?;
+    let silent = nvme::is_silent(disk_idx) || main_service().opens_late(disk_idx);
+    silent.then(|| user_message::silent_disk(&disk_name(disk_idx)))
 }
 
 /// Waits for a short time until the disk of this volume answers and the service opened the volume.
@@ -1805,14 +1813,12 @@ pub struct LivePartitionStatus {
 #[derive(Clone, Debug)]
 pub struct StorageServiceSnapshot {
     pub state: &'static str,
+    #[expect(dead_code)]
     pub generation: u64,
     pub partitions: Vec<LivePartitionStatus>,
 }
 
-/// Captures a structured snapshot of `storage-service` state and every partition of the disks in the
-/// computer.
-pub fn snapshot_status() -> StorageServiceSnapshot {
-    let service = main_service();
+fn service_state_label(service: &Service) -> (&'static str, u64) {
     let generation = service.generation();
     let state = if generation != 0
         && (service.is_stopping() || service.eject_received() || service.is_ejecting())
@@ -1825,39 +1831,45 @@ pub fn snapshot_status() -> StorageServiceSnapshot {
     } else {
         "stopped"
     };
-    let partitions = partitions().into_iter().filter(|part| !sticks::is_stick(&part.vol)).collect();
-    StorageServiceSnapshot { state, generation, partitions }
+    (state, generation)
+}
+
+fn collect_partitions(include_sticks: bool) -> Vec<LivePartitionStatus> {
+    let snap = LEASES.lock().snapshot();
+    let mut out = Vec::with_capacity(snap.len());
+    for (desc, owner) in snap {
+        if !include_sticks && sticks::is_stick(&desc.vol_name) {
+            continue;
+        }
+        let (owner_str, rw) = partition_owner_status(owner);
+        out.push(LivePartitionStatus {
+            vol: desc.vol_name,
+            fs: String::from(desc.fs_kind.label()),
+            disk: desc.disk_idx,
+            part: desc.part_num,
+            mib: desc.byte_len >> 20,
+            esp: desc.is_esp,
+            owner: owner_str,
+            rw,
+        });
+    }
+    out
+}
+
+/// Captures a structured snapshot of `storage-service` state and every partition of the disks in the
+/// computer.
+pub fn snapshot_status() -> StorageServiceSnapshot {
+    let (state, generation) = service_state_label(main_service());
+    StorageServiceSnapshot {
+        state,
+        generation,
+        partitions: collect_partitions(false),
+    }
 }
 
 /// Every partition, also those of USB sticks.
 pub fn partitions() -> Vec<LivePartitionStatus> {
-    let snap = LEASES.lock().snapshot();
-    snap.into_iter()
-        .map(|(desc, owner)| {
-            let (owner_str, rw) = match owner {
-                PartitionOwner::HostReadOnly => ("host_ro", false),
-                PartitionOwner::LegacyCranvol => ("legacy_cranvol", true),
-                PartitionOwner::StorageService { rw, mounted, .. } => {
-                    if mounted {
-                        ("storage_service", rw)
-                    } else {
-                        ("storage_mounting", rw)
-                    }
-                }
-                PartitionOwner::Unmounting { .. } => ("unmounting", false),
-            };
-            LivePartitionStatus {
-                vol: desc.vol_name,
-                fs: String::from(desc.fs_kind.label()),
-                disk: desc.disk_idx,
-                part: desc.part_num,
-                mib: desc.byte_len >> 20,
-                esp: desc.is_esp,
-                owner: owner_str,
-                rw,
-            }
-        })
-        .collect()
+    collect_partitions(true)
 }
 
 /// Starts the service one time after a power-on, before the first click. A computer without a program for
@@ -2016,18 +2028,15 @@ pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<St
     let Some((vol_len, _)) = parse_live_service_target_into(host_path, &mut svc_path) else {
         return may_read_direct(host_path).err().map(Err);
     };
-    let (vol, _) = split_normalized_service_path(&svc_path, vol_len)?;
+    let mut vol_buf = [0u8; 64];
+    let mut vol_heap: Option<String> = None;
+    let vol_ref = split_normalized_service_path(&svc_path, vol_len)?.0;
+    let vol_str = match copy_str_stack(vol_ref, &mut vol_buf) {
+        Some(v) => v,
+        None => vol_heap.insert(String::from(vol_ref)).as_str(),
+    };
     let want = max_bytes.min(MAX_VFS_BULK_PAYLOAD_BYTES) as u32;
-    let rep = match execute_vfs2_rpc(
-        vol,
-        false,
-        OP_READ,
-        0,
-        want,
-        0,
-        0,
-        svc_path.as_bytes().to_vec(),
-    ) {
+    let rep = match execute_vfs2_rpc(vol_str, false, OP_READ, 0, want, 0, 0, svc_path.into_bytes()) {
         Ok(r) => r,
         Err(st) => {
             let mut msg = String::new();
@@ -2049,15 +2058,20 @@ pub fn find_live_container_image(image: &str) -> Option<(String, String, u64)> {
     if !is_service_ready() || image.is_empty() || image.contains('/') || image.contains("..") {
         return None;
     }
-    let snap = snapshot_status();
-    let mut svc_path = String::with_capacity(32 + image.len());
-    for p in snap.partitions {
-        if p.owner != "storage_service" || p.esp {
-            continue;
+    let mut candidate_vols: SmallItemList<String, 8> = SmallItemList::new();
+    for (desc, owner) in LEASES.lock().snapshot() {
+        if !desc.is_esp
+            && !sticks::is_stick(&desc.vol_name)
+            && matches!(owner, PartitionOwner::StorageService { mounted: true, .. })
+        {
+            candidate_vols.push(desc.vol_name);
         }
-        format_storage_service_image_path_into(&p.vol, image, &mut svc_path);
+    }
+    let mut svc_path = String::with_capacity(32 + image.len());
+    for vol in candidate_vols.iter() {
+        format_storage_service_image_path_into(vol, image, &mut svc_path);
         if let Ok(rep) = execute_vfs2_rpc(
-            &p.vol,
+            vol,
             false,
             OP_STAT,
             0,
@@ -2069,7 +2083,7 @@ pub fn find_live_container_image(image: &str) -> Option<(String, String, u64)> {
             && (rep.arg1 & FLAG_IS_DIR) == 0
             && rep.arg0 > 0
         {
-            return Some((p.vol, svc_path, rep.arg0));
+            return Some((vol.clone(), svc_path, rep.arg0));
         }
     }
     None
@@ -2115,7 +2129,7 @@ pub fn read_file_range(
 
 /// Reads a file of the storage service while the desktop goes on. The data ends at the end of the file.
 pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
-    let mut data = Vec::with_capacity(len.min(MAX_VFS_BULK_PAYLOAD_BYTES));
+    let mut data = Vec::with_capacity(len.min(4 * MAX_VFS_BULK_PAYLOAD_BYTES));
     while data.len() < len {
         let want = (len - data.len()).min(MAX_VFS_BULK_PAYLOAD_BYTES);
         let at = offset.saturating_add(data.len() as u64);
@@ -2144,8 +2158,15 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             "path is not on a partition mounted by storage-service",
         ));
     };
-    let (vol, _) = split_normalized_service_path(&svc_path, vol_len)
-        .ok_or_else(|| String::from("path is not on a partition mounted by storage-service"))?;
+    let vol_ref = split_normalized_service_path(&svc_path, vol_len)
+        .ok_or_else(|| String::from("path is not on a partition mounted by storage-service"))?
+        .0;
+    let mut vol_buf = [0u8; 64];
+    let mut vol_heap: Option<String> = None;
+    let vol = match copy_str_stack(vol_ref, &mut vol_buf) {
+        Some(v) => v,
+        None => vol_heap.insert(String::from(vol_ref)).as_str(),
+    };
     let op_failed = |prefix: &str, st: i16| {
         let mut msg = String::new();
         write_storage_status_err_into(prefix, st, ")", &mut msg);
@@ -2158,7 +2179,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
     };
     match action {
         "stat" => {
-            let rep = execute_vfs2_rpc(vol, false, OP_STAT, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, false, OP_STAT, 0, 0, 0, 0, svc_path.into_bytes())
                 .map_err(|st| op_failed("stat failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("stat status ", rep.status));
@@ -2169,7 +2190,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             Ok(out)
         }
         "statfs" => {
-            let rep = execute_vfs2_rpc(vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.into_bytes())
                 .map_err(|st| op_failed("statfs failed (", st))?;
             if rep.status != STATUS_OK || rep.payload.len() < 48 {
                 return Err(op_status("statfs status ", rep.status));
@@ -2191,19 +2212,37 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             Ok(out)
         }
         "readdir" => {
-            let entries = try_list_dir_live(path)
-                .ok_or_else(|| String::from("volume not owned by storage-service"))??;
-            let mut out = String::with_capacity(96 + entries.len().saturating_mul(64));
-            write_host_vfs_readdir_json(
-                &mut out,
-                vol,
-                rw,
-                entries.iter().map(|e| ReaddirWireEntry {
-                    name: &e.name,
-                    is_dir: e.is_dir,
-                    size: e.size,
-                }),
-            );
+            let mut out = String::new();
+            write_host_vfs_readdir_prefix_into(&mut out);
+            let mut first = true;
+            let mut cursor = 0u64;
+            for _ in 0..64 {
+                let rep = execute_vfs2_rpc(
+                    vol,
+                    false,
+                    OP_READDIR,
+                    cursor,
+                    MAX_VFS_BULK_PAYLOAD_BYTES as u32,
+                    0,
+                    0,
+                    svc_path.as_bytes().to_vec(),
+                )
+                .map_err(|st| op_failed("storage-service readdir failed (", st))?;
+                if rep.status != STATUS_OK {
+                    return Err(op_status("storage-service readdir status ", rep.status));
+                }
+                append_host_vfs_readdir_page_into(
+                    &mut out,
+                    &rep.payload,
+                    &mut first,
+                    crate::wifi::is_restricted_secret_path,
+                );
+                if rep.arg1 == 0 {
+                    break;
+                }
+                cursor = rep.arg1 as u64;
+            }
+            append_host_vfs_readdir_footer_into(&mut out, vol, rw);
             Ok(out)
         }
         "read" => {
@@ -2409,24 +2448,29 @@ impl GuestFolder {
             if !validate_readdir_page(&list.payload) {
                 return Err(String::from("the storage service sent a broken list"));
             }
-            let mut child: Option<String> = None;
-            child_path.clear();
-            child_path.push_str(open[open.len() - 1].as_str());
-            child_path.push('/');
-            let prefix_len = child_path.len();
+            let mut last_dir: Option<&str> = None;
+            let prefix_len = {
+                let folder = open[open.len() - 1].as_str();
+                child_path.clear();
+                child_path.push_str(folder);
+                child_path.push('/');
+                child_path.len()
+            };
             for entry in iter_readdir_page(&list.payload) {
-                child_path.truncate(prefix_len);
-                child_path.push_str(entry.name);
                 if entry.is_dir {
-                    child = Some(child_path.clone());
+                    last_dir = Some(entry.name);
                     continue;
                 }
+                child_path.truncate(prefix_len);
+                child_path.push_str(entry.name);
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
                 self.call(OP_UNLINK, &child_path, 0, 0).await?;
             }
-            if let Some(child) = child {
+            if let Some(dir_name) = last_dir {
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
-                open.push(child);
+                let mut next = String::new();
+                write_guest_folder_child_rel_into(open[open.len() - 1].as_str(), dir_name, &mut next);
+                open.push(next);
             } else if list.arg1 == 0 {
                 let folder = open[open.len() - 1].as_str();
                 self.call(OP_RMDIR, folder, 0, 0).await?;
@@ -2450,7 +2494,8 @@ fn checked(op: u16, reply: Result<VfsMessage, i16>) -> Result<VfsMessage, String
 
 /// Formats JSON telemetry for `/vm/status` and `/sys`.
 pub(crate) fn status_json() -> String {
-    let snap = snapshot_status();
+    let (state, generation) = service_state_label(main_service());
+    let snap = LEASES.lock().snapshot();
     let request = if main_service().disks.has_pending() {
         "disk"
     } else if main_service().disks.has_reply() {
@@ -2460,56 +2505,57 @@ pub(crate) fn status_json() -> String {
     };
     let file_requests = crate::svm_smp::direct_vfs::counts_json();
     let saving = crate::last_save::programs();
-    let est = 192 + file_requests.len() + snap.partitions.len().saturating_mul(112);
+    let est = 192 + file_requests.len() + snap.len().saturating_mul(112);
     let mut out = String::with_capacity(est);
-    fn to_view(p: &LivePartitionStatus) -> StoragePartitionView<'_> {
-        StoragePartitionView {
-            vol: &p.vol,
-            fs: &p.fs,
-            disk: p.disk,
-            part: p.part,
-            mib: p.mib,
-            esp: p.esp,
-            owner: p.owner,
-            rw: p.rw,
+    let mut views = [StoragePartitionView {
+        vol: "",
+        fs: "",
+        disk: 0,
+        part: 0,
+        mib: 0,
+        esp: false,
+        owner: "",
+        rw: false,
+    }; MAX_STORAGE_PARTITIONS];
+    let mut view_len = 0usize;
+    let mut overflow: Option<Vec<StoragePartitionView<'_>>> = None;
+    for (desc, owner) in &snap {
+        if sticks::is_stick(&desc.vol_name) {
+            continue;
+        }
+        let (owner_str, rw) = partition_owner_status(*owner);
+        let view = StoragePartitionView {
+            vol: &desc.vol_name,
+            fs: desc.fs_kind.label(),
+            disk: desc.disk_idx,
+            part: desc.part_num,
+            mib: desc.byte_len >> 20,
+            esp: desc.is_esp,
+            owner: owner_str,
+            rw,
+        };
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(view);
+        } else if view_len < views.len() {
+            views[view_len] = view;
+            view_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(views.len() + 4);
+            vec.extend_from_slice(&views);
+            vec.push(view);
+            overflow = Some(vec);
         }
     }
-    if snap.partitions.len() <= MAX_STORAGE_PARTITIONS {
-        let mut views = [StoragePartitionView {
-            vol: "",
-            fs: "",
-            disk: 0,
-            part: 0,
-            mib: 0,
-            esp: false,
-            owner: "",
-            rw: false,
-        }; MAX_STORAGE_PARTITIONS];
-        for (dst, p) in views.iter_mut().zip(snap.partitions.iter()) {
-            *dst = to_view(p);
-        }
-        write_storage_status_json(
-            &mut out,
-            snap.state,
-            snap.generation,
-            request,
-            guests_stay_in_folder(),
-            &file_requests,
-            &saving,
-            &views[..snap.partitions.len()],
-        );
-    } else {
-        let views: Vec<StoragePartitionView<'_>> = snap.partitions.iter().map(to_view).collect();
-        write_storage_status_json(
-            &mut out,
-            snap.state,
-            snap.generation,
-            request,
-            guests_stay_in_folder(),
-            &file_requests,
-            &saving,
-            &views,
-        );
-    }
+    let slice = overflow.as_deref().unwrap_or(&views[..view_len]);
+    write_storage_status_json(
+        &mut out,
+        state,
+        generation,
+        request,
+        guests_stay_in_folder(),
+        &file_requests,
+        &saving,
+        slice,
+    );
     out
 }

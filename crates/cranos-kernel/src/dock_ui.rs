@@ -14,15 +14,21 @@ use cranos_runtime::dock::catalog_index;
 use cranos_runtime::focus_contract::{
     DockLayoutPlan, HostWindowId, V2DockTask, compute_dock_layout,
 };
+use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
+    DockGeometrySpec, collect_sorted_guest_indices, compute_dock_icon_center_x,
+    matches_prefixed_u64, write_dock_desktop_hint_into,
+};
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::{
     collect_unpinned_indices_into, format_minimized_name, matches_guest_tag,
 };
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::SmallItemList;
 use cranos_runtime::system_config::{BootApp, BuiltinBootApp, container_key};
 use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::menu::{Command, MenuItem, menu_width};
 use cranos_shell::shell::{self as parts, Dock, DockEvent, DockItem, DockSink, HoverLabel};
+use cranos_shell::theme::metric;
 use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, prelude::*};
 
 use crate::applications::Entry;
@@ -162,11 +168,13 @@ pub fn open_apps(d: &DesktopState) -> impl Iterator<Item = AppId> + '_ {
 fn other_apps(d: &DesktopState, kept: &[Program], guests: &[CommonGuest]) -> Vec<Program> {
     let apps = open_apps(d).map(Program::Builtin).filter(|app| !kept.contains(app));
     let is_kept = |entry| kept.iter().any(|program| program.is_entry(entry));
-    let mut guests: Vec<&CommonGuest> =
-        guests.iter().filter(|guest| !guest.entry.is_some_and(is_kept)).collect();
     // A guest keeps its place when another one comes to the front.
-    guests.sort_by_key(|guest| (guest.binding.surface, guest.launch));
-    apps.chain(guests.into_iter().cloned().map(Program::Guest)).collect()
+    let sorted = collect_sorted_guest_indices(guests.len(), |idx| {
+        let guest = &guests[idx];
+        (!guest.entry.is_some_and(is_kept)).then_some((guest.binding.surface, guest.launch))
+    });
+    apps.chain(sorted.iter().map(|&idx| Program::Guest(guests[idx].clone())))
+        .collect()
 }
 
 /// Names of the kept programs and of the other open programs without windows of their own. The tag
@@ -250,9 +258,15 @@ impl DockPlan {
             - self.layout.vis_v2_tasks
     }
 
-    fn windows_of(&self, program: &Program) -> Vec<&V2DockTask> {
+    fn window_indices_of(&self, program: &Program) -> SmallItemList<usize, 8> {
         let own = |host| self.entries.iter().any(|w| w.0 == host && program.is_entry(w.1));
-        self.windows.iter().filter(|task| own(task.host_id)).collect()
+        let mut out = SmallItemList::new();
+        for (idx, task) in self.windows.iter().enumerate() {
+            if own(task.host_id) {
+                out.push(idx);
+            }
+        }
+        out
     }
 
     /// Catalog entry of the program with this window.
@@ -261,19 +275,34 @@ impl DockPlan {
     }
 
     /// Guests of a program in the common window, the one in front last.
-    fn guests_of(&self, program: &Program) -> Vec<&CommonGuest> {
-        let is_own = |guest: &&CommonGuest| match program {
-            Program::Guest(own) => *guest == own,
+    fn guest_indices_of(&self, program: &Program) -> SmallItemList<usize, 8> {
+        let is_own = |guest: &CommonGuest| match program {
+            Program::Guest(own) => guest == own,
             program => guest.entry.is_some_and(|entry| program.is_entry(entry)),
         };
-        self.common.iter().filter(is_own).collect()
+        let mut out = SmallItemList::new();
+        for (idx, guest) in self.common.iter().enumerate() {
+            if is_own(guest) {
+                out.push(idx);
+            }
+        }
+        out
     }
 
-    fn last_guest_of(&self, program: &Program) -> Option<&CommonGuest> {
-        self.common.iter().rfind(|guest| match program {
+    fn last_guest_of<'a>(common: &'a [CommonGuest], program: &Program) -> Option<&'a CommonGuest> {
+        common.iter().rfind(|guest| match program {
             Program::Guest(own) => *guest == own,
             program => guest.entry.is_some_and(|entry| program.is_entry(entry)),
         })
+    }
+}
+
+#[inline]
+fn dock_geom() -> DockGeometrySpec {
+    DockGeometrySpec {
+        dock_icon: metric::DOCK_ICON,
+        dock_gap: metric::DOCK_GAP,
+        separator_w: 9.0,
     }
 }
 
@@ -296,53 +325,46 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
     }
 }
 
-fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Program) -> DockItem {
+fn program_item_owned(
+    shared: &Shared,
+    d: &DesktopState,
+    common: &[CommonGuest],
+    program: Program,
+) -> DockItem {
+    let tag = program.prefixed_tag("dock:");
+    let click = DockPlan::last_guest_of(common, &program).map_or_else(
+        || program.open(),
+        |guest| UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: true },
+    );
     let (entry, label, running) = match program {
-        Program::Builtin(id) => return builtin_item(shared, d, *id),
+        Program::Builtin(id) => return builtin_item(shared, d, id),
         Program::Installer => {
             return DockItem {
-                tag: program.prefixed_tag("dock:"),
+                tag,
                 name: String::from(BuiltinBootApp::Installer.name()),
                 icon: AppIcon::Installer,
                 badge: String::new(),
                 running: false,
                 open: false,
                 movable: false,
-                on_click: Action::new(act(shared, program.open())),
+                on_click: Action::new(act(shared, click)),
             };
         }
-        Program::Linux { index, label, .. } => (Some(*index), label, live_window::is_program_running(*index)),
-        Program::Guest(guest) => (guest.entry, &guest.label, true),
+        Program::Linux { index, label, .. } => {
+            (Some(index), label, live_window::is_program_running(index))
+        }
+        Program::Guest(guest) => (guest.entry, guest.label, true),
     };
-    let click = plan.last_guest_of(program).map_or_else(
-        || program.open(),
-        |guest| UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: true },
-    );
+    let icon = program_icons::icon(entry, &label);
     DockItem {
-        tag: program.prefixed_tag("dock:"),
-        name: label.clone(),
-        icon: program_icons::icon(entry, label),
+        tag,
+        name: label,
+        icon,
         badge: String::new(),
         running,
         open: false,
         movable: false,
         on_click: Action::new(act(shared, click)),
-    }
-}
-
-fn guest_item(shared: &Shared, plan: &DockPlan, task: &V2DockTask) -> DockItem {
-    let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
-    let mut tag = String::with_capacity(24);
-    write_prefixed_u64_into(&mut tag, "dock:window:", task.host_id.0);
-    DockItem {
-        tag,
-        name: guest_name(task),
-        icon: program_icons::icon(plan.entry_of(task), label),
-        badge: String::new(),
-        running: true,
-        open: false,
-        movable: false,
-        on_click: Action::new(act(shared, UiAction::FocusV2Window(task.host_id))),
     }
 }
 
@@ -468,6 +490,11 @@ fn end_pull(shared: &Shared, done: bool) {
 fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
     let d = &s.desktop;
     let plan = DockPlan::of(s);
+    let hidden = plan.hidden();
+    let vis_kept = plan.layout.vis_kept;
+    let vis_dynamic_apps = plan.layout.vis_dynamic_apps;
+    let vis_running_native = plan.layout.vis_running_native;
+    let vis_v2_tasks = plan.layout.vis_v2_tasks;
     let launcher = DockItem {
         tag: "dock:launcher".into(),
         name: "Applications".into(),
@@ -485,42 +512,15 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             }
         }),
     };
-    let mut kept = Vec::with_capacity(1 + plan.layout.vis_kept);
+    let mut kept = Vec::with_capacity(1 + vis_kept);
     kept.push(launcher);
-    let item = |program: &Program| program_item(shared, d, &plan, program);
-    let shown = plan.kept[..plan.layout.vis_kept].iter();
-    kept.extend(shown.map(|program| DockItem { movable: true, ..item(program) }));
 
-    let mut running = Vec::with_capacity(
-        plan.layout.vis_dynamic_apps + plan.layout.vis_running_native + plan.layout.vis_v2_tasks,
-    );
-    running.extend(plan.apps[..plan.layout.vis_dynamic_apps].iter().map(item));
-    for (entry, name) in &plan.programs[..plan.layout.vis_running_native] {
-        let handle = entry.status.handle;
-        let badge = name.rsplit_once(" #").map_or("", |(_, run)| run);
-        let mut tag = String::with_capacity(24);
-        write_prefixed_u64_into(&mut tag, "dock:run:", handle);
-        running.push(DockItem {
-            tag,
-            name: name.clone(),
-            icon: program_icon(entry),
-            badge: String::from(badge),
-            running: true,
-            open: false,
-            movable: false,
-            on_click: Action::new(act(shared, UiAction::OpenApplication(handle))),
-        });
-    }
-    for &idx in &plan.guests[..plan.layout.vis_v2_tasks] {
-        running.push(guest_item(shared, &plan, &plan.windows[idx]));
-    }
-
-    let minimized = |id: AppId| {
+    let minimized_open = |id: AppId| {
         let w = d.windows[id.index()];
         w.open && w.minimized && w.workspace == d.active_ws
     };
-    let common = plan.common.iter().filter(|guest| guest.shown && minimized(AppId::Guest));
-    let common = common.map(|guest| {
+    let common_min = plan.common.iter().filter(|guest| guest.shown && minimized_open(AppId::Guest));
+    let common_min = common_min.map(|guest| {
         let mut tag = String::with_capacity(40);
         tag.push_str("dock:minimized:");
         push_guest_tag_into(&mut tag, guest.binding.surface, guest.launch.map(u64::from));
@@ -540,7 +540,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             on_click: Action::new(act(shared, click)),
         }
     });
-    let apps = open_apps(d).filter(|&id| minimized(id)).map(|id| {
+    let apps_min = open_apps(d).filter(|&id| minimized_open(id)).map(|id| {
         let shared = Rc::clone(shared);
         let lower = id.dock_label_lower();
         let mut tag = String::with_capacity(15 + lower.len());
@@ -558,8 +558,8 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             }),
         }
     });
-    let minimized = live_window::v2_minimized();
-    let guests = plan.windows.iter().filter(|t| minimized.contains(&t.host_id)).map(|task| {
+    let v2_minimized = live_window::v2_minimized();
+    let guests_min = plan.windows.iter().filter(|t| v2_minimized.contains(&t.host_id)).map(|task| {
         let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
         let mut tag = String::with_capacity(32);
         write_prefixed_u64_into(&mut tag, "dock:minimized:window:", task.host_id.0);
@@ -576,8 +576,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             on_click: Action::new(act(shared, UiAction::FocusV2Window(task.host_id))),
         }
     });
-    let mut last: Vec<DockItem> = apps.chain(common).chain(guests).take(plan.free).collect();
-    let hidden = plan.hidden();
+    let mut last: Vec<DockItem> = apps_min.chain(common_min).chain(guests_min).take(plan.free).collect();
     if hidden > 0 {
         let shared = Rc::clone(shared);
         let mut more_name = String::with_capacity(16);
@@ -600,6 +599,50 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             }),
         });
     }
+
+    // Consume `plan`'s owned vectors directly into ONE `kept` and ONE `running` Vec.
+    for program in plan.kept.into_iter().take(vis_kept) {
+        let mut it = program_item_owned(shared, d, &plan.common, program);
+        it.movable = true;
+        kept.push(it);
+    }
+    let mut running = Vec::with_capacity(vis_dynamic_apps + vis_running_native + vis_v2_tasks);
+    for program in plan.apps.into_iter().take(vis_dynamic_apps) {
+        running.push(program_item_owned(shared, d, &plan.common, program));
+    }
+    for (entry, name) in plan.programs.into_iter().take(vis_running_native) {
+        let handle = entry.status.handle;
+        let badge = String::from(name.rsplit_once(" #").map_or("", |(_, run)| run));
+        let mut tag = String::with_capacity(24);
+        write_prefixed_u64_into(&mut tag, "dock:run:", handle);
+        running.push(DockItem {
+            tag,
+            name,
+            icon: program_icon(&entry),
+            badge,
+            running: true,
+            open: false,
+            movable: false,
+            on_click: Action::new(act(shared, UiAction::OpenApplication(handle))),
+        });
+    }
+    for &idx in &plan.guests[..vis_v2_tasks] {
+        let task = &plan.windows[idx];
+        let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
+        let entry_idx = plan.entries.iter().find(|w| w.0 == task.host_id).map(|w| w.1);
+        let mut tag = String::with_capacity(24);
+        write_prefixed_u64_into(&mut tag, "dock:window:", task.host_id.0);
+        running.push(DockItem {
+            tag,
+            name: guest_name(task),
+            icon: program_icons::icon(entry_idx, label),
+            badge: String::new(),
+            running: true,
+            open: false,
+            movable: false,
+            on_click: Action::new(act(shared, UiAction::FocusV2Window(task.host_id))),
+        });
+    }
     let mut groups = vec![kept, running, last];
     for item in groups.iter_mut().flatten() {
         item.open |= d.dock_menu.as_ref() == Some(&item.tag);
@@ -607,17 +650,123 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
     groups
 }
 
+fn find_dock_tag_position(
+    plan: &DockPlan,
+    d: &DesktopState,
+    tag: &str,
+) -> Option<([usize; 3], usize, usize)> {
+    let mut found: Option<(usize, usize)> = None;
+
+    let g0 = 1 + plan.layout.vis_kept;
+    if tag == "dock:launcher" {
+        found = Some((0, 0));
+    } else if let Some(stripped) = tag.strip_prefix("dock:") {
+        for (i, p) in plan.kept[..plan.layout.vis_kept].iter().enumerate() {
+            if p.matches_name(stripped) {
+                found = Some((0, 1 + i));
+                break;
+            }
+        }
+    }
+
+    let vis_dyn = plan.layout.vis_dynamic_apps;
+    let vis_nat = plan.layout.vis_running_native;
+    let vis_v2 = plan.layout.vis_v2_tasks;
+    let g1 = vis_dyn + vis_nat + vis_v2;
+    if found.is_none() {
+        if let Some(stripped) = tag.strip_prefix("dock:") {
+            for (i, p) in plan.apps[..vis_dyn].iter().enumerate() {
+                if p.matches_name(stripped) {
+                    found = Some((1, i));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for (i, (entry, _)) in plan.programs[..vis_nat].iter().enumerate() {
+                if matches_prefixed_u64(tag, "dock:run:", entry.status.handle) {
+                    found = Some((1, vis_dyn + i));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for (i, &idx) in plan.guests[..vis_v2].iter().enumerate() {
+                if matches_prefixed_u64(tag, "dock:window:", plan.windows[idx].host_id.0) {
+                    found = Some((1, vis_dyn + vis_nat + i));
+                    break;
+                }
+            }
+        }
+    }
+
+    let minimized_open = |id: AppId| {
+        let w = d.windows[id.index()];
+        w.open && w.minimized && w.workspace == d.active_ws
+    };
+    let min_tag = tag.strip_prefix("dock:minimized:");
+    let mut g2 = 0usize;
+    if plan.free > 0 {
+        for id in open_apps(d).filter(|&id| minimized_open(id)) {
+            if g2 >= plan.free {
+                break;
+            }
+            if found.is_none() && min_tag == Some(id.dock_label_lower()) {
+                found = Some((2, g2));
+            }
+            g2 += 1;
+        }
+        if g2 < plan.free {
+            for guest in plan.common.iter().filter(|g| g.shown && minimized_open(AppId::Guest)) {
+                if g2 >= plan.free {
+                    break;
+                }
+                if found.is_none()
+                    && min_tag.is_some_and(|rest| {
+                        matches_guest_tag(rest, guest.binding.surface, guest.launch)
+                    })
+                {
+                    found = Some((2, g2));
+                }
+                g2 += 1;
+            }
+        }
+        if g2 < plan.free {
+            let v2_min = live_window::v2_minimized();
+            for task in plan.windows.iter().filter(|t| v2_min.contains(&t.host_id)) {
+                if g2 >= plan.free {
+                    break;
+                }
+                if found.is_none()
+                    && matches_prefixed_u64(tag, "dock:minimized:window:", task.host_id.0)
+                {
+                    found = Some((2, g2));
+                }
+                g2 += 1;
+            }
+        }
+    }
+    if plan.hidden() > 0 {
+        if found.is_none() && tag == "dock:more" {
+            found = Some((2, g2));
+        }
+        g2 += 1;
+    }
+
+    found.map(|(hit_g, hit_idx)| ([g0, g1, g2], hit_g, hit_idx))
+}
+
 /// The open menu of the dock: its name, its left edge and its commands.
 pub fn open_menu(shared: &Shared, s: &UiShared) -> Option<(&'static str, f32, Vec<MenuItem>)> {
     let d = &s.desktop;
+    let plan = DockPlan::of(s);
     let (name, x, items) = if let Some(tag) = &d.dock_menu {
-        let groups = dock_groups(shared, s);
-        let (left, _) = place(&groups, Size::new(d.screen_w, d.screen_h));
-        let center = left + parts::dock_label_str(&groups, tag)?.1;
-        let items = icon_menu(shared, s, tag);
+        let (group_lens, hit_g, hit_idx) = find_dock_tag_position(&plan, d, tag)?;
+        let center = compute_dock_icon_center_x(d.screen_w, &group_lens, hit_g, hit_idx, dock_geom())?;
+        let items = icon_menu_with_plan(shared, plan, d, tag);
         ("__dock_menu", libm::roundf(center - menu_width(&items) * 0.5), items)
     } else if d.dock_overflow_open {
-        ("__dock_overflow", d.screen_w, overflow_menu(shared, &DockPlan::of(s), d))
+        ("__dock_overflow", d.screen_w, overflow_menu(shared, plan, d))
     } else {
         return None;
     };
@@ -636,7 +785,10 @@ fn toggle_menu(shared: &Shared, tag: &str) {
 /// Menu of one icon: the windows of the program, its place in the dock, its start and its end.
 fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
     let d = &s.desktop;
-    let plan = DockPlan::of(s);
+    icon_menu_with_plan(shared, DockPlan::of(s), d, tag)
+}
+
+fn icon_menu_with_plan(shared: &Shared, plan: DockPlan, d: &DesktopState, tag: &str) -> Vec<MenuItem> {
     let name = tag.strip_prefix("dock:").unwrap_or(tag);
     let name = name.strip_prefix("minimized:").unwrap_or(name);
     let window = name.strip_prefix("window:").and_then(|host| host.parse().ok()).map(HostWindowId);
@@ -672,14 +824,23 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
             })
     };
     let program = found_program.as_ref().map(FoundProgram::as_program);
-    let windows = match (program, window) {
+    let window_idxs = match (program, window) {
         // The menu of one window of several shows this window.
-        (Some(program), None) => plan.windows_of(program),
-        (_, window) => plan.windows.iter().filter(|task| Some(task.host_id) == window).collect(),
+        (Some(program), None) => plan.window_indices_of(program),
+        (_, window) => {
+            let mut out = SmallItemList::new();
+            for (idx, task) in plan.windows.iter().enumerate() {
+                if Some(task.host_id) == window {
+                    out.push(idx);
+                }
+            }
+            out
+        }
     };
-    let mut items: Vec<MenuItem> = Vec::new();
+    let mut items: Vec<MenuItem> = Vec::with_capacity(window_idxs.len() + 6);
     let minimized = live_window::v2_minimized();
-    for task in &windows {
+    for &idx in window_idxs.iter() {
+        let task = &plan.windows[idx];
         let state = if minimized.contains(&task.host_id) { "Minimized" } else { "" };
         let title = if task.title.is_empty() { guest_name(task) } else { task.title.clone() };
         let mut item_tag = String::with_capacity(24);
@@ -692,9 +853,10 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
                 .into(),
         );
     }
-    let guests = program.map_or_else(Vec::new, |program| plan.guests_of(program));
+    let guest_idxs = program.map_or_else(SmallItemList::new, |program| plan.guest_indices_of(program));
     let common = d.windows[AppId::Guest.index()];
-    for guest in &guests {
+    for &idx in guest_idxs.iter() {
+        let guest = &plan.common[idx];
         let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         let mut item_tag = String::with_capacity(36);
         item_tag.push_str("item:");
@@ -708,7 +870,7 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
         );
     }
     if let Some(program) = program {
-        if windows.is_empty() && guests.is_empty() {
+        if window_idxs.is_empty() && guest_idxs.is_empty() {
             items.push(Command::new("Open", act(shared, program.open())).tag("item:open").into());
         }
         if let Some(app) = program.app() {
@@ -726,13 +888,21 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
             }
             items.push(Command::new("Quit", act(shared, quit(id))).tag("item:quit").into());
         }
-    } else if !windows.is_empty() || !guests.is_empty() {
-        let hosts: Vec<HostWindowId> = windows.iter().map(|task| task.host_id).collect();
-        let shown = guests.iter().any(|guest| guest.shown) && common.open && !common.minimized;
-        let guests: Vec<CommonGuest> = guests.into_iter().cloned().collect();
+    } else if !window_idxs.is_empty() || !guest_idxs.is_empty() {
+        let hosts: Vec<HostWindowId> = if window.is_none() {
+            window_idxs.iter().map(|&idx| plan.windows[idx].host_id).collect()
+        } else {
+            Vec::new()
+        };
+        let shown = guest_idxs.iter().any(|&idx| plan.common[idx].shown) && common.open && !common.minimized;
+        let guests: Vec<CommonGuest> = guest_idxs.iter().map(|&idx| plan.common[idx].clone()).collect();
+        let can_keep = window_idxs
+            .iter()
+            .next()
+            .is_some_and(|&idx| live_window::can_keep_program(plan.windows[idx].host_id));
         let (label, hint) = match window {
             Some(window) => ("Close Window", close_hint(live_window::closes_program(window).is_some())),
-            None => ("Quit", quit_hint(hosts.first().is_some_and(|host| live_window::can_keep_program(*host)))),
+            None => ("Quit", quit_hint(can_keep)),
         };
         // This window is the only one of its program, so its menu has both commands.
         let ends = window.filter(|_| !hint.is_empty());
@@ -782,44 +952,53 @@ pub fn program_options(shared: &Shared, app: BootApp) -> [MenuItem; 3] {
 }
 
 /// Programs that have no place in the dock.
-fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<MenuItem> {
-    let mut items = Vec::new();
-    let others = &plan.apps[plan.layout.vis_dynamic_apps..];
-    for program in plan.kept[plan.layout.vis_kept..].iter().chain(others) {
-        let shared = Rc::clone(shared);
+fn overflow_menu(shared: &Shared, plan: DockPlan, d: &DesktopState) -> Vec<MenuItem> {
+    let cap = (plan.kept.len() - plan.layout.vis_kept)
+        + (plan.apps.len() - plan.layout.vis_dynamic_apps)
+        + (plan.programs.len() - plan.layout.vis_running_native)
+        + (plan.guests.len() - plan.layout.vis_v2_tasks);
+    let mut items = Vec::with_capacity(cap);
+    let vis_kept = plan.layout.vis_kept;
+    let vis_dyn = plan.layout.vis_dynamic_apps;
+    let vis_nat = plan.layout.vis_running_native;
+    let vis_v2 = plan.layout.vis_v2_tasks;
+    for program in plan.kept.into_iter().skip(vis_kept).chain(plan.apps.into_iter().skip(vis_dyn)) {
+        let shared_click = Rc::clone(shared);
+        let tag = program.prefixed_tag("more:");
+        let open_action = program.open();
         let command = match program {
             Program::Builtin(id) => {
-                let (id, w) = (*id, d.windows[id.index()]);
+                let w = d.windows[id.index()];
                 let state: Cow<'static, str> = if w.open && w.minimized {
                     Cow::Borrowed("Minimized")
                 } else if w.open && w.workspace != d.active_ws {
                     let mut buf = String::with_capacity(16);
-                    write_prefixed_u64_into(&mut buf, "Desktop ", (w.workspace + 1) as u64);
+                    write_dock_desktop_hint_into(w.workspace as usize, &mut buf);
                     Cow::Owned(buf)
                 } else {
                     Cow::Borrowed("")
                 };
-                let click = move || shared.borrow_mut().actions.push(UiAction::dock_click(id));
+                let click = move || shared_click.borrow_mut().actions.push(UiAction::dock_click(id));
                 Command::new(id.name(), click).hint(state)
             }
             Program::Installer => {
-                Command::new(BuiltinBootApp::Installer.name(), act(&shared, program.open()))
+                Command::new(BuiltinBootApp::Installer.name(), act(shared, open_action))
             }
             Program::Linux { label, .. } | Program::Guest(CommonGuest { label, .. }) => {
-                Command::new(label.clone(), act(&shared, program.open()))
+                Command::new(label, act(shared, open_action))
             }
         };
-        items.push(command.tag(program.prefixed_tag("more:")).into());
+        items.push(command.tag(tag).into());
     }
-    for (entry, name) in &plan.programs[plan.layout.vis_running_native..] {
+    for (entry, name) in plan.programs.into_iter().skip(vis_nat) {
         let handle = entry.status.handle;
         let run = act(shared, UiAction::OpenApplication(handle));
         let mut tag = String::with_capacity(24);
         write_prefixed_u64_into(&mut tag, "more:run:", handle);
-        items.push(Command::new(name.clone(), run).tag(tag).into());
+        items.push(Command::new(name, run).tag(tag).into());
     }
     let minimized = live_window::v2_minimized();
-    for &idx in &plan.guests[plan.layout.vis_v2_tasks..] {
+    for &idx in &plan.guests[vis_v2..] {
         let task = &plan.windows[idx];
         let run = act(shared, UiAction::FocusV2Window(task.host_id));
         let state = if minimized.contains(&task.host_id) {

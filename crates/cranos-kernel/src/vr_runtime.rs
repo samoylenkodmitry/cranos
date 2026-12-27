@@ -13,9 +13,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::audio::{FRAME_BYTES, Loopback, PACKET_BYTES};
+use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
+    DISCONNECTED_VR_BUS_SESSION_STATE, VrStreamParamsSummary, compute_vr_bus_session_state,
+};
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::update_cached_payload_if_changed;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vr_bus::{Codec as BusCodec, SessionState as BusSessionState};
+use cranos_runtime::vr_bus::SessionState as BusSessionState;
 use cranos_runtime::vr_host_hotpath::ByteBufPool;
 use cranos_runtime::vr_presentation::{DEFAULT_IDR_COOLDOWN_NS, EyeFrameQueue, IdrGate};
 use cranvr_proto::media::FrameMeta;
@@ -57,6 +60,22 @@ pub struct VrOutboundBatch {
     pub game_screen: Option<Option<GameScreen>>,
     pub tracking_wish: Option<Features>,
     pub mic_wanted: Option<bool>,
+}
+
+impl VrOutboundBatch {
+    /// Clears all queued outbound items while retaining underlying `Vec` capacities.
+    #[inline]
+    pub fn clear_in_place(&mut self) {
+        self.eye_stream_update = None;
+        self.eye_config = None;
+        self.eye_frames.clear();
+        self.haptics.clear();
+        self.audio.clear();
+        self.game_runs = None;
+        self.game_screen = None;
+        self.tracking_wish = None;
+        self.mic_wanted = None;
+    }
 }
 
 /// Snapshot of runtime session telemetry exposed to the VR hand menu and `/vr/status`.
@@ -134,6 +153,7 @@ struct VrRuntimeState {
     tracking_wish_dirty: bool,
     mic_wanted: bool,
     mic_wanted_dirty: bool,
+    cached_bus_state: BusSessionState,
 }
 
 impl VrRuntimeState {
@@ -178,6 +198,7 @@ impl VrRuntimeState {
             tracking_wish_dirty: false,
             mic_wanted: false,
             mic_wanted_dirty: false,
+            cached_bus_state: DISCONNECTED_VR_BUS_SESSION_STATE,
         }
     }
 
@@ -186,43 +207,27 @@ impl VrRuntimeState {
         self.next_input_epoch
     }
 
+    #[inline]
+    fn refresh_bus_state(&mut self) {
+        let base = self.base_stream_params.as_ref().map(|s| VrStreamParamsSummary {
+            eye_w: s.eye_size[0],
+            eye_h: s.eye_size[1],
+            refresh_hz: s.refresh_hz,
+            is_h264: matches!(s.codec, Codec::H264),
+            bitrate_bps: s.bitrate_bps,
+        });
+        let active_bps = self.active_stream_params.as_ref().map(|s| s.bitrate_bps);
+        self.cached_bus_state = compute_vr_bus_session_state(
+            self.connected,
+            self.focus == Focus::Focused,
+            base,
+            active_bps,
+        );
+    }
+
+    #[inline]
     fn bus_session_state(&self) -> BusSessionState {
-        if !self.connected {
-            return BusSessionState {
-                connected: false,
-                eye_w: 0,
-                eye_h: 0,
-                fps: 0,
-                codec: BusCodec::Hevc,
-                focus: false,
-                max_bitrate_mbps: 0,
-            };
-        }
-        let base = self.base_stream_params.as_ref();
-        let active = self.active_stream_params.as_ref().or(base);
-        let eye_w = base.map_or(cranos_runtime::vr_bus::DEFAULT_UNFOVEATED_EYE_WIDTH, |s| {
-            s.eye_size[0].clamp(64, cranos_runtime::vr_bus::MAX_NVENC_EYE_WIDTH) & !1
-        });
-        let eye_h = base.map_or(1796, |s| {
-            s.eye_size[1].clamp(64, cranos_runtime::vr_bus::MAX_NVENC_EYE_HEIGHT) & !1
-        });
-        let fps = base.map_or(90, |s| (s.refresh_hz as u32).clamp(1, 360));
-        let codec = match base.map(|s| s.codec) {
-            Some(Codec::H264) => BusCodec::H264,
-            _ => BusCodec::Hevc,
-        };
-        let max_bitrate_mbps = active
-            .map_or(80, |s| (s.bitrate_bps / 1_000_000) as u32)
-            .clamp(1, 500);
-        BusSessionState {
-            connected: true,
-            eye_w,
-            eye_h,
-            fps,
-            codec,
-            focus: self.focus == Focus::Focused,
-            max_bitrate_mbps,
-        }
+        self.cached_bus_state
     }
 }
 
@@ -275,6 +280,7 @@ pub fn update_base_stream(stream: StreamParams) -> bool {
             st.base_stream_params = Some(stream);
         }
     }
+    st.refresh_bus_state();
     st.game_runs
 }
 
@@ -289,6 +295,7 @@ pub fn update_adaptive_bitrate(bitrate_bps: u64) {
     {
         active.bitrate_bps = clamped;
         st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
+        st.refresh_bus_state();
     }
 }
 
@@ -314,12 +321,22 @@ pub fn on_session_connected(caps: ClientCaps, stream: StreamParams) {
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.pending_eye_frames.clear();
+    // Pre-reserve bounded rings once on connect so 120 Hz streaming avoids ring reallocs.
+    st.pending_eye_frames.reserve();
+    let mic_rem = MAX_MIC_PACKETS.saturating_sub(st.mic_pcm.len());
+    st.mic_pcm.reserve(mic_rem);
+    let hap_rem = MAX_PENDING_HAPTICS.saturating_sub(st.pending_haptics.len());
+    st.pending_haptics.reserve(hap_rem);
+    let aud_rem = MAX_PENDING_AUDIO.saturating_sub(st.pending_audio.len());
+    st.pending_audio.reserve(aud_rem);
+    st.host_audio.reserve_playback(8 * PACKET_BYTES);
     st.eye_idr_gate.reset();
     st.eye_idr_gate.request_mandatory(crate::cpu::now_nanos());
     st.game_runs_dirty = true;
     st.game_screen_dirty = true;
     st.tracking_wish_dirty = true;
     st.mic_wanted_dirty = true;
+    st.refresh_bus_state();
     VR_CONNECTED.store(true, Ordering::Release);
     drop(st);
     crate::audio::on_headset_connection_changed();
@@ -357,6 +374,7 @@ pub fn on_session_disconnected() {
             audio_buf_pool.recycle(aud.pcm);
         }
         st.last_game_audio_ns = 0;
+        st.refresh_bus_state();
     }
     crate::audio::on_headset_connection_changed();
 }
@@ -399,6 +417,7 @@ pub fn push_focus(focus: Focus) {
     if st.focus != focus {
         st.focus = focus;
         st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
+        st.refresh_bus_state();
     }
 }
 
@@ -436,41 +455,52 @@ pub fn request_eye_keyframe() {
     let _ = request_eye_recovery_at(crate::cpu::now_nanos(), None);
 }
 
+/// Populates an existing [`VrBusHostSnapshot`] in place, reusing its `mic_chunks` `Vec`
+/// capacity without reallocating across 120 Hz ticks.
+pub fn snapshot_for_bus_into(dst: &mut VrBusHostSnapshot) {
+    let mut st = state();
+    let request_idr = st.eye_idr_gate.take_bus_request();
+    dst.connected = st.connected;
+    dst.session_epoch = st.session_epoch;
+    dst.session_state = st.bus_session_state();
+    dst.tracking = st.latest_tracking;
+    dst.input_hold = st.latest_input_hold;
+    dst.views = st.latest_views;
+    dst.recenter = st.latest_recenter;
+    dst.floor = st.floor_y;
+    dst.request_idr = request_idr;
+    dst.mic_chunks.clear();
+    if !st.mic_pcm.is_empty() {
+        dst.mic_chunks.reserve(st.mic_pcm.len());
+        for mic in st.mic_pcm.drain(..) {
+            dst.mic_chunks.push(mic.pcm);
+        }
+    }
+}
+
 /// Captures host VR state and latest headset inputs for `gpu_bridge::pump_vr_bus` without
 /// holding `VR_RUNTIME` across any other lock.
 pub fn snapshot_for_bus() -> VrBusHostSnapshot {
-    let mut st = state();
-    let request_idr = st.eye_idr_gate.take_bus_request();
-    let mut mic_chunks = Vec::with_capacity(st.mic_pcm.len());
-    for mic in st.mic_pcm.drain(..) {
-        mic_chunks.push(mic.pcm);
-    }
-    VrBusHostSnapshot {
-        connected: st.connected,
-        session_epoch: st.session_epoch,
-        session_state: st.bus_session_state(),
-        tracking: st.latest_tracking,
-        input_hold: st.latest_input_hold,
-        views: st.latest_views,
-        recenter: st.latest_recenter,
-        floor: st.floor_y,
-        request_idr,
-        mic_chunks,
-    }
+    let mut snap = VrBusHostSnapshot {
+        connected: false,
+        session_epoch: 0,
+        session_state: DISCONNECTED_VR_BUS_SESSION_STATE,
+        tracking: None,
+        input_hold: None,
+        views: None,
+        recenter: None,
+        floor: None,
+        request_idr: false,
+        mic_chunks: Vec::new(),
+    };
+    snapshot_for_bus_into(&mut snap);
+    snap
 }
 
 /// Drains all outbound VR eye frames, audio (including paced bare-metal HDA PCM), haptics, and
 /// state transitions into `batch`, reusing its existing `Vec` capacities.
 pub fn take_outbound_into(now_ns: u64, batch: &mut VrOutboundBatch) {
-    batch.eye_stream_update = None;
-    batch.eye_config = None;
-    batch.eye_frames.clear();
-    batch.haptics.clear();
-    batch.audio.clear();
-    batch.game_runs = None;
-    batch.game_screen = None;
-    batch.tracking_wish = None;
-    batch.mic_wanted = None;
+    batch.clear_in_place();
 
     let mut st = state();
     batch.audio.extend(st.pending_audio.drain(..));
@@ -628,6 +658,7 @@ pub fn on_game_attached(
         if st.active_stream_params.as_ref() != Some(&updated) {
             st.active_stream_params = Some(updated);
             st.eye_stream_update_dirty = true;
+            st.refresh_bus_state();
         }
     }
 }
@@ -672,6 +703,7 @@ pub fn on_game_detached() {
         if st.base_stream_params.is_some() && st.active_stream_params != st.base_stream_params {
             st.active_stream_params = st.base_stream_params.clone();
             st.eye_stream_update_dirty = true;
+            st.refresh_bus_state();
         }
     }
     crate::hda::stream::release_vr_audio();

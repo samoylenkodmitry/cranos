@@ -18,8 +18,10 @@ use std::time::Instant;
 
 use cranos_runtime::audio::MicSource;
 use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
-    is_valid_blob_segment, pcm_i16le_stereo_to_f32, unix_ns_to_ms_clamped,
-    write_blob_namespace_dir_into, write_blob_path_into,
+    pcm_i16le_stereo_to_f32, unix_ns_to_ms_clamped,
+};
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    build_blob_namespace_dir, build_blob_path, filter_sort_valid_blob_keys,
 };
 use cranos_runtime::net_iface::{UdpDatagram, UdpSubId};
 use cranpose_audio::backend::{
@@ -283,9 +285,11 @@ impl UdpSocket for CranosUdpSocket {
 
     fn try_recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddr), SocketError> {
         net::poll();
-        self.rx_scratch.clear();
-        net::drain_udp(self.sub_id, &mut self.rx_scratch);
-        self.rx_queue.extend(self.rx_scratch.drain(..));
+        if self.rx_queue.is_empty() {
+            self.rx_scratch.clear();
+            net::drain_udp(self.sub_id, &mut self.rx_scratch);
+            self.rx_queue.extend(self.rx_scratch.drain(..));
+        }
         let Some(dgram) = self.rx_queue.pop_front() else {
             return Err(SocketError::WouldBlock);
         };
@@ -328,28 +332,15 @@ impl EntropyProvider for CranosEntropyProvider {
 
 struct CranosBlobStore;
 
-fn validate_segment(segment: &str) -> Result<(), BlobStoreError> {
-    if !is_valid_blob_segment(segment) {
-        return Err(BlobStoreError::InvalidKey(String::from(segment)));
-    }
-    Ok(())
-}
-
 fn namespace_dir(namespace: &str) -> Result<String, BlobStoreError> {
-    let mut path = String::new();
-    if !write_blob_namespace_dir_into(BLOB_ROOT, namespace, &mut path) {
-        return Err(BlobStoreError::InvalidKey(String::from(namespace)));
-    }
-    Ok(path)
+    build_blob_namespace_dir(BLOB_ROOT, namespace)
+        .ok_or_else(|| BlobStoreError::InvalidKey(String::from(namespace)))
 }
 
 fn blob_path(namespace: &str, key: &str) -> Result<String, BlobStoreError> {
-    validate_segment(namespace)?;
-    let mut path = String::new();
-    if !write_blob_path_into(BLOB_ROOT, namespace, key, &mut path) {
-        return Err(BlobStoreError::InvalidKey(String::from(key)));
-    }
-    Ok(path)
+    build_blob_path(BLOB_ROOT, namespace, key).map_err(|invalid_ns| {
+        BlobStoreError::InvalidKey(String::from(if invalid_ns { namespace } else { key }))
+    })
 }
 
 impl BlobStore for CranosBlobStore {
@@ -383,14 +374,7 @@ impl BlobStore for CranosBlobStore {
             Err(fat32::NOT_FOUND) => return Ok(Vec::new()),
             Err(err) => return Err(BlobStoreError::Io(String::from(err))),
         };
-        let mut keys: Vec<String> = entries
-            .into_iter()
-            .filter_map(|(name, is_dir, _)| {
-                (!is_dir && validate_segment(&name).is_ok()).then_some(name)
-            })
-            .collect();
-        keys.sort();
-        Ok(keys)
+        Ok(filter_sort_valid_blob_keys(entries))
     }
 
     fn flush(&self) -> Result<(), BlobStoreError> {

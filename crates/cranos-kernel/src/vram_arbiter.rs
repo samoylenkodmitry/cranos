@@ -13,7 +13,6 @@
 //! - **Decode scheduling**: `can_submit_ui_gpu()` yields immediately whenever an LLM decode
 //!   batch holds `LLM_COMPUTE_BUSY` or the copy engine (`0xC5B5`) is active.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -30,6 +29,10 @@ use cranos_runtime::gpu_audio_session_hotpath::{
     VramArbiterStatusView, write_vram_arbiter_status_json_into,
 };
 use cranos_runtime::gpu_startup_policy::GpuStartupMode;
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    write_vram_bundle_alloc_err_into, write_vram_llm_cap_err_into,
+    write_vram_persistent_alloc_err_into,
+};
 use cranos_runtime::vram_layout::{
     ACTIVE_COMPOSITOR_DEADLINE_US, InferenceChunkBudget, UiVramBudget, UiVramPool, VramAllocHandle,
     VramAllocation, plan_prefill_chunk_tokens, responsive_ui_vram_budget,
@@ -386,10 +389,11 @@ pub fn alloc_persistent_ui(
         let st = g
             .as_mut()
             .ok_or_else(|| String::from("persistent UI VRAM pool not initialized"))?;
-        let alloc = st
-            .pool
-            .alloc(size, align, backing_gen)
-            .map_err(|e| format!("persistent UI pool alloc ({size} B) failed: {e:?}"))?;
+        let alloc = st.pool.alloc(size, align, backing_gen).map_err(|e| {
+            let mut msg = String::with_capacity(64);
+            write_vram_persistent_alloc_err_into(&mut msg, size, e);
+            msg
+        })?;
         (st.base_phys, st.base_va, alloc)
     };
     match map_persistent_alloc(base_phys, base_va, alloc, kind, zero) {
@@ -418,14 +422,15 @@ pub fn alloc_persistent_ui_bundle(
         let st = g
             .as_mut()
             .ok_or_else(|| String::from("persistent UI VRAM pool not initialized"))?;
-        let allocs = st
-            .pool
-            .alloc_bundle(requests, backing_gen)
-            .map_err(|e| format!("persistent UI bundle alloc failed: {e:?}"))?;
+        let allocs = st.pool.alloc_bundle(requests, backing_gen).map_err(|e| {
+            let mut msg = String::with_capacity(48);
+            write_vram_bundle_alloc_err_into(&mut msg, e);
+            msg
+        })?;
         (st.base_phys, st.base_va, allocs)
     };
     let mut slices = Vec::with_capacity(allocs.len());
-    for (idx, alloc) in allocs.iter().copied().enumerate() {
+    for alloc in allocs.iter().copied() {
         match map_persistent_alloc(base_phys, base_va, alloc, 0, zero) {
             Ok(slice) => slices.push(slice),
             Err(e) => {
@@ -435,7 +440,6 @@ pub fn alloc_persistent_ui_bundle(
                     for a in &allocs {
                         let _ = st.pool.cancel_unsubmitted(a.id);
                     }
-                    let _ = idx;
                 }
                 return Err(e);
             }
@@ -560,11 +564,9 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
         let cap = (opt_in_ui_pool_mib() as u64) << 20;
         let used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
         if used.saturating_add(sz) > cap {
-            return Err(format!(
-                "UI VRAM request {} KiB exceeds persistent UI pool and opt-in pool ({} MiB) while LLM is loaded",
-                sz >> 10,
-                cap >> 20
-            ));
+            let mut msg = String::with_capacity(112);
+            write_vram_llm_cap_err_into(&mut msg, sz >> 10, cap >> 20);
+            return Err(msg);
         }
     }
 

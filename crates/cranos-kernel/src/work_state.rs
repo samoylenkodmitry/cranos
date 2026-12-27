@@ -1,8 +1,11 @@
 //! Kernel native unsaved-work tracking for Code Studio and Native Captures (#415 point 68 Phase 1).
 
-use alloc::format;
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    WorkStateStatusView, write_work_state_status_json_into,
+};
 use cranos_runtime::work_state::{DocumentWork, SaveOutcome, SaveToken, WorkState};
 
 use crate::sync::SpinMutex;
@@ -71,14 +74,18 @@ pub fn status_json() -> String {
     let editor_state = if volatile_ram { doc_state.join(WorkState::Unsaved) } else { doc_state };
     let captures_state = crate::vr_captures::work_state();
     let native = WorkState::combine([editor_state, captures_state]);
-    format!(
-        "{{\"editor\":{{\"state\":\"{}\",\"revision\":{},\"durable_revision\":{},\"volatile_revision\":{},\"volatile_ram\":{}}},\"captures\":\"{}\",\"native\":\"{}\"}}",
-        editor_state.as_str(),
-        editor_rev,
-        durable_rev.map_or_else(|| alloc::string::String::from("null"), |v| format!("{v}")),
-        volatile_rev.map_or_else(|| alloc::string::String::from("null"), |v| format!("{v}")),
-        volatile_ram,
-        captures_state.as_str(),
-        native.as_str(),
-    )
+    let mut out = String::with_capacity(192);
+    write_work_state_status_json_into(
+        &mut out,
+        &WorkStateStatusView {
+            editor_state: editor_state.as_str(),
+            editor_rev,
+            durable_rev,
+            volatile_rev,
+            volatile_ram,
+            captures_state: captures_state.as_str(),
+            native_state: native.as_str(),
+        },
+    );
+    out
 }

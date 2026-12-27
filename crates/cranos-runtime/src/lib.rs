@@ -209,6 +209,7 @@ pub mod kernel_session_docs_hotpath;
 pub mod kernel_sysui_fs_intents_hotpath;
 pub mod kernel_tools_devloop_zim_hotpath;
 pub mod kernel_wifi_pci_naga_tls_hotpath;
+pub mod kernel_policy_sdk_arbiter_hotpath;
 pub mod kernel_policy_tail_hotpath;
 pub mod kernel_wregs_gsp_nvbg_vrb_hotpath;
 pub mod kernel_queues_rpc_svc_hotpath;

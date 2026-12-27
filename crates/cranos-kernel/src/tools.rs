@@ -6,11 +6,34 @@
 //! (`os_tune`), and self-registered dynamic tools (`register_tool`).
 
 use alloc::borrow::Cow;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use cranos_llm::LoopCdMode;
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_debug_err;
+use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
+    IndexFilesSummaryView, ToolResultSliceView, append_space_surface_id_into,
+    parse_driver_top_fields_into, parse_write_file_payload_into, validate_json_object_action_into,
+    write_acpi_found_display_into, write_acpi_missing_into, write_app_surface_into,
+    write_audio_melody_outcome_into, write_audio_tone_outcome_into, write_build_ram_arena_err_into,
+    write_build_simple_err_into, write_calc_ok_outcome_into, write_dev_exec_err_outcome_into,
+    write_exec_sandbox_ok_display_into, write_exec_sandbox_trap_display_into,
+    write_exec_x86_ok_outcome_into, write_focused_surface_into, write_grep_hits_display_into,
+    write_grep_no_matches_into, write_index_files_outcome_into, write_list_files_display_into,
+    write_list_files_raw_err_into, write_net_pcap_summary_into, write_nvme_selftest_display_into,
+    write_pci_bdf_display_into, write_pci_list_display_into, write_prefixed_str_into,
+    write_ram_not_found_outcome_into, write_read_file_lines_display_into,
+    write_register_tool_not_found_into, write_register_tool_outcome_into, write_rust_app_tag_into,
+    write_search_hits_display_into, write_session_queued_into, write_shared_home_copied_err_into,
+    write_surface_id_only_into, write_task_err_display_into, write_task_ok_display_into,
+    write_tool_arg_bracket_err_into, write_tool_arg_ok_len_into, write_tool_arg_status_err_into,
+    write_tool_arg_u64_suffix_into, write_tool_bracket_err_into, write_tool_result_err_into,
+    write_tool_result_outcome_into, write_tool_u64_suffix_into, write_unknown_action_err_into,
+    write_unknown_tool_outcome_into, write_vm_exec_pinned_body_into,
+    write_vm_exec_queued_body_into, write_vm_exec_running_body_into, write_vm_exec_tag_into,
+    write_vm_exec_unpinned_body_into, write_web_fetch_outcome_into, write_web_search_display_into,
+    write_web_search_err_into, write_write_file_ok_outcome_into, write_zygote_queued_into,
+};
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     SysInfoView, UsbDiskLineView, ZimArticleJsonView, format_vm_exec_cancelled,
     parse_port_scan_list, push_os_tune_accent, push_os_tune_fans, push_os_tune_sep,
@@ -34,10 +57,10 @@ use cranos_runtime::tool_json_hotpath::{
 use cranos_runtime::tools_script_mload_hotpath::{
     EspRescueAction, NetDiagAction, NvmeSmartAction, WifiToolAction, parse_esp_rescue_action,
     parse_net_diag_action, parse_nvme_smart_action, parse_optional_json_str_field_into,
-    parse_wifi_tool_action, write_calc_result_into, write_dir_entry_line_into,
-    write_hex_dump_rows_into, write_omitted_footer_into, write_pci_device_line_into,
-    write_ram_entry_line_into, write_script_outcome_body_into, write_script_outcome_display_into,
-    write_usb_device_line_into, write_usb_endpoints_line_into, write_usb_interfaces_line_into,
+    parse_wifi_tool_action, write_dir_entry_line_into, write_hex_dump_rows_into,
+    write_omitted_footer_into, write_pci_device_line_into, write_ram_entry_line_into,
+    write_script_outcome_body_into, write_script_outcome_display_into, write_usb_device_line_into,
+    write_usb_endpoints_line_into, write_usb_interfaces_line_into,
 };
 
 use crate::acpi;
@@ -641,7 +664,7 @@ fn extract_optional_str_field(json: &str, key: &str) -> Result<Option<String>, &
 
 pub(crate) fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), String> {
     let id = extract_json_u64(payload, "build_id");
-    let name = extract_json_str(payload, "artifact");
+    let name = extract_json_str_cow(payload, "artifact");
     if (payload.contains("\"build_id\"") && id.is_none()) || (payload.contains("\"artifact\"") && name.is_none()) {
         return Err(String::from("invalid build_id or artifact"));
     }
@@ -655,14 +678,6 @@ fn parse_build_backend(json: &str) -> Result<cranos_runtime::builder::BuildBacke
         raw.as_deref(),
         crate::build_service::default_backend(),
     )
-}
-
-fn parse_opt_hex16(raw: Option<String>) -> Option<u16> {
-    parse_hex16_trimmed(raw.as_deref()?)
-}
-
-fn parse_opt_subsys(raw: Option<String>) -> Option<(u16, u16)> {
-    parse_subsys_hex(raw.as_deref()?)
 }
 
 /// Extracts a string or primitive value for `"key"` from a JSON object (handles escapes).
@@ -959,12 +974,6 @@ fn eval_arithmetic(expr: &str) -> Result<f64, &'static str> {
     Ok(val)
 }
 
-fn format_calc_result(v: f64) -> String {
-    let mut out = String::with_capacity(32);
-    write_calc_result_into(&mut out, v);
-    out
-}
-
 fn format_script_result(
     label: &str,
     res: Result<cranscript::ScriptRunResult, cranscript::ScriptRunError>,
@@ -995,15 +1004,9 @@ fn format_script_result(
             out
         }
         Err(e) => {
-            let mut display = String::with_capacity(label.len() + e.message.len() + 20);
-            display.push_str("[tool ");
-            display.push_str(label);
-            display.push_str(" -> error: ");
-            display.push_str(&e.message);
-            display.push(']');
-            let mut body = String::with_capacity(7 + e.message.len());
-            body.push_str("error: ");
-            body.push_str(&e.message);
+            let mut display = String::new();
+            let mut body = String::new();
+            write_tool_bracket_err_into(&mut display, &mut body, label, &e.message);
             let mut out = ToolOutcome::plain(String::from(label), display, body);
             out.canvas_dirty = e.drew_canvas;
             out.interactive_canvas = e.interactive_canvas || e.drew_canvas;
@@ -1022,12 +1025,19 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
     match resolved.as_str() {
         "triage" => {
             let report = forensics::triage_report();
-            let display = format!("[tool triage -> full bare-metal sweep ({}B)]", report.len());
+            let mut display = String::new();
+            write_tool_u64_suffix_into(
+                &mut display,
+                "triage",
+                "full bare-metal sweep (",
+                report.len() as u64,
+                "B)",
+            );
             ToolOutcome::plain(resolved, display, report)
         }
         "esp_rescue" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
-            let path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
+            let path = extract_json_str_cow(json_payload, "path").unwrap_or(Cow::Borrowed("/"));
             let res: Result<String, &'static str> = match parse_esp_rescue_action(&action) {
                 Some(EspRescueAction::BootEntries) => Ok(forensics::uefi_boot_entries_report()),
                 Some(EspRescueAction::List) => fat32::list_dir(&path).map(|items| {
@@ -1062,7 +1072,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     } else if !ring0::is_write_unlocked() {
                         Err("ESP write locked (press F8 to unlock Ring-0 writes, or use POST /esp/write with confirm:true)")
                     } else {
-                        let content = extract_json_str(json_payload, "content").unwrap_or_default();
+                        let content = extract_json_str_cow(json_payload, "content").unwrap_or(Cow::Borrowed(""));
                         fat32::write_file_safe(&path, content.as_bytes())
                     }
                 }
@@ -1071,10 +1081,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             match res {
                 Ok(out) => {
                     let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "esp_rescue", &action, "ok (");
-                    display.pop();
-                    push_u64_dec(&mut display, out.len() as u64);
-                    display.push_str("B)]");
+                    write_tool_arg_ok_len_into(&mut display, "esp_rescue", &action, out.len());
                     ToolOutcome::plain(resolved, display, out)
                 }
                 Err(e) => {
@@ -1090,20 +1097,20 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         "driver" => exec_driver_tool(json_payload, ctx.caller),
         "wifi" => {
             let action =
-                extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("status"));
             let res: Result<String, String> = match parse_wifi_tool_action(&action) {
                 Some(WifiToolAction::Status) => Ok(crate::wifi::status_json()),
                 Some(WifiToolAction::Scan) => {
                     crate::wifi::request_scan().map(|()| crate::wifi::status_json())
                 }
                 Some(WifiToolAction::Connect) => {
-                    let ssid = extract_json_str(json_payload, "ssid").unwrap_or_default();
+                    let ssid = extract_json_str_cow(json_payload, "ssid").unwrap_or(Cow::Borrowed(""));
                     let saved = extract_json_bool(json_payload, "saved").unwrap_or(false);
                     let open = extract_json_bool(json_payload, "open").unwrap_or(false);
                     let save = extract_json_bool(json_payload, "save").unwrap_or(false);
                     let auto_connect =
                         extract_json_bool(json_payload, "auto_connect").unwrap_or(false);
-                    let op = if extract_json_str(json_payload, "passphrase").is_some() {
+                    let op = if extract_json_str_cow(json_payload, "passphrase").is_some() {
                         Err(String::from(
                             "WPA2 passphrases are not accepted via the LLM wifi tool to avoid retaining secrets in model transcripts; use System Settings -> Network & Wi-Fi or POST /wifi/connect",
                         ))
@@ -1122,7 +1129,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     crate::wifi::disconnect().map(|()| crate::wifi::status_json())
                 }
                 Some(WifiToolAction::Forget) => {
-                    let ssid = extract_json_str(json_payload, "ssid").unwrap_or_default();
+                    let ssid = extract_json_str_cow(json_payload, "ssid").unwrap_or(Cow::Borrowed(""));
                     crate::wifi::forget_profile(&ssid).map(|removed| {
                         let status = crate::wifi::status_json();
                         let mut out = String::with_capacity(28 + status.len());
@@ -1154,42 +1161,75 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             }
         }
         "nvme_smart" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("smart"));
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("smart"));
             let ctrl = extract_json_usize(json_payload, "ctrl");
             match parse_nvme_smart_action(&action) {
                 NvmeSmartAction::ErrorLog => {
                     let report = nvme::error_log_report(ctrl);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool nvme_smart(error_log) -> {}B]", report.len()),
-                        report,
-                    )
+                    let mut display = String::new();
+                    write_tool_arg_u64_suffix_into(
+                        &mut display,
+                        "nvme_smart",
+                        "error_log",
+                        report.len() as u64,
+                        "B",
+                    );
+                    ToolOutcome::plain(resolved, display, report)
                 }
                 NvmeSmartAction::SelfTestShort => {
                     let c = ctrl.unwrap_or(0);
                     match nvme::run_device_self_test(c, false) {
-                        Ok(msg) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> short test nvme{}]", c), msg),
-                        Err(e) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> error: {}]", e), format!("error: {}", e)),
+                        Ok(msg) => {
+                            let mut display = String::new();
+                            write_nvme_selftest_display_into(&mut display, false, c);
+                            ToolOutcome::plain(resolved, display, msg)
+                        }
+                        Err(e) => {
+                            let mut display = String::new();
+                            let mut body = String::new();
+                            write_tool_bracket_err_into(&mut display, &mut body, "nvme_smart", e);
+                            ToolOutcome::plain(resolved, display, body)
+                        }
                     }
                 }
                 NvmeSmartAction::SelfTestExt => {
                     let c = ctrl.unwrap_or(0);
                     match nvme::run_device_self_test(c, true) {
-                        Ok(msg) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> extended test nvme{}]", c), msg),
-                        Err(e) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> error: {}]", e), format!("error: {}", e)),
+                        Ok(msg) => {
+                            let mut display = String::new();
+                            write_nvme_selftest_display_into(&mut display, true, c);
+                            ToolOutcome::plain(resolved, display, msg)
+                        }
+                        Err(e) => {
+                            let mut display = String::new();
+                            let mut body = String::new();
+                            write_tool_bracket_err_into(&mut display, &mut body, "nvme_smart", e);
+                            ToolOutcome::plain(resolved, display, body)
+                        }
                     }
                 }
                 NvmeSmartAction::SelfTestLog => {
                     let report = nvme::self_test_log_report(ctrl);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool nvme_smart(self_test_log) -> {}B]", report.len()),
-                        report,
-                    )
+                    let mut display = String::new();
+                    write_tool_arg_u64_suffix_into(
+                        &mut display,
+                        "nvme_smart",
+                        "self_test_log",
+                        report.len() as u64,
+                        "B",
+                    );
+                    ToolOutcome::plain(resolved, display, report)
                 }
                 NvmeSmartAction::Smart => {
                     let report = nvme::smart_and_gpt_report();
-                    let display = format!("[tool nvme_smart -> {} NVMe disk(s) audited]", nvme::disk_count());
+                    let mut display = String::new();
+                    write_tool_u64_suffix_into(
+                        &mut display,
+                        "nvme_smart",
+                        "",
+                        nvme::disk_count() as u64,
+                        " NVMe disk(s) audited",
+                    );
                     ToolOutcome::plain(resolved, display, report)
                 }
             }
@@ -1228,75 +1268,75 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             ToolOutcome::plain(resolved, display, out)
         }
         "grep_files" => {
-            let raw_path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
-            let pattern = extract_json_str(json_payload, "pattern")
-                .or_else(|| extract_json_str(json_payload, "query"))
-                .unwrap_or_default();
-            let mode = extract_json_str(json_payload, "mode").unwrap_or_else(|| String::from("grep"));
+            let raw_path = extract_json_str_cow(json_payload, "path").unwrap_or(Cow::Borrowed("/"));
+            let pattern = extract_json_str_cow(json_payload, "pattern")
+                .or_else(|| extract_json_str_cow(json_payload, "query"))
+                .unwrap_or(Cow::Borrowed(""));
+            let mode = extract_json_str_cow(json_payload, "mode").unwrap_or(Cow::Borrowed("grep"));
             let trimmed_raw = raw_path.trim();
-            let norm = if trimmed_raw.is_empty() {
-                String::from("/")
+            let mut norm_buf = String::new();
+            let norm: &str = if trimmed_raw.is_empty() {
+                "/"
             } else if trimmed_raw.starts_with('/') || trimmed_raw.starts_with("vol") {
-                String::from(trimmed_raw)
+                trimmed_raw
             } else {
-                let mut p = String::new();
-                write_slash_prefixed_into(&mut p, trimmed_raw);
-                p
+                write_slash_prefixed_into(&mut norm_buf, trimmed_raw);
+                &norm_buf
             };
             if mode.eq_ignore_ascii_case("files") || mode.eq_ignore_ascii_case("name") {
-                match ext4::search_files(&norm, &pattern, 40) {
+                match ext4::search_files(norm, &pattern, 40) {
                     Ok(hits) => {
                         let out = if hits.is_empty() {
-                            format!("0 filename matches for '{}' under {}", pattern, norm)
+                            let mut s = String::new();
+                            write_grep_no_matches_into(&mut s, &pattern, norm);
+                            s
                         } else {
                             hits.join("\n")
                         };
-                        ToolOutcome::plain(
-                            resolved,
-                            format!("[tool grep_files(name '{}' in {}) -> {} hits]", pattern, norm, hits.len()),
-                            out,
-                        )
+                        let mut display = String::new();
+                        write_grep_hits_display_into(&mut display, true, &pattern, norm, hits.len());
+                        ToolOutcome::plain(resolved, display, out)
                     }
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool grep_files -> error: {}]", e),
-                        format!("error: {}", e),
-                    ),
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_bracket_err_into(&mut display, &mut body, "grep_files", e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 }
             } else {
-                match ext4::grep_dir(&norm, &pattern, 32) {
+                match ext4::grep_dir(norm, &pattern, 32) {
                     Ok(out) => {
                         let lines = out.lines().count().saturating_sub(1);
-                        ToolOutcome::plain(
-                            resolved,
-                            format!("[tool grep_files('{}' in {}) -> {} lines]", pattern, norm, lines),
-                            out,
-                        )
+                        let mut display = String::new();
+                        write_grep_hits_display_into(&mut display, false, &pattern, norm, lines);
+                        ToolOutcome::plain(resolved, display, out)
                     }
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool grep_files -> error: {}]", e),
-                        format!("error: {}", e),
-                    ),
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_bracket_err_into(&mut display, &mut body, "grep_files", e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 }
             }
         }
         "net_diag" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("info"));
-            let target = extract_json_str(json_payload, "target")
-                .or_else(|| extract_json_str(json_payload, "host"))
-                .or_else(|| extract_json_str(json_payload, "url"))
-                .unwrap_or_default();
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("info"));
+            let target = extract_json_str_cow(json_payload, "target")
+                .or_else(|| extract_json_str_cow(json_payload, "host"))
+                .or_else(|| extract_json_str_cow(json_payload, "url"))
+                .unwrap_or(Cow::Borrowed(""));
             let res: Result<String, &'static str> = match parse_net_diag_action(&action) {
                 Some(NetDiagAction::Info) => Ok(net::info_report()),
                 Some(NetDiagAction::Dhcp) => net::run_dhcp_refresh(),
                 Some(NetDiagAction::Ping) => {
-                    let t = if target.is_empty() { "1.1.1.1" } else { target.as_str() };
+                    let t = if target.is_empty() { "1.1.1.1" } else { target.as_ref() };
                     net::ping(t, 4)
                 }
                 Some(NetDiagAction::ArpScan) => net::arp_scan_lan(),
                 Some(NetDiagAction::PortScan) => {
-                    let ports_s = extract_json_str(json_payload, "ports").unwrap_or_default();
+                    let ports_s = extract_json_str_cow(json_payload, "ports").unwrap_or(Cow::Borrowed(""));
                     let mut stack = [0u16; 64];
                     let mut overflow = Vec::new();
                     let count = parse_port_scan_list(&ports_s, &mut stack, &mut overflow);
@@ -1318,13 +1358,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 Some(NetDiagAction::Pcap) => {
                     let ms = extract_json_u64(json_payload, "ms").unwrap_or(1500);
                     net::capture_pcap(ms).map(|(bytes, count)| {
-                        format!(
-                            "captured {} Ethernet frame(s) ({} B valid libpcap) in {}ms; download binary via GET /capture.pcap?ms={}",
-                            count,
-                            bytes.len(),
-                            ms,
-                            ms
-                        )
+                        let mut out = String::new();
+                        write_net_pcap_summary_into(&mut out, count, bytes.len(), ms);
+                        out
                     })
                 }
                 Some(NetDiagAction::Wol) => {
@@ -1348,149 +1384,157 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 None => Err("unknown net_diag action (use info|dhcp|dhcp_audit|ping|arp_scan|port_scan|sniff|pcap|wol|http_get)"),
             };
             match res {
-                Ok(out) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool net_diag({}) -> ok ({}B)]", action, out.len()),
-                    out,
-                ),
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool net_diag({}) -> error: {}]", action, e),
-                    format!("error: {}", e),
-                ),
+                Ok(out) => {
+                    let mut display = String::new();
+                    write_tool_arg_ok_len_into(&mut display, "net_diag", &action, out.len());
+                    ToolOutcome::plain(resolved, display, out)
+                }
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_bracket_err_into(&mut display, &mut body, "net_diag", &action, e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "web_search" => {
-            let query = extract_json_str(json_payload, "query")
-                .or_else(|| extract_json_str(json_payload, "q"))
-                .unwrap_or_default();
+            let query = extract_json_str_cow(json_payload, "query")
+                .or_else(|| extract_json_str_cow(json_payload, "q"))
+                .unwrap_or(Cow::Borrowed(""));
             let limit = extract_json_u64(json_payload, "limit").unwrap_or(5) as usize;
-            let engine = extract_json_str(json_payload, "engine");
+            let engine = extract_json_str_cow(json_payload, "engine");
             match crate::web::web_search(&query, limit, engine.as_deref()) {
                 Ok((results, note)) => {
                     let txt = crate::web::format_results_text(&query, &note, &results);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool web_search('{}') -> {} hits ({})]", query, results.len(), note),
-                        txt,
-                    )
+                    let mut display = String::new();
+                    write_web_search_display_into(&mut display, &query, results.len(), &note);
+                    ToolOutcome::plain(resolved, display, txt)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool web_search('{}') -> error: {}]", query, e),
-                    format!("error: {}", e),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_web_search_err_into(&mut display, &mut body, &query, &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "web_fetch" => {
-            let url = extract_json_str(json_payload, "url").unwrap_or_default();
+            let url = extract_json_str_cow(json_payload, "url").unwrap_or(Cow::Borrowed(""));
             let max_chars = extract_json_u64(json_payload, "max_chars").unwrap_or(6000) as usize;
             match crate::web::web_fetch_markdown(&url, max_chars) {
-                Ok((status, final_url, body)) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool web_fetch({}) -> HTTP {} ({} chars)]", final_url, status, body.len()),
-                    format!("HTTP {} ({})\n\n{}", status, final_url, body),
-                ),
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool web_fetch({}) -> error: {}]", url, e),
-                    format!("error: {}", e),
-                ),
+                Ok((status, final_url, body)) => {
+                    let mut display = String::new();
+                    let mut out_body = String::new();
+                    write_web_fetch_outcome_into(&mut display, &mut out_body, status, &final_url, &body);
+                    ToolOutcome::plain(resolved, display, out_body)
+                }
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_bracket_err_into(&mut display, &mut body, "web_fetch", &url, &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "index_files" => {
-            let path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
+            let path = extract_json_str_cow(json_payload, "path").unwrap_or(Cow::Borrowed("/"));
             let max_files = extract_json_u64(json_payload, "max_files").unwrap_or(8000) as usize;
             let max_mb = extract_json_u64(json_payload, "max_mb").unwrap_or(128) as usize;
             match crate::search_index::build_index(&path, max_files, max_mb) {
                 Ok(st) => {
-                    let summary = format!(
-                        "indexed {} files ({} KiB, {} trigrams, {} terms, {} skipped) under {} in {}ms",
-                        st.docs,
-                        st.bytes / 1024,
-                        st.trigrams,
-                        st.terms,
-                        st.skipped,
-                        st.root,
-                        st.elapsed_ms,
+                    let mut display = String::new();
+                    let mut summary = String::new();
+                    write_index_files_outcome_into(
+                        &mut display,
+                        &mut summary,
+                        &IndexFilesSummaryView {
+                            docs: st.docs,
+                            bytes: st.bytes as u64,
+                            trigrams: st.trigrams,
+                            terms: st.terms,
+                            skipped: st.skipped,
+                            root: &st.root,
+                            elapsed_ms: st.elapsed_ms as u64,
+                        },
                     );
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool index_files({}) -> {} docs in {}ms]", st.root, st.docs, st.elapsed_ms),
-                        summary,
-                    )
+                    ToolOutcome::plain(resolved, display, summary)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool index_files -> error: {}]", e),
-                    format!("error: {}", e),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_bracket_err_into(&mut display, &mut body, "index_files", &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "search_index" => {
-            let query = extract_json_str(json_payload, "query")
-                .or_else(|| extract_json_str(json_payload, "q"))
-                .unwrap_or_default();
-            let mode = extract_json_str(json_payload, "mode").unwrap_or_else(|| String::from("bm25"));
+            let query = extract_json_str_cow(json_payload, "query")
+                .or_else(|| extract_json_str_cow(json_payload, "q"))
+                .unwrap_or(Cow::Borrowed(""));
+            let mode = extract_json_str_cow(json_payload, "mode").unwrap_or(Cow::Borrowed("bm25"));
             let limit = extract_json_u64(json_payload, "limit").unwrap_or(10) as usize;
             match crate::search_index::query(&query, &mode, limit) {
                 Ok((hits, us)) => {
                     let txt = crate::search_index::format_hits_text(&query, &mode, us, &hits);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool search_index('{}', {}) -> {} hits in {}us]", query, mode, hits.len(), us),
-                        txt,
-                    )
+                    let mut display = String::new();
+                    write_search_hits_display_into(
+                        &mut display,
+                        "search_index",
+                        &query,
+                        &mode,
+                        hits.len(),
+                        us,
+                    );
+                    ToolOutcome::plain(resolved, display, txt)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool search_index -> error: {}]", e),
-                    format!("error: {}", e),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_bracket_err_into(&mut display, &mut body, "search_index", &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "zim_list" => {
             let rescan = extract_json_bool(json_payload, "rescan").unwrap_or(false);
             let list = crate::zim::discover(rescan);
             let txt = crate::zim::format_catalog_text(&list);
-            ToolOutcome::plain(
-                resolved,
-                format!("[tool zim_list -> {} archive(s)]", list.len()),
-                txt,
-            )
+            let mut display = String::new();
+            write_tool_u64_suffix_into(&mut display, "zim_list", "", list.len() as u64, " archive(s)");
+            ToolOutcome::plain(resolved, display, txt)
         }
         "zim_search" => {
-            let query = extract_json_str(json_payload, "query")
-                .or_else(|| extract_json_str(json_payload, "q"))
-                .unwrap_or_default();
-            let archive = extract_json_str(json_payload, "archive");
-            let mode = extract_json_str(json_payload, "mode");
+            let query = extract_json_str_cow(json_payload, "query")
+                .or_else(|| extract_json_str_cow(json_payload, "q"))
+                .unwrap_or(Cow::Borrowed(""));
+            let archive = extract_json_str_cow(json_payload, "archive");
+            let mode = extract_json_str_cow(json_payload, "mode");
             let limit = extract_json_u64(json_payload, "limit").unwrap_or(8) as usize;
             match crate::zim::search(&query, archive.as_deref(), mode.as_deref(), limit) {
                 Ok((hits, arch_used, us)) => {
                     let txt = crate::zim::format_hits_text(&query, &arch_used, us, &hits);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!(
-                            "[tool zim_search('{}', {}) -> {} hits in {}us]",
-                            query,
-                            arch_used,
-                            hits.len(),
-                            us
-                        ),
-                        txt,
-                    )
+                    let mut display = String::new();
+                    write_search_hits_display_into(
+                        &mut display,
+                        "zim_search",
+                        &query,
+                        &arch_used,
+                        hits.len(),
+                        us,
+                    );
+                    ToolOutcome::plain(resolved, display, txt)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool zim_search -> error: {}]", e),
-                    format!("error: {}", e),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_bracket_err_into(&mut display, &mut body, "zim_search", &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "zim_read" => {
-            let archive = extract_json_str(json_payload, "archive").unwrap_or_default();
-            let path = extract_json_str(json_payload, "path").unwrap_or_default();
+            let archive = extract_json_str_cow(json_payload, "archive").unwrap_or(Cow::Borrowed(""));
+            let path = extract_json_str_cow(json_payload, "path").unwrap_or(Cow::Borrowed(""));
             let max_chars = extract_json_u64(json_payload, "max_chars").unwrap_or(4500) as usize;
             let offset = extract_json_u64(json_payload, "offset").unwrap_or(0) as usize;
             match crate::zim::read_article(&archive, &path, max_chars, offset, false) {
@@ -1514,9 +1558,10 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     ToolOutcome::plain(resolved, display, txt)
                 }
                 Err(e) => {
+                    let mut display = String::new();
                     let mut body = String::new();
-                    write_error_prefixed_into(&mut body, &e);
-                    ToolOutcome::plain(resolved, format!("[tool zim_read -> error: {}]", e), body)
+                    write_tool_bracket_err_into(&mut display, &mut body, "zim_read", &e);
+                    ToolOutcome::plain(resolved, display, body)
                 }
             }
         }
@@ -1704,43 +1749,50 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         out.push('\n');
                     }
                 }
-                ToolOutcome::plain(resolved, format!("[tool find_tools -> {total} listed]"), out)
+                let mut display = String::new();
+                write_tool_u64_suffix_into(&mut display, "find_tools", "", total as u64, " listed");
+                ToolOutcome::plain(resolved, display, out)
             }
         }
         "audio_play" => {
-            let wave_s = extract_json_str(json_payload, "wave").unwrap_or_else(|| String::from("sine"));
+            let wave_s = extract_json_str_cow(json_payload, "wave").unwrap_or(Cow::Borrowed("sine"));
             let wave = hda::WaveKind::parse(&wave_s);
-            if let Some(melody) = extract_json_str(json_payload, "melody")
-                && !melody.trim().is_empty()
+            if let Some(melody) = extract_json_str_cow(json_payload, "melody")
+                .filter(|m| !m.trim().is_empty())
             {
                 match hda::play_melody(&melody, wave) {
-                    Ok((n, ms)) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool audio_play -> {} notes ({}ms)]", n, ms),
-                        format!("played {} notes ({} ms) over bare-metal Intel HDA ({})", n, ms, hda::summary_line()),
-                    ),
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool audio_play -> error: {}]", e),
-                        format!("error: {}", e),
-                    ),
+                    Ok((n, ms)) => {
+                        let sum = hda::summary_line();
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_audio_melody_outcome_into(&mut display, &mut body, n, ms, &sum);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_bracket_err_into(&mut display, &mut body, "audio_play", e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 }
             } else {
-                let freq = extract_json_str(json_payload, "freq")
+                let freq = extract_json_str_cow(json_payload, "freq")
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(440.0);
                 let ms = extract_json_usize(json_payload, "ms").unwrap_or(280) as u32;
                 match hda::play_tone_blocking(freq, ms, wave) {
-                    Ok(dur) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool audio_play -> {}Hz {}ms ({:?})]", freq as u32, dur, wave),
-                        format!("played {} Hz tone for {} ms over bare-metal Intel HDA", freq as u32, dur),
-                    ),
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool audio_play -> error: {}]", e),
-                        format!("error: {}", e),
-                    ),
+                    Ok(dur) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_audio_tone_outcome_into(&mut display, &mut body, freq as u32, dur as u32, &wave);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_bracket_err_into(&mut display, &mut body, "audio_play", e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 }
             }
         }
@@ -1803,22 +1855,25 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         "gpu_info" => {
             let report = ring0::gpu_report();
             let count = ring0::gpu_devices().len();
-            let display = format!("[tool gpu_info -> {} GPU(s) probed]", count);
+            let mut display = String::new();
+            write_tool_u64_suffix_into(&mut display, "gpu_info", "", count as u64, " GPU(s) probed");
             ToolOutcome::plain(resolved, display, report)
         }
         "pci_list" => {
-            if let Some(bdf) = extract_json_str(json_payload, "bdf").filter(|s| !s.trim().is_empty()) {
+            if let Some(bdf) = extract_json_str_cow(json_payload, "bdf").filter(|s| !s.trim().is_empty()) {
                 return match crate::hwids::inspect_pci_bdf(&bdf) {
-                    Ok(report) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool pci_list(bdf={}) -> ok]", bdf.trim()),
-                        report,
-                    ),
-                    Err(err) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool pci_list(bdf={}) -> error]", bdf.trim()),
-                        format!("error: {err}"),
-                    ),
+                    Ok(report) => {
+                        let mut display = String::new();
+                        write_pci_bdf_display_into(&mut display, bdf.trim(), true);
+                        ToolOutcome::plain(resolved, display, report)
+                    }
+                    Err(err) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_pci_bdf_display_into(&mut display, bdf.trim(), false);
+                        write_error_prefixed_into(&mut body, &err);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 };
             }
             let show_all = extract_json_bool(json_payload, "all").unwrap_or(false);
@@ -1857,11 +1912,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     d.bar0,
                 );
             }
-            let display = format!(
-                "[tool pci_list -> {}/{} PCI devices]",
-                filtered_len.min(48),
-                devs.len()
-            );
+            let mut display = String::new();
+            write_pci_list_display_into(&mut display, filtered_len.min(48), devs.len());
             ToolOutcome::plain(resolved, display, out)
         }
         "usb_list" => {
@@ -1944,11 +1996,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     }
                 }
             }
-            ToolOutcome::plain(
-                resolved,
-                format!("[tool usb_list -> {} USB device(s)]", devs.len()),
-                out,
-            )
+            let mut display = String::new();
+            write_tool_u64_suffix_into(&mut display, "usb_list", "", devs.len() as u64, " USB device(s)");
+            ToolOutcome::plain(resolved, display, out)
         }
         "adb_status" => {
             let status = crate::adb::status_json();
@@ -1958,11 +2008,11 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let timeout_ms = extract_json_u64(json_payload, "timeout_ms")
                 .unwrap_or(15_000)
                 .clamp(500, 120_000);
-            let res = if let Some(args) = extract_json_str(json_payload, "args")
+            let res = if let Some(args) = extract_json_str_cow(json_payload, "args")
                 .filter(|s| !s.trim().is_empty())
             {
                 crate::adb::exec_cli(args.trim())
-            } else if let Some(cmd) = extract_json_str(json_payload, "cmd")
+            } else if let Some(cmd) = extract_json_str_cow(json_payload, "cmd")
                 .filter(|s| !s.trim().is_empty())
             {
                 crate::adb::shell(cmd.trim(), timeout_ms)
@@ -1970,20 +2020,20 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 Err(String::from("provide `cmd` or `args`"))
             };
             match res {
-                Ok(out) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool adb_shell -> {} bytes]", out.len()),
-                    out,
-                ),
-                Err(err) => ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool adb_shell -> error]"),
-                    format!("ADB error: {err}"),
-                ),
+                Ok(out) => {
+                    let mut display = String::new();
+                    write_tool_u64_suffix_into(&mut display, "adb_shell", "", out.len() as u64, " bytes");
+                    ToolOutcome::plain(resolved, display, out)
+                }
+                Err(err) => {
+                    let mut body = String::new();
+                    write_prefixed_str_into(&mut body, "ADB error: ", &err);
+                    ToolOutcome::plain(resolved, String::from("[tool adb_shell -> error]"), body)
+                }
             }
         }
         "acpi_tables" => {
-            if let Some(sig) = extract_json_str(json_payload, "sig").filter(|s| s.trim().len() == 4) {
+            if let Some(sig) = extract_json_str_cow(json_payload, "sig").filter(|s| s.trim().len() == 4) {
                 let s = sig.trim().as_bytes();
                 let tag = [s[0], s[1], s[2], s[3]];
                 let index = extract_json_usize(json_payload, "index").unwrap_or(0);
@@ -2007,45 +2057,56 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         push_u64_dec(&mut out, end as u64);
                         out.push_str("):\n");
                         write_hex_dump_rows_into(&mut out, &bytes[start..end], start);
-                        ToolOutcome::plain(
-                            resolved,
-                            format!("[tool acpi_tables({}[{}]) -> {}B]", sig.trim(), index, bytes.len()),
-                            out,
-                        )
+                        let mut display = String::new();
+                        write_acpi_found_display_into(&mut display, sig.trim(), index, bytes.len());
+                        ToolOutcome::plain(resolved, display, out)
                     }
-                    None => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool acpi_tables({}) -> missing]", sig.trim()),
-                        format!("ACPI table '{}' not found or checksum invalid.", sig.trim()),
-                    ),
+                    None => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_acpi_missing_into(&mut display, &mut body, sig.trim());
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 };
             }
             let report = crate::acpi::audit_tables_report();
             ToolOutcome::plain(resolved, String::from("[tool acpi_tables -> ok]"), report)
         }
         "hw_lookup" => {
-            let bus = extract_json_str(json_payload, "bus").unwrap_or_else(|| String::from("pci"));
-            let vendor = parse_opt_hex16(extract_json_str(json_payload, "vendor"));
-            let device = parse_opt_hex16(extract_json_str(json_payload, "device"));
-            let subsys = parse_opt_subsys(extract_json_str(json_payload, "subsys"));
-            let query = extract_json_str(json_payload, "query");
+            let bus = extract_json_str_cow(json_payload, "bus").unwrap_or(Cow::Borrowed("pci"));
+            let vendor = extract_json_str_cow(json_payload, "vendor")
+                .as_deref()
+                .and_then(parse_hex16_trimmed);
+            let device = extract_json_str_cow(json_payload, "device")
+                .as_deref()
+                .and_then(parse_hex16_trimmed);
+            let subsys = extract_json_str_cow(json_payload, "subsys")
+                .as_deref()
+                .and_then(parse_subsys_hex);
+            let query = extract_json_str_cow(json_payload, "query");
             let limit = extract_json_usize(json_payload, "limit").unwrap_or(15);
             let text = crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
-            ToolOutcome::plain(resolved, format!("[tool hw_lookup({bus}) -> ok]"), text)
+            let mut display = String::new();
+            write_tool_arg_display_into(&mut display, "hw_lookup", &bus, "ok");
+            ToolOutcome::plain(resolved, display, text)
         }
         "application" => match crate::applications::tool(json_payload) {
-            Ok(value) => ToolOutcome::plain(resolved, "[application ok]".into(), value),
-            Err(e) => ToolOutcome::plain(resolved, "[application error]".into(), format!("error: {e}")),
+            Ok(value) => ToolOutcome::plain(resolved, String::from("[application ok]"), value),
+            Err(e) => {
+                let mut body = String::new();
+                write_error_prefixed_into(&mut body, &e);
+                ToolOutcome::plain(resolved, String::from("[application error]"), body)
+            }
         },
         "rust_app" => rust_app(json_payload),
         "vm_exec" => submit_build(json_payload),
         "sandbox_elf" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
             let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
             let a1 = extract_json_u64(json_payload, "a1").unwrap_or(0);
             let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
             let a3 = extract_json_u64(json_payload, "a3").unwrap_or(0);
-            let res = match action.as_str() {
+            let res = match action.as_ref() {
                 "list" => Ok(crate::elf_store::list_json()),
                 "run_last" => match selected_output(json_payload, false) {
                     Ok((name, bytes)) => crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
@@ -2061,10 +2122,10 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                             );
                             out
                         })
-                        .map_err(|e| format!("{e:?}")),
+                        .map_err(|e| format_debug_err("", &e)),
                     Err(err) => Err(err),
                 },
-                "install_last" => match (extract_json_str(json_payload, "name"), selected_output(json_payload, false)) {
+                "install_last" => match (extract_json_str_cow(json_payload, "name"), selected_output(json_payload, false)) {
                     (Some(name), Ok((_, bytes))) => {
                         let expect = extract_json_u64(json_payload, "expect_rax");
                         crate::elf_store::install_verified(&name, &bytes, a0, a1, expect)
@@ -2072,23 +2133,36 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     (None, _) => Err(String::from("missing 'name'")),
                     (_, Err(err)) => Err(err),
                 },
-                "run" => match extract_json_str(json_payload, "name") {
+                "run" => match extract_json_str_cow(json_payload, "name") {
                     Some(name) => crate::elf_store::run_module(&name, a0, a1),
                     None => Err(String::from("missing 'name'")),
                 },
-                "remove" => match extract_json_str(json_payload, "name") {
+                "remove" => match extract_json_str_cow(json_payload, "name") {
                     Some(name) => crate::elf_store::remove_module(&name),
                     None => Err(String::from("missing 'name'")),
                 },
-                other => Err(format!("unknown action '{other}'")),
+                other => {
+                    let mut msg = String::new();
+                    write_unknown_action_err_into(&mut msg, other);
+                    Err(msg)
+                }
             };
             match res {
-                Ok(body) => ToolOutcome::plain(resolved, format!("[tool sandbox_elf({action}) -> ok]"), body),
-                Err(err) => ToolOutcome::plain(resolved, format!("[tool sandbox_elf({action}) -> error]"), format!("error: {err}")),
+                Ok(body) => {
+                    let mut display = String::new();
+                    write_tool_arg_display_into(&mut display, "sandbox_elf", &action, "ok");
+                    ToolOutcome::plain(resolved, display, body)
+                }
+                Err(err) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_status_err_into(&mut display, &mut body, "sandbox_elf", &action, &err);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "boot_slots" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("status"));
             let policy_res = if matches!(ctx.caller, cranos_runtime::dev_loop::DevCaller::Llm) {
                 crate::dev_loop::authorize_llm_boot_slot_action(&action)
             } else {
@@ -2096,7 +2170,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let res = match policy_res {
                 Err(err) => Err(err),
-                Ok(()) => match action.as_str() {
+                Ok(()) => match action.as_ref() {
                     "status" => Ok(crate::boot_slots::status_json()),
                     "last_crash" => Ok(crate::crash_log::read_last()),
                     "arm_last" => {
@@ -2108,30 +2182,53 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     }
                     "promote" => crate::boot_slots::promote_slot_b(),
                     "clear" => crate::boot_slots::clear_slot_b(),
-                    other => Err(format!("unknown action '{other}'")),
+                    other => {
+                        let mut msg = String::new();
+                        write_unknown_action_err_into(&mut msg, other);
+                        Err(msg)
+                    }
                 },
             };
             match res {
-                Ok(body) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> ok]"), body),
-                Err(err) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> error]"), format!("error: {err}")),
+                Ok(body) => {
+                    let mut display = String::new();
+                    write_tool_arg_display_into(&mut display, "boot_slots", &action, "ok");
+                    ToolOutcome::plain(resolved, display, body)
+                }
+                Err(err) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_status_err_into(&mut display, &mut body, "boot_slots", &action, &err);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "task" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_default();
-            let id = extract_json_str(json_payload, "id").unwrap_or_default();
-            let source = extract_json_str(json_payload, "source").unwrap_or_default();
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed(""));
+            let id = extract_json_str_cow(json_payload, "id").unwrap_or(Cow::Borrowed(""));
+            let source = extract_json_str_cow(json_payload, "source").unwrap_or(Cow::Borrowed(""));
             match crate::tasks::handle(&action, &id, &source) {
-                Ok(report) => ToolOutcome::plain(resolved, format!("[task {action} {id} -> ok]"), report),
-                Err(e) => ToolOutcome::plain(resolved, format!("[task {action} -> error]"), format!("error: {e}")),
+                Ok(report) => {
+                    let mut display = String::new();
+                    write_task_ok_display_into(&mut display, &action, &id);
+                    ToolOutcome::plain(resolved, display, report)
+                }
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_task_err_display_into(&mut display, &action);
+                    write_error_prefixed_into(&mut body, &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "compose_app" => {
-            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
-            let name = extract_json_str(json_payload, "name");
-            let code = extract_json_str(json_payload, "code");
-            let title = extract_json_str(json_payload, "title");
-            let control = extract_json_str(json_payload, "control");
-            let input = extract_json_str(json_payload, "input");
+            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
+            let name = extract_json_str_cow(json_payload, "name");
+            let code = extract_json_str_cow(json_payload, "code");
+            let title = extract_json_str_cow(json_payload, "title");
+            let control = extract_json_str_cow(json_payload, "control");
+            let input = extract_json_str_cow(json_payload, "input");
             let instance = extract_json_u64(json_payload, "instance");
             let surface = extract_json_u64(json_payload, "surface");
             let action_id = extract_json_u64(json_payload, "action_id");
@@ -2148,11 +2245,18 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             });
             match result {
                 Ok(body) => {
-                    let mut out = ToolOutcome::plain(resolved, format!("[tool compose_app({action}) -> ok]"), body);
+                    let mut display = String::new();
+                    write_tool_arg_display_into(&mut display, "compose_app", &action, "ok");
+                    let mut out = ToolOutcome::plain(resolved, display, body);
                     out.open_compose_app = open_win;
                     out
                 }
-                Err(err) => ToolOutcome::plain(resolved, format!("[tool compose_app({action}) -> error]"), format!("error: {err}")),
+                Err(err) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_status_err_into(&mut display, &mut body, "compose_app", &action, &err);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "get_time" => {
@@ -2172,29 +2276,22 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             ToolOutcome::plain(resolved, display, result)
         }
         "calc" => {
-            let expr = extract_json_str(json_payload, "expr")
-                .or_else(|| extract_json_str(json_payload, "expression"))
-                .unwrap_or_default();
-            let (result, display) = match eval_arithmetic(&expr) {
-                Ok(v) => {
-                    let s = format_calc_result(v);
-                    (
-                        format!("{} = {}", expr, s),
-                        format!("[tool calc({}) -> {}]", expr, s),
-                    )
-                }
-                Err(e) => (
-                    format!("error: {}", e),
-                    format!("[tool calc({}) -> error: {}]", expr, e),
-                ),
-            };
+            let expr = extract_json_str_cow(json_payload, "expr")
+                .or_else(|| extract_json_str_cow(json_payload, "expression"))
+                .unwrap_or(Cow::Borrowed(""));
+            let mut result = String::new();
+            let mut display = String::new();
+            match eval_arithmetic(&expr) {
+                Ok(v) => write_calc_ok_outcome_into(&mut result, &mut display, &expr, v),
+                Err(e) => write_tool_arg_bracket_err_into(&mut display, &mut result, "calc", &expr, e),
+            }
             ToolOutcome::plain(resolved, display, result)
         }
         "list_files" => {
-            let raw_path = extract_json_str(json_payload, "path")
-                .or_else(|| extract_json_str(json_payload, "dir"))
-                .or_else(|| extract_json_str(json_payload, "directory"))
-                .unwrap_or_else(|| String::from("/"));
+            let raw_path = extract_json_str_cow(json_payload, "path")
+                .or_else(|| extract_json_str_cow(json_payload, "dir"))
+                .or_else(|| extract_json_str_cow(json_payload, "directory"))
+                .unwrap_or(Cow::Borrowed("/"));
             let trimmed = raw_path.trim();
             if trimmed == "/ram" || trimmed == "/ram/" || trimmed == "ram" {
                 let files = cranscript::ram_list();
@@ -2205,11 +2302,15 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 for (p, sz) in &files {
                     write_ram_entry_line_into(&mut out, p, *sz);
                 }
-                return ToolOutcome::plain(
-                    resolved,
-                    format!("[tool list_files(/ram) -> {} files]", files.len()),
-                    out,
+                let mut display = String::new();
+                write_tool_arg_u64_suffix_into(
+                    &mut display,
+                    "list_files",
+                    "/ram",
+                    files.len() as u64,
+                    " files",
                 );
+                return ToolOutcome::plain(resolved, display, out);
             }
             if trimmed.starts_with("/exfat")
                 || trimmed.starts_with("exfat")
@@ -2234,20 +2335,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     if total > 60 {
                         write_omitted_footer_into(&mut out, total - 60);
                     }
-                    ToolOutcome::plain(
-                        resolved.clone(),
-                        format!("[tool list_files({trimmed}) -> {total} {label} entries]"),
-                        out,
-                    )
+                    let mut display = String::new();
+                    write_list_files_display_into(&mut display, trimmed, total, Some(label));
+                    (display, out)
                 };
                 let fmt_err = |e: &'static str| {
-                    ToolOutcome::plain(
-                        resolved.clone(),
-                        format!("[tool list_files({trimmed}) -> error: {e}]"),
-                        format!("error: {e}"),
-                    )
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_bracket_err_into(&mut display, &mut body, "list_files", trimmed, e);
+                    (display, body)
                 };
-                return if is_iso {
+                let (display, body) = if is_iso {
                     match crate::iso9660::list_dir(trimmed) {
                         Ok(entries) => fmt_ok(
                             entries.len(),
@@ -2264,6 +2362,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         Err(e) => fmt_err(e),
                     }
                 };
+                return ToolOutcome::plain(resolved, display, body);
             }
             if trimmed.starts_with("/ntfs") || trimmed.starts_with("ntfs") {
                 return match ntfs::list_dir(trimmed) {
@@ -2281,35 +2380,33 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         if total > 50 {
                             write_omitted_footer_into(&mut out, total - 50);
                         }
-                        ToolOutcome::plain(
-                            resolved,
-                            format!("[tool list_files({}) -> {} NTFS entries]", trimmed, total),
-                            out,
-                        )
+                        let mut display = String::new();
+                        write_list_files_display_into(&mut display, trimmed, total, Some("NTFS"));
+                        ToolOutcome::plain(resolved, display, out)
                     }
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool list_files({}) -> error: {}]", trimmed, e),
-                        format!("error: {}", e),
-                    ),
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_arg_bracket_err_into(&mut display, &mut body, "list_files", trimmed, e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 };
             }
-            let norm = if trimmed.is_empty() {
-                String::from("/")
+            let mut norm_buf = String::new();
+            let norm: &str = if trimmed.is_empty() {
+                "/"
             } else if trimmed.starts_with('/') || trimmed.starts_with("vol") {
-                String::from(trimmed)
+                trimmed
             } else {
-                let mut p = String::with_capacity(1 + trimmed.len());
-                p.push('/');
-                p.push_str(trimmed);
-                p
+                write_slash_prefixed_into(&mut norm_buf, trimmed);
+                &norm_buf
             };
-            match ext4::list_dir(&norm) {
+            match ext4::list_dir(norm) {
                 Ok(entries) => {
                     let total = entries.len();
                     let mut out = String::with_capacity(32 + norm.len() + total.min(40) * 36);
                     out.push_str("dir ");
-                    out.push_str(&norm);
+                    out.push_str(norm);
                     out.push_str(" (");
                     push_u64_dec(&mut out, total as u64);
                     out.push_str(" entries):\n");
@@ -2319,36 +2416,43 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     if total > 40 {
                         write_omitted_footer_into(&mut out, total - 40);
                     }
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool list_files({}) -> {} entries]", norm, total),
-                        out,
-                    )
+                    let mut display = String::new();
+                    write_list_files_display_into(&mut display, norm, total, None);
+                    ToolOutcome::plain(resolved, display, out)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool list_files({}) -> error: {}]", norm, e),
-                    format!("error: {} (path='{}', raw={})", e, norm, json_payload),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_err_display_into(&mut display, "list_files", norm, e);
+                    write_list_files_raw_err_into(&mut body, e, norm, json_payload);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "read_file" => {
-            let raw_path = extract_json_str(json_payload, "path")
-                .or_else(|| extract_json_str(json_payload, "file"))
-                .unwrap_or_default();
+            let raw_path = extract_json_str_cow(json_payload, "path")
+                .or_else(|| extract_json_str_cow(json_payload, "file"))
+                .unwrap_or(Cow::Borrowed(""));
             let trimmed = raw_path.trim();
             if trimmed.starts_with("/ram/") || trimmed.starts_with("ram/") {
                 return match cranscript::ram_read(trimmed) {
-                    Some(body) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool read_file({}) -> {} B]", trimmed, body.len()),
-                        body,
-                    ),
-                    None => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool read_file({}) -> not found]", trimmed),
-                        format!("error: '{}' not found in /ram", trimmed),
-                    ),
+                    Some(body) => {
+                        let mut display = String::new();
+                        write_tool_arg_u64_suffix_into(
+                            &mut display,
+                            "read_file",
+                            trimmed,
+                            body.len() as u64,
+                            " B",
+                        );
+                        ToolOutcome::plain(resolved, display, body)
+                    }
+                    None => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_ram_not_found_outcome_into(&mut display, &mut body, "read_file", trimmed, "");
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 };
             }
             if trimmed.starts_with("/exfat")
@@ -2366,16 +2470,23 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     crate::exfat::read_text_file(trimmed, start_line, max_lines, 4096)
                 };
                 return match res {
-                    Ok(text) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool read_file({trimmed}, L{start_line}) -> {} {label} lines]", text.lines().count()),
-                        text,
-                    ),
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool read_file({trimmed}) -> error: {e}]"),
-                        format!("error: {e}"),
-                    ),
+                    Ok(text) => {
+                        let mut display = String::new();
+                        write_read_file_lines_display_into(
+                            &mut display,
+                            trimmed,
+                            start_line,
+                            text.lines().count(),
+                            Some(label),
+                        );
+                        ToolOutcome::plain(resolved, display, text)
+                    }
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_arg_bracket_err_into(&mut display, &mut body, "read_file", trimmed, e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 };
             }
             if trimmed.starts_with("/ntfs") || trimmed.starts_with("ntfs") {
@@ -2384,58 +2495,69 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 return match ntfs::read_text_file(trimmed, start_line, max_lines, 2400) {
                     Ok(text) => {
                         let lines = text.lines().count();
-                        ToolOutcome::plain(
-                            resolved,
-                            format!("[tool read_file({}, L{}) -> {} NTFS lines]", trimmed, start_line, lines),
-                            text,
-                        )
+                        let mut display = String::new();
+                        write_read_file_lines_display_into(
+                            &mut display,
+                            trimmed,
+                            start_line,
+                            lines,
+                            Some("NTFS"),
+                        );
+                        ToolOutcome::plain(resolved, display, text)
                     }
-                    Err(e) => ToolOutcome::plain(
-                        resolved,
-                        format!("[tool read_file({}) -> error: {}]", trimmed, e),
-                        format!("error: {}", e),
-                    ),
+                    Err(e) => {
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_tool_arg_bracket_err_into(&mut display, &mut body, "read_file", trimmed, e);
+                        ToolOutcome::plain(resolved, display, body)
+                    }
                 };
             }
-            let norm = if trimmed.starts_with('/') || trimmed.starts_with("vol") {
-                String::from(trimmed)
+            let mut norm_buf = String::new();
+            let norm: &str = if trimmed.starts_with('/') || trimmed.starts_with("vol") {
+                trimmed
             } else {
-                format!("/{}", trimmed)
+                write_slash_prefixed_into(&mut norm_buf, trimmed);
+                &norm_buf
             };
             let start_line = extract_json_usize(json_payload, "start_line").unwrap_or(1);
             let max_lines = extract_json_usize(json_payload, "max_lines").unwrap_or(60);
-            match ext4::read_text_file(&norm, start_line, max_lines, 2400) {
+            match ext4::read_text_file(norm, start_line, max_lines, 2400) {
                 Ok(text) => {
                     let lines = text.lines().count();
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool read_file({}, L{}) -> {} lines]", norm, start_line, lines),
-                        text,
-                    )
+                    let mut display = String::new();
+                    write_read_file_lines_display_into(&mut display, norm, start_line, lines, None);
+                    ToolOutcome::plain(resolved, display, text)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool read_file({}) -> error: {}]", norm, e),
-                    format!("error: {}", e),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_bracket_err_into(&mut display, &mut body, "read_file", norm, e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "write_file" => exec_write_file_tool(json_payload),
         "run_script" => {
-            let arg = extract_json_str(json_payload, "arg");
-            let code = if let Some(c) = extract_json_str(json_payload, "code")
-                && !c.trim().is_empty()
+            let arg = extract_json_str_cow(json_payload, "arg");
+            let code = if let Some(c) = extract_json_str_cow(json_payload, "code")
+                .filter(|c| !c.trim().is_empty())
             {
                 c
-            } else if let Some(p) = extract_json_str(json_payload, "path") {
+            } else if let Some(p) = extract_json_str_cow(json_payload, "path") {
                 match cranscript::ram_read(&p) {
-                    Some(c) => c,
+                    Some(c) => Cow::Owned(c),
                     None => {
-                        return ToolOutcome::plain(
-                            resolved,
-                            format!("[tool run_script({}) -> not found]", p),
-                            format!("error: script '{}' not found in /ram", p),
+                        let mut display = String::new();
+                        let mut body = String::new();
+                        write_ram_not_found_outcome_into(
+                            &mut display,
+                            &mut body,
+                            "run_script",
+                            &p,
+                            "script ",
                         );
+                        return ToolOutcome::plain(resolved, display, body);
                     }
                 }
             } else if arg.as_deref().map(str::trim) == Some("hw_docs") {
@@ -2454,9 +2576,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             format_script_result("run_script", cranscript::run_script(&code, arg.as_deref()))
         }
         "exec_sandbox" => {
-            let code = extract_json_str(json_payload, "code")
-                .or_else(|| extract_json_str(json_payload, "asm"))
-                .unwrap_or_default();
+            let code = extract_json_str_cow(json_payload, "code")
+                .or_else(|| extract_json_str_cow(json_payload, "asm"))
+                .unwrap_or(Cow::Borrowed(""));
             let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
             let a1 = extract_json_u64(json_payload, "a1").unwrap_or(0);
             let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
@@ -2465,125 +2587,106 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 extract_json_u64(json_payload, "timeout_ms").unwrap_or(sandbox::DEFAULT_TIMEOUT_MS);
             let res = sandbox::exec_x86_ring3(&code, a0, a1, a2, a3, timeout_ms);
             let json = sandbox::format_result_json(&res);
+            let mut display = String::new();
             match res {
-                Ok(r) => ToolOutcome::plain(
-                    resolved,
-                    format!(
-                        "[tool exec_sandbox(Ring-3) -> RAX={} ({:#x}) in {}ns ({}B)]",
-                        r.rax, r.rax, r.elapsed_ns, r.code_bytes
-                    ),
-                    json,
+                Ok(r) => write_exec_sandbox_ok_display_into(&mut display, r.rax, r.elapsed_ns, r.code_bytes),
+                Err(sandbox::SandboxError::Fault(f)) => write_exec_sandbox_trap_display_into(
+                    &mut display,
+                    f.fault.vector_name(),
+                    f.code_offset,
+                    f.fault.cr2,
                 ),
-                Err(sandbox::SandboxError::Fault(f)) => ToolOutcome::plain(
-                    resolved,
-                    format!(
-                        "[tool exec_sandbox(Ring-3) -> TRAPPED {} offset={:?} CR2={:#x}]",
-                        f.fault.vector_name(),
-                        f.code_offset,
-                        f.fault.cr2
-                    ),
-                    json,
-                ),
-                Err(sandbox::SandboxError::Assemble(e)) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool exec_sandbox -> asm error: {}]", e),
-                    json,
-                ),
-                Err(sandbox::SandboxError::NotReady(e)) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool exec_sandbox -> {}]", e),
-                    json,
-                ),
+                Err(sandbox::SandboxError::Assemble(e)) => {
+                    write_tool_display_into(&mut display, "exec_sandbox", "asm error: ");
+                    display.pop();
+                    display.push_str(&e);
+                    display.push(']');
+                }
+                Err(sandbox::SandboxError::NotReady(e)) => {
+                    write_tool_display_into(&mut display, "exec_sandbox", e);
+                }
             }
+            ToolOutcome::plain(resolved, display, json)
         }
         "exec_x86" => {
-            let code = extract_json_str(json_payload, "code")
-                .or_else(|| extract_json_str(json_payload, "asm"))
-                .unwrap_or_default();
+            let code = extract_json_str_cow(json_payload, "code")
+                .or_else(|| extract_json_str_cow(json_payload, "asm"))
+                .unwrap_or(Cow::Borrowed(""));
             let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
             let a1 = extract_json_u64(json_payload, "a1").unwrap_or(0);
             let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
             let a3 = extract_json_u64(json_payload, "a3").unwrap_or(0);
             match ring0::exec_x86(&code, a0, a1, a2, a3) {
-                Ok((rax, ns, len)) => ToolOutcome::plain(
-                    resolved,
-                    format!(
-                        "[tool exec_x86 -> RAX={} ({:#x}) in {}ns ({}B)]",
-                        rax, rax, ns, len
-                    ),
-                    format!(
-                        "ok: rax={} ({:#018x}); elapsed_ns={}; code_bytes={}",
-                        rax, rax, ns, len
-                    ),
-                ),
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool exec_x86 -> {}]", e),
-                    format!("error: {}", e),
-                ),
+                Ok((rax, ns, len)) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_exec_x86_ok_outcome_into(&mut display, &mut body, rax, ns, len);
+                    ToolOutcome::plain(resolved, display, body)
+                }
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_display_into(&mut display, "exec_x86", &e);
+                    write_error_prefixed_into(&mut body, &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "register_tool" => {
-            let name = extract_json_str(json_payload, "name").unwrap_or_default();
-            let remove = extract_json_str(json_payload, "remove")
+            let name = extract_json_str_cow(json_payload, "name").unwrap_or(Cow::Borrowed(""));
+            let remove = extract_json_str_cow(json_payload, "remove")
                 .map(|s| s.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             if remove {
+                let mut display = String::new();
+                let mut body = String::new();
                 if cranscript::remove_custom_tool(&name) {
-                    let persist_note = match crate::persist::save_ram_state() {
-                        Ok(s) => format!("saved to /esp/CRANOS.DAT ({} B)", s.bytes),
-                        Err(e) => format!("session only: {e}"),
-                    };
-                    return ToolOutcome::plain(
-                        resolved,
-                        format!("[tool register_tool('{}') -> removed]", name),
-                        format!(
-                            "removed custom tool '{}' ({}; total custom tools={})",
-                            name,
-                            persist_note,
-                            cranscript::custom_tools().len()
-                        ),
+                    let persist_res = crate::persist::save_ram_state();
+                    write_register_tool_outcome_into(
+                        &mut display,
+                        &mut body,
+                        &name,
+                        true,
+                        persist_res.as_ref().map(|s| s.bytes),
+                        cranscript::custom_tools().len(),
                     );
+                } else {
+                    write_register_tool_not_found_into(&mut display, &mut body, &name);
                 }
-                return ToolOutcome::plain(
-                    resolved,
-                    format!("[tool register_tool('{}') -> not found]", name),
-                    format!("error: custom tool '{}' not found", name),
-                );
+                return ToolOutcome::plain(resolved, display, body);
             }
-            let desc = extract_json_str(json_payload, "description").unwrap_or_default();
-            let script = extract_json_str(json_payload, "script")
-                .or_else(|| extract_json_str(json_payload, "code"))
-                .unwrap_or_default();
+            let desc = extract_json_str_cow(json_payload, "description").unwrap_or(Cow::Borrowed(""));
+            let script = extract_json_str_cow(json_payload, "script")
+                .or_else(|| extract_json_str_cow(json_payload, "code"))
+                .unwrap_or(Cow::Borrowed(""));
             match cranscript::register_custom_tool(&name, &desc, &script) {
                 Ok(()) => {
-                    let persist_note = match crate::persist::save_ram_state() {
-                        Ok(s) => format!("saved to /esp/CRANOS.DAT ({} B)", s.bytes),
-                        Err(e) => format!("session only: {e}"),
-                    };
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool register_tool('{}') -> active]", name),
-                        format!(
-                            "registered custom CranScript tool '{}' (active immediately; {}; total custom tools={})",
-                            name,
-                            persist_note,
-                            cranscript::custom_tools().len()
-                        ),
-                    )
+                    let persist_res = crate::persist::save_ram_state();
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_register_tool_outcome_into(
+                        &mut display,
+                        &mut body,
+                        &name,
+                        false,
+                        persist_res.as_ref().map(|s| s.bytes),
+                        cranscript::custom_tools().len(),
+                    );
+                    ToolOutcome::plain(resolved, display, body)
                 }
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool register_tool -> error: {}]", e),
-                    format!("error: {}", e),
-                ),
+                Err(e) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_bracket_err_into(&mut display, &mut body, "register_tool", &e);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "os_tune" => {
             const RESULT_PREFIX: &str = "applied live OS changes: ";
             let mut out = ToolOutcome::plain(resolved, String::new(), String::from(RESULT_PREFIX));
             let base_len = RESULT_PREFIX.len();
-            if let Some(m) = extract_json_str(json_payload, "power_mode") {
+            if let Some(m) = extract_json_str_cow(json_payload, "power_mode") {
                 if let Some(prof) = PowerProfile::from_str_name(&m) {
                     power::set_profile(prof);
                     out.power_changed = true;
@@ -2622,7 +2725,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 out.result_text.push_str("decode_cores=");
                 push_u64_dec(&mut out.result_text, clamped as u64);
             }
-            if let Some(l) = extract_json_str(json_payload, "loopcd")
+            if let Some(l) = extract_json_str_cow(json_payload, "loopcd")
                 && ctx.is_looped
             {
                 let parsed = if l.eq_ignore_ascii_case("off") {
@@ -2641,7 +2744,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out.result_text.push_str(m.label());
                 }
             }
-            if let Some(col) = extract_json_str(json_payload, "accent_color")
+            if let Some(col) = extract_json_str_cow(json_payload, "accent_color")
                 && let Some(rgb) = parse_accent_color(&col)
             {
                 out.accent_rgb_changed = Some(rgb);
@@ -2672,7 +2775,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             out
         }
         "open_demo" => {
-            let tab = extract_json_str(json_payload, "tab").filter(|s| !s.is_empty());
+            let tab = extract_json_str_cow(json_payload, "tab").filter(|s| !s.is_empty());
             let want_gpu = extract_json_bool(json_payload, "gpu").unwrap_or(true);
             #[cfg(feature = "desktop-demo")]
             {
@@ -2687,15 +2790,16 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 } else {
                     " (CPU PixelsRenderer)"
                 };
-                let mut out = ToolOutcome::plain(
-                    resolved,
-                    format!("[tool open_demo({}) -> queued{}]", label, note),
-                    format!(
-                        "Queued fullscreen Cranpose desktop-demo tab '{}'{} (press Esc or Shift+F10 to return).",
-                        label, note
-                    ),
+                let mut display = String::new();
+                let mut body = String::new();
+                cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::write_open_demo_outcome_into(
+                    &mut display,
+                    &mut body,
+                    label,
+                    note,
                 );
-                out.open_demo = Some((tab, use_gpu));
+                let mut out = ToolOutcome::plain(resolved, display, body);
+                out.open_demo = Some((tab.map(Cow::into_owned), use_gpu));
                 out
             }
             #[cfg(not(feature = "desktop-demo"))]
@@ -2719,38 +2823,37 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let offset = extract_json_usize(json_payload, "offset").unwrap_or(0);
             let limit = extract_json_usize(json_payload, "limit").unwrap_or(1_200);
             match completion_hub().results().read_slice(id, offset, limit) {
-                Ok(slice) => ToolOutcome::plain(
-                    resolved,
-                    format!(
-                        "[tool tool_result(#{}, {}..{}/{})]",
-                        slice.id,
-                        slice.offset,
-                        slice.offset + slice.returned_chars,
-                        slice.total_chars
-                    ),
-                    format!(
-                        "id={} tool={} offset={} returned={} total={} original={} truncated={} has_more={}\n{}",
-                        slice.id,
-                        slice.tool_name,
-                        slice.offset,
-                        slice.returned_chars,
-                        slice.total_chars,
-                        slice.original_chars,
-                        slice.truncated,
-                        slice.has_more,
-                        slice.text
-                    ),
-                ),
-                Err(err) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool tool_result(#{id}) -> {err}]"),
-                    format!("error: {err}"),
-                ),
+                Ok(slice) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_result_outcome_into(
+                        &mut display,
+                        &mut body,
+                        &ToolResultSliceView {
+                            id: slice.id,
+                            tool_name: &slice.tool_name,
+                            offset: slice.offset,
+                            returned_chars: slice.returned_chars,
+                            total_chars: slice.total_chars,
+                            original_chars: slice.original_chars,
+                            truncated: slice.truncated,
+                            has_more: slice.has_more,
+                            text: &slice.text,
+                        },
+                    );
+                    ToolOutcome::plain(resolved, display, body)
+                }
+                Err(err) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_result_err_into(&mut display, &mut body, id, &err);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         "run_linux_vm" => {
-            let preset = extract_json_str(json_payload, "preset")
-                .unwrap_or_else(|| String::from("wayland"));
+            let preset = extract_json_str_cow(json_payload, "preset")
+                .unwrap_or(Cow::Borrowed("wayland"));
             let gpu_pt = extract_json_bool(json_payload, "gpu_passthrough").unwrap_or(false);
             if gpu_pt && crate::nvgpu_llm::is_active() {
                 return ToolOutcome::plain(
@@ -2761,7 +2864,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     ),
                 );
             }
-            let (def_initrd, def_blk, def_mem, def_exits, def_cmd) = match preset.as_str() {
+            let (def_initrd, def_blk, def_mem, def_exits, def_cmd) = match preset.as_ref() {
                 "builder" => (
                     Some("/EFI/cranos/CRANOSBL.CPO"),
                     Some("vol0:/cranos/slotb_builder.img"),
@@ -2778,13 +2881,13 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     Some("console=ttyS0 quiet panic=-1"),
                 ),
             };
-            let kernel = extract_json_str(json_payload, "kernel")
-                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
-            let initrd = extract_json_str(json_payload, "initrd")
-                .or_else(|| def_initrd.map(String::from));
-            let blk = extract_json_str(json_payload, "blk").or_else(|| def_blk.map(String::from));
-            let cmdline = extract_json_str(json_payload, "cmdline")
-                .or_else(|| def_cmd.map(String::from));
+            let kernel = extract_json_str_cow(json_payload, "kernel")
+                .unwrap_or(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_KERNEL));
+            let initrd = extract_json_str_cow(json_payload, "initrd")
+                .or(def_initrd.map(Cow::Borrowed));
+            let blk = extract_json_str_cow(json_payload, "blk").or(def_blk.map(Cow::Borrowed));
+            let cmdline = extract_json_str_cow(json_payload, "cmdline")
+                .or(def_cmd.map(Cow::Borrowed));
             let mem_mib = extract_json_usize(json_payload, "mem_mib")
                 .unwrap_or(def_mem)
                 .clamp(64, 2048);
@@ -2802,30 +2905,28 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             ) {
                 Ok(mut json_res) => {
                     truncate_chars_in_place(&mut json_res, 1800);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool run_linux_vm({}) -> ok]", preset),
-                        json_res,
-                    )
+                    let mut display = String::new();
+                    write_tool_arg_display_into(&mut display, "run_linux_vm", &preset, "ok");
+                    ToolOutcome::plain(resolved, display, json_res)
                 }
-                Err(err) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool run_linux_vm({}) -> error]", preset),
-                    format!("error: {}", err),
-                ),
+                Err(err) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_tool_arg_status_err_into(&mut display, &mut body, "run_linux_vm", &preset, &err);
+                    ToolOutcome::plain(resolved, display, body)
+                }
             }
         }
         other => {
             if let Some(ct) = cranscript::find_custom_tool(other) {
-                let arg = extract_json_str(json_payload, "arg")
-                    .unwrap_or_else(|| String::from(json_payload));
+                let arg = extract_json_str_cow(json_payload, "arg")
+                    .unwrap_or(Cow::Borrowed(json_payload));
                 return format_script_result(&ct.name, cranscript::run_script(&ct.script, Some(&arg)));
             }
-            ToolOutcome::plain(
-                resolved.clone(),
-                format!("[tool {} -> unknown tool]", resolved),
-                format!("error: unknown tool '{}'", resolved),
-            )
+            let mut display = String::new();
+            let mut body = String::new();
+            write_unknown_tool_outcome_into(&mut display, &mut body, &resolved);
+            ToolOutcome::plain(resolved, display, body)
         }
     }
 }
@@ -2833,27 +2934,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
 
 fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
     let resolved = String::from("write_file");
-    let parsed: Result<(String, String, bool), &'static str> =
-        match serde_json::from_str::<serde_json::Value>(json_payload) {
-            Ok(serde_json::Value::Object(mut map)) => (|| {
-                let path = match map.remove("path").or_else(|| map.remove("file")) {
-                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
-                    _ => return Err("missing or non-string 'path'"),
-                };
-                let content = match map.remove("content") {
-                    Some(serde_json::Value::String(s)) => s,
-                    _ => return Err("missing or non-string 'content'"),
-                };
-                let append = match map.get("append") {
-                    None => false,
-                    Some(v) => v.as_bool().ok_or("'append' must be a boolean")?,
-                };
-                Ok((path, content, append))
-            })(),
-            Ok(_) => Err("write_file payload must be a JSON object"),
-            Err(_) => Err("invalid write_file JSON"),
-        };
-    let (path, content, append) = match parsed {
+    let mut path = String::new();
+    let mut content = String::new();
+    let append = match parse_write_file_payload_into(json_payload, &mut path, &mut content) {
         Ok(v) => v,
         Err(e) => {
             let mut body = String::new();
@@ -2869,33 +2952,36 @@ fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
         cranscript::ram_write(&path, &content)
     };
     match op {
-        Ok(n) => ToolOutcome::plain(
-            resolved,
-            format!("[tool write_file({}) -> {} B {}]", path, n, if append { "total" } else { "written" }),
-            format!("wrote {} bytes to /ram workspace ('{}')", n, path),
-        ),
-        Err(e) => ToolOutcome::plain(
-            resolved,
-            format!("[tool write_file({}) -> error: {}]", path, e),
-            format!("error: {}", e),
-        ),
+        Ok(n) => {
+            let mut display = String::new();
+            let mut body = String::new();
+            write_write_file_ok_outcome_into(&mut display, &mut body, &path, n, append);
+            ToolOutcome::plain(resolved, display, body)
+        }
+        Err(e) => {
+            let mut display = String::new();
+            let mut body = String::new();
+            write_tool_arg_bracket_err_into(&mut display, &mut body, "write_file", &path, e);
+            ToolOutcome::plain(resolved, display, body)
+        }
     }
 }
 
 fn exec_dev_tool(json_payload: &str) -> ToolOutcome {
     let resolved = String::from("dev");
-    let op = extract_json_str(json_payload, "op").unwrap_or_else(|| String::from("unknown"));
+    let op = extract_json_str_cow(json_payload, "op").unwrap_or(Cow::Borrowed("unknown"));
     match crate::dev_loop::exec_op_json(cranos_runtime::dev_loop::DevCaller::Llm, json_payload) {
-        Ok(body) => ToolOutcome::plain(
-            resolved,
-            format!("[tool dev({op}) -> ok]"),
-            body,
-        ),
-        Err((code, err)) => ToolOutcome::plain(
-            resolved,
-            format!("[tool dev({op}) -> error {code}: {err}]"),
-            format!("{{\"ok\":false,\"status\":{code},\"error\":\"{}\"}}", json_escape(&err)),
-        ),
+        Ok(body) => {
+            let mut display = String::new();
+            write_tool_arg_display_into(&mut display, "dev", &op, "ok");
+            ToolOutcome::plain(resolved, display, body)
+        }
+        Err((code, err)) => {
+            let mut display = String::new();
+            let mut body = String::new();
+            write_dev_exec_err_outcome_into(&mut display, &mut body, &op, code, &err);
+            ToolOutcome::plain(resolved, display, body)
+        }
     }
 }
 
@@ -2904,45 +2990,39 @@ fn exec_driver_tool(
     caller: cranos_runtime::dev_loop::DevCaller,
 ) -> ToolOutcome {
     let resolved = String::from("driver");
-    let (action, top_id, top_name) = match serde_json::from_str::<serde_json::Value>(json_payload) {
-        Ok(serde_json::Value::Object(map)) => {
-            let action = match map.get("action") {
-                None => String::from("status"),
-                Some(v) => match v.as_str() {
-                    Some(s) => String::from(s),
-                    None => {
-                        return ToolOutcome::plain(
-                            resolved,
-                            String::from("[tool driver -> error]"),
-                            String::from("error: 'action' must be a string"),
-                        );
-                    }
-                },
-            };
-            let id = map
-                .get("id")
-                .or_else(|| map.get("req_id"))
-                .and_then(|v| v.as_u64());
-            let name = map.get("name").and_then(|v| v.as_str()).map(String::from);
-            (action, id, name)
-        }
-        _ => {
-            return ToolOutcome::plain(
-                resolved,
-                String::from("[tool driver -> error]"),
-                String::from("error: invalid driver JSON object"),
-            );
+    let mut action = String::new();
+    let mut top_name_buf = String::new();
+    let (has_name, top_id) = match parse_driver_top_fields_into(json_payload, &mut action, &mut top_name_buf) {
+        Ok(v) => v,
+        Err(err) => {
+            let mut body = String::new();
+            write_error_prefixed_into(&mut body, err);
+            return ToolOutcome::plain(resolved, String::from("[tool driver -> error]"), body);
         }
     };
-    let action_norm = action.trim().to_ascii_lowercase();
+    let top_name = if has_name {
+        Some(top_name_buf.as_str())
+    } else {
+        None
+    };
+    let mut norm_buf = [0u8; 32];
+    let trimmed_action = action.trim();
+    let action_norm: &str = if trimmed_action.len() <= norm_buf.len() {
+        for (dst, &b) in norm_buf[..trimmed_action.len()].iter_mut().zip(trimmed_action.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        core::str::from_utf8(&norm_buf[..trimmed_action.len()]).unwrap_or("")
+    } else {
+        ""
+    };
     let policy_res = if matches!(caller, cranos_runtime::dev_loop::DevCaller::Llm) {
-        crate::dev_loop::authorize_llm_driver_action(&action_norm, top_name.as_deref())
+        crate::dev_loop::authorize_llm_driver_action(action_norm, top_name)
     } else {
         Ok(())
     };
     let res: Result<String, String> = match policy_res {
         Err(err) => Err(err),
-        Ok(()) => match action_norm.as_str() {
+        Ok(()) => match action_norm {
             "status" | "inspect" => Ok(crate::driver_host::status_json()),
             "receipts" => Ok(crate::driver_host::receipts_json()),
             "job_status" => Ok(crate::driver_host::job_status_json(top_id.unwrap_or(0))),
@@ -2955,7 +3035,7 @@ fn exec_driver_tool(
             "service_start" => crate::driver_service::start_json(json_payload),
             "service_stop" => crate::driver_service::stop_json(json_payload),
             "service_call" => crate::driver_service::call_json(json_payload),
-            "service_reply" => match top_name.as_deref() {
+            "service_reply" => match top_name {
                 Some(name) => Ok(crate::driver_service::reply_json(name, top_id.unwrap_or(0))),
                 None => Err(String::from("'name' string required")),
             },
@@ -2966,12 +3046,17 @@ fn exec_driver_tool(
         },
     };
     match res {
-        Ok(out) => ToolOutcome::plain(resolved, format!("[tool driver({action}) -> ok]"), out),
-        Err(e) => ToolOutcome::plain(
-            resolved,
-            format!("[tool driver({action}) -> error]"),
-            format!("error: {e}"),
-        ),
+        Ok(out) => {
+            let mut display = String::new();
+            write_tool_arg_display_into(&mut display, "driver", &action, "ok");
+            ToolOutcome::plain(resolved, display, out)
+        }
+        Err(e) => {
+            let mut display = String::new();
+            let mut body = String::new();
+            write_tool_arg_status_err_into(&mut display, &mut body, "driver", &action, &e);
+            ToolOutcome::plain(resolved, display, body)
+        }
     }
 }
 
@@ -2996,7 +3081,11 @@ pub(crate) fn terminal_command(
     match name {
         "toolchain" => return Some(match crate::toolchain::terminal(args) {
             Ok(body) => (2, body),
-            Err(e) => (3, format!("error: {e}")),
+            Err(e) => {
+                let mut msg = String::new();
+                write_error_prefixed_into(&mut msg, &e);
+                (3, msg)
+            }
         }),
         "write_file" => {
             let Ok(inv) = try_begin_invocation() else {
@@ -3017,23 +3106,20 @@ pub(crate) fn terminal_command(
         "rust_app" | "vm_exec" => {}
         _ => return None,
     }
-    let Ok(body @ serde_json::Value::Object(_)) = serde_json::from_str(args) else {
-        return Some((3, "expected a JSON object with an action".into()));
-    };
-    let Some(action) = body.get("action").and_then(|a| a.as_str()) else {
-        return Some((3, "missing action".into()));
-    };
-    if pending.is_some() && matches!(action, "run" | "build" | "append") {
+    let mut action = String::new();
+    if let Err(err) = validate_json_object_action_into(args, &mut action) {
+        return Some((3, String::from(err)));
+    }
+    if pending.is_some() && matches!(action.as_str(), "run" | "build" | "append") {
         return Some((3, "terminal build pending".into()));
     }
     let Ok(inv) = try_begin_invocation() else {
         return Some((3, "tool queue full".into()));
     };
-    let payload = body.to_string();
     let mut outcome = if name == "rust_app" {
-        rust_app(&payload)
+        rust_app(args)
     } else {
-        submit_build(&payload)
+        submit_build(args)
     };
     if let Some(mut receipt) = outcome.wait_for_build.take() {
         receipt.attach_invocation(inv);
@@ -3045,24 +3131,28 @@ pub(crate) fn terminal_command(
 }
 
 fn rust_app(json: &str) -> ToolOutcome {
-    let action = extract_json_str(json, "action").unwrap_or_default();
-    let name = extract_json_str(json, "name").unwrap_or_default();
+    let action = extract_json_str_cow(json, "action").unwrap_or(Cow::Borrowed(""));
+    let name = extract_json_str_cow(json, "name").unwrap_or(Cow::Borrowed(""));
     let finish = |result: Result<String, String>| match result {
         Ok(report) => ToolOutcome::plain("rust_app".into(), "[rust_app ok]".into(), report),
-        Err(msg) => ToolOutcome::plain("rust_app".into(), "[rust_app error]".into(), format!("error: {msg}")),
+        Err(msg) => {
+            let mut body = String::new();
+            write_error_prefixed_into(&mut body, &msg);
+            ToolOutcome::plain("rust_app".into(), "[rust_app error]".into(), body)
+        }
     };
-    if !matches!(action.as_str(), "build" | "append") {
-        let button = extract_json_str(json, "button").unwrap_or_default();
-        let input=extract_json_str(json,"input");
-        return finish(crate::interactive::action_with_input(&action, &name, &button,input.as_deref()));
+    if !matches!(action.as_ref(), "build" | "append") {
+        let button = extract_json_str_cow(json, "button").unwrap_or(Cow::Borrowed(""));
+        let input = extract_json_str_cow(json, "input");
+        return finish(crate::interactive::action_with_input(&action, &name, &button, input.as_deref()));
     }
     let backend = match parse_build_backend(json) {
         Ok(backend) => backend,
         Err(msg) => return finish(Err(msg)),
     };
-    let source = extract_json_str(json, "source").unwrap_or_default();
-    let counter = extract_json_str(json, "counter");
-    let candidate = match crate::interactive::prepare(&name, action == "append", &source, counter.as_deref()) {
+    let source = extract_json_str_cow(json, "source").unwrap_or(Cow::Borrowed(""));
+    let counter = extract_json_str_cow(json, "counter");
+    let candidate = match crate::interactive::prepare(&name, action.as_ref() == "append", &source, counter.as_deref()) {
         Ok(candidate) => candidate,
         Err(e) => return finish(Err(e)),
     };
@@ -3072,7 +3162,11 @@ fn rust_app(json: &str) -> ToolOutcome {
         let id = crate::build_service::begin_build();
         (id, async move {
             match crate::interactive::install(id, backend, candidate).await {
-                Ok(report) => (format!("[rust_app {id} opened]"), report),
+                Ok(report) => {
+                    let mut tag = String::new();
+                    write_rust_app_tag_into(&mut tag, id, "opened");
+                    (tag, report)
+                }
                 Err(mut e) => {
                     truncate_chars_in_place(&mut e, 1200);
                     crate::kprintln!("[rust_app] rejected build={id} {e}");
@@ -3081,7 +3175,9 @@ fn rust_app(json: &str) -> ToolOutcome {
                     push_u64_dec(&mut body, id);
                     body.push(' ');
                     body.push_str(&e);
-                    (format!("[rust_app {id} rejected]"), body)
+                    let mut tag = String::new();
+                    write_rust_app_tag_into(&mut tag, id, "rejected");
+                    (tag, body)
                 }
             }
         })
@@ -3090,7 +3186,9 @@ fn rust_app(json: &str) -> ToolOutcome {
         Err(e) => return finish(Err(e.into())),
     };
     crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", backend.as_str(), receipt.id);
-    let mut out = ToolOutcome::plain("rust_app".into(), format!("[rust_app {} compiling]", receipt.id), String::new());
+    let mut display = String::new();
+    write_rust_app_tag_into(&mut display, receipt.id, "compiling");
+    let mut out = ToolOutcome::plain("rust_app".into(), display, String::new());
     out.wait_for_build = Some(BuildReceipt {
         tool: "rust_app",
         inner: receipt,
@@ -3198,10 +3296,9 @@ fn start_with_shared_home(
     profile_id: Option<String>,
 ) -> Result<String, String> {
     if matches!(handoff, Some(OpenHandoff::CopiedFile(..))) {
-        return Err(format!(
-            "'{}' shares its container with other applications. It cannot open a copy of a file.",
-            target.label
-        ));
+        let mut msg = String::new();
+        write_shared_home_copied_err_into(&mut msg, &target.label);
+        return Err(msg);
     }
     let mut jobs = guests();
     if let Some((host, running)) = crate::zygote_bridge::find_home_host(&target) {
@@ -3211,7 +3308,9 @@ fn start_with_shared_home(
         if running && handoff.is_none() {
             let launches = crate::zygote_bridge::launches_of(host, target.program());
             let _ = crate::live_window::show_program(host, &launches);
-            return Ok(format!("focused surface_id={}", host.surface));
+            let mut msg = String::new();
+            write_focused_surface_into(&mut msg, host.surface);
+            return Ok(msg);
         }
         let open_file = add_to_running(host, handoff.as_ref()).map_err(|reason| {
             if reason.contains("no active VFS lease") {
@@ -3229,7 +3328,9 @@ fn start_with_shared_home(
         // A program that runs already can open the file in a window behind another program.
         let launches = crate::zygote_bridge::launches_of(host, target.program());
         let _ = crate::live_window::show_program(host, &launches);
-        return Ok(format!("app_id={app_id} surface_id={}", host.surface));
+        let mut msg = String::new();
+        write_app_surface_into(&mut msg, u64::from(app_id), host.surface);
+        return Ok(msg);
     }
 
     let host = target.group_host().ok_or("The container is not shared.")?;
@@ -3259,7 +3360,7 @@ fn start_with_shared_home(
     )?;
     slot.start(|| {
         (id, async move {
-            let mut programs = alloc::vec![(target.label.clone(), Some(target.clone()))];
+            let mut programs: Option<Vec<(String, Option<cranos_runtime::linux_app::Entry>)>> = None;
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
                 if has_group_home(&target).await {
@@ -3270,10 +3371,12 @@ fn start_with_shared_home(
                     let catalog = crate::live_window::catalog();
                     if crate::live_window::has_shown(binding, None) {
                         // A program that ended before the guest has its own panel.
-                        programs = crate::zygote_bridge::programs_of(&catalog, binding)
-                            .into_iter()
-                            .map(|(_, name, app)| (name, app.and_then(|app| catalog.get(app).cloned())))
-                            .collect();
+                        programs = Some(
+                            crate::zygote_bridge::programs_of(&catalog, binding)
+                                .into_iter()
+                                .map(|(_, name, app)| (name, app.and_then(|app| catalog.get(app).cloned())))
+                                .collect(),
+                        );
                     }
                     drop(group);
                     return result;
@@ -3288,11 +3391,17 @@ fn start_with_shared_home(
             .await;
             if let Err(reason) = result {
                 crate::ended_programs::log_error(binding, &target.label, &reason);
+                let programs = programs.unwrap_or_else(|| {
+                    let label = target.label.clone();
+                    alloc::vec![(label, Some(target))]
+                });
                 lease.ended(programs, &reason);
             }
         })
     })?;
-    Ok(format!("session={id} queued app_id={app_id} surface_id={}", binding.surface))
+    let mut msg = String::new();
+    write_session_queued_into(&mut msg, id, Some(u64::from(app_id)), binding.surface);
+    Ok(msg)
 }
 
 /// Returns the name in a running guest for the file or the link that a program opens.
@@ -3323,8 +3432,11 @@ fn start_entry(
         crate::prepare::note_opened(&target);
     }
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, None, handoff, profile_id)
-            .unwrap_or_else(|reason| format!("error: {reason}"));
+        return start_with_shared_home(target, None, handoff, profile_id).unwrap_or_else(|reason| {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, &reason);
+            msg
+        });
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
@@ -3341,15 +3453,18 @@ fn start_entry(
         )
     {
         let _ = crate::live_window::focus_surface(binding.surface);
-        return format!(
-            "zygote_group={group} app_id={app_id} surface_id={}",
-            binding.surface
-        );
+        let mut msg = String::new();
+        write_zygote_queued_into(&mut msg, group, u64::from(app_id), binding.surface);
+        return msg;
     }
     let mut jobs = guests();
     let slot = match free_slot(&mut jobs) {
         Ok(slot) => slot,
-        Err(reason) => return format!("error: {reason}"),
+        Err(reason) => {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, reason);
+            return msg;
+        }
     };
     let id = cranos_runtime::lifecycle::allocate_id();
     let lease = match profile_id {
@@ -3364,7 +3479,11 @@ fn start_entry(
     };
     let mut lease = match lease {
         Ok(lease) => lease,
-        Err(reason) => return format!("error: {reason}"),
+        Err(reason) => {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, &reason);
+            return msg;
+        }
     };
     let surface = lease.0.surface;
     if let Some(ref b) = builder {
@@ -3384,7 +3503,8 @@ fn start_entry(
                 if builder.is_some() {
                     lease.failed(&cranos_runtime::user_message::app_launch_failure(&target.label, &reason));
                 } else {
-                    lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+                    let label = target.label.clone();
+                    lease.ended(alloc::vec![(label, Some(target))], &reason);
                 }
             }
             if let Some(ref mut b) = builder {
@@ -3393,8 +3513,16 @@ fn start_entry(
         })
     });
     match result {
-        Ok(_) => format!("session={id} queued surface_id={surface}"),
-        Err(reason) => format!("error: {reason}"),
+        Ok(_) => {
+            let mut msg = String::new();
+            write_session_queued_into(&mut msg, id, None, surface);
+            msg
+        }
+        Err(reason) => {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, reason);
+            msg
+        }
     }
 }
 
@@ -3404,7 +3532,11 @@ pub fn warm_base_container(_image: &str) -> Result<String, String> {
         return Err(String::from("Linux checkpoints require SVM, two guest processors and guest tools"));
     }
     if prepare_linux_base(true) {
-        Ok(format!("preparing {} in background", cranos_runtime::linux_base::KEY))
+        let mut msg = String::with_capacity(24 + cranos_runtime::linux_base::KEY.len());
+        msg.push_str("preparing ");
+        msg.push_str(cranos_runtime::linux_base::KEY);
+        msg.push_str(" in background");
+        Ok(msg)
     } else {
         Err(String::from("no room to prepare Linux"))
     }
@@ -3438,7 +3570,9 @@ pub fn prepare_linux_base(asked: bool) -> bool {
         if let Err(reason) = preparation.run(mem_mib, vcpus).await {
             crate::kprintln!("[linux-base] preparation skipped: {reason}");
             if asked {
-                crate::cranpose_services_host::show_toast(format!("CranOS could not prepare Linux. {reason}"));
+                let mut msg = String::new();
+                write_prefixed_str_into(&mut msg, "CranOS could not prepare Linux. ", &reason);
+                crate::cranpose_services_host::show_toast(msg);
             }
         }
     })).is_ok()
@@ -3460,7 +3594,9 @@ pub fn start_zygote_group_vm(
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = crate::live_window::Lease::shared_group(id, format!("Shared: {group}"), false)
+    let mut shared_title = String::new();
+    write_prefixed_str_into(&mut shared_title, "Shared: ", group);
+    let mut lease = crate::live_window::Lease::shared_group(id, shared_title, false)
         .map_err(String::from)?;
     let surface = lease.0.surface;
     let group_s = String::from(group);
@@ -3471,7 +3607,7 @@ pub fn start_zygote_group_vm(
                 crate::svm::run_zygote_group_vm(&group_s, &image_s, venus, web, lease.0).await
             {
                 crate::kprintln!("[zygote] group '{group_s}' failed: {err}");
-                lease.ended(alloc::vec![(group_s.clone(), None)], &err);
+                lease.ended(alloc::vec![(group_s, None)], &err);
             }
         })
     })
@@ -3517,7 +3653,8 @@ pub fn prepare_guest(
         if let Err(reason) = result.await {
             crate::ended_programs::log_error(binding, &target.label, &reason);
             if !crate::live_window::is_hidden(surface) {
-                lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+                let label = target.label.clone();
+                lease.ended(alloc::vec![(label, Some(target))], &reason);
             }
         }
     }))?;
@@ -3573,12 +3710,17 @@ fn start_guest_as(
         && catalog_target
         && let Some(surface) = crate::prepare::click(index, &target)
     {
-        return format!("surface_id={surface}");
+        let mut msg = String::new();
+        write_surface_id_only_into(&mut msg, surface);
+        return msg;
     }
     crate::prepare::note_opened(&target);
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, Some(index), handoff, profile_id)
-            .unwrap_or_else(|reason| format!("error: {reason}"));
+        return start_with_shared_home(target, Some(index), handoff, profile_id).unwrap_or_else(|reason| {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, &reason);
+            msg
+        });
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
@@ -3598,10 +3740,9 @@ fn start_guest_as(
                 ) {
                     let launches = crate::zygote_bridge::launches_of(binding, target.program());
                     let _ = crate::live_window::show_program(binding, &launches);
-                    return format!(
-                        "zygote_group={group} app_id={app_id} surface_id={}",
-                        binding.surface
-                    );
+                    let mut msg = String::new();
+                    write_zygote_queued_into(&mut msg, group, u64::from(app_id), binding.surface);
+                    return msg;
                 }
             }
             Err(reason) => {
@@ -3609,7 +3750,9 @@ fn start_guest_as(
                 // requested document); only fall back to cold launch when the warm host exited
                 // mid-flight and no longer holds a VFS lease.
                 if !reason.contains("no active VFS lease") {
-                    return format!("error: {reason}");
+                    let mut msg = String::new();
+                    write_error_prefixed_into(&mut msg, &reason);
+                    return msg;
                 }
             }
         }
@@ -3618,7 +3761,11 @@ fn start_guest_as(
     let slot = if wakes { empty_slot(&mut jobs) } else { free_slot(&mut jobs) };
     let slot = match slot {
         Ok(slot) => slot,
-        Err(reason) => return format!("error: {reason}"),
+        Err(reason) => {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, reason);
+            return msg;
+        }
     };
     let id = cranos_runtime::lifecycle::allocate_id();
     let mut lease = match crate::live_window::Lease::application_for_profile(
@@ -3628,7 +3775,11 @@ fn start_guest_as(
         profile_id,
     ) {
         Ok(lease) => lease,
-        Err(reason) => return format!("error: {reason}"),
+        Err(reason) => {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, &reason);
+            return msg;
+        }
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
@@ -3640,22 +3791,34 @@ fn start_guest_as(
         );
         if let Err(reason) = run.await {
             crate::ended_programs::log_error(lease.0, &target.label, &reason);
-            lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+            let label = target.label.clone();
+            lease.ended(alloc::vec![(label, Some(target))], &reason);
         }
     }));
     match result {
-        Ok(_) => format!("session={id} queued surface_id={surface}"),
-        Err(reason) => format!("error: {reason}"),
+        Ok(_) => {
+            let mut msg = String::new();
+            write_session_queued_into(&mut msg, id, None, surface);
+            msg
+        }
+        Err(reason) => {
+            let mut msg = String::new();
+            write_error_prefixed_into(&mut msg, reason);
+            msg
+        }
     }
 }
 
 fn submit_build(json: &str) -> ToolOutcome {
-    let action = extract_json_str(json, "action").unwrap_or_else(|| String::from("run"));
-    let error = |msg: &str| ToolOutcome::plain(
-        "vm_exec".into(), "[vm_exec error]".into(), format!("error: {msg}"));
+    let action = extract_json_str_cow(json, "action").unwrap_or(Cow::Borrowed("run"));
+    let error = |msg: &str| {
+        let mut body = String::new();
+        write_error_prefixed_into(&mut body, msg);
+        ToolOutcome::plain("vm_exec".into(), "[vm_exec error]".into(), body)
+    };
     let mut jobs = guests();
     let slot = &mut jobs.build;
-    match action.as_str() {
+    match action.as_ref() {
         "backends" => ToolOutcome::plain(
             "vm_exec".into(),
             String::from("[vm_exec backends]"),
@@ -3671,11 +3834,13 @@ fn submit_build(json: &str) -> ToolOutcome {
                 return error("expected build_id");
             };
             match crate::build_service::pin_build(id) {
-                Ok(count) => ToolOutcome::plain(
-                    "vm_exec".into(),
-                    format!("[vm_exec {id} pinned]"),
-                    format!("build_id={id} pinned outputs={count}"),
-                ),
+                Ok(count) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_vm_exec_tag_into(&mut display, id, "pinned");
+                    write_vm_exec_pinned_body_into(&mut body, id, count);
+                    ToolOutcome::plain("vm_exec".into(), display, body)
+                }
                 Err(msg) => error(&msg),
             }
         }
@@ -3684,11 +3849,13 @@ fn submit_build(json: &str) -> ToolOutcome {
                 return error("expected build_id");
             };
             match crate::build_service::unpin_build(id) {
-                Ok(()) => ToolOutcome::plain(
-                    "vm_exec".into(),
-                    format!("[vm_exec {id} unpinned]"),
-                    format!("build_id={id} unpinned"),
-                ),
+                Ok(()) => {
+                    let mut display = String::new();
+                    let mut body = String::new();
+                    write_vm_exec_tag_into(&mut display, id, "unpinned");
+                    write_vm_exec_unpinned_body_into(&mut body, id);
+                    ToolOutcome::plain("vm_exec".into(), display, body)
+                }
                 Err(msg) => error(&msg),
             }
         }
@@ -3696,21 +3863,24 @@ fn submit_build(json: &str) -> ToolOutcome {
             let Some(id) = extract_json_u64(json, "build_id") else {
                 return error("expected build_id");
             };
-            if action == "cancel" {
+            if action.as_ref() == "cancel" {
                 slot.cancel(id, || cancelled(id));
             }
             let Some(ticket) = slot.lookup(id) else {
                 return error("unknown or expired build_id");
             };
-            completed_build("vm_exec", ticket).unwrap_or_else(|| ToolOutcome::plain(
-                "vm_exec".into(), format!("[vm_exec {id} running]"),
-                format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
-            ))
+            completed_build("vm_exec", ticket).unwrap_or_else(|| {
+                let mut display = String::new();
+                let mut body = String::new();
+                write_vm_exec_tag_into(&mut display, id, "running");
+                write_vm_exec_running_body_into(&mut body, id, slot.polls, slot.longest_ns / 1000);
+                ToolOutcome::plain("vm_exec".into(), display, body)
+            })
         }
         "run" | "start" | "window" => {
             if slot.busy() { return error("builder busy"); }
             if let Err(reason) = crate::session_end::may_start() { return error(reason); }
-            let interactive = action == "window";
+            let interactive = action.as_ref() == "window";
             let backend = match parse_build_backend(json) {
                 Ok(backend) => backend,
                 Err(msg) => return error(&msg),
@@ -3759,14 +3929,15 @@ fn submit_build(json: &str) -> ToolOutcome {
                 backend.as_str(),
                 receipt.id
             );
-            let mut accepted = ToolOutcome::plain(
-                "vm_exec".into(), format!("[vm_exec {} queued]", receipt.id),
-                format!("build_id={} queued", receipt.id),
-            );
+            let mut display = String::new();
+            let mut body = String::new();
+            write_vm_exec_tag_into(&mut display, receipt.id, "queued");
+            write_vm_exec_queued_body_into(&mut body, receipt.id);
             if interactive {
-                accepted.result_text.push_str(&format!(" surface_id={}", crate::live_window::surface()));
+                append_space_surface_id_into(&mut body, crate::live_window::surface());
             }
-            if action == "run" {
+            let mut accepted = ToolOutcome::plain("vm_exec".into(), display, body);
+            if action.as_ref() == "run" {
                 accepted.wait_for_build = Some(BuildReceipt {
                     tool: "vm_exec",
                     inner: receipt,
@@ -3821,10 +3992,10 @@ async fn run_build(
             );
         }
     };
-    let command = extract_json_str(json_payload, "cmd");
+    let command = extract_json_str_cow(json_payload, "cmd");
     let sketch = surface.is_some() && command.is_none();
     let command = command.or_else(|| {
-        sketch.then(|| String::from(
+        sketch.then(|| Cow::Borrowed(
             "rustc --edition 2024 --sysroot /mnt/rust -C panic=abort -C opt-level=2 \
              -C relocation-model=static -C linker=ld -C link-arg=-static \
              linux_sketch.rs -o sketch && ./sketch",
@@ -3841,27 +4012,26 @@ async fn run_build(
         if crate::build_service::backend_status(backend)
             != cranos_runtime::builder::BackendStatus::Available
         {
-            return ToolOutcome::plain(
-                resolved,
-                String::from("[tool vm_exec -> error]"),
-                format!(
-                    "error: build_id={build_id} {} arena_bytes_after={}",
-                    backend.unavailable_error(),
-                    mem::vm_arena_used_bytes()
-                ),
+            let mut msg = String::new();
+            write_build_arena_err_into(
+                &mut msg,
+                build_id,
+                backend.unavailable_error(),
+                mem::vm_arena_used_bytes(),
             );
+            return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg);
         }
         match cranos_runtime::builder::NativeBuildSpec::parse_command(&cmd) {
             Ok(spec) => spec,
             Err(msg) => {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!(
-                        "error: build_id={build_id} {msg} arena_bytes_after={}",
-                        mem::vm_arena_used_bytes()
-                    ),
+                let mut err_msg = String::new();
+                write_build_arena_err_into(
+                    &mut err_msg,
+                    build_id,
+                    &msg,
+                    mem::vm_arena_used_bytes(),
                 );
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), err_msg);
             }
         }
     } else {
@@ -3871,25 +4041,25 @@ async fn run_build(
         match native_spec.resolve_kernel_output(kernel_output) {
             Ok(v) => v,
             Err(msg) => {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!(
-                        "error: build_id={build_id} {msg} arena_bytes_after={}",
-                        mem::vm_arena_used_bytes()
-                    ),
+                let mut err_msg = String::new();
+                write_build_arena_err_into(
+                    &mut err_msg,
+                    build_id,
+                    &msg,
+                    mem::vm_arena_used_bytes(),
                 );
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), err_msg);
             }
         }
     } else {
         kernel_output
     };
-    let kernel = extract_json_str(json_payload, "kernel")
-        .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
-    let initrd = extract_json_str(json_payload, "initrd")
-        .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_INITRD));
-    let blk = extract_json_str(json_payload, "blk")
-        .or_else(|| Some(String::from(crate::build_service::DEFAULT_LINUX_BLK)));
+    let kernel = extract_json_str_cow(json_payload, "kernel")
+        .unwrap_or(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_KERNEL));
+    let initrd = extract_json_str_cow(json_payload, "initrd")
+        .unwrap_or(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_INITRD));
+    let blk = extract_json_str_cow(json_payload, "blk")
+        .or(Some(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_BLK)));
     let mem_mib = extract_json_usize(json_payload, "mem_mib")
         .unwrap_or(crate::build_service::DEFAULT_LINUX_MEM_MIB);
     let disk_mib = extract_json_usize(json_payload, "disk_mib")
@@ -3917,11 +4087,9 @@ async fn run_build(
     ) {
         Ok(entries) => entries,
         Err(msg) => {
-            return ToolOutcome::plain(
-                resolved,
-                String::from("[tool vm_exec -> error]"),
-                format!("error: build_id={build_id} {msg} arena_bytes_after={}", mem::vm_arena_used_bytes()),
-            );
+            let mut err_msg = String::new();
+            write_build_arena_err_into(&mut err_msg, build_id, &msg, mem::vm_arena_used_bytes());
+            return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), err_msg);
         }
     };
     let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(scoped.len() + 2);
@@ -3961,11 +4129,15 @@ async fn run_build(
                 kernel_output.as_deref(),
             );
             if let Err(err) = crate::cranscript::ram_preflight_batch(&prepared.pending_ram_writes) {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: build_id={build_id} /ram/out save failed: {err} arena_bytes_after={}", exec.arena_bytes_after),
+                let mut msg = String::new();
+                write_build_ram_arena_err_into(
+                    &mut msg,
+                    build_id,
+                    "/ram/out save failed",
+                    err,
+                    exec.arena_bytes_after,
                 );
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg);
             }
             if let Err(err) = crate::build_service::publish_build(
                 build_id,
@@ -3973,19 +4145,21 @@ async fn run_build(
                 exec.out_files,
                 kernel_output,
             ) {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: build_id={build_id} {err} arena_bytes_after={}", exec.arena_bytes_after),
-                );
+                let mut msg = String::new();
+                write_build_arena_err_into(&mut msg, build_id, &err, exec.arena_bytes_after);
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg);
             }
             if let Err(err) = crate::cranscript::ram_commit_batch(&prepared.pending_ram_writes) {
                 let _ = crate::build_service::begin_build();
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: build_id={build_id} /ram/out commit failed: {err} arena_bytes_after={}", exec.arena_bytes_after),
+                let mut msg = String::new();
+                write_build_ram_arena_err_into(
+                    &mut msg,
+                    build_id,
+                    "/ram/out commit failed",
+                    err,
+                    exec.arena_bytes_after,
                 );
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg);
             }
             let out_text = prepared
                 .log_tail
@@ -4005,10 +4179,10 @@ async fn run_build(
             );
             ToolOutcome::plain(resolved, display, report)
         }
-        Err(err) => ToolOutcome::plain(
-            resolved,
-            String::from("[tool vm_exec -> error]"),
-            format!("error: build_id={build_id} {err}"),
-        ),
+        Err(err) => {
+            let mut msg = String::new();
+            write_build_simple_err_into(&mut msg, build_id, &err);
+            ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg)
+        }
     }
 }

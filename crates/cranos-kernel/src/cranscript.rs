@@ -7,13 +7,18 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_debug_err;
+use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
+    format_parser_expected_err, write_host_field_err_into, write_host_method_err_into,
+    write_quoted_suffix_err_into, write_unknown_script_fn_err_into,
+};
 
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     ram_path_matches, write_index_oob_err_into, write_step_limit_err_into,
@@ -634,7 +639,7 @@ enum Expr {
     Call(String, Vec<Expr>),
     MethodCall(Box<Expr>, String, Vec<Expr>),
     Field(Box<Expr>, String),
-    Closure(Vec<String>, Rc<Vec<Stmt>>),
+    Closure(Rc<Vec<String>>, Rc<Vec<Stmt>>),
     If(Box<Expr>, Vec<Stmt>, Vec<Stmt>),
 }
 
@@ -760,12 +765,11 @@ impl<'a> Parser<'a> {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
     }
 
-    fn next(&mut self) -> Tok<'a> {
-        let t = self.peek().clone();
+    #[inline]
+    fn bump(&mut self) {
         if self.pos < self.toks.len() {
             self.pos += 1;
         }
-        t
     }
 
     fn eat(&mut self, want: &Tok<'a>) -> bool {
@@ -781,14 +785,17 @@ impl<'a> Parser<'a> {
         if self.eat(want) {
             Ok(())
         } else {
-            Err(format!("expected {:?}, got {:?}", want, self.peek()))
+            Err(format_parser_expected_err(want, self.peek()))
         }
     }
 
     fn expect_ident(&mut self) -> Result<String, String> {
-        match self.next() {
-            Tok::Ident(s) => Ok(String::from(s)),
-            other => Err(format!("expected identifier, got {:?}", other)),
+        match *self.peek() {
+            Tok::Ident(s) => {
+                self.pos += 1;
+                Ok(String::from(s))
+            }
+            ref other => Err(format_debug_err("expected identifier, got ", other)),
         }
     }
 
@@ -821,7 +828,7 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         match self.peek() {
             Tok::KwLet => {
-                self.next();
+                self.bump();
                 let name = self.expect_ident()?;
                 self.expect(&Tok::Eq)?;
                 let e = self.parse_expr()?;
@@ -829,7 +836,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Let(name, e))
             }
             Tok::KwFn => {
-                self.next();
+                self.bump();
                 let name = self.expect_ident()?;
                 self.expect(&Tok::LParen)?;
                 let mut params = Vec::new();
@@ -844,7 +851,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::FnDef(name, Rc::new(params), Rc::new(body)))
             }
             Tok::KwIf => {
-                self.next();
+                self.bump();
                 let cond = self.parse_expr()?;
                 let then_b = self.parse_block()?;
                 let else_b = if self.eat(&Tok::KwElse) {
@@ -859,13 +866,13 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::If(cond, then_b, else_b))
             }
             Tok::KwWhile => {
-                self.next();
+                self.bump();
                 let cond = self.parse_expr()?;
                 let body = self.parse_block()?;
                 Ok(Stmt::While(cond, body))
             }
             Tok::KwFor => {
-                self.next();
+                self.bump();
                 let var = self.expect_ident()?;
                 self.expect(&Tok::KwIn)?;
                 let start = self.parse_expr()?;
@@ -875,7 +882,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::ForRange(var, start, end, body))
             }
             Tok::KwReturn => {
-                self.next();
+                self.bump();
                 if matches!(self.peek(), Tok::Semi | Tok::RBrace | Tok::Eof) {
                     self.eat(&Tok::Semi);
                     Ok(Stmt::Return(None))
@@ -886,12 +893,12 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::KwBreak => {
-                self.next();
+                self.bump();
                 self.eat(&Tok::Semi);
                 Ok(Stmt::Break)
             }
             Tok::KwContinue => {
-                self.next();
+                self.bump();
                 self.eat(&Tok::Semi);
                 Ok(Stmt::Continue)
             }
@@ -945,7 +952,7 @@ impl<'a> Parser<'a> {
                                 Tok::Ident(s) => String::from(*s),
                                 _ => unreachable!(),
                             };
-                            self.next();
+                            self.bump();
                             let rhs = self.parse_expr()?;
                             self.eat(&Tok::Semi);
                             let cur = Expr::Index(Box::new(Expr::Var(name.clone())), Box::new(idx_e.clone()));
@@ -1022,7 +1029,7 @@ impl<'a> Parser<'a> {
                 Tok::BangEq => BinOp::Ne,
                 _ => break,
             };
-            self.next();
+            self.bump();
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_cmp()?));
         }
         Ok(lhs)
@@ -1038,7 +1045,7 @@ impl<'a> Parser<'a> {
                 Tok::Ge => BinOp::Ge,
                 _ => break,
             };
-            self.next();
+            self.bump();
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_shift()?));
         }
         Ok(lhs)
@@ -1052,7 +1059,7 @@ impl<'a> Parser<'a> {
                 Tok::Shr => BinOp::Shr,
                 _ => break,
             };
-            self.next();
+            self.bump();
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_add()?));
         }
         Ok(lhs)
@@ -1066,7 +1073,7 @@ impl<'a> Parser<'a> {
                 Tok::Minus => BinOp::Sub,
                 _ => break,
             };
-            self.next();
+            self.bump();
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_mul()?));
         }
         Ok(lhs)
@@ -1081,7 +1088,7 @@ impl<'a> Parser<'a> {
                 Tok::Percent => BinOp::Mod,
                 _ => break,
             };
-            self.next();
+            self.bump();
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_unary()?));
         }
         Ok(lhs)
@@ -1136,19 +1143,40 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
-        match self.next() {
-            Tok::Int(v) => Ok(Expr::Int(v)),
-            Tok::Float(v) => Ok(Expr::Float(v)),
-            Tok::Str(s) => Ok(Expr::Str(s.into_owned())),
-            Tok::KwTrue => Ok(Expr::Bool(true)),
-            Tok::KwFalse => Ok(Expr::Bool(false)),
-            Tok::KwNull => Ok(Expr::Null),
+        match *self.peek() {
+            Tok::Int(v) => {
+                self.pos += 1;
+                Ok(Expr::Int(v))
+            }
+            Tok::Float(v) => {
+                self.pos += 1;
+                Ok(Expr::Float(v))
+            }
+            Tok::Str(ref s) => {
+                let out = String::from(s.as_ref());
+                self.pos += 1;
+                Ok(Expr::Str(out))
+            }
+            Tok::KwTrue => {
+                self.pos += 1;
+                Ok(Expr::Bool(true))
+            }
+            Tok::KwFalse => {
+                self.pos += 1;
+                Ok(Expr::Bool(false))
+            }
+            Tok::KwNull => {
+                self.pos += 1;
+                Ok(Expr::Null)
+            }
             Tok::LParen => {
+                self.pos += 1;
                 let e = self.parse_expr()?;
                 self.expect(&Tok::RParen)?;
                 Ok(e)
             }
             Tok::LBracket => {
+                self.pos += 1;
                 let mut items = Vec::new();
                 while *self.peek() != Tok::RBracket && *self.peek() != Tok::Eof {
                     items.push(self.parse_expr()?);
@@ -1159,8 +1187,12 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::RBracket)?;
                 Ok(Expr::List(items))
             }
-            Tok::OrOr => Ok(Expr::Closure(Vec::new(), self.parse_closure_body()?)),
+            Tok::OrOr => {
+                self.pos += 1;
+                Ok(Expr::Closure(Rc::new(Vec::new()), self.parse_closure_body()?))
+            }
             Tok::Pipe => {
+                self.pos += 1;
                 let mut params = Vec::new();
                 while *self.peek() != Tok::Pipe && *self.peek() != Tok::Eof {
                     params.push(self.expect_ident()?);
@@ -1169,9 +1201,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(&Tok::Pipe)?;
-                Ok(Expr::Closure(params, self.parse_closure_body()?))
+                Ok(Expr::Closure(Rc::new(params), self.parse_closure_body()?))
             }
             Tok::KwIf => {
+                self.pos += 1;
                 let cond = self.parse_expr()?;
                 let then_b = self.parse_block()?;
                 let else_b = if self.eat(&Tok::KwElse) {
@@ -1186,6 +1219,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::If(Box::new(cond), then_b, else_b))
             }
             Tok::Ident(ident) => {
+                self.pos += 1;
                 let name = String::from(ident);
                 if self.eat(&Tok::LParen) {
                     let mut args = Vec::new();
@@ -1201,7 +1235,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Var(name))
                 }
             }
-            other => Err(format!("unexpected token {:?}", other)),
+            ref other => Err(format_debug_err("unexpected token ", other)),
         }
     }
 }
@@ -1214,9 +1248,9 @@ type ScriptFuncEntry = (String, Rc<Vec<String>>, Rc<Vec<Stmt>>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScriptClosure {
-    params: Vec<String>,
+    params: Rc<Vec<String>>,
     body: Rc<Vec<Stmt>>,
-    captured: Vec<(String, Val)>,
+    captured: Rc<Vec<(String, Val)>>,
     funcs: Rc<Vec<ScriptFuncEntry>>,
 }
 
@@ -1248,7 +1282,12 @@ impl Val {
             Val::Int(v) => Ok(*v),
             Val::Float(v) => Ok(*v as i64),
             Val::Bool(b) => Ok(if *b { 1 } else { 0 }),
-            _ => Err(format!("expected int, got {}", self.to_display())),
+            _ => {
+                let mut msg = String::with_capacity(28);
+                msg.push_str("expected int, got ");
+                self.write_display_into(&mut msg);
+                Err(msg)
+            }
         }
     }
 
@@ -1256,7 +1295,12 @@ impl Val {
         match self {
             Val::Float(v) => Ok(*v),
             Val::Int(v) => Ok(*v as f64),
-            _ => Err(format!("expected number, got {}", self.to_display())),
+            _ => {
+                let mut msg = String::with_capacity(32);
+                msg.push_str("expected number, got ");
+                self.write_display_into(&mut msg);
+                Err(msg)
+            }
         }
     }
 
@@ -1316,6 +1360,21 @@ impl Val {
         }
     }
 
+    #[inline]
+    pub(crate) fn as_str_cow(&self) -> Cow<'_, str> {
+        match self {
+            Val::Str(s) => Cow::Borrowed(s.as_str()),
+            Val::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+            Val::Closure(_) => Cow::Borrowed("<closure>"),
+            Val::Null => Cow::Borrowed("null"),
+            other => {
+                let mut out = String::with_capacity(24);
+                other.write_display_into(&mut out);
+                Cow::Owned(out)
+            }
+        }
+    }
+
     pub(crate) fn to_display(&self) -> String {
         match self {
             Val::Str(s) => s.clone(),
@@ -1341,7 +1400,10 @@ enum Flow {
 struct Vm {
     scopes: Vec<Vec<(String, Val)>>,
     scope_pool: Vec<Vec<(String, Val)>>,
+    closure_scopes_pool: Vec<Vec<Vec<(String, Val)>>>,
+    args_pool: Vec<Vec<Val>>,
     funcs: Vec<ScriptFuncEntry>,
+    funcs_rc: Option<Rc<Vec<ScriptFuncEntry>>>,
     output: String,
     steps: usize,
     shared_steps: Option<Rc<Cell<usize>>>,
@@ -1358,7 +1420,10 @@ impl Vm {
         Self {
             scopes: vec![Vec::new()],
             scope_pool: Vec::new(),
+            closure_scopes_pool: Vec::new(),
+            args_pool: Vec::new(),
             funcs: Vec::new(),
+            funcs_rc: None,
             output: String::new(),
             steps: 0,
             shared_steps: None,
@@ -1367,6 +1432,24 @@ impl Vm {
             depth: 0,
             rng_state: if seed == 0 { 0xCAFE_BABE } else { seed },
             interactive_frames: 0,
+        }
+    }
+
+    #[inline]
+    fn take_args(&mut self, cap: usize) -> Vec<Val> {
+        if let Some(mut v) = self.args_pool.pop() {
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(cap)
+        }
+    }
+
+    #[inline]
+    fn recycle_args(&mut self, mut args: Vec<Val>) {
+        if args.capacity() > 0 && self.args_pool.len() < 16 {
+            args.clear();
+            self.args_pool.push(args);
         }
     }
 
@@ -1380,8 +1463,12 @@ impl Vm {
         vm
     }
 
-    fn capture_env(&self) -> Vec<(String, Val)> {
-        let mut flat: Vec<(String, Val)> = Vec::new();
+    fn capture_env(&self) -> Rc<Vec<(String, Val)>> {
+        if self.scopes.len() == 1 {
+            return Rc::new(self.scopes[0].clone());
+        }
+        let total: usize = self.scopes.iter().map(Vec::len).sum();
+        let mut flat: Vec<(String, Val)> = Vec::with_capacity(total);
         for scope in &self.scopes {
             for (k, v) in scope {
                 if let Some((_, slot)) = flat.iter_mut().find(|(n, _)| n == k) {
@@ -1391,7 +1478,7 @@ impl Vm {
                 }
             }
         }
-        flat
+        Rc::new(flat)
     }
 
     fn next_rand(&mut self) -> u64 {
@@ -1547,7 +1634,9 @@ impl Vm {
                         return Ok(Flow::Normal(Val::Null));
                     }
                 }
-                Err(format!("'{}' is not a list", name))
+                let mut msg = String::new();
+                write_quoted_suffix_err_into(&mut msg, name, " is not a list");
+                Err(msg)
             }
             Stmt::Expr(expr) => Ok(Flow::Normal(self.eval(expr, host)?)),
             Stmt::If(cond, then_b, else_b) => {
@@ -1614,6 +1703,7 @@ impl Vm {
                     self.funcs
                         .push((name.clone(), Rc::clone(params), Rc::clone(body)));
                 }
+                self.funcs_rc = None;
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::Return(opt) => {
@@ -1748,7 +1838,11 @@ impl Vm {
                         }
                     };
                 }
-                let mut args = Vec::with_capacity(arg_exprs.len());
+                let mut args = if arg_exprs.is_empty() {
+                    Vec::new()
+                } else {
+                    self.take_args(arg_exprs.len())
+                };
                 for a in arg_exprs {
                     args.push(self.eval(a, host.as_deref_mut())?);
                 }
@@ -1778,7 +1872,11 @@ impl Vm {
                     Val::Str(ref s) if name == "len" => Ok(Val::Int(s.len() as i64)),
                     other => match host {
                         Some(h) => h.method(other, name, args),
-                        None => Err(format!("method '.{name}()' requires host object support")),
+                        None => {
+                            let mut msg = String::new();
+                            write_host_method_err_into(&mut msg, name);
+                            Err(msg)
+                        }
                     },
                 }
             }
@@ -1786,15 +1884,29 @@ impl Vm {
                 let recv = self.eval(recv_e, host.as_deref_mut())?;
                 match host {
                     Some(h) => h.field(recv, name),
-                    None => Err(format!("field '.{name}' requires host object support")),
+                    None => {
+                        let mut msg = String::new();
+                        write_host_field_err_into(&mut msg, name);
+                        Err(msg)
+                    }
                 }
             }
-            Expr::Closure(params, body) => Ok(Val::Closure(ScriptClosure {
-                params: params.clone(),
-                body: Rc::clone(body),
-                captured: self.capture_env(),
-                funcs: Rc::new(self.funcs.clone()),
-            })),
+            Expr::Closure(params, body) => {
+                let funcs = match &self.funcs_rc {
+                    Some(cached) => Rc::clone(cached),
+                    None => {
+                        let shared = Rc::new(self.funcs.clone());
+                        self.funcs_rc = Some(Rc::clone(&shared));
+                        shared
+                    }
+                };
+                Ok(Val::Closure(ScriptClosure {
+                    params: Rc::clone(params),
+                    body: Rc::clone(body),
+                    captured: self.capture_env(),
+                    funcs,
+                }))
+            }
             Expr::If(cond, then_b, else_b) => {
                 let flow = if self.eval(cond, host.as_deref_mut())?.is_truthy() {
                     self.exec_block(then_b, true, host)?
@@ -1916,13 +2028,14 @@ impl Vm {
     fn eval_call<'h>(
         &mut self,
         name: &str,
-        args: Vec<Val>,
+        mut args: Vec<Val>,
         mut host: Option<&mut (dyn ScriptHost + 'h)>,
     ) -> Result<Val, String> {
         // 0. Host dispatch override (e.g. Jetpack Compose live runtime)
         if let Some(h) = host.as_deref_mut()
             && let Some(res) = h.call(name, args.clone())
         {
+            self.recycle_args(args);
             return res;
         }
         // 1. User-defined functions or local closures
@@ -1938,10 +2051,13 @@ impl Vm {
             self.depth += 1;
             let mut frame = self.scope_pool.pop().unwrap_or_default();
             frame.reserve(params.len().saturating_sub(frame.len()));
-            let mut arg_iter = args.into_iter();
-            for p in params.iter() {
-                frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
+            {
+                let mut arg_iter = args.drain(..);
+                for p in params.iter() {
+                    frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
+                }
             }
+            self.recycle_args(args);
             self.scopes.push(frame);
             let res = self.exec_block(&body, false, host);
             self.pop_scope();
@@ -1951,23 +2067,35 @@ impl Vm {
                 Flow::Break | Flow::Continue => Ok(Val::Null),
             };
         }
-        if let Ok(Val::Closure(cl)) = self.get_var(name) {
+        if let Some(Val::Closure(cl)) = self.borrow_var(name).cloned() {
             if self.depth >= 32 {
                 return Err(String::from("recursion depth exceeded"));
             }
-            let saved_scopes = core::mem::replace(&mut self.scopes, vec![cl.captured]);
+            let mut cap_scope = self.scope_pool.pop().unwrap_or_default();
+            cap_scope.extend(cl.captured.iter().cloned());
             let mut frame = self.scope_pool.pop().unwrap_or_default();
             frame.reserve(cl.params.len().saturating_sub(frame.len()));
-            let mut arg_iter = args.into_iter();
-            for p in cl.params.iter() {
-                frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
+            {
+                let mut arg_iter = args.drain(..);
+                for p in cl.params.iter() {
+                    frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
+                }
             }
-            self.scopes.push(frame);
+            self.recycle_args(args);
+            let mut closure_scopes = self.closure_scopes_pool.pop().unwrap_or_default();
+            closure_scopes.push(cap_scope);
+            closure_scopes.push(frame);
+            let saved_scopes = core::mem::replace(&mut self.scopes, closure_scopes);
             self.depth += 1;
             let res = self.exec_block(&cl.body, false, host);
             self.depth -= 1;
             self.pop_scope();
-            self.scopes = saved_scopes;
+            self.pop_scope();
+            let mut recycled = core::mem::replace(&mut self.scopes, saved_scopes);
+            if self.closure_scopes_pool.len() < 8 {
+                recycled.clear();
+                self.closure_scopes_pool.push(recycled);
+            }
             return match res? {
                 Flow::Return(v) | Flow::Normal(v) => Ok(v),
                 Flow::Break | Flow::Continue => Ok(Val::Null),
@@ -1978,7 +2106,7 @@ impl Vm {
         if let Some(h) = host.as_deref() {
             h.allow_intrinsic(name)?;
         }
-        match name {
+        let result = match name {
             "print" | "println" => {
                 append_cranscript_print_line_into(&mut self.output, 3200, &args, |val, dst| {
                     val.write_display_into(dst);
@@ -2002,7 +2130,7 @@ impl Vm {
                 _ => Ok(Val::Int(0)),
             },
             "push" => {
-                let mut iter = args.into_iter();
+                let mut iter = args.drain(..);
                 let mut list = match iter.next() {
                     Some(Val::List(v)) => v,
                     _ => return Err(String::from("push(list, val) expects list")),
@@ -2012,7 +2140,7 @@ impl Vm {
                 Ok(Val::List(list))
             }
             "pop" => {
-                let mut list = match args.into_iter().next() {
+                let mut list = match args.drain(..).next() {
                     Some(Val::List(v)) => v,
                     _ => return Err(String::from("pop(list) expects list")),
                 };
@@ -2069,13 +2197,13 @@ impl Vm {
             }
             // /ram virtual filesystem & read-only ext4 SSD
             "file_write" => {
-                let p = args.first().ok_or("file_write(path, text)")?.to_display();
-                let c = args.get(1).ok_or("file_write(path, text)")?.to_display();
+                let p = args.first().ok_or("file_write(path, text)")?.as_str_cow();
+                let c = args.get(1).ok_or("file_write(path, text)")?.as_str_cow();
                 let n = ram_write(&p, &c).map_err(String::from)?;
                 Ok(Val::Int(n as i64))
             }
             "file_read" => {
-                let p = args.first().ok_or("file_read(path)")?.to_display();
+                let p = args.first().ok_or("file_read(path)")?.as_str_cow();
                 Ok(Val::Str(ram_read(&p).ok_or("file not found in /ram")?))
             }
             "file_list" => {
@@ -2086,7 +2214,7 @@ impl Vm {
                 Ok(Val::List(items))
             }
             "ssd_list" => {
-                let p = args.first().map(Val::to_display).unwrap_or_else(|| String::from("/"));
+                let p = args.first().map(Val::as_str_cow).unwrap_or(Cow::Borrowed("/"));
                 let names: Vec<String> = if p.starts_with("/exfat") {
                     crate::exfat::list_dir(&p)
                         .map_err(String::from)?
@@ -2112,7 +2240,7 @@ impl Vm {
                 Ok(Val::List(names.into_iter().map(Val::Str).collect()))
             }
             "ssd_read" => {
-                let p = args.first().ok_or("ssd_read(path)")?.to_display();
+                let p = args.first().ok_or("ssd_read(path)")?.as_str_cow();
                 let start = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(1).max(1) as usize;
                 let max_l = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(40).clamp(1, 500) as usize;
                 let text = if p.starts_with("/exfat") {
@@ -2125,7 +2253,7 @@ impl Vm {
                 Ok(Val::Str(text))
             }
             "ssd_read_range" => {
-                let p = args.first().ok_or("ssd_read_range(path,offset,len)")?.to_display();
+                let p = args.first().ok_or("ssd_read_range(path,offset,len)")?.as_str_cow();
                 let offset = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0).max(0) as u64;
                 let len = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(4096).clamp(1, 16_384) as usize;
                 let (bytes, _) = if p.starts_with("/exfat") {
@@ -2279,7 +2407,7 @@ impl Vm {
                 ]))
             }
             "exec_x86" => {
-                let code = args.first().ok_or("exec_x86(code, ...)")?.to_display();
+                let code = args.first().ok_or("exec_x86(code, ...)")?.as_str_cow();
                 let a0 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a1 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a2 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
@@ -2403,7 +2531,7 @@ impl Vm {
                 Ok(Val::Bool(true))
             }
             "elf_run" => {
-                let name = args.first().ok_or("elf_run(name,a0?,a1?)")?.to_display();
+                let name = args.first().ok_or("elf_run(name,a0?,a1?)")?.as_str_cow();
                 let a0 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a1 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 Ok(Val::Str(crate::elf_store::run_module(&name, a0, a1)?))
@@ -2415,7 +2543,7 @@ impl Vm {
                 let a3 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let (_, bytes) = crate::build_service::build_output(None, None, false)?;
                 let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(|e| format_debug_err("", &e))?;
                 Ok(Val::Int(run.rax as i64))
             }
             "elf_run_build" => {
@@ -2429,14 +2557,14 @@ impl Vm {
                 let artifact = args
                     .get(1)
                     .ok_or("elf_run_build(build_id, artifact, a0?, a1?, a2?, a3?)")?
-                    .to_display();
+                    .as_str_cow();
                 let a0 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a1 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a2 = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a3 = args.get(5).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let (_, bytes) = crate::build_service::build_output(Some(build_id as u64), Some(&artifact), false)?;
                 let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(|e| format_debug_err("", &e))?;
                 Ok(Val::Int(run.rax as i64))
             }
             // Live GOP Framebuffer Canvas primitives (with short aliases for LLM scripts!)
@@ -2545,7 +2673,7 @@ impl Vm {
                 let px = args.first().ok_or("fb_raycast(px,py,ang,map,mw,mh,vx,vy,vw,vh)")?.as_f64()?;
                 let py = args.get(1).ok_or("fb_raycast")?.as_f64()?;
                 let ang = args.get(2).ok_or("fb_raycast")?.as_f64()?;
-                let map = args.get(3).ok_or("fb_raycast")?.to_display();
+                let map = args.get(3).ok_or("fb_raycast")?.as_str_cow();
                 let mw = args.get(4).ok_or("fb_raycast")?.as_i64()?.clamp(1, 64) as usize;
                 let mh = args.get(5).ok_or("fb_raycast")?.as_i64()?.clamp(1, 64) as usize;
                 let vx = args.get(6).and_then(|v| v.as_i64().ok()).unwrap_or(0);
@@ -2559,7 +2687,7 @@ impl Vm {
             "fb_text" | "text" => {
                 let x = args.first().ok_or("fb_text(x,y,text,rgb,scale)")?.as_i64()?;
                 let y = args.get(1).ok_or("fb_text")?.as_i64()?;
-                let text = args.get(2).ok_or("fb_text")?.to_display();
+                let text = args.get(2).ok_or("fb_text")?.as_str_cow();
                 let rgb = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0xF8FAFC) as u32;
                 let sc = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(2);
                 fb::canvas_text(x, y, &text, rgb, sc);
@@ -2577,7 +2705,7 @@ impl Vm {
             "audio_wave" => {
                 let freq = args.first().ok_or("audio_wave(freq,ms,wave)")?.as_f64()?;
                 let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 3000) as u32;
-                let w = args.get(2).map(Val::to_display).unwrap_or_else(|| String::from("sine"));
+                let w = args.get(2).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("sine"));
                 let dur = hda::play_tone_blocking(freq, ms, hda::WaveKind::parse(&w))
                     .map_err(String::from)?;
                 Ok(Val::Int(dur as i64))
@@ -2585,22 +2713,22 @@ impl Vm {
             "audio_sfx" => {
                 let freq = args.first().ok_or("audio_sfx(freq,ms,wave)")?.as_f64()?;
                 let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(80).clamp(15, 2000) as u32;
-                let w = args.get(2).map(Val::to_display).unwrap_or_else(|| String::from("square"));
+                let w = args.get(2).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("square"));
                 Ok(Val::Bool(hda::play_sfx_async(freq, ms, hda::WaveKind::parse(&w))))
             }
             "audio_chord" => {
-                let spec = args.first().ok_or("audio_chord(spec,ms,wave)")?.to_display();
+                let spec = args.first().ok_or("audio_chord(spec,ms,wave)")?.as_str_cow();
                 let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 2000) as u32;
-                let w = args.get(2).map(Val::to_display).unwrap_or_else(|| String::from("sine"));
+                let w = args.get(2).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("sine"));
                 Ok(Val::Bool(hda::play_chord_async(&spec, ms, hda::WaveKind::parse(&w))))
             }
             "audio_drum" => {
-                let kind = args.first().ok_or("audio_drum(kick|snare|hihat|clap|tom)")?.to_display();
+                let kind = args.first().ok_or("audio_drum(kick|snare|hihat|clap|tom)")?.as_str_cow();
                 Ok(Val::Bool(hda::play_drum_async(&kind)))
             }
             "audio_play" => {
-                let melody = args.first().ok_or("audio_play(melody)")?.to_display();
-                let w = args.get(1).map(Val::to_display).unwrap_or_else(|| String::from("sine"));
+                let melody = args.first().ok_or("audio_play(melody)")?.as_str_cow();
+                let w = args.get(1).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("sine"));
                 let (n, dur) = hda::play_melody(&melody, hda::WaveKind::parse(&w))
                     .map_err(String::from)?;
                 let mut out = String::with_capacity(32);
@@ -2613,8 +2741,8 @@ impl Vm {
             }
             // Live hardware telemetry & math helpers
             "task_value" => {
-                let name = args.first().ok_or("task_value(name, field)")?.to_display();
-                let field = args.get(1).ok_or("expected peak or latest")?.to_display();
+                let name = args.first().ok_or("task_value(name, field)")?.as_str_cow();
+                let field = args.get(1).ok_or("expected peak or latest")?.as_str_cow();
                 Ok(crate::tasks::value(&name, &field)?.map_or(Val::Null, |v| Val::Int(v as i64)))
             }
             "temp_cpu" => Ok(power::snapshot().temp_c.map_or(Val::Null, |v| Val::Int(v as i64))),
@@ -2659,7 +2787,7 @@ impl Vm {
             "net_ip" => Ok(Val::Str(net::ip_string())),
             "net_info" => Ok(Val::Str(net::info_report())),
             "net_ping" => {
-                let target = args.first().ok_or("net_ping(target[,count])")?.to_display();
+                let target = args.first().ok_or("net_ping(target[,count])")?.as_str_cow();
                 let cnt = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(2) as usize;
                 Ok(Val::Str(net::ping(&target, cnt).map_err(String::from)?))
             }
@@ -2669,16 +2797,19 @@ impl Vm {
                 Ok(Val::Str(net::sniff_wire(ms).map_err(String::from)?))
             }
             "net_http_get" => {
-                let url = args.first().ok_or("net_http_get(url)")?.to_display();
+                let url = args.first().ok_or("net_http_get(url)")?.as_str_cow();
                 Ok(Val::Str(net::http_get(&url).map_err(String::from)?))
             }
             "nvme_smart" => Ok(Val::Str(nvme::smart_and_gpt_report())),
             "acpi_audit" => Ok(Val::Str(acpi::audit_tables_report())),
-            _ => Err(format!(
-                "unknown function '{}' (canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb,width,height; audio: audio_ready,audio_beep,audio_sfx,audio_chord,audio_drum,audio_play; io: key_poll,wait_key,mouse_x,mouse_y,mouse_btn,sleep_ms,now_ms; hw: temp_cpu,temp_gpu,cpu_mhz,fan_cpu,fan_gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86)",
-                name
-            )),
-        }
+            _ => {
+                let mut msg = String::new();
+                write_unknown_script_fn_err_into(&mut msg, name);
+                Err(msg)
+            }
+        };
+        self.recycle_args(args);
+        result
     }
 }
 
@@ -2733,12 +2864,15 @@ pub(crate) fn invoke_closure_hosted(
 ) -> Result<Val, String> {
     let mut vm = Vm::new_hosted(max_steps, shared_steps);
     vm.funcs = (*closure.funcs).clone();
-    vm.scopes = vec![closure.captured.clone()];
+    let mut cap = Vec::with_capacity(closure.captured.len());
+    cap.extend(closure.captured.iter().cloned());
     let mut frame = Vec::with_capacity(closure.params.len());
     let mut arg_iter = args.into_iter();
     for p in closure.params.iter() {
         frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
     }
+    vm.scopes.clear();
+    vm.scopes.push(cap);
     vm.scopes.push(frame);
     let flow = vm.exec_block(&closure.body, false, Some(host))?;
     Ok(match flow {

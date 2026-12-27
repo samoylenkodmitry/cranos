@@ -5,7 +5,6 @@
 //! 2 MiB AMD NPT leaves (`NPT_WRITABLE = 0`). Any guest write traps `VMEXIT_NPF` (`P=1, W=1`),
 //! privatizes only the mutated 2 MiB chunk, upgrades the leaf to RW, and flushes the vCPU ASID.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -15,8 +14,13 @@ use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{Expected, save, wipe};
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     CowBenchCloneView, CowBenchParallelView, CowBenchSummaryView, write_cow_snapshot_bench_json_into,
+};
+use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
+    write_cookie_inject_err_into, write_disk_chunk_bounds_err_into, write_disk_chunk_oom_err_into,
+    write_snapshot_chunk_integrity_err_into, write_snapshot_oom_capture_err_into,
 };
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
@@ -120,10 +124,10 @@ impl LiveVmSnapshot {
                 .collect(),
             platform,
         };
-        let encoded =
-            encode_manifest(&manifest).map_err(|e| format!("encode CRANSNP1 manifest failed: {e}"))?;
+        let encoded = encode_manifest(&manifest)
+            .map_err(|e| format_display_err("encode CRANSNP1 manifest failed: ", &e))?;
         let manifest = decode_manifest(&encoded)
-            .map_err(|e| format!("verify CRANSNP1 manifest decode failed: {e}"))?;
+            .map_err(|e| format_display_err("verify CRANSNP1 manifest decode failed: ", &e))?;
         let mut frames: Vec<_> = mapped.iter().map(|&(chunk_idx, _, hpa)| (chunk_idx, hpa)).collect();
         if !ended.is_some_and(|vm_id| mem::keep_guest_frames(vm_id, &frames)) {
             frames = Self::copy_chunks(name, &mapped)?;
@@ -147,9 +151,9 @@ impl LiveVmSnapshot {
         for &(chunk_idx, _, _) in mapped {
             let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!(
-                    "out of 2 MiB frames while capturing snapshot '{name}' chunk {chunk_idx}"
-                ));
+                let mut msg = String::new();
+                write_snapshot_oom_capture_err_into(&mut msg, name, chunk_idx);
+                return Err(msg);
             };
             chunk_frames.push((chunk_idx, dst_hpa));
         }
@@ -215,8 +219,8 @@ impl LiveVmSnapshot {
     /// (4 KiB-aligned header + manifest + chunk offset table + 2 MiB chunk payloads).
     pub fn to_disk_bytes(&self) -> Result<Vec<u8>, String> {
         let manifest = self.manifest_with_hashes();
-        let (mut out, offsets) =
-            encode_disk_header(&manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))?;
+        let (mut out, offsets) = encode_disk_header(&manifest)
+            .map_err(|e| format_display_err("encode CRANDSK2 header: ", &e))?;
         let total_size = offsets
             .last()
             .zip(manifest.chunks.last())
@@ -232,8 +236,11 @@ impl LiveVmSnapshot {
         {
             let slice =
                 unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
-            verify_disk_chunk(desc, slice)
-                .map_err(|e| format!("snapshot chunk {i} integrity check failed: {e}"))?;
+            verify_disk_chunk(desc, slice).map_err(|e| {
+                let mut msg = String::new();
+                write_snapshot_chunk_integrity_err_into(&mut msg, i, &e);
+                msg
+            })?;
             let expected_off = offsets[i] as usize;
             if out.len() < expected_off {
                 out.resize(expected_off, 0);
@@ -249,7 +256,8 @@ impl LiveVmSnapshot {
     /// container, verifying the header and every 2 MiB chunk's SHA-256 in parallel across
     /// physical CPU cores into dedicated `FramePool` frames.
     pub fn from_disk_bytes(bytes: &[u8]) -> Result<Arc<Self>, String> {
-        let hdr = decode_disk_header(bytes).map_err(|e| format!("decode CRANDSK2 header: {e}"))?;
+        let hdr = decode_disk_header(bytes)
+            .map_err(|e| format_display_err("decode CRANDSK2 header: ", &e))?;
         let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
         let sparse_vm_id = mem::next_sparse_vm_id();
         let n = hdr.manifest.chunks.len();
@@ -265,11 +273,15 @@ impl LiveVmSnapshot {
             let len = desc.byte_len as usize;
             if len != PAGE_2M as usize || start.saturating_add(len) > bytes.len() {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("CRANDSK2 chunk {i} out of bounds or invalid size {len}"));
+                let mut msg = String::new();
+                write_disk_chunk_bounds_err_into(&mut msg, i, len);
+                return Err(msg);
             }
             let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("out of 2 MiB frames loading CRANDSK2 chunk {i}"));
+                let mut msg = String::new();
+                write_disk_chunk_oom_err_into(&mut msg, i);
+                return Err(msg);
             };
             chunk_frames.push((desc.chunk_idx as usize, dst_hpa));
         }
@@ -642,13 +654,28 @@ pub fn step() -> bool {
 /// Frees up to `need` bytes for a guest that starts now. The copies of the slots `own` belong to it and
 /// stay. A copy without its place on a disk stays too.
 pub async fn make_room(own: &[&str], need: usize) {
-    let _own: Vec<_> = own.iter().map(|slot| get_snapshot_for_slot(slot)).collect();
+    let mut own_stack: [Option<Arc<LiveVmSnapshot>>; 8] = [const { None }; 8];
+    let mut own_heap = Vec::new();
+    if !own.is_empty() {
+        let list = SNAPSHOTS.lock();
+        if own.len() <= own_stack.len() {
+            for (dst, slot) in own_stack.iter_mut().zip(own.iter()) {
+                *dst = list.iter().find(|s| matches_cache_name(&s.name, slot)).cloned();
+            }
+        } else {
+            own_heap.reserve(own.len());
+            for slot in own {
+                own_heap.push(list.iter().find(|s| matches_cache_name(&s.name, slot)).cloned());
+            }
+        }
+    }
     let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
     while mem::free_guest_ram_bytes() < need
         && take_memory(Some(limit.saturating_sub(crate::cpu::now_nanos())))
     {
         cranos_runtime::checkpoint().await;
     }
+    let _ = (&own_stack, &own_heap);
 }
 
 /// Returns true when the copy of a closed program is on the disk after this time.
@@ -727,26 +754,54 @@ fn take_memory(patience_ns: Option<u64>) -> bool {
     if crate::svm_uefi::stored::forget_saved() {
         return true;
     }
-    let list = SNAPSHOTS.lock();
-    // A guest uses the blocks of its copy. The removal of this copy frees nothing.
-    let unused = |snap: &&Arc<LiveVmSnapshot>| {
-        let saving = save::time_left_ns(snap.store_key()).is_some();
-        Arc::strong_count(snap) == 1 + saving as usize
-    };
-    let mut copies: Vec<_> =
-        list.iter().filter(|snap| snap.name.starts_with("app:")).filter(unused).cloned().collect();
-    copies.sort_by_key(|snap| !snap.prepared.load(Ordering::Acquire));
-    drop(list);
+    let mut copy_stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
+    let mut copy_heap = Vec::new();
+    let copy_count = collect_matching_snapshots(
+        |snap| {
+            snap.name.starts_with("app:") && {
+                let saving = save::time_left_ns(snap.store_key()).is_some();
+                Arc::strong_count(snap) == 1 + saving as usize
+            }
+        },
+        &mut copy_stack,
+        &mut copy_heap,
+    );
     let left = |snap: &Arc<LiveVmSnapshot>| {
         let key = snap.store_key();
         save::time_left_ns(key).map(|ns| ns.max(1)).or(save::is_saved(key).then_some(0))
     };
-    let left: Vec<_> = copies.iter().map(left).collect();
-    match memory_of_closed_programs(&left, patience_ns) {
-        MemoryNeed::Take(index) => give_up(&copies[index]),
-        MemoryNeed::Wait => {}
-        // CranOS prepares Windows again later. No program loses its work.
-        MemoryNeed::Nothing => return crate::svm_uefi::stored::forget_unused(),
+    if copy_heap.is_empty() {
+        copy_stack[..copy_count].sort_by_key(|snap| {
+            !snap.as_ref().is_some_and(|s| s.prepared.load(Ordering::Acquire))
+        });
+        let mut left_stack = [None; 16];
+        for (dst, src) in left_stack[..copy_count]
+            .iter_mut()
+            .zip(copy_stack[..copy_count].iter())
+        {
+            if let Some(s) = src.as_ref() {
+                *dst = left(s);
+            }
+        }
+        match memory_of_closed_programs(&left_stack[..copy_count], patience_ns) {
+            MemoryNeed::Take(index) => {
+                if let Some(snap) = copy_stack[index].as_ref() {
+                    give_up(snap);
+                }
+            }
+            MemoryNeed::Wait => {}
+            // CranOS prepares Windows again later. No program loses its work.
+            MemoryNeed::Nothing => return crate::svm_uefi::stored::forget_unused(),
+        }
+    } else {
+        copy_heap.sort_by_key(|snap| !snap.prepared.load(Ordering::Acquire));
+        let left_heap: Vec<_> = copy_heap.iter().map(left).collect();
+        match memory_of_closed_programs(&left_heap, patience_ns) {
+            MemoryNeed::Take(index) => give_up(&copy_heap[index]),
+            MemoryNeed::Wait => {}
+            // CranOS prepares Windows again later. No program loses its work.
+            MemoryNeed::Nothing => return crate::svm_uefi::stored::forget_unused(),
+        }
     }
     true
 }
@@ -1222,7 +1277,7 @@ pub(crate) fn inject_cookie(
     }
     let encoded = cookie
         .encode_for_version(guest_cookie_version)
-        .map_err(|e| format!("encode snapshot cookie failed: {e}"))?;
+        .map_err(|e| format_display_err("encode snapshot cookie failed: ", &e))?;
     npt.ensure_ram_range_writable_with(
         cookie_gpa,
         encoded.len(),
@@ -1230,7 +1285,9 @@ pub(crate) fn inject_cookie(
         flush_tlb,
     )?;
     if !unsafe { mem_table.write_bytes(cookie_gpa, &encoded) } {
-        return Err(format!("failed to inject snapshot cookie at GPA {cookie_gpa:#x}"));
+        let mut msg = String::new();
+        write_cookie_inject_err_into(&mut msg, cookie_gpa);
+        return Err(msg);
     }
     Ok(())
 }

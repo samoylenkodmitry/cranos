@@ -18,7 +18,7 @@ use core::pin::Pin;
 use core::task::Poll;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use cranos_runtime::guest_bell::GuestBell;
+use cranos_runtime::guest_bell::{GuestBell, NextRequest};
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::last_save::Refusal;
 use cranos_runtime::read_later::Request as Question;
@@ -132,6 +132,7 @@ pub struct Service {
     rpc: RpcMailbox,
     /// Wakes a service that sleeps until its next request.
     bell: GuestBell,
+    next_request: NextRequest,
     /// The volumes of a service that still gets the open claims. Lock this before `broker`. Lock
     /// `LEASES` after both.
     opening: SpinMutex<Option<Opening>>,
@@ -424,6 +425,7 @@ impl Service {
             broker: SpinMutex::new(StorageRpcBroker::numbered(index)),
             rpc: RpcMailbox::new(),
             bell: GuestBell::new(),
+            next_request: NextRequest::new(),
             opening: SpinMutex::new(None),
             late: SpinMutex::new(None),
             late_ns: AtomicU64::new(0),
@@ -475,6 +477,11 @@ impl Service {
 
     pub(crate) fn set_polling(&self, polling: bool) {
         self.polling.store(polling, Ordering::SeqCst);
+    }
+
+    /// The service asks for a request. Returns whether this question waits for the next one.
+    pub(crate) fn waits_for_next(&self) -> bool {
+        self.next_request.waits()
     }
 
     /// The service has a request, or it ends. Its next question then gets the answer.
@@ -1236,6 +1243,7 @@ impl Service {
             Some((decoded.op, data))
         });
         let accepted = self.rpc.complete(message);
+        self.next_request.replied();
         crate::smp::wake_bsp();
         accepted
     }

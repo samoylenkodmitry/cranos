@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 //! Result contract shared by Rust, application, and shader builds. No device or UI dependencies.
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use sha2::{Digest, Sha256};
 
 pub type File = (String, Vec<u8>);
+
+/// Summary of one pinned build: `(build_id, [(artifact_name, byte_len, is_kernel)])`.
+pub type PinnedBuildSummary<'a> = (u64, Vec<(&'a str, usize, bool)>);
 
 /// Execution backend selected for a build request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,20 +27,32 @@ impl BuildBackend {
         }
     }
 
-    /// Parses an explicit backend selector string.
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    /// Parses an explicit backend selector string with zero heap allocations on reuse.
+    ///
+    /// Returns `Some(backend)` on success (with `err_out` cleared) or `None` after writing the
+    /// diagnostic message into `err_out`.
+    pub fn parse_into(raw: &str, err_out: &mut String) -> Option<Self> {
+        err_out.clear();
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("linux") || trimmed.eq_ignore_ascii_case("linux_guest") {
-            Ok(Self::LinuxGuest)
+            Some(Self::LinuxGuest)
         } else if trimmed.eq_ignore_ascii_case("native")
             || trimmed.eq_ignore_ascii_case("native_process")
         {
-            Ok(Self::NativeProcess)
+            Some(Self::NativeProcess)
         } else {
-            Err(format!(
-                "unknown build backend '{trimmed}' (expected linux_guest or native_process)"
-            ))
+            err_out.reserve(64 + trimmed.len());
+            err_out.push_str("unknown build backend '");
+            err_out.push_str(trimmed);
+            err_out.push_str("' (expected linux_guest or native_process)");
+            None
         }
+    }
+
+    /// Parses an explicit backend selector string.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut err = String::new();
+        Self::parse_into(raw, &mut err).ok_or(err)
     }
 
     /// Resolves an optional caller backend selector against `default`.
@@ -119,16 +134,32 @@ pub struct NativeBuildSpec {
     pub linker_build: Option<u64>,
 }
 
-fn parse_positive_build_id(flag: &str, next: Option<&str>) -> Result<u64, String> {
-    let id_raw =
-        next.ok_or_else(|| format!("native_process: {flag} requires a positive build_id"))?;
-    id_raw
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n > 0)
-        .ok_or_else(|| {
-            format!("native_process: invalid {flag} '{id_raw}' (expected positive integer)")
-        })
+fn parse_positive_build_id_into(
+    flag: &str,
+    next: Option<&str>,
+    err_out: &mut String,
+) -> Option<u64> {
+    let Some(id_raw) = next else {
+        err_out.clear();
+        err_out.reserve(48 + flag.len());
+        err_out.push_str("native_process: ");
+        err_out.push_str(flag);
+        err_out.push_str(" requires a positive build_id");
+        return None;
+    };
+    if let Ok(n) = id_raw.parse::<u64>()
+        && n > 0
+    {
+        return Some(n);
+    }
+    err_out.clear();
+    err_out.reserve(56 + flag.len() + id_raw.len());
+    err_out.push_str("native_process: invalid ");
+    err_out.push_str(flag);
+    err_out.push_str(" '");
+    err_out.push_str(id_raw);
+    err_out.push_str("' (expected positive integer)");
+    None
 }
 
 impl NativeBuildSpec {
@@ -159,26 +190,27 @@ impl NativeBuildSpec {
         }
     }
 
-    /// Parses an exact `vm_exec(backend="native", cmd=...)` command string.
+    /// Parses an exact `vm_exec(backend="native", cmd=...)` command string with zero heap
+    /// allocations on reuse.
     ///
-    /// Accepted forms:
-    /// - `"build"` / `"build --standalone"` -> compile+link `out/app.elf` (compile-only default)
-    /// - `"build --exec"` / `"build --standalone --exec"` -> compile+link and execute in child worker
-    /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
-    /// - `"build --kernel"` -> compile+link higher-half `out/kernel.elf` (compile-only)
-    /// - `"build --frozen SHA256 [--exec|--kernel]"` -> use only the named source volume
-    /// - Any form may append `--compiler-build ID` and/or `--linker-build ID` to compile or link
-    ///   with a pinned native build's `app.elf`.
-    pub fn parse_command(raw: &str) -> Result<Self, String> {
+    /// Returns `Some(spec)` on success (with `err_out` cleared) or `None` after writing the
+    /// error message into `err_out`.
+    pub fn parse_command_into(raw: &str, err_out: &mut String) -> Option<Self> {
+        err_out.clear();
         let mut tokens = raw.split_whitespace();
-        let unsupported = || {
-            format!(
-                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--compiler-build ID] [--linker-build ID]')",
-                raw.trim()
-            )
+        let write_unsupported = |out: &mut String| {
+            let trimmed = raw.trim();
+            out.clear();
+            out.reserve(192 + trimmed.len());
+            out.push_str("native_process: unsupported cmd '");
+            out.push_str(trimmed);
+            out.push_str(
+                "' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--compiler-build ID] [--linker-build ID]')",
+            );
         };
         if tokens.next() != Some("build") {
-            return Err(unsupported());
+            write_unsupported(err_out);
+            return None;
         }
         let mut layout: Option<NativeLayout> = None;
         let mut exec = false;
@@ -192,39 +224,69 @@ impl NativeBuildSpec {
                 "--kernel" if layout.is_none() => layout = Some(NativeLayout::Kernel),
                 "--exec" if !exec => exec = true,
                 "--frozen" if frozen.is_none() => {
-                    let pin = tokens.next().ok_or_else(|| {
-                        String::from("native_process: --frozen requires a SHA-256 pin")
-                    })?;
-                    frozen = Some(crate::toolchain::digest(pin).map_err(String::from)?);
+                    let Some(pin) = tokens.next() else {
+                        err_out.push_str("native_process: --frozen requires a SHA-256 pin");
+                        return None;
+                    };
+                    match crate::toolchain::digest(pin) {
+                        Ok(d) => frozen = Some(d),
+                        Err(e) => {
+                            err_out.push_str(e);
+                            return None;
+                        }
+                    }
                 }
                 "--compiler-build" if compiler_build.is_none() => {
-                    compiler_build =
-                        Some(parse_positive_build_id("--compiler-build", tokens.next())?);
+                    compiler_build = Some(parse_positive_build_id_into(
+                        "--compiler-build",
+                        tokens.next(),
+                        err_out,
+                    )?);
                 }
                 "--linker-build" if linker_build.is_none() => {
-                    linker_build = Some(parse_positive_build_id("--linker-build", tokens.next())?);
+                    linker_build = Some(parse_positive_build_id_into(
+                        "--linker-build",
+                        tokens.next(),
+                        err_out,
+                    )?);
                 }
-                _ => return Err(unsupported()),
+                _ => {
+                    write_unsupported(err_out);
+                    return None;
+                }
             }
         }
         let layout = layout.unwrap_or(NativeLayout::Standalone);
         if frozen.is_some() && layout == NativeLayout::Sandbox {
-            return Err(String::from(
-                "native_process: --frozen does not support --sandbox layout",
-            ));
+            err_out.push_str("native_process: --frozen does not support --sandbox layout");
+            return None;
         }
         if exec && layout != NativeLayout::Standalone {
-            return Err(String::from(
-                "native_process: --exec is only supported with standalone layout",
-            ));
+            err_out.push_str("native_process: --exec is only supported with standalone layout");
+            return None;
         }
-        Ok(Self {
+        Some(Self {
             layout,
             exec,
             frozen,
             compiler_build,
             linker_build,
         })
+    }
+
+    /// Parses an exact `vm_exec(backend="native", cmd=...)` command string.
+    ///
+    /// Accepted forms:
+    /// - `"build"` / `"build --standalone"` -> compile+link `out/app.elf` (compile-only default)
+    /// - `"build --exec"` / `"build --standalone --exec"` -> compile+link and execute in child worker
+    /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
+    /// - `"build --kernel"` -> compile+link higher-half `out/kernel.elf` (compile-only)
+    /// - `"build --frozen SHA256 [--exec|--kernel]"` -> use only the named source volume
+    /// - Any form may append `--compiler-build ID` and/or `--linker-build ID` to compile or link
+    ///   with a pinned native build's `app.elf`.
+    pub fn parse_command(raw: &str) -> Result<Self, String> {
+        let mut err = String::new();
+        Self::parse_command_into(raw, &mut err).ok_or(err)
     }
 
     /// Resolves and validates `kernel_output` for [`BuildBackend::NativeProcess`].
@@ -237,9 +299,11 @@ impl NativeBuildSpec {
             if let Some(ref name) = kernel_output
                 && name != expected
             {
-                return Err(format!(
-                    "native_process kernel layout always publishes '{expected}'"
-                ));
+                let mut err = String::with_capacity(48 + expected.len());
+                err.push_str("native_process kernel layout always publishes '");
+                err.push_str(expected);
+                err.push('\'');
+                return Err(err);
             }
             Ok(Some(String::from(expected)))
         } else if kernel_output.is_some() {
@@ -283,16 +347,18 @@ impl BackendStatus {
     }
 }
 
-/// Formats the canonical backend availability summary reported by build discovery actions.
-pub fn format_backends_report(
+/// Appends the canonical backend availability summary directly into `out`, preserving any
+/// existing prefix in `out`.
+pub fn append_backends_report_into(
     default: BuildBackend,
     linux_status: BackendStatus,
     native_status: BackendStatus,
-) -> String {
+    out: &mut String,
+) {
     let def_s = default.as_str();
     let lin_s = linux_status.as_str();
     let nat_s = native_status.as_str();
-    let mut out = String::with_capacity(42 + def_s.len() + lin_s.len() + nat_s.len());
+    out.reserve(42 + def_s.len() + lin_s.len() + nat_s.len());
     out.push_str("default=");
     out.push_str(def_s);
     out.push_str(" backends=linux_guest(");
@@ -300,6 +366,28 @@ pub fn format_backends_report(
     out.push_str("),native_process(");
     out.push_str(nat_s);
     out.push(')');
+}
+
+/// Writes the canonical backend availability summary directly into `out`, clearing `out` first
+/// and reusing its buffer capacity.
+pub fn format_backends_report_into(
+    default: BuildBackend,
+    linux_status: BackendStatus,
+    native_status: BackendStatus,
+    out: &mut String,
+) {
+    out.clear();
+    append_backends_report_into(default, linux_status, native_status, out);
+}
+
+/// Formats the canonical backend availability summary reported by build discovery actions.
+pub fn format_backends_report(
+    default: BuildBackend,
+    linux_status: BackendStatus,
+    native_status: BackendStatus,
+) -> String {
+    let mut out = String::new();
+    append_backends_report_into(default, linux_status, native_status, &mut out);
     out
 }
 
@@ -745,18 +833,73 @@ impl<'s> CollisionSlots<'s> {
     }
 }
 
-/// Zero-allocation borrowed variant of [`select_workspace_inputs`], appending selected `(rel, bytes)`
-/// slices directly into `out`.
-pub fn select_workspace_inputs_ref<'a>(
+/// Zero-allocation borrowed variant of [`select_workspace_inputs`] that also writes any
+/// validation error directly into reusable `err_out`.
+///
+/// Returns `true` on success (with `err_out` cleared) or `false` after writing the diagnostic
+/// message into `err_out`.
+pub fn select_workspace_inputs_ref_into<'a>(
     snap: &'a [(String, String)],
     declared: Option<&str>,
     interactive: bool,
     reserved: &[&str],
     out: &mut Vec<(&'a str, &'a [u8])>,
-) -> Result<(), String> {
+    err_out: &mut String,
+) -> bool {
     out.clear();
-    let mut stack_cols = [ColSlot::EMPTY; 512];
+    err_out.clear();
     if let Some(raw) = declared {
+        if snap.len() <= 16 {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rel = trimmed.strip_prefix("/ram/").unwrap_or(trimmed);
+                if !is_safe_workspace_path(rel) {
+                    err_out.push_str("invalid declared input path: ");
+                    err_out.push_str(rel);
+                    return false;
+                }
+                if reserved.iter().any(|r| paths_collide(rel, r)) {
+                    err_out.push_str("reserved workspace path cannot be declared: ");
+                    err_out.push_str(rel);
+                    return false;
+                }
+                let mut duplicate = false;
+                for &(prev, _) in out.iter() {
+                    if prev == rel {
+                        duplicate = true;
+                        break;
+                    }
+                    if paths_collide(prev, rel) {
+                        err_out.push_str("conflicting declared input path: ");
+                        err_out.push_str(rel);
+                        return false;
+                    }
+                }
+                if duplicate {
+                    continue;
+                }
+                let mut found = None;
+                for (path, body) in snap {
+                    let srel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
+                    if srel == rel {
+                        found = Some((srel, body.as_bytes()));
+                        break;
+                    }
+                }
+                let Some((srel, bytes)) = found else {
+                    err_out.push_str("declared input not found in /ram: ");
+                    err_out.push_str(rel);
+                    return false;
+                };
+                out.push((srel, bytes));
+            }
+            return true;
+        }
+
+        let mut stack_cols = [ColSlot::EMPTY; 512];
         let mut inline_slots = [StrHashSlot::EMPTY; 256];
         let mut heap_slots: Vec<StrHashSlot> = Vec::new();
         let snap_slots: &mut [StrHashSlot] = if snap.len() <= 128 {
@@ -802,17 +945,23 @@ pub fn select_workspace_inputs_ref<'a>(
             }
             let rel = trimmed.strip_prefix("/ram/").unwrap_or(trimmed);
             if !is_safe_workspace_path(rel) {
-                return Err(format!("invalid declared input path: {rel}"));
+                err_out.push_str("invalid declared input path: ");
+                err_out.push_str(rel);
+                return false;
             }
             if reserved.iter().any(|r| paths_collide(rel, r)) {
-                return Err(format!("reserved workspace path cannot be declared: {rel}"));
+                err_out.push_str("reserved workspace path cannot be declared: ");
+                err_out.push_str(rel);
+                return false;
             }
             let (status, full_h) = seen.classify_collision(out, rel);
             if status == 1 {
                 continue;
             }
             if status != 0 {
-                return Err(format!("conflicting declared input path: {rel}"));
+                err_out.push_str("conflicting declared input path: ");
+                err_out.push_str(rel);
+                return false;
             }
             let mut pos = (full_h as usize) & smask;
             let mut found = None;
@@ -827,19 +976,39 @@ pub fn select_workspace_inputs_ref<'a>(
                 pos = (pos + 1) & smask;
             }
             let Some((srel, bytes)) = found else {
-                return Err(format!("declared input not found in /ram: {rel}"));
+                err_out.push_str("declared input not found in /ram: ");
+                err_out.push_str(rel);
+                return false;
             };
             let out_idx = out.len();
             out.push((srel, bytes));
             seen.insert_path_hashed(out, srel, full_h, out_idx);
         }
-        return Ok(());
+        return true;
     }
 
     if interactive {
-        return Ok(());
+        return true;
     }
 
+    if snap.len() <= 16 {
+        for (path, body) in snap {
+            let rel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
+            if !is_safe_workspace_path(rel)
+                || paths_collide(rel, "apps")
+                || reserved.iter().any(|r| paths_collide(rel, r))
+            {
+                continue;
+            }
+            if out.iter().any(|&(prev, _)| paths_collide(prev, rel)) {
+                continue;
+            }
+            out.push((rel, body.as_bytes()));
+        }
+        return true;
+    }
+
+    let mut stack_cols = [ColSlot::EMPTY; 512];
     let mut seen = CollisionSlots::new(&mut stack_cols);
     for (path, body) in snap {
         let rel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
@@ -857,7 +1026,24 @@ pub fn select_workspace_inputs_ref<'a>(
         out.push((rel, body.as_bytes()));
         seen.insert_path_hashed(out, rel, full_h, out_idx);
     }
-    Ok(())
+    true
+}
+
+/// Zero-allocation borrowed variant of [`select_workspace_inputs`], appending selected `(rel, bytes)`
+/// slices directly into `out`.
+pub fn select_workspace_inputs_ref<'a>(
+    snap: &'a [(String, String)],
+    declared: Option<&str>,
+    interactive: bool,
+    reserved: &[&str],
+    out: &mut Vec<(&'a str, &'a [u8])>,
+) -> Result<(), String> {
+    let mut err = String::new();
+    if select_workspace_inputs_ref_into(snap, declared, interactive, reserved, out, &mut err) {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 /// Scopes `/ram` snapshot entries into the input workspace for a builder invocation.
@@ -1131,10 +1317,7 @@ where
 
 /// Parses validated `CRWS0001` workspace entries into reusable `out`, retaining existing
 /// `String` and `Vec<u8>` buffer capacities across repeated invocations.
-pub fn parse_workspace_entries_into(
-    disk: &[u8],
-    out: &mut Vec<File>,
-) -> Result<(), &'static str> {
+pub fn parse_workspace_entries_into(disk: &[u8], out: &mut Vec<File>) -> Result<(), &'static str> {
     let mut idx = 0usize;
     let res = scan_workspace_entries(disk, |count, path, payload| {
         if idx == 0 {
@@ -1158,7 +1341,7 @@ pub fn parse_workspace_entries_into(
     Ok(())
 }
 
-fn push_log_tail_bytes(raw: &[u8], out: &mut String) -> bool {
+fn append_log_tail_bytes(raw: &[u8], out: &mut String) -> bool {
     if raw.is_empty() {
         return false;
     }
@@ -1166,12 +1349,19 @@ fn push_log_tail_bytes(raw: &[u8], out: &mut String) -> bool {
     while start < raw.len() && (raw[start] & 0xC0) == 0x80 {
         start += 1;
     }
-    out.clear();
     match core::str::from_utf8(&raw[start..]) {
         Ok(s) => out.push_str(s),
         Err(_) => out.push_str(&String::from_utf8_lossy(&raw[start..])),
     }
     true
+}
+
+fn push_log_tail_bytes(raw: &[u8], out: &mut String) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    out.clear();
+    append_log_tail_bytes(raw, out)
 }
 
 /// Writes the last 6000 bytes of the guest log into caller-owned `out`, returning `true` when
@@ -1194,11 +1384,49 @@ pub fn log_tail(files: &[File]) -> Option<String> {
     log_tail_into(files, &mut out).then_some(out)
 }
 
-fn with_diag(reason: impl core::fmt::Display, diag: Option<String>) -> String {
-    match diag {
-        Some(tail) if !tail.is_empty() => format!("{reason}\n{tail}"),
-        _ => format!("{reason}"),
+fn push_u64_dec(dst: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        dst.push_str(s);
+    }
+}
+
+fn format_diag_str(reason: &str, log: Option<&[u8]>) -> String {
+    let tail_cap = log.map_or(0, |raw| raw.len().min(6000) + 1);
+    let mut out = String::with_capacity(reason.len() + tail_cap);
+    out.push_str(reason);
+    if let Some(raw) = log
+        && !raw.is_empty()
+    {
+        out.push('\n');
+        let _ = append_log_tail_bytes(raw, &mut out);
+    }
+    out
+}
+
+fn format_diag_exit(status: u8, code: u64, log: Option<&[u8]>) -> String {
+    let tail_cap = log.map_or(0, |raw| raw.len().min(6000) + 1);
+    let mut out = String::with_capacity(48 + tail_cap);
+    out.push_str("exit_status=");
+    push_u64_dec(&mut out, u64::from(status));
+    out.push_str(" shutdown=");
+    push_u64_dec(&mut out, code);
+    if let Some(raw) = log
+        && !raw.is_empty()
+    {
+        out.push('\n');
+        let _ = append_log_tail_bytes(raw, &mut out);
+    }
+    out
 }
 
 fn inspect_workspace_status_and_log<'a>(
@@ -1218,12 +1446,6 @@ fn inspect_workspace_status_and_log<'a>(
     Ok((log_slice, status))
 }
 
-fn diag_from_log_slice(log: Option<&[u8]>) -> Option<String> {
-    let raw = log?;
-    let mut out = String::new();
-    push_log_tail_bytes(raw, &mut out).then_some(out)
-}
-
 // Reads the files, the command status and the shutdown code of a guest that shut down.
 fn guest_output_for(
     disk: &[u8],
@@ -1232,23 +1454,17 @@ fn guest_output_for(
     out: &mut Vec<File>,
 ) -> Result<(), String> {
     let Some(code) = shutdown else {
-        let diag = inspect_workspace_status_and_log(disk)
+        let log = inspect_workspace_status_and_log(disk)
             .ok()
-            .and_then(|(log, _)| diag_from_log_slice(log));
-        return Err(with_diag("guest interrupted before shutdown", diag));
+            .and_then(|(log, _)| log);
+        return Err(format_diag_str("guest interrupted before shutdown", log));
     };
     let (log, status) = inspect_workspace_status_and_log(disk).map_err(String::from)?;
     let Some(status) = status else {
-        return Err(with_diag(
-            "missing or invalid guest status",
-            diag_from_log_slice(log),
-        ));
+        return Err(format_diag_str("missing or invalid guest status", log));
     };
     if !is_ok(status, code) {
-        return Err(with_diag(
-            format!("exit_status={status} shutdown={code}"),
-            diag_from_log_slice(log),
-        ));
+        return Err(format_diag_exit(status, code, log));
     }
     parse_workspace_entries_into(disk, out).map_err(String::from)
 }
@@ -1272,16 +1488,26 @@ pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, St
     Ok(files)
 }
 
-/// Reads the result of an installed application. The files of a failed application
-/// hold its status and its log. `application_failure` makes the reason from them.
-pub fn decode_application(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
-    let mut files = Vec::new();
+/// Reusable-buffer variant of [`decode_application`] updating `out` in place when execution
+/// completes with a valid status code.
+pub fn decode_application_into(
+    disk: &[u8],
+    shutdown: Option<u64>,
+    out: &mut Vec<File>,
+) -> Result<(), String> {
     guest_output_for(
         disk,
         shutdown,
         |status, code| code == if status == 0 { 0 } else { 2 },
-        &mut files,
-    )?;
+        out,
+    )
+}
+
+/// Reads the result of an installed application. The files of a failed application
+/// hold its status and its log. `application_failure` makes the reason from them.
+pub fn decode_application(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
+    let mut files = Vec::new();
+    decode_application_into(disk, shutdown, &mut files)?;
     Ok(files)
 }
 
@@ -1504,7 +1730,7 @@ impl Builds {
     }
 
     /// Summarizes all currently pinned builds as `(build_id, [(artifact_name, bytes, is_kernel)])`.
-    pub fn pinned_summary(&self) -> Vec<(u64, Vec<(&str, usize, bool)>)> {
+    pub fn pinned_summary(&self) -> Vec<PinnedBuildSummary<'_>> {
         let mut out = Vec::with_capacity(self.pinned.len());
         for p in &self.pinned {
             let mut items = Vec::with_capacity(p.outputs.len());
@@ -1517,6 +1743,54 @@ impl Builds {
             }
             out.push((p.id, items));
         }
+        out
+    }
+
+    /// Appends a compact JSON status summary of the active and pinned builds directly into `out`,
+    /// preserving any existing prefix in `out` with zero heap allocations.
+    pub fn append_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"generation\":");
+        push_u64_dec(out, self.generation);
+        out.push_str(",\"backend\":");
+        match self.backend {
+            Some(b) => {
+                out.push('"');
+                out.push_str(b.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"outputs_count\":");
+        push_usize(out, self.outputs.len());
+        out.push_str(",\"pinned_count\":");
+        push_usize(out, self.pinned.len());
+        out.push_str(",\"pinned\":[");
+        for (idx, p) in self.pinned.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            push_u64_dec(out, p.id);
+            out.push_str(",\"backend\":\"");
+            out.push_str(p.backend.as_str());
+            out.push_str("\",\"artifacts\":");
+            push_usize(out, p.outputs.len());
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+
+    /// Writes a compact JSON status summary of the active and pinned builds directly into `out`,
+    /// clearing `out` first and reusing its buffer capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_status_json_into(out);
+    }
+
+    /// Serializes a compact JSON status summary of the active and pinned builds.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(96 + self.pinned.len() * 64);
+        self.append_status_json_into(&mut out);
         out
     }
 

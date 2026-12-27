@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -280,10 +279,9 @@ impl BootBudgetVerdict {
         push_bool(out, self.no_pre_desktop_blocking_ok);
     }
 
-    /// Appends [`Self::waterfall_lines`] joined by newlines directly into `out` with zero
-    /// intermediate heap allocations.
-    pub fn format_waterfall_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends [`Self::waterfall_lines`] joined by newlines directly into `out`, preserving any
+    /// existing prefix in `out`.
+    pub fn append_waterfall_into(&self, out: &mut String) {
         self.push_waterfall_header_into(out);
         for res in &self.stages {
             out.push('\n');
@@ -295,16 +293,23 @@ impl BootBudgetVerdict {
         }
     }
 
+    /// Writes [`Self::waterfall_lines`] joined by newlines directly into `out`, clearing `out`
+    /// first and reusing its buffer capacity with zero intermediate heap allocations.
+    pub fn format_waterfall_into(&self, out: &mut String) {
+        out.clear();
+        self.append_waterfall_into(out);
+    }
+
     /// Joins [`Self::waterfall_lines`] into a newline-delimited summary.
     pub fn format_waterfall(&self) -> String {
         let mut out = String::with_capacity(640 + self.violations.len() * 64);
-        self.format_waterfall_into(&mut out);
+        self.append_waterfall_into(&mut out);
         out
     }
 
     /// Appends the budget verdict JSON (with optional rolling history & persistence status)
-    /// directly into `out`, reusing existing `String` capacity with zero intermediate allocations.
-    pub fn write_json_into(
+    /// directly into `out`, preserving any existing prefix in `out`.
+    pub fn append_json_into(
         &self,
         history: Option<&BootHistoryRing>,
         persisted: Option<(bool, &str)>,
@@ -370,7 +375,7 @@ impl BootBudgetVerdict {
         out.push(']');
         if let Some(ring) = history {
             out.push_str(",\"history\":");
-            ring.write_json_into(out);
+            ring.append_json_into(out);
         }
         if let Some((ok, note)) = persisted {
             out.push_str(",\"persisted\":");
@@ -381,17 +386,29 @@ impl BootBudgetVerdict {
         out.push_str("}\n");
     }
 
+    /// Writes the budget verdict JSON (with optional rolling history & persistence status)
+    /// directly into `out`, clearing `out` first and reusing its buffer capacity.
+    pub fn write_json_into(
+        &self,
+        history: Option<&BootHistoryRing>,
+        persisted: Option<(bool, &str)>,
+        out: &mut String,
+    ) {
+        out.clear();
+        self.append_json_into(history, persisted, out);
+    }
+
     /// Serializes the budget verdict and waterfall summary to JSON.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(1536);
-        self.write_json_into(None, None, &mut out);
+        self.append_json_into(None, None, &mut out);
         out
     }
 
     /// Serializes the budget verdict, waterfall summary, and rolling history ring together.
     pub fn to_json_with_history(&self, history: &BootHistoryRing) -> String {
         let mut out = String::with_capacity(3072);
-        self.write_json_into(Some(history), None, &mut out);
+        self.append_json_into(Some(history), None, &mut out);
         out
     }
 
@@ -402,32 +419,36 @@ impl BootBudgetVerdict {
         persisted: Option<(bool, &str)>,
     ) -> String {
         let mut out = String::with_capacity(3072);
-        self.write_json_into(Some(history), persisted, &mut out);
+        self.append_json_into(Some(history), persisted, &mut out);
         out
     }
 }
 
 fn push_waterfall_stage_line_into(out: &mut String, res: &StageBudgetResult) {
+    const SPACES: &str = "                   ";
+    const HASHES: &str = "################";
+    const BANGS: &str = "!!!!!!!!!!!!!!!!";
+    const DOTS: &str = "................";
+
     let budget_ms_tenths = res.budget_us / 100;
     let stage_name = res.stage.as_str();
     let status_name = res.status.as_str();
     out.push_str(stage_name);
-    for _ in stage_name.len()..19 {
-        out.push(' ');
+    if stage_name.len() < 19 {
+        out.push_str(&SPACES[..19 - stage_name.len()]);
     }
     out.push(' ');
     out.push_str(status_name);
-    for _ in status_name.len()..11 {
-        out.push(' ');
+    if status_name.len() < 11 {
+        out.push_str(&SPACES[..11 - status_name.len()]);
     }
     out.push_str(" [");
     match res.utilization_pct {
         Some(pct) => {
             let filled = ((pct.min(100) * 16 + 50) / 100) as usize;
-            let fill_ch = if res.overrun_us > 0 { '!' } else { '#' };
-            for i in 0..16 {
-                out.push(if i < filled { fill_ch } else { '.' });
-            }
+            let fill_src = if res.overrun_us > 0 { BANGS } else { HASHES };
+            out.push_str(&fill_src[..filled]);
+            out.push_str(&DOTS[..16 - filled]);
         }
         None => out.push_str("????????????????"),
     }
@@ -437,11 +458,11 @@ fn push_waterfall_stage_line_into(out: &mut String, res: &StageBudgetResult) {
             let actual_ms_tenths = actual / 100;
             push_u64(out, actual_ms_tenths / 10);
             out.push('.');
-            push_u64(out, actual_ms_tenths % 10);
+            out.push((b'0' + (actual_ms_tenths % 10) as u8) as char);
             out.push_str("ms/");
             push_u64(out, budget_ms_tenths / 10);
             out.push('.');
-            push_u64(out, budget_ms_tenths % 10);
+            out.push((b'0' + (budget_ms_tenths % 10) as u8) as char);
             out.push_str("ms ");
             let signed_delta = res.headroom_us.unwrap_or(0);
             if signed_delta >= 0 {
@@ -449,14 +470,14 @@ fn push_waterfall_stage_line_into(out: &mut String, res: &StageBudgetResult) {
                 out.push_str("headroom=");
                 push_u64(out, d / 1000);
                 out.push('.');
-                push_u64(out, (d % 1000) / 100);
+                out.push((b'0' + ((d % 1000) / 100) as u8) as char);
                 out.push_str("ms");
             } else {
                 let over = signed_delta.unsigned_abs();
                 out.push_str("overrun=+");
                 push_u64(out, over / 1000);
                 out.push('.');
-                push_u64(out, (over % 1000) / 100);
+                out.push((b'0' + ((over % 1000) / 100) as u8) as char);
                 out.push_str("ms");
             }
             out.push_str(" (");
@@ -467,7 +488,7 @@ fn push_waterfall_stage_line_into(out: &mut String, res: &StageBudgetResult) {
             out.push_str("missing/");
             push_u64(out, budget_ms_tenths / 10);
             out.push('.');
-            push_u64(out, budget_ms_tenths % 10);
+            out.push((b'0' + (budget_ms_tenths % 10) as u8) as char);
             out.push_str("ms");
         }
     }
@@ -594,8 +615,9 @@ impl BootTraceComparison {
         &self.stages[stage.index()]
     }
 
-    /// Appends JSON representation of the trace comparison directly into `out`.
-    pub fn write_json_into(&self, out: &mut String) {
+    /// Appends JSON representation of the trace comparison directly into `out`, preserving any
+    /// existing prefix in `out`.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"passed\":");
         push_bool(out, self.passed);
         out.push_str(",\"candidate_monotonic_ok\":");
@@ -645,10 +667,17 @@ impl BootTraceComparison {
         out.push_str("]}\n");
     }
 
+    /// Writes JSON representation of the trace comparison directly into `out`, clearing `out`
+    /// first and reusing its buffer capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
     /// Serializes the comparison result to JSON for `POST /boot/budget/compare`.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(1536);
-        self.write_json_into(&mut out);
+        self.append_json_into(&mut out);
         out
     }
 }
@@ -1039,8 +1068,9 @@ impl BootHistoryRing {
         }
     }
 
-    /// Appends rolling percentiles (`p50`/`p95`/`max`) and retained entries directly into `out`.
-    pub fn write_json_into(&self, out: &mut String) {
+    /// Appends rolling percentiles (`p50`/`p95`/`max`) and retained entries directly into `out`,
+    /// preserving any existing prefix in `out`.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"magic\":\"CRNBTR01\",\"capacity\":");
         push_u64(out, HISTORY_CAPACITY as u64);
         out.push_str(",\"count\":");
@@ -1097,10 +1127,17 @@ impl BootHistoryRing {
         out.push_str("]}");
     }
 
+    /// Writes rolling percentiles (`p50`/`p95`/`max`) and retained entries directly into `out`,
+    /// clearing `out` first and reusing its buffer capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
     /// Serializes rolling percentiles (`p50`/`p95`/`max`) and retained entries to JSON.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(2048);
-        self.write_json_into(&mut out);
+        self.append_json_into(&mut out);
         out
     }
 }
@@ -1203,7 +1240,8 @@ pub fn evaluate_boot_budget_summary(
     }
 }
 
-/// Evaluates a [`ColdBootTrace`] directly into caller-owned `out`, reusing all vector capacities.
+/// Evaluates a [`ColdBootTrace`] directly into caller-owned `out`, reusing all vector and
+/// violation `String` capacities with zero steady-state heap allocations.
 pub fn evaluate_boot_budget_into(
     trace: &ColdBootTrace,
     profile: BootBudgetProfile,
@@ -1212,15 +1250,16 @@ pub fn evaluate_boot_budget_into(
     out.profile = profile;
     out.missing_stages.clear();
     out.failed_stages.clear();
-    out.violations.clear();
+    let mut viol_pool = ViolationPool::new(&mut out.violations);
     let (monotonic_ok, no_pre_desktop_blocking_ok, _, _) = evaluate_boot_budget_core(
         trace,
         profile,
         &mut out.stages,
         Some(&mut out.missing_stages),
         Some(&mut out.failed_stages),
-        Some(&mut out.violations),
+        Some(&mut viol_pool),
     );
+    viol_pool.finish();
     out.monotonic_ok = monotonic_ok;
     out.no_pre_desktop_blocking_ok = no_pre_desktop_blocking_ok;
     out.passed = monotonic_ok
@@ -1256,13 +1295,48 @@ pub fn evaluate_boot_budget(
     verdict
 }
 
+struct ViolationPool<'a> {
+    vec: &'a mut Vec<String>,
+    used: usize,
+}
+
+impl<'a> ViolationPool<'a> {
+    fn new(vec: &'a mut Vec<String>) -> Self {
+        Self { vec, used: 0 }
+    }
+
+    #[inline]
+    fn slot(&mut self, cap_hint: usize) -> &mut String {
+        let idx = self.used;
+        self.used += 1;
+        if idx < self.vec.len() {
+            let s = &mut self.vec[idx];
+            s.clear();
+            s
+        } else {
+            self.vec.push(String::with_capacity(cap_hint));
+            &mut self.vec[idx]
+        }
+    }
+
+    #[inline]
+    fn push_static(&mut self, msg: &str) {
+        let s = self.slot(msg.len());
+        s.push_str(msg);
+    }
+
+    fn finish(self) {
+        self.vec.truncate(self.used);
+    }
+}
+
 fn evaluate_boot_budget_core(
     trace: &ColdBootTrace,
     profile: BootBudgetProfile,
     results: &mut [StageBudgetResult; 5],
     mut missing_stages: Option<&mut Vec<BootStage>>,
     mut failed_stages: Option<&mut Vec<BootStage>>,
-    mut violations: Option<&mut Vec<String>>,
+    mut violations: Option<&mut ViolationPool<'_>>,
 ) -> (bool, bool, u8, u8) {
     let inv = check_trace_invariants_into(trace, violations.as_deref_mut());
     let budgets = profile.budgets();
@@ -1281,7 +1355,10 @@ fn evaluate_boot_budget_core(
                     v.push(stage);
                 }
                 if let Some(ref mut viols) = violations {
-                    viols.push(format!("missing required milestone for {}", stage.as_str()));
+                    let st = stage.as_str();
+                    let s = viols.slot(31 + st.len());
+                    s.push_str("missing required milestone for ");
+                    s.push_str(st);
                 }
                 StageBudgetResult {
                     stage,
@@ -1310,13 +1387,16 @@ fn evaluate_boot_budget_core(
                         v.push(stage);
                     }
                     if let Some(ref mut viols) = violations {
-                        viols.push(format!(
-                            "{} exceeded budget: actual={}us budget={}us overrun={}us",
-                            stage.as_str(),
-                            actual,
-                            budget_us,
-                            overrun_us
-                        ));
+                        let st = stage.as_str();
+                        let s = viols.slot(96 + st.len());
+                        s.push_str(st);
+                        s.push_str(" exceeded budget: actual=");
+                        push_u64(s, actual);
+                        s.push_str("us budget=");
+                        push_u64(s, budget_us);
+                        s.push_str("us overrun=");
+                        push_u64(s, overrun_us);
+                        s.push_str("us");
                     }
                     StageStatus::OverBudget
                 };
@@ -1402,7 +1482,7 @@ pub fn compare_boot_traces_summary(
 }
 
 /// Compares `baseline` and `candidate` traces stage-by-stage directly into `out`, reusing all
-/// vector capacities.
+/// vector and violation `String` capacities with zero steady-state heap allocations.
 pub fn compare_boot_traces_into(
     baseline: &ColdBootTrace,
     candidate: &ColdBootTrace,
@@ -1412,7 +1492,7 @@ pub fn compare_boot_traces_into(
     out.thresholds = thresholds;
     out.regressed_stages.clear();
     out.missing_in_candidate.clear();
-    out.violations.clear();
+    let mut viol_pool = ViolationPool::new(&mut out.violations);
     let (
         monotonic_ok,
         no_pre_desktop_blocking_ok,
@@ -1428,8 +1508,9 @@ pub fn compare_boot_traces_into(
         &mut out.stages,
         Some(&mut out.regressed_stages),
         Some(&mut out.missing_in_candidate),
-        Some(&mut out.violations),
+        Some(&mut viol_pool),
     );
+    viol_pool.finish();
     out.passed = passed;
     out.candidate_monotonic_ok = monotonic_ok;
     out.candidate_no_pre_desktop_blocking_ok = no_pre_desktop_blocking_ok;
@@ -1475,7 +1556,7 @@ fn compare_boot_traces_core(
     comparisons: &mut [StageComparison; 5],
     mut regressed_stages: Option<&mut Vec<BootStage>>,
     mut missing_in_candidate: Option<&mut Vec<BootStage>>,
-    mut violations: Option<&mut Vec<String>>,
+    mut violations: Option<&mut ViolationPool<'_>>,
 ) -> (bool, bool, usize, Option<BootStage>, u8, u8, bool) {
     let base_us = extract_stage_durations(baseline);
     let cand_us = extract_stage_durations(candidate);
@@ -1519,14 +1600,18 @@ fn compare_boot_traces_core(
                         r.push(stage);
                     }
                     if let Some(ref mut viols) = violations {
-                        viols.push(format!(
-                            "{} regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
-                            stage.as_str(),
-                            base,
-                            cand,
-                            cand - base,
-                            allowed
-                        ));
+                        let st = stage.as_str();
+                        let s = viols.slot(112 + st.len());
+                        s.push_str(st);
+                        s.push_str(" regressed: baseline=");
+                        push_u64(s, base);
+                        s.push_str("us candidate=");
+                        push_u64(s, cand);
+                        s.push_str("us (+");
+                        push_u64(s, cand - base);
+                        s.push_str("us > allowed ");
+                        push_u64(s, allowed);
+                        s.push_str("us)");
                     }
                     let cand_key = (true, excess, cand - base, delta_bps.unwrap_or(0), stage);
                     if worst.is_none_or(|w| {
@@ -1559,11 +1644,12 @@ fn compare_boot_traces_core(
                     m.push(stage);
                 }
                 if let Some(ref mut viols) = violations {
-                    viols.push(format!(
-                        "{} missing or invalid in candidate (baseline={}us)",
-                        stage.as_str(),
-                        base
-                    ));
+                    let st = stage.as_str();
+                    let s = viols.slot(64 + st.len());
+                    s.push_str(st);
+                    s.push_str(" missing or invalid in candidate (baseline=");
+                    push_u64(s, base);
+                    s.push_str("us)");
                 }
                 if worst.is_none() {
                     worst = Some((false, base, base, i64::MAX, stage));
@@ -1605,9 +1691,7 @@ fn compare_boot_traces_core(
     if comparable_stages == 0
         && let Some(ref mut viols) = violations
     {
-        viols.push(String::from(
-            "no comparable stages present in baseline and candidate",
-        ));
+        viols.push_static("no comparable stages present in baseline and candidate");
     }
 
     let passed = inv.monotonic_ok
@@ -1667,7 +1751,7 @@ struct TraceInvariants {
 
 fn check_trace_invariants_into(
     trace: &ColdBootTrace,
-    mut violations: Option<&mut Vec<String>>,
+    mut violations: Option<&mut ViolationPool<'_>>,
 ) -> TraceInvariants {
     let mut monotonic_ok = true;
     let mut no_pre_desktop_blocking_ok = true;
@@ -1678,7 +1762,7 @@ fn check_trace_invariants_into(
     if trace.tsc_hz == 0 {
         monotonic_ok = false;
         if let Some(ref mut viols) = violations {
-            viols.push(String::from("non-monotonic trace: tsc_hz is 0"));
+            viols.push_static("non-monotonic trace: tsc_hz is 0");
         }
     }
 
@@ -1688,17 +1772,16 @@ fn check_trace_invariants_into(
             Some(nonzero) => {
                 monotonic_ok = false;
                 if let Some(ref mut viols) = violations {
-                    viols.push(format!(
-                        "non-monotonic efi_entry_us: expected 0, got {nonzero}us"
-                    ));
+                    let s = viols.slot(64);
+                    s.push_str("non-monotonic efi_entry_us: expected 0, got ");
+                    push_u64(s, nonzero);
+                    s.push_str("us");
                 }
             }
             None => {
                 monotonic_ok = false;
                 if let Some(ref mut viols) = violations {
-                    viols.push(String::from(
-                        "efi_entry_us is null despite has_efi_handoff=true",
-                    ));
+                    viols.push_static("efi_entry_us is null despite has_efi_handoff=true");
                 }
             }
         }
@@ -1771,10 +1854,13 @@ fn check_trace_invariants_into(
             monotonic_ok = false;
             inverted_stages[BootStage::UefiLoader.index()] = true;
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "inconsistent uefi_loader interval: efi_entry={efi_entry}us uefi_exit={uefi_exit}us efi_total_us={:?}",
-                    d.efi_total_us
-                ));
+                let s = viols.slot(112);
+                s.push_str("inconsistent uefi_loader interval: efi_entry=");
+                push_u64(s, efi_entry);
+                s.push_str("us uefi_exit=");
+                push_u64(s, uefi_exit);
+                s.push_str("us efi_total_us=");
+                push_opt_u64_debug(s, d.efi_total_us);
             }
         }
         if m.kernel_entry_us < uefi_exit
@@ -1783,10 +1869,13 @@ fn check_trace_invariants_into(
             monotonic_ok = false;
             inverted_stages[BootStage::UefiLoader.index()] = true;
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "inverted uefi_to_kernel_entry interval: uefi_exit={uefi_exit}us kernel_entry={}us dur={:?}",
-                    m.kernel_entry_us, d.uefi_to_kernel_entry_us
-                ));
+                let s = viols.slot(112);
+                s.push_str("inverted uefi_to_kernel_entry interval: uefi_exit=");
+                push_u64(s, uefi_exit);
+                s.push_str("us kernel_entry=");
+                push_u64(s, m.kernel_entry_us);
+                s.push_str("us dur=");
+                push_opt_u64_debug(s, d.uefi_to_kernel_entry_us);
             }
         }
     }
@@ -1797,10 +1886,13 @@ fn check_trace_invariants_into(
         monotonic_ok = false;
         inverted_stages[BootStage::KernelEarly.index()] = true;
         if let Some(ref mut viols) = violations {
-            viols.push(format!(
-                "inverted kernel_early interval: kernel_entry={}us smp={smp}us dur={:?}",
-                m.kernel_entry_us, d.kernel_to_smp_us
-            ));
+            let s = viols.slot(96);
+            s.push_str("inverted kernel_early interval: kernel_entry=");
+            push_u64(s, m.kernel_entry_us);
+            s.push_str("us smp=");
+            push_u64(s, smp);
+            s.push_str("us dur=");
+            push_opt_u64_debug(s, d.kernel_to_smp_us);
         }
     }
 
@@ -1814,10 +1906,12 @@ fn check_trace_invariants_into(
             monotonic_ok = false;
             inverted_stages[BootStage::DesktopInteractive.index()] = true;
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "inverted desktop_interactive interval: kernel_entry={}us frame={frame}us",
-                    m.kernel_entry_us
-                ));
+                let s = viols.slot(96);
+                s.push_str("inverted desktop_interactive interval: kernel_entry=");
+                push_u64(s, m.kernel_entry_us);
+                s.push_str("us frame=");
+                push_u64(s, frame);
+                s.push_str("us");
             }
         }
         if let Some(smp) = m.smp_ready_us
@@ -1826,10 +1920,13 @@ fn check_trace_invariants_into(
             monotonic_ok = false;
             inverted_stages[BootStage::DesktopInteractive.index()] = true;
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "inverted smp_to_first_desktop_frame interval: smp={smp}us frame={frame}us dur={:?}",
-                    d.smp_to_first_desktop_frame_us
-                ));
+                let s = viols.slot(112);
+                s.push_str("inverted smp_to_first_desktop_frame interval: smp=");
+                push_u64(s, smp);
+                s.push_str("us frame=");
+                push_u64(s, frame);
+                s.push_str("us dur=");
+                push_opt_u64_debug(s, d.smp_to_first_desktop_frame_us);
             }
         }
 
@@ -1838,10 +1935,14 @@ fn check_trace_invariants_into(
             if DEFERRED_POST_FRAME_PHASES.contains(&phase.name.as_str()) && phase.at_us < frame {
                 no_pre_desktop_blocking_ok = false;
                 if let Some(ref mut viols) = violations {
-                    viols.push(format!(
-                        "blocking work before desktop_interactive: phase '{}' ran at {}us (< frame {}us)",
-                        phase.name, phase.at_us, frame
-                    ));
+                    let s = viols.slot(96 + phase.name.len());
+                    s.push_str("blocking work before desktop_interactive: phase '");
+                    s.push_str(&phase.name);
+                    s.push_str("' ran at ");
+                    push_u64(s, phase.at_us);
+                    s.push_str("us (< frame ");
+                    push_u64(s, frame);
+                    s.push_str("us)");
                 }
             }
         }
@@ -1861,9 +1962,14 @@ fn check_trace_invariants_into(
             {
                 no_pre_desktop_blocking_ok = false;
                 if let Some(ref mut viols) = violations {
-                    viols.push(format!(
-                        "blocking work before desktop_interactive: {name} fired at {v}us (< frame {frame}us)"
-                    ));
+                    let s = viols.slot(96 + name.len());
+                    s.push_str("blocking work before desktop_interactive: ");
+                    s.push_str(name);
+                    s.push_str(" fired at ");
+                    push_u64(s, v);
+                    s.push_str("us (< frame ");
+                    push_u64(s, frame);
+                    s.push_str("us)");
                 }
             }
         }
@@ -1875,10 +1981,13 @@ fn check_trace_invariants_into(
         monotonic_ok = false;
         inverted_stages[BootStage::NetworkReady.index()] = true;
         if let Some(ref mut viols) = violations {
-            viols.push(format!(
-                "inverted nic_link_to_dhcp interval: nic={nic}us dhcp={dhcp}us dur={:?}",
-                d.nic_link_to_dhcp_us
-            ));
+            let s = viols.slot(96);
+            s.push_str("inverted nic_link_to_dhcp interval: nic=");
+            push_u64(s, nic);
+            s.push_str("us dhcp=");
+            push_u64(s, dhcp);
+            s.push_str("us dur=");
+            push_opt_u64_debug(s, d.nic_link_to_dhcp_us);
         }
     }
     if let (Some(nic), Some(net_end)) = (
@@ -1889,9 +1998,12 @@ fn check_trace_invariants_into(
         monotonic_ok = false;
         inverted_stages[BootStage::NetworkReady.index()] = true;
         if let Some(ref mut viols) = violations {
-            viols.push(format!(
-                "inverted network_ready interval: nic={nic}us net_end={net_end}us"
-            ));
+            let s = viols.slot(80);
+            s.push_str("inverted network_ready interval: nic=");
+            push_u64(s, nic);
+            s.push_str("us net_end=");
+            push_u64(s, net_end);
+            s.push_str("us");
         }
     }
 
@@ -1901,10 +2013,13 @@ fn check_trace_invariants_into(
         monotonic_ok = false;
         inverted_stages[BootStage::FirstGuestPixel.index()] = true;
         if let Some(ref mut viols) = violations {
-            viols.push(format!(
-                "inverted first_guest_pixel interval: efi={efi}us pixel={pixel}us dur={:?}",
-                d.efi_to_first_app_pixel_us
-            ));
+            let s = viols.slot(96);
+            s.push_str("inverted first_guest_pixel interval: efi=");
+            push_u64(s, efi);
+            s.push_str("us pixel=");
+            push_u64(s, pixel);
+            s.push_str("us dur=");
+            push_opt_u64_debug(s, d.efi_to_first_app_pixel_us);
         }
     }
 
@@ -1912,10 +2027,16 @@ fn check_trace_invariants_into(
         if pair[0].at_us > pair[1].at_us {
             monotonic_ok = false;
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "non-monotonic phase timeline: '{}' at {}us precedes '{}' at {}us",
-                    pair[0].name, pair[0].at_us, pair[1].name, pair[1].at_us
-                ));
+                let s = viols.slot(80 + pair[0].name.len() + pair[1].name.len());
+                s.push_str("non-monotonic phase timeline: '");
+                s.push_str(&pair[0].name);
+                s.push_str("' at ");
+                push_u64(s, pair[0].at_us);
+                s.push_str("us precedes '");
+                s.push_str(&pair[1].name);
+                s.push_str("' at ");
+                push_u64(s, pair[1].at_us);
+                s.push_str("us");
             }
         }
     }
@@ -1930,7 +2051,7 @@ fn check_trace_invariants_into(
 fn check_chain(
     points: &[(&str, Option<u64>)],
     monotonic_ok: &mut bool,
-    mut violations: Option<&mut Vec<String>>,
+    mut violations: Option<&mut ViolationPool<'_>>,
 ) {
     let mut prev: Option<(&str, u64)> = None;
     for &(name, maybe_ts) in points {
@@ -1940,9 +2061,16 @@ fn check_chain(
         {
             *monotonic_ok = false;
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "non-monotonic milestone: {prev_name} ({prev_ts}us) > {name} ({ts}us)"
-                ));
+                let s = viols.slot(64 + prev_name.len() + name.len());
+                s.push_str("non-monotonic milestone: ");
+                s.push_str(prev_name);
+                s.push_str(" (");
+                push_u64(s, prev_ts);
+                s.push_str("us) > ");
+                s.push_str(name);
+                s.push_str(" (");
+                push_u64(s, ts);
+                s.push_str("us)");
             }
         }
         prev = Some((name, ts));
@@ -2032,6 +2160,17 @@ fn push_opt_u64(out: &mut String, v: Option<u64>) {
     match v {
         Some(n) => push_u64(out, n),
         None => out.push_str("null"),
+    }
+}
+
+fn push_opt_u64_debug(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            out.push_str("Some(");
+            push_u64(out, n);
+            out.push(')');
+        }
+        None => out.push_str("None"),
     }
 }
 

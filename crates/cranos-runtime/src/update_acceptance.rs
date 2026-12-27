@@ -13,7 +13,7 @@
 //! - forged/stale promotion rejection, and
 //! - zero-allocation steady-state boot-selection and promotion-gate verification.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use cranos_boot_info::slots::{
     BANKS, BootUpdate, CANDIDATE, Candidate, Image, MAX_IMAGE, MAX_META, MAX_TRIES, MIN_IMAGE,
@@ -183,35 +183,51 @@ pub fn describe_kernel_image(bytes: &[u8]) -> Result<(Image, ParsedKernelElf), K
     ))
 }
 
-/// Builds a valid higher-half x86-64 ELF64 kernel image (`MIN_IMAGE..=MAX_IMAGE`) tagged with `tag`.
-pub fn build_test_kernel_elf(tag: &[u8], total_size: usize) -> Vec<u8> {
+/// Writes a valid higher-half x86-64 ELF64 kernel image (`MIN_IMAGE..=MAX_IMAGE`) tagged with
+/// `tag` directly into reusable `out`, avoiding heap allocations when capacity is sufficient.
+pub fn build_test_kernel_elf_into(tag: &[u8], total_size: usize, out: &mut Vec<u8>) {
     let size = total_size.clamp(MIN_IMAGE, MAX_IMAGE);
-    let mut img = vec![0u8; size];
-    write_minimal_elf64_headers(&mut img, HIGHER_HALF_ENTRY);
+    out.clear();
+    out.resize(size, 0);
+    write_minimal_elf64_headers(out, HIGHER_HALF_ENTRY);
     // Minimal `nop; ret` body at offset 0x1000, followed by generation tag in trailing bytes.
-    img[0x1000] = 0x90;
-    img[0x1001] = 0xC3;
+    out[0x1000] = 0x90;
+    out[0x1001] = 0xC3;
     let copy_len = tag.len().min(size.saturating_sub(0x2000));
     if copy_len > 0 {
         let start = size - copy_len;
-        img[start..].copy_from_slice(&tag[..copy_len]);
+        out[start..].copy_from_slice(&tag[..copy_len]);
     }
+}
+
+/// Builds a valid higher-half x86-64 ELF64 kernel image (`MIN_IMAGE..=MAX_IMAGE`) tagged with `tag`.
+pub fn build_test_kernel_elf(tag: &[u8], total_size: usize) -> Vec<u8> {
+    let size = total_size.clamp(MIN_IMAGE, MAX_IMAGE);
+    let mut img = Vec::with_capacity(size);
+    build_test_kernel_elf_into(tag, size, &mut img);
     img
+}
+
+/// Writes a valid higher-half x86-64 ELF64 hung kernel image directly into reusable `out`.
+pub fn build_hung_kernel_elf_into(total_size: usize, out: &mut Vec<u8>) {
+    let size = total_size.clamp(MIN_IMAGE, MAX_IMAGE);
+    out.clear();
+    out.resize(size, 0);
+    write_minimal_elf64_headers(out, HIGHER_HALF_ENTRY);
+    // `cli; hlt; jmp -3` (matching scripts/test_efi_slots.py::build_hung_kernel_elf)
+    out[0x1000..0x1004].copy_from_slice(&[0xFA, 0xF4, 0xEB, 0xFC]);
 }
 
 /// Builds a valid higher-half x86-64 ELF64 kernel whose machine code disables IRQs and halts forever.
 pub fn build_hung_kernel_elf(total_size: usize) -> Vec<u8> {
     let size = total_size.clamp(MIN_IMAGE, MAX_IMAGE);
-    let mut img = vec![0u8; size];
-    write_minimal_elf64_headers(&mut img, HIGHER_HALF_ENTRY);
-    // `cli; hlt; jmp -3` (matching scripts/test_efi_slots.py::build_hung_kernel_elf)
-    img[0x1000..0x1004].copy_from_slice(&[0xFA, 0xF4, 0xEB, 0xFC]);
+    let mut img = Vec::with_capacity(size);
+    build_hung_kernel_elf_into(size, &mut img);
     img
 }
 
-/// Appends a `SLOTB.MET` manifest directly into `out` with zero temporary hex `String`s.
-pub fn format_candidate_manifest_into(image: Image, tries: u8, mirrored: bool, out: &mut String) {
-    out.clear();
+/// Appends a `SLOTB.MET` manifest directly into `out`, preserving any existing prefix in `out`.
+pub fn append_candidate_manifest_into(image: Image, tries: u8, mirrored: bool, out: &mut String) {
     out.push_str("tries=");
     push_u64_dec(out, tries as u64);
     if mirrored {
@@ -225,16 +241,23 @@ pub fn format_candidate_manifest_into(image: Image, tries: u8, mirrored: bool, o
     out.push('\n');
 }
 
+/// Writes a `SLOTB.MET` manifest directly into `out`, clearing `out` first with zero temporary
+/// hex `String`s.
+pub fn format_candidate_manifest_into(image: Image, tries: u8, mirrored: bool, out: &mut String) {
+    out.clear();
+    append_candidate_manifest_into(image, tries, mirrored, out);
+}
+
 /// Formats a `SLOTB.MET` manifest matching `boot_slots::write_candidate_later`.
 pub fn format_candidate_manifest(image: Image, tries: u8, mirrored: bool) -> String {
     let mut out = String::with_capacity(112);
-    format_candidate_manifest_into(image, tries, mirrored, &mut out);
+    append_candidate_manifest_into(image, tries, mirrored, &mut out);
     out
 }
 
-/// Appends a legacy pre-migration promoted `SLOTB.MET` record directly into `out`.
-pub fn format_legacy_promoted_manifest_into(image: Image, out: &mut String) {
-    out.clear();
+/// Appends a legacy pre-migration promoted `SLOTB.MET` record directly into `out`, preserving any
+/// existing prefix in `out`.
+pub fn append_legacy_promoted_manifest_into(image: Image, out: &mut String) {
     out.push_str("tries=0\npromoted=1\nsize=");
     push_u64_dec(out, image.size as u64);
     out.push_str("\nsha256=");
@@ -242,10 +265,17 @@ pub fn format_legacy_promoted_manifest_into(image: Image, out: &mut String) {
     out.push('\n');
 }
 
+/// Writes a legacy pre-migration promoted `SLOTB.MET` record directly into `out`, clearing `out`
+/// first.
+pub fn format_legacy_promoted_manifest_into(image: Image, out: &mut String) {
+    out.clear();
+    append_legacy_promoted_manifest_into(image, out);
+}
+
 /// Formats a legacy pre-migration promoted `SLOTB.MET` record (`tries=0`, `promoted=1`).
 pub fn format_legacy_promoted_manifest(image: Image) -> String {
     let mut out = String::with_capacity(112);
-    format_legacy_promoted_manifest_into(image, &mut out);
+    append_legacy_promoted_manifest_into(image, &mut out);
     out
 }
 
@@ -848,6 +878,41 @@ impl FaultInjectingBootStore {
         self.write_file(target, data.to_vec())
     }
 
+    /// Copies one ESP slot into another, reusing `dst`'s existing vector buffer with zero heap
+    /// allocation whenever no write fault is armed and `dst` already has capacity.
+    ///
+    /// Returns `None` if `src` is absent.
+    pub fn copy_file_within(
+        &mut self,
+        src: EspFile,
+        dst: EspFile,
+    ) -> Option<Result<(), StoreError>> {
+        let s_idx = src.index();
+        let d_idx = dst.index();
+        self.files[s_idx].as_ref()?;
+        if self.write_fault.is_none() {
+            if s_idx == d_idx {
+                self.write_count = self.write_count.saturating_add(1);
+                return Some(Ok(()));
+            }
+            let (src_slot, dst_slot) = if s_idx < d_idx {
+                let (left, right) = self.files.split_at_mut(d_idx);
+                (&left[s_idx], &mut right[0])
+            } else {
+                let (left, right) = self.files.split_at_mut(s_idx);
+                (&right[0], &mut left[d_idx])
+            };
+            if let (Some(src_bytes), Some(dst_vec)) = (src_slot.as_deref(), dst_slot.as_mut()) {
+                self.write_count = self.write_count.saturating_add(1);
+                dst_vec.clear();
+                dst_vec.extend_from_slice(src_bytes);
+                return Some(Ok(()));
+            }
+        }
+        let cloned = self.files[s_idx].as_deref()?.to_vec();
+        Some(self.write_file(dst, cloned))
+    }
+
     /// Transactional ESP file write with deterministic fault injection.
     pub fn write_file(&mut self, target: EspFile, data: Vec<u8>) -> Result<(), StoreError> {
         let step = self.write_count;
@@ -1419,13 +1484,9 @@ impl UpdateMachine {
             bank1_intact,
         })?;
 
-        let elf_bytes = self
-            .store
-            .file(EspFile::TrialImage)
-            .ok_or(UpdateError::MissingTrialMetadata)?
-            .to_vec();
         self.store
-            .write_file(EspFile::stable_image(plan.target_bank), elf_bytes)
+            .copy_file_within(EspFile::TrialImage, EspFile::stable_image(plan.target_bank))
+            .ok_or(UpdateError::MissingTrialMetadata)?
             .map_err(UpdateError::Store)?;
         self.store
             .write_file_copy(EspFile::stable_meta(plan.target_bank), &plan.record_bytes)
@@ -1514,12 +1575,11 @@ impl UpdateMachine {
         if !meta.promoted {
             return Ok(());
         }
-        let bytes = self
+        let trial_bytes = self
             .store
             .file(EspFile::TrialImage)
-            .ok_or(UpdateError::LegacyDigestMismatch)?
-            .to_vec();
-        let (img, _) = describe_kernel_image(&bytes).map_err(UpdateError::KernelElf)?;
+            .ok_or(UpdateError::LegacyDigestMismatch)?;
+        let (img, _) = describe_kernel_image(trial_bytes).map_err(UpdateError::KernelElf)?;
         if img != meta.image {
             return Err(UpdateError::LegacyDigestMismatch);
         }
@@ -1527,13 +1587,13 @@ impl UpdateMachine {
             generation: 1,
             image: img,
         }
-        .encode()
-        .to_vec();
+        .encode();
         self.store
-            .write_file(EspFile::Stable0Image, bytes)
+            .copy_file_within(EspFile::TrialImage, EspFile::Stable0Image)
+            .ok_or(UpdateError::LegacyDigestMismatch)?
             .map_err(UpdateError::Store)?;
         self.store
-            .write_file(EspFile::Stable0Meta, record)
+            .write_file_copy(EspFile::Stable0Meta, &record)
             .map_err(UpdateError::Store)?;
         Ok(())
     }
@@ -1575,9 +1635,9 @@ impl UpdateAcceptanceReport {
             && self.hw_watchdog_resets_verified >= 1
     }
 
-    /// Appends the Stage 5 update acceptance report as compact JSON directly into `out` with zero
-    /// intermediate formatting allocations.
-    pub fn write_json_into(&self, out: &mut String) {
+    /// Appends the Stage 5 update acceptance report as compact JSON directly into `out`,
+    /// preserving any existing prefix in `out` with zero intermediate formatting allocations.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"ok\":");
         out.push_str(if self.all_passed() { "true" } else { "false" });
         out.push_str(",\"promotion_cycles\":\"");
@@ -1615,10 +1675,17 @@ impl UpdateAcceptanceReport {
         out.push_str("}\n");
     }
 
+    /// Writes the Stage 5 update acceptance report as compact JSON directly into `out`, clearing
+    /// `out` first and reusing its buffer capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
     /// Formats the Stage 5 update acceptance report as compact JSON.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(288);
-        self.write_json_into(&mut out);
+        self.append_json_into(&mut out);
         out
     }
 }
@@ -1671,8 +1738,10 @@ pub fn run_update_acceptance_suite() -> UpdateAcceptanceReport {
             gen10_elf = elf.clone();
         }
         let Ok(staged) = machine.stage_and_arm_candidate(&elf, 2) else {
-            report.failure_detail =
-                Some(format!("gen {generation}: stage_and_arm_candidate failed"));
+            report.failure_detail = Some(format_gen_failure(
+                generation,
+                "stage_and_arm_candidate failed",
+            ));
             return report;
         };
         let trial_boot = machine.boot();
@@ -1683,22 +1752,26 @@ pub fn run_update_acceptance_suite() -> UpdateAcceptanceReport {
             || !trial_boot.hw_watchdog_armed
             || trial_boot.hw_watchdog_timeout_secs != DEFAULT_TRIAL_WATCHDOG_SECS
         {
-            report.failure_detail =
-                Some(format!("gen {generation}: trial boot invariant mismatch"));
+            report.failure_detail = Some(format_gen_failure(
+                generation,
+                "trial boot invariant mismatch",
+            ));
             return report;
         }
         // Promote before health must fail closed.
         if machine.promote_trial() != Err(UpdateError::NoHealthyTrial) {
-            report.failure_detail =
-                Some(format!("gen {generation}: pre-health promote not rejected"));
+            report.failure_detail = Some(format_gen_failure(
+                generation,
+                "pre-health promote not rejected",
+            ));
             return report;
         }
         if !machine.record_health(true) || machine.watchdog.pets() == 0 {
-            report.failure_detail = Some(format!("gen {generation}: health/pet check failed"));
+            report.failure_detail = Some(format_gen_failure(generation, "health/pet check failed"));
             return report;
         }
         let Ok(promoted) = machine.promote_trial() else {
-            report.failure_detail = Some(format!("gen {generation}: promote_trial failed"));
+            report.failure_detail = Some(format_gen_failure(generation, "promote_trial failed"));
             return report;
         };
         if promoted.generation != generation
@@ -1706,8 +1779,9 @@ pub fn run_update_acceptance_suite() -> UpdateAcceptanceReport {
             || machine.watchdog.is_armed()
             || machine.promote_trial() != Err(UpdateError::TrialInvalidated)
         {
-            report.failure_detail = Some(format!(
-                "gen {generation}: post-promotion invariant mismatch"
+            report.failure_detail = Some(format_gen_failure(
+                generation,
+                "post-promotion invariant mismatch",
             ));
             return report;
         }
@@ -1719,8 +1793,9 @@ pub fn run_update_acceptance_suite() -> UpdateAcceptanceReport {
             || stable_boot.active_kernel_sha256 != staged.hash
             || stable_boot.hw_watchdog_armed
         {
-            report.failure_detail = Some(format!(
-                "gen {generation}: post-promote Stable boot mismatch"
+            report.failure_detail = Some(format_gen_failure(
+                generation,
+                "post-promote Stable boot mismatch",
             ));
             return report;
         }
@@ -1753,6 +1828,42 @@ pub fn run_update_acceptance_suite() -> UpdateAcceptanceReport {
     report
 }
 
+fn format_gen_failure(generation: u64, msg: &str) -> String {
+    let mut out = String::with_capacity(28 + msg.len());
+    out.push_str("gen ");
+    push_u64_dec(&mut out, generation);
+    out.push_str(": ");
+    out.push_str(msg);
+    out
+}
+
+fn format_case_failed(label: &str) -> String {
+    let mut out = String::with_capacity(13 + label.len());
+    out.push_str("case failed: ");
+    out.push_str(label);
+    out
+}
+
+fn format_case_failed_idx(prefix: &str, idx: usize) -> String {
+    let mut out = String::with_capacity(36 + prefix.len());
+    out.push_str("case failed: ");
+    out.push_str(prefix);
+    out.push('_');
+    push_u64_dec(&mut out, idx as u64);
+    out
+}
+
+fn format_case_failed_bank_idx(prefix: &str, base_label: &str, idx: usize) -> String {
+    let mut out = String::with_capacity(38 + prefix.len() + base_label.len());
+    out.push_str("case failed: ");
+    out.push_str(prefix);
+    out.push('_');
+    out.push_str(base_label);
+    out.push('_');
+    push_u64_dec(&mut out, idx as u64);
+    out
+}
+
 fn record_case(
     passed: &mut usize,
     total: &mut usize,
@@ -1764,7 +1875,7 @@ fn record_case(
     if ok {
         *passed += 1;
     } else if detail.is_none() {
-        *detail = Some(format!("case failed: {label}"));
+        *detail = Some(format_case_failed(label));
     }
 }
 
@@ -1780,7 +1891,7 @@ fn record_case_idx(
     if ok {
         *passed += 1;
     } else if detail.is_none() {
-        *detail = Some(format!("case failed: {prefix}_{idx}"));
+        *detail = Some(format_case_failed_idx(prefix, idx));
     }
 }
 
@@ -2376,8 +2487,10 @@ fn run_power_loss_matrix(
                 report.zero_last_good_losses = false;
             }
             if !ok && report.failure_detail.is_none() {
-                report.failure_detail = Some(format!(
-                    "case failed: power_loss_stable_elf_{base_label}_{idx}"
+                report.failure_detail = Some(format_case_failed_bank_idx(
+                    "power_loss_stable_elf",
+                    base_label,
+                    idx,
                 ));
             }
             record_case(
@@ -2474,8 +2587,10 @@ fn run_power_loss_matrix(
                 report.zero_last_good_losses = false;
             }
             if !ok && report.failure_detail.is_none() {
-                report.failure_detail = Some(format!(
-                    "case failed: power_loss_stable_meta_{base_label}_{idx}"
+                report.failure_detail = Some(format_case_failed_bank_idx(
+                    "power_loss_stable_meta",
+                    base_label,
+                    idx,
                 ));
             }
             record_case(

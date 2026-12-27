@@ -14,7 +14,6 @@
 //! - Virtualizes PCI MSI (`0x05`) and MSI-X (`0x11` + BAR-backed MSI-X table) so the hypervisor
 //!   can route physical GPU interrupts directly to guest LAPIC vectors via `VMCB_EVENTINJ`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -311,166 +310,323 @@ struct PassthroughFunc {
     rom: Option<VirtualRom>,
     msi: Option<VirtualMsi>,
     msix: Option<VirtualMsix>,
+    pcie_dev_ctrl_reg: Option<u8>,
     config_snapshot: [u8; 256],
+}
+
+fn push_u64_dec(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_prefixed_u64(out: &mut String, mut n: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("0x");
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = HEX[(n & 0x0F) as usize];
+        n >>= 4;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_u8_2(out: &mut String, v: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [HEX[(v >> 4) as usize], HEX[(v & 0x0F) as usize]];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_u16_4(out: &mut String, v: u16) {
+    push_hex_u8_2(out, (v >> 8) as u8);
+    push_hex_u8_2(out, v as u8);
+}
+
+fn find_pcie_dev_ctrl_reg(config_snapshot: &[u8; 256]) -> Option<u8> {
+    let mut at = config_snapshot[0x34] & 0xFC;
+    for _ in 0..48 {
+        if at < 0x40 {
+            return None;
+        }
+        let id = config_snapshot[at as usize];
+        let next = config_snapshot[at as usize + 1];
+        if id == PCI_CAP_ID_PCIE {
+            if at <= 0xF4 {
+                let off = (at + 4) as usize;
+                let cap_word = u32::from_le_bytes([
+                    config_snapshot[off],
+                    config_snapshot[off + 1],
+                    config_snapshot[off + 2],
+                    config_snapshot[off + 3],
+                ]);
+                return ((cap_word & PCIE_CAN_RESET) != 0).then_some(at + 8);
+            }
+            return None;
+        }
+        at = next & 0xFC;
+    }
+    None
+}
+
+struct ValidatedFuncSpec {
+    bars: [Option<VirtualBar>; 6],
+    upper_bar_owner: [Option<u8>; 6],
+    rom: Option<VirtualRom>,
+    msi: Option<VirtualMsi>,
+    msix: Option<MsixCapSpec>,
+}
+
+fn validate_func_spec_core(
+    spec: &PassthroughFuncSpec,
+    err_out: &mut String,
+) -> Result<ValidatedFuncSpec, ()> {
+    err_out.clear();
+    if spec.guest_dev == 0 || spec.guest_dev >= 32 || spec.guest_func >= 8 {
+        err_out.push_str("invalid guest PCI slot 00:");
+        push_hex_u8_2(err_out, spec.guest_dev);
+        err_out.push('.');
+        push_u64_dec(err_out, u64::from(spec.guest_func));
+        err_out.push_str(" (slot 0 is reserved for host bridge)");
+        return Err(());
+    }
+
+    let mut bars: [Option<VirtualBar>; 6] = [None; 6];
+    let mut upper_bar_owner: [Option<u8>; 6] = [None; 6];
+    for &bar in &spec.bars {
+        let idx = bar.index as usize;
+        if idx >= 6 {
+            err_out.push_str("invalid BAR index ");
+            push_u64_dec(err_out, u64::from(bar.index));
+            return Err(());
+        }
+        if bar.size == 0 || !bar.size.is_power_of_two() {
+            err_out.push_str("BAR");
+            push_u64_dec(err_out, u64::from(bar.index));
+            err_out.push_str(" size ");
+            push_hex_prefixed_u64(err_out, bar.size);
+            err_out.push_str(" must be a power of two");
+            return Err(());
+        }
+        let min_size = if matches!(bar.kind, BarKind::Io) {
+            4
+        } else {
+            16
+        };
+        if bar.size < min_size {
+            err_out.push_str("BAR");
+            push_u64_dec(err_out, u64::from(bar.index));
+            err_out.push_str(" size ");
+            push_hex_prefixed_u64(err_out, bar.size);
+            err_out.push_str(" below minimum ");
+            push_u64_dec(err_out, min_size);
+            return Err(());
+        }
+        if (bar.host_base & (bar.size - 1)) != 0 {
+            err_out.push_str("BAR");
+            push_u64_dec(err_out, u64::from(bar.index));
+            err_out.push_str(" host base ");
+            push_hex_prefixed_u64(err_out, bar.host_base);
+            err_out.push_str(" not aligned to size ");
+            push_hex_prefixed_u64(err_out, bar.size);
+            return Err(());
+        }
+        if bars[idx].is_some() || upper_bar_owner[idx].is_some() {
+            err_out.push_str("BAR");
+            push_u64_dec(err_out, u64::from(bar.index));
+            err_out.push_str(" overlaps an already registered BAR");
+            return Err(());
+        }
+        if bar.kind.is_64bit() {
+            if idx == 5 {
+                err_out.push_str("64-bit BAR cannot occupy slot 5");
+                return Err(());
+            }
+            if bars[idx + 1].is_some() || upper_bar_owner[idx + 1].is_some() {
+                err_out.push_str("64-bit BAR");
+                push_u64_dec(err_out, u64::from(bar.index));
+                err_out.push_str(" upper dword overlaps BAR");
+                push_u64_dec(err_out, (idx + 1) as u64);
+                return Err(());
+            }
+            upper_bar_owner[idx + 1] = Some(bar.index);
+        }
+        bars[idx] = Some(VirtualBar {
+            spec: bar,
+            guest_base: bar.host_base,
+            probing_lo: false,
+            probing_hi: false,
+        });
+    }
+
+    let rom = match spec.rom {
+        Some((host_base, size)) => {
+            if size < 2048 || !size.is_power_of_two() || (host_base & (size - 1)) != 0 {
+                err_out.push_str("invalid Expansion ROM base=");
+                push_hex_prefixed_u64(err_out, host_base);
+                err_out.push_str(" size=");
+                push_hex_prefixed_u64(err_out, size);
+                return Err(());
+            }
+            if host_base > u32::MAX as u64 {
+                err_out.push_str("Expansion ROM base ");
+                push_hex_prefixed_u64(err_out, host_base);
+                err_out.push_str(" exceeds 32-bit PCI ROM");
+                return Err(());
+            }
+            Some(VirtualRom {
+                host_base,
+                size,
+                guest_base: host_base as u32,
+                enabled: false,
+                probing: false,
+            })
+        }
+        None => None,
+    };
+
+    let msi = match spec.msi {
+        Some(cap) => {
+            if cap.cap_offset < 0x40 || (cap.cap_offset & 3) != 0 {
+                err_out.push_str("invalid MSI capability offset ");
+                push_hex_prefixed_u64(err_out, u64::from(cap.cap_offset));
+                return Err(());
+            }
+            let end = (cap.cap_offset as usize)
+                + match (cap.is_64bit, cap.per_vector_masking) {
+                    (true, true) => 24,
+                    (true, false) => 16,
+                    (false, true) => 20,
+                    (false, false) => 12,
+                };
+            if end > 256 {
+                err_out.push_str("MSI capability @");
+                push_hex_prefixed_u64(err_out, u64::from(cap.cap_offset));
+                err_out.push_str(" exceeds 256-byte config space");
+                return Err(());
+            }
+            Some(VirtualMsi {
+                spec: cap,
+                enable: false,
+                multi_msg_enable: 0,
+                addr_lo: 0,
+                addr_hi: 0,
+                data: 0,
+                mask_bits: 0,
+            })
+        }
+        None => None,
+    };
+
+    let msix = match spec.msix {
+        Some(cap) => {
+            if cap.cap_offset < 0x40
+                || (cap.cap_offset & 3) != 0
+                || (cap.cap_offset as usize) + 12 > 256
+            {
+                err_out.push_str("invalid MSI-X capability offset ");
+                push_hex_prefixed_u64(err_out, u64::from(cap.cap_offset));
+                return Err(());
+            }
+            if cap.table_size == 0 || cap.table_size as usize > MAX_MSIX_ENTRIES {
+                err_out.push_str("invalid MSI-X table size ");
+                push_u64_dec(err_out, u64::from(cap.table_size));
+                return Err(());
+            }
+            if cap.table_bar >= 6 || bars[cap.table_bar as usize].is_none() {
+                err_out.push_str("MSI-X table BAR ");
+                push_u64_dec(err_out, u64::from(cap.table_bar));
+                err_out.push_str(" is not present");
+                return Err(());
+            }
+            let bar_sz = bars[cap.table_bar as usize].unwrap().spec.size;
+            let table_bytes = (cap.table_size as u64) * 16;
+            if (cap.table_offset as u64)
+                .checked_add(table_bytes)
+                .is_none_or(|end| end > bar_sz)
+            {
+                err_out.push_str("MSI-X table extends past its backing BAR");
+                return Err(());
+            }
+            Some(cap)
+        }
+        None => None,
+    };
+
+    Ok(ValidatedFuncSpec {
+        bars,
+        upper_bar_owner,
+        rom,
+        msi,
+        msix,
+    })
+}
+
+/// Validates a single [`PassthroughFuncSpec`] with zero heap allocations on reuse.
+///
+/// Returns `true` when valid (with `err_out` cleared) or `false` after writing the diagnostic
+/// message into `err_out`.
+pub fn validate_func_spec_into(spec: &PassthroughFuncSpec, err_out: &mut String) -> bool {
+    validate_func_spec_core(spec, err_out).is_ok()
+}
+
+/// Validates a slice of [`PassthroughFuncSpec`] entries (including duplicate guest BDF detection)
+/// with zero heap allocations on reuse.
+///
+/// Returns `true` when all entries are valid or `false` after writing the diagnostic message
+/// into `err_out`.
+pub fn validate_bus_specs_into(specs: &[PassthroughFuncSpec], err_out: &mut String) -> bool {
+    err_out.clear();
+    let mut seen = [false; 256];
+    for spec in specs {
+        if validate_func_spec_core(spec, err_out).is_err() {
+            return false;
+        }
+        let coord = ((spec.guest_dev as usize) << 3) | (spec.guest_func as usize);
+        if seen[coord] {
+            err_out.push_str("duplicate guest PCI function 00:");
+            push_hex_u8_2(err_out, spec.guest_dev);
+            err_out.push('.');
+            push_u64_dec(err_out, u64::from(spec.guest_func));
+            return false;
+        }
+        seen[coord] = true;
+    }
+    true
 }
 
 impl PassthroughFunc {
     fn from_spec(spec: PassthroughFuncSpec) -> Result<Self, String> {
-        if spec.guest_dev == 0 || spec.guest_dev >= 32 || spec.guest_func >= 8 {
-            return Err(format!(
-                "invalid guest PCI slot 00:{:02x}.{} (slot 0 is reserved for host bridge)",
-                spec.guest_dev, spec.guest_func
-            ));
-        }
-
-        let mut bars: [Option<VirtualBar>; 6] = [None; 6];
-        let mut upper_bar_owner: [Option<u8>; 6] = [None; 6];
-        for bar in spec.bars {
-            let idx = bar.index as usize;
-            if idx >= 6 {
-                return Err(format!("invalid BAR index {}", bar.index));
-            }
-            if bar.size == 0 || !bar.size.is_power_of_two() {
-                return Err(format!(
-                    "BAR{} size {:#x} must be a power of two",
-                    bar.index, bar.size
-                ));
-            }
-            let min_size = if matches!(bar.kind, BarKind::Io) {
-                4
-            } else {
-                16
-            };
-            if bar.size < min_size {
-                return Err(format!(
-                    "BAR{} size {:#x} below minimum {min_size}",
-                    bar.index, bar.size
-                ));
-            }
-            if (bar.host_base & (bar.size - 1)) != 0 {
-                return Err(format!(
-                    "BAR{} host base {:#x} not aligned to size {:#x}",
-                    bar.index, bar.host_base, bar.size
-                ));
-            }
-            if bars[idx].is_some() || upper_bar_owner[idx].is_some() {
-                return Err(format!(
-                    "BAR{} overlaps an already registered BAR",
-                    bar.index
-                ));
-            }
-            if bar.kind.is_64bit() {
-                if idx == 5 {
-                    return Err(String::from("64-bit BAR cannot occupy slot 5"));
-                }
-                if bars[idx + 1].is_some() || upper_bar_owner[idx + 1].is_some() {
-                    return Err(format!(
-                        "64-bit BAR{} upper dword overlaps BAR{}",
-                        bar.index,
-                        idx + 1
-                    ));
-                }
-                upper_bar_owner[idx + 1] = Some(bar.index);
-            }
-            bars[idx] = Some(VirtualBar {
-                spec: bar,
-                guest_base: bar.host_base,
-                probing_lo: false,
-                probing_hi: false,
-            });
-        }
-
-        let rom = match spec.rom {
-            Some((host_base, size)) => {
-                if size < 2048 || !size.is_power_of_two() || (host_base & (size - 1)) != 0 {
-                    return Err(format!(
-                        "invalid Expansion ROM base={host_base:#x} size={size:#x}"
-                    ));
-                }
-                if host_base > u32::MAX as u64 {
-                    return Err(format!(
-                        "Expansion ROM base {host_base:#x} exceeds 32-bit PCI ROM"
-                    ));
-                }
-                Some(VirtualRom {
-                    host_base,
-                    size,
-                    guest_base: host_base as u32,
-                    enabled: false,
-                    probing: false,
-                })
-            }
-            None => None,
+        let mut err = String::new();
+        let validated = match validate_func_spec_core(&spec, &mut err) {
+            Ok(v) => v,
+            Err(()) => return Err(err),
         };
-
-        let msi = match spec.msi {
-            Some(cap) => {
-                if cap.cap_offset < 0x40 || (cap.cap_offset & 3) != 0 {
-                    return Err(format!(
-                        "invalid MSI capability offset {:#x}",
-                        cap.cap_offset
-                    ));
-                }
-                let end = (cap.cap_offset as usize)
-                    + match (cap.is_64bit, cap.per_vector_masking) {
-                        (true, true) => 24,
-                        (true, false) => 16,
-                        (false, true) => 20,
-                        (false, false) => 12,
-                    };
-                if end > 256 {
-                    return Err(format!(
-                        "MSI capability @{:#x} exceeds 256-byte config space",
-                        cap.cap_offset
-                    ));
-                }
-                Some(VirtualMsi {
-                    spec: cap,
-                    enable: false,
-                    multi_msg_enable: 0,
-                    addr_lo: 0,
-                    addr_hi: 0,
-                    data: 0,
-                    mask_bits: 0,
-                })
-            }
-            None => None,
-        };
-
-        let msix = match spec.msix {
-            Some(cap) => {
-                if cap.cap_offset < 0x40
-                    || (cap.cap_offset & 3) != 0
-                    || (cap.cap_offset as usize) + 12 > 256
-                {
-                    return Err(format!(
-                        "invalid MSI-X capability offset {:#x}",
-                        cap.cap_offset
-                    ));
-                }
-                if cap.table_size == 0 || cap.table_size as usize > MAX_MSIX_ENTRIES {
-                    return Err(format!("invalid MSI-X table size {}", cap.table_size));
-                }
-                if cap.table_bar >= 6 || bars[cap.table_bar as usize].is_none() {
-                    return Err(format!("MSI-X table BAR {} is not present", cap.table_bar));
-                }
-                let bar_sz = bars[cap.table_bar as usize].unwrap().spec.size;
-                let table_bytes = (cap.table_size as u64) * 16;
-                if (cap.table_offset as u64)
-                    .checked_add(table_bytes)
-                    .is_none_or(|end| end > bar_sz)
-                {
-                    return Err(String::from("MSI-X table extends past its backing BAR"));
-                }
-                Some(VirtualMsix {
-                    spec: cap,
-                    enable: false,
-                    function_mask: false,
-                    entries: vec![MsixEntry::default(); cap.table_size as usize],
-                })
-            }
-            None => None,
-        };
+        let msix = validated.msix.map(|cap| VirtualMsix {
+            spec: cap,
+            enable: false,
+            function_mask: false,
+            entries: vec![MsixEntry::default(); cap.table_size as usize],
+        });
+        let pcie_dev_ctrl_reg = find_pcie_dev_ctrl_reg(&spec.config_snapshot);
 
         Ok(Self {
             guest_addr: PciAddress {
@@ -494,11 +650,12 @@ impl PassthroughFunc {
             interrupt_line: if spec.interrupt_pin != 0 { 11 } else { 0xFF },
             multi_function: false,
             guest_cmd: PCI_CMD_INTX_DISABLE,
-            bars,
-            upper_bar_owner,
-            rom,
-            msi,
+            bars: validated.bars,
+            upper_bar_owner: validated.upper_bar_owner,
+            rom: validated.rom,
+            msi: validated.msi,
             msix,
+            pcie_dev_ctrl_reg,
             config_snapshot: spec.config_snapshot,
         })
     }
@@ -831,33 +988,13 @@ impl PassthroughFunc {
             // The reset clears the physical MSI registers. The guest finds the rest as before.
             _ if (val & PCIE_START_RESET) != 0
                 && iommu_isolated
-                && Some(reg) == self.device_control() =>
+                && Some(reg) == self.pcie_dev_ctrl_reg =>
             {
                 eff.msi_changed = backend.reset_function(self.host_addr);
             }
             _ => {}
         }
         eff
-    }
-
-    // Returns the PCIe Device Control register offset when Function-Level Reset is supported.
-    fn device_control(&self) -> Option<u8> {
-        let mut at = self.cap_ptr();
-        for _ in 0..48 {
-            if at < 0x40 {
-                return None;
-            }
-            let [id, next] = [
-                self.config_snapshot[at as usize],
-                self.config_snapshot[at as usize + 1],
-            ];
-            if id == PCI_CAP_ID_PCIE {
-                let can_reset = at <= 0xF4 && self.read_dword(at + 4) & PCIE_CAN_RESET != 0;
-                return can_reset.then_some(at + 8);
-            }
-            at = next & 0xFC;
-        }
-        None
     }
 
     fn msi_route(&self) -> Option<MsiRoute> {
@@ -1014,10 +1151,12 @@ impl PciPassthroughBus {
             let func = PassthroughFunc::from_spec(spec)?;
             let coord = ((func.guest_addr.dev as usize) << 3) | (func.guest_addr.func as usize);
             if slot_index[coord] != u8::MAX {
-                return Err(format!(
-                    "duplicate guest PCI function 00:{:02x}.{}",
-                    func.guest_addr.dev, func.guest_addr.func
-                ));
+                let mut err = String::with_capacity(40);
+                err.push_str("duplicate guest PCI function 00:");
+                push_hex_u8_2(&mut err, func.guest_addr.dev);
+                err.push('.');
+                push_u64_dec(&mut err, u64::from(func.guest_addr.func));
+                return Err(err);
             }
             slot_index[coord] = funcs.len() as u8;
             funcs.push(func);
@@ -1290,5 +1429,82 @@ impl PciPassthroughBus {
         let mut claimed = Vec::with_capacity(self.funcs.len() * 4);
         self.active_mmio_mappings_into(guest_ram_bytes, &mut mappings, &mut claimed);
         mappings
+    }
+
+    /// Appends compact PCI passthrough bus diagnostic JSON directly into `out`, preserving any
+    /// existing prefix in `out` with zero heap allocations.
+    pub fn append_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"iommu_isolated\":");
+        out.push_str(if self.iommu_isolated { "true" } else { "false" });
+        out.push_str(",\"function_count\":");
+        push_u64_dec(out, self.funcs.len() as u64);
+        out.push_str(",\"functions\":[");
+        for (idx, func) in self.funcs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"guest_bdf\":\"");
+            push_hex_u8_2(out, func.guest_addr.bus);
+            out.push(':');
+            push_hex_u8_2(out, func.guest_addr.dev);
+            out.push('.');
+            push_u64_dec(out, u64::from(func.guest_addr.func));
+            out.push_str("\",\"host_bdf\":\"");
+            push_hex_u8_2(out, func.host_addr.bus);
+            out.push(':');
+            push_hex_u8_2(out, func.host_addr.dev);
+            out.push('.');
+            push_u64_dec(out, u64::from(func.host_addr.func));
+            out.push_str("\",\"vendor_id\":\"0x");
+            push_hex_u16_4(out, func.vendor_id);
+            out.push_str("\",\"device_id\":\"0x");
+            push_hex_u16_4(out, func.device_id);
+            out.push_str("\",\"mem_space\":");
+            out.push_str(if (func.guest_cmd & PCI_CMD_MEM_SPACE) != 0 {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"bus_master\":");
+            out.push_str(if (func.guest_cmd & PCI_CMD_BUS_MASTER) != 0 {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"msi_enabled\":");
+            out.push_str(if func.msi.is_some_and(|m| m.enable) {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"msix_enabled\":");
+            out.push_str(if func.msix.as_ref().is_some_and(|m| m.enable) {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"flr_supported\":");
+            out.push_str(if func.pcie_dev_ctrl_reg.is_some() {
+                "true"
+            } else {
+                "false"
+            });
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+
+    /// Writes compact PCI passthrough bus diagnostic JSON directly into `out`, clearing `out`
+    /// first and reusing its buffer capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_status_json_into(out);
+    }
+
+    /// Serializes compact PCI passthrough bus diagnostic JSON.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(96 + self.funcs.len() * 192);
+        self.append_status_json_into(&mut out);
+        out
     }
 }

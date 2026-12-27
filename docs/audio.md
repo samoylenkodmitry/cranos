@@ -55,7 +55,7 @@ A guest that waits for its disk has no such cover either. The desktop core serve
 
 An individual stop can leave 50 ms of sound in the shared buffer. The last stop clears the buffer on the next poll. The device parks after 200 ms of silence. A stall of both clocks longer than a full DMA lap (about 2.73 s) can repeat samples. The next poll restarts the stream in that case. Physical playback still needs a hardware test.
 
-The [stream test](../scripts/test_audio_boot.py) records two native processes in one boot. The first saves a file while both play. The test checks both tones through a buffer wrap. It then checks the remaining tone after one exit and silence after both exits. A new process reads the saved pitch.
+The [stream test](../scripts/test_audio_boot.py) records two native processes in one boot. The first saves a file while both play. The disk of this test needs about one second for the save, and the queue of a program holds 160 ms. So the program uses a [save without a wait](private-files.md#process-protocol). The test checks both tones through a buffer wrap. It then checks the remaining tone after one exit and silence after both exits. A new process reads the saved pitch.
 
 ```sh
 python3 scripts/test_audio_boot.py --efi dist/cranos.efi \

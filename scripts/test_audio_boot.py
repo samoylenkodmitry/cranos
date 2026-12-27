@@ -192,7 +192,8 @@ def run(args):
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         if args.stream:
             path = args.capture / "streams.wav"
-            probe(tmp, image, model_disk=data, audio_capture=path,
+            # The save takes about a second on this disk. The queue of a program holds 160 ms of sound.
+            probe(tmp, image, model_disk=data, audio_capture=path, disk_bps=262144,
                   exercise=lambda port: exercise(port, args.capture, "streams"))
             inspect(path)
             return

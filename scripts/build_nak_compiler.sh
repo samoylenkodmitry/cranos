@@ -20,11 +20,18 @@ fi
 
 # Drop NVK OpenCL requirement so libnak builds cleanly without LLVM or libclc.
 python3 - "$MESA_DIR" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 top = root / "meson.build"
 txt = top.read_text()
-txt = txt.replace("with_nouveau_vk or ", "").replace(" or with_nouveau_vk", "")
+lines = []
+for line in txt.splitlines(True):
+    if "with_drivers_clc" in line or "with_driver_using_cl" in line or ("with_clc" in line and "with_nouveau_vk" in line):
+        line = line.replace("with_nouveau_vk or ", "").replace(" or with_nouveau_vk", "").replace("with_nouveau_vk,", "")
+    lines.append(line)
+txt = "".join(lines)
+txt = re.sub(r"(with_drivers_clc\s*=\s*\[[^\]]*?)with_nouveau_vk\s*,?", r"\1", txt, flags=re.S)
+txt = re.sub(r"(with_driver_using_cl\s*=\s*\[[^\]]*?)with_nouveau_vk\s*,?", r"\1", txt, flags=re.S)
 top.write_text(txt)
 
 nv = root / "src/nouveau/meson.build"

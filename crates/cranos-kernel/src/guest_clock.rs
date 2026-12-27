@@ -12,8 +12,6 @@ use crate::kprintln;
 use crate::svm::{VMCB_TSC_OFFSET, rd_u64, wr_u64, wrmsr};
 
 const MSR_TSC_RATIO: u32 = 0xC000_0104;
-/// The processor leaves these bytes of a guest's control block to the host. Zero stands for a guest
-/// that started in this boot.
 const RATIO: usize = 0x3E0;
 const RATE: usize = 0x3E8;
 
@@ -28,14 +26,20 @@ pub unsafe fn resume(vmcb: u64, saved_tsc: u64, saved_hz: u64, now_tsc: u64) {
     let mut ratio = guest_ratio(saved_hz, hz);
     if ratio != ONE && !can_scale() {
         if !WARNED.swap(true, Ordering::Relaxed) {
-            kprintln!("[clock] this processor cannot scale the TSC of a guest. It knows {saved_hz} Hz, now {hz} Hz");
+            kprintln!(
+                "[clock] this processor cannot scale the TSC of a guest. It knows {saved_hz} Hz, now {hz} Hz"
+            );
         }
         ratio = ONE;
     }
     unsafe {
         wr_u64(vmcb, RATIO, if ratio == ONE { 0 } else { ratio });
         wr_u64(vmcb, RATE, saved_hz);
-        wr_u64(vmcb, VMCB_TSC_OFFSET, saved_tsc.wrapping_sub(scale(now_tsc, ratio)));
+        wr_u64(
+            vmcb,
+            VMCB_TSC_OFFSET,
+            saved_tsc.wrapping_sub(scale(now_tsc, ratio)),
+        );
     }
 }
 

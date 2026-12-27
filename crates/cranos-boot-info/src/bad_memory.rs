@@ -15,7 +15,6 @@ pub const MAX_BYTES: usize = HEAD + MAX_RANGES * ENTRY + 32;
 const MAGIC: &[u8; 8] = b"CRNMEM01";
 const HEAD: usize = 24;
 const ENTRY: usize = 16;
-/// A physical address has at most 52 bits.
 const PAGE_LIMIT: u64 = 1 << 40;
 
 /// Neighboring pages. `first` is a page number.
@@ -58,7 +57,11 @@ pub struct BadPages {
 impl BadPages {
     /// `modules` names the memory modules of the computer. See [`modules`].
     pub const fn new(modules: u64) -> Self {
-        Self { modules, ranges: [Range { first: 0, pages: 0 }; MAX_RANGES], count: 0 }
+        Self {
+            modules,
+            ranges: [Range { first: 0, pages: 0 }; MAX_RANGES],
+            count: 0,
+        }
     }
 
     pub const fn modules(&self) -> u64 {
@@ -92,7 +95,8 @@ impl BadPages {
             return Added::Full;
         }
         let joins_next = next < self.count && self.ranges[next].first == page + 1;
-        let joins_last = next > 0 && self.ranges[next - 1].first + u64::from(self.ranges[next - 1].pages) == page;
+        let joins_last = next > 0
+            && self.ranges[next - 1].first + u64::from(self.ranges[next - 1].pages) == page;
         match (joins_last, joins_next) {
             (true, true) => {
                 self.ranges[next - 1].pages += 1 + self.ranges[next].pages;
@@ -108,7 +112,10 @@ impl BadPages {
             (false, false) if self.count == MAX_RANGES => return Added::Full,
             (false, false) => {
                 self.ranges.copy_within(next..self.count, next + 1);
-                self.ranges[next] = Range { first: page, pages: 1 };
+                self.ranges[next] = Range {
+                    first: page,
+                    pages: 1,
+                };
                 self.count += 1;
             }
         }
@@ -180,7 +187,9 @@ pub fn mark(map: &mut [MemoryRegion], mut count: usize, ranges: &[Range]) -> usi
     for range in ranges {
         let (start, end) = (range.start(), range.end());
         let Some(at) = map[..count].iter().position(|region| {
-            region.kind == MemoryKind::Kernel && region.start <= start && end <= region.start + region.len
+            region.kind == MemoryKind::Kernel
+                && region.start <= start
+                && end <= region.start + region.len
         }) else {
             continue;
         };
@@ -196,13 +205,25 @@ pub fn mark(map: &mut [MemoryRegion], mut count: usize, ranges: &[Range]) -> usi
         }
         let mut write = at;
         if head_len > 0 {
-            map[write] = MemoryRegion { len: head_len, ..whole };
+            map[write] = MemoryRegion {
+                len: head_len,
+                ..whole
+            };
             write += 1;
         }
-        map[write] = MemoryRegion { start, len: end - start, note: NOTE, ..whole };
+        map[write] = MemoryRegion {
+            start,
+            len: end - start,
+            note: NOTE,
+            ..whole
+        };
         write += 1;
         if tail_len > 0 {
-            map[write] = MemoryRegion { start: end, len: tail_len, ..whole };
+            map[write] = MemoryRegion {
+                start: end,
+                len: tail_len,
+                ..whole
+            };
         }
         count += used - 1;
     }
@@ -220,15 +241,23 @@ pub unsafe fn modules(entry: u64) -> u64 {
         return 0;
     }
     let head = unsafe { core::slice::from_raw_parts(entry as *const u8, 32) };
-    let Some((table, len)) = table(head) else { return 0 };
+    let Some((table, len)) = table(head) else {
+        return 0;
+    };
     modules_in(unsafe { core::slice::from_raw_parts(table as *const u8, len) })
 }
 
 fn table(head: &[u8]) -> Option<(u64, usize)> {
     let (address, len) = if head.starts_with(b"_SM3_") {
-        (u64::from_le_bytes(head[16..24].try_into().ok()?), u32::from_le_bytes(head[12..16].try_into().ok()?) as usize)
+        (
+            u64::from_le_bytes(head[16..24].try_into().ok()?),
+            u32::from_le_bytes(head[12..16].try_into().ok()?) as usize,
+        )
     } else if head.starts_with(b"_SM_") {
-        (u64::from(u32::from_le_bytes(head[24..28].try_into().ok()?)), usize::from(u16::from_le_bytes([head[22], head[23]])))
+        (
+            u64::from(u32::from_le_bytes(head[24..28].try_into().ok()?)),
+            usize::from(u16::from_le_bytes([head[22], head[23]])),
+        )
     } else {
         return None;
     };
@@ -251,7 +280,10 @@ fn modules_in(table: &[u8]) -> u64 {
         if texts < 4 || kind == END {
             break;
         }
-        let Some(end) = rest.get(texts..).and_then(|tail| tail.windows(2).position(|pair| pair == [0, 0])) else {
+        let Some(end) = rest
+            .get(texts..)
+            .and_then(|tail| tail.windows(2).position(|pair| pair == [0, 0]))
+        else {
             break;
         };
         let end = texts + end + 2;

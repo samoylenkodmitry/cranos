@@ -37,7 +37,9 @@ fn receive_link(id: Binding, frame: &Frame) -> u64 {
     };
     let input = crate::live_window::last_person_input(id);
     let launch_id = input.map_or(0, |i| i.launch_id);
-    let answer = LINKS.lock().receive(id, launch_id, address, input.map(|i| i.at_ns), now_nanos());
+    let answer = LINKS
+        .lock()
+        .receive(id, launch_id, address, input.map(|i| i.at_ns), now_nanos());
     LINK_WAITS.store(true, Ordering::Release);
     answer
 }

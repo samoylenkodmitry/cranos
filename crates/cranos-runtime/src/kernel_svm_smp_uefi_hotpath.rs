@@ -638,7 +638,7 @@ pub struct SvmStatusView<'a> {
     pub vm_snapshots_json: &'a str,
 }
 
-/// Streams `svm::status_json()` directly into `out` (byte-identical to original `format!`).
+/// Streams `svm::status_json()` directly into `out` without `core::fmt`.
 #[inline]
 pub fn write_svm_status_json_into(out: &mut String, v: &SvmStatusView<'_>) {
     out.push_str("{\"vendor\":\"");
@@ -719,7 +719,7 @@ pub struct SvmProbeJsonView {
     pub next_rip: u64,
 }
 
-/// Streams AMD SVM hardware probe JSON into `out` (byte-identical to original `format!`).
+/// Streams AMD SVM hardware probe JSON into `out` without `core::fmt`.
 #[inline]
 pub fn write_svm_probe_json_into(out: &mut String, v: &SvmProbeJsonView) {
     out.push_str("{\"ok\":");
@@ -1192,7 +1192,7 @@ fn write_hex_u64_array(out: &mut String, items: &[u64]) {
 }
 
 /// Streams `svm_uefi::status_json()` in exact `serde_json` lexicographical key order with
-/// zero intermediate DOM / `BTreeMap` / `format!` allocations.
+/// zero intermediate DOM / `BTreeMap` / formatted heap allocations.
 pub fn write_uefi_status_json_into(out: &mut String, v: &UefiStatusJsonView<'_>) {
     out.push_str("{\"bochs_fb_gpa\":\"");
     push_hex_prefixed_u64(out, v.bochs_fb_gpa);

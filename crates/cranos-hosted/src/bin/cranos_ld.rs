@@ -13,6 +13,7 @@ use cranos_runtime::ld_userdrv_zygote_hotpath::{
     ParsedLinkerConfig, parse_linker_args_into, write_cranos_ld_ok_line_into,
     write_linker_arg_error_into,
 };
+use cranos_runtime::openai_sse::push_u64_dec;
 
 #[derive(Default)]
 struct LinkWorkspace<'a> {
@@ -25,6 +26,14 @@ struct LinkWorkspace<'a> {
     out_elf: Vec<u8>,
     entry_buf: String,
     summary: String,
+}
+
+#[inline]
+fn push_i64_dec(out: &mut String, val: i64) {
+    if val < 0 {
+        out.push('-');
+    }
+    push_u64_dec(out, val.unsigned_abs());
 }
 
 fn write_sha256_hex_stack<'b>(digest: &[u8; 32], buf: &'b mut [u8; 64]) -> &'b str {
@@ -127,16 +136,60 @@ fn run_link_with_io<'a>(
 }
 
 #[cfg(not(target_os = "zkvm"))]
+fn io_error_kind_label(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "entity not found",
+        ErrorKind::PermissionDenied => "permission denied",
+        ErrorKind::ConnectionRefused => "connection refused",
+        ErrorKind::ConnectionReset => "connection reset",
+        ErrorKind::ConnectionAborted => "connection aborted",
+        ErrorKind::NotConnected => "not connected",
+        ErrorKind::AddrInUse => "address in use",
+        ErrorKind::AddrNotAvailable => "address not available",
+        ErrorKind::BrokenPipe => "broken pipe",
+        ErrorKind::AlreadyExists => "entity already exists",
+        ErrorKind::WouldBlock => "operation would block",
+        ErrorKind::InvalidInput => "invalid input parameter",
+        ErrorKind::InvalidData => "invalid data",
+        ErrorKind::TimedOut => "timed out",
+        ErrorKind::WriteZero => "write zero",
+        ErrorKind::Interrupted => "operation interrupted",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::UnexpectedEof => "unexpected end of file",
+        ErrorKind::OutOfMemory => "out of memory",
+        _ => "I/O error",
+    }
+}
+
+#[cfg(not(target_os = "zkvm"))]
+fn host_io_error(verb: &str, path: &str, err: &std::io::Error) -> String {
+    let label = io_error_kind_label(err.kind());
+    let mut out = String::with_capacity(verb.len() + path.len() + label.len() + 32);
+    out.push_str(verb);
+    out.push_str(" '");
+    out.push_str(path);
+    out.push_str("': ");
+    out.push_str(label);
+    if let Some(code) = err.raw_os_error() {
+        out.push_str(" (os error ");
+        push_i64_dec(&mut out, i64::from(code));
+        out.push(')');
+    }
+    out
+}
+
+#[cfg(not(target_os = "zkvm"))]
 fn read_host_file_into(path: &str, out: &mut Vec<u8>) -> Result<(), String> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+    let mut file = std::fs::File::open(path).map_err(|e| host_io_error("cannot read", path, &e))?;
     if let Ok(meta) = file.metadata()
         && let Ok(len) = usize::try_from(meta.len())
     {
         out.reserve(len);
     }
     file.read_to_end(out)
-        .map_err(|e| format!("cannot read '{path}': {e}"))?;
+        .map_err(|e| host_io_error("cannot read", path, &e))?;
     Ok(())
 }
 
@@ -144,11 +197,15 @@ fn read_host_file_into(path: &str, out: &mut Vec<u8>) -> Result<(), String> {
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match run_link_with_io(&args, false, read_host_file_into, |path, data| {
-        std::fs::write(path, data).map_err(|e| format!("cannot write '{path}': {e}"))
+        std::fs::write(path, data).map_err(|e| host_io_error("cannot write", path, &e))
     }) {
         Ok(_) => std::process::ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("cranos-ld: error: {msg}");
+            use std::io::Write as _;
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(b"cranos-ld: error: ");
+            let _ = err.write_all(msg.as_bytes());
+            let _ = err.write_all(b"\n");
             std::process::ExitCode::FAILURE
         }
     }
@@ -156,17 +213,45 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "zkvm")]
 mod hosted {
-    use super::run_link_with_io;
+    use super::{push_i64_dec, run_link_with_io};
     use cranos_hosted::sys;
+    use cranos_runtime::openai_sse::push_u64_dec;
+    use cranos_runtime::zim_core;
+
+    fn path_errno_err(prefix: &str, path: &str, code: i64) -> String {
+        let mut out = String::with_capacity(prefix.len() + path.len() + 32);
+        out.push_str(prefix);
+        out.push_str(" '");
+        out.push_str(path);
+        out.push_str("' (errno=");
+        push_i64_dec(&mut out, code);
+        out.push(')');
+        out
+    }
+
+    fn short_io_err(kind: &str, path: &str, off: usize, total: usize, rc: i64) -> String {
+        let mut out = String::with_capacity(kind.len() + path.len() + 64);
+        out.push_str(kind);
+        out.push_str(" '");
+        out.push_str(path);
+        out.push_str("' at ");
+        push_u64_dec(&mut out, off as u64);
+        out.push('/');
+        push_u64_dec(&mut out, total as u64);
+        out.push_str(" (rc=");
+        push_i64_dec(&mut out, rc);
+        out.push(')');
+        out
+    }
 
     fn read_workspace_file_into(path: &str, out: &mut Vec<u8>) -> Result<(), String> {
         let size = sys::stat(path);
         if size < 0 {
-            return Err(format!("cannot stat '{path}' (errno={size})"));
+            return Err(path_errno_err("cannot stat", path, size));
         }
         let fd = sys::open(path, sys::O_RDONLY);
         if fd < 0 {
-            return Err(format!("cannot open '{path}' (errno={fd})"));
+            return Err(path_errno_err("cannot open", path, fd));
         }
         let total = size as usize;
         let start = out.len();
@@ -177,7 +262,7 @@ mod hosted {
             if n <= 0 {
                 out.truncate(start);
                 let _ = sys::close(fd as u64);
-                return Err(format!("short read on '{path}' at {off}/{total} (rc={n})"));
+                return Err(short_io_err("short read on", path, off, total, n));
             }
             off += n as usize;
         }
@@ -188,22 +273,30 @@ mod hosted {
     fn write_workspace_file(path: &str, data: &[u8]) -> Result<(), String> {
         let fd = sys::open(path, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
         if fd < 0 {
-            return Err(format!("cannot create '{path}' (errno={fd})"));
+            return Err(path_errno_err("cannot create", path, fd));
         }
         let mut off = 0usize;
         while off < data.len() {
             let n = sys::write(fd as u64, &data[off..]);
             if n <= 0 {
                 let _ = sys::close(fd as u64);
-                return Err(format!(
-                    "short write on '{path}' at {off}/{} (rc={n})",
-                    data.len()
-                ));
+                return Err(short_io_err("short write on", path, off, data.len(), n));
             }
             off += n as usize;
         }
         let _ = sys::close(fd as u64);
         Ok(())
+    }
+
+    fn push_trimmed_utf8_lossy(out: &mut String, bytes: &[u8], scratch: &mut String) {
+        if let Ok(valid) = core::str::from_utf8(bytes) {
+            out.push_str(valid.trim());
+            return;
+        }
+        scratch.clear();
+        scratch.reserve(bytes.len());
+        zim_core::push_utf8_lossy(scratch, bytes);
+        out.push_str(scratch.trim());
     }
 
     fn run_cli() -> Result<(), String> {
@@ -215,24 +308,41 @@ mod hosted {
             let mut reply_buf = [0u8; 4096];
             let n = sys::spawn_wait(&req, &mut reply_buf);
             if n < 0 {
-                return Err(format!("spawn_wait('{out_path}') failed (errno={n})"));
+                let mut msg = String::with_capacity(out_path.len() + 44);
+                msg.push_str("spawn_wait('");
+                msg.push_str(out_path);
+                msg.push_str("') failed (errno=");
+                push_i64_dec(&mut msg, n);
+                msg.push(')');
+                return Err(msg);
             }
-            let rep = sys::decode_spawn_reply(&reply_buf[..n as usize])
-                .map_err(|e| format!("bad spawn reply (errno={e})"))?;
-            let out_text = String::from_utf8_lossy(&rep.stdout);
-            let err_text = String::from_utf8_lossy(&rep.stderr);
-            println!(
-                "CRANOS_LD_EXEC rc={} fault={} stdout={} stderr={}",
-                rep.exit_code,
-                rep.fault_vector,
-                out_text.trim(),
-                err_text.trim(),
-            );
+            let rep = sys::decode_spawn_reply(&reply_buf[..n as usize]).map_err(|e| {
+                let mut msg = String::with_capacity(40);
+                msg.push_str("bad spawn reply (errno=");
+                push_i64_dec(&mut msg, e);
+                msg.push(')');
+                msg
+            })?;
+            let mut scratch = String::new();
+            let mut line = String::with_capacity(64 + rep.stdout.len() + rep.stderr.len());
+            line.push_str("CRANOS_LD_EXEC rc=");
+            push_i64_dec(&mut line, i64::from(rep.exit_code));
+            line.push_str(" fault=");
+            push_u64_dec(&mut line, u64::from(rep.fault_vector));
+            line.push_str(" stdout=");
+            push_trimmed_utf8_lossy(&mut line, &rep.stdout, &mut scratch);
+            line.push_str(" stderr=");
+            push_trimmed_utf8_lossy(&mut line, &rep.stderr, &mut scratch);
+            println!("{line}");
             if rep.fault_vector != 0 || rep.exit_code != 0 {
-                return Err(format!(
-                    "linked binary '{}' exited with rc={} fault={}",
-                    out_path, rep.exit_code, rep.fault_vector
-                ));
+                let mut msg = String::with_capacity(out_path.len() + 64);
+                msg.push_str("linked binary '");
+                msg.push_str(out_path);
+                msg.push_str("' exited with rc=");
+                push_i64_dec(&mut msg, i64::from(rep.exit_code));
+                msg.push_str(" fault=");
+                push_u64_dec(&mut msg, u64::from(rep.fault_vector));
+                return Err(msg);
             }
         }
         Ok(())

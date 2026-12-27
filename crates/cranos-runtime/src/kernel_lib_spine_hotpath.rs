@@ -3,9 +3,9 @@
 //! response encoders, and plain string/toast builders for `crates/cranos-kernel/src/lib.rs`.
 
 use alloc::string::String;
-use core::fmt::Write as _;
 
 use crate::installer::parse_job_id_bytes;
+use crate::kernel_svm_smp_uefi_hotpath::write_rust_debug_str_into;
 use crate::openai_sse::{push_json_escape_loose, push_u64_dec};
 use crate::system_config::DisplayLayout;
 
@@ -1089,7 +1089,7 @@ pub fn format_prefix_u64(prefix: &str, n: u64) -> String {
     format_u64_wrapped(prefix, n, "")
 }
 
-/// Sanitizes `format!("hk_{app_id}")` with `app_model::sanitize_id` semantics in one allocation.
+/// Sanitizes `"hk_{app_id}"` with `app_model::sanitize_id` semantics in one allocation.
 pub fn sanitize_hk_app_id(app_id: &str) -> String {
     let mut out = String::with_capacity(3 + app_id.len().min(61));
     out.push_str("hk_");
@@ -1142,7 +1142,7 @@ pub fn format_pcap_headers(packet_count: usize) -> String {
     )
 }
 
-/// Writes `{"error":"<err>"}\n` directly into cleared `out`, matching `format!("{{\"error\":\"{}\"}}\n", e)`.
+/// Writes `{"error":"<err>"}\n` directly into cleared `out`, matching `{"error":"{e}"}\n`.
 #[inline]
 pub fn write_bare_json_error_into(out: &mut String, err: &str) {
     write_parts_into(out, &["{\"error\":\"", err, "\"}\n"]);
@@ -1154,17 +1154,20 @@ pub fn format_bare_json_error(err: &str) -> String {
     join_parts(&["{\"error\":\"", err, "\"}\n"])
 }
 
+/// Appends `{"ok":false,"error":<err:? >}\n` directly into `out` without clearing `out` or using
+/// `core::fmt`, matching Rust `Debug` string quoting bit-for-bit.
+pub fn append_json_debug_error_into(out: &mut String, err: &str) {
+    out.reserve(err.len() + 32);
+    out.push_str("{\"ok\":false,\"error\":");
+    write_rust_debug_str_into(out, err);
+    out.push_str("}\n");
+}
+
 /// Writes `{"ok":false,"error":<err:? >}\n` directly into `out`, matching Rust `Debug` quoting
 /// bit-for-bit with zero extra heap allocations once `out` has capacity.
 pub fn write_json_debug_error_into(out: &mut String, err: &str) {
     out.clear();
-    let needed = err.len() + 32;
-    if out.capacity() < needed {
-        out.reserve(needed);
-    }
-    out.push_str("{\"ok\":false,\"error\":");
-    let _ = write!(out, "{err:?}");
-    out.push_str("}\n");
+    append_json_debug_error_into(out, err);
 }
 
 /// Formats `{"ok":false,"error":<err:? >}\n` in one pre-sized buffer.
@@ -1438,8 +1441,8 @@ pub fn format_saved_ram_toast(target: &str) -> String {
     out
 }
 
-/// Writes Code Studio assembly run output directly into `out`, replacing two temporary `format!`
-/// allocations with direct ASCII/hex pushes and zero heap allocations when warm.
+/// Writes Code Studio assembly run output directly into `out`, replacing temporary heap
+/// formatting allocations with direct ASCII/hex pushes and zero heap allocations when warm.
 pub fn write_asm_output_into(
     out: &mut String,
     rax: u64,
@@ -1474,7 +1477,7 @@ pub fn write_asm_output_into(
 }
 
 /// Writes CranScript run output (`{output}\n=> {return_val} ({elapsed_us} us)`) directly into
-/// `out` without allocating an intermediate `format!` string.
+/// `out` without allocating an intermediate formatted string.
 pub fn write_script_output_into(out: &mut String, output: &str, return_val: &str, elapsed_us: u64) {
     out.clear();
     let needed = output.len() + return_val.len() + 36;

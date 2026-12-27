@@ -336,33 +336,56 @@ const fn vram_alloc_error_name(err: VramAllocError) -> &'static str {
     }
 }
 
-/// Formats a persistent UI pool allocation error matching `format!` byte-for-byte.
+/// Appends a persistent UI pool allocation error without clearing `out` or using `core::fmt`.
 #[inline]
-pub fn write_vram_persistent_alloc_err_into(out: &mut String, size: u64, err: VramAllocError) {
-    out.clear();
+pub fn append_vram_persistent_alloc_err_into(out: &mut String, size: u64, err: VramAllocError) {
+    let name = vram_alloc_error_name(err);
+    out.reserve(56 + name.len());
     out.push_str("persistent UI pool alloc (");
     push_u64_dec(out, size);
     out.push_str(" B) failed: ");
-    out.push_str(vram_alloc_error_name(err));
+    out.push_str(name);
 }
 
-/// Formats a persistent UI bundle allocation error matching `format!` byte-for-byte.
+/// Formats a persistent UI pool allocation error without `core::fmt`.
+#[inline]
+pub fn write_vram_persistent_alloc_err_into(out: &mut String, size: u64, err: VramAllocError) {
+    out.clear();
+    append_vram_persistent_alloc_err_into(out, size, err);
+}
+
+/// Appends a persistent UI bundle allocation error without clearing `out` or using `core::fmt`.
+#[inline]
+pub fn append_vram_bundle_alloc_err_into(out: &mut String, err: VramAllocError) {
+    let name = vram_alloc_error_name(err);
+    out.reserve(36 + name.len());
+    out.push_str("persistent UI bundle alloc failed: ");
+    out.push_str(name);
+}
+
+/// Formats a persistent UI bundle allocation error without `core::fmt`.
 #[inline]
 pub fn write_vram_bundle_alloc_err_into(out: &mut String, err: VramAllocError) {
     out.clear();
-    out.push_str("persistent UI bundle alloc failed: ");
-    out.push_str(vram_alloc_error_name(err));
+    append_vram_bundle_alloc_err_into(out, err);
 }
 
-/// Formats a UI VRAM LLM-loaded capacity limit error matching `format!` byte-for-byte.
+/// Appends a UI VRAM LLM-loaded capacity limit error without clearing `out` or using `core::fmt`.
 #[inline]
-pub fn write_vram_llm_cap_err_into(out: &mut String, req_kib: u64, cap_mib: u64) {
-    out.clear();
+pub fn append_vram_llm_cap_err_into(out: &mut String, req_kib: u64, cap_mib: u64) {
+    out.reserve(128);
     out.push_str("UI VRAM request ");
     push_u64_dec(out, req_kib);
     out.push_str(" KiB exceeds persistent UI pool and opt-in pool (");
     push_u64_dec(out, cap_mib);
     out.push_str(" MiB) while LLM is loaded");
+}
+
+/// Formats a UI VRAM LLM-loaded capacity limit error without `core::fmt`.
+#[inline]
+pub fn write_vram_llm_cap_err_into(out: &mut String, req_kib: u64, cap_mib: u64) {
+    out.clear();
+    append_vram_llm_cap_err_into(out, req_kib, cap_mib);
 }
 
 // ============================================================================
@@ -373,7 +396,12 @@ pub fn write_vram_llm_cap_err_into(out: &mut String, req_kib: u64, cap_mib: u64)
 pub fn decode_ids_text_utf8_lossy(raw: Vec<u8>) -> String {
     match String::from_utf8(raw) {
         Ok(valid) => valid,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        Err(err) => {
+            let bytes = err.as_bytes();
+            let mut out = String::with_capacity(bytes.len());
+            crate::zim_core::push_utf8_lossy(&mut out, bytes);
+            out
+        }
     }
 }
 
@@ -387,6 +415,7 @@ pub fn write_hwids_fallback_path_into(
     fname: &str,
 ) {
     out.clear();
+    out.reserve(21 + prefix.len() + rel.len() + fname.len());
     out.push('/');
     out.push_str(prefix);
     push_u64_dec(out, idx as u64);

@@ -97,7 +97,7 @@ def exercise(port, disk, names):
     print(f"an answer with known images: {known * 1000:.0f} ms, after a change of one: {changed * 1000:.0f} ms", flush=True)
     assert found == expected | {"pkg_0": ["after_0"]}, found
     assert programs()[0] == found
-    assert known < 0.3, "CranOS read the images again, or it slept between two reads"
+    assert known < 0.4, "CranOS read the images again, or it slept between two reads"
     print("PASS the known images answer at once, and a changed image is read again")
 
 

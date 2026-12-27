@@ -1253,8 +1253,8 @@ fn the_desktop_core_sleeps_only_without_an_answer() {
     device().look = 10_000;
     let disk = OpenDisk::new(0).unwrap();
     let mut sleeps = Vec::new();
-    // An answer after 0.1 ms, an answer while other work runs, and one after 2 ms.
-    for (wait, works) in [(100_000, false), (100_000, true), (2 * MS, false)] {
+    // An answer after 0.2 ms, an answer while other work runs, and one after 2 ms.
+    for (wait, works) in [(200_000, false), (200_000, true), (2 * MS, false)] {
         let mut data = [0; 4096];
         let mut request = pin!(background::transfer(&disk, 3 * 4096, &mut data, false));
         (device().hold, device().held_until) = (Some(2), device().now + wait);

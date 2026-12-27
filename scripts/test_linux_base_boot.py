@@ -66,6 +66,7 @@ def make_program(tmp, name):
         last_cpu = 5 if name == "first" else 1
         write_xcalc_app(root, name, color, "540x580+285+60",
                         f"[[ $(</proc/self/status) =~ Cpus_allowed_list:[[:space:]]+0-{last_cpu}[[:space:]] ]]\n"
+                        "[[ $(</sys/kernel/rcu_expedited) == 1 ]]\n"
                         f"test ! -e /tmp/clone-owner\necho {name} >/tmp/clone-owner")
     if name == "second":
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "test_unsaved.c", "-lX11",

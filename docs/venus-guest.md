@@ -395,6 +395,10 @@ starts 250 ms after the last context, because two setups at once take
 longer. A context without a ready process starts one as before. A waiting
 process holds 22 MiB of the service memory and ends with its program.
 
+The first instance after a power-on also waits for the files of the driver
+on the disk. The service makes one instance in a process of its own right
+after its start. This process ends at once, and the files stay in memory.
+
 The first device of a process still takes 80 ms.
 [This test](../scripts/gpu_service/test_ready_instance.py) checks the
 order and the end of the processes with any Vulkan driver.

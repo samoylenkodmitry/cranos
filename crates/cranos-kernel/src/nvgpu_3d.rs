@@ -636,7 +636,11 @@ pub fn emit_bind_shader_local_memory(
         nvm_hdr(SUBC_COMPUTE, NVC5C0_SET_SHADER_LOCAL_MEMORY_A, 2),
         (slm_va >> 32) as u32,
         slm_va as u32,
-        nvm_hdr(SUBC_COMPUTE, NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, 3),
+        nvm_hdr(
+            SUBC_COMPUTE,
+            NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A,
+            3,
+        ),
         (bytes_per_tpc >> 32) as u32,
         bytes_per_tpc as u32,
         0xFF,
@@ -698,7 +702,11 @@ pub fn emit_bind_vertex_stream_ex(
 ) {
     let inst = u32::from(per_instance);
     pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 4),
+        nvm_hdr(
+            SUBC_3D,
+            NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16,
+            4,
+        ),
         (stride_bytes & 0xFFF) | (1 << 12),
         (vb_va >> 32) as u32,
         vb_va as u32,
@@ -706,7 +714,11 @@ pub fn emit_bind_vertex_stream_ex(
         nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SIZE_A_0 + stream * 8, 2),
         0,
         size_bytes,
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
+        nvm_hdr(
+            SUBC_3D,
+            NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4,
+            1,
+        ),
         inst,
     ]);
 }
@@ -725,12 +737,20 @@ pub fn emit_vertex_stream_substitute(pb: &mut Vec<u32>, zero_va: u64) {
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn emit_disable_vertex_stream(pb: &mut Vec<u32>, stream: u32) {
     pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 1),
+        nvm_hdr(
+            SUBC_3D,
+            NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16,
+            1,
+        ),
         0,
         nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SIZE_A_0 + stream * 8, 2),
         0,
         0,
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
+        nvm_hdr(
+            SUBC_3D,
+            NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4,
+            1,
+        ),
         0,
     ]);
 }
@@ -934,8 +954,11 @@ pub fn clear_color_target_pitch(
 /// Full RGBA8 clear on a fixed driver allocation. Never send partial data
 /// back to a VM, even if the graphics semaphore completed successfully.
 pub fn clear_guest_texture(width: u32, height: u32, color: [u8; 4], pixels: &mut [u8]) -> bool {
-    if !vram_arbiter::can_submit_ui_gpu() || !(16..=1024).contains(&width) || width % 16 != 0
-        || !(1..=1024).contains(&height) || pixels.len() != (width * height * 4) as usize
+    if !vram_arbiter::can_submit_ui_gpu()
+        || !(16..=1024).contains(&width)
+        || width % 16 != 0
+        || !(1..=1024).contains(&height)
+        || pixels.len() != (width * height * 4) as usize
         || pixels.len() > cranos_runtime::render::MAX_BYTES
     {
         return false;
@@ -959,7 +982,15 @@ pub fn clear_guest_texture(width: u32, height: u32, color: [u8; 4], pixels: &mut
         )
         .expect("pipeline state fits in 32 words");
         let rgba = color.map(|v| f32::from(v) / 255.0);
-        clear_color_target_pitch(st, va, width, height, width * 4, rgba, Some(&setup[..setup_len]))?;
+        clear_color_target_pitch(
+            st,
+            va,
+            width,
+            height,
+            width * 4,
+            rgba,
+            Some(&setup[..setup_len]),
+        )?;
         st.download_bytes_from_vram(va, pixels)
     });
     result.is_ok() && pixels.as_chunks::<4>().0.iter().all(|p| *p == color)
@@ -970,7 +1001,9 @@ pub fn clear_guest_texture(width: u32, height: u32, color: [u8; 4], pixels: &mut
 /// performs a `64x64` `RGBA8` `0xC597` ROP clear, and checks every pixel via DMA readback.
 pub fn run_clear_and_tex_probe() -> Result<String, String> {
     if !vram_arbiter::can_submit_ui_gpu() {
-        return Err(String::from("GPU busy with LLM decode batch or not initialized"));
+        return Err(String::from(
+            "GPU busy with LLM decode batch or not initialized",
+        ));
     }
     let (scratch_va, scratch_bytes) = nvgpu_ui::gop_scratch_region()
         .ok_or_else(|| String::from("GOP reserve scratch region unavailable"))?;
@@ -980,7 +1013,9 @@ pub fn run_clear_and_tex_probe() -> Result<String, String> {
     const RT_BYTES: usize = (PITCH * H) as usize; // 16 KiB
     const TOTAL_NEED: u64 = 0x1000 + RT_BYTES as u64; // 20 KiB near end of GOP scratch
     if scratch_bytes < TOTAL_NEED + 0x1000 {
-        return Err(String::from("GOP reserve scratch too small for 3D clear probe"));
+        return Err(String::from(
+            "GOP reserve scratch too small for 3D clear probe",
+        ));
     }
     // Use the tail of GOP scratch so early UI bump allocations stay undisturbed.
     let base_va = (scratch_va + scratch_bytes - TOTAL_NEED) & !0xFFF;
@@ -1036,7 +1071,8 @@ pub fn run_clear_and_tex_probe() -> Result<String, String> {
         )
         .expect("tex pool + pipeline state fits in 64 words");
         let setup_len = pool_words.len() + pipe_len;
-        let seq = clear_color_target_pitch(st, rt_va, W, H, PITCH, rgba, Some(&setup[..setup_len]))?;
+        let seq =
+            clear_color_target_pitch(st, rt_va, W, H, PITCH, rgba, Some(&setup[..setup_len]))?;
         st.download_bytes_from_vram(rt_va, &mut rt_buf)?;
         Ok(seq)
     })?;
@@ -1075,7 +1111,9 @@ fn px_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 /// 2. `VB_UBO_VS` (hardware vertex stream + `cbuf[2]` uniform scale/offset) + `TRI_FS`.
 pub fn run_triangle_probe() -> Result<String, String> {
     if !vram_arbiter::can_submit_ui_gpu() {
-        return Err(String::from("GPU busy with LLM decode batch or not initialized"));
+        return Err(String::from(
+            "GPU busy with LLM decode batch or not initialized",
+        ));
     }
     let (scratch_va, scratch_bytes) = nvgpu_ui::gop_scratch_region()
         .ok_or_else(|| String::from("GOP reserve scratch region unavailable"))?;
@@ -1085,7 +1123,9 @@ pub fn run_triangle_probe() -> Result<String, String> {
     const RT_BYTES: usize = (PITCH * H) as usize; // 16 KiB
     const TOTAL_NEED: u64 = 0xC000; // 48 KiB at tail of GOP scratch
     if scratch_bytes < TOTAL_NEED + 0x1000 {
-        return Err(String::from("GOP reserve scratch too small for 3D triangle probe"));
+        return Err(String::from(
+            "GOP reserve scratch too small for 3D triangle probe",
+        ));
     }
 
     let base_va = (scratch_va + scratch_bytes - TOTAL_NEED) & !0xFFF;
@@ -1241,7 +1281,12 @@ pub fn run_triangle_probe() -> Result<String, String> {
     let near_r = px_at(&rt1, W, 12, 54);
     let near_g = px_at(&rt1, W, 52, 54);
     let near_b = px_at(&rt1, W, 32, 12);
-    let shaded_px = rt1.as_chunks::<4>().0.iter().filter(|p| **p != bg_u8).count();
+    let shaded_px = rt1
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p != bg_u8)
+        .count();
     let vb_diffs = rt1
         .as_chunks::<4>()
         .0
@@ -1285,7 +1330,9 @@ pub fn run_triangle_probe() -> Result<String, String> {
 /// and bindless 2D `TIC[0]`/`TSC[1]` TMU sampling inside `GOP_VRAM_RESERVE` (`0 MiB` LLM VRAM).
 pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
     if !vram_arbiter::can_submit_ui_gpu() {
-        return Err(String::from("GPU busy with LLM decode batch or not initialized"));
+        return Err(String::from(
+            "GPU busy with LLM decode batch or not initialized",
+        ));
     }
     let (scratch_va, scratch_bytes) = nvgpu_ui::gop_scratch_region()
         .ok_or_else(|| String::from("GOP reserve scratch region unavailable"))?;
@@ -1295,7 +1342,9 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
     const RT_BYTES: usize = (PITCH * H) as usize; // 16 KiB
     const TOTAL_NEED: u64 = 0xD000; // 52 KiB at tail of GOP scratch
     if scratch_bytes < TOTAL_NEED + 0x1000 {
-        return Err(String::from("GOP reserve scratch too small for WGSL quad probe"));
+        return Err(String::from(
+            "GOP reserve scratch too small for WGSL quad probe",
+        ));
     }
 
     let base_va = (scratch_va + scratch_bytes - TOTAL_NEED) & !0xFFF;

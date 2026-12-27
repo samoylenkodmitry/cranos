@@ -13,26 +13,18 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 
+use crate::read_later::Look;
+use crate::smp::{self, ApHandle};
 use cranos_llm::{InferenceState, LogitsMode, Model, ParallelRunner};
 use cranos_runtime::llm_worker::{
     CpuPoolBudget, TeamBarrier, TeamMailbox, choose_cpu_worker_budget_with_pool,
 };
-use crate::read_later::Look;
-use crate::smp::{self, ApHandle};
 
 /// CPU forward-pass operation dispatched to an off-BSP worker team.
 pub enum CpuJobOp {
-    PrefillBatch {
-        tokens: Vec<u32>,
-        mode: LogitsMode,
-    },
-    ForwardToken {
-        token: u32,
-        compute_logits: bool,
-    },
-    VerifyBatch {
-        tokens: Vec<u32>,
-    },
+    PrefillBatch { tokens: Vec<u32>, mode: LogitsMode },
+    ForwardToken { token: u32, compute_logits: bool },
+    VerifyBatch { tokens: Vec<u32> },
 }
 
 struct TeamRunner<'a> {
@@ -222,12 +214,12 @@ impl LlmCpuTeam {
 
         const INLINE_TEAM_TASKS: usize = 32;
         if team_size <= INLINE_TEAM_TASKS {
-            let mut stack_tasks: [(ApHandle, extern "C" fn(*mut ()), *mut ()); INLINE_TEAM_TASKS] =
-                [(
-                    handles[0],
-                    llm_helper_entry as extern "C" fn(*mut ()),
-                    core::ptr::null_mut(),
-                ); INLINE_TEAM_TASKS];
+            let mut stack_tasks: [(ApHandle, extern "C" fn(*mut ()), *mut ()); INLINE_TEAM_TASKS] = [(
+                handles[0],
+                llm_helper_entry as extern "C" fn(*mut ()),
+                core::ptr::null_mut(),
+            );
+                INLINE_TEAM_TASKS];
             stack_tasks[0] = (handles[0], llm_leader_entry, payload_ptr);
             for (idx, &h) in handles[1..].iter().enumerate() {
                 let arg_ptr = (&mut helper_args[idx]) as *mut HelperArg as *mut ();

@@ -7,9 +7,7 @@ use cranos_runtime::vm_snapshot::{VirtioDevSnapshot, VirtioQueueSnapshot};
 
 const VIRTIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_VENDOR_CRAN: u32 = 0x4352_414E;
-/// The size of a queue, unless the device sets another one.
 pub(super) const MAX_QUEUE_SIZE: u16 = 64;
-/// The guest writes here after it put a request into the queue.
 pub(super) const QUEUE_NOTIFY: u32 = 0x050;
 pub(super) const VRING_DESC_F_NEXT: u16 = 1;
 pub(super) const VRING_DESC_F_WRITE: u16 = 2;
@@ -45,7 +43,11 @@ impl SplitQueue {
         (head < self.num).then_some(head)
     }
 
-    pub(super) unsafe fn read_desc(&self, mem: &GuestMemTable, idx: u16) -> Option<(u64, u32, u16, u16)> {
+    pub(super) unsafe fn read_desc(
+        &self,
+        mem: &GuestMemTable,
+        idx: u16,
+    ) -> Option<(u64, u32, u16, u16)> {
         if idx >= self.num {
             return None;
         }
@@ -57,7 +59,12 @@ impl SplitQueue {
         Some((addr, len, flags, next))
     }
 
-    pub(super) unsafe fn push_used(&mut self, mem: &GuestMemTable, head: u16, written: u32) -> bool {
+    pub(super) unsafe fn push_used(
+        &mut self,
+        mem: &GuestMemTable,
+        head: u16,
+        written: u32,
+    ) -> bool {
         // The guest can change its queue while a request runs.
         if self.num == 0 {
             return false;
@@ -86,7 +93,6 @@ pub(super) struct VirtioMmioDev {
     pub(super) device_id: u32,
     pub(super) feat_lo: u32,
     pub(super) queue_count: usize,
-    /// The guest can choose a smaller queue at its start.
     pub(super) queue_size: u16,
     pub(super) dev_feat_sel: u32,
     pub(super) drv_feat_sel: u32,
@@ -137,7 +143,13 @@ impl VirtioMmioDev {
                 1 => 1, // VIRTIO_F_VERSION_1
                 _ => 0,
             },
-            0x034 => if self.selected_queue().is_some() { self.queue_size as u32 } else { 0 },
+            0x034 => {
+                if self.selected_queue().is_some() {
+                    self.queue_size as u32
+                } else {
+                    0
+                }
+            }
             0x044 => self.selected_queue().map_or(0, |q| u32::from(q.ready)),
             0x060 => self.irq_status,
             0x070 => self.status,
@@ -150,7 +162,6 @@ impl VirtioMmioDev {
         }
     }
 
-    /// Applies a 32-bit MMIO register write and returns `Some(queue_idx)` on `QueueNotify`.
     pub(super) fn write32(&mut self, off: u32, val: u32) -> Option<usize> {
         match off {
             0x014 => self.dev_feat_sel = val,

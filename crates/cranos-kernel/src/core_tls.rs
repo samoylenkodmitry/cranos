@@ -56,7 +56,7 @@ const fn align_up(value: usize, align: usize) -> usize {
 
 /// Returns the linked `PT_TLS` layout populated by `linker.ld`.
 pub fn layout() -> TlsLayout {
-    let meta = unsafe { &*(&raw const __cranos_tls_meta) };
+    let meta = unsafe { &__cranos_tls_meta };
     let align = meta.align.max(64).next_power_of_two();
     let memsz = meta.memsz.max(meta.filesz);
     let tcb_offset = align_up(memsz, align);
@@ -108,11 +108,7 @@ unsafe fn populate_tcb(base: *mut u8, layout: TlsLayout) -> u64 {
     unsafe {
         core::ptr::write_bytes(base, 0, layout.total_bytes);
         if layout.filesz > 0 && layout.tdata_vaddr != 0 {
-            core::ptr::copy_nonoverlapping(
-                layout.tdata_vaddr as *const u8,
-                base,
-                layout.filesz,
-            );
+            core::ptr::copy_nonoverlapping(layout.tdata_vaddr as *const u8, base, layout.filesz);
         }
         let tp = base.add(layout.tcb_offset) as u64;
         (tp as *mut u64).write(tp);

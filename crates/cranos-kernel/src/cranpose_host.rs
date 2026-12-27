@@ -55,7 +55,6 @@ const DECOR_TITLE_H: f32 = 26.0;
 const DECOR_BORDER: f32 = 1.0;
 const DECOR_RESIZE_EDGE: f32 = 6.0;
 const DECOR_CLOSE_W: f32 = 24.0;
-/// Least width and height of a window that a person can resize.
 const MIN_SURFACE_DIM: f32 = 32.0;
 
 /// Geometry snapshot of one visible declarative window surface in back-to-front order.
@@ -98,14 +97,12 @@ pub struct ScreenControl {
     pub reachable: bool,
 }
 
-/// Left, top, right and bottom edge of the part of a surface where a node can show.
 type ClipBounds = (f32, f32, f32, f32);
 
 /// Runs before the first press of the pointer goes to its target. The level belongs to the
 /// window under the pointer. The desktop has none. The last value is the vertical position.
 pub type PressCallback = Box<dyn FnMut(Option<WindowLevel>, PointerButton, f32)>;
 
-/// The window that shows a control.
 struct ControlWindow<'a> {
     root: RootId,
     title: &'a str,
@@ -242,7 +239,6 @@ struct ManagedWindow {
     host_position: Option<(f32, f32)>,
     host_size: Option<(f32, f32)>,
     prev_damage: Option<PixelRect>,
-    /// The shadow on the screen belongs to the active window.
     prev_active: bool,
     presented: bool,
 }
@@ -342,7 +338,6 @@ impl ManagedWindow {
     }
 }
 
-/// Least width and height of `window`. A window with a fixed size, such as a label, keeps its size.
 fn least_dim(window: &HostWindow) -> f32 {
     if window.resizable() {
         MIN_SURFACE_DIM
@@ -1125,7 +1120,6 @@ impl WindowRouter {
         }
     }
 
-    /// Tells if the window shows the picture of a guest.
     fn is_guest(&self, root: RootId) -> bool {
         let RootId::Window(id) = root else {
             return false;
@@ -1497,10 +1491,9 @@ impl WindowRouter {
                 &items[..self.windows.len()],
             );
         } else {
-            let items: Vec<WindowDebugSummaryItem<'_>> = self
-                .windows
-                .iter()
-                .map(|w| WindowDebugSummaryItem {
+            let mut items = Vec::with_capacity(self.windows.len());
+            for w in &self.windows {
+                items.push(WindowDebugSummaryItem {
                     title: &w.title,
                     outer_x: w.outer_x,
                     outer_y: w.outer_y,
@@ -1508,8 +1501,8 @@ impl WindowRouter {
                     content_h: w.content_h,
                     decorations: w.decorations,
                     visible: w.visible,
-                })
-                .collect();
+                });
+            }
             write_window_debug_summary_into(
                 &mut out,
                 active_buf.as_str(),
@@ -1529,12 +1522,8 @@ struct CachedSurface {
     rgba: Vec<u8>,
     content_rev: u64,
     corners: edge::Corners,
-    /// Left, top, right and bottom end of the picture inside the window.
     seen: (i32, i32, i32, i32),
-    /// The rows from this one on have a newer picture of a program than the scene. See
-    /// [`CranposeHost::fast_blit_window_body_by_state`].
     copied_from: Option<u32>,
-    /// These rows must be drawn again, so the scene needs the newest picture.
     wants_picture: bool,
 }
 
@@ -1553,8 +1542,6 @@ impl CachedSurface {
         }
     }
 
-    /// The scene gets the newest picture. The next update draws the whole surface, because it can be the same
-    /// picture as the last one of the scene.
     fn use_scene(&mut self) {
         self.wants_picture = false;
         if self.copied_from.take().is_some() {
@@ -1562,7 +1549,6 @@ impl CachedSurface {
         }
     }
 
-    /// Finds the picture in a window with a clear ground. Returns `true` when its edge moved.
     fn find_edge(&mut self, transparent: bool) -> bool {
         let seen = if transparent {
             edge::visible_part(&self.rgba, self.width, self.height)
@@ -1572,7 +1558,6 @@ impl CachedSurface {
         core::mem::replace(&mut self.seen, seen) != seen
     }
 
-    /// Sets the corner radius. The next update draws the whole surface again.
     fn set_corner(&mut self, radius: u32) {
         if self.corners.set(radius) {
             self.picture = Picture::default();
@@ -1642,7 +1627,6 @@ pub struct CranposeHost {
     areas_scratch: Vec<PixelRect>,
     shade: ShadePainter,
     needs_initial_paint: bool,
-    /// Another host covers the whole screen. This one keeps its state and draws nothing.
     hidden: bool,
 }
 
@@ -1819,7 +1803,6 @@ impl CranposeHost {
         true
     }
 
-    /// Puts the pictures of the desktop and of its windows together in one area of the screen.
     fn draw_area(&mut self, hw_fb: &mut fb::Framebuffer, d: PixelRect, scale: f32) {
         let (sw, sh) = (self.width_px, self.height_px);
         let active_root = self.router.active_root;
@@ -2393,7 +2376,6 @@ impl CranposeHost {
         painted
     }
 
-    /// Tells the native apps that the screen shows the current pixels of every visible window.
     fn windows_shown(&self) {
         crate::native::shown(
             self.router
@@ -2568,18 +2550,15 @@ impl CranposeHost {
     }
 }
 
-/// Shadow pictures of the windows for the GPU compositor. A window move needs no new picture.
 #[derive(Default)]
 struct GpuShadows {
     items: Vec<GpuShadow>,
     scratch: edge::ShadowScratch,
-    /// Number of pictures drawn so far. The compositor uploads a picture with a new number.
     drawn: u64,
 }
 
 struct GpuShadow {
     window: NodeId,
-    /// Place of the picture inside the window and corner radius.
     shape: ((i32, i32, i32, i32), u32),
     bands: [edge::ShadowBand; 4],
     rev: u64,
@@ -2642,8 +2621,6 @@ impl GpuShadows {
         }
     }
 
-    /// Adds the shadow layers of `win`. A window that lost its shadow keeps hidden layers,
-    /// because the compositor never takes the ID of a removed layer again.
     fn push<'a>(&'a self, win: &ManagedWindow, scale: f32, opacity: u8, layers: &mut LayerBuf<'a>) {
         let Some(item) = self.items.iter().find(|item| item.window == win.id) else {
             return;
@@ -2674,17 +2651,15 @@ impl GpuShadows {
     }
 }
 
-/// Bit of a layer ID that no window has.
 const SHADOW_LAYER: u64 = 1 << 62;
 
 const INLINE_GPU_LAYERS: usize = 64;
 
-enum LayerBuf<'a> {
-    Inline {
-        buf: [crate::gpu_compositor::DesktopLayerInput<'a>; INLINE_GPU_LAYERS],
-        len: usize,
-    },
-    Spill(Vec<crate::gpu_compositor::DesktopLayerInput<'a>>),
+struct LayerBuf<'a> {
+    inline: [crate::gpu_compositor::DesktopLayerInput<'a>; INLINE_GPU_LAYERS],
+    len: usize,
+    spill: Vec<crate::gpu_compositor::DesktopLayerInput<'a>>,
+    using_spill: bool,
 }
 
 impl<'a> LayerBuf<'a> {
@@ -2706,43 +2681,45 @@ impl<'a> LayerBuf<'a> {
     }
 
     fn with_capacity(needed: usize) -> Self {
-        if needed <= INLINE_GPU_LAYERS {
-            Self::Inline {
-                buf: [const { Self::empty_layer() }; INLINE_GPU_LAYERS],
-                len: 0,
-            }
-        } else {
-            Self::Spill(Vec::with_capacity(needed))
+        let using_spill = needed > INLINE_GPU_LAYERS;
+        Self {
+            inline: [const { Self::empty_layer() }; INLINE_GPU_LAYERS],
+            len: 0,
+            spill: if using_spill {
+                Vec::with_capacity(needed)
+            } else {
+                Vec::new()
+            },
+            using_spill,
         }
     }
 
     fn push(&mut self, layer: crate::gpu_compositor::DesktopLayerInput<'a>) {
-        match self {
-            Self::Inline { buf, len } if *len < INLINE_GPU_LAYERS => {
-                buf[*len] = layer;
-                *len += 1;
+        if self.using_spill {
+            self.spill.push(layer);
+        } else if self.len < INLINE_GPU_LAYERS {
+            self.inline[self.len] = layer;
+            self.len += 1;
+        } else {
+            self.spill.reserve(self.len + 8);
+            for slot in self.inline.iter_mut().take(self.len) {
+                self.spill
+                    .push(core::mem::replace(slot, Self::empty_layer()));
             }
-            Self::Inline { buf, len } => {
-                let mut vec = Vec::with_capacity(*len + 8);
-                for slot in buf.iter_mut().take(*len) {
-                    vec.push(core::mem::replace(slot, Self::empty_layer()));
-                }
-                vec.push(layer);
-                *self = Self::Spill(vec);
-            }
-            Self::Spill(vec) => vec.push(layer),
+            self.spill.push(layer);
+            self.using_spill = true;
         }
     }
 
     fn as_slice(&self) -> &[crate::gpu_compositor::DesktopLayerInput<'a>] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len],
-            Self::Spill(vec) => vec.as_slice(),
+        if self.using_spill {
+            self.spill.as_slice()
+        } else {
+            &self.inline[..self.len]
         }
     }
 }
 
-/// Paints window shadows. It keeps the two density rows between frames.
 #[derive(Default)]
 struct ShadePainter {
     across: Vec<u8>,
@@ -2750,8 +2727,6 @@ struct ShadePainter {
 }
 
 impl ShadePainter {
-    /// Darkens the pixels of `clip` around the window `body` (left, top, right, bottom).
-    /// `reach` is the window with its shadow. The body stays free, except for its corners.
     #[allow(clippy::too_many_arguments)]
     fn paint(
         &mut self,
@@ -2904,7 +2879,6 @@ pub fn keycode_to_cranpose_key(key: KeyCode) -> Option<Key> {
     })
 }
 
-/// A program types the character of `key` and compares `shortcut` with its shortcuts.
 fn build_key_event(
     key: KeyCode,
     shortcut: KeyCode,

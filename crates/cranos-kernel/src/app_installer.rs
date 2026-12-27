@@ -568,12 +568,16 @@ fn cached_builder_capabilities(
         probe_epoch,
     };
     let mut st = STATE.lock();
-    let known = st.builder_cache.clone();
-    if known.as_ref().is_none_or(|(known, _)| *known != key) {
+    let known = st
+        .builder_cache
+        .as_ref()
+        .filter(|(known, _)| *known == key)
+        .map(|(_, caps)| caps.clone());
+    if known.is_none() {
         st.wanted.builder = Some(key);
     }
     let unknown = || BuilderCapabilities { presence: BuilderPresence::Unknown, ..Default::default() };
-    (known.map_or_else(unknown, |(_, caps)| caps), probe_epoch)
+    (known.unwrap_or_else(unknown), probe_epoch)
 }
 
 impl Wanted {
@@ -636,7 +640,7 @@ fn answer_status_clients() {
         return;
     }
     let state = snapshot();
-    let clients = {
+    let mut clients = {
         let mut st = STATE.lock();
         if !st.wanted.is_empty() {
             return;
@@ -644,14 +648,25 @@ fn answer_status_clients() {
         core::mem::take(&mut st.status_clients)
     };
     let mut buf = String::with_capacity(1024 + state.results.len() * 192);
-    for (client, found) in clients {
+    let mut shared_state = Some(state);
+    let total = clients.len();
+    for (idx, (client, found)) in clients.drain(..).enumerate() {
         buf.clear();
+        let is_last = idx + 1 == total;
         match found {
             Some(found) => {
-                let merged = found.shown_in(state.clone());
+                let base = if is_last {
+                    shared_state.take().expect("last status client state present")
+                } else {
+                    shared_state.as_ref().expect("status client state present").clone()
+                };
+                let merged = found.shown_in(base);
                 write_snapshot_json_into(&mut buf, &merged);
             }
-            None => write_snapshot_json_into(&mut buf, &state),
+            None => write_snapshot_json_into(
+                &mut buf,
+                shared_state.as_ref().expect("status client state present"),
+            ),
         }
         buf.push('\n');
         client.answer(&buf);
@@ -815,6 +830,32 @@ pub fn is_installing() -> bool {
     st.lifecycle.active().is_some() || st.storage_wait.is_some() || st.reads.is_some()
 }
 
+/// Returns an allocation-free empty [`InstallerSnapshot`] for non-Installer Settings tabs.
+pub fn empty_snapshot() -> InstallerSnapshot {
+    InstallerSnapshot {
+        query: String::new(),
+        searching: false,
+        status: String::new(),
+        error: None,
+        results: Vec::new(),
+        selected_pkg: None,
+        target_container: None,
+        asks_target: false,
+        web: true,
+        gpu: true,
+        audio: true,
+        persistent_home: true,
+        auto_clipboard: false,
+        installing: None,
+        builder_available: false,
+        builder_notice: None,
+        builder_caps: BuilderCapabilities::default(),
+        home_notice: None,
+        install_block_reason: None,
+        active_install: None,
+    }
+}
+
 pub fn snapshot() -> InstallerSnapshot {
     let catalog = live_window::catalog();
     let (builder_caps, probe_epoch) = cached_builder_capabilities(&catalog);
@@ -870,7 +911,7 @@ pub fn snapshot() -> InstallerSnapshot {
         error: st.search.error.clone(),
         results,
         selected_pkg: st.search.selected.as_ref().map(|(name, _)| name.clone()),
-        target_container: st.target.container().map(String::from),
+        target_container,
         asks_target: st.target.asks(),
         web: st.web,
         gpu: st.gpu,

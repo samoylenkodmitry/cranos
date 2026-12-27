@@ -16,6 +16,10 @@ use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     probe_windows_vm_images, push_unique_str, write_dedicated_windows_label_into,
     write_discovered_container_label_into,
 };
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::{
+    StackOrSpillList, normalize_win_image_path_into, resolve_sorted_image_program_labels,
+    trim_string_in_place,
+};
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     write_friendly_program_label_into, write_joined2_into, write_launching_in_profile_into,
     write_minimal_steam_launch_env_into, write_ntfs_subpath_into, write_prefixed_str_into,
@@ -125,25 +129,11 @@ fn has_ovmf_firmware() -> bool {
     crate::svm_uefi::resolve_default_firmware_path().is_some()
 }
 
-fn normalize_windows_image_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains(":/") {
-        String::from(trimmed)
-    } else {
-        let mut out = String::with_capacity(13 + trimmed.len());
-        write_prefixed_str_into(&mut out, "vol0:/cranos/", trimmed);
-        out
-    }
-}
-
-fn is_readable(image: &str) -> bool {
-    ext4::OpenFile::open(image).is_ok()
-}
-
 fn has_any_managed_windows_image(profiles: &[ContainerProfile], readable: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut path = String::with_capacity(48);
     for prof in profiles {
         if is_windows_vm_profile(prof) {
-            let path = normalize_windows_image_path(&prof.image);
+            normalize_win_image_path_into(&mut path, &prof.image);
             if readable(&path) {
                 return true;
             }
@@ -169,6 +159,10 @@ fn pick_fresh_shared_windows_profile_id(profiles: &[ContainerProfile]) -> String
     String::from("win11_managed_default")
 }
 
+fn is_readable(image: &str) -> bool {
+    ext4::OpenFile::open(image).is_ok()
+}
+
 /// Resolves a compatible **shared** managed Windows 11 profile for default guest apps:
 /// 1. First existing saved `shared && is_windows_vm_profile` whose image is readable.
 /// 2. Otherwise the default `vol0:/cranos/win11.img` under a fresh, non-colliding shared profile ID
@@ -178,9 +172,10 @@ fn managed_shared_windows_profile_source(
     profiles: &[ContainerProfile],
     readable: &mut dyn FnMut(&str) -> bool,
 ) -> Option<(String, String, bool)> {
+    let mut path = String::with_capacity(48);
     for prof in profiles {
         if prof.shared && is_windows_vm_profile(prof) {
-            let path = normalize_windows_image_path(&prof.image);
+            normalize_win_image_path_into(&mut path, &prof.image);
             if readable(&path) {
                 return Some((prof.id.clone(), path, false));
             }
@@ -202,9 +197,7 @@ fn detect_win11_vm_available() -> bool {
 }
 
 fn discover_windows_apps() -> Vec<AppRecord> {
-    let mut apps = Vec::new();
-    let mut seen_steam_ids: Vec<String> = Vec::new();
-    let mut seen_exes: Vec<String> = Vec::new();
+    let mut apps: Vec<AppRecord> = Vec::new();
     let mut path_buf = String::with_capacity(128);
 
     // 1. Scan all Windows Steam libraries across mounted NTFS volumes (VR + flat games).
@@ -245,7 +238,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             let Some(app_id) = parse_steam_manifest_app_id(&ent.name) else {
                 continue;
             };
-            if seen_steam_ids.iter().any(|s| s == app_id) {
+            if apps.iter().any(|a| a.steam_app_id.as_deref() == Some(app_id)) {
                 continue;
             }
             write_joined2_into(&mut path_buf, &steamapps, "/", &ent.name);
@@ -275,8 +268,6 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                 }
                 None => game_dir.clone(),
             };
-            seen_steam_ids.push(String::from(app_id));
-            seen_exes.push(exe_path.clone());
             write_prefixed_str_into(&mut path_buf, "win_steam_", app_id);
             apps.push(AppRecord {
                 id: sanitize_id(&path_buf),
@@ -317,10 +308,9 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                 ) {
                     let mut full = String::with_capacity(app_dir.len() + 1 + exe.len());
                     write_joined2_into(&mut full, &app_dir, "/", exe);
-                    if seen_exes.iter().any(|p| p == &full) {
+                    if apps.iter().any(|a| a.command == full) {
                         continue;
                     }
-                    seen_exes.push(full.clone());
                     write_prefixed_str_into(&mut path_buf, "win_app_", &dir.name);
                     apps.push(AppRecord {
                         id: sanitize_id(&path_buf),
@@ -435,43 +425,45 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
     let mut prof_scratch = String::with_capacity(48);
     for img in &found.images {
         program_types.extend(img.program_types.iter().cloned());
-        let already_configured = profiles.iter().any(|p| p.image == img.image);
-        if !already_configured && is_legacy_unconfigured_image(&img.image) {
+        let existing_idx = profiles.iter().position(|p| p.image == img.image);
+        if existing_idx.is_none() && is_legacy_unconfigured_image(&img.image) {
             continue;
         }
-        write_suffixed_str_into(&mut prof_scratch, &img.image, "_shared");
-        let default_prof_id = sanitize_id(&prof_scratch);
-        if !already_configured {
-            let mut label = String::with_capacity(img.image.len().max(13) + 10);
-            write_discovered_container_label_into(&mut label, &img.image);
-            let mut prof = ContainerProfile::new_default(
-                default_prof_id.clone(),
-                label,
-                img.image.clone(),
-            );
-            prof.audio = img.has_audio;
-            prof.vfs_ro = img.has_vfs_ro;
-            prof.render = if img.has_venus_core {
-                Some(cranos_runtime::render::Backend::Venus)
-            } else {
-                None
-            };
-            profiles.push(prof);
-        }
-        let assigned_prof = profiles
-            .iter()
-            .find(|p| p.image == img.image)
-            .map(|p| p.id.clone())
-            .unwrap_or(default_prof_id);
+        let assigned_prof = match existing_idx {
+            Some(idx) => profiles[idx].id.clone(),
+            None => {
+                write_suffixed_str_into(&mut prof_scratch, &img.image, "_shared");
+                let default_prof_id = sanitize_id(&prof_scratch);
+                let mut label = String::with_capacity(img.image.len().max(13) + 10);
+                write_discovered_container_label_into(&mut label, &img.image);
+                let mut prof = ContainerProfile::new_default(
+                    default_prof_id.clone(),
+                    label,
+                    img.image.clone(),
+                );
+                prof.audio = img.has_audio;
+                prof.vfs_ro = img.has_vfs_ro;
+                prof.render = if img.has_venus_core {
+                    Some(cranos_runtime::render::Backend::Venus)
+                } else {
+                    None
+                };
+                profiles.push(prof);
+                default_prof_id
+            }
+        };
         for prog in &img.programs {
             if is_internal_container_program(prog) {
                 continue;
             }
-            let id = ids.app_id(&img.image, prog);
-            let same_cmd_configured = merged_apps
+            if merged_apps
                 .iter()
-                .any(|a| a.source == AppSource::Linux && a.command == *prog);
-            if !same_cmd_configured && !merged_apps.iter().any(|a| a.id == id) {
+                .any(|a| a.source == AppSource::Linux && a.command == *prog)
+            {
+                continue;
+            }
+            let id = ids.app_id(&img.image, prog);
+            if !merged_apps.iter().any(|a| a.id == id) {
                 merged_apps.push(AppRecord {
                     id,
                     label: friendly_program_label(prog),
@@ -631,27 +623,27 @@ pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
                 _ => false,
             };
             if matches_img {
-                push_unique_str(&mut progs, &app.command);
+                progs.push(app.command.clone());
             }
         }
-        if let Ok(Some(img)) = installed {
-            for prog in img.programs {
-                if !is_internal_container_program(&prog) {
-                    push_unique_str(&mut progs, &prog);
-                }
-            }
-        }
-        progs.sort();
-        out.reserve(progs.len());
-        for prog in progs {
-            let label = c
-                .apps
-                .iter()
-                .find(|a| a.source == AppSource::Linux && a.command == prog)
-                .map(|a| a.label.clone())
-                .unwrap_or_else(|| friendly_program_label(&prog));
-            out.push((prog, label));
-        }
+        let extra = installed
+            .ok()
+            .flatten()
+            .into_iter()
+            .flat_map(|img| img.programs.into_iter())
+            .filter(|prog| !is_internal_container_program(prog));
+        resolve_sorted_image_program_labels(
+            &mut progs,
+            extra,
+            |prog| {
+                c.apps
+                    .iter()
+                    .find(|a| a.source == AppSource::Linux && a.command == prog)
+                    .map(|a| a.label.clone())
+            },
+            friendly_program_label,
+            &mut out,
+        );
     }
     out
 }
@@ -715,21 +707,20 @@ fn select_profiles_for_launch(
 /// The Windows that CranOS prepares before the first click. The catalog has a program for it.
 pub fn first_windows_container() -> Option<crate::svm_uefi::UefiVmLaunchConfig> {
     look_first();
-    let candidates: Vec<(String, cranos_runtime::app_model::ResolvedWindowsPlacement, String)> = {
+    let mut candidates = StackOrSpillList::<_, 4>::new();
+    {
         let c = CACHE.lock();
         if !c.win11_vm_available {
             return None;
         }
-        c.apps
-            .iter()
-            .filter(|app| app.backend == AppBackend::Windows11Vm)
-            .filter_map(|app| {
-                let placement = resolve_windows_placement(app, &c.profiles).ok()?;
-                let host_label = resolve_windows_label(&app.label, &placement, &c.profiles);
-                Some((app.label.clone(), placement, host_label))
-            })
-            .collect()
-    };
+        for app in c.apps.iter().filter(|app| app.backend == AppBackend::Windows11Vm) {
+            let Ok(placement) = resolve_windows_placement(app, &c.profiles) else {
+                continue;
+            };
+            let host_label = resolve_windows_label(&app.label, &placement, &c.profiles);
+            candidates.push((app.label.clone(), placement, host_label));
+        }
+    }
     candidates
         .into_iter()
         .find_map(|(app_label, placement, host_label)| {
@@ -747,8 +738,10 @@ fn focus_running_binding(
         s.actions.push(crate::ui::UiAction::FocusV2Window(window));
         s.notify();
     } else {
-        let program = catalog_index.and_then(|index| live_window::catalog().get(index).cloned());
-        let launches = program.map(|entry| crate::zygote_bridge::launches_of(binding, entry.program()));
+        let catalog = live_window::catalog();
+        let launches = catalog_index
+            .and_then(|index| catalog.get(index))
+            .map(|entry| crate::zygote_bridge::launches_of(binding, entry.program()));
         let _ = live_window::show_program(binding, &launches.unwrap_or_default());
         let mut s = shared.borrow_mut();
         s.desktop.open_or_focus(AppId::Guest);
@@ -830,7 +823,8 @@ pub fn launch_app(
             // The Windows of a preparation takes no program. Its copy does.
             let active = (!crate::svm_uefi::is_preparing()).then(crate::svm_uefi::active_backing_mode).flatten();
             let requested = container.backing_override.as_ref().ok_or("the program has no Windows")?;
-            let exe_path = String::from(app.command.trim());
+            let mut exe_path = app.command;
+            trim_string_in_place(&mut exe_path);
             let running = check_running_windows_reuse(active.as_ref(), requested)?;
             if running == WindowsReuseDecision::ColdStart {
                 if !detect_win11_vm_available() {

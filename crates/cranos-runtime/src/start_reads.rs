@@ -14,9 +14,11 @@ use core::ops::Range;
 pub const PIECE: u64 = 1 << 20;
 const GAP: u64 = 32 << 10;
 const MOST_PARTS: usize = 4096;
-const MOST_BYTES: u64 = 256 << 20;
+const MOST_BYTES: u64 = 1 << 30;
 const MOST_HELD: usize = 64 << 20;
 const MOST_PROGRAMS: usize = 8;
+/// So many pieces are on their way at one time. The disk then has work between two steps of the desktop.
+const MOST_ASKED: usize = 4;
 
 const AFTER_PICTURE_NS: u64 = 1_000_000_000;
 const LONGEST_START_NS: u64 = 30_000_000_000;
@@ -244,13 +246,14 @@ pub enum Answer {
     None,
 }
 
-/// Reads the parts of a list before the program needs them. The disk gets one piece at a time.
+/// Reads the parts of a list before the program needs them.
 #[derive(Default)]
 pub struct Ahead {
     left: VecDeque<Range<u64>>,
-    asked: Option<Range<u64>>,
+    asked: VecDeque<Range<u64>>,
     is_wanted: bool,
     held: VecDeque<Held>,
+    /// The bytes in the memory and the ones on their way.
     held_bytes: usize,
     given: (u32, u64),
 }
@@ -270,10 +273,10 @@ impl Ahead {
         }
     }
 
-    /// The next piece for the disk. The caller calls [`Self::came`] with the answer.
+    /// The next piece for the disk: its place and its length. The caller calls [`Self::came`] with the answer.
     #[expect(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<(u64, usize)> {
-        if self.asked.is_some() {
+        if self.asked.len() >= MOST_ASKED {
             return None;
         }
         let len = size(self.left.front()?) as usize;
@@ -281,8 +284,11 @@ impl Ahead {
             return None;
         }
         self.is_wanted = false;
-        self.asked = self.left.pop_front();
-        self.asked.as_ref().map(|part| (part.start, len))
+        let part = self.left.pop_front()?;
+        let at = part.start;
+        self.asked.push_back(part);
+        self.held_bytes += len;
+        Some((at, len))
     }
 
     fn make_room(&mut self, len: usize) -> bool {
@@ -299,17 +305,18 @@ impl Ahead {
         true
     }
 
-    /// The disk answered the piece of [`Self::next`]. An error ends all reads of the list. The program then
-    /// gets the error from its own read.
-    pub fn came(&mut self, data: Option<Vec<u8>>) {
-        let Some(part) = self.asked.take() else {
+    /// The disk answered the piece at `at`. An error ends all reads of the list. The program then gets the
+    /// error from its own read.
+    pub fn came(&mut self, at: u64, data: Option<Vec<u8>>) {
+        let index = self.asked.iter().position(|part| part.start == at);
+        let Some(part) = index.and_then(|index| self.asked.remove(index)) else {
             return;
         };
         let Some(data) = data.filter(|data| data.len() as u64 == size(&part)) else {
+            self.held_bytes -= size(&part) as usize;
             self.left.clear();
             return;
         };
-        self.held_bytes += data.len();
         self.held.push_back(Held {
             at: part.start,
             unread: data.len(),
@@ -350,7 +357,7 @@ impl Ahead {
             }
             return Answer::Data(data);
         }
-        if self.asked.as_ref().is_some_and(|part| holds(part, &want)) {
+        if self.asked.iter().any(|part| holds(part, &want)) {
             return Answer::Soon;
         }
         // The program goes another way than the last time. Its part is the next one.
@@ -371,7 +378,7 @@ impl Ahead {
 
     /// No piece is left and none is on its way.
     pub fn is_done(&self) -> bool {
-        self.left.is_empty() && self.asked.is_none()
+        self.left.is_empty() && self.asked.is_empty()
     }
 
     /// So many reads of the program got their data from the memory, with so many bytes.

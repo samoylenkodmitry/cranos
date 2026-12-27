@@ -6,6 +6,7 @@
 //! [`GuestNptAction`] has been applied to this app guest's own `NptTable`.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VENUS_GUEST_FEATURES};
@@ -14,6 +15,7 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     VenusRespDescs, venus_chain_sizes_valid, venus_reply_chunk_len, venus_used_ring_bytes,
 };
 use cranos_runtime::npt_plan::NptDiff;
+use cranos_runtime::start_record::{Request, StartRecord};
 use cranos_runtime::venus_bridge::{
     CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, VenusBridge, VirtioGpuConfig,
 };
@@ -27,6 +29,8 @@ const MAX_VENUS_REQ_BYTES: usize = 1024 * 1024;
 struct PendingResponse {
     head: u16,
     descs: VenusRespDescs,
+    request: Request,
+    asked_ns: u64,
 }
 
 pub(super) struct VenusDevice {
@@ -39,6 +43,9 @@ pub(super) struct VenusDevice {
     req_scratch: Vec<u8>,
     reply_scratch: Vec<u8>,
     local_only: bool,
+    pub(super) start: Option<Arc<StartRecord>>,
+    /// The time since which at least one request has no answer.
+    busy_since_ns: u64,
 }
 
 impl VenusDevice {
@@ -53,6 +60,8 @@ impl VenusDevice {
             req_scratch: Vec::new(),
             reply_scratch: Vec::new(),
             local_only,
+            start: None,
+            busy_since_ns: 0,
         }
     }
 
@@ -120,11 +129,18 @@ impl VenusDevice {
                 }
                 continue;
             };
+            let asked_ns = crate::cpu::now_nanos();
             match submit(self.grant, head, &self.req_scratch, resp_cap) {
                 Ok(()) => {
+                    if self.pending.is_empty() {
+                        self.busy_since_ns = asked_ns;
+                    }
+                    let kind = self.req_scratch.first_chunk().copied().unwrap_or_default();
                     self.pending.push(PendingResponse {
                         head,
                         descs: resp_descs,
+                        request: Request::of(u32::from_le_bytes(kind)),
+                        asked_ns,
                     });
                 }
                 Err(err) => {
@@ -240,6 +256,13 @@ impl VenusDevice {
             if unsafe { self.dev.queues[0].push_used(mem, pending.head, written) } {
                 self.dev.irq_status |= 1;
                 progressed = true;
+            }
+            if let Some(start) = self.start.as_ref().filter(|start| !start.is_over()) {
+                let now = crate::cpu::now_nanos();
+                start.requested(pending.request, now.saturating_sub(pending.asked_ns));
+                if self.pending.is_empty() {
+                    start.card_worked(now.saturating_sub(self.busy_since_ns));
+                }
             }
         }
         progressed

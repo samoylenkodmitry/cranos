@@ -8,12 +8,13 @@ const MAGIC: &[u8; 4] = b"NOTE";
 const PREPARED: u8 = 1 << 0;
 // The second way of the preparation has the mark between these two.
 const INSTALLED: u8 = 1 << 2;
+const HOLDS_CARD: u8 = 1 << 3;
 const MAX_KEY: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProgramNote {
     pub key: String,
-    /// The version of the program that `refused` and `mib` mean.
+    /// The version of the program that `refused`, `holds_card` and `mib` mean.
     pub version: u64,
     /// The size of its last copy. 0: unknown.
     pub mib: u32,
@@ -21,6 +22,8 @@ pub struct ProgramNote {
     pub prepared: bool,
     /// The build of CranOS that could not keep this version. Another build tries again. 0: none.
     pub refused: u32,
+    /// This version keeps its graphics card, so its copy needs a place in the graphics service.
+    pub holds_card: bool,
     /// The settings of the container in its prepared copy. 0: unknown.
     pub settings: u32,
     /// A person installed the program with CranOS.
@@ -32,6 +35,18 @@ pub struct ProgramNote {
 impl ProgramNote {
     pub fn refuses(&self, version: u64, build: u32) -> bool {
         self.refused == build && build != 0 && self.version == version
+    }
+
+    /// The last preparation of `version` tells whether it keeps its graphics card.
+    pub fn set_holds_card(&mut self, version: u64, holds_card: bool) {
+        if self.version != version {
+            (self.version, self.refused) = (version, 0);
+        }
+        self.holds_card = holds_card;
+    }
+
+    pub fn needs_card_place(&self, version: u64) -> bool {
+        self.holds_card && self.version == version
     }
 
     /// A person wants this program. CranOS can also find programs on a disk or read them from a list that
@@ -94,7 +109,11 @@ fn push_note_record(out: &mut Vec<u8>, note: &ProgramNote) {
     out.extend_from_slice(note.key.as_bytes());
     out.extend_from_slice(&note.version.to_le_bytes());
     out.extend_from_slice(&note.mib.to_le_bytes());
-    out.push(if note.prepared { PREPARED } else { 0 } | if note.installed { INSTALLED } else { 0 });
+    out.push(
+        if note.prepared { PREPARED } else { 0 }
+            | if note.installed { INSTALLED } else { 0 }
+            | if note.holds_card { HOLDS_CARD } else { 0 },
+    );
     out.extend_from_slice(&note.refused.to_le_bytes());
     out.extend_from_slice(&note.settings.to_le_bytes());
     out.extend_from_slice(&note.used.to_le_bytes());
@@ -264,6 +283,7 @@ fn read_into(bytes: &[u8], out: &mut Vec<ProgramNote>) -> bool {
         };
         let prepared = marks & PREPARED != 0;
         let installed = marks & INSTALLED != 0;
+        let holds_card = marks & HOLDS_CARD != 0;
         if idx < out.len() {
             let slot = &mut out[idx];
             slot.key.clear();
@@ -272,6 +292,7 @@ fn read_into(bytes: &[u8], out: &mut Vec<ProgramNote>) -> bool {
             slot.mib = mib;
             slot.prepared = prepared;
             slot.installed = installed;
+            slot.holds_card = holds_card;
             slot.refused = refused;
             slot.settings = settings;
             slot.used = used;
@@ -282,6 +303,7 @@ fn read_into(bytes: &[u8], out: &mut Vec<ProgramNote>) -> bool {
                 mib,
                 prepared,
                 installed,
+                holds_card,
                 refused,
                 settings,
                 used,

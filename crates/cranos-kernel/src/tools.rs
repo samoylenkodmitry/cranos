@@ -3423,6 +3423,7 @@ fn start_with_shared_home(
     index: Option<usize>,
     handoff: Option<OpenHandoff>,
     profile_id: Option<String>,
+    wakes: bool,
 ) -> Result<String, String> {
     if matches!(handoff, Some(OpenHandoff::CopiedFile(..))) {
         let mut msg = String::with_capacity(64 + target.label.len());
@@ -3463,7 +3464,11 @@ fn start_with_shared_home(
     }
 
     let host = target.group_host().ok_or("The container is not shared.")?;
-    let slot = free_slot(&mut jobs)?;
+    let slot = if wakes {
+        empty_slot(&mut jobs)?
+    } else {
+        free_slot(&mut jobs)?
+    };
     let id = cranos_runtime::lifecycle::allocate_id();
     let mut lease = crate::live_window::Lease::shared_group(id, host.label.clone(), true)?;
     let binding = lease.0;
@@ -3481,12 +3486,15 @@ fn start_with_shared_home(
         Some(OpenHandoff::Link(address)) => Some(address.clone()),
         _ => None,
     };
-    let (_, app_id) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+    let (_, app_id) = crate::zygote_bridge::enqueue_first_spawn(
         binding,
         index,
         &target,
         open_file.as_deref(),
     )?;
+    if wakes {
+        crate::zygote_bridge::wake_with(binding, app_id);
+    }
     slot.start(|| {
         (id, async move {
             let mut programs: Option<Vec<(String, Option<cranos_runtime::linux_app::Entry>)>> =
@@ -3570,7 +3578,7 @@ fn start_entry(
         crate::prepare::note_opened(&target);
     }
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, None, handoff, profile_id).unwrap_or_else(
+        return start_with_shared_home(target, None, handoff, profile_id, false).unwrap_or_else(
             |reason| {
                 let mut msg = String::with_capacity(8 + reason.len());
                 write_error_prefixed_into(&mut msg, &reason);
@@ -3880,9 +3888,11 @@ fn start_guest_as(
         write_surface_id_only_into(&mut msg, surface);
         return msg;
     }
-    crate::prepare::note_opened(&target);
+    if !wakes {
+        crate::prepare::note_opened(&target);
+    }
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, Some(index), handoff, profile_id).unwrap_or_else(
+        return start_with_shared_home(target, Some(index), handoff, profile_id, wakes).unwrap_or_else(
             |reason| {
                 let mut msg = String::with_capacity(8 + reason.len());
                 write_error_prefixed_into(&mut msg, &reason);

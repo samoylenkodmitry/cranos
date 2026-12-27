@@ -42,6 +42,7 @@ fn the_index_keeps_its_notes() {
     change(&mut index.notes, "refused", |note| {
         (note.version, note.refused, note.settings, note.installed) = (9, 5, 77, true);
     });
+    change(&mut index.notes, "last", |note| note.set_holds_card(4, true));
     let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
     assert_eq!(read.slots, index.slots);
     let sorted = |index: &SnapshotStoreIndex| {
@@ -50,6 +51,22 @@ fn the_index_keeps_its_notes() {
         notes
     };
     assert_eq!(sorted(&read), sorted(&index));
+}
+
+#[test]
+fn a_new_version_of_a_program_forgets_its_card() {
+    let mut notes = Vec::new();
+    change(&mut notes, "cards", |note| {
+        (note.version, note.refused) = (3, 5);
+        note.set_holds_card(3, true);
+    });
+    assert!(notes[0].needs_card_place(3) && notes[0].refuses(3, 5));
+    assert!(!notes[0].needs_card_place(4));
+    // The refusal belongs to the old version.
+    notes[0].set_holds_card(4, true);
+    assert!(notes[0].needs_card_place(4) && !notes[0].refuses(4, 5));
+    notes[0].set_holds_card(4, false);
+    assert!(!notes[0].needs_card_place(4));
 }
 
 #[test]

@@ -223,6 +223,13 @@ pub(crate) fn continue_from(
     Some(before)
 }
 
+/// This launch only names the container of a kept guest. See [`ZygoteGroupTable::wakes_with`].
+pub(crate) fn wake_with(binding: Binding, launch: u32) {
+    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        group.table.wakes_with = Some(launch);
+    }
+}
+
 pub(crate) fn start_again(binding: Binding, before: ZygoteGroupTable) {
     if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
         group.table = before;
@@ -527,6 +534,17 @@ pub fn enqueue_spawn_entry_on_binding(
     open_file: Option<&str>,
 ) -> Result<(Binding, u32), String> {
     crate::session_end::may_start()?;
+    enqueue_first_spawn(host_binding, catalog_index, entry, open_file)
+}
+
+/// Enqueues the program for which this guest starts. The caller holds a place for the guest, so a kept
+/// program also wakes for the end of the session.
+pub fn enqueue_first_spawn(
+    host_binding: Binding,
+    catalog_index: Option<usize>,
+    entry: &Entry,
+    open_file: Option<&str>,
+) -> Result<(Binding, u32), String> {
     let flags = compute_zygote_spawn_flags(
         entry.render == Some(Backend::Venus),
         entry.render.is_none(),

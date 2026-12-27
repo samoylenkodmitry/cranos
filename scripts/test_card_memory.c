@@ -20,11 +20,12 @@
 #define HEIGHT 80
 #define CHECK(call) do { VkResult r = (call); if (r) { say(#call " = %d", r); sleep(60); return 1; } } while (0)
 
-// With the argument "stay" the program does not close on a request, like a program with an open question.
-static int stays;
+// With the argument "stay" the program does not close on a request, like a program with an open question. With
+// "full" its window fills the screen.
+static int stays, full;
 
 #ifdef NO_WINDOW
-static int open_window(void) { return 0; }
+static int open_window(void) { return full; }
 static void show(const char *text) {
     puts(text);
     fflush(stdout);
@@ -96,6 +97,8 @@ static int open_window(void) {
     xdg_surface_add_listener(role, &surfaces, NULL);
     window = xdg_surface_get_toplevel(role);
     xdg_toplevel_add_listener(window, &toplevels, NULL);
+    if (full)
+        xdg_toplevel_set_fullscreen(window, NULL);
     wl_surface_commit(surface);
     wl_display_roundtrip(display);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, file, bytes);
@@ -147,6 +150,7 @@ static int make_buffer(VkMemoryPropertyFlags want, VkBuffer *buffer, VkDeviceMem
 
 int main(int argc, char **argv) {
     stays = argc > 1 && !strcmp(argv[1], "stay");
+    full = argc > 1 && !strcmp(argv[1], "full");
     uint32_t run = 0;
     if (open_window() || getrandom(&run, sizeof run, 0) != sizeof run)
         return 1;

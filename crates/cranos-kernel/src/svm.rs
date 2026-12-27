@@ -6040,6 +6040,7 @@ pub async fn run_installed_with_handoff_mode(
         None
     };
     let direct_gpu_lease = if target.render == Some(cranos_runtime::render::Backend::DirectGpu) {
+        crate::gpu_bridge::leave_direct_gpu().await;
         Some(crate::gpu_bridge::acquire_direct_gpu(id)?)
     } else {
         None
@@ -6209,6 +6210,9 @@ pub async fn run_installed_with_handoff_mode(
     let token = app_snap_candidate
         .as_ref()
         .and_then(|s| s.manifest.card(crate::svm_mmio::RENDER_BASE));
+    let nobody_used_it = app_snap_candidate
+        .as_ref()
+        .is_some_and(|s| s.is_prepared_with_card());
     let kept_card = token.map(|token| {
         with_app_snap_key(&app_key, |k| {
             let _ = crate::vm_snapshot_host::delete_snapshot(k);
@@ -6242,7 +6246,9 @@ pub async fn run_installed_with_handoff_mode(
             Ok(lease) => venus_lease = Some(lease),
             Err(why) => {
                 crate::kprintln!("[kept-card] '{app_key}' starts new: {why}");
-                crate::vm_snapshot_host::tell_lost_card(&app_key);
+                if !nobody_used_it {
+                    crate::vm_snapshot_host::tell_lost_card(&app_key);
+                }
                 if crate::session_end::is_active() {
                     return Err(why);
                 }

@@ -180,10 +180,11 @@ fn legacy_gpu_status_active_json(
         .iter()
         .map(|c| {
             format!(
-                r#"{{"program":"{}","seconds":{},"blob_bytes":{}}}"#,
+                r#"{{"program":"{}","seconds":{},"blob_bytes":{},"prepared":{}}}"#,
                 legacy_tools_json_escape(c.program),
                 c.seconds,
-                c.blob_bytes
+                c.blob_bytes,
+                c.prepared
             )
         })
         .collect::<Vec<_>>()
@@ -312,11 +313,13 @@ fn json_streaming_byte_exact_parity_for_gpu_bridge_and_live_window() {
             program: "Blender \"4.2\"\nScene\t\\1\x07",
             seconds: 19,
             blob_bytes: 128 << 20,
+            prepared: true,
         },
         ParkedCardJsonRow {
             program: "vkcube",
             seconds: 0,
             blob_bytes: 4096,
+            prepared: false,
         },
     ];
 
@@ -661,6 +664,7 @@ fn zero_alloc_steady_state_10000_frames() {
         program: "vkcube",
         seconds: 12,
         blob_bytes: 65536,
+        prepared: true,
     }];
     let v2_row = V2WindowJsonRow {
         host_id: 1001,
@@ -841,11 +845,13 @@ fn paired_abab_hotpath_benchmarks() {
             program: "Blender",
             seconds: 15,
             blob_bytes: 64 << 20,
+            prepared: false,
         },
         ParkedCardJsonRow {
             program: "Firefox",
             seconds: 40,
             blob_bytes: 32 << 20,
+            prepared: true,
         },
     ];
     let mut status_buf = String::with_capacity(2048);

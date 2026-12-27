@@ -786,6 +786,8 @@ pub struct ParkedCardJsonRow<'a> {
     pub program: &'a str,
     pub seconds: u64,
     pub blob_bytes: u64,
+    /// CranOS prepared the program, and nobody used it yet.
+    pub prepared: bool,
 }
 
 /// Streams one `"kept"` entry directly into `out`.
@@ -797,7 +799,7 @@ pub fn write_parked_card_json(out: &mut String, row: &ParkedCardJsonRow<'_>) {
     push_u64_dec(out, row.seconds);
     out.push_str(r#","blob_bytes":"#);
     push_u64_dec(out, row.blob_bytes);
-    out.push('}');
+    out.push_str(if row.prepared { r#","prepared":true}"# } else { r#","prepared":false}"# });
 }
 
 /// Decodes an even-length ASCII hex string into `out` (cleared first), failing closed on invalid

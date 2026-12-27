@@ -2,8 +2,9 @@
 //! program. The rules are in [`cranos_runtime::prepare`].
 //!
 //! One program at a time starts without a window, without sound and without the network. After its first
-//! picture is complete it is kept like a program that a person closed. A program that CranOS cannot keep
-//! gets one try for each version of its image. Nothing of the person is in such a guest, so CranOS can end
+//! picture is complete it is kept like a program that a person closed. A program that holds the graphics card
+//! itself leaves the card in the service, see [`crate::kept_cards::takes_prepared`]. A program that CranOS
+//! cannot keep gets one try for each version of its image. Nothing of the person is in such a guest, so CranOS can end
 //! it at any time.
 
 use crate::cpu::now_nanos;
@@ -79,6 +80,8 @@ static NEXT_SEARCH_NS: AtomicU64 = AtomicU64::new(0);
 static NEXT_PASS_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_PENDING_USES: AtomicBool = AtomicBool::new(false);
 static TRIED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
+/// The guest that asked to leave its card when no prepared program could.
+static WITHOUT_PLACE: AtomicU64 = AtomicU64::new(0);
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 static USED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 static INSTALLED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
@@ -89,6 +92,22 @@ static STARTED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// A program was added, or it ended.
 pub fn look_again() {
     NEXT_SEARCH_NS.store(0, Ordering::Release);
+}
+
+/// The guest on this surface holds the card, and the card has no place for a prepared program now.
+pub fn note_no_place(surface: u64) {
+    WITHOUT_PLACE.store(surface, Ordering::Release);
+}
+
+/// CranOS took the card of this prepared program for something else. The program gets another try later.
+pub fn try_again(key: &str) {
+    for entry in catalog().iter().filter(|entry| memory_name(entry) == key) {
+        forget_try(&own_name(entry));
+    }
+}
+
+fn note_card(job: &Job, holds_card: bool) {
+    store::change_note(&job.own, |note| note.set_holds_card(job.version, holds_card));
 }
 
 /// Somebody controls this computer from another one.
@@ -361,6 +380,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
 async fn next_program() -> Option<Candidate> {
     store::look_now().await;
     let mut found: Vec<(usize, String, String, u64)> = Vec::new();
+    let has_place = crate::kept_cards::takes_prepared();
     for (index, entry) in catalog().iter().enumerate() {
         if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
             continue;
@@ -379,6 +399,9 @@ async fn next_program() -> Option<Candidate> {
         let version = image.version();
         if TRIED.lock().iter().any(|(tried, of)| *tried == own && *of == version)
             || !store::can_prepare(&key, version)
+            || (!has_place && store::with_notes(|notes| {
+                notes.iter().any(|note| note.key == own && note.needs_card_place(version))
+            }))
             // A closed program waits with its card. A preparation would end this card.
             || crate::gpu_bridge::parking::waits_for(&key)
             || has_copy(entry, &key, image).await
@@ -549,8 +572,15 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
         }
         Phase::Saves(wait) => {
             if wait.update(now, home_mark::save_order(job.surface)) == Step::Quit {
-                crate::kprintln!("[prepare] '{label}' cannot be kept");
-                refuse(job);
+                if WITHOUT_PLACE.load(Ordering::Acquire) == job.surface {
+                    crate::kprintln!("[prepare] '{label}' finds no place on the graphics card now");
+                    note_card(job, true);
+                    forget_try(&job.own);
+                    end(job);
+                } else {
+                    crate::kprintln!("[prepare] '{label}' cannot be kept");
+                    refuse(job);
+                }
             }
         }
         Phase::Ends { until_ns } if now >= *until_ns => {
@@ -632,6 +662,7 @@ fn finish(job: &Job, now: u64) {
         crate::kprintln!("[prepare] '{label}' left no copy");
         return;
     };
+    note_card(job, snap.is_prepared_with_card());
     crate::kprintln!(
         "[prepare] '{label}' is ready after {} ms ({} MiB)",
         now.saturating_sub(job.began_ns) / 1_000_000,

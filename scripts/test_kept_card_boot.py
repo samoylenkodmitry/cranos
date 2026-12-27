@@ -14,8 +14,10 @@ nothing about the driver or the speed of a card.
 5. Two programs that share one container wait and go on together. Quit keeps no card.
 6. An OpenGL program with its own home folder goes on. A Temporary start of it gets another card, and the
    card of the saved session waits.
-7. CranOS prepares programs in a quiet moment. A program that nobody opened keeps no card, and the card of
-   a closed program stays, also when its saved memory is worthless.
+7. CranOS prepares programs in a quiet moment, and up to three of them wait with their card. A click goes on with
+   the prepared program. The card of a closed program stays, also when its saved memory is worthless. The worker of
+   the model, a program in full screen and a start without a free place end the prepared programs at once and
+   without a message. A closed program stays then.
 8. A person switches "Keep programs after a close" off. The card of the program ends without a message.
 9. A restart asks the waiting programs to close. They start new after it, without a message.
 10. After a power cut the programs start new, and the desktop says why.
@@ -44,7 +46,8 @@ from test_task_boot import probe
 
 HERE = Path(__file__).resolve().parent
 # The first program does not close on a request, like a program with an open question.
-PROGRAMS = {"stays": "Stays", **{f"cube{n}": f"Cube {n}" for n in range(1, 10)}, "gears": "Gears", "pair1": "Pair 1", "pair2": "Pair 2"}
+PROGRAMS = {"stays": "Stays", **{f"cube{n}": f"Cube {n}" for n in range(1, 10)}, "gears": "Gears",
+            "wide": "Wide", "pair1": "Pair 1", "pair2": "Pair 2"}
 HOME = "/vol0/homes/gears"
 PAIR_HOME = "/vol0/homes/pair"
 SAVED = ("gears", "pair1", "pair2")
@@ -54,6 +57,7 @@ START = """#!/bin/bash
 exec vkcube --wsi wayland
 """
 STAYS = "#!/bin/bash\nexec /mnt/card_memory stay\n"
+WIDE = "#!/bin/bash\nexec /mnt/card_memory full\n"
 # OpenGL works on top of Vulkan in a guest. The service of this test draws with the processor, and Mesa takes such
 # a card only with LIBGL_ALWAYS_SOFTWARE. The home counts the starts.
 GEARS = """#!/bin/bash
@@ -63,7 +67,7 @@ starts=0
 echo $((starts + 1)) >"$HOME/starts"
 LIBGL_ALWAYS_SOFTWARE=1 exec eglgears_wayland
 """
-WINDOW = {"stays": "run=", "gears": "eglgears"}
+WINDOW = {"stays": "run=", "wide": "run=", "gears": "eglgears"}
 NEW = "CranOS could not keep the picture memory of {}. It starts new."
 
 
@@ -80,7 +84,15 @@ class Session:
 
     def kept(self):
         """The programs that wait with their card, the longest wait first."""
-        return [re.match(r"cards/(\w+)", card["program"])[1] for card in self.service().get("kept", [])]
+        return self.waiting(False)
+
+    def prepared(self):
+        """The programs that CranOS prepared. Nobody used them yet."""
+        return self.waiting(True)
+
+    def waiting(self, prepared):
+        return [re.match(r"cards/(\w+)", card["program"])[1] for card in self.service().get("kept", [])
+                if card["prepared"] == prepared]
 
     def windows(self):
         return self.desktop.get("/vm/window").get("v2_windows", [])
@@ -110,6 +122,7 @@ class Session:
 
         run = wait_for("picture and check of the memory", shown, seconds)
         after, first = time.monotonic() - began, self.check(run)[1]
+        self.first = first
         wait_for("next check of the memory", lambda: self.check(run)[1] > first + 1, 30)
         print(f"  {name}: a picture and the first check after {after:.2f} s, run {run}, round {first}", flush=True)
         return surface, run
@@ -320,24 +333,68 @@ def prepare(session):
     assert before[-1] == "gears", before
     # The home is another one now, so the saved memory of the last program has no use any more.
     d.post("/storage/vfs", {"action": "write", "path": f"{HOME}/other", "text": "from the person"})
-    began = len(session.text())
+    began, told = len(session.text()), [session.told(name) for name in PROGRAMS]
 
-    def refused():
-        return re.findall(r"\[prepare\] '([^']+)' cannot be kept", session.text()[began:])
+    def three():
+        wait_for("three prepared programs", lambda: len(session.prepared()) == 3, 240)
+        return session.prepared()
 
-    wait_for("preparation of a program with a card", refused, 150)
+    ready = three()
+    time.sleep(25)
     names = re.findall(r"\[prepare\] '([^']+)' starts without a window", session.text()[began:])
-    copies = [copy["name"] for copy in d.get("/vm/snapshots")["snapshots"]]
-    print(f"  prepared: {names}, kept: {session.kept()}, copies: {copies}", flush=True)
-    assert "Gears" not in names, names
+    print(f"  prepared: {ready}, started: {names}, kept: {session.kept()}", flush=True)
+    assert session.prepared() == ready and session.kept() == before and "Gears" not in names, session.service()
+    # The card dies with the power, so a copy on the disk has no use.
+    state = d.get("/vm/snapshots")
+    for name in ready:
+        assert any(f"{name}+" in copy["name"] for copy in state["snapshots"]), state
+        assert f"{name}+" not in str(state["store"]["slots"]), state["store"]
+    print("PASS three programs wait with their card before a person opens them", flush=True)
+
+    # A program counts its rounds from its start. A new one begins with the first round.
+    surface, _ = session.start("pair2" if ready[0] == "zygote" else ready[0], 20)
+    assert session.first > 5, session.first
+    session.close(surface)
+    before.append(ready[0])
     assert session.kept() == before, (before, session.service())
-    tried = next(name for name, label in PROGRAMS.items() if label == refused()[0])
-    assert not [name for name in copies if f"{tried}+" in name], copies
+    print("PASS a click goes on with the prepared program and its card", flush=True)
+
+    three()
+    answer = d.post("/vm/card_smoke", {})
+    assert answer["ok"] and not session.prepared() and session.kept() == before, (answer, session.service())
+    print("PASS the prepared programs leave the card to the model", flush=True)
+
+    three()
+    surface, _ = session.start("wide")
+    wait_for("end of the prepared programs", lambda: not session.prepared(), 5)
+    assert session.kept() == before, (before, session.service())
+    session.close(surface)
+    before.append("wide")
+    print("PASS a program in full screen gets the whole card", flush=True)
+
+    ready = three()
+    unused = [name for name in PROGRAMS if name.startswith("cube") and name not in ready + before]
+    while session.prepared() == ready:
+        name = unused.pop()
+        surface, _ = session.start(name)
+        assert session.kept() == before, (before, session.service())
+        if session.prepared() == ready:
+            session.close(surface)
+            before.append(name)
+    # The program that a person needs the least goes first, and only one of them.
+    assert session.prepared() == ready[:2] and len(before) + 3 == 8, (ready, before, session.service())
+    session.close(surface)
+    before.append(name)
+    assert session.kept() == before, (before, session.service())
+    print("PASS a start without a free place ends one prepared program and no closed one", flush=True)
+
+    text = session.text()[began:]
+    assert "[kept-card] wake" not in text and told == [session.told(name) for name in PROGRAMS], text[-3000:]
     # The program has a new start, because its files changed. Its old card ends.
     surface, _ = session.start("gears")
     assert session.starts() == "2" and "gears" not in session.kept(), (session.starts(), session.service())
     session.close(surface)
-    print("PASS a prepared program keeps no card, and a preparation ends no card", flush=True)
+    print("PASS nothing wakes a prepared program or tells about its end", flush=True)
 
 
 def switch_off(session):
@@ -359,7 +416,11 @@ def switch_off(session):
 def restart(session):
     d = session.desktop
     waiting = session.kept()
-    assert "cube1" in waiting and "gears" in waiting, waiting
+    # "zygote" has a shared container.
+    assert {"cube1", "gears", "zygote"} <= set(waiting), waiting
+    wait_for("a prepared program", session.prepared, 240)
+    # The end of the session starts no prepared program.
+    ready, woken = [name for name in session.prepared() if name not in waiting], session.text().count("[kept-card] wake")
     told = session.told("cube1") + session.told("gears")
     d.press(tag="bar:system")
     d.press(tag="menu:restart")
@@ -368,8 +429,10 @@ def restart(session):
     d.press(tag="restart:confirm")
     wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 90)
     assert session.told("cube1") + session.told("gears") == told
-    for name in ("cube1", "gears"):
-        assert f"wake 'cards/{name}+" in session.text(), session.text()[-3000:]
+    wakes = session.text().split("[kept-card] wake")[woken + 1:]
+    for name in waiting:
+        assert sum(wake.startswith(f" 'cards/{name}+") for wake in wakes) == 1, (name, wakes)
+    assert ready and not [wake for wake in wakes if any(wake.startswith(f" 'cards/{name}+") for name in ready)], wakes
     print("PASS a restart wakes the waiting programs and asks them to close", flush=True)
 
 
@@ -394,8 +457,13 @@ def second_boot(session):
         surface, runs[name] = session.start(name)
         session.close(surface)
     assert session.starts() == "3" and not session.told("gears"), session.starts()
+    # The program with a home and without a session is the next one for a preparation.
+    surface, _ = session.start("pair2")
+    session.desktop.post("/desktop", {"action": "quit", "app": "guest", "surface_id": surface})
+    session.gone(surface)
+    wait_for("prepared program with a home", lambda: "zygote" in session.prepared(), 120)
     wait_for("copy on the disk", lambda: not session.desktop.get("/vm/snapshots")["saving"], 120)
-    print("  the power fails while the program waits", flush=True)
+    print(f"  the power fails while {session.kept()} and the prepared {session.prepared()} wait", flush=True)
     return runs
 
 
@@ -408,6 +476,8 @@ def third_boot(session, before):
         surface, again = session.start(name, 20)
         assert again == run and session.starts() == number, session.starts()
         session.close(surface)
+    told = [name for name in PROGRAMS if session.told(name)]
+    assert told == ["cube1", "gears"], told
     print("PASS after a power cut the program starts new, and the desktop says why", flush=True)
 
 
@@ -424,12 +494,13 @@ def main():
         checker = build_client(tmp, HERE / "test_card_memory.c", ("-lvulkan",))
         (tmp / "cube.sh").write_text(START)
         (tmp / "stays.sh").write_text(STAYS)
+        (tmp / "wide.sh").write_text(WIDE)
         (tmp / "gears.sh").write_text(GEARS)
         # The programs of a shared container reach their home through this service.
         folders, mark = tmp / "vfs_ro", tmp / "mark"
         subprocess.run(["cc", "-O2", str(HERE / "linux_app/vfs_ro.c"), "-o", str(folders)], check=True)
         mark.write_text("1\n")
-        scripts = {"stays": "stays.sh", "gears": "gears.sh"}
+        scripts = {"stays": "stays.sh", "wide": "wide.sh", "gears": "gears.sh"}
         image = tmp / "cards.img"
         shutil.copyfile(args.image, image)
         add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"),

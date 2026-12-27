@@ -395,7 +395,7 @@ starts 250 ms after the last context, because two setups at once take
 longer. A context without a ready process starts one as before. A waiting
 process holds 22 MiB of the service memory and ends with its program.
 
-The first device of a process still takes 80 ms.
+The first device of a process takes longer, see [below](#a-ready-device).
 [This test](../scripts/gpu_service/test_ready_instance.py) checks the
 order and the end of the processes with any Vulkan driver.
 
@@ -441,6 +441,33 @@ renderer hides the folder from this instance and names it before the
 instance of the program (`VIRGL_RENDER_CACHE_HOME`).
 [This test](../scripts/gpu_service/test_ready_worker.py) checks the users,
 the files and the end of the ready worker with any Vulkan driver.
+
+### A ready device
+
+A device takes the driver 70 to 190 ms. The time depends on its queues. A
+second device in the same process takes as long as the first one. A device
+belongs to its instance and to its features, so no other program can use
+it. But a program asks for the same device at each start.
+
+A third [patch](../scripts/gpu_service/virgl-ready-device.patch) uses this.
+The renderer keeps the parameters of the first device of each context in
+the folder of the container. At the next start the waiting process of this
+context makes the instance and the device at once, while the program still
+loads. The program gets both when it asks for exactly the same. Else it
+gets new ones, and the renderer ends the device that nobody took.
+
+The renderer compares the encoded parameters byte by byte. It removes the
+file before it makes the device. The program writes it again with its own
+device. So a program that makes no device leaves no file, and a driver that
+ends at a parameter does not end at the next start too. A temporary start
+finds no file. The first start after a power-on finds it with the compiled
+shaders.
+
+A ready device holds 8 MiB of the card memory until the program takes it.
+The log of the service names the time that the driver needed and how long
+the device waited.
+[This test](../scripts/gpu_service/test_ready_device.py) checks the use, a
+change of the parameters and damaged files with any Vulkan driver.
 
 ### Compiled shaders
 

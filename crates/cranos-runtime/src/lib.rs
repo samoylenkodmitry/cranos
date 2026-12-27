@@ -309,6 +309,7 @@ pub mod nvme_recovery;
 pub mod pci_passthrough;
 pub mod perf_profiler_policy;
 pub mod personal_volume;
+pub mod pkg_shared_homes;
 pub mod pit;
 pub mod power_policy;
 pub mod old_memory;

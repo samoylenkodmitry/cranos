@@ -178,6 +178,7 @@ storage() {
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
   boot personal_volume_quota "${efi[@]}"
   boot unified_vfs "${efi[@]}"
+  boot pkg_shared_homes "${efi[@]}"
   boot settings_save "${efi[@]}"
   boot diagnostics_slow_disk "${efi[@]}"
   timed stored_memory "${efi[@]}"

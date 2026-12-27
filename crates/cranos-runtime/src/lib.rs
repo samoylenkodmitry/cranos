@@ -184,6 +184,7 @@ pub mod vtx_ovmf_zygote;
 pub mod vtx_pci_smp_linux;
 pub mod vtx_rcu_wait_cache_wake_gate;
 pub mod vtx_readahead_hint_driver_warmup_gate;
+pub mod vtx_halted_sleep_start_pages_gate;
 pub mod vtx_smp;
 pub mod vtx_smp_huge;
 pub mod vtx_snd_mp;

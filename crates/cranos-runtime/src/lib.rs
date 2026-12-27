@@ -200,6 +200,7 @@ pub mod kernel_boot_s3_search_hotpath;
 pub mod kernel_guest;
 pub mod kernel_mmio_snap_tls_hotpath;
 pub mod kernel_io_fs_xhci_ax200_hotpath;
+pub mod kernel_lib_spine_hotpath;
 pub mod kernel_session_docs_hotpath;
 pub mod kernel_sysui_fs_intents_hotpath;
 pub mod kernel_tools_devloop_zim_hotpath;

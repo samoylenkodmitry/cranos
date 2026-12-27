@@ -278,7 +278,23 @@ use cranos_runtime::kernel_core_loop_hotpath::{
     write_llm_thinking_meta_into, write_screen_control_json_into,
     write_session_model_detail_into, write_session_model_name_into, write_tool_outcome_json_into,
 };
+#[cfg(feature = "desktop-demo")]
+use cranos_runtime::kernel_lib_spine_hotpath::{
+    format_demo_mode_err_json, format_demo_mode_ok_json,
+};
+use cranos_runtime::kernel_lib_spine_hotpath::{
+    format_app_install_cancel_ok_json, format_apply_display_toast, format_audio_toast,
+    format_bare_json_error, format_clipboard_sent, format_dims_x,
+    format_display_set_mode_ok_json, format_editor_ai_prompt, format_json_debug_error,
+    format_pcap_headers, format_prefix_u64, format_ram_target, format_saved_ram_toast,
+    format_triage_llm_prompt, format_u64_wrapped, join2, join3, join_parts,
+    parse_app_install_cancel_json, parse_display_set_mode_json, parse_vm_snapshot_capture_json,
+    parse_vm_snapshot_restore_json, parse_vm_uefi_boot_json, parse_vr_launch_game_json,
+    sanitize_hk_app_id, write_asm_output_into, write_join2_into,
+    write_saved_default_status_into, write_script_output_into, write_u64_wrapped_into,
+};
 use cranos_runtime::session_end::{Goal, Origin};
+use cranos_runtime::tool_json_hotpath::extract_json_str_cow;
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
 
@@ -1164,8 +1180,10 @@ fn init_gpu_and_update_ui(
             };
             set_str_in_place(&mut s.gpu_status, next_status);
             if record_error {
-                s.desktop
-                    .show_toast(format!("The graphics card did not start. The processor does its work: {e}"), cpu::now_nanos());
+                s.desktop.show_toast(
+                    join2("The graphics card did not start. The processor does its work: ", &e),
+                    cpu::now_nanos(),
+                );
                 s.load_error = Some(e);
             }
             s.notify();
@@ -1509,11 +1527,7 @@ fn start_triage_llm_diagnosis(
     if session.as_ref().is_some_and(LlmSession::is_busy) || session.is_none() {
         return;
     }
-    let excerpt: String = report.chars().take(2400).collect();
-    let prompt = format!(
-        "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
-        excerpt
-    );
+    let prompt = format_triage_llm_prompt(report);
     let max_tok = shared.borrow().max_gen_tokens;
     start_prompt(shared, session, prompt, true, false, max_tok);
 }
@@ -1663,7 +1677,7 @@ impl BootAutostart {
                     let entry = &catalog[index];
                     if entry.web || entry.vr_grant.is_some() {
                         if net::is_airgap() {
-                            let msg = format!("Autostart '{}' skipped: air-gap mode", entry.label);
+                            let msg = join3("Autostart '", &entry.label, "' skipped: air-gap mode");
                             kprintln!("[autostart] {msg}");
                             let mut s = shared.borrow_mut();
                             s.desktop.show_toast(msg, now);
@@ -1676,8 +1690,11 @@ impl BootAutostart {
                                     .push(cranos_runtime::system_config::BootApp::Container(key));
                                 continue;
                             }
-                            let msg =
-                                format!("Autostart '{}' skipped: network unavailable", entry.label);
+                            let msg = join3(
+                                "Autostart '",
+                                &entry.label,
+                                "' skipped: network unavailable",
+                            );
                             kprintln!("[autostart] {msg}");
                             let mut s = shared.borrow_mut();
                             s.desktop.show_toast(msg, now);
@@ -1864,11 +1881,14 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
         net::push_api_sse_chunk(api.conn_idx, done_ev.as_bytes());
         net::finish_api_sse(api.conn_idx);
     } else {
-        let (vis, extra_calls) = if api.external_tools {
-            openai::extract_inline_tool_calls(&api.raw_text, api.req_seq, api.tool_calls.len())
+        let (vis_owned, extra_calls) = if api.external_tools {
+            let (vis, calls) =
+                openai::extract_inline_tool_calls(&api.raw_text, api.req_seq, api.tool_calls.len());
+            (Some(vis), calls)
         } else {
-            (api.raw_text.clone(), Vec::new())
+            (None, Vec::new())
         };
+        let vis = vis_owned.as_deref().unwrap_or(&api.raw_text);
         api.tool_calls.extend(extra_calls);
         let fr = if !api.tool_calls.is_empty() {
             "tool_calls"
@@ -1965,10 +1985,15 @@ fn start_prompt(
     greedy: bool,
     max_tokens: usize,
 ) {
-    let prompt_trimmed = prompt.trim().to_string();
-    if prompt_trimmed.is_empty() {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
         return;
     }
+    let prompt_trimmed = if trimmed.len() == prompt.len() {
+        prompt
+    } else {
+        String::from(trimmed)
+    };
 
     let (thinking, tools_enabled) = {
         let mut s = shared.borrow_mut();
@@ -1987,7 +2012,7 @@ fn start_prompt(
                         s.draft.clear();
                         s.messages.push(ChatMessage {
                             is_user: true,
-                            text: prompt_trimmed.clone(),
+                            text: prompt_trimmed,
                             meta: String::new(),
                         });
                         s.messages.push(ChatMessage {
@@ -2010,7 +2035,7 @@ fn start_prompt(
             s.draft.clear();
             s.messages.push(ChatMessage {
                 is_user: true,
-                text: prompt_trimmed.clone(),
+                text: prompt_trimmed,
                 meta: String::new(),
             });
             s.messages.push(ChatMessage {
@@ -2025,9 +2050,10 @@ fn start_prompt(
             return;
         }
         s.draft.clear();
+        kprintln!("[chat] User: {}", prompt_trimmed);
         s.messages.push(ChatMessage {
             is_user: true,
-            text: prompt_trimmed.clone(),
+            text: prompt_trimmed,
             meta: String::new(),
         });
         s.messages.push(ChatMessage {
@@ -2043,18 +2069,23 @@ fn start_prompt(
     if let Some(sess) = session.as_mut() {
         // Pre-spin Clevo CPU fan & wake P-state before starting Turn 1 prefill.
         power::pre_spin_for_workload();
-        let history: Vec<(bool, String)> = {
+        {
+            let mut turn_refs = [(false, ""); 16];
             let s = shared.borrow();
             let end = s.messages.len().saturating_sub(1);
             let start = end.saturating_sub(16);
-            s.messages[start..end]
-                .iter()
-                .map(|m| (m.is_user, m.text.clone()))
-                .collect()
-        };
-        let turn_refs: Vec<(bool, &str)> = history.iter().map(|(u, t)| (*u, t.as_str())).collect();
-        kprintln!("[chat] User: {}", prompt_trimmed);
-        sess.start_chat(&turn_refs, thinking, tools_enabled, greedy, max_tokens);
+            let slice = &s.messages[start..end];
+            for (dst, msg) in turn_refs[..slice.len()].iter_mut().zip(slice.iter()) {
+                *dst = (msg.is_user, msg.text.as_str());
+            }
+            sess.start_chat(
+                &turn_refs[..slice.len()],
+                thinking,
+                tools_enabled,
+                greedy,
+                max_tokens,
+            );
+        }
         let mut s = shared.borrow_mut();
         s.phase = sess.phase();
         s.thermal_pill = power::format_header_pill();
@@ -2561,7 +2592,7 @@ fn kernel_main(
         simd_label,
         huge_pages_1g: boot_info.has_1gib_pages != 0,
         barrier_ns,
-        gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
+        gop_res: format_dims_x(boot_info.fb.width, boot_info.fb.height),
         input_summary: startup.input_summary(),
         storage_summary: startup.storage_summary(),
         audio_summary: startup.audio_summary(),
@@ -2746,7 +2777,7 @@ fn kernel_main(
                     post_frame_ui_dirty = true;
                     None
                 }
-                Err(err) => Some(format!("Preloaded GGUF failed: {}", err)),
+                Err(err) => Some(join2("Preloaded GGUF failed: ", &err)),
             }
         }
         Ok(BootModelPlan::Discovered { index, profile }) => {
@@ -3038,10 +3069,7 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::Pcap { conn_idx, duration_ms } => match net::capture_pcap(duration_ms) {
                     Ok((pcap, count)) => {
-                        let extra = format!(
-                            "Content-Disposition: attachment; filename=\"cranos.pcap\"\r\nX-Pcap-Packets: {}\r\n",
-                            count
-                        );
+                        let extra = format_pcap_headers(count);
                         net::finish_http_response_extra(
                             conn_idx,
                             "200 OK",
@@ -3051,7 +3079,7 @@ fn kernel_main(
                         );
                     }
                     Err(e) => {
-                        let body = format!("{{\"error\":\"{}\"}}\n", e);
+                        let body = format_bare_json_error(e);
                         net::finish_http_response(conn_idx, "500 Internal Server Error", "application/json", body.as_bytes());
                     }
                 },
@@ -3102,20 +3130,25 @@ fn kernel_main(
                         );
                         continue;
                     };
-                    let resolved = if !name.trim().is_empty() {
-                        String::from(name.trim())
+                    let is_boot_slots = if !name.trim().is_empty() {
+                        name.trim() == "boot_slots"
                     } else {
-                        tools::extract_json_str(&payload, "name")
-                            .unwrap_or_else(|| String::from("unknown"))
+                        extract_json_str_cow(&payload, "name").as_deref() == Some("boot_slots")
                     };
-                    if resolved == "boot_slots" {
+                    if is_boot_slots {
                         if let Some(client) = net::HttpClient::new(conn_idx) {
-                            boot_slots::start_tool_http(client, invocation, resolved, payload, caller);
+                            boot_slots::start_tool_http(
+                                client,
+                                invocation,
+                                String::from("boot_slots"),
+                                payload,
+                                caller,
+                            );
                         } else {
                             let _ = tools::commit_outcome(
                                 invocation,
                                 &tools::ToolOutcome::plain(
-                                    resolved,
+                                    String::from("boot_slots"),
                                     String::from("[tool boot_slots -> client disconnected]"),
                                     String::from("error: client disconnected"),
                                 ),
@@ -3244,10 +3277,7 @@ fn kernel_main(
                                     let is_gpu = session.is_gpu();
                                     demo_ui = Some(session);
                                     let t_label = tab.as_deref().unwrap_or("default");
-                                    let body = format!(
-                                        "{{\"ok\":true,\"active\":true,\"gpu\":{},\"tab\":\"{}\"}}\n",
-                                        is_gpu, t_label
-                                    );
+                                    let body = format_demo_mode_ok_json(is_gpu, t_label);
                                     net::finish_http_response(
                                         conn_idx,
                                         "200 OK",
@@ -3256,10 +3286,7 @@ fn kernel_main(
                                     );
                                 }
                                 Err(err) => {
-                                    let body = format!(
-                                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                        err.replace('"', "'")
-                                    );
+                                    let body = format_demo_mode_err_json(&err);
                                     net::finish_http_response(
                                         conn_idx,
                                         "500 Internal Server Error",
@@ -3380,15 +3407,14 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::Desktop { conn_idx, payload } => {
                     if !payload.trim().is_empty() {
-                        let act = tools::extract_json_str(&payload, "action")
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        let app_opt = tools::extract_json_str(&payload, "app")
+                        let act_cow = extract_json_str_cow(&payload, "action");
+                        let act = act_cow.as_deref().unwrap_or("");
+                        let app_opt = extract_json_str_cow(&payload, "app")
                             .and_then(|a| desktop::AppId::parse(&a));
                         let surface = tools::extract_json_u64(&payload, "surface_id").unwrap_or(0);
                         if app_opt == Some(desktop::AppId::Guest)
                             // Only a focus request may name a guest behind the current one.
-                            && !(act == "focus" && live_window::focus_session(surface))
+                            && !(act.eq_ignore_ascii_case("focus") && live_window::focus_session(surface))
                             && surface != live_window::surface()
                             && surface != live_window::common_surface()
                         {
@@ -3396,280 +3422,274 @@ fn kernel_main(
                                 br#"{"error":"missing or expired surface_id"}"#);
                             continue;
                         }
-                        match act.as_str() {
-                            "open" | "focus" => {
-                                if let Some(id) = app_opt {
-                                    refresh_app_open_state(&shared, id);
-                                    if id == desktop::AppId::Guest && surface == 0 {
-                                        open_containers(&mut ui, &shared);
-                                    } else {
-                                        open_builtin_window(&mut ui, &shared, id);
-                                    }
-                                    let mut s = shared.borrow_mut();
-                                    if let (Some(x), Some(y), Some(w), Some(h)) = (
-                                        tools::extract_json_u64(&payload, "x"),
-                                        tools::extract_json_u64(&payload, "y"),
-                                        tools::extract_json_u64(&payload, "w"),
-                                        tools::extract_json_u64(&payload, "h"),
-                                    ) {
-                                        s.desktop.set_rect(id, x as f32, y as f32, w as f32, h as f32);
-                                    }
-                                    s.notify();
-                                }
-                            }
-                            "close" | "quit" => {
-                                if let Some(id) = app_opt {
-                                    let close = if act == "quit" { live_window::quit } else { live_window::close };
-                                    let mut s = shared.borrow_mut();
-                                    if id == desktop::AppId::Guest && surface != 0 {
-                                        #[cfg(feature = "wgpu-custom")]
-                                        crate::wgpu_custom::revoke_surface_shaders(surface);
-                                        live_window::close_and_show_next(surface, close);
-                                    } else {
-                                        s.desktop.close(id);
-                                    }
-                                    s.notify();
-                                }
-                            }
-                            "minimize" => {
-                                if let Some(id) = app_opt {
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.minimize(id);
-                                    s.notify();
-                                }
-                            }
-                            "maximize" => {
-                                if let Some(id) = app_opt {
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.toggle_maximize(id);
-                                    s.notify();
-                                }
-                            }
-                            "minimize_all" => {
-                                let mut s = shared.borrow_mut();
-                                live_window::minimize_v2_windows(None);
-                                s.desktop.minimize_all();
-                                s.notify();
-                            }
-                            "tile" => {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.set_layout(desktop::LayoutMode::Tiled);
-                                s.notify();
-                            }
-                            "float" => {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.set_layout(desktop::LayoutMode::Floating);
-                                s.notify();
-                            }
-                            "snap" => {
-                                if let Some(id) = app_opt
-                                    && let Some(zone) = tools::extract_json_str(&payload, "zone")
-                                        .and_then(|z| desktop::SnapZone::parse(&z))
-                                {
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.snap_window(id, zone);
-                                    s.desktop.show_toast(
-                                        format!("{}: {}", id.name(), zone.label()),
-                                        cpu::now_nanos(),
-                                    );
-                                    s.notify();
-                                }
-                            }
-                            "workspace" => {
-                                if let Some(id) = tools::extract_json_u64(&payload, "id") {
-                                    let ws = id.saturating_sub(1).min(1) as u8;
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.switch_workspace(ws);
-                                    s.notify();
-                                }
-                            }
-                            "move_ws" => {
-                                if let (Some(id), Some(ws_num)) = (
-                                    app_opt,
-                                    tools::extract_json_u64(&payload, "id"),
-                                ) {
-                                    let ws = ws_num.saturating_sub(1).min(1) as u8;
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.move_to_workspace(id, ws);
-                                    s.notify();
-                                }
-                            }
-                            "context_menu" => {
-                                let x = tools::extract_json_u64(&payload, "x").unwrap_or(180) as f32;
-                                let y = tools::extract_json_u64(&payload, "y").unwrap_or(140) as f32;
-                                let mut s = shared.borrow_mut();
-                                s.desktop.open_context_menu(x, y);
-                                s.notify();
-                            }
-                            "launcher" => {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.toggle_launcher();
-                                s.notify();
-                            }
-                            "power_menu" => {
-                                let mut s = shared.borrow_mut();
-                                let next = !s.desktop.power_menu_open;
-                                s.desktop.close_popovers();
-                                s.desktop.power_menu_open = next;
-                                s.notify();
-                            }
-                            "kiwix_search" => {
-                                let q = tools::extract_json_str(&payload, "query").unwrap_or_default();
-                                let arch = tools::extract_json_str(&payload, "archive");
-                                {
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.open_or_focus(desktop::AppId::Kiwix);
-                                    if let Some(a) = arch {
-                                        s.kiwix.selected_archive = a;
-                                    }
-                                    s.kiwix.query = q;
-                                    s.actions.push(UiAction::KiwixSearch);
-                                    s.notify();
-                                }
-                            }
-                            "kiwix_open" => {
-                                let arch = tools::extract_json_str(&payload, "archive").unwrap_or_default();
-                                let path = tools::extract_json_str(&payload, "path").unwrap_or_default();
-                                {
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.open_or_focus(desktop::AppId::Kiwix);
-                                    s.actions.push(UiAction::KiwixOpen {
-                                        archive: arch,
-                                        path,
-                                        offset: 0,
-                                    });
-                                    s.notify();
-                                }
-                            }
-                            "terminal" => {
-                                let cmd = tools::extract_json_str(&payload, "cmd").unwrap_or_default();
-                                let mut s = shared.borrow_mut();
-                                s.desktop.open_or_focus(desktop::AppId::Terminal);
-                                s.actions.push(UiAction::TerminalExec(cmd));
-                                s.notify();
-                            }
-                            "files_cd" => {
-                                let path = tools::extract_json_str(&payload, "path").unwrap_or_else(|| String::from("vol0:/"));
-                                let mut s = shared.borrow_mut();
-                                s.desktop.open_or_focus(desktop::AppId::Files);
-                                s.actions.push(UiAction::FilesNavigate(path));
-                                s.notify();
-                            }
-                            "files_change" => {
-                                let (status, body) = match file_ops::api(&payload) {
-                                    Ok(body) => {
-                                        let mut out = body.to_string();
-                                        out.push('\n');
-                                        ("200 OK", out)
-                                    }
-                                    Err(why) => {
-                                        let mut out = String::with_capacity(why.len() + 32);
-                                        write_json_err_strict_into(&mut out, &why);
-                                        ("400 Bad Request", out)
-                                    }
-                                };
-                                net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
-                                continue;
-                            }
-                            "editor_open" => {
-                                let name = tools::extract_json_str(&payload, "name")
-                                    .unwrap_or_else(|| String::from("scratch.cs"));
-                                let code = tools::extract_json_str(&payload, "code").unwrap_or_default();
-                                let is_asm = payload.contains("\"asm\":true")
-                                    || payload.contains("\"asm\": true")
-                                    || name.ends_with(".asm")
-                                    || name.ends_with(".s");
-                                let mut s = shared.borrow_mut();
-                                s.actions.push(UiAction::OpenSnippetInEditor { name, code, is_asm });
-                                s.notify();
-                            }
-                            "editor_save" => {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.open_or_focus(desktop::AppId::Editor);
-                                s.actions.push(UiAction::EditorSave);
-                                s.notify();
-                            }
-                            "editor_run" => {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.open_or_focus(desktop::AppId::Editor);
-                                s.actions.push(UiAction::EditorRun);
-                                s.notify();
-                            }
-                            "system_tab" => {
-                                let tab = match tools::extract_json_str(&payload, "tab")
-                                    .unwrap_or_default()
-                                    .to_ascii_lowercase()
-                                    .as_str()
-                                {
-                                    "general" => system_ui::SystemTab::General,
-                                    "appearance" => system_ui::SystemTab::Appearance,
-                                    "apps" => system_ui::SystemTab::Apps,
-                                    "keyboard" => system_ui::SystemTab::Keyboard,
-                                    "shortcuts" => system_ui::SystemTab::Shortcuts,
-                                    "installer" => system_ui::SystemTab::Installer,
-                                    "audio" | "sound" => system_ui::SystemTab::Audio,
-                                    "network" | "wifi" => system_ui::SystemTab::Network,
-                                    "vr" | "display" | "displays" => system_ui::SystemTab::Displays,
-                                    "triage" | "hardware" => system_ui::SystemTab::Triage,
-                                    _ => system_ui::SystemTab::Storage,
-                                };
-                                let input_opt = tools::extract_json_str(&payload, "input")
-                                    .map(|s| s.to_ascii_lowercase());
-                                let (disp_out, virt_disp) = if tab == system_ui::SystemTab::Displays {
-                                    (
-                                        gpu_bridge::display_outputs_snapshot().map(Rc::new),
-                                        Rc::new(vr_host::virtual_displays_summary()),
-                                    )
+                        if act.eq_ignore_ascii_case("open") || act.eq_ignore_ascii_case("focus") {
+                            if let Some(id) = app_opt {
+                                refresh_app_open_state(&shared, id);
+                                if id == desktop::AppId::Guest && surface == 0 {
+                                    open_containers(&mut ui, &shared);
                                 } else {
-                                    (None, Rc::new(Vec::new()))
-                                };
+                                    open_builtin_window(&mut ui, &shared, id);
+                                }
                                 let mut s = shared.borrow_mut();
-                                s.desktop.open_or_focus(desktop::AppId::Triage);
-                                s.system_tab = tab;
-                                if tab == system_ui::SystemTab::Triage && s.triage_report.is_empty() {
-                                    s.actions.push(ui::UiAction::RefreshTriage);
-                                }
-                                if tab == system_ui::SystemTab::Displays {
-                                    s.display_outputs = disp_out;
-                                    s.virtual_displays = virt_disp;
-                                }
-                                if tab == system_ui::SystemTab::Network {
-                                    match input_opt.as_deref() {
-                                        Some("wifi_ssid") => {
-                                            s.desktop.active_input =
-                                                desktop::InputTarget::WifiSsid;
-                                        }
-                                        Some("wifi_passphrase") => {
-                                            s.desktop.active_input =
-                                                desktop::InputTarget::WifiPassphrase;
-                                        }
-                                        _ => {}
-                                    }
-                                } else if matches!(
-                                    s.desktop.active_input,
-                                    desktop::InputTarget::WifiSsid
-                                        | desktop::InputTarget::WifiPassphrase
+                                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                                    tools::extract_json_u64(&payload, "x"),
+                                    tools::extract_json_u64(&payload, "y"),
+                                    tools::extract_json_u64(&payload, "w"),
+                                    tools::extract_json_u64(&payload, "h"),
                                 ) {
-                                    s.desktop.active_input = desktop::InputTarget::None;
+                                    s.desktop.set_rect(id, x as f32, y as f32, w as f32, h as f32);
                                 }
-                                let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
                                 s.notify();
                             }
-                            "rtx_aurora" => {
-                                let frame = tools::extract_json_u64(&payload, "frame").unwrap_or(24) as u32;
-                                let _ = nvgpu_ui::render_aurora_frame(frame, true);
-                                let body = desktop::format_desktop_state_json(&shared.borrow());
-                                net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
-                                continue;
+                        } else if act.eq_ignore_ascii_case("close") || act.eq_ignore_ascii_case("quit") {
+                            if let Some(id) = app_opt {
+                                let close = if act.eq_ignore_ascii_case("quit") {
+                                    live_window::quit
+                                } else {
+                                    live_window::close
+                                };
+                                let mut s = shared.borrow_mut();
+                                if id == desktop::AppId::Guest && surface != 0 {
+                                    #[cfg(feature = "wgpu-custom")]
+                                    crate::wgpu_custom::revoke_surface_shaders(surface);
+                                    live_window::close_and_show_next(surface, close);
+                                } else {
+                                    s.desktop.close(id);
+                                }
+                                s.notify();
                             }
-                            "repaint" => {
-                                let target = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
-                                repaint_full_cranpose(target, &mut hw_fb, false);
-                                let body = desktop::format_desktop_state_json(&shared.borrow());
-                                net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
-                                continue;
+                        } else if act.eq_ignore_ascii_case("minimize") {
+                            if let Some(id) = app_opt {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.minimize(id);
+                                s.notify();
                             }
-                            _ => {}
+                        } else if act.eq_ignore_ascii_case("maximize") {
+                            if let Some(id) = app_opt {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.toggle_maximize(id);
+                                s.notify();
+                            }
+                        } else if act.eq_ignore_ascii_case("minimize_all") {
+                            let mut s = shared.borrow_mut();
+                            live_window::minimize_v2_windows(None);
+                            s.desktop.minimize_all();
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("tile") {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.set_layout(desktop::LayoutMode::Tiled);
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("float") {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.set_layout(desktop::LayoutMode::Floating);
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("snap") {
+                            if let Some(id) = app_opt
+                                && let Some(zone) = extract_json_str_cow(&payload, "zone")
+                                    .and_then(|z| desktop::SnapZone::parse(&z))
+                            {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.snap_window(id, zone);
+                                s.desktop.show_toast(
+                                    join3(id.name(), ": ", zone.label()),
+                                    cpu::now_nanos(),
+                                );
+                                s.notify();
+                            }
+                        } else if act.eq_ignore_ascii_case("workspace") {
+                            if let Some(id) = tools::extract_json_u64(&payload, "id") {
+                                let ws = id.saturating_sub(1).min(1) as u8;
+                                let mut s = shared.borrow_mut();
+                                s.desktop.switch_workspace(ws);
+                                s.notify();
+                            }
+                        } else if act.eq_ignore_ascii_case("move_ws") {
+                            if let (Some(id), Some(ws_num)) = (
+                                app_opt,
+                                tools::extract_json_u64(&payload, "id"),
+                            ) {
+                                let ws = ws_num.saturating_sub(1).min(1) as u8;
+                                let mut s = shared.borrow_mut();
+                                s.desktop.move_to_workspace(id, ws);
+                                s.notify();
+                            }
+                        } else if act.eq_ignore_ascii_case("context_menu") {
+                            let x = tools::extract_json_u64(&payload, "x").unwrap_or(180) as f32;
+                            let y = tools::extract_json_u64(&payload, "y").unwrap_or(140) as f32;
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_context_menu(x, y);
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("launcher") {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.toggle_launcher();
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("power_menu") {
+                            let mut s = shared.borrow_mut();
+                            let next = !s.desktop.power_menu_open;
+                            s.desktop.close_popovers();
+                            s.desktop.power_menu_open = next;
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("kiwix_search") {
+                            let q = tools::extract_json_str(&payload, "query").unwrap_or_default();
+                            let arch = tools::extract_json_str(&payload, "archive");
+                            {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Kiwix);
+                                if let Some(a) = arch {
+                                    s.kiwix.selected_archive = a;
+                                }
+                                s.kiwix.query = q;
+                                s.actions.push(UiAction::KiwixSearch);
+                                s.notify();
+                            }
+                        } else if act.eq_ignore_ascii_case("kiwix_open") {
+                            let arch = tools::extract_json_str(&payload, "archive").unwrap_or_default();
+                            let path = tools::extract_json_str(&payload, "path").unwrap_or_default();
+                            {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Kiwix);
+                                s.actions.push(UiAction::KiwixOpen {
+                                    archive: arch,
+                                    path,
+                                    offset: 0,
+                                });
+                                s.notify();
+                            }
+                        } else if act.eq_ignore_ascii_case("terminal") {
+                            let cmd = tools::extract_json_str(&payload, "cmd").unwrap_or_default();
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_or_focus(desktop::AppId::Terminal);
+                            s.actions.push(UiAction::TerminalExec(cmd));
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("files_cd") {
+                            let path = tools::extract_json_str(&payload, "path").unwrap_or_else(|| String::from("vol0:/"));
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_or_focus(desktop::AppId::Files);
+                            s.actions.push(UiAction::FilesNavigate(path));
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("files_change") {
+                            let (status, body) = match file_ops::api(&payload) {
+                                Ok(body) => {
+                                    let mut out = body.to_string();
+                                    out.push('\n');
+                                    ("200 OK", out)
+                                }
+                                Err(why) => {
+                                    let mut out = String::with_capacity(why.len() + 32);
+                                    write_json_err_strict_into(&mut out, &why);
+                                    ("400 Bad Request", out)
+                                }
+                            };
+                            net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                            continue;
+                        } else if act.eq_ignore_ascii_case("editor_open") {
+                            let name = tools::extract_json_str(&payload, "name")
+                                .unwrap_or_else(|| String::from("scratch.cs"));
+                            let code = tools::extract_json_str(&payload, "code").unwrap_or_default();
+                            let is_asm = payload.contains("\"asm\":true")
+                                || payload.contains("\"asm\": true")
+                                || name.ends_with(".asm")
+                                || name.ends_with(".s");
+                            let mut s = shared.borrow_mut();
+                            s.actions.push(UiAction::OpenSnippetInEditor { name, code, is_asm });
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("editor_save") {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_or_focus(desktop::AppId::Editor);
+                            s.actions.push(UiAction::EditorSave);
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("editor_run") {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_or_focus(desktop::AppId::Editor);
+                            s.actions.push(UiAction::EditorRun);
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("system_tab") {
+                            let tab_cow = extract_json_str_cow(&payload, "tab");
+                            let tab_s = tab_cow.as_deref().unwrap_or("");
+                            let tab = if tab_s.eq_ignore_ascii_case("general") {
+                                system_ui::SystemTab::General
+                            } else if tab_s.eq_ignore_ascii_case("appearance") {
+                                system_ui::SystemTab::Appearance
+                            } else if tab_s.eq_ignore_ascii_case("apps") {
+                                system_ui::SystemTab::Apps
+                            } else if tab_s.eq_ignore_ascii_case("keyboard") {
+                                system_ui::SystemTab::Keyboard
+                            } else if tab_s.eq_ignore_ascii_case("shortcuts") {
+                                system_ui::SystemTab::Shortcuts
+                            } else if tab_s.eq_ignore_ascii_case("installer") {
+                                system_ui::SystemTab::Installer
+                            } else if tab_s.eq_ignore_ascii_case("audio")
+                                || tab_s.eq_ignore_ascii_case("sound")
+                            {
+                                system_ui::SystemTab::Audio
+                            } else if tab_s.eq_ignore_ascii_case("network")
+                                || tab_s.eq_ignore_ascii_case("wifi")
+                            {
+                                system_ui::SystemTab::Network
+                            } else if tab_s.eq_ignore_ascii_case("vr")
+                                || tab_s.eq_ignore_ascii_case("display")
+                                || tab_s.eq_ignore_ascii_case("displays")
+                            {
+                                system_ui::SystemTab::Displays
+                            } else if tab_s.eq_ignore_ascii_case("triage")
+                                || tab_s.eq_ignore_ascii_case("hardware")
+                            {
+                                system_ui::SystemTab::Triage
+                            } else {
+                                system_ui::SystemTab::Storage
+                            };
+                            let input_opt = extract_json_str_cow(&payload, "input");
+                            let (disp_out, virt_disp) = if tab == system_ui::SystemTab::Displays {
+                                (
+                                    gpu_bridge::display_outputs_snapshot().map(Rc::new),
+                                    Rc::new(vr_host::virtual_displays_summary()),
+                                )
+                            } else {
+                                (None, Rc::new(Vec::new()))
+                            };
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_or_focus(desktop::AppId::Triage);
+                            s.system_tab = tab;
+                            if tab == system_ui::SystemTab::Triage && s.triage_report.is_empty() {
+                                s.actions.push(ui::UiAction::RefreshTriage);
+                            }
+                            if tab == system_ui::SystemTab::Displays {
+                                s.display_outputs = disp_out;
+                                s.virtual_displays = virt_disp;
+                            }
+                            if tab == system_ui::SystemTab::Network {
+                                match input_opt.as_deref() {
+                                    Some(v) if v.eq_ignore_ascii_case("wifi_ssid") => {
+                                        s.desktop.active_input =
+                                            desktop::InputTarget::WifiSsid;
+                                    }
+                                    Some(v) if v.eq_ignore_ascii_case("wifi_passphrase") => {
+                                        s.desktop.active_input =
+                                            desktop::InputTarget::WifiPassphrase;
+                                    }
+                                    _ => {}
+                                }
+                            } else if matches!(
+                                s.desktop.active_input,
+                                desktop::InputTarget::WifiSsid
+                                    | desktop::InputTarget::WifiPassphrase
+                            ) {
+                                s.desktop.active_input = desktop::InputTarget::None;
+                            }
+                            let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
+                            s.notify();
+                        } else if act.eq_ignore_ascii_case("rtx_aurora") {
+                            let frame = tools::extract_json_u64(&payload, "frame").unwrap_or(24) as u32;
+                            let _ = nvgpu_ui::render_aurora_frame(frame, true);
+                            let body = desktop::format_desktop_state_json(&shared.borrow());
+                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                            continue;
+                        } else if act.eq_ignore_ascii_case("repaint") {
+                            let target = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
+                            repaint_full_cranpose(target, &mut hw_fb, false);
+                            let body = desktop::format_desktop_state_json(&shared.borrow());
+                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                            continue;
                         }
                         input_triggered_render = true;
                     }
@@ -3780,70 +3800,45 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::VmSnapshotCapture { conn_idx, payload } => {
                     net_tasks.spawn_http(conn_idx, async move {
-                        let asked = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
-                        let number = |key: &str| asked[key].as_u64();
+                        let asked = parse_vm_snapshot_capture_json(&payload);
                         svm::capture_linux_snapshot_http(
-                            asked["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("linux-snap"),
-                            asked["kernel"].as_str(),
-                            asked["initrd"].as_str(),
-                            asked["blk_ro"].as_str(),
-                            number("mem_mib").unwrap_or(256) as usize,
-                            number("timeout_ms").unwrap_or(60_000),
+                            asked.name.as_str(),
+                            asked.kernel.as_ref().map(|v| v.as_str()),
+                            asked.initrd.as_ref().map(|v| v.as_str()),
+                            asked.blk_ro.as_ref().map(|v| v.as_str()),
+                            asked.mem_mib,
+                            asked.timeout_ms,
                         )
                         .await
                     });
                 }
                 net::PendingHttpAction::VmSnapshotRestore { conn_idx, payload } => {
                     net_tasks.spawn_http(conn_idx, async move {
-                        let asked = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
+                        let asked = parse_vm_snapshot_restore_json(&payload);
                         svm::restore_linux_snapshot_http(
-                            asked["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("linux-snap"),
-                            asked["open_url"].as_str().unwrap_or(""),
-                            asked["open_file"].as_str().unwrap_or(""),
-                            asked["blk_ro"].as_str(),
-                            asked["disk_roundtrip"].as_bool().unwrap_or(false),
-                            asked["timeout_ms"].as_u64().unwrap_or(30_000),
+                            asked.name.as_str(),
+                            asked.open_url.as_str(),
+                            asked.open_file.as_str(),
+                            asked.blk_ro.as_ref().map(|v| v.as_str()),
+                            asked.disk_roundtrip,
+                            asked.timeout_ms,
                         )
                         .await
                     });
                 }
                 net::PendingHttpAction::VmUefiBoot { conn_idx, payload } => {
-                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
-                    let firmware = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("firmware").and_then(|x| x.as_str()))
-                        .map(String::from);
-                    let disk = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("disk").and_then(|x| x.as_str()))
-                        .map(String::from);
-                    let mem_mib = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("mem_mib").and_then(|x| x.as_u64()))
-                        .unwrap_or(1024) as usize;
-                    let max_ms = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("max_ms").and_then(|x| x.as_u64()))
-                        .unwrap_or(15_000);
-                    let open_window = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("window").and_then(|x| x.as_bool()))
-                        .unwrap_or(true);
-                    let title = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("title").and_then(|x| x.as_str()))
-                        .map(String::from);
-                    let agent_mode = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
-                    let container =
-                        parsed.as_ref().and_then(|v| v.get("container")?.as_bool()).unwrap_or(false);
-                    let role = if container { svm_uefi::Role::Container } else { svm_uefi::Role::Desktop };
+                    let parsed = parse_vm_uefi_boot_json(&payload);
+                    let role = if parsed.container {
+                        svm_uefi::Role::Container
+                    } else {
+                        svm_uefi::Role::Desktop
+                    };
                     let network = parsed
+                        .network
                         .as_ref()
-                        .and_then(|v| v.get("network")?.as_str())
-                        .map_or(Some(svm_uefi::GuestNetwork::Full), svm_uefi::GuestNetwork::parse);
+                        .map_or(Some(svm_uefi::GuestNetwork::Full), |s| {
+                            svm_uefi::GuestNetwork::parse(s.as_str())
+                        });
                     let Some(network) = network else {
                         net::finish_http_response(
                             conn_idx,
@@ -3854,23 +3849,23 @@ fn kernel_main(
                         continue;
                     };
                     let cfg = svm_uefi::UefiVmLaunchConfig {
-                        firmware_path: firmware,
-                        disk_spec: disk,
-                        mem_mib,
-                        max_ms,
-                        open_window,
-                        title,
-                        agent_mode: agent_mode || container,
+                        firmware_path: parsed.firmware.map(|v| v.into_string()),
+                        disk_spec: parsed.disk.map(|v| v.into_string()),
+                        mem_mib: parsed.mem_mib,
+                        max_ms: parsed.max_ms,
+                        open_window: parsed.open_window,
+                        title: parsed.title.map(|v| v.into_string()),
+                        agent_mode: parsed.agent_mode || parsed.container,
                         role,
                         network,
-                        processors: parsed.as_ref().and_then(|v| v.get("processors")?.as_u64()).map(|count| count as usize),
+                        processors: parsed.processors,
                         backing_override: None,
                         container_label: None,
                     };
                     // The guest runs beside the desktop, and `/vm/uefi/status` tells how it goes.
                     let reply = match svm_uefi::spawn_background(cfg) {
                         Ok(json) => json,
-                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                        Err(err) => format_json_debug_error(&err),
                     };
                     net::finish_http_response(
                         conn_idx,
@@ -3987,35 +3982,11 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
                     let res: Result<String, (&'static str, String)> = (|| {
-                        let val: serde_json::Value = serde_json::from_str(&payload)
-                            .map_err(|_| ("400 Bad Request", String::from("invalid JSON")))?;
-                        let job_id = match val.get("job_id") {
-                            Some(serde_json::Value::Number(n)) => n
-                                .as_u64()
-                                .filter(|&id| id != 0)
-                                .ok_or_else(|| {
-                                    (
-                                        "400 Bad Request",
-                                        String::from("invalid job_id: expected non-zero u64"),
-                                    )
-                                })?,
-                            Some(serde_json::Value::String(s)) => {
-                                cranos_runtime::installer::parse_job_id_str(s)
-                                    .map_err(|e| ("400 Bad Request", e))?
-                            }
-                            _ => {
-                                return Err((
-                                    "400 Bad Request",
-                                    String::from("missing or invalid required job_id"),
-                                ));
-                            }
-                        };
+                        let job_id = parse_app_install_cancel_json(&payload)
+                            .map_err(|e| ("400 Bad Request", String::from(e.message())))?;
                         let msg = app_installer::cancel_install(job_id)
                             .map_err(|e| ("409 Conflict", e))?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"job_id\":{job_id},\"job_id_str\":\"{job_id}\",\"message\":\"{}\"}}\n",
-                            tools::json_escape(&msg)
-                        ))
+                        Ok(format_app_install_cancel_ok_json(job_id, &msg))
                     })();
                     shared.borrow_mut().notify();
                     match res {
@@ -4026,10 +3997,7 @@ fn kernel_main(
                             b.as_bytes(),
                         ),
                         Err((status, e)) => {
-                            let b = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&e)
-                            );
+                            let b = json_err_body(&e);
                             net::finish_http_response(
                                 conn_idx,
                                 status,
@@ -4041,43 +4009,33 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::DisplaySetMode { conn_idx, payload } => {
                     let res: Result<String, String> = (|| {
-                        let val: serde_json::Value = serde_json::from_str(&payload)
-                            .map_err(|_| String::from("invalid JSON"))?;
-                        let name = val
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| String::from("missing display name"))?;
-                        let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let width = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let height = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let millihz = val.get("millihz").and_then(|v| v.as_u64()).unwrap_or(60000) as u32;
-                        let layout = val
-                            .get("layout")
-                            .and_then(|v| v.as_str())
-                            .and_then(cranos_runtime::system_config::DisplayLayout::parse)
-                            .unwrap_or(if enabled {
-                                cranos_runtime::system_config::DisplayLayout::Mirror
-                            } else {
-                                cranos_runtime::system_config::DisplayLayout::Off
-                            });
+                        let req = parse_display_set_mode_json(&payload).map_err(String::from)?;
+                        let name = req.name.as_str();
                         let pref = cranos_runtime::system_config::DisplayOutputPref {
                             name: String::from(name),
-                            enabled,
-                            width,
-                            height,
-                            millihz,
-                            layout,
+                            enabled: req.enabled,
+                            width: req.width,
+                            height: req.height,
+                            millihz: req.millihz,
+                            layout: req.layout,
                         };
                         let _ = system_config::apply_change(
                             system_config::ConfigChange::SetDisplayMode(pref),
                         );
                         gpu_bridge::request_display_mode(
-                            name, enabled, width, height, millihz, layout,
+                            name,
+                            req.enabled,
+                            req.width,
+                            req.height,
+                            req.millihz,
+                            req.layout,
                         )?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"queued\":true,\"name\":\"{}\",\"width\":{width},\"height\":{height},\"millihz\":{millihz},\"layout\":\"{}\"}}\n",
-                            tools::json_escape(name),
-                            layout.as_str()
+                        Ok(format_display_set_mode_ok_json(
+                            name,
+                            req.width,
+                            req.height,
+                            req.millihz,
+                            req.layout,
                         ))
                     })();
                     shared.borrow_mut().notify();
@@ -4089,10 +4047,7 @@ fn kernel_main(
                             b.as_bytes(),
                         ),
                         Err(e) => {
-                            let b = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&e)
-                            );
+                            let b = json_err_body(&e);
                             net::finish_http_response(
                                 conn_idx,
                                 "400 Bad Request",
@@ -4104,21 +4059,9 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::VrLaunchGame { conn_idx, payload } => {
                     let res: Result<String, String> = (|| {
-                        let val: serde_json::Value = serde_json::from_str(&payload)
-                            .map_err(|_| String::from("invalid JSON"))?;
-                        let app_id = val
-                            .get("app_id")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| String::from("missing app_id"))?;
-                        let eye_per_pass = val
-                            .get("eye_per_pass")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let msg = vr_games::launch_vr_game(app_id, eye_per_pass)?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"message\":\"{}\"}}\n",
-                            tools::json_escape(&msg)
-                        ))
+                        let req = parse_vr_launch_game_json(&payload).map_err(String::from)?;
+                        let msg = vr_games::launch_vr_game(req.app_id.as_str(), req.eye_per_pass)?;
+                        Ok(json_ok_message_body(&msg))
                     })();
                     shared.borrow_mut().notify();
                     match res {
@@ -4129,10 +4072,7 @@ fn kernel_main(
                             b.as_bytes(),
                         ),
                         Err(e) => {
-                            let b = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&e)
-                            );
+                            let b = json_err_body(&e);
                             net::finish_http_response(
                                 conn_idx,
                                 "400 Bad Request",
@@ -4187,7 +4127,7 @@ fn kernel_main(
                     s.notify();
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
-                let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
+                let req_id = format_prefix_u64("chatcmpl-cranos-", api_req_seq);
                 let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
@@ -4515,15 +4455,12 @@ fn kernel_main(
                             cranos_runtime::focus_contract::HostWindowId(id.index() as u64 + 1)
                         })
                     });
-                    let focused_label = v2_focused_wid
-                        .and_then(|_| live_window::v2_focused_label().map(|(_, lbl, _)| lbl))
-                        .or_else(|| foc.map(|id| String::from(id.title())));
                     cranos_runtime::focus_contract::FocusSnapshot {
                         focused_window: target,
                         effective_target: target,
                         owning_run: None,
                         owning_app: None,
-                        focused_label,
+                        focused_label: None,
                         is_guest: guest_focused,
                         menu_owner: None,
                         focus_gen: s.desktop.focus_gen,
@@ -5144,8 +5081,8 @@ fn kernel_main(
                 UiAction::ApproveClipboard(binding, shown) => {
                     let now = cpu::now_nanos();
                     let msg = match clipboard::approve_container(binding, Some(shown)) {
-                        Ok((g, label)) => format!("Clipboard #{g} sent to {label}"),
-                        Err(e) => format!("Clipboard: {e}"),
+                        Ok((g, label)) => format_clipboard_sent(g, &label),
+                        Err(e) => join2("Clipboard: ", e),
                     };
                     let mut sh = shared.borrow_mut();
                     sh.desktop.show_toast(msg, now);
@@ -5157,8 +5094,12 @@ fn kernel_main(
                         let mut sh = shared.borrow_mut();
                         sh.desktop.show_toast(
                             match pol {
-                                cranos_runtime::clipboard::ClipboardPolicy::Auto => format!("{label} reads the clipboard without a question"),
-                                cranos_runtime::clipboard::ClipboardPolicy::Manual => format!("{label} gets the clipboard only from you"),
+                                cranos_runtime::clipboard::ClipboardPolicy::Auto => {
+                                    join2(&label, " reads the clipboard without a question")
+                                }
+                                cranos_runtime::clipboard::ClipboardPolicy::Manual => {
+                                    join2(&label, " gets the clipboard only from you")
+                                }
                             },
                             now,
                         );
@@ -5195,10 +5136,9 @@ fn kernel_main(
                             let label = if applied.muted {
                                 String::from("Audio muted")
                             } else {
-                                format!(
-                                    "Audio: {}% ({})",
+                                format_audio_toast(
                                     applied.volume_pct,
-                                    applied.output_sink.label()
+                                    applied.output_sink.label(),
                                 )
                             };
                             let mut sh = shared.borrow_mut();
@@ -5207,7 +5147,10 @@ fn kernel_main(
                         }
                         Err(err) => {
                             let mut sh = shared.borrow_mut();
-                            sh.desktop.show_toast(format!("The sound setting did not change: {err}"), now);
+                            sh.desktop.show_toast(
+                                join2("The sound setting did not change: ", &err),
+                                now,
+                            );
                             sh.notify();
                         }
                     }
@@ -5386,7 +5329,10 @@ fn kernel_main(
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(format!("The demo did not start: {err}"), cpu::now_nanos());
+                            s.desktop.show_toast(
+                                join2("The demo did not start: ", &err),
+                                cpu::now_nanos(),
+                            );
                             s.notify();
                         }
                     }
@@ -5484,22 +5430,15 @@ fn kernel_main(
                     let msg = match gpu_bridge::request_display_mode(
                         &name, enabled, width, height, millihz, layout,
                     ) {
-                        Ok(()) => {
-                            let base = if enabled {
-                                format!(
-                                    "Applying {name}: {width}x{height} @ {} Hz ({})",
-                                    (millihz + 500) / 1000,
-                                    layout.label()
-                                )
-                            } else {
-                                format!("Disabling {name}...")
-                            };
-                            if let Some(e) = save_err {
-                                format!("{base}. This choice was not saved: {e}")
-                            } else {
-                                base
-                            }
-                        }
+                        Ok(()) => format_apply_display_toast(
+                            &name,
+                            enabled,
+                            width,
+                            height,
+                            millihz,
+                            layout.label(),
+                            save_err.as_deref(),
+                        ),
                         Err(e) => e,
                     };
                     let mut s = shared.borrow_mut();
@@ -5588,7 +5527,7 @@ fn kernel_main(
                     let notice = match wifi::request_scan() {
                         Ok(()) => cranos_runtime::wifi::notice::WifiUiNotice::Scanning,
                         Err(err) => cranos_runtime::wifi::notice::WifiUiNotice::Message(
-                            format!("Wi-Fi scan failed: {err}"),
+                            join2("Wi-Fi scan failed: ", &err),
                         ),
                     };
                     let mut s = shared.borrow_mut();
@@ -5626,14 +5565,17 @@ fn kernel_main(
                     }
                     drop(pass);
                     let (notice, toast) = match res {
-                        Ok(()) => (
-                            cranos_runtime::wifi::notice::WifiUiNotice::Connecting {
-                                target_ssid: ssid.clone(),
-                            },
-                            format!("Connecting to '{ssid}'..."),
-                        ),
+                        Ok(()) => {
+                            let toast = join3("Connecting to '", &ssid, "'...");
+                            (
+                                cranos_runtime::wifi::notice::WifiUiNotice::Connecting {
+                                    target_ssid: ssid,
+                                },
+                                toast,
+                            )
+                        }
                         Err(err) => {
-                            let msg = format!("Wi-Fi connect failed: {err}");
+                            let msg = join2("Wi-Fi connect failed: ", &err);
                             (
                                 cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone()),
                                 msg,
@@ -5649,14 +5591,17 @@ fn kernel_main(
                 }
                 UiAction::WifiConnectSaved(ssid) => {
                     let (notice, toast) = match wifi::connect_saved(&ssid) {
-                        Ok(()) => (
-                            cranos_runtime::wifi::notice::WifiUiNotice::Connecting {
-                                target_ssid: ssid.clone(),
-                            },
-                            format!("Connecting to saved profile '{ssid}'..."),
-                        ),
+                        Ok(()) => {
+                            let toast = join3("Connecting to saved profile '", &ssid, "'...");
+                            (
+                                cranos_runtime::wifi::notice::WifiUiNotice::Connecting {
+                                    target_ssid: ssid,
+                                },
+                                toast,
+                            )
+                        }
                         Err(err) => {
-                            let msg = format!("Wi-Fi connect failed: {err}");
+                            let msg = join2("Wi-Fi connect failed: ", &err);
                             (
                                 cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone()),
                                 msg,
@@ -5674,7 +5619,7 @@ fn kernel_main(
                 UiAction::WifiDisconnect => {
                     let msg = match wifi::disconnect() {
                         Ok(()) => String::from("Wi-Fi disconnected"),
-                        Err(err) => format!("Wi-Fi disconnect failed: {err}"),
+                        Err(err) => join2("Wi-Fi disconnect failed: ", &err),
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.clear_passphrase();
@@ -5684,9 +5629,9 @@ fn kernel_main(
                 }
                 UiAction::WifiForget(ssid) => {
                     let msg = match wifi::forget_profile(&ssid) {
-                        Ok(true) => format!("Removed saved Wi-Fi profile '{ssid}'"),
-                        Ok(false) => format!("Saved profile '{ssid}' not found"),
-                        Err(err) => format!("Forget failed: {err}"),
+                        Ok(true) => join3("Removed saved Wi-Fi profile '", &ssid, "'"),
+                        Ok(false) => join3("Saved profile '", &ssid, "' not found"),
+                        Err(err) => join2("Forget failed: ", &err),
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
@@ -5703,8 +5648,10 @@ fn kernel_main(
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
-                            s.desktop
-                                .show_toast(format!("The setting was not saved: {err}"), cpu::now_nanos());
+                            s.desktop.show_toast(
+                                join2("The setting was not saved: ", &err),
+                                cpu::now_nanos(),
+                            );
                             s.notify();
                         }
                     }
@@ -5721,7 +5668,7 @@ fn kernel_main(
                     Err(err) => {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(
-                            format!("The storage service did not start: {err}"),
+                            join2("The storage service did not start: ", &err),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -5783,7 +5730,7 @@ fn kernel_main(
                                     s.desktop.active_input = desktop::InputTarget::None;
                                 }
                                 s.desktop.show_toast(
-                                    format!("Saved the container {}", draft.label),
+                                    join2("Saved the container ", &draft.label),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();
@@ -5791,7 +5738,7 @@ fn kernel_main(
                             Err(err) => {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.show_toast(
-                                    format!("The container was not saved: {err}"),
+                                    join2("The container was not saved: ", &err),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();
@@ -5816,7 +5763,7 @@ fn kernel_main(
                     Err(err) => {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(
-                            format!("The container was not removed: {err}"),
+                            join2("The container was not removed: ", &err),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -6083,8 +6030,9 @@ fn kernel_main(
                 UiAction::FilesOpen(path) => {
                     if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Open error: {}", e);
-                        s.desktop.show_toast(format!("The file did not open: {e}"), cpu::now_nanos());
+                        write_join2_into(&mut s.files.status, "Open error: ", &e);
+                        s.desktop
+                            .show_toast(join2("The file did not open: ", &e), cpu::now_nanos());
                         s.notify();
                     }
                 }
@@ -6097,8 +6045,9 @@ fn kernel_main(
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Open With error: {}", e);
-                        s.desktop.show_toast(format!("The file did not open: {e}"), cpu::now_nanos());
+                        write_join2_into(&mut s.files.status, "Open With error: ", &e);
+                        s.desktop
+                            .show_toast(join2("The file did not open: ", &e), cpu::now_nanos());
                         s.notify();
                     }
                 }
@@ -6113,17 +6062,20 @@ fn kernel_main(
                 }) {
                     Ok(_) => {
                         let mut s = shared.borrow_mut();
-                        let sel = s.files.selected_path.clone();
-                        if !sel.is_empty() {
-                            s.files.intent_resolution =
-                                Some(intents::resolve_for_path(&sel, Some(verb)));
+                        if !s.files.selected_path.is_empty() {
+                            let res = intents::resolve_for_path(&s.files.selected_path, Some(verb));
+                            s.files.intent_resolution = Some(res);
                         }
-                        s.files.status = format!("Saved default for {} ({})", media.mime(), verb.as_str());
+                        write_saved_default_status_into(
+                            &mut s.files.status,
+                            media.mime(),
+                            verb.as_str(),
+                        );
                         s.notify();
                     }
                     Err(e) => {
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Save default failed: {e}");
+                        write_join2_into(&mut s.files.status, "Save default failed: ", &e);
                         s.notify();
                     }
                 },
@@ -6134,17 +6086,17 @@ fn kernel_main(
                     }) {
                         Ok(_) => {
                             let mut s = shared.borrow_mut();
-                            let sel = s.files.selected_path.clone();
-                            if !sel.is_empty() {
-                                s.files.intent_resolution =
-                                    Some(intents::resolve_for_path(&sel, Some(verb)));
+                            if !s.files.selected_path.is_empty() {
+                                let res =
+                                    intents::resolve_for_path(&s.files.selected_path, Some(verb));
+                                s.files.intent_resolution = Some(res);
                             }
-                            s.files.status = format!("Reset default for {}", media.mime());
+                            write_join2_into(&mut s.files.status, "Reset default for ", media.mime());
                             s.notify();
                         }
                         Err(e) => {
                             let mut s = shared.borrow_mut();
-                            s.files.status = format!("Reset default failed: {e}");
+                            write_join2_into(&mut s.files.status, "Reset default failed: ", &e);
                             s.notify();
                         }
                     }
@@ -6175,14 +6127,19 @@ fn kernel_main(
                         match search_index::query(&q, &m, 20) {
                             Ok((hits, us)) => {
                                 let mut s = shared.borrow_mut();
-                                s.files.status = format!("Searched in {us} us");
+                                write_u64_wrapped_into(
+                                    &mut s.files.status,
+                                    "Searched in ",
+                                    us,
+                                    " us",
+                                );
                                 s.files.search = Some(files_ui::FilesSearch::Hits(hits.into()));
                                 s.files.reading = false;
                                 s.notify();
                             }
                             Err(e) => {
                                 let mut s = shared.borrow_mut();
-                                s.files.status = format!("Search error: {}", e);
+                                write_join2_into(&mut s.files.status, "Search error: ", &e);
                                 s.notify();
                             }
                         }
@@ -6225,12 +6182,7 @@ fn kernel_main(
                         (s.editor.filename.clone(), s.editor.source.clone())
                     };
                     let save_token = work_state::editor_begin_save();
-                    let clean = raw_name.trim().trim_start_matches("/ram/");
-                    let target = if clean.is_empty() {
-                        String::from("/ram/scratch.cs")
-                    } else {
-                        format!("/ram/{}", clean)
-                    };
+                    let target = format_ram_target(raw_name.trim().trim_start_matches("/ram/"));
                     match cranscript::ram_hot_reload(&target, &src) {
                         Ok(n) => {
                             work_state::editor_finish_save(
@@ -6242,9 +6194,14 @@ fn kernel_main(
                             s.editor.ram_files = cranscript::ram_list();
                             s.editor.output_ok = true;
                             s.editor.last_error.clear();
-                            s.editor.status = format!("Saved, {}", cranos_shell::files::bytes_text(n as u64));
+                            if s.editor.status.capacity() < 24 {
+                                s.editor.status.reserve(24);
+                            }
+                            s.editor.status.clear();
+                            s.editor.status.push_str("Saved, ");
+                            cranos_shell::files::bytes_text_into(n as u64, &mut s.editor.status);
                             s.desktop.show_toast(
-                                format!("Saved {} until the restart", target.trim_start_matches("/ram/")),
+                                format_saved_ram_toast(&target),
                                 cpu::now_nanos(),
                             );
                             s.notify();
@@ -6255,12 +6212,13 @@ fn kernel_main(
                                 cranos_runtime::work_state::SaveOutcome::Failed,
                             );
                             let mut s = shared.borrow_mut();
-                            s.editor.output = format!(
-                                "The text has an error, so the saved file did not change:\n{}",
-                                e
+                            write_join2_into(
+                                &mut s.editor.output,
+                                "The text has an error, so the saved file did not change:\n",
+                                &e,
                             );
                             s.editor.last_error = e;
-                            s.editor.status = String::from("Not saved");
+                            set_str_in_place(&mut s.editor.status, "Not saved");
                             s.editor.output_ok = false;
                             s.notify();
                         }
@@ -6275,47 +6233,55 @@ fn kernel_main(
                         let joined = sandbox::clean_asm_source(&src);
                         match sandbox::exec_x86_ring3(&joined, 0, 0, 0, 0, 250) {
                             Ok(ok) => {
-                                let sc0 = ok
-                                    .scratch_nonzero_qwords
-                                    .first()
-                                    .map(|(i, v)| format!("scratch[{}]={}", i, v))
-                                    .unwrap_or_else(|| format!("{} bytes code", ok.code_bytes));
                                 let mut s = shared.borrow_mut();
-                                s.editor.output = format!(
-                                    "RAX = {} ({:#x})  |  {}\n{} ns",
-                                    ok.rax, ok.rax, sc0, ok.elapsed_ns
+                                write_asm_output_into(
+                                    &mut s.editor.output,
+                                    ok.rax,
+                                    ok.scratch_nonzero_qwords.first().copied(),
+                                    ok.code_bytes,
+                                    ok.elapsed_ns,
                                 );
                                 s.editor.output_ok = true;
                                 s.editor.last_error.clear();
-                                s.editor.status = format!("Finished in {} ns", ok.elapsed_ns);
+                                write_u64_wrapped_into(
+                                    &mut s.editor.status,
+                                    "Finished in ",
+                                    ok.elapsed_ns,
+                                    " ns",
+                                );
                                 s.notify();
                             }
                             Err(e) => {
-                                let msg = format!("{:?}", e);
+                                use core::fmt::Write as _;
                                 let mut s = shared.borrow_mut();
-                                s.editor.output = msg.clone();
-                                s.editor.last_error = msg;
-                                s.editor.output_ok = false;
-                                s.editor.status = String::from("Stopped with an error");
+                                let ed = &mut s.editor;
+                                ed.output.clear();
+                                let _ = write!(ed.output, "{e:?}");
+                                ed.last_error.clear();
+                                ed.last_error.push_str(&ed.output);
+                                ed.output_ok = false;
+                                set_str_in_place(&mut ed.status, "Stopped with an error");
                                 s.notify();
                             }
                         }
                     } else {
                         match cranscript::run_script(&src, None) {
                             Ok(r) => {
-                                let mut msg = String::new();
-                                if !r.output.is_empty() {
-                                    msg.push_str(&r.output);
-                                    if !msg.ends_with('\n') {
-                                        msg.push('\n');
-                                    }
-                                }
-                                msg.push_str(&format!("=> {} ({} us)", r.return_val, r.elapsed_us));
                                 let mut s = shared.borrow_mut();
-                                s.editor.output = msg;
+                                write_script_output_into(
+                                    &mut s.editor.output,
+                                    &r.output,
+                                    &r.return_val,
+                                    r.elapsed_us,
+                                );
                                 s.editor.output_ok = true;
                                 s.editor.last_error.clear();
-                                s.editor.status = format!("Finished in {} us", r.elapsed_us);
+                                write_u64_wrapped_into(
+                                    &mut s.editor.status,
+                                    "Finished in ",
+                                    r.elapsed_us,
+                                    " us",
+                                );
                                 s.notify();
                                 if r.drew_canvas {
                                     need_full_repaint = true;
@@ -6324,10 +6290,10 @@ fn kernel_main(
                             }
                             Err(e) => {
                                 let mut s = shared.borrow_mut();
-                                s.editor.output = e.message.clone();
+                                set_str_in_place(&mut s.editor.output, &e.message);
                                 s.editor.last_error = e.message;
                                 s.editor.output_ok = false;
-                                s.editor.status = String::from("Stopped with an error");
+                                set_str_in_place(&mut s.editor.status, "Stopped with an error");
                                 s.notify();
                             }
                         }
@@ -6346,17 +6312,7 @@ fn kernel_main(
                             )
                         };
                         let lang = if is_asm { "asm" } else { "cranscript" };
-                        let prompt = if fix_mode && !err.is_empty() {
-                            format!(
-                                "Fix this error in `{}`:\n{}\n\n```{}\n{}\n```",
-                                fname, err, lang, src
-                            )
-                        } else {
-                            format!(
-                                "Briefly review and suggest one improvement for `{}`:\n\n```{}\n{}\n```",
-                                fname, lang, src
-                            )
-                        };
+                        let prompt = format_editor_ai_prompt(fix_mode, &fname, lang, &src, &err);
                         shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         start_prompt(&shared, &mut session, prompt, false, false, max_tok);
@@ -6377,7 +6333,7 @@ fn kernel_main(
                         s.editor.ram_files = cranscript::ram_list();
                         s.desktop.open_or_focus(desktop::AppId::Editor);
                         s.desktop.show_toast(
-                            format!("Opened {} in Code Studio", name),
+                            join3("Opened ", &name, " in Code Studio"),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -6436,7 +6392,7 @@ fn kernel_main(
                     } else if !trimmed.is_empty() {
                         {
                             let mut s = shared.borrow_mut();
-                            s.terminal.push(1, format!("> {}", trimmed));
+                            s.terminal.push(1, join2("> ", trimmed));
                         }
                         if let Some((kind, out)) = tools::terminal_command(trimmed, &mut terminal_build) {
                             let mut s = shared.borrow_mut();
@@ -6469,10 +6425,12 @@ fn kernel_main(
                     if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
                         shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
-                        let prompt = format!(
-                            "Summarize the key points from `{}`:\n\n{}",
-                            title, excerpt
-                        );
+                        let prompt = join_parts(&[
+                            "Summarize the key points from `",
+                            &title,
+                            "`:\n\n",
+                            &excerpt,
+                        ]);
                         let max_tok = shared.borrow().max_gen_tokens;
                         start_prompt(&shared, &mut session, prompt, false, false, max_tok);
                     }
@@ -6529,7 +6487,7 @@ fn kernel_main(
                 UiAction::WarmBaseContainer(image) => {
                     let msg = match tools::warm_base_container(&image) {
                         Ok(m) => m,
-                        Err(e) => format!("Warm pool failed: {e}"),
+                        Err(e) => join2("Warm pool failed: ", &e),
                     };
                     let mut s = shared.borrow_mut();
                     s.desktop.show_toast(msg, cpu::now_nanos());
@@ -6561,7 +6519,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::HotkeyAddApp(app_id) => {
-                    let id = cranos_runtime::app_model::sanitize_id(&format!("hk_{app_id}"));
+                    let id = sanitize_hk_app_id(&app_id);
                     let binding = cranos_runtime::hotkeys::HotkeyBinding {
                         id: id.clone(),
                         chord: cranos_runtime::hotkeys::HotkeyChord {
@@ -6894,9 +6852,17 @@ fn kernel_main(
             last_net_rev = cur_net_rev;
             let live = wifi::status_info();
             let mut s = shared.borrow_mut();
-            let prev_notice = s.wifi.notice.clone();
+            let was_inflight = matches!(
+                s.wifi.notice,
+                cranos_runtime::wifi::notice::WifiUiNotice::Connecting { .. }
+                    | cranos_runtime::wifi::notice::WifiUiNotice::Scanning
+            );
             let toast = s.wifi.notice.reconcile(live.as_live_status());
-            let notice_changed = s.wifi.notice != prev_notice;
+            let notice_changed = was_inflight
+                && matches!(
+                    s.wifi.notice,
+                    cranos_runtime::wifi::notice::WifiUiNotice::None
+                );
             if let Some(msg) = toast {
                 s.desktop.show_toast(msg, cpu::now_nanos());
             }
@@ -6946,7 +6912,10 @@ fn kernel_main(
         if let Some(percent) = brightness_key.and_then(brightness::step) {
             brightness_key = None;
             let mut s = shared.borrow_mut();
-            s.desktop.show_toast(format!("Brightness {percent} %"), cpu::now_nanos());
+            s.desktop.show_toast(
+                format_u64_wrapped("Brightness ", u64::from(percent), " %"),
+                cpu::now_nanos(),
+            );
             s.notify();
         }
         if new_brightness {

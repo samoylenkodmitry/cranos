@@ -421,6 +421,8 @@ const AMBIENT_DENIED_PRIMITIVES: &[&str] = &[
     "elf_run",
     "elf_run_build",
     "elf_run_last",
+    "esp_read",
+    "esp_write",
     "exec_x86",
     "fb_begin",
     "fb_circle",
@@ -482,13 +484,18 @@ const AMBIENT_DENIED_PRIMITIVES: &[&str] = &[
     "pci_write32",
     "pixel",
     "present",
+    "raw_syscall",
     "raycast",
     "rdmsr",
+    "reboot",
     "rect",
     "rgb",
     "ring0_unlocked",
+    "shell",
+    "shutdown",
     "sleep_ms",
     "smbios_addr",
+    "spawn_process",
     "ssd_list",
     "ssd_read",
     "ssd_read_range",
@@ -504,7 +511,9 @@ const AMBIENT_DENIED_PRIMITIVES: &[&str] = &[
     "wrmsr",
 ];
 
-fn is_ambient_denied_primitive(name: &str) -> bool {
+/// Returns `true` when `name` is an ambient OS/hardware/storage primitive permanently
+/// denied to hosted generated apps and previews.
+pub fn is_ambient_denied_primitive(name: &str) -> bool {
     let b = name.as_bytes();
     (3..=16).contains(&b.len())
         && (b'a'..=b'w').contains(&b[0])
@@ -1149,6 +1158,12 @@ pub struct EvaluatedFrame {
 
 /// Language runtime adapter plugged in by tests (mock/mini DSL) or `compose_rt` (CranScript).
 pub trait AppEvaluator {
+    /// Optionally binds the committed `(AppId, RevisionId)` for parse-once revision caching.
+    fn bind_revision(&mut self, _app_id: AppId, _revision: RevisionId) {}
+
+    /// Clears any active committed revision binding after evaluation completes.
+    fn unbind_revision(&mut self) {}
+
     fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic>;
 
     fn eval_frame(
@@ -1166,6 +1181,25 @@ pub trait AppEvaluator {
         state: &mut AppStateSnapshot,
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic>;
+
+    /// Invokes a named generated action handler sharing `state` with the thin view.
+    fn invoke_action_handler(
+        &mut self,
+        _code: &str,
+        handler: &str,
+        _arg: Option<&str>,
+        _state: &mut AppStateSnapshot,
+        _host: &mut dyn AppHost,
+    ) -> Result<StateValue, PreviewDiagnostic> {
+        let mut msg = String::with_capacity(32 + handler.len());
+        msg.push_str("unsupported script action '");
+        msg.push_str(handler);
+        msg.push('\'');
+        Err(PreviewDiagnostic::interaction(
+            Some(String::from(handler)),
+            msg,
+        ))
+    }
 
     fn query_output(
         &mut self,
@@ -1320,6 +1354,12 @@ pub enum AppActionTarget {
         control: String,
         input: Option<String>,
     },
+    ScriptAction {
+        app_name: String,
+        instance: Option<InstanceId>,
+        handler: String,
+        arg: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1362,6 +1402,13 @@ pub enum ActionDispatchResult {
         caller: ActionCaller,
         instance: InstanceId,
         surface: SurfaceId,
+        frame: EvaluatedFrame,
+    },
+    ScriptAction {
+        action_id: ActionId,
+        caller: ActionCaller,
+        instance: InstanceId,
+        return_val: StateValue,
         frame: EvaluatedFrame,
     },
 }
@@ -2091,15 +2138,92 @@ impl AppRegistry {
             telemetry,
             action_sink,
         };
-        let frame = evaluator.invoke_control(
-            &inst.current_revision.code,
-            req.control,
-            req.input,
-            &mut inst.state,
-            &mut host,
-        )?;
-        let post = evaluator.eval_frame(&inst.current_revision.code, &mut inst.state, &mut host)?;
-        Ok(if post.node_count > 0 { post } else { frame })
+        evaluator.bind_revision(inst.app_id, inst.current_revision.id);
+        let outcome = (|| {
+            let frame = evaluator.invoke_control(
+                &inst.current_revision.code,
+                req.control,
+                req.input,
+                &mut inst.state,
+                &mut host,
+            )?;
+            let post =
+                evaluator.eval_frame(&inst.current_revision.code, &mut inst.state, &mut host)?;
+            Ok(if post.node_count > 0 { post } else { frame })
+        })();
+        evaluator.unbind_revision();
+        outcome
+    }
+
+    /// Renders a running instance's thin view using its bound `(AppId, RevisionId)` and
+    /// live shared [`AppStateSnapshot`].
+    pub fn render_instance(
+        &mut self,
+        instance: InstanceId,
+        now_ms: u64,
+        evaluator: &mut dyn AppEvaluator,
+        telemetry: &dyn LiveTelemetry,
+        action_sink: Option<&mut dyn LiveActionSink>,
+    ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+        let grants = inst
+            .grants
+            .as_ref()
+            .ok_or_else(|| PreviewDiagnostic::rights("instance grants revoked"))?;
+        let mut host = LiveInstanceHost {
+            now_ms,
+            life: &inst.life,
+            rights: &inst.rights,
+            grants,
+            timers: &mut inst.timers,
+            telemetry,
+            action_sink,
+        };
+        evaluator.bind_revision(inst.app_id, inst.current_revision.id);
+        let res = evaluator.eval_frame(&inst.current_revision.code, &mut inst.state, &mut host);
+        evaluator.unbind_revision();
+        res
+    }
+
+    /// Runs a side-effect-free preview of a named action handler and view against an
+    /// isolated clone of `instance`'s state and [`PreviewServices`]. Live instance state
+    /// and timers are never mutated.
+    pub fn preview_instance_action(
+        &self,
+        instance: InstanceId,
+        handler: &str,
+        arg: Option<&str>,
+        evaluator: &mut dyn AppEvaluator,
+        services: &mut PreviewServices,
+    ) -> Result<(StateValue, EvaluatedFrame), PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter()
+            .find(|i| i.instance_id() == Some(instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+        let mut isolated_state = inst.state.clone();
+        services.set_rights_ref(&inst.rights);
+        evaluator.bind_revision(inst.app_id, inst.current_revision.id);
+        let outcome = (|| {
+            let ret = evaluator.invoke_action_handler(
+                &inst.current_revision.code,
+                handler,
+                arg,
+                &mut isolated_state,
+                services,
+            )?;
+            let frame =
+                evaluator.eval_frame(&inst.current_revision.code, &mut isolated_state, services)?;
+            Ok((ret, frame))
+        })();
+        evaluator.unbind_revision();
+        services.teardown();
+        debug_assert_eq!(services.active_timer_count(), 0);
+        outcome
     }
 
     /// Publish an action by stable `ActionId` for invocation by launcher, chat, or generated apps.
@@ -2269,6 +2393,72 @@ impl AppRegistry {
                     caller,
                     instance: target_inst,
                     surface,
+                    frame,
+                })
+            }
+            AppActionTarget::ScriptAction {
+                app_name,
+                instance,
+                handler,
+                arg,
+            } => {
+                let target_inst = if let Some(inst_id) = instance {
+                    *inst_id
+                } else {
+                    let app_id = self
+                        .apps
+                        .iter()
+                        .find(|a| a.name == *app_name)
+                        .ok_or_else(|| compose_app_not_found_err(app_name))?
+                        .id;
+                    self.instances
+                        .iter()
+                        .find(|i| i.app_id == app_id)
+                        .and_then(RunningAppInstance::instance_id)
+                        .ok_or_else(|| PreviewDiagnostic::commit("no running app instance"))?
+                };
+                let inst = self
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.instance_id() == Some(target_inst))
+                    .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+                let grants = inst
+                    .grants
+                    .as_ref()
+                    .ok_or_else(|| PreviewDiagnostic::rights("instance grants revoked"))?;
+                let mut host = LiveInstanceHost {
+                    now_ms: env.now_ms,
+                    life: &inst.life,
+                    rights: &inst.rights,
+                    grants,
+                    timers: &mut inst.timers,
+                    telemetry: env.telemetry,
+                    action_sink: None,
+                };
+                env.evaluator
+                    .bind_revision(inst.app_id, inst.current_revision.id);
+                let outcome = (|| {
+                    let return_val = env.evaluator.invoke_action_handler(
+                        &inst.current_revision.code,
+                        handler,
+                        arg.as_deref(),
+                        &mut inst.state,
+                        &mut host,
+                    )?;
+                    let frame = env.evaluator.eval_frame(
+                        &inst.current_revision.code,
+                        &mut inst.state,
+                        &mut host,
+                    )?;
+                    Ok((return_val, frame))
+                })();
+                env.evaluator.unbind_revision();
+                let (return_val, frame) = outcome?;
+                Ok(ActionDispatchResult::ScriptAction {
+                    action_id: id,
+                    caller,
+                    instance: target_inst,
+                    return_val,
                     frame,
                 })
             }

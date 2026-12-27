@@ -430,7 +430,6 @@ fn mask32(bar0: u64, reg: u32, mask: u32, val: u32) -> u32 {
     old
 }
 
-/// Flushes dirty CPU cachelines to RAM so even non-snooped Falcon/GPU PCIe reads see updates.
 fn flush_dma_range(phys: u64, len: usize) {
     if phys == 0 || len == 0 {
         return;
@@ -474,7 +473,6 @@ fn vram_size_bytes(bar0: u64) -> u64 {
     }
 }
 
-/// Read-only BAR0 query of total physical GPU VRAM in MiB (safe even when `gpu-service` owns the card).
 pub(crate) fn vram_size_mib(bar0: u64) -> u64 {
     vram_size_bytes(bar0) >> 20
 }
@@ -493,10 +491,11 @@ fn vga_workspace_addr(bar0: u64, fb_size: u64) -> u64 {
     }
 }
 
-/// The sensor inside the card. The controller of a laptop reports the temperature of the card later than this one.
 pub(crate) fn sensor_c() -> Option<f32> {
     // The host has the registers of a card in the GPU service for the doorbell. A read changes nothing there.
-    gpu_bar0().or_else(crate::nvgpu_exec::shared_bar0).and_then(|bar0| cranos_runtime::power_policy::card_sensor_c(rd32(bar0, NV_THERM_SENSOR)))
+    gpu_bar0()
+        .or_else(crate::nvgpu_exec::shared_bar0)
+        .and_then(|bar0| cranos_runtime::power_policy::card_sensor_c(rd32(bar0, NV_THERM_SENSOR)))
 }
 
 /// Reads an arbitrary slice from VRAM through the 1 MiB BAR0 PRAMIN window (`0x700000`).
@@ -832,7 +831,8 @@ fn parse_vbios_from_prom_inner(bar0: u64) -> Result<VbiosImage, String> {
         }
     }
     let table_ptr = falcon_table_ptr
-        .ok_or_else(|| String::from("BIT token 0x70 (FALCON_DATA v2) not found"))? as usize;
+        .ok_or_else(|| String::from("BIT token 0x70 (FALCON_DATA v2) not found"))?
+        as usize;
 
     // Candidate shift: when GOP (codeType 0x03) sits between base (0x00) and ext (0xE0),
     // expansion_rom_off = ext_off - base_len adjusts pointers referencing the concatenated image.
@@ -997,7 +997,7 @@ fn build_patched_fwsec_dma(
             return Err(format!("FWSEC cmd_in_buffer out of range: {:#x}", c));
         }
         // read_vbios (24 bytes): ver=1, hdr=24, addr=0, size=0, flags=2
-        wr_u32_le(dst, c + 0, 1);
+        wr_u32_le(dst, c, 1);
         wr_u32_le(dst, c + 4, 24);
         wr_u64_le(dst, c + 8, 0);
         wr_u32_le(dst, c + 16, 0);
@@ -1045,7 +1045,7 @@ fn parse_hs_booter(name: &str, blob: &[u8]) -> Result<HsBooterImage, String> {
     let data_off = rd_u32_le(blob, 16)? as usize;
     let data_sz = rd_u32_le(blob, 20)? as usize;
 
-    let sig_prod_off = rd_u32_le(blob, hdr_off + 0)? as usize;
+    let sig_prod_off = rd_u32_le(blob, hdr_off)? as usize;
     let sig_prod_sz = rd_u32_le(blob, hdr_off + 4)? as usize;
     let patch_loc_ptr = rd_u32_le(blob, hdr_off + 8)? as usize;
     let patch_sig_ptr = rd_u32_le(blob, hdr_off + 12)? as usize;
@@ -1079,7 +1079,7 @@ fn parse_hs_booter(name: &str, blob: &[u8]) -> Result<HsBooterImage, String> {
     }
     patched[loc..loc + sig_len].copy_from_slice(sig_bytes);
 
-    let os_code_off = rd_u32_le(blob, lhdr_off + 0)?;
+    let os_code_off = rd_u32_le(blob, lhdr_off)?;
     let os_code_sz = rd_u32_le(blob, lhdr_off + 4)?;
     let os_data_off = rd_u32_le(blob, lhdr_off + 8)?;
     let os_data_sz = rd_u32_le(blob, lhdr_off + 12)?;
@@ -1137,24 +1137,16 @@ fn falcon_pio_wr_imem(bar0: u64, base: u32, dst: u32, src: &[u8], mut tag: u16, 
     for chunk in src.chunks(256) {
         wr32(bar0, base + FLCN_IMEMT0, tag as u32);
         tag = tag.wrapping_add(1);
-        for w in chunk.chunks_exact(4) {
-            wr32(
-                bar0,
-                base + FLCN_IMEMD0,
-                u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
-            );
+        for w in chunk.as_chunks::<4>().0 {
+            wr32(bar0, base + FLCN_IMEMD0, u32::from_le_bytes(*w));
         }
     }
 }
 
 fn falcon_pio_wr_dmem(bar0: u64, base: u32, dst: u32, src: &[u8]) {
     wr32(bar0, base + FLCN_DMEMC0, (1u32 << 24) | dst);
-    for w in src.chunks_exact(4) {
-        wr32(
-            bar0,
-            base + FLCN_DMEMD0,
-            u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
-        );
+    for w in src.as_chunks::<4>().0 {
+        wr32(bar0, base + FLCN_DMEMD0, u32::from_le_bytes(*w));
     }
 }
 
@@ -1186,7 +1178,11 @@ fn falcon_wait_halt(bar0: u64, base: u32, timeout_ms: u64) -> Result<(), String>
 }
 
 fn gsp_riscv_active(bar0: u64) -> bool {
-    (rd32(bar0, NV_PGSP_BASE + NV_PGSP_RISCV_OFFSET + NV_PGSP_RISCV_ACTIVE) & 1) != 0
+    (rd32(
+        bar0,
+        NV_PGSP_BASE + NV_PGSP_RISCV_OFFSET + NV_PGSP_RISCV_ACTIVE,
+    ) & 1)
+        != 0
 }
 
 fn run_fwsec_on_gsp(
@@ -1338,13 +1334,20 @@ fn build_radix3_for_image(img: &[u8]) -> Result<u64, String> {
     let lvl1_pages = 1usize;
     let lvl0_pages = 1usize;
     if lvl2_pages > 512 {
-        return Err(format!("GSP image too large for radix3 ({} pages)", img_pages));
+        return Err(format!(
+            "GSP image too large for radix3 ({} pages)",
+            img_pages
+        ));
     }
 
     let total_pages = lvl0_pages + lvl1_pages + lvl2_pages + img_pages;
     let total_bytes = total_pages * GSP_PAGE_SIZE;
-    let base_phys = mem::alloc_dma_zeroed(total_bytes, GSP_PAGE_SIZE)
-        .ok_or_else(|| format!("failed to alloc {} MiB DMA for GSP radix3", total_bytes >> 20))?;
+    let base_phys = mem::alloc_dma_zeroed(total_bytes, GSP_PAGE_SIZE).ok_or_else(|| {
+        format!(
+            "failed to alloc {} MiB DMA for GSP radix3",
+            total_bytes >> 20
+        )
+    })?;
 
     let lvl0_phys = base_phys;
     let lvl1_phys = base_phys + GSP_PAGE_SIZE as u64;
@@ -1456,19 +1459,14 @@ impl NvGpuState {
         prefix: &[u8],
         body: &[u8],
     ) -> Result<(), String> {
-        let total_len = encode_gsp_rpc_record(
-            &mut self.rpc_tx_buf,
-            self.cmdq_seq,
-            func,
-            prefix,
-            body,
-        )
-        .ok_or_else(|| {
-            format!(
-                "RPC record too large: payload={} bytes",
-                prefix.len() + body.len()
-            )
-        })?;
+        let total_len =
+            encode_gsp_rpc_record(&mut self.rpc_tx_buf, self.cmdq_seq, func, prefix, body)
+                .ok_or_else(|| {
+                    format!(
+                        "RPC record too large: payload={} bytes",
+                        prefix.len() + body.len()
+                    )
+                })?;
 
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
 
@@ -1493,7 +1491,8 @@ impl NvGpuState {
             };
             let step = free.min(cnt - wptr) as usize;
             let bytes = (total_len - src_off).min(step * GSP_PAGE_SIZE);
-            let dst_phys = self.cmdq_phys + GSP_PAGE_SIZE as u64 + (wptr as u64) * GSP_PAGE_SIZE as u64;
+            let dst_phys =
+                self.cmdq_phys + GSP_PAGE_SIZE as u64 + (wptr as u64) * GSP_PAGE_SIZE as u64;
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     self.rpc_tx_buf.as_ptr().add(src_off),
@@ -1637,7 +1636,12 @@ impl NvGpuState {
         Ok((rpc_fn, rpc_res, payload))
     }
 
-    fn wait_rpc(&mut self, want_fn: u32, expected_payload_min: usize, timeout_ms: u64) -> Result<Vec<u8>, String> {
+    fn wait_rpc(
+        &mut self,
+        want_fn: u32,
+        expected_payload_min: usize,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
         let start = cpu::now_nanos();
         let limit = timeout_ms * 1_000_000;
 
@@ -1663,7 +1667,10 @@ impl NvGpuState {
                     ));
                 }
                 if cres != 0 {
-                    return Err(format!("continuation RPC {:#x} failed: {:#x}", want_fn, cres));
+                    return Err(format!(
+                        "continuation RPC {:#x} failed: {:#x}",
+                        want_fn, cres
+                    ));
                 }
                 payload.extend_from_slice(&cdata);
             }
@@ -1688,7 +1695,10 @@ impl NvGpuState {
                 }
                 RPC_EV_OS_ERROR_LOG => {
                     let msg_bytes = payload.get(12..).unwrap_or(&[]);
-                    let end = msg_bytes.iter().position(|&b| b == 0).unwrap_or(msg_bytes.len());
+                    let end = msg_bytes
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(msg_bytes.len());
                     let s = core::str::from_utf8(&msg_bytes[..end]).unwrap_or("<non-utf8>");
                     kprintln!("[nvgpu] GSP OS_ERROR_LOG: {}", s);
                     if self.last_errors.len() < 8 {
@@ -1696,7 +1706,11 @@ impl NvGpuState {
                     }
                 }
                 RPC_EV_MMU_FAULT_QUEUED | RPC_EV_RC_TRIGGERED => {
-                    kprintln!("[nvgpu] GSP fault/RC event {:#x} (len={})", func, payload.len());
+                    kprintln!(
+                        "[nvgpu] GSP fault/RC event {:#x} (len={})",
+                        func,
+                        payload.len()
+                    );
                     if self.last_errors.len() < 8 {
                         self.last_errors.push(format!("event {:#x}", func));
                     }
@@ -1707,7 +1721,11 @@ impl NvGpuState {
                 | RPC_EV_GSP_LOCKDOWN_NOTICE
                 | RPC_EV_GSP_POST_NOCAT_RECORD => {}
                 _ => {
-                    kprintln!("[nvgpu] unhandled GSP event {:#x} len={}", func, payload.len());
+                    kprintln!(
+                        "[nvgpu] unhandled GSP event {:#x} len={}",
+                        func,
+                        payload.len()
+                    );
                 }
             }
         }
@@ -1760,7 +1778,11 @@ impl NvGpuState {
                     let timeout_us = dw(ptr + 3)?;
                     let _err = dw(ptr + 4)?;
                     ptr += 5;
-                    let limit_us = if timeout_us == 0 { 4_000_000u64 } else { timeout_us as u64 };
+                    let limit_us = if timeout_us == 0 {
+                        4_000_000u64
+                    } else {
+                        timeout_us as u64
+                    };
                     let _ = rd32(self.bar0, addr);
                     let start = cpu::now_nanos();
                     while (rd32(self.bar0, addr) & mask) != val {
@@ -1840,7 +1862,11 @@ impl NvGpuState {
                     }
                 }
                 _ => {
-                    return Err(format!("unknown GSP sequencer opcode {:#x} at dw {}", op, ptr - 1));
+                    return Err(format!(
+                        "unknown GSP sequencer opcode {:#x} at dw {}",
+                        op,
+                        ptr - 1
+                    ));
                 }
             }
         }
@@ -1942,13 +1968,16 @@ pub(crate) fn gpu_bar0() -> Option<u64> {
     unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref().map(|s| s.bar0) }
 }
 
-/// Returns the physical BAR0 base of the Turing PCIe GPU even when the GPU-service VM owns it.
 pub(crate) fn pci_gpu_bar0() -> Option<u64> {
     find_tu106m_pci().ok().map(|p| p.bar0)
 }
 
 pub(crate) fn gpu_bar1_phys() -> Option<u64> {
-    unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref().map(|s| s.pci.bar1) }
+    unsafe {
+        (*core::ptr::addr_of!(GPU_STATE))
+            .as_ref()
+            .map(|s| s.pci.bar1)
+    }
 }
 
 pub(crate) fn gpu_temp_c() -> i32 {
@@ -2064,7 +2093,7 @@ pub(crate) fn rpc_set_page_directory(
     wr_u32_le(&mut payload, 4, device);
     wr_u32_le(&mut payload, 8, 0xFFFF_FFFF); // pasid
     // params at +16: NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05 (32 bytes)
-    wr_u64_le(&mut payload, 16 + 0, pdir_paddr);
+    wr_u64_le(&mut payload, 16, pdir_paddr);
     wr_u32_le(&mut payload, 16 + 8, num_entries);
     wr_u32_le(&mut payload, 16 + 12, 0x8); // ALL_CHANNELS
     wr_u32_le(&mut payload, 16 + 16, h_vaspace);
@@ -2116,7 +2145,8 @@ pub(crate) fn drain_gsp_events() -> Vec<String> {
                 st.last_errors.push(format!("libos:{text}"));
             }
         } else if func != RPC_EV_PERF_BRIDGELESS_INFO_UPDATE && st.last_errors.len() < 16 {
-            st.last_errors.push(format!("ev {:#x} len={}", func, payload.len()));
+            st.last_errors
+                .push(format!("ev {:#x} len={}", func, payload.len()));
         }
     }
     st.last_errors.clone()
@@ -2127,17 +2157,17 @@ pub fn is_ready() -> bool {
 }
 
 pub fn summary_line() -> String {
-    if is_ready() {
-        if let Some(st) = unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref() } {
-            let mut out = String::with_capacity(st.gpu_name.len() + 48);
-            write_nvgpu_summary_ready_into(
-                &mut out,
-                &st.gpu_name,
-                st.layout.fb_size >> 20,
-                gpu_temp_c(),
-            );
-            return out;
-        }
+    if is_ready()
+        && let Some(st) = unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref() }
+    {
+        let mut out = String::with_capacity(st.gpu_name.len() + 48);
+        write_nvgpu_summary_ready_into(
+            &mut out,
+            &st.gpu_name,
+            st.layout.fb_size >> 20,
+            gpu_temp_c(),
+        );
+        return out;
     }
     match find_tu106m() {
         Ok(d) => {
@@ -2326,8 +2356,6 @@ pub fn probe_report() -> String {
     out
 }
 
-/// Initializes TU106M GSP-RM `570.144` bare-metal (`POST /gpu/init`).
-/// Waits for Turing GFW pre-OS devinit completion (matches Nouveau `tu102_devinit_wait`).
 pub(crate) fn wait_gfw_boot_ok(bar0: u64) -> (bool, u64, u32, u32) {
     let t0 = cpu::now_nanos();
     let mut plm = 0u32;
@@ -2337,12 +2365,22 @@ pub(crate) fn wait_gfw_boot_ok(bar0: u64) -> (bool, u64, u32, u32) {
         if (plm & 1) != 0 {
             prog = rd32(bar0, NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT);
             if (prog & 0xFF) == 0xFF {
-                return (true, cpu::now_nanos().saturating_sub(t0) / 1_000_000, plm, prog);
+                return (
+                    true,
+                    cpu::now_nanos().saturating_sub(t0) / 1_000_000,
+                    plm,
+                    prog,
+                );
             }
         }
         cpu::busy_wait_us(1_000);
     }
-    (false, cpu::now_nanos().saturating_sub(t0) / 1_000_000, plm, prog)
+    (
+        false,
+        cpu::now_nanos().saturating_sub(t0) / 1_000_000,
+        plm,
+        prog,
+    )
 }
 
 /// Returns `true` when a supported Turing PCIe GPU is present on the bus.
@@ -2490,7 +2528,11 @@ impl GspInitJob {
         }
         let pci = match find_tu106m_pci() {
             Ok(p) => p,
-            Err(e) => return Self { phase: GspInitPhase::Done(Some(Err(e))) },
+            Err(e) => {
+                return Self {
+                    phase: GspInitPhase::Done(Some(Err(e))),
+                };
+            }
         };
         // Enable PCI Memory Space + Bus Master on BSP before reading BAR0 or launching an AP.
         ring0::pci_enable_bus_master(pci.bus, pci.dev, pci.func);
@@ -2618,7 +2660,8 @@ impl Drop for GspInitJob {
                 GSP_INITIALIZING.store(false, Ordering::Release);
             }
             GspInitPhase::RunningOnAp { handle, payload } => {
-                while !payload.finished.load(Ordering::Acquire) || !crate::smp::is_ap_done(*handle) {
+                while !payload.finished.load(Ordering::Acquire) || !crate::smp::is_ap_done(*handle)
+                {
                     core::hint::spin_loop();
                 }
                 crate::smp::release_dedicated_ap_handle(*handle);
@@ -2734,7 +2777,11 @@ fn init_gsp_hw_from_blobs(pci: GpuDeviceInfo, blobs: GspFirmwareBlobs) -> Result
     let booter_load = parse_hs_booter("booter_load", &booter_load_blob)?;
     let booter_unload = parse_hs_booter("booter_unload", &booter_unload_blob)?;
     let fw_ms = (cpu::now_nanos() - t0) / 1_000_000;
-    kprintln!("[nvgpu] parsed 5 fw blobs in {} ms (gsp.bin={} B)", fw_ms, gsp_elf.len());
+    kprintln!(
+        "[nvgpu] parsed 5 fw blobs in {} ms (gsp.bin={} B)",
+        fw_ms,
+        gsp_elf.len()
+    );
 
     // 3. Parse bootloader.bin RM_RISCV_UCODE_DESC and copy bootloader image to DMA.
     if rd_u32_le(&bl_blob, 0)? != 0x10DE {
@@ -3136,7 +3183,10 @@ fn init_gsp_hw_from_blobs(pci: GpuDeviceInfo, blobs: GspFirmwareBlobs) -> Result
     let compute_note = match crate::nvgpu_exec::init_compute() {
         Ok(s) => s,
         Err(e) => {
-            kprintln!("[nvgpu] compute channel init failed ({}); unloading GSP to unlock WPR2", e);
+            kprintln!(
+                "[nvgpu] compute channel init failed ({}); unloading GSP to unlock WPR2",
+                e
+            );
             let _ = unload_gsp_inner();
             return Err(format!("GSP up ({}) but compute init failed: {}", msg, e));
         }

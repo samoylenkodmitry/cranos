@@ -5,6 +5,7 @@
 //! RAM-resident low-rank 256 predecessor/successor candidate selector).
 
 use alloc::alloc::{Layout, alloc, dealloc};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -92,7 +93,7 @@ impl DFlash2DiskLoader {
         let idx = dflash2_pick_drafter_index(drafters.iter().map(|d| d.filename.as_str()))?;
         let picked = drafters.swap_remove(idx);
         let sz = picked.size_bytes as usize;
-        if sz < 1024 * 1024 || sz > (1024 << 20) {
+        if !(1024 * 1024..=(1024 << 20)).contains(&sz) {
             return None;
         }
         let aligned = (sz + 4095) & !4095;
@@ -131,7 +132,8 @@ impl DFlash2DiskLoader {
         match res {
             Ok(()) => {
                 let ms = (cpu::now_nanos() - self.t0) / 1_000_000;
-                let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(self.ptr, self.sz) };
+                let slice: &'static [u8] =
+                    unsafe { core::slice::from_raw_parts(self.ptr, self.sz) };
                 kprintln!(
                     "[nvgpu-dflash2] loaded '{}' ({} MiB) from NVMe in {}ms",
                     self.filename,
@@ -144,7 +146,11 @@ impl DFlash2DiskLoader {
                 self.cached = true;
             }
             Err(e) => {
-                kprintln!("[nvgpu-dflash2] NVMe load '{}' failed: {}", self.filename, e);
+                kprintln!(
+                    "[nvgpu-dflash2] NVMe load '{}' failed: {}",
+                    self.filename,
+                    e
+                );
             }
         }
         true
@@ -198,6 +204,7 @@ pub(crate) struct DFlash2UploadJob {
 
 impl DFlash2UploadJob {
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub(crate) fn start(
         st: &mut ComputeState,
         target: &Qwen4ExpModel<'_>,
@@ -209,7 +216,7 @@ impl DFlash2UploadJob {
         mm: DenseMmKernels,
         rmsnorm_q_b: u64,
         swiglu_ilv_q: u64,
-    ) -> Option<Self> {
+    ) -> Option<Box<Self>> {
         let (bytes, filename) = unsafe {
             (*core::ptr::addr_of!(CACHED_DRAFTER))
                 .as_ref()
@@ -322,8 +329,12 @@ impl DFlash2UploadJob {
         let graph_cap = MAX_BLOCK * ((4 + 2 * n_layers) + (8 + 15 * n_layers));
         let graph_bytes = graph_cap * SLOT_STRIDE;
         let scr_bytes = (2 << 20).max(((1 << 20) + graph_bytes as u64 + 0x1F_FFFF) & !0x1F_FFFF);
-        let zero_dm = DenseMat { qs: 0, ds: 0, is_q4: false };
-        Some(Self {
+        let zero_dm = DenseMat {
+            qs: 0,
+            ds: 0,
+            is_q4: false,
+        };
+        Some(Box::new(Self {
             filename,
             model: Some(dm),
             df_q4,
@@ -356,20 +367,21 @@ impl DFlash2UploadJob {
             next_layer: 0,
             kv_zero_off: 0,
             base_uploaded: false,
-        })
+        }))
     }
 
     pub(crate) fn is_waiting_card_rpc(&self) -> bool {
         self.alloc_waiting
     }
 
+    #[inline(never)]
     pub(crate) fn step(
         &mut self,
         st: &mut ComputeState,
         target: &Qwen4ExpModel<'_>,
         stg: &mut UploadStage,
         budget_ns: u64,
-    ) -> Option<Result<NvGpuDFlash2, String>> {
+    ) -> Option<Result<Box<NvGpuDFlash2>, String>> {
         let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
         while self.alloc_step < 5 {
             match self.alloc_step {
@@ -394,11 +406,13 @@ impl DFlash2UploadJob {
                         Err(e) => return Some(Err(e)),
                     }
                 }
-                3 => match st.step_sys_buf(&mut self.alloc_waiting, self.graph_bytes as u64, 4096) {
-                    Ok(Some(buf)) => self.graph_sys = Some(buf),
-                    Ok(None) => return None,
-                    Err(e) => return Some(Err(e)),
-                },
+                3 => {
+                    match st.step_sys_buf(&mut self.alloc_waiting, self.graph_bytes as u64, 4096) {
+                        Ok(Some(buf)) => self.graph_sys = Some(buf),
+                        Ok(None) => return None,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
                 _ => match st.step_sys_buf(&mut self.alloc_waiting, 81920, 4096) {
                     Ok(Some(buf)) => {
                         self.sys = Some(buf);
@@ -416,7 +430,8 @@ impl DFlash2UploadJob {
         if self.kv_zero_off < self.kv_total as usize {
             while self.kv_zero_off < self.kv_total as usize && cpu::now_nanos() < deadline {
                 let take = (self.kv_total as usize - self.kv_zero_off).min(8 << 20);
-                if let Err(e) = st.zero_vram_range(self.kv_slab_va + self.kv_zero_off as u64, take) {
+                if let Err(e) = st.zero_vram_range(self.kv_slab_va + self.kv_zero_off as u64, take)
+                {
                     return Some(Err(e));
                 }
                 self.kv_zero_off += take;
@@ -515,7 +530,12 @@ impl DFlash2UploadJob {
         Some(self.finish(st, target))
     }
 
-    fn finish(&mut self, st: &mut ComputeState, target: &Qwen4ExpModel<'_>) -> Result<NvGpuDFlash2, String> {
+    #[inline(never)]
+    fn finish(
+        &mut self,
+        st: &mut ComputeState,
+        target: &Qwen4ExpModel<'_>,
+    ) -> Result<Box<NvGpuDFlash2>, String> {
         let dm = self
             .model
             .take()
@@ -553,8 +573,7 @@ impl DFlash2UploadJob {
         let act_ds = scr.alloc(((MAX_BLOCK * max_cols / 32) * 4) as u64, 256)?;
         let act_dsum = scr.alloc(((MAX_BLOCK * max_cols / 32) * 4) as u64, 256)?;
         let part_ids_va = scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
-        let part_vals_va =
-            scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
+        let part_vals_va = scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
         let graph_vram_va = scr.alloc(graph_bytes as u64, 256)?;
         let emb_sys = sys.slice(0, 65536);
         let gates_sys = sys.slice(65536, 8192);
@@ -580,7 +599,7 @@ impl DFlash2UploadJob {
         let vocab_size = c.vocab_size;
         let causal = if c.causal { 1 } else { 0 };
         let eps = c.rms_eps;
-        let attn_scale = 0.08838834764831845f32;
+        let attn_scale = 0.088388346f32;
         let ms = (cpu::now_nanos() - self.t0) / 1_000_000;
         kprintln!(
             "[nvgpu-dflash2] READY '{}' in {}ms: {}L dense={} win={} max_draft={} {}MiB VRAM",
@@ -592,7 +611,7 @@ impl DFlash2UploadJob {
             max_draft,
             vram_mib
         );
-        Ok(NvGpuDFlash2 {
+        Ok(Box::new(NvGpuDFlash2 {
             target_layers,
             win_cap: self.win_cap,
             max_draft,
@@ -651,7 +670,7 @@ impl DFlash2UploadJob {
             inject_ns: 0,
             draft_ns: 0,
             draft_calls: 0,
-        })
+        }))
     }
 }
 
@@ -780,7 +799,15 @@ impl NvGpuDFlash2 {
     }
 
     #[inline]
-    fn push_dense(&self, cb: &mut ChainBuilder, mat: DenseMat, out: u64, rows: u32, cols: u32, bt: u32) {
+    fn push_dense(
+        &self,
+        cb: &mut ChainBuilder<'_>,
+        mat: DenseMat,
+        out: u64,
+        rows: u32,
+        cols: u32,
+        bt: u32,
+    ) {
         push_mm_dense_qmd(
             cb,
             self.k.mm,
@@ -796,34 +823,38 @@ impl NvGpuDFlash2 {
     }
 
     #[inline]
-    fn push_quant(&self, cb: &mut ChainBuilder, src: u64, need_dsum: bool, nblk: u32) {
+    fn push_quant(&self, cb: &mut ChainBuilder<'_>, src: u64, need_dsum: bool, nblk: u32) {
         let mut p = [0u8; 36];
         wr64(&mut p, 0, src);
         wr64(&mut p, 8, self.act_qs);
         wr64(&mut p, 16, self.act_ds);
         wr64(&mut p, 24, if need_dsum { self.act_dsum } else { 0 });
         wr32(&mut p, 32, nblk);
-        cb.push(&qk2::K_Q4_QUANT_Q8_0_ROWS, self.k.quant_q8, nblk.div_ceil(4), 128, &p);
+        cb.push(
+            &qk2::K_Q4_QUANT_Q8_0_ROWS,
+            self.k.quant_q8,
+            nblk.div_ceil(4),
+            128,
+            &p,
+        );
     }
 
     #[inline]
     fn push_rmsnorm_q(
         &self,
-        cb: &mut ChainBuilder,
-        src: u64,
-        w: u64,
-        of32: u64,
-        dsum: u64,
+        cb: &mut ChainBuilder<'_>,
+        src_w: (u64, u64),
+        out_dsum: (u64, u64),
         dim: u32,
         bt: u32,
     ) {
         let mut p = [0u8; 60];
-        wr64(&mut p, 0, src);
-        wr64(&mut p, 8, w);
-        wr64(&mut p, 16, of32);
+        wr64(&mut p, 0, src_w.0);
+        wr64(&mut p, 8, src_w.1);
+        wr64(&mut p, 16, out_dsum.0);
         wr64(&mut p, 24, self.act_qs);
         wr64(&mut p, 32, self.act_ds);
-        wr64(&mut p, 40, dsum);
+        wr64(&mut p, 40, out_dsum.1);
         wr32(&mut p, 48, dim);
         wr32(&mut p, 52, bt);
         wrf32(&mut p, 56, self.eps);
@@ -831,18 +862,31 @@ impl NvGpuDFlash2 {
     }
 
     #[inline]
-    fn push_conv(&self, cb: &mut ChainBuilder, hid: u64, base: u64, out: u64, out_ds: u64, bs: u32, side: u32) {
+    fn push_conv(
+        &self,
+        cb: &mut ChainBuilder<'_>,
+        hid_base: (u64, u64),
+        out_ds: (u64, u64),
+        bs: u32,
+        side: u32,
+    ) {
         let dim = self.embed_dim as u32;
         let mut p = [0u8; 52];
-        wr64(&mut p, 0, hid);
+        wr64(&mut p, 0, hid_base.0);
         wr64(&mut p, 8, self.dyn_va);
-        wr64(&mut p, 16, base);
-        wr64(&mut p, 24, out);
-        wr64(&mut p, 32, out_ds);
+        wr64(&mut p, 16, hid_base.1);
+        wr64(&mut p, 24, out_ds.0);
+        wr64(&mut p, 32, out_ds.1);
         wr32(&mut p, 40, dim);
         wr32(&mut p, 44, bs);
         wr32(&mut p, 48, side);
-        cb.push(&qk2::K_Q4_DFLASH2_CONV, self.k.conv, (dim * bs).div_ceil(128), 128, &p);
+        cb.push(
+            &qk2::K_Q4_DFLASH2_CONV,
+            self.k.conv,
+            (dim * bs).div_ceil(128),
+            128,
+            &p,
+        );
     }
 
     pub(crate) fn inject(
@@ -869,7 +913,7 @@ impl NvGpuDFlash2 {
         if !self.inj_cache[slot_idx].built {
             let inj_sys = self.graph_sys.slice(inj_off, self.inj_cap * SLOT_STRIDE);
             let mut pos_abs_offs = DflashOffsetList::new();
-            let mut cb = ChainBuilder::new(iv, inj_sys.clone(), self.inj_cap);
+            let mut cb = ChainBuilder::new(iv, &inj_sys, self.inj_cap);
             self.push_quant(&mut cb, tap_va, bt == 1 && self.fc.is_q4, bt * (enc / 32));
             let tap_abs_off = inj_off + cb.param_off(0, 0);
             self.push_dense(&mut cb, self.fc, self.hid_a, dim, enc, bt);
@@ -878,7 +922,13 @@ impl NvGpuDFlash2 {
             } else {
                 0
             };
-            self.push_rmsnorm_q(&mut cb, self.hid_a, self.enc_output_norm, 0, kv_dsum, dim, bt);
+            self.push_rmsnorm_q(
+                &mut cb,
+                (self.hid_a, self.enc_output_norm),
+                (0, kv_dsum),
+                dim,
+                bt,
+            );
             for l in &self.layers {
                 self.push_dense(&mut cb, l.wqkv, self.qkv_va, 512, dim, bt);
                 let mut rp = [0u8; 92];
@@ -1000,13 +1050,25 @@ impl NvGpuDFlash2 {
             let dft_sys = self.graph_sys.slice(dft_off, self.dft_cap * SLOT_STRIDE);
             let mut pos_abs_offs = DflashOffsetList::new();
             let mut win_abs_offs = DflashOffsetList::new();
-            let mut cb = ChainBuilder::new(dv, dft_sys.clone(), self.dft_cap);
+            let mut cb = ChainBuilder::new(dv, &dft_sys, self.dft_cap);
 
             for l in &self.layers {
                 // Attention block (bs_u = n_draft + 1 >= 2 uses IMMA without dsum)
-                self.push_rmsnorm_q(&mut cb, self.hid_a, l.attn_norm, self.norm_va, 0, dim_u, bs_u);
+                self.push_rmsnorm_q(
+                    &mut cb,
+                    (self.hid_a, l.attn_norm),
+                    (self.norm_va, 0),
+                    dim_u,
+                    bs_u,
+                );
                 self.push_dense(&mut cb, l.attn_conv_proj, self.dyn_va, 512, dim_u, bs_u);
-                self.push_conv(&mut cb, self.norm_va, l.attn_conv_base, self.act_qs, self.act_ds, bs_u, 0);
+                self.push_conv(
+                    &mut cb,
+                    (self.norm_va, l.attn_conv_base),
+                    (self.act_qs, self.act_ds),
+                    bs_u,
+                    0,
+                );
                 self.push_dense(&mut cb, l.wqkv, self.qkv_va, 2560, dim_u, bs_u);
 
                 let q_va = self.qkv_va + (512 * 4) as u64;
@@ -1060,12 +1122,30 @@ impl NvGpuDFlash2 {
                 let _ = win_abs_offs.push(dft_off + cb.param_off(sl_ap, 56));
 
                 self.push_dense(&mut cb, l.wo, self.conv_va, dim_u, dim_u, bs_u);
-                self.push_conv(&mut cb, self.conv_va, l.attn_conv_base, self.hid_a, 0, bs_u, 1);
+                self.push_conv(
+                    &mut cb,
+                    (self.conv_va, l.attn_conv_base),
+                    (self.hid_a, 0),
+                    bs_u,
+                    1,
+                );
 
                 // FFN block (fused conv0+quant, [gate; up] + interleaved SwiGLU quant, conv1+residual add)
-                self.push_rmsnorm_q(&mut cb, self.hid_a, l.ffn_norm, self.norm_va, 0, dim_u, bs_u);
+                self.push_rmsnorm_q(
+                    &mut cb,
+                    (self.hid_a, l.ffn_norm),
+                    (self.norm_va, 0),
+                    dim_u,
+                    bs_u,
+                );
                 self.push_dense(&mut cb, l.ffn_conv_proj, self.dyn_va, 512, dim_u, bs_u);
-                self.push_conv(&mut cb, self.norm_va, l.ffn_conv_base, self.act_qs, self.act_ds, bs_u, 0);
+                self.push_conv(
+                    &mut cb,
+                    (self.norm_va, l.ffn_conv_base),
+                    (self.act_qs, self.act_ds),
+                    bs_u,
+                    0,
+                );
                 self.push_dense(&mut cb, l.ffn_gu, self.ffn_gu_va, ff_u * 2, dim_u, bs_u);
                 let nb_ff = bs_u * (ff_u / 32);
                 let mut sp = [0u8; 52];
@@ -1077,16 +1157,45 @@ impl NvGpuDFlash2 {
                 wr32(&mut sp, 40, 0);
                 wr32(&mut sp, 44, ff_u);
                 wr32(&mut sp, 48, bs_u);
-                cb.push(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT, self.k.swiglu_ilv_q, nb_ff.div_ceil(4), 128, &sp);
+                cb.push(
+                    &qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT,
+                    self.k.swiglu_ilv_q,
+                    nb_ff.div_ceil(4),
+                    128,
+                    &sp,
+                );
                 self.push_dense(&mut cb, l.ffn_down, self.conv_va, dim_u, ff_u, bs_u);
-                self.push_conv(&mut cb, self.conv_va, l.ffn_conv_base, self.hid_a, 0, bs_u, 1);
+                self.push_conv(
+                    &mut cb,
+                    (self.conv_va, l.ffn_conv_base),
+                    (self.hid_a, 0),
+                    bs_u,
+                    1,
+                );
             }
 
             // Tail: only mask rows 1..=n_draft (anchor row 0 is unused by DFlash2 selector!).
             let src_tail = self.hid_a + (dim * 4) as u64;
-            let dsum_va = if nd_u == 1 && self.lm_head.is_q4 { self.act_dsum } else { 0 };
-            self.push_rmsnorm_q(&mut cb, src_tail, self.output_norm, 0, dsum_va, dim_u, nd_u);
-            self.push_dense(&mut cb, self.selector_hidden, self.gates_sys.gpu_va(), self.rank as u32, dim_u, nd_u);
+            let dsum_va = if nd_u == 1 && self.lm_head.is_q4 {
+                self.act_dsum
+            } else {
+                0
+            };
+            self.push_rmsnorm_q(
+                &mut cb,
+                (src_tail, self.output_norm),
+                (0, dsum_va),
+                dim_u,
+                nd_u,
+            );
+            self.push_dense(
+                &mut cb,
+                self.selector_hidden,
+                self.gates_sys.gpu_va(),
+                self.rank as u32,
+                dim_u,
+                nd_u,
+            );
 
             let vocab_u = self.vocab_size as u32;
             self.push_dense(&mut cb, self.lm_head, self.logits_va, vocab_u, dim_u, nd_u);
@@ -1097,7 +1206,13 @@ impl NvGpuDFlash2 {
             wr64(&mut t1, 16, self.part_vals_va);
             wr32(&mut t1, 24, vocab_u);
             wr32(&mut t1, 28, TOPK_CHUNKS);
-            cb.push(&qk2::K_Q4_TOPK16_STAGE1, self.k.topk1, nd_u * TOPK_CHUNKS, 256, &t1);
+            cb.push(
+                &qk2::K_Q4_TOPK16_STAGE1,
+                self.k.topk1,
+                nd_u * TOPK_CHUNKS,
+                256,
+                &t1,
+            );
 
             let mut t2 = [0u8; 36];
             wr64(&mut t2, 0, self.part_ids_va);
@@ -1167,8 +1282,10 @@ impl NvGpuDFlash2 {
             core::slice::from_raw_parts_mut(self.cand_ids_host.as_mut_ptr() as *mut u8, nc * 4)
         };
         self.cand_ids_sys.read_bytes(0, ids_bytes)?;
-        self.cand_vals_sys.read_f32_slice(0, &mut self.cand_vals_host[..nc])?;
-        self.gates_sys.read_f32_slice(0, &mut self.gates_host[..ng])?;
+        self.cand_vals_sys
+            .read_f32_slice(0, &mut self.cand_vals_host[..nc])?;
+        self.gates_sys
+            .read_f32_slice(0, &mut self.gates_host[..ng])?;
         self.model.select_greedy_draft(
             anchor_tok,
             n_draft,

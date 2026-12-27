@@ -26,12 +26,12 @@ use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
     encode_ui_aurora_params, encode_ui_composite_rect_params, encode_ui_frost_h_params,
     encode_ui_frost_v_masked_params, encode_ui_glass_h_params, encode_ui_glass_v_tint_params,
     write_ui_attach_msg_into, write_ui_avx2_fallback_into, write_ui_corner_xor_err_into,
-    write_ui_frost_scratch_err_into, write_ui_glass_scratch_err_into,
-    write_ui_gop_range_err_into, write_ui_readback_mismatch_err_into,
+    write_ui_frost_scratch_err_into, write_ui_glass_scratch_err_into, write_ui_gop_range_err_into,
+    write_ui_readback_mismatch_err_into,
 };
 use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
-    GlassBlurPlanError, compute_ui_bench_cpu_rates, compute_ui_bench_gpu_rates,
-    plan_frost_scratch, plan_glass_blur_rect, plan_vram_rect_extent,
+    GlassBlurPlanError, compute_ui_bench_cpu_rates, compute_ui_bench_gpu_rates, plan_frost_scratch,
+    plan_glass_blur_rect, plan_vram_rect_extent,
 };
 use cranos_runtime::nvgpu_host_hotpath::{
     UiBenchSnapshot, VsyncStatusSnapshot, write_ui_bench_json_into, write_vsync_status_json_into,
@@ -155,12 +155,7 @@ fn probe_active_head(bar0: u64) -> Option<u32> {
             return Some(head);
         }
     }
-    for head in 0..4u32 {
-        if (mask & (1u32 << head)) != 0 && read_head_pos(bar0, head).is_some() {
-            return Some(head);
-        }
-    }
-    None
+    (0..4u32).find(|&head| (mask & (1u32 << head)) != 0 && read_head_pos(bar0, head).is_some())
 }
 
 pub(crate) fn probe_turing_head_on_bar0(bar0: u64) -> Option<RasterHeadPos> {
@@ -250,7 +245,10 @@ pub fn vsync_status_json() -> String {
 }
 
 /// Outcome of presenting a completed offscreen VRAM render target to UEFI GOP scanout.
-#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "desktop-demo", feature = "wgpu-custom")),
+    allow(dead_code)
+)]
 pub struct PresentStats {
     pub elapsed_us: u64,
     pub skipped_busy: bool,
@@ -329,7 +327,8 @@ pub fn attach() -> String {
         ];
         for (sx, sy) in sample_coords {
             let px_idx = (sy as u64) * (info.stride as u64) + (sx as u64);
-            let bar1_px = unsafe { read_volatile((info.bar1_ptr as *const u32).add(px_idx as usize)) };
+            let bar1_px =
+                unsafe { read_volatile((info.bar1_ptr as *const u32).add(px_idx as usize)) };
             let mut buf = [0u8; 4];
             st.download_bytes_from_vram(gop_va + px_idx * 4, &mut buf)?;
             let gpu_px = u32::from_le_bytes(buf);
@@ -341,7 +340,8 @@ pub fn attach() -> String {
         }
 
         // 2. Non-destructive 1-pixel XOR proof on bottom-right corner pixel (~10 us, restored immediately).
-        let last_idx = ((info.height - 1) as u64) * (info.stride as u64) + ((info.width - 1) as u64);
+        let last_idx =
+            ((info.height - 1) as u64) * (info.stride as u64) + ((info.width - 1) as u64);
         let corner_ptr = unsafe { (info.bar1_ptr as *mut u32).add(last_idx as usize) };
         let orig = unsafe { read_volatile(corner_ptr) };
         let probe = (orig ^ 0x005A_A53C) & 0x00FF_FFFF;
@@ -489,12 +489,7 @@ fn present_vram_common(req: VramPresentBlit) -> Result<PresentStats, String> {
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
         .ok_or_else(|| String::from("nvgpu_ui state missing"))?;
     let plan = plan_vram_rect_extent(
-        req.dst_x,
-        req.dst_y,
-        req.width,
-        req.height,
-        ui.width,
-        ui.height,
+        req.dst_x, req.dst_y, req.width, req.height, ui.width, ui.height,
     )
     .map_err(|msg| {
         String::from(if msg == "empty present rectangle" {
@@ -558,7 +553,10 @@ fn present_vram_common(req: VramPresentBlit) -> Result<PresentStats, String> {
 /// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
 /// (`0xC5B5`). When `pace_vsync` is `true`, skips without blocking while mid-scanout in the same
 /// display refresh frame (`skipped_busy = true`).
-#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "desktop-demo", feature = "wgpu-custom")),
+    allow(dead_code)
+)]
 pub fn present_vram_to_gop_paced(
     src_va: u64,
     src_stride_bytes: u32,
@@ -631,7 +629,15 @@ pub fn present_vram_subrect(
     let sub_src_va = src_va
         .saturating_add((src_y as u64).saturating_mul(src_stride_bytes as u64))
         .saturating_add((src_x as u64).saturating_mul(4));
-    present_vram_rect(sub_src_va, src_stride_bytes, dst_x, dst_y, width, height, pace_vsync)
+    present_vram_rect(
+        sub_src_va,
+        src_stride_bytes,
+        dst_x,
+        dst_y,
+        width,
+        height,
+        pace_vsync,
+    )
 }
 
 /// Bit-exact GPU SrcOver (premultiplied or straight-alpha) / opaque rect composite directly in
@@ -727,15 +733,16 @@ pub fn frost_vram_rect(
         return Err(String::from("GOP scratch unavailable for frost pass"));
     }
     let r = u32::from(radius);
-    let scratch_plan = match plan_frost_scratch(dst_y, vh, bound_y0, bound_y1, vw, radius, ui.scratch_bytes) {
-        Ok(Some(plan)) => plan,
-        Ok(None) => return Ok(()),
-        Err((scratch_need, cap)) => {
-            let mut err = String::with_capacity(64);
-            write_ui_frost_scratch_err_into(&mut err, scratch_need, cap);
-            return Err(err);
-        }
-    };
+    let scratch_plan =
+        match plan_frost_scratch(dst_y, vh, bound_y0, bound_y1, vw, radius, ui.scratch_bytes) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(()),
+            Err((scratch_need, cap)) => {
+                let mut err = String::with_capacity(64);
+                write_ui_frost_scratch_err_into(&mut err, scratch_need, cap);
+                return Err(err);
+            }
+        };
     let hy0 = scratch_plan.hy0;
     let hh = scratch_plan.hh;
 
@@ -836,8 +843,11 @@ pub fn gop_scratch_phys_region() -> Option<(u64, u64, u64)> {
         return None;
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
-    (ui.scratch_va != 0 && ui.scratch_bytes > 0)
-        .then_some((ui.scratch_phys, ui.scratch_va, ui.scratch_bytes))
+    (ui.scratch_va != 0 && ui.scratch_bytes > 0).then_some((
+        ui.scratch_phys,
+        ui.scratch_va,
+        ui.scratch_bytes,
+    ))
 }
 
 /// Returns `(phys_off, gpu_va, size_bytes)` for the persistent UI surface & swapchain pool
@@ -848,8 +858,11 @@ pub fn ui_pool_phys_region() -> Option<(u64, u64, u64)> {
         return None;
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
-    (ui.ui_pool_va != 0 && ui.ui_pool_bytes > 0)
-        .then_some((ui.ui_pool_phys, ui.ui_pool_va, ui.ui_pool_bytes))
+    (ui.ui_pool_va != 0 && ui.ui_pool_bytes > 0).then_some((
+        ui.ui_pool_phys,
+        ui.ui_pool_va,
+        ui.ui_pool_bytes,
+    ))
 }
 
 /// Returns the active non-overlapping [`VramLayout`] computed at GPU attach.
@@ -885,6 +898,10 @@ fn sync_gop_to_shadow(st: &mut ComputeState, ui: &UiGpuState) -> Result<(), Stri
 /// Runs the two-pass separable `sm_75` compute backdrop glass blur + tint + 1 px rim highlight
 /// over rectangle `(x, y, w, h)` directly in GOP VRAM using the free `GOP_VRAM_RESERVE` scratch.
 /// Returns GPU wall time in microseconds, or skips cleanly when GPU DMA is busy with LLM work.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel HTTP endpoint helper called from net.rs"
+)]
 pub fn apply_glass_blur_rect(
     x: u32,
     y: u32,
@@ -896,7 +913,9 @@ pub fn apply_glass_blur_rect(
     sync_shadow: bool,
 ) -> Result<u64, String> {
     if !is_ready() {
-        return Err(String::from("RTX 2070 UI engine not attached (init GPU first)"));
+        return Err(String::from(
+            "RTX 2070 UI engine not attached (init GPU first)",
+        ));
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
         .ok_or_else(|| String::from("UI GPU state missing"))?;
@@ -977,7 +996,9 @@ pub fn apply_glass_blur_rect(
 /// If `sync_shadow` is true, downloads the rendered frame into `fb::shadow` for `/screen.bmp`.
 pub fn render_aurora_frame(frame_idx: u32, sync_shadow: bool) -> Result<u64, String> {
     if !is_ready() {
-        return Err(String::from("RTX 2070 UI engine not attached (init GPU first)"));
+        return Err(String::from(
+            "RTX 2070 UI engine not attached (init GPU first)",
+        ));
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
         .ok_or_else(|| String::from("UI GPU state missing"))?;
@@ -1009,9 +1030,7 @@ pub fn run_ui_bench() -> Result<String, String> {
     let (mut aurora_us, mut aurora_fps, mut aurora_gbs_x10) = (0u64, 0u64, 0u64);
     let gpu_attached = is_ready();
 
-    if gpu_attached
-        && let Some(ui) = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
-    {
+    if gpu_attached && let Some(ui) = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() } {
         let src_pitch = ui.width * 4;
         let dst_pitch = ui.stride_px * 4;
         let line_bytes = ui.width * 4;
@@ -1020,7 +1039,14 @@ pub fn run_ui_bench() -> Result<String, String> {
         nvgpu::flush_dma_pub(info.shadow_ptr, info.shadow_len_px * 4);
         nvgpu_exec::with_compute(|st| {
             // Warmup + 6 iterations of TURING_DMA_COPY_A present (shadow -> GOP VRAM).
-            st.dma_copy_2d_sync(ui.gop_va, dst_pitch, ui.shadow_va, src_pitch, line_bytes, line_count)?;
+            st.dma_copy_2d_sync(
+                ui.gop_va,
+                dst_pitch,
+                ui.shadow_va,
+                src_pitch,
+                line_bytes,
+                line_count,
+            )?;
             let iters_d = 6u64;
             let td = cpu::now_nanos();
             for _ in 0..iters_d {
@@ -1054,7 +1080,14 @@ pub fn run_ui_bench() -> Result<String, String> {
             aurora_gbs_x10 = gpu_rates.aurora_gbs_x10;
 
             // Restore exact original desktop frame from shadow to GOP VRAM!
-            st.dma_copy_2d_sync(ui.gop_va, dst_pitch, ui.shadow_va, src_pitch, line_bytes, line_count)?;
+            st.dma_copy_2d_sync(
+                ui.gop_va,
+                dst_pitch,
+                ui.shadow_va,
+                src_pitch,
+                line_bytes,
+                line_count,
+            )?;
             st.fb_flush();
             Ok(())
         })?;

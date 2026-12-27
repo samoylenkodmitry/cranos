@@ -22,18 +22,24 @@ use crate::nvgpu::{
 use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 use crate::sync::SpinMutex;
+use cranos_runtime::gpu_vas::{
+    GpuClientId, GpuMapFlags, GpuMapRequest, GpuMemAperture, GpuPageSize, GpuPhysSpan, GpuVasId,
+    GpuVasManager, TURING_MMU_INVALIDATE_ALL_PDB_CMD, TuringPte, encode_instance_block_pdb,
+    encode_tlb_invalidate_pdb,
+};
 use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
     NvexecBenchSummary, NvexecDebugVaSummary, NvexecInitNote, NvexecProbe3dJson, NvexecTimeoutDiag,
-    NvexecVramLayoutErrArgs, write_nvexec_bench_summary_into, write_nvexec_compute_timeout_err_into,
-    write_nvexec_debug_va_summary_into, write_nvexec_dma_mismatch_err_into,
-    write_nvexec_f32_mismatch_err_into, write_nvexec_fence_busy_err_into,
-    write_nvexec_fixed_range_err_into, write_nvexec_gsp_events_err_into,
-    write_nvexec_init_note_into, write_nvexec_packet_exceeds_err_into,
-    write_nvexec_prefixed_display_err_into, write_nvexec_probe_3d_json_into,
-    write_nvexec_promote_fail_err_into, write_nvexec_promote_missing_err_into,
-    write_nvexec_sysmem_alloc_err_into, write_nvexec_timeout_diag_into,
-    write_nvexec_turing_3d_dual_err_into, write_nvexec_turing_3d_retry_err_into,
-    write_nvexec_vram_exhausted_err_into, write_nvexec_vram_layout_err_into,
+    NvexecVramLayoutErrArgs, write_nvexec_bench_summary_into,
+    write_nvexec_compute_timeout_err_into, write_nvexec_debug_va_summary_into,
+    write_nvexec_dma_mismatch_err_into, write_nvexec_f32_mismatch_err_into,
+    write_nvexec_fence_busy_err_into, write_nvexec_fixed_range_err_into,
+    write_nvexec_gsp_events_err_into, write_nvexec_init_note_into,
+    write_nvexec_packet_exceeds_err_into, write_nvexec_prefixed_display_err_into,
+    write_nvexec_probe_3d_json_into, write_nvexec_promote_fail_err_into,
+    write_nvexec_promote_missing_err_into, write_nvexec_sysmem_alloc_err_into,
+    write_nvexec_timeout_diag_into, write_nvexec_turing_3d_dual_err_into,
+    write_nvexec_turing_3d_retry_err_into, write_nvexec_vram_exhausted_err_into,
+    write_nvexec_vram_layout_err_into,
 };
 use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
     NvexecMmuFaultBufView, nvexec_dma_bench_word, nvexec_vec_add_operands,
@@ -41,11 +47,6 @@ use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
 };
 use cranos_runtime::nvgpu_host_hotpath::{
     PteDiagKind, push_fifo_engine_entry_into, write_pte_diag_into,
-};
-use cranos_runtime::gpu_vas::{
-    GpuClientId, GpuMapFlags, GpuMapRequest, GpuMemAperture, GpuPageSize, GpuPhysSpan, GpuVasId,
-    GpuVasManager, TURING_MMU_INVALIDATE_ALL_PDB_CMD, TuringPte, encode_instance_block_pdb,
-    encode_tlb_invalidate_pdb,
 };
 use cranos_runtime::vram_layout::{
     C5B5_MAX_COPY_CHUNK, DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest,
@@ -61,8 +62,18 @@ fn compute_live_vram_layout() -> Result<VramLayout, String> {
                     .checked_sub(bar1_base)
                     .filter(|&o| (o & 0xFFF) == 0)
                     .unwrap_or(0);
-                let w = if info.width > 0 { info.width } else { info.stride };
-                (off, (info.stride as u64) * 4, info.height as u64, w, info.height)
+                let w = if info.width > 0 {
+                    info.width
+                } else {
+                    info.stride
+                };
+                (
+                    off,
+                    (info.stride as u64) * 4,
+                    info.height as u64,
+                    w,
+                    info.height,
+                )
             }
             _ => (0, 1920 * 4, 1080, 1920, 1080),
         };
@@ -88,7 +99,11 @@ fn compute_live_vram_layout() -> Result<VramLayout, String> {
         let mut msg = String::with_capacity(96);
         write_nvexec_vram_layout_err_into(
             &e,
-            NvexecVramLayoutErrArgs { fb_off, pitch_bytes, scanout_rows },
+            NvexecVramLayoutErrArgs {
+                fb_off,
+                pitch_bytes,
+                scanout_rows,
+            },
             &mut msg,
         );
         msg
@@ -194,10 +209,33 @@ fn rd32_le(buf: &[u8], off: usize) -> u32 {
 
 #[inline]
 fn wr_mem_desc(buf: &mut [u8], off: usize, base: u64, size: u64, addr_space: u32, cache: u32) {
-    wr64_le(buf, off + 0, base);
+    wr64_le(buf, off, base);
     wr64_le(buf, off + 8, size);
     wr32_le(buf, off + 16, addr_space);
     wr32_le(buf, off + 20, cache);
+}
+
+#[derive(Clone, Copy)]
+struct PteFlags {
+    sysmem: bool,
+    uncached: bool,
+    priv_bit: bool,
+    ro_bit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BlCopyGeom {
+    bl_row_stride_bytes: u32,
+    pitch_bytes: u32,
+    line_bytes: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PromoteChan {
+    client: u32,
+    subdev: u32,
+    ch_obj: u32,
 }
 
 #[inline]
@@ -277,7 +315,9 @@ impl GpuMmu {
         let a = align.max(0x1000);
         let s = align_up(size.max(1), 0x1000);
         let pa = align_up(self.vram_cur, a);
-        let end = pa.checked_add(s).ok_or_else(|| String::from("VRAM overflow"))?;
+        let end = pa
+            .checked_add(s)
+            .ok_or_else(|| String::from("VRAM overflow"))?;
         if end > self.layout.vram_alloc_limit {
             let mut msg = String::with_capacity(64);
             write_nvexec_vram_exhausted_err_into(
@@ -473,10 +513,7 @@ impl GpuMmu {
         va_start: u64,
         pa_start: u64,
         size: u64,
-        sysmem: bool,
-        uncached: bool,
-        priv_bit: bool,
-        ro_bit: bool,
+        flags: PteFlags,
         kind: u8,
     ) -> Result<(), String> {
         let len = align_up(size.max(1), 0x1000);
@@ -490,7 +527,14 @@ impl GpuMmu {
                 let l3_pa = self.ensure_pd0(va)?;
                 let i3_start = ((va >> 21) & 0xFF) as usize;
                 let max_run = (256 - i3_start).min((rem / HUGE_2M) as usize);
-                let base_pte = Self::make_pte_kind(pa, sysmem, uncached, priv_bit, ro_bit, kind);
+                let base_pte = Self::make_pte_kind(
+                    pa,
+                    flags.sysmem,
+                    flags.uncached,
+                    flags.priv_bit,
+                    flags.ro_bit,
+                    kind,
+                );
                 let batch_len =
                     encode_turing_pte_run(&mut self.pte_batch, base_pte, max_run, HUGE_2M, 16)
                         .ok_or_else(|| String::from("2 MiB Turing PTE batch overflow"))?;
@@ -504,7 +548,14 @@ impl GpuMmu {
                 let spt_pa = self.ensure_spt(va)?;
                 let i4_start = ((va >> 12) & 0x1FF) as usize;
                 let max_run = (512 - i4_start).min((rem / 0x1000) as usize).max(1);
-                let base_pte = Self::make_pte_kind(pa, sysmem, uncached, priv_bit, ro_bit, kind);
+                let base_pte = Self::make_pte_kind(
+                    pa,
+                    flags.sysmem,
+                    flags.uncached,
+                    flags.priv_bit,
+                    flags.ro_bit,
+                    kind,
+                );
                 let batch_len =
                     encode_turing_pte_run(&mut self.pte_batch, base_pte, max_run, 0x1000, 8)
                         .ok_or_else(|| String::from("4 KiB Turing PTE batch overflow"))?;
@@ -524,12 +575,9 @@ impl GpuMmu {
         va_start: u64,
         pa_start: u64,
         size: u64,
-        sysmem: bool,
-        uncached: bool,
-        priv_bit: bool,
-        ro_bit: bool,
+        flags: PteFlags,
     ) -> Result<(), String> {
-        self.map_range_kind(va_start, pa_start, size, sysmem, uncached, priv_bit, ro_bit, 0)
+        self.map_range_kind(va_start, pa_start, size, flags, 0)
     }
 
     fn valloc_vram_flags(
@@ -552,7 +600,17 @@ impl GpuMmu {
             self.alloc_vram(size, a)?
         };
         let va = self.alloc_va(size, a);
-        self.map_range(va, pa, size, false, uncached, priv_bit, ro_bit)?;
+        self.map_range(
+            va,
+            pa,
+            size,
+            PteFlags {
+                sysmem: false,
+                uncached,
+                priv_bit,
+                ro_bit,
+            },
+        )?;
         Ok((va, pa))
     }
 
@@ -575,7 +633,17 @@ impl GpuMmu {
             msg
         })?;
         let va = self.alloc_va(sz, a);
-        self.map_range(va, pa, sz, true, true, false, false)?;
+        self.map_range(
+            va,
+            pa,
+            sz,
+            PteFlags {
+                sysmem: true,
+                uncached: true,
+                priv_bit: false,
+                ro_bit: false,
+            },
+        )?;
         Ok((va, pa))
     }
 
@@ -657,7 +725,11 @@ impl QmdV203 {
     ) -> Self {
         let mut q = Self::zeroed();
         let shmem_aligned = align_up(0x400 + (kern.shmem as u64), 256);
-        let smem_cfg: u64 = if shmem_aligned <= 32 * 1024 { 0x09 } else { 0x11 }; // Turing 32K / 64K
+        let smem_cfg: u64 = if shmem_aligned <= 32 * 1024 {
+            0x09
+        } else {
+            0x11
+        }; // Turing 32K / 64K
         let cbuf0_sz_shifted4 = align_up((kern.cbuf0_size as u64).max(0x180), 256) >> 4;
         let prefetch_sz = (align_up(kern.code.len() as u64, 256) >> 8).min(0x1FF);
 
@@ -803,7 +875,14 @@ impl GpChannel {
         self.wait_sem_at(bar0, self.sem_sys_pa, target, timeout_ms, label)
     }
 
-    fn wait_sem_at(&self, bar0: u64, addr: u64, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
+    fn wait_sem_at(
+        &self,
+        bar0: u64,
+        addr: u64,
+        target: u32,
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<(), String> {
         let start = cpu::now_nanos();
         let limit = timeout_ms * 1_000_000;
         let ptr = addr as *const u32;
@@ -907,12 +986,24 @@ fn dump_mmu_fault_buffers(bar0: u64) -> String {
         let aper = (lo >> 1) & 3;
         let entries = sz & 0xF_FFFF;
         let p_idx = put & 0xF_FFFF;
-        let idx = (if p_idx > 0 { p_idx - 1 } else { entries.saturating_sub(1) }) as u64;
-        let raw = if entries > 0 && addr != 0 && aper == 0 && addr.saturating_add(entries as u64 * 32) <= 0x2_0000_0000 {
+        let idx = (if p_idx > 0 {
+            p_idx - 1
+        } else {
+            entries.saturating_sub(1)
+        }) as u64;
+        let raw = if entries > 0
+            && addr != 0
+            && aper == 0
+            && addr.saturating_add(entries as u64 * 32) <= 0x2_0000_0000
+        {
             let mut b = [0u8; 32];
             pramin_read(bar0, addr + idx * 32, &mut b);
             Some(b)
-        } else if entries > 0 && addr != 0 && aper >= 2 && addr.saturating_add(entries as u64 * 32) <= 0x10_0000_0000 {
+        } else if entries > 0
+            && addr != 0
+            && aper >= 2
+            && addr.saturating_add(entries as u64 * 32) <= 0x10_0000_0000
+        {
             let mut b = [0u8; 32];
             let p = (addr + idx * 32) as *const u8;
             for (k, dst) in b.iter_mut().enumerate() {
@@ -1028,7 +1119,9 @@ pub fn vas_status_json() -> String {
     with_vas_manager(|mgr| mgr.status_json(is_compute_ready(), is_shared_compute_ready()))
 }
 
-pub fn with_compute<R>(f: impl FnOnce(&mut ComputeState) -> Result<R, String>) -> Result<R, String> {
+pub fn with_compute<R>(
+    f: impl FnOnce(&mut ComputeState) -> Result<R, String>,
+) -> Result<R, String> {
     let st = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() }
         .ok_or_else(|| String::from("GPU compute engine not initialized (POST /gpu/init first)"))?;
     f(st)
@@ -1038,7 +1131,11 @@ pub fn with_compute<R>(f: impl FnOnce(&mut ComputeState) -> Result<R, String>) -
 /// UI/3D/Vulkan/PRAMIN consumers MUST gate on this so they never touch bare-metal registers
 /// while `gpu_service` owns the card.
 pub fn is_compute_ready() -> bool {
-    unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref().is_some_and(ComputeState::is_native) }
+    unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(ComputeState::is_native)
+    }
 }
 
 /// Sets or clears dynamic P0 compute boost on the native GSP driver (`#415` point 128).
@@ -1077,7 +1174,10 @@ pub fn is_shared_compute_ready() -> bool {
 
 pub(crate) fn shared_bar0() -> Option<u64> {
     match unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref() } {
-        Some(ComputeState { backend: ComputeBackend::Shared(card), .. }) if !card.is_lost() => Some(card.bar0()),
+        Some(ComputeState {
+            backend: ComputeBackend::Shared(card),
+            ..
+        }) if !card.is_lost() => Some(card.bar0()),
         _ => None,
     }
 }
@@ -1194,8 +1294,10 @@ pub fn begin_teardown_shared() -> Option<SharedCardLeaveJob> {
             .is_some_and(ComputeState::is_shared_card)
     };
     if is_shared
-        && let Some(ComputeState { backend: ComputeBackend::Shared(shared), .. }) =
-            unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
+        && let Some(ComputeState {
+            backend: ComputeBackend::Shared(shared),
+            ..
+        }) = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
     {
         return Some(shared.into_leave_job());
     }
@@ -1214,8 +1316,10 @@ pub fn teardown_shared() {
             .is_some_and(ComputeState::is_shared_card)
     };
     if is_shared
-        && let Some(ComputeState { backend: ComputeBackend::Shared(shared), .. }) =
-            unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
+        && let Some(ComputeState {
+            backend: ComputeBackend::Shared(shared),
+            ..
+        }) = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
     {
         shared.teardown();
     }
@@ -1277,7 +1381,11 @@ impl ComputeState {
         }
     }
 
-    pub fn alloc_vram_zeroed_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
+    pub fn alloc_vram_zeroed_mapped(
+        &mut self,
+        size: u64,
+        align: u64,
+    ) -> Result<(u64, u64), String> {
         match &mut self.backend {
             ComputeBackend::Native(n) => n.mmu.valloc_vram(size, align, true, false),
             ComputeBackend::Shared(s) => s.alloc_vram_zeroed_mapped(size),
@@ -1426,7 +1534,13 @@ impl ComputeState {
     }
 
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    fn alloc_vram_kind_inner(&mut self, size: u64, align: u64, kind: u8, zero: bool) -> Result<(u64, u64), String> {
+    fn alloc_vram_kind_inner(
+        &mut self,
+        size: u64,
+        align: u64,
+        kind: u8,
+        zero: bool,
+    ) -> Result<(u64, u64), String> {
         let n = self.native_mut()?;
         let a = align.max(0x1000);
         let sz = align_up(size.max(1), 0x1000);
@@ -1436,19 +1550,40 @@ impl ComputeState {
             n.mmu.alloc_vram(sz, a)?
         };
         let va = n.mmu.alloc_va(sz, a);
-        n.mmu.map_range_kind(va, pa, sz, false, false, false, false, kind)?;
+        n.mmu.map_range_kind(
+            va,
+            pa,
+            sz,
+            PteFlags {
+                sysmem: false,
+                uncached: false,
+                priv_bit: false,
+                ro_bit: false,
+            },
+            kind,
+        )?;
         Ok((va, pa))
     }
 
     /// Allocates zeroed VRAM mapped with an explicit Turing `NV_MMU_VER2_PTE_KIND` (`0x06` for `ZF32`).
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    pub fn alloc_vram_kind_mapped(&mut self, size: u64, align: u64, kind: u8) -> Result<(u64, u64), String> {
+    pub fn alloc_vram_kind_mapped(
+        &mut self,
+        size: u64,
+        align: u64,
+        kind: u8,
+    ) -> Result<(u64, u64), String> {
         self.alloc_vram_kind_inner(size, align, kind, true)
     }
 
     /// Allocates unzeroed VRAM mapped with an explicit Turing `NV_MMU_VER2_PTE_KIND`.
     #[allow(dead_code)]
-    pub fn alloc_vram_kind_unzeroed_mapped(&mut self, size: u64, align: u64, kind: u8) -> Result<(u64, u64), String> {
+    pub fn alloc_vram_kind_unzeroed_mapped(
+        &mut self,
+        size: u64,
+        align: u64,
+        kind: u8,
+    ) -> Result<(u64, u64), String> {
         self.alloc_vram_kind_inner(size, align, kind, false)
     }
 
@@ -1470,7 +1605,18 @@ impl ComputeState {
             return Err(msg);
         }
         let va = n.mmu.alloc_va(sz, 0x1000);
-        n.mmu.map_range_kind(va, phys, sz, false, false, false, false, kind)?;
+        n.mmu.map_range_kind(
+            va,
+            phys,
+            sz,
+            PteFlags {
+                sysmem: false,
+                uncached: false,
+                priv_bit: false,
+                ro_bit: false,
+            },
+            kind,
+        )?;
         Ok(va)
     }
 
@@ -1496,7 +1642,17 @@ impl ComputeState {
             0x1000
         };
         let va = n.mmu.alloc_va(sz, align);
-        n.mmu.map_range(va, phys, sz, false, uncached, false, false)?;
+        n.mmu.map_range(
+            va,
+            phys,
+            sz,
+            PteFlags {
+                sysmem: false,
+                uncached,
+                priv_bit: false,
+                ro_bit: false,
+            },
+        )?;
         Ok(va)
     }
 
@@ -1511,7 +1667,17 @@ impl ComputeState {
         };
         let sz = align_up(size.max(1), 0x1000);
         let va = n.mmu.alloc_va(sz, align);
-        n.mmu.map_range(va, phys, sz, true, true, false, true)?;
+        n.mmu.map_range(
+            va,
+            phys,
+            sz,
+            PteFlags {
+                sysmem: true,
+                uncached: true,
+                priv_bit: false,
+                ro_bit: true,
+            },
+        )?;
         Ok(va)
     }
 
@@ -1537,7 +1703,17 @@ impl ComputeState {
         };
         let sz = align_up(cap.max(1), 0x1000);
         let va = n.mmu.alloc_va(sz, align);
-        n.mmu.map_range(va, phys, sz, true, true, false, true)?;
+        n.mmu.map_range(
+            va,
+            phys,
+            sz,
+            PteFlags {
+                sysmem: true,
+                uncached: true,
+                priv_bit: false,
+                ro_bit: true,
+            },
+        )?;
         n.mmu.flush_tlb();
         n.arena_ro_map = Some((phys, cap, va));
         Ok(va)
@@ -1617,7 +1793,9 @@ impl ComputeState {
     /// A returning model must never rewind over allocations made by the desktop.
     pub fn model_arena_empty(&self) -> bool {
         match &self.backend {
-            ComputeBackend::Native(n) => n.mmu.model_vram_mark != 0 && n.mmu.vram_cur == n.mmu.model_vram_mark,
+            ComputeBackend::Native(n) => {
+                n.mmu.model_vram_mark != 0 && n.mmu.vram_cur == n.mmu.model_vram_mark
+            }
             ComputeBackend::Shared(s) => s.model_arena_empty(),
         }
     }
@@ -1682,7 +1860,11 @@ impl ComputeState {
     pub fn vram_total_mib(&self) -> u64 {
         match &self.backend {
             ComputeBackend::Native(n) => {
-                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+                n.mmu
+                    .layout
+                    .vram_alloc_limit
+                    .saturating_sub(n.mmu.layout.vram_alloc_base)
+                    >> 20
             }
             ComputeBackend::Shared(s) => s.vram_total_mib(),
         }
@@ -1691,7 +1873,11 @@ impl ComputeState {
     pub fn vram_budget_mib(&self) -> u64 {
         match &self.backend {
             ComputeBackend::Native(n) => {
-                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+                n.mmu
+                    .layout
+                    .vram_alloc_limit
+                    .saturating_sub(n.mmu.layout.vram_alloc_base)
+                    >> 20
             }
             ComputeBackend::Shared(s) => s.vram_budget_mib(),
         }
@@ -1832,15 +2018,23 @@ impl ComputeState {
         match &mut self.backend {
             ComputeBackend::Native(n) => {
                 if let Some((target, _)) = n.model_fence.pending() {
-                    n.compute_ch.wait_sem_at(n.bar0, n.model_fence.cpu_pa, target, timeout_ms, "native_model_drain")?;
+                    n.compute_ch.wait_sem_at(
+                        n.bar0,
+                        n.model_fence.cpu_pa,
+                        target,
+                        timeout_ms,
+                        "native_model_drain",
+                    )?;
                 }
                 let c_seq = n.compute_ch.sem_seq;
                 if c_seq != 0 {
-                    n.compute_ch.wait_sem(n.bar0, c_seq, timeout_ms, "native_compute_drain")?;
+                    n.compute_ch
+                        .wait_sem(n.bar0, c_seq, timeout_ms, "native_compute_drain")?;
                 }
                 let d_seq = n.copy_ch.sem_seq;
                 if d_seq != 0 {
-                    n.copy_ch.wait_sem(n.bar0, d_seq, timeout_ms, "native_copy_drain")?;
+                    n.copy_ch
+                        .wait_sem(n.bar0, d_seq, timeout_ms, "native_copy_drain")?;
                 }
                 Ok(())
             }
@@ -1858,15 +2052,23 @@ impl ComputeState {
 
     /// Convert a packed little-endian BGRX surface using the C5B5 copy engine.
     /// Both addresses belong to the driver. No guest memory is mapped for DMA.
-    pub fn import_xrgb(&mut self, pixels: &mut [u8], width: u32, height: u32, verify: bool) -> Result<bool, String> {
+    pub fn import_xrgb(
+        &mut self,
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        verify: bool,
+    ) -> Result<bool, String> {
         if !self.is_copy_idle() {
             return Ok(false);
         }
         let n = self.native_mut()?;
         let half = n.stage_bytes / 2;
         if n.remap_failed
-            || !(1..=1920).contains(&width) || !(1..=1080).contains(&height)
-            || pixels.len() != width as usize * height as usize * 4 || pixels.len() > half
+            || !(1..=1920).contains(&width)
+            || !(1..=1080).contains(&height)
+            || pixels.len() != width as usize * height as usize * 4
+            || pixels.len() > half
         {
             return Ok(false);
         }
@@ -1876,7 +2078,11 @@ impl ComputeState {
         // The staging area is shared with the model uploader. Never publish
         // bytes left by another use if a transfer completes short.
         unsafe {
-            core::ptr::copy_nonoverlapping(pixels.as_ptr(), n.stage_sys_pa as *mut u8, pixels.len());
+            core::ptr::copy_nonoverlapping(
+                pixels.as_ptr(),
+                n.stage_sys_pa as *mut u8,
+                pixels.len(),
+            );
             core::ptr::write_bytes(out, 0, pixels.len());
         }
         flush_dma_pub(n.stage_sys_pa, pixels.len());
@@ -1891,14 +2097,24 @@ impl ComputeState {
         let sem = n.copy_ch.sem_va;
         let pb = [
             nvm_hdr(4, NVC5B5_SET_REMAP_CONST_A, 3),
-            u32::MAX, 0, components,
+            u32::MAX,
+            0,
+            components,
             nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
-            (src >> 32) as u32, src as u32, (dst >> 32) as u32, dst as u32,
-            pitch, pitch, width, height,
+            (src >> 32) as u32,
+            src as u32,
+            (dst >> 32) as u32,
+            dst as u32,
+            pitch,
+            pitch,
+            width,
+            height,
             nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
             2 | (1 << 2) | (1 << 7) | (1 << 8) | NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE | (1 << 10),
             nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
-            (sem >> 32) as u32, sem as u32, target,
+            (sem >> 32) as u32,
+            sem as u32,
+            target,
             nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
             (1 << 2) | (1 << 3),
         ];
@@ -1978,11 +2194,11 @@ impl ComputeState {
             pramin_read(n.bar0, pa, &mut b);
             u64::from_le_bytes(b)
         };
-        let i0 = ((va >> 47) & 0x3) as u64;
-        let i1 = ((va >> 38) & 0x1FF) as u64;
-        let i2 = ((va >> 29) & 0x1FF) as u64;
-        let i3 = ((va >> 21) & 0xFF) as u64;
-        let i4 = ((va >> 12) & 0x1FF) as u64;
+        let i0 = (va >> 47) & 0x3;
+        let i1 = (va >> 38) & 0x1FF;
+        let i2 = (va >> 29) & 0x1FF;
+        let i3 = (va >> 21) & 0xFF;
+        let i4 = (va >> 12) & 0x1FF;
         let p0 = rd64(n.mmu.root.vram_paddr + i0 * 8);
         if ((p0 >> 1) & 3) != 1 {
             write_pte_diag_into(&mut out, va, PteDiagKind::MissingL0(p0));
@@ -2018,12 +2234,15 @@ impl ComputeState {
         &mut self,
         dst_va: u64,
         src_va: u64,
-        bl_row_stride_bytes: u32,
-        pitch_bytes: u32,
-        line_bytes: u32,
-        height: u32,
+        geom: BlCopyGeom,
         to_bl: bool,
     ) -> Result<(), String> {
+        let BlCopyGeom {
+            bl_row_stride_bytes,
+            pitch_bytes,
+            line_bytes,
+            height,
+        } = geom;
         const SET_DST_BLOCK_SIZE: u32 = 0x070C;
         const SET_DST_ORIGIN: u32 = 0x0720;
         const SET_SRC_BLOCK_SIZE: u32 = 0x0728;
@@ -2036,9 +2255,21 @@ impl ComputeState {
         let target = n.copy_ch.sem_seq;
         let sem_va = n.copy_ch.sem_va;
         let (blk_mthd, pitch_in, pitch_out, layout_bit, tag) = if to_bl {
-            (SET_DST_BLOCK_SIZE, pitch_bytes, bl_row_stride_bytes, 1 << 7, "dma_copy_pitch_to_bl")
+            (
+                SET_DST_BLOCK_SIZE,
+                pitch_bytes,
+                bl_row_stride_bytes,
+                1 << 7,
+                "dma_copy_pitch_to_bl",
+            )
         } else {
-            (SET_SRC_BLOCK_SIZE, bl_row_stride_bytes, pitch_bytes, 1 << 8, "dma_copy_bl_to_pitch")
+            (
+                SET_SRC_BLOCK_SIZE,
+                bl_row_stride_bytes,
+                pitch_bytes,
+                1 << 8,
+                "dma_copy_bl_to_pitch",
+            )
         };
         let mut pb = [0u32; 28];
         let mut pb_len = 0usize;
@@ -2094,7 +2325,17 @@ impl ComputeState {
         line_bytes: u32,
         height: u32,
     ) -> Result<(), String> {
-        self.dma_copy_bl_pitch_sync(dst_va, src_va, src_row_stride_bytes, dst_pitch_bytes, line_bytes, height, false)
+        self.dma_copy_bl_pitch_sync(
+            dst_va,
+            src_va,
+            BlCopyGeom {
+                bl_row_stride_bytes: src_row_stride_bytes,
+                pitch_bytes: dst_pitch_bytes,
+                line_bytes,
+                height,
+            },
+            false,
+        )
     }
 
     /// Tiles a pitch-linear 2D VRAM buffer into a Turing `1x1x1` GOB block-linear VRAM surface
@@ -2109,7 +2350,17 @@ impl ComputeState {
         line_bytes: u32,
         height: u32,
     ) -> Result<(), String> {
-        self.dma_copy_bl_pitch_sync(dst_va, src_va, dst_row_stride_bytes, src_pitch_bytes, line_bytes, height, true)
+        self.dma_copy_bl_pitch_sync(
+            dst_va,
+            src_va,
+            BlCopyGeom {
+                bl_row_stride_bytes: dst_row_stride_bytes,
+                pitch_bytes: src_pitch_bytes,
+                line_bytes,
+                height,
+            },
+            true,
+        )
     }
 
     /// Non-blocking poll of an async copy-engine semaphore target.
@@ -2126,7 +2377,12 @@ impl ComputeState {
     }
 
     /// Blocks until the given async copy-engine semaphore target has completed.
-    pub fn wait_copy_sem(&mut self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
+    pub fn wait_copy_sem(
+        &mut self,
+        target: u32,
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<(), String> {
         match &mut self.backend {
             ComputeBackend::Native(n) => n.copy_ch.wait_sem(n.bar0, target, timeout_ms, label),
             ComputeBackend::Shared(s) => s.wait_copy_sem(target, timeout_ms, label),
@@ -2214,11 +2470,7 @@ impl ComputeState {
 
         unsafe {
             core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), n.scratch_qmd_pa as *mut u8, 256);
-            core::ptr::copy_nonoverlapping(
-                cbuf.as_ptr(),
-                (n.scratch_qmd_pa + 256) as *mut u8,
-                512,
-            );
+            core::ptr::copy_nonoverlapping(cbuf.as_ptr(), (n.scratch_qmd_pa + 256) as *mut u8, 512);
         }
         flush_dma_pub(n.scratch_qmd_pa, 768);
 
@@ -2311,7 +2563,12 @@ impl ComputeState {
         }
     }
 
-    pub fn poll_model_sem(&mut self, target: u32, deadline: u64, label: &str) -> Result<bool, String> {
+    pub fn poll_model_sem(
+        &mut self,
+        target: u32,
+        deadline: u64,
+        label: &str,
+    ) -> Result<bool, String> {
         match &mut self.backend {
             ComputeBackend::Native(n) => {
                 if n.model_fence.complete(target, |pa| {
@@ -2357,7 +2614,9 @@ impl ComputeState {
                 self.submit_qmd_chain_async(first_qmd_va)?;
                 self.wait_compute_sem(target, timeout_ms, label)
             }
-            ComputeBackend::Shared(s) => s.submit_qmd_chain_sync(first_qmd_va, target, timeout_ms, label),
+            ComputeBackend::Shared(s) => {
+                s.submit_qmd_chain_sync(first_qmd_va, target, timeout_ms, label)
+            }
         }
     }
 
@@ -2394,7 +2653,8 @@ impl ComputeState {
             let mut boost_p = [0u8; 8];
             wr32_le(&mut boost_p, 0, PERF_BOOST_FLAGS_MAX);
             wr32_le(&mut boost_p, 4, PERF_BOOST_DURATION_SECS);
-            if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
+            if let Err(e) =
+                nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
             {
                 kprintln!("[nvgpu] warn: PERF_BOOST set failed: {}", e);
                 return;
@@ -2405,7 +2665,8 @@ impl ComputeState {
             let mut boost_p = [0u8; 8];
             wr32_le(&mut boost_p, 0, PERF_BOOST_FLAGS_CLEAR);
             wr32_le(&mut boost_p, 4, 0);
-            if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
+            if let Err(e) =
+                nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
             {
                 kprintln!("[nvgpu] warn: PERF_BOOST clear failed: {}", e);
             }
@@ -2419,8 +2680,7 @@ impl ComputeState {
             return 0xFFFF_FFFF;
         };
         let req = [0u8; 4];
-        match nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_GET_CURRENT_PSTATE, &req)
-        {
+        match nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_GET_CURRENT_PSTATE, &req) {
             Ok(r) if r.len() >= 4 => rd32_le(&r, 0),
             _ => 0xFFFF_FFFF,
         }
@@ -2436,13 +2696,16 @@ fn gen_h(next: &mut u32) -> u32 {
 fn promote_ctx(
     label: &str,
     mmu: &mut GpuMmu,
-    client: u32,
-    subdev: u32,
-    ch_obj: u32,
+    chan: PromoteChan,
     golden: bool,
     descs: &[GrCtxDesc],
     golden_bufs: Option<&[(u16, u64, u64)]>,
 ) -> Result<Vec<(u16, u64, u64)>, String> {
+    let PromoteChan {
+        client,
+        subdev,
+        ch_obj,
+    } = chan;
     // Matches nouveau r535_gr_promote_ctx (upstream TU106 r570 flow):
     // - golden=true initializes all buffers; bufferId 10 (PRIV_ACCESS_MAP) has bNonmapped=1.
     // - golden=false allocates fresh MAIN(0) and PATCH(2), skips 11 (UNRESTRICTED_PRIV_ACCESS_MAP),
@@ -2482,7 +2745,7 @@ fn promote_ctx(
             (prev.1, prev.2)
         };
         let off = 48 + (count as usize) * 32;
-        wr64_le(&mut params, off + 0, if b_init { pa } else { 0 });
+        wr64_le(&mut params, off, if b_init { pa } else { 0 });
         wr64_le(&mut params, off + 8, if !b_nonmapped { va } else { 0 });
         wr64_le(&mut params, off + 16, if b_init { d.size } else { 0 });
         wr32_le(&mut params, off + 24, if b_init { 0x4 } else { 0 }); // physAttr = VID_MEM
@@ -2649,18 +2912,27 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let mut copy_p = [0u8; 184];
     wr64_le(&mut copy_p, 8, GPU_VA_RESERVED_SIZE);
     wr64_le(&mut copy_p, 16, GPU_VA_RESERVED_PDES);
-    wr64_le(&mut copy_p, 24, GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE - 1);
+    wr64_le(
+        &mut copy_p,
+        24,
+        GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE - 1,
+    );
     wr32_le(&mut copy_p, 32, 3); // numLevelsToCopy
     let lvl_sizes: [u64; 3] = [32, 0x1000, 0x1000]; // PDE3=4*8B, PDE2=4K, PDE1=4K
     let lvl_shifts: [u8; 3] = [47, 38, 29];
     for i in 0..3 {
         let lo = 40 + i * 24;
-        wr64_le(&mut copy_p, lo + 0, top3[i]);
+        wr64_le(&mut copy_p, lo, top3[i]);
         wr64_le(&mut copy_p, lo + 8, lvl_sizes[i]);
         wr32_le(&mut copy_p, lo + 16, 1); // aperture = VID_MEM
         copy_p[lo + 20] = lvl_shifts[i];
     }
-    nvgpu::rpc_rm_control(PRIV_ROOT, p_vas, CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &copy_p)?;
+    nvgpu::rpc_rm_control(
+        PRIV_ROOT,
+        p_vas,
+        CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
+        &copy_p,
+    )?;
 
     // Allocate golden GPFIFO channel (0xC46F).
     let (gg_va, gg_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
@@ -2684,7 +2956,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
 
     // Query GR context buffer sizes from GSP (matches nouveau r535_gr_get_ctxbuf_info).
     let ctx_req = [0u8; 1664];
-    let ctx_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_KGR_GET_CONTEXT_BUFFERS_INFO, &ctx_req)?;
+    let ctx_resp =
+        nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_KGR_GET_CONTEXT_BUFFERS_INFO, &ctx_req)?;
     let ctx_info = |idx: usize, add: u64, force_align: Option<u64>| -> u64 {
         let sz = rd32_le(&ctx_resp, idx * 8) as u64;
         let al = rd32_le(&ctx_resp, idx * 8 + 4) as u64;
@@ -2697,23 +2970,92 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let patch_sz = ctx_info(16, 0, None);
     let pam_sz = ctx_info(24, 0, None);
     let grctx_descs = [
-        GrCtxDesc { id: 0, size: gr_sz, global: false, init: true, ro: false }, // MAIN
-        GrCtxDesc { id: 2, size: patch_sz, global: false, init: true, ro: false }, // PATCH
-        GrCtxDesc { id: 3, size: ctx_info(17, 0, None), global: true, init: false, ro: false }, // BUNDLE_CB
-        GrCtxDesc { id: 4, size: ctx_info(18, 0, None), global: true, init: false, ro: false }, // PAGEPOOL
-        GrCtxDesc { id: 5, size: ctx_info(19, 0, Some(2 << 20)), global: true, init: false, ro: false }, // ATTRIBUTE_CB
-        GrCtxDesc { id: 6, size: ctx_info(20, 0, None), global: true, init: false, ro: false }, // RTV_CB_GLOBAL
-        GrCtxDesc { id: 9, size: ctx_info(23, 0, None), global: true, init: true, ro: false }, // FECS_EVENT
-        GrCtxDesc { id: 10, size: pam_sz, global: true, init: true, ro: true }, // PRIV_ACCESS_MAP
-        GrCtxDesc { id: 11, size: pam_sz, global: true, init: true, ro: true }, // UNRESTRICTED_PRIV_ACCESS_MAP
+        GrCtxDesc {
+            id: 0,
+            size: gr_sz,
+            global: false,
+            init: true,
+            ro: false,
+        }, // MAIN
+        GrCtxDesc {
+            id: 2,
+            size: patch_sz,
+            global: false,
+            init: true,
+            ro: false,
+        }, // PATCH
+        GrCtxDesc {
+            id: 3,
+            size: ctx_info(17, 0, None),
+            global: true,
+            init: false,
+            ro: false,
+        }, // BUNDLE_CB
+        GrCtxDesc {
+            id: 4,
+            size: ctx_info(18, 0, None),
+            global: true,
+            init: false,
+            ro: false,
+        }, // PAGEPOOL
+        GrCtxDesc {
+            id: 5,
+            size: ctx_info(19, 0, Some(2 << 20)),
+            global: true,
+            init: false,
+            ro: false,
+        }, // ATTRIBUTE_CB
+        GrCtxDesc {
+            id: 6,
+            size: ctx_info(20, 0, None),
+            global: true,
+            init: false,
+            ro: false,
+        }, // RTV_CB_GLOBAL
+        GrCtxDesc {
+            id: 9,
+            size: ctx_info(23, 0, None),
+            global: true,
+            init: true,
+            ro: false,
+        }, // FECS_EVENT
+        GrCtxDesc {
+            id: 10,
+            size: pam_sz,
+            global: true,
+            init: true,
+            ro: true,
+        }, // PRIV_ACCESS_MAP
+        GrCtxDesc {
+            id: 11,
+            size: pam_sz,
+            global: true,
+            init: true,
+            ro: true,
+        }, // UNRESTRICTED_PRIV_ACCESS_MAP
     ];
-    let golden_bufs = promote_ctx("golden", &mut mmu, PRIV_ROOT, p_sub, p_ch, true, &grctx_descs, None)?;
+    let golden_bufs = promote_ctx(
+        "golden",
+        &mut mmu,
+        PromoteChan {
+            client: PRIV_ROOT,
+            subdev: p_sub,
+            ch_obj: p_ch,
+        },
+        true,
+        &grctx_descs,
+        None,
+    )?;
 
     let p_comp = gen_h(&mut nh);
     nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_comp, TURING_COMPUTE_A, &[])?;
     let p_dma = gen_h(&mut nh);
     nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_dma, TURING_DMA_COPY_A, &[])?;
-    kprintln!("[nvgpu] golden GR context ready (gr_sz={}KiB patch={}KiB)", gr_sz >> 10, patch_sz >> 10);
+    kprintln!(
+        "[nvgpu] golden GR context ready (gr_sz={}KiB patch={}KiB)",
+        gr_sz >> 10,
+        patch_sz >> 10
+    );
 
     // --- 2. User client + P0 PERF_BOOST + standalone COMPUTE & COPY channels (nouveau r570 TU106) ---
     alloc_rm_client(USER_ROOT)?;
@@ -2728,12 +3070,16 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let u_sub = gen_h(&mut nh);
     nvgpu::rpc_rm_alloc(USER_ROOT, u_dev, u_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
 
-    let pstate_init = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
-        .ok()
-        .filter(|r| r.len() >= 4)
-        .map(|r| rd32_le(&r, 0))
-        .unwrap_or(0xFFFF_FFFF);
-    kprintln!("[nvgpu] initial idle pstate: {:#x} (dynamic P0 boost armed on compute)", pstate_init);
+    let pstate_init =
+        nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
+            .ok()
+            .filter(|r| r.len() >= 4)
+            .map(|r| rd32_le(&r, 0))
+            .unwrap_or(0xFFFF_FFFF);
+    kprintln!(
+        "[nvgpu] initial idle pstate: {:#x} (dynamic P0 boost armed on compute)",
+        pstate_init
+    );
 
     let mut vas_p = [0u8; 48];
     wr32_le(&mut vas_p, 4, 1 << 3); // IS_EXTERNALLY_OWNED (matches nouveau r535_mmu_vaspace_new)
@@ -2746,7 +3092,11 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     nvgpu::rpc_set_page_directory(USER_ROOT, u_dev, u_vas, mmu.root.vram_paddr, 4)?;
     cl.vas_bound = true;
 
-    let mut make_channel = |is_compute: bool, cid: u32, eng_type: u32, runlist: u32| -> Result<(GpChannel, u32), String> {
+    let mut make_channel = |is_compute: bool,
+                            cid: u32,
+                            eng_type: u32,
+                            runlist: u32|
+     -> Result<(GpChannel, u32), String> {
         let ring_bytes = (GPFIFO_ENTRIES as u64) * 8;
         let (ring_va, ring_pa) = mmu.valloc_vram(ring_bytes + 0x1000, 0x1000, true, true)?;
         let userd_pa = ring_pa + ring_bytes;
@@ -2791,7 +3141,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         wr32_le(&mut cp, 244, 0x1A); // internalFlags
 
         let ch_obj = gen_h(&mut nh);
-        let ch_resp = nvgpu::rpc_rm_alloc_resp(USER_ROOT, u_dev, ch_obj, TURING_CHANNEL_GPFIFO_A, &cp)?;
+        let ch_resp =
+            nvgpu::rpc_rm_alloc_resp(USER_ROOT, u_dev, ch_obj, TURING_CHANNEL_GPFIFO_A, &cp)?;
         let resp_cid = if ch_resp.len() >= 136 {
             rd32_le(&ch_resp, 132)
         } else {
@@ -2804,9 +3155,11 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             promote_ctx(
                 "user_gr",
                 &mut mmu,
-                USER_ROOT,
-                u_sub,
-                ch_obj,
+                PromoteChan {
+                    client: USER_ROOT,
+                    subdev: u_sub,
+                    ch_obj,
+                },
                 false,
                 &grctx_descs,
                 Some(&golden_bufs),
@@ -2843,13 +3196,19 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         pramin_read(bar0, ramfc_pa + 0x048, &mut r_gp);
 
         // On Turing (TU10x) doorbell handle is (runlist << 16) | hw_chid.
-        let (tok_src, raw_tok) = if let Ok(r) =
-            nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_INT, &[0xFFu8; 4])
-        {
+        let (tok_src, raw_tok) = if let Ok(r) = nvgpu::rpc_rm_control(
+            USER_ROOT,
+            ch_obj,
+            CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_INT,
+            &[0xFFu8; 4],
+        ) {
             ("int", rd32_le(&r, 0))
-        } else if let Ok(r) =
-            nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0xFFu8; 4])
-        {
+        } else if let Ok(r) = nvgpu::rpc_rm_control(
+            USER_ROOT,
+            ch_obj,
+            CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
+            &[0xFFu8; 4],
+        ) {
             ("pub", rd32_le(&r, 0))
         } else {
             ("hw", (runlist << 16) | hw_chid)
@@ -2927,10 +3286,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         gqa_attn_f16_hd128: upload_kernel(&mut mmu, &nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
         argmax_f32: upload_kernel(&mut mmu, &nvgpu_kernels::K_ARGMAX_F32)?,
         ui_aurora_1080p: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_AURORA_1080P)?,
-        ui_composite_rect: upload_kernel(
-            &mut mmu,
-            &crate::nvgpu_ui_kernels::K_UI_COMPOSITE_RECT,
-        )?,
+        ui_composite_rect: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_COMPOSITE_RECT)?,
         ui_frost_box_h: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_FROST_BOX_H)?,
         ui_frost_box_v_masked: upload_kernel(
             &mut mmu,
@@ -2946,7 +3302,12 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let (scratch_qmd_va, scratch_qmd_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
     // The render target belongs to the driver for its whole lifetime. Keep
     // it out of guest memory, model allocations and the desktop framebuffer.
-    let (guest_target_va, _) = mmu.valloc_vram(cranos_runtime::render::MAX_BYTES as u64, 0x1000, true, false)?;
+    let (guest_target_va, _) = mmu.valloc_vram(
+        cranos_runtime::render::MAX_BYTES as u64,
+        0x1000,
+        true,
+        false,
+    )?;
     let stage_bytes: usize = 16 << 20; // 16 MiB coherent DMA staging buffer
     let (stage_sys_va, stage_sys_pa) = mmu.valloc_sysmem(stage_bytes as u64, 2 << 20)?;
     mmu.flush_tlb();
@@ -3004,10 +3365,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     mmu.model_vram_mark = align_up(mmu.vram_cur, 2 << 20);
     mmu.vram_cur = mmu.model_vram_mark;
 
-    let free_mib = vram_layout
-        .vram_alloc_limit
-        .saturating_sub(mmu.vram_cur)
-        >> 20;
+    let free_mib = vram_layout.vram_alloc_limit.saturating_sub(mmu.vram_cur) >> 20;
     let mut note = String::with_capacity(128);
     write_nvexec_init_note_into(
         NvexecInitNote {
@@ -3026,11 +3384,9 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let native_vas_id = with_vas_manager(|mgr| {
         match mgr.create_vas(GpuClientId(1), mmu.root.vram_paddr, "native-compute") {
             Ok(vas_id) => {
-                if let Ok(qmd_phys) = GpuPhysSpan::new(
-                    GpuMemAperture::SysmemCoherent,
-                    scratch_qmd_pa,
-                    0x1000,
-                ) {
+                if let Ok(qmd_phys) =
+                    GpuPhysSpan::new(GpuMemAperture::SysmemCoherent, scratch_qmd_pa, 0x1000)
+                {
                     let _ = mgr.map_fixed(
                         scratch_qmd_va,
                         &GpuMapRequest {
@@ -3135,21 +3491,22 @@ impl ComputeState {
                 Ok(()) => h_user,
                 Err(first_err) => {
                     let h_priv = gen_h(&mut n.next_rm_handle);
-                    nvgpu::rpc_rm_alloc(PRIV_ROOT, n.priv_gr_ch, h_priv, TURING_A, &[])
-                        .map_err(|pe| {
-                            let mut msg =
-                                String::with_capacity(first_err.len() + pe.len() + 56);
+                    nvgpu::rpc_rm_alloc(PRIV_ROOT, n.priv_gr_ch, h_priv, TURING_A, &[]).map_err(
+                        |pe| {
+                            let mut msg = String::with_capacity(first_err.len() + pe.len() + 56);
                             write_nvexec_turing_3d_dual_err_into(&first_err, &pe, &mut msg);
                             msg
-                        })?;
+                        },
+                    )?;
                     golden_primed = true;
                     let h_retry = gen_h(&mut n.next_rm_handle);
-                    nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_retry, TURING_A, &[])
-                        .map_err(|ue| {
+                    nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_retry, TURING_A, &[]).map_err(
+                        |ue| {
                             let mut msg = String::with_capacity(ue.len() + 44);
                             write_nvexec_turing_3d_retry_err_into(&ue, &mut msg);
                             msg
-                        })?;
+                        },
+                    )?;
                     h_retry
                 }
             };
@@ -3247,7 +3604,12 @@ pub fn probe_turing_3d() -> Result<String, String> {
         );
         let mut body = String::with_capacity(128);
         write_nvexec_probe_3d_json_into(
-            NvexecProbe3dJson { obj, golden_primed, sem: seq, gp_get },
+            NvexecProbe3dJson {
+                obj,
+                golden_primed,
+                sem: seq,
+                gp_get,
+            },
             &mut body,
         );
         Ok(body)
@@ -3342,7 +3704,13 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     wr64_le(&mut p, 8, va_b);
     wr64_le(&mut p, 16, va_c);
     wr32_le(&mut p, 24, n as u32);
-    st.launch_single_sync(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, (n / 128) as u32, 128, &p)?;
+    st.launch_single_sync(
+        &nvgpu_kernels::K_VEC_ADD,
+        st.kernels.vec_add,
+        (n / 128) as u32,
+        128,
+        &p,
+    )?;
 
     st.download_bytes_from_vram(va_c, unsafe {
         core::slice::from_raw_parts_mut(host_buf.as_mut_ptr() as *mut u8, nbytes)
@@ -3368,19 +3736,31 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     let c1_va = chain_va + 1024;
     let mut cb0 = [0u8; 512];
     init_cbuf0_header(&mut cb0, (n / 128) as u32, 128);
-    wr64_le(&mut cb0, 0x160 + 0, va_a);
+    wr64_le(&mut cb0, 0x160, va_a);
     wr64_le(&mut cb0, 0x160 + 8, va_b);
     wr64_le(&mut cb0, 0x160 + 16, va_c);
     wr32_le(&mut cb0, 0x160 + 24, n as u32);
     let mut cb1 = [0u8; 512];
     init_cbuf0_header(&mut cb1, (n / 128) as u32, 128);
-    wr64_le(&mut cb1, 0x160 + 0, va_c);
+    wr64_le(&mut cb1, 0x160, va_c);
     wr64_le(&mut cb1, 0x160 + 8, va_b);
     wr64_le(&mut cb1, 0x160 + 16, va_a);
     wr32_le(&mut cb1, 0x160 + 24, n as u32);
-    let mut q0 = QmdV203::build_kernel(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, c0_va, (n / 128) as u32, 128);
+    let mut q0 = QmdV203::build_kernel(
+        &nvgpu_kernels::K_VEC_ADD,
+        st.kernels.vec_add,
+        c0_va,
+        (n / 128) as u32,
+        128,
+    );
     q0.set_dependent(q1_va);
-    let mut q1 = QmdV203::build_kernel(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, c1_va, (n / 128) as u32, 128);
+    let mut q1 = QmdV203::build_kernel(
+        &nvgpu_kernels::K_VEC_ADD,
+        st.kernels.vec_add,
+        c1_va,
+        (n / 128) as u32,
+        128,
+    );
     q1.set_release0(sem_va, target);
     chain_sys.write_bytes(0, &q0.bytes)?;
     chain_sys.write_bytes(256, &cb0)?;
@@ -3478,7 +3858,13 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
         let mut cb = [0u8; 512];
         init_cbuf0_header(&mut cb, mv_grid, 128);
         cb[0x160..0x160 + mp.len()].copy_from_slice(&mp);
-        let mut q = QmdV203::build_kernel(&nvgpu_kernels::K_MATVEC_Q8_0_DP4A, st.kernels.matvec_q8_0_dp4a, c_va, mv_grid, 128);
+        let mut q = QmdV203::build_kernel(
+            &nvgpu_kernels::K_MATVEC_Q8_0_DP4A,
+            st.kernels.matvec_q8_0_dp4a,
+            c_va,
+            mv_grid,
+            128,
+        );
         if k + 1 < iters as usize {
             q.set_dependent(q_va + mc_stride as u64);
         } else {
@@ -3494,7 +3880,11 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     let dt_mc_ns = (cpu::now_nanos() - tmc).max(1);
     let mc_gbs_x10 = (mv_bytes * iters as u128 * 10 / dt_mc_ns as u128) as u64;
     let pstate_now = st.query_pstate();
-    let mode = if st.is_shared_card() { "shared" } else { "native" };
+    let mode = if st.is_shared_card() {
+        "shared"
+    } else {
+        "native"
+    };
 
     let mut summary = String::with_capacity(192);
     write_nvexec_bench_summary_into(

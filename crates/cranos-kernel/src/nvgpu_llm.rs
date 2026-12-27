@@ -114,7 +114,7 @@ struct NvGpuLlm {
 }
 
 static GPU_LLM_ACTIVE: AtomicBool = AtomicBool::new(false);
-static mut ACTIVE_LLM: Option<NvGpuLlm> = None;
+static mut ACTIVE_LLM: Option<Box<NvGpuLlm>> = None;
 
 pub fn is_active() -> bool {
     GPU_LLM_ACTIVE.load(Ordering::Acquire) || crate::nvgpu_qwen4::is_active()
@@ -124,7 +124,7 @@ pub fn status_line() -> String {
     if crate::nvgpu_qwen4::is_active() {
         return crate::nvgpu_qwen4::status_line();
     }
-    if let Some(m) = unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_ref() } {
+    if let Some(m) = unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_deref() } {
         let mut out = String::with_capacity(64);
         write_dense_llm_status_line_into(&mut out, m.n_layers, m.vram_used_mib, m.upload_ms);
         out
@@ -175,9 +175,6 @@ pub fn detach_active_for_async_unload() {
     }
 }
 
-/// Detaches any active GPU model handle without issuing blocking arena-reset RPCs so an
-/// upcoming incremental upload job can reclaim old slabs non-blockingly while preserving a
-/// freshly mapped shared `ReadWindow`.
 fn clear_active_for_reupload() {
     crate::nvgpu_qwen4::clear_active_for_reupload();
     GPU_LLM_ACTIVE.store(false, Ordering::Release);
@@ -378,11 +375,25 @@ struct LayerGpu {
 enum DenseStage {
     ResetArena,
     MapArena,
-    AllocSlab { idx: u8, waiting: bool },
-    UploadBaseF32 { which: u8 },
-    ZeroKv { off: usize },
-    UploadBase { which: u8, blk_done: usize },
-    UploadLayer { li: usize, which: u8, blk_done: usize },
+    AllocSlab {
+        idx: u8,
+        waiting: bool,
+    },
+    UploadBaseF32 {
+        which: u8,
+    },
+    ZeroKv {
+        off: usize,
+    },
+    UploadBase {
+        which: u8,
+        blk_done: usize,
+    },
+    UploadLayer {
+        li: usize,
+        which: u8,
+        blk_done: usize,
+    },
     BuildGraph,
     CloseWindow,
     Finished,
@@ -423,7 +434,7 @@ pub struct DenseUploadJob {
     graph_sys: Option<GpuSysBuf>,
     graph_vram_va: u64,
     graph_bytes: usize,
-    built_llm: Option<NvGpuLlm>,
+    built_llm: Option<Box<NvGpuLlm>>,
     stage: DenseStage,
     waiting_card_rpc: bool,
     boosted: bool,
@@ -434,7 +445,8 @@ pub struct DenseUploadJob {
 }
 
 impl DenseUploadJob {
-    fn start(model: &Model<'_>) -> Result<Option<Self>, String> {
+    #[inline(never)]
+    fn start(model: &Model<'_>) -> Result<Option<Box<Self>>, String> {
         let Some(view) = model.dense_q8_view() else {
             kprintln!(
                 "[nvgpu-llm] '{}' ({}) is not pure-Q8_0 head_dim=128; staying on CPU",
@@ -495,7 +507,7 @@ impl DenseUploadJob {
         };
 
         let zero_mat = Q8MatGpu { qs_va: 0, ds_va: 0 };
-        Ok(Some(Self {
+        Ok(Some(Box::new(Self {
             t0: cpu::now_nanos(),
             n_layers,
             arena_pa,
@@ -514,7 +526,7 @@ impl DenseUploadJob {
             lm_head: zero_mat,
             rope_cos_va: 0,
             rope_sin_va: 0,
-            layers_gpu: Vec::new(),
+            layers_gpu: Vec::with_capacity(n_layers),
             x_va: 0,
             q_va: 0,
             k_va: 0,
@@ -537,7 +549,7 @@ impl DenseUploadJob {
             finished: false,
             max_substep_us: 0,
             max_substep: "none",
-        }))
+        })))
     }
 
     /// True while waiting on an asynchronous GPU-service `CardTake`/`CardGive` RPC.
@@ -595,7 +607,7 @@ impl DenseUploadJob {
             .ok_or_else(|| String::from("dense Q8_0 view missing during upload"))?;
         self.waiting_card_rpc = false;
         let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
-        let res: Result<Option<NvGpuLlm>, String> = nvgpu_exec::with_compute(|st| {
+        let res: Result<Option<Box<NvGpuLlm>>, String> = nvgpu_exec::with_compute(|st| {
             if self.boosted {
                 st.set_perf_boost(true);
             }
@@ -667,7 +679,10 @@ impl DenseUploadJob {
                         } else {
                             0
                         };
-                        self.stage = DenseStage::AllocSlab { idx: 0, waiting: false };
+                        self.stage = DenseStage::AllocSlab {
+                            idx: 0,
+                            waiting: false,
+                        };
                     }
                     DenseStage::AllocSlab { idx, mut waiting } => {
                         let c = &model.config;
@@ -683,29 +698,37 @@ impl DenseUploadJob {
                             0 => {
                                 let sz = ((self.chunk_blocks * 34) as u64 + (2 << 20) - 1)
                                     & !((2 << 20) - 1);
-                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
+                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)?
+                                else {
                                     self.stage = DenseStage::AllocSlab { idx, waiting };
                                     self.waiting_card_rpc = true;
                                     return Ok(None);
                                 };
                                 self.allocated = true;
                                 self.raw_stage_va = va;
-                                self.stage = DenseStage::AllocSlab { idx: 1, waiting: false };
+                                self.stage = DenseStage::AllocSlab {
+                                    idx: 1,
+                                    waiting: false,
+                                };
                             }
                             1 => {
                                 let sz = (self.w_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
+                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)?
+                                else {
                                     self.stage = DenseStage::AllocSlab { idx, waiting };
                                     self.waiting_card_rpc = true;
                                     return Ok(None);
                                 };
                                 self.w_slab = Some(VramSlab::from_base(va, sz));
-                                self.stage = DenseStage::AllocSlab { idx: 2, waiting: false };
+                                self.stage = DenseStage::AllocSlab {
+                                    idx: 2,
+                                    waiting: false,
+                                };
                             }
                             2 => {
-                                let kv_alloc =
-                                    ((self.kv_total_bytes as u64).max(4096) + (2 << 20) - 1)
-                                        & !((2 << 20) - 1);
+                                let kv_alloc = ((self.kv_total_bytes as u64).max(4096) + (2 << 20)
+                                    - 1)
+                                    & !((2 << 20) - 1);
                                 let Some((va, _)) =
                                     st.step_vram_slab(&mut waiting, kv_alloc, 2 << 20)?
                                 else {
@@ -714,11 +737,15 @@ impl DenseUploadJob {
                                     return Ok(None);
                                 };
                                 self.kv_slab_va = va;
-                                self.stage = DenseStage::AllocSlab { idx: 3, waiting: false };
+                                self.stage = DenseStage::AllocSlab {
+                                    idx: 3,
+                                    waiting: false,
+                                };
                             }
                             3 => {
                                 let sz = (self.act_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
+                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)?
+                                else {
                                     self.stage = DenseStage::AllocSlab { idx, waiting };
                                     self.waiting_card_rpc = true;
                                     return Ok(None);
@@ -732,10 +759,15 @@ impl DenseUploadJob {
                                 self.gate_va = act_slab.alloc((ffn * 4) as u64, 256)?;
                                 self.up_va = act_slab.alloc((ffn * 4) as u64, 256)?;
                                 self.act_qs_va = act_slab.alloc(max_act as u64, 256)?;
-                                self.act_ds_va = act_slab.alloc(((max_act / 32) * 4) as u64, 256)?;
+                                self.act_ds_va =
+                                    act_slab.alloc(((max_act / 32) * 4) as u64, 256)?;
                                 self.logits_va = act_slab.alloc((vocab * 4) as u64, 256)?;
-                                self.graph_vram_va = act_slab.alloc(self.graph_bytes as u64, 256)?;
-                                self.stage = DenseStage::AllocSlab { idx: 4, waiting: false };
+                                self.graph_vram_va =
+                                    act_slab.alloc(self.graph_bytes as u64, 256)?;
+                                self.stage = DenseStage::AllocSlab {
+                                    idx: 4,
+                                    waiting: false,
+                                };
                             }
                             4 => {
                                 let Some(buf) = st.step_sys_buf(&mut waiting, 4096, 4096)? else {
@@ -744,7 +776,10 @@ impl DenseUploadJob {
                                     return Ok(None);
                                 };
                                 self.argmax_sys = Some(buf);
-                                self.stage = DenseStage::AllocSlab { idx: 5, waiting: false };
+                                self.stage = DenseStage::AllocSlab {
+                                    idx: 5,
+                                    waiting: false,
+                                };
                             }
                             _ => {
                                 let Some(buf) =
@@ -800,10 +835,7 @@ impl DenseUploadJob {
                             _ => (self.rope_sin_va, view.rope_sin),
                         };
                         let bytes = unsafe {
-                            core::slice::from_raw_parts(
-                                data.as_ptr() as *const u8,
-                                data.len() * 4,
-                            )
+                            core::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
                         };
                         st.upload_bytes_to_vram(dst_va, bytes)?;
                         self.stage = if which < 2 {
@@ -814,19 +846,28 @@ impl DenseUploadJob {
                     }
                     DenseStage::ZeroKv { mut off } => {
                         if off >= self.kv_total_bytes {
-                            self.stage = DenseStage::UploadBase { which: 0, blk_done: 0 };
+                            self.stage = DenseStage::UploadBase {
+                                which: 0,
+                                blk_done: 0,
+                            };
                         } else {
                             let take = (self.kv_total_bytes - off).min(KV_ZERO_STEP_BYTES);
                             st.zero_vram_range(self.kv_slab_va + off as u64, take)?;
                             off += take;
                             self.stage = if off >= self.kv_total_bytes {
-                                DenseStage::UploadBase { which: 0, blk_done: 0 }
+                                DenseStage::UploadBase {
+                                    which: 0,
+                                    blk_done: 0,
+                                }
                             } else {
                                 DenseStage::ZeroKv { off }
                             };
                         }
                     }
-                    DenseStage::UploadBase { which, mut blk_done } => {
+                    DenseStage::UploadBase {
+                        which,
+                        mut blk_done,
+                    } => {
                         let (raw, mat) = match which {
                             0 => (view.token_embd, self.tok_embd),
                             _ => (view.output, self.lm_head),
@@ -849,15 +890,26 @@ impl DenseUploadJob {
                         }
                         if blk_done >= total_blks {
                             self.stage = if which == 0 {
-                                DenseStage::UploadBase { which: 1, blk_done: 0 }
+                                DenseStage::UploadBase {
+                                    which: 1,
+                                    blk_done: 0,
+                                }
                             } else {
-                                DenseStage::UploadLayer { li: 0, which: 0, blk_done: 0 }
+                                DenseStage::UploadLayer {
+                                    li: 0,
+                                    which: 0,
+                                    blk_done: 0,
+                                }
                             };
                         } else {
                             self.stage = DenseStage::UploadBase { which, blk_done };
                         }
                     }
-                    DenseStage::UploadLayer { li, which, mut blk_done } => {
+                    DenseStage::UploadLayer {
+                        li,
+                        which,
+                        mut blk_done,
+                    } => {
                         if li >= self.n_layers {
                             self.stage = DenseStage::BuildGraph;
                         } else {
@@ -906,14 +958,26 @@ impl DenseUploadJob {
                             }
                             if blk_done >= total_blks {
                                 self.stage = if which < 6 {
-                                    DenseStage::UploadLayer { li, which: which + 1, blk_done: 0 }
+                                    DenseStage::UploadLayer {
+                                        li,
+                                        which: which + 1,
+                                        blk_done: 0,
+                                    }
                                 } else if li + 1 < self.n_layers {
-                                    DenseStage::UploadLayer { li: li + 1, which: 0, blk_done: 0 }
+                                    DenseStage::UploadLayer {
+                                        li: li + 1,
+                                        which: 0,
+                                        blk_done: 0,
+                                    }
                                 } else {
                                     DenseStage::BuildGraph
                                 };
                             } else {
-                                self.stage = DenseStage::UploadLayer { li, which, blk_done };
+                                self.stage = DenseStage::UploadLayer {
+                                    li,
+                                    which,
+                                    blk_done,
+                                };
                             }
                         }
                     }
@@ -977,7 +1041,12 @@ impl DenseUploadJob {
         }
     }
 
-    fn finish_graph(&mut self, st: &mut ComputeState, model: &Model<'_>) -> Result<NvGpuLlm, String> {
+    #[inline(never)]
+    fn finish_graph(
+        &mut self,
+        st: &mut ComputeState,
+        model: &Model<'_>,
+    ) -> Result<Box<NvGpuLlm>, String> {
         let c = &model.config;
         let dim = c.embed_dim;
         let ffn = c.ffn_dim;
@@ -1037,7 +1106,13 @@ impl DenseUploadJob {
         let act_qs_va = self.act_qs_va;
         let act_ds_va = self.act_ds_va;
 
-        let push_mv = |gb: &mut GraphBuilder, m: Q8MatGpu, out_va: u64, rows: usize, nb: u32, add_res: u32| -> usize {
+        let push_mv = |gb: &mut GraphBuilder,
+                       m: Q8MatGpu,
+                       out_va: u64,
+                       rows: usize,
+                       nb: u32,
+                       add_res: u32|
+         -> usize {
             let mut mp = [0u8; 52];
             wr64_le(&mut mp, 0, m.qs_va);
             wr64_le(&mut mp, 8, m.ds_va);
@@ -1064,7 +1139,13 @@ impl DenseUploadJob {
             wr64_le(&mut rp, 24, act_ds_va);
             wr32_le(&mut rp, 32, dim as u32);
             wr_f32_le(&mut rp, 36, c.rms_norm_eps);
-            gb.push(&nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0, ks.rms_norm_quant_q8_0, 1, 256, &rp);
+            gb.push(
+                &nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0,
+                ks.rms_norm_quant_q8_0,
+                1,
+                256,
+                &rp,
+            );
 
             push_mv(&mut gb, lg.q, self.q_va, nh * hd, nb_dim, 0);
             push_mv(&mut gb, lg.k, self.k_va, kv_dim, nb_dim, 0);
@@ -1126,7 +1207,13 @@ impl DenseUploadJob {
             push_mv(&mut gb, lg.o, self.x_va, dim, ((nh * hd) / 32) as u32, 1);
 
             wr64_le(&mut rp, 8, lg.ffn_norm);
-            gb.push(&nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0, ks.rms_norm_quant_q8_0, 1, 256, &rp);
+            gb.push(
+                &nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0,
+                ks.rms_norm_quant_q8_0,
+                1,
+                256,
+                &rp,
+            );
 
             push_mv(&mut gb, lg.gate, self.gate_va, ffn, nb_dim, 0);
             push_mv(&mut gb, lg.up, self.up_va, ffn, nb_dim, 0);
@@ -1181,7 +1268,7 @@ impl DenseUploadJob {
             upload_ms,
         );
 
-        Ok(NvGpuLlm {
+        Ok(Box::new(NvGpuLlm {
             n_layers,
             vocab_size: vocab,
             max_seq_len: max_seq,
@@ -1201,7 +1288,7 @@ impl DenseUploadJob {
             forward: forward::Forward::default(),
             logits_va: self.logits_va,
             argmax_sys,
-        })
+        }))
     }
 }
 
@@ -1236,12 +1323,9 @@ pub fn begin_upload(model: &Model<'_>) -> Result<Option<GpuUploadJob>, String> {
         return Ok(None);
     }
     if let Some(q4) = model.qwen4exp() {
-        return match crate::nvgpu_qwen4::begin_upload(q4)? {
-            Some(job) => Ok(Some(GpuUploadJob::Qwen4(Box::new(job)))),
-            None => Ok(None),
-        };
+        return Ok(crate::nvgpu_qwen4::begin_upload(q4)?.map(GpuUploadJob::Qwen4));
     }
-    Ok(DenseUploadJob::start(model)?.map(|job| GpuUploadJob::Dense(Box::new(job))))
+    Ok(DenseUploadJob::start(model)?.map(GpuUploadJob::Dense))
 }
 
 /// Uploads and compiles the hardware-chained QMD graph for a supported GPU model synchronously.
@@ -1281,7 +1365,7 @@ impl SqrtApprox for f32 {
 /// unchanged until the desktop observes the fence in a later pass.
 pub fn begin_token(token: u32, pos: usize, output: Output) -> Result<(), String> {
     let compute_logits = output != Output::Skip;
-    let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() }
+    let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_deref_mut() }
         .ok_or_else(|| String::from("GPU LLM not loaded"))?;
     if llm.forward.pending() {
         return Err(String::from("dense GPU token already in flight"));
@@ -1363,35 +1447,40 @@ pub fn begin_token(token: u32, pos: usize, output: Output) -> Result<(), String>
         st.dma_copy_batch_sync(&llm.patch_copies)?;
         llm.tail_with_logits = patch_plan.next_tail_with_logits;
         llm.down_release_armed = patch_plan.next_down_release_armed;
-        llm.forward.submit(target, t0, cpu::now_nanos(), output, |deadline| {
-            st.submit_model_chain(llm.graph_vram_va, target, deadline, "llm_token")
-        })
+        llm.forward
+            .submit(target, t0, cpu::now_nanos(), output, |deadline| {
+                st.submit_model_chain(llm.graph_vram_va, target, deadline, "llm_token")
+            })
     })
 }
 
 pub fn token_pending() -> bool {
-    unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_ref() }.is_some_and(|llm| llm.forward.pending())
+    unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_deref() }
+        .is_some_and(|llm| llm.forward.pending())
 }
 
 pub fn cancel_token() {
-    if let Some(llm) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() } {
+    if let Some(llm) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_deref_mut() } {
         llm.forward.cancel();
     }
 }
 
 /// Poll one fence per pass. Only a completed sampling step reads back full logits.
 pub fn poll_token(logits: &mut [f32]) -> Result<Poll<Option<u32>>, String> {
-    let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() }
+    let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_deref_mut() }
         .filter(|llm| llm.forward.pending())
         .ok_or_else(|| String::from("no dense GPU token in flight"))?;
     let done = llm.forward.poll(
-        |target, deadline| nvgpu_exec::with_compute(|st| st.poll_model_sem(target, deadline, "llm_token")),
+        |target, deadline| {
+            nvgpu_exec::with_compute(|st| st.poll_model_sem(target, deadline, "llm_token"))
+        },
         |output| {
             let greedy = llm.argmax_sys.read_u32(0)?;
             if output == Output::Logits {
                 let n = logits.len().min(llm.vocab_size);
                 // SAFETY: the destination covers exactly n initialized f32 values.
-                let dst = unsafe { core::slice::from_raw_parts_mut(logits.as_mut_ptr().cast(), n * 4) };
+                let dst =
+                    unsafe { core::slice::from_raw_parts_mut(logits.as_mut_ptr().cast(), n * 4) };
                 nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(llm.logits_va, dst))?;
             }
             Ok::<_, String>(greedy)

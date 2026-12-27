@@ -666,7 +666,8 @@ fn follow_catalog() {
     let mut rules = Rules::new(rule_rows);
     if old_system {
         // The firmware had the key of this copy, and the copy can hold the sign-in of the person.
-        for system in [cranos_runtime::kept_memory::WINDOWS, cranos_runtime::kept_memory::WINDOWS_PAGES] {
+        use cranos_runtime::{container_shaders::RECORD, kept_memory};
+        for system in [kept_memory::WINDOWS, kept_memory::WINDOWS_PAGES, RECORD] {
             rules = rules.without_system(system);
         }
     }
@@ -676,6 +677,7 @@ fn follow_catalog() {
         .lock()
         .retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
     wipe::set_rules(rules);
+    crate::compiled_shaders::retain(wipe::allows);
 }
 
 /// Works on the copies of closed programs. Returns false when it has nothing to do.

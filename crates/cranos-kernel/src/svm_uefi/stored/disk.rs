@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::super::Machine;
 use super::*;
 use crate::store_key::{self, Kind};
-use crate::vm_snapshot_store::pack::Memory;
+use crate::vm_snapshot_store::pack::{Bytes, Memory};
 use crate::vm_snapshot_store::save::{self, System};
 use crate::vm_snapshot_store::system::{self, Loaded, Missing};
 
@@ -117,37 +117,24 @@ impl Memory for Parts {
     }
 }
 
-/// A [`PageSet`] with zeros behind it.
-struct Pages(Vec<u8>);
-
-impl Memory for Pages {
-    fn chunks(&self) -> usize {
-        1
-    }
-
-    fn chunk(&self, _number: usize) -> Option<&[u8]> {
-        Some(&self.0)
-    }
-}
-
 /// Queues the pages for the disk when the containers changed other ones than before. The disk has the stored guest.
 pub(in crate::svm_uefi) fn save_pages() {
     let Some(copy) = current().filter(|_| may_save() && is_saved()) else { return };
     let Some(record) = *copy.record.lock() else { return };
     let Some(pages) = copy.start_pages.lock().take_for_disk() else { return };
-    let mut bytes = pages.to_bytes(&record);
+    let bytes = pages.to_bytes(&record);
     if bytes.len() > CHUNK {
         return;
     }
-    bytes.resize(CHUNK, 0);
     save::start_system(System {
-        memory: Arc::new(Pages(bytes)),
+        memory: Arc::new(Bytes::new(bytes)),
         key: WINDOWS_PAGES,
         label: "Windows",
         about: Vec::new(),
         mem_mib: (CHUNK >> 20) as u32,
         vcpus: 1,
         only_free: true,
+        ends_first: false,
     });
 }
 
@@ -203,6 +190,7 @@ pub(in crate::svm_uefi) fn save() {
                 mem_mib,
                 vcpus,
                 only_free: false,
+                ends_first: false,
             });
         }
         Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),

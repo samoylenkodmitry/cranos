@@ -35,6 +35,7 @@ mod chunk_reader;
 mod chunk_writer;
 mod clipboard;
 mod color_management_policy;
+mod compiled_shaders;
 mod compiler_differential;
 mod compose_rt;
 mod config_backup_policy;
@@ -3136,6 +3137,7 @@ fn kernel_main(
             }
         }
         // The copies of closed programs go to the disk in short steps.
+        compiled_shaders::step();
         let saving = vm_snapshot_host::step();
         if vm_snapshot_store::create::take_ui_changed()
             && shared.borrow().desktop.is_visible(desktop::AppId::Triage)

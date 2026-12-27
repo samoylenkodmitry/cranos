@@ -181,6 +181,8 @@ pub enum Opcode {
     CardClose = 38,
     CardLost = 39,
     GpuTelemetry = 40,
+    ShadersGive = 41,
+    ShadersTake = 42,
 }
 
 impl Opcode {
@@ -226,6 +228,8 @@ impl Opcode {
             38 => Some(Self::CardClose),
             39 => Some(Self::CardLost),
             40 => Some(Self::GpuTelemetry),
+            41 => Some(Self::ShadersGive),
+            42 => Some(Self::ShadersTake),
             _ => None,
         }
     }
@@ -272,6 +276,8 @@ impl Opcode {
             Self::CardClose => "CardClose",
             Self::CardLost => "CardLost",
             Self::GpuTelemetry => "GpuTelemetry",
+            Self::ShadersGive => "ShadersGive",
+            Self::ShadersTake => "ShadersTake",
         }
     }
 }

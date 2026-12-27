@@ -92,6 +92,8 @@ pub struct System {
     pub vcpus: u8,
     /// It takes no place of another copy.
     pub only_free: bool,
+    /// A restart waits for it.
+    pub ends_first: bool,
 }
 
 /// A copy that is not on the disk yet.
@@ -146,7 +148,7 @@ pub fn start_system(system: System) {
     JOBS.lock().push_back(Job {
         key: system.key.into(),
         label: Some(system.label),
-        prepared: true,
+        prepared: !system.ends_first,
         total_mib: system.memory.chunks() as u64 * 2,
         work: Box::pin(write(Source::system(system))),
     });

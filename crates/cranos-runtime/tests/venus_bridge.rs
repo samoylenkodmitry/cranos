@@ -4,7 +4,7 @@ use cranos_runtime::gpu_protocol::{
 };
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
-use cranos_runtime::venus_bridge::{CancelHit, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain};
+use cranos_runtime::venus_bridge::{CancelHit, Container, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain};
 use cranos_runtime::venus_bridge::{
     GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
     VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
@@ -364,17 +364,44 @@ fn a_guest_names_its_container_only_when_the_container_stays() {
     };
     let mut bridge = VenusBridge::new(regions, 4).unwrap();
     pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0);
-    let shm = || ShmWindow::new(0x2_4000_0000, 256 << 20).unwrap();
-    let kept = bridge.register_container(shm(), 64 << 20, 1280, 720, core::num::NonZeroU64::new(7)).unwrap();
-    let temporary = bridge.register_container(shm(), 64 << 20, 1280, 720, None).unwrap();
-    let mut frames = FrameDecoder::new();
-    frames.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
-    for (grant, request) in [(kept, 7u64.to_le_bytes().to_vec()), (temporary, Vec::new())] {
-        let open = frames.next_frame().unwrap().unwrap();
-        assert_eq!(open.header.opcode, Opcode::ClientOpen);
-        assert_eq!(u64::from(open.header.client_generation), grant.client_generation);
-        assert_eq!(open.payload, request);
-    }
+    let open = |bridge: &mut VenusBridge, container| {
+        let shm = ShmWindow::new(0x2_4000_0000, 256 << 20).unwrap();
+        bridge.register_container(shm, 64 << 20, 1280, 720, container).unwrap()
+    };
+    let sent = |bridge: &mut VenusBridge| {
+        let mut frames = FrameDecoder::new();
+        frames.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+        let mut all = Vec::new();
+        while let Some(frame) = frames.next_frame().unwrap() {
+            all.push((frame.header.opcode, frame.header.seq, frame.payload));
+        }
+        all
+    };
+    let seven = 7u64.to_le_bytes();
+    let stored = Container { number: core::num::NonZeroU64::new(7).unwrap(), shaders: Some(b"files") };
+
+    // The stored files go before the first worker of the container and never again.
+    let kept = open(&mut bridge, Some(stored));
+    let frames = sent(&mut bridge);
+    assert_eq!((frames[0].0, &frames[0].2[..]), (Opcode::ShadersGive, &[&seven[..], &[0; 8], b"files"].concat()[..]));
+    assert_eq!((frames[1].0, &frames[1].2[..]), (Opcode::ClientOpen, &seven[..]));
+    let temporary = open(&mut bridge, None);
+    assert_eq!(sent(&mut bridge).iter().map(|frame| (frame.0, frame.2.len())).collect::<Vec<_>>(), [(Opcode::ClientOpen, 0)]);
+
+    // A temporary start gives nothing back.
+    bridge.close_client(temporary).unwrap();
+    assert_eq!(sent(&mut bridge).iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientClose]);
+    assert!(bridge.waits_for_shaders());
+    bridge.close_client(kept).unwrap();
+    let frames = sent(&mut bridge);
+    assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientClose, Opcode::ShadersTake]);
+    let answer = [&3u64.to_le_bytes()[..], b"new"].concat();
+    bridge.push_service_rx(&reply_frame(Opcode::ShadersTake, WireStatus::Ok, 0, frames[1].1, answer)).unwrap();
+    assert_eq!(bridge.take_ready_shaders(), Some((stored.number, b"new".to_vec())));
+    assert!(!bridge.waits_for_shaders());
+
+    open(&mut bridge, Some(stored));
+    assert_eq!(sent(&mut bridge).iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientOpen]);
 }
 
 #[test]

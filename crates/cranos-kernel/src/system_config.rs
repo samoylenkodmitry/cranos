@@ -716,8 +716,12 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
     if index >= next.len() {
         return Err(String::from("container index out of range"));
     }
-    let app = BootApp::Container(container_key(&next.remove(index)));
+    let entry = next.remove(index);
+    let app = BootApp::Container(container_key(&entry));
+    let left: Vec<String> = next.iter().flat_map(crate::session_end::memory_names).collect();
+    let gone: Vec<String> = crate::session_end::memory_names(&entry).filter(|name| !left.contains(name)).collect();
     live_window::save_catalog_edit(next, Some(index))?;
+    crate::compiled_shaders::retain(|name| gone.iter().all(|gone| gone != name));
     // The dock shows no icon for a program without a catalog entry, also when this fails.
     if dock().contains(&app)
         && let Err(e) = update_and_save_in_place(|cfg| cfg.dock.keep(&app, false))

@@ -74,9 +74,75 @@ const MSR_AMD_CSTATE_BASE_ADDR: u32 = 0xC001_0073;
 const MSR_AMD_CSTATE_CFG: u32 = 0xC001_0296;
 const MSR_AMD_HWCR: u32 = 0xC001_0015;
 const MSR_AMD_PSTATE_CTL: u32 = 0xC001_0062;
+const MSR_AMD_PSTATE_STS: u32 = 0xC001_0063;
 const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
 const HWCR_CPB_DIS: u64 = 1 << 25;
 const AP_IDLE_SPINS: u32 = 16_000;
+
+#[repr(align(64))]
+struct CoreIdleSlot {
+    apic_id: AtomicU32,
+    flags: AtomicU32,
+    sleep_returns: AtomicU64,
+    sleep_tsc: AtomicU64,
+    last_hw_state: AtomicU32,
+}
+
+const CORE_IDLE_ONLINE_BIT: u32 = 1 << 0;
+const CORE_IDLE_PRIMARY_BIT: u32 = 1 << 1;
+
+impl CoreIdleSlot {
+    const fn new() -> Self {
+        Self {
+            apic_id: AtomicU32::new(u32::MAX),
+            flags: AtomicU32::new(0),
+            sleep_returns: AtomicU64::new(0),
+            sleep_tsc: AtomicU64::new(0),
+            last_hw_state: AtomicU32::new(0),
+        }
+    }
+
+    fn mark_online(&self, primary: bool) {
+        let bits = CORE_IDLE_ONLINE_BIT | if primary { CORE_IDLE_PRIMARY_BIT } else { 0 };
+        self.flags.store(bits, Ordering::Release);
+    }
+}
+
+static CORE_IDLE: [CoreIdleSlot; MAX_WORKERS] = [const { CoreIdleSlot::new() }; MAX_WORKERS];
+static NEXT_LOGICAL_SLOT: AtomicUsize = AtomicUsize::new(1);
+
+// Reads AMD Zen hardware P-state status (0xC001_0063) and HWCR.CpbDis (0xC001_0015 bit 25)
+// locally on the calling thread and stores the packed state in CORE_IDLE[logical_slot].
+pub fn record_local_hw_clock_state() {
+    if !crate::power::has_amd_pstates() && AMD_IDLE_MAX_PSTATE.load(Ordering::Relaxed) == u32::MAX {
+        return;
+    }
+    let Some(sts) = crate::idt::safe_rdmsr_local(MSR_AMD_PSTATE_STS) else {
+        return;
+    };
+    let Some(hwcr) = crate::idt::safe_rdmsr_local(MSR_AMD_HWCR) else {
+        return;
+    };
+    let packed = cranos_runtime::core_idle::pack_hw_clock_state(
+        (sts & 0x7) as u8,
+        (hwcr & HWCR_CPB_DIS) != 0,
+    );
+    let slot = LOGICAL_SLOT.with(Cell::get);
+    if slot < MAX_WORKERS {
+        CORE_IDLE[slot].last_hw_state.store(packed, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_sleep_return(elapsed_tsc: u64) {
+    let slot = LOGICAL_SLOT.with(Cell::get);
+    if slot < MAX_WORKERS {
+        let entry = &CORE_IDLE[slot];
+        entry.sleep_returns.fetch_add(1, Ordering::Relaxed);
+        entry.sleep_tsc.fetch_add(elapsed_tsc, Ordering::Relaxed);
+    }
+    record_local_hw_clock_state();
+}
 /// This core refills the sound device for a late desktop core while it has no other work. Virtual
 /// machines reserve the cores from the top down, so it is the last one that they take.
 const SOUND_SLOT: usize = 1;
@@ -128,6 +194,7 @@ fn throttle_parked_ap_pstate() {
 #[inline]
 pub fn enter_deep_idle_sti() {
     let port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     if port != 0 {
         unsafe {
             asm!(
@@ -143,6 +210,8 @@ pub fn enter_deep_idle_sti() {
     } else {
         unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
     }
+    let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+    record_sleep_return(dt);
 }
 
 /// Permanently parks an unused SMT sibling or late AP in the deepest available sleep state.
@@ -152,8 +221,10 @@ fn park_forever_deep() -> ! {
         lapic.mask_non_timer_lvts();
         lapic.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
     }
+    record_local_hw_clock_state();
     let port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
     loop {
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         if port != 0 {
             unsafe {
                 asm!(
@@ -168,6 +239,8 @@ fn park_forever_deep() -> ! {
         } else {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
+        let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+        record_sleep_return(dt);
     }
 }
 
@@ -294,6 +367,7 @@ static DISPATCH: WorkDispatch = WorkDispatch {
 
 thread_local! {
     static PHYSICAL_SLOT: Cell<usize> = const { Cell::new(0) };
+    static LOGICAL_SLOT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Returns the physical core slot (`0` on BSP, `1..phys` on pooled APs) of the calling processor.
@@ -356,7 +430,10 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
 
     let primary_slot = worker_id as usize;
     PHYSICAL_SLOT.with(|c| c.set(primary_slot));
+    let logical_slot = NEXT_LOGICAL_SLOT.load(Ordering::Acquire).min(MAX_WORKERS - 1);
+    LOGICAL_SLOT.with(|c| c.set(logical_slot));
     let primary = !is_smt_secondary_thread();
+    CORE_IDLE[logical_slot].mark_online(primary);
     let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
     let until_interrupt = sleeps_until_interrupt();
     // Snapshot the epoch before reporting readiness. The bootstrap processor
@@ -486,6 +563,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 if let Some(ref l) = lapic {
                     l.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
                 }
+                // Reconcile P-state/boost immediately before returning to idle sleep so a
+                // dedicated AP whose POLICY_EPOCH advanced while reserved never stays at P0.
+                crate::power::apply_current_core_policy();
                 let _ = slot.gate.mark_ap_done();
                 while !slot.gate.is_releasing() {
                     core::hint::spin_loop();
@@ -885,6 +965,8 @@ pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
     USE_MWAIT_IDLE.store(has_monitor && !is_hypervisor, Ordering::Release);
     let cc6_port = probe_amd_cc6_port(is_hypervisor);
     AMD_CC6_IO_PORT.store(cc6_port, Ordering::Release);
+    CORE_IDLE[0].apic_id.store(0, Ordering::Release);
+    CORE_IDLE[0].mark_online(true);
 
     let Some(madt) = acpi::parse_madt(rsdp_addr) else {
         kprintln!("[smp] ACPI MADT not found; running single-core");
@@ -902,6 +984,7 @@ pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
     let bsp_id = lapic.current_id();
     BSP_APIC_ID.store(bsp_id, Ordering::Release);
     PRIMARY_APIC_IDS[0].store(bsp_id, Ordering::Release);
+    CORE_IDLE[0].apic_id.store(bsp_id, Ordering::Release);
 
     // Exclude the broadcast ID and IDs that would truncate in xAPIC mode.
     let broadcast = if lapic.x2apic { u32::MAX } else { 0xff };
@@ -985,6 +1068,9 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
         cpu::busy_wait_us,
         |id, stack_top| {
             let slot = physical_cores();
+            let logical_slot = online_cores().min(MAX_WORKERS - 1);
+            NEXT_LOGICAL_SLOT.store(logical_slot, Ordering::Release);
+            CORE_IDLE[logical_slot].apic_id.store(id, Ordering::Release);
             // Allocate a distinct TLS block per AP startup entry (including SMT
             // siblings and late APs) so parked siblings never alias a primary core's
             // `%fs:` TCB even though `slot` stays unchanged for siblings.
@@ -1066,6 +1152,57 @@ pub fn physical_cores() -> usize {
 pub fn has_reserved_dedicated_aps() -> bool {
     let phys = physical_cores().min(MAX_WORKERS);
     (1..phys).any(|slot| DEDICATED_SLOTS[slot].gate.is_reserved())
+}
+
+/// Wakes every currently reserved dedicated AP core (vCPU pool workers and dedicated
+/// service APs) via LAPIC IPI so sleeping dedicated cores reconcile host-wide policy updates.
+pub fn wake_reserved_dedicated_aps() {
+    let phys = physical_cores().min(MAX_WORKERS);
+    for slot in 1..phys {
+        if DEDICATED_SLOTS[slot].gate.is_reserved() {
+            let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+            if apic_id != u32::MAX {
+                wake_ap(apic_id);
+            }
+        }
+    }
+}
+
+/// Appends the per-logical-thread `"core_idle"` telemetry array into a `/vm/status` JSON object.
+pub fn append_core_idle_field_to_vm_status_json(out: &mut alloc::string::String) {
+    use cranos_runtime::core_idle::{
+        CoreIdleSample, append_core_idle_field_to_json_object, tsc_ticks_to_us,
+        unpack_hw_clock_state,
+    };
+
+    let tsc_hz = cpu::tsc_hz();
+    let total = online_cores().min(MAX_WORKERS);
+    let mut samples = [CoreIdleSample {
+        id: 0,
+        apic_id: 0,
+        primary: true,
+        sleep_returns: 0,
+        sleep_us: 0,
+        hw_clock: None,
+    }; MAX_WORKERS];
+    let mut count = 0usize;
+    for (idx, slot) in CORE_IDLE.iter().take(total).enumerate() {
+        let flags = slot.flags.load(Ordering::Acquire);
+        if (flags & CORE_IDLE_ONLINE_BIT) == 0 && idx > 0 {
+            continue;
+        }
+        let apic_id = slot.apic_id.load(Ordering::Relaxed);
+        samples[count] = CoreIdleSample {
+            id: idx as u8,
+            apic_id: if apic_id == u32::MAX { 0 } else { apic_id },
+            primary: (flags & CORE_IDLE_PRIMARY_BIT) != 0 || idx == 0,
+            sleep_returns: slot.sleep_returns.load(Ordering::Relaxed),
+            sleep_us: tsc_ticks_to_us(slot.sleep_tsc.load(Ordering::Relaxed), tsc_hz),
+            hw_clock: unpack_hw_clock_state(slot.last_hw_state.load(Ordering::Relaxed)),
+        };
+        count += 1;
+    }
+    append_core_idle_field_to_json_object(out, &samples[..count]);
 }
 
 /// Flushes caches and parks all online pooled AP cores into `cli; hlt` before ACPI S3 sleep.
@@ -1159,6 +1296,9 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
     let mut online = 1usize;
     let mut phys = 1usize;
     for ap in saved.as_slice() {
+        let logical_slot = online.min(MAX_WORKERS - 1);
+        NEXT_LOGICAL_SLOT.store(logical_slot, Ordering::Release);
+        CORE_IDLE[logical_slot].apic_id.store(ap.apic_id, Ordering::Release);
         let mailbox = MAILBOX_PHYS as *mut ApMailbox;
         unsafe {
             mailbox.write(ApMailbox {

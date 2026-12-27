@@ -1735,6 +1735,7 @@ pub(super) struct ApHostContext {
     pub(super) last_vmcb_pa: u64,
     pub(super) vmcb_clean_supported: bool,
     pub(super) flush_by_asid: bool,
+    pub(super) policy_epoch: u64,
 }
 
 pub(super) struct VcpuExecContext {
@@ -1754,7 +1755,6 @@ pub(super) struct VcpuExecContext {
     vlapic: VirtualLapic,
     apic_base: u64,
     local_npt_gen: u64,
-    policy_epoch: u64,
     halted: bool,
     waiting_pooled_vfs: bool,
     vintr_armed: bool,
@@ -1807,7 +1807,6 @@ impl VcpuExecContext {
             vlapic,
             apic_base,
             local_npt_gen: 0,
-            policy_epoch: 0,
             halted: false,
             waiting_pooled_vfs: false,
             vintr_armed: false,
@@ -2031,7 +2030,7 @@ pub(super) unsafe fn run_vcpu_slice(
     let mut guest_xcr0 = vc.guest_xcr0;
     let mut apic_base = vc.apic_base;
     let mut local_npt_gen = vc.local_npt_gen;
-    let mut policy_epoch = vc.policy_epoch;
+    let mut policy_epoch = ap.policy_epoch;
     let mut halted = vc.halted;
     let mut waiting_pooled_vfs = vc.waiting_pooled_vfs;
     let mut vintr_armed = vc.vintr_armed;
@@ -2409,6 +2408,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         &mut host_timer,
                     );
                     crate::smp::enter_deep_idle_sti();
+                    crate::power::sync_current_core_policy(&mut policy_epoch);
                     if let ApHostTimer::Oneshot {
                         expired_possible, ..
                     } = &mut host_timer
@@ -3922,7 +3922,7 @@ pub(super) unsafe fn run_vcpu_slice(
     vc.guest_xcr0 = guest_xcr0;
     vc.apic_base = apic_base;
     vc.local_npt_gen = local_npt_gen;
-    vc.policy_epoch = policy_epoch;
+    ap.policy_epoch = policy_epoch;
     vc.halted = halted;
     vc.waiting_pooled_vfs = waiting_pooled_vfs;
     vc.vintr_armed = vintr_armed;
@@ -3980,7 +3980,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         last_vmcb_pa: 0,
         vmcb_clean_supported: svm_caps.vmcb_clean,
         flush_by_asid: svm_caps.flush_by_asid,
+        policy_epoch: 0,
     };
+    crate::power::sync_current_core_policy(&mut ap.policy_epoch);
     let mut vc = VcpuExecContext::new(
         vcpu_id,
         runner.pages.vmcb_pa,

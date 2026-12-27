@@ -403,6 +403,13 @@ fn read_amd_smn_tctl_c() -> Option<u8> {
     }
 }
 
+/// Returns whether AMD Zen hardware P-state MSRs (`0xC001_0062`/`0xC001_0063`/`0xC001_0015`)
+/// were detected and enabled on this CPU.
+#[inline]
+pub fn has_amd_pstates() -> bool {
+    HAS_AMD_PSTATES.load(Ordering::Relaxed)
+}
+
 /// Applies the active P-state and Core Performance Boost setting on the calling CPU core.
 pub fn apply_current_core_policy() {
     if !HAS_AMD_PSTATES.load(Ordering::Acquire) {
@@ -424,6 +431,7 @@ pub fn apply_current_core_policy() {
         }
         cpu::wrmsr(MSR_AMD_PSTATE_CTL, pstate as u64);
     }
+    smp::record_local_hw_clock_state();
 }
 
 /// Applies the active P-state and boost setting on the calling core if BSP updated the policy.
@@ -456,6 +464,7 @@ fn apply_policy_all_cores(pstate: u8, boost: bool, force: bool) {
     smp::parallel_run(cores, &|_wid, _total| {
         apply_current_core_policy();
     });
+    smp::wake_reserved_dedicated_aps();
 }
 
 fn interpolate_curve_shifted(temp_c: u8, ts: &[u8; 7], ds: &[u8; 7], shift_down: u8) -> u8 {

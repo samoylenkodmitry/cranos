@@ -3914,7 +3914,8 @@ impl NetStack {
             let body = crate::live_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/status" {
-            let body = crate::svm::status_json();
+            let mut body = crate::svm::status_json();
+            crate::smp::append_core_idle_field_to_vm_status_json(&mut body);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/virt/status" {
             let body = crate::vtx::virt_status_json();

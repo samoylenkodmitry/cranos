@@ -40,7 +40,7 @@ COLORS = ((255, 0, 135), (0, 224, 118))
 RECORD = re.compile(r"\[start\] first picture after (\d+) ms: guest runs (\d+), first read (\d+), "
                     r"window [-\d]+, (\d+) reads with (\d+) KiB took (\d+) ms, processors worked (\d+) ms, "
                     r"(\d+) runs of the guest (\d+) ms, (\d+) copies of 2 MiB (\d+) ms, (\d+) empty 2 MiB (\d+) ms, "
-                    r"(\d+) short waits (\d+) ms")
+                    r"(\d+) short waits (\d+) ms, (\d+) reads waited for the desktop core (\d+) ms")
 
 
 class GuestImage(Image):
@@ -118,10 +118,11 @@ def check_record(log, offset, elapsed_ms):
     """CranOS writes the steps of the start after the first picture. Their order and their sizes must fit."""
     wait_for("record of the start", lambda: RECORD.search(log.read_bytes()[offset:].decode(errors="replace")), 5)
     line = RECORD.search(log.read_bytes()[offset:].decode(errors="replace"))
-    picture, runs, read, reads, kib, waited, worked, entries, inside, copies, copied, _, emptied, _, idle = map(
+    picture, runs, read, reads, kib, waited, worked, entries, inside, copies, copied, _, emptied, _, idle, taken, queued = map(
         int, line.groups())
     assert runs <= read <= picture <= elapsed_ms + 50, line[0]
     assert reads and kib and worked and waited <= picture, line[0]
+    assert 0 < taken <= reads and queued <= waited, line[0]
     # The work of a processor counts at the end of its turn, and its parts count at once.
     assert entries and copies and 0 < inside + idle <= worked + 50 and copied + emptied <= worked + waited, line[0]
     print(line[0], flush=True)

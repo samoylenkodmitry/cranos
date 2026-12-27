@@ -32,13 +32,16 @@ pub enum Part {
     Empty,
     /// The guest had no work, and its processor waited without giving its core away.
     Wait,
+    /// A read of the image waited until the desktop core took it. This time is a part of the time of the read.
+    Taken,
 }
 
-const PARTS: [(Part, &str); 4] = [
+const PARTS: [(Part, &str); 5] = [
     (Part::Inside, "runs of the guest"),
     (Part::Copy, "copies of 2 MiB"),
     (Part::Empty, "empty 2 MiB"),
     (Part::Wait, "short waits"),
+    (Part::Taken, "reads waited for the desktop core"),
 ];
 
 /// A reason for which the guest leaves its processor. CranOS then works on an answer.

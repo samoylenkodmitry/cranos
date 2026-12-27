@@ -44,8 +44,9 @@ pub struct ApBlkChannel {
     image: SpinMutex<Option<ImageRead>>,
     replied: AtomicU64,
     asked: AtomicU64,
-    /// The bytes and the time of the last reply. Only the desktop core uses them.
-    last: [AtomicU64; 2],
+    /// The bytes of the last reply, its time and the time until the desktop core took the request. Only the
+    /// desktop core uses them.
+    last: [AtomicU64; 3],
     failed: AtomicBool,
 }
 
@@ -59,7 +60,7 @@ impl ApBlkChannel {
             image: SpinMutex::new(None),
             replied: AtomicU64::new(0),
             asked: AtomicU64::new(0),
-            last: [const { AtomicU64::new(0) }; 2],
+            last: [const { AtomicU64::new(0) }; 3],
             failed: AtomicBool::new(false),
         }
     }
@@ -101,9 +102,10 @@ impl ApBlkChannel {
         self.replied.load(Ordering::Relaxed)
     }
 
-    /// The bytes of the reply that ended last, and the time from its request. Only for the desktop core.
-    pub fn last_reply(&self) -> (u64, u64) {
-        (self.last[0].load(Ordering::Relaxed), self.last[1].load(Ordering::Relaxed))
+    /// The bytes of the reply that ended last, the time from its request, and the part of this time until
+    /// the desktop core took the request. Only for the desktop core.
+    pub fn last_reply(&self) -> [u64; 3] {
+        self.last.each_ref().map(|value| value.load(Ordering::Relaxed))
     }
 
     /// The volume lost a write of the guest.
@@ -161,6 +163,10 @@ impl ApBlkChannel {
         }
         let mut job = self.job.lock();
         let request = self.request.lock().take();
+        let asked = self.asked.load(Ordering::Relaxed);
+        if request.is_some() {
+            self.last[2].store(crate::cpu::now_nanos().saturating_sub(asked), Ordering::Relaxed);
+        }
         let Some(reply) = work(request, &mut job) else {
             return false;
         };
@@ -169,7 +175,7 @@ impl ApBlkChannel {
         let reply = reply.unwrap_or_default();
         let now = crate::cpu::now_nanos();
         self.last[0].store(reply.len() as u64, Ordering::Relaxed);
-        self.last[1].store(now.saturating_sub(self.asked.load(Ordering::Relaxed)), Ordering::Relaxed);
+        self.last[1].store(now.saturating_sub(asked), Ordering::Relaxed);
         *self.reply.lock() = reply;
         self.replied.store(now, Ordering::Relaxed);
         self.mailbox.complete(ok)

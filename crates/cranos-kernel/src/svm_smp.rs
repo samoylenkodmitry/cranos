@@ -4104,9 +4104,10 @@ fn serve_disks(
     let image = &SMP_APP_BLK_CHANNELS[slot_idx];
     let mut ended = file.as_mut().is_some_and(|file| image.service_once(file));
     if ended {
-        let (bytes, ns) = image.last_reply();
+        let [bytes, ns, until_taken] = image.last_reply();
         shared.start.mark(Step::Read, crate::cpu::now_nanos);
         shared.start.read(bytes, ns);
+        shared.start.part(Part::Taken, || until_taken);
     }
     ended |= volume
         .as_mut()

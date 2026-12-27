@@ -7,24 +7,21 @@ use alloc::vec::Vec;
 
 use super::manifest::{put_lapic, put_vcpu, take_lapic, take_vcpu};
 use super::{
-    BinReader, BinWriter, MAX_WIN_MANIFEST_BYTES, MAX_WIN_XSAVE_BYTES, WIN_VMCB_SAVE_BYTES, WinSnapshotManifest,
-    WinVcpuState, decode_manifest, encode_manifest,
+    BinReader, BinWriter, MAX_WIN_MANIFEST_BYTES, MAX_WIN_XSAVE_BYTES, WIN_VMCB_SAVE_BYTES,
+    WinSnapshotManifest, WinVcpuState, decode_manifest, encode_manifest,
 };
 use crate::guest_apics::Start;
 use crate::guest_tcp::LocalTcpServer;
 use crate::virtual_nvme::CowRun;
 use crate::vlapic::VlapicState;
 
-/// The copy of a Windows with one processor. Each CranOS can read it.
 const VERSION: u32 = 1;
-/// Like [`VERSION`], and the other processors stand at the end. A CranOS that does not know it prepares Windows again.
 const MORE_PROCESSORS: u32 = 2;
 const MAX_OTHERS: usize = 63;
 const MAX_MTRR_BYTES: usize = 4096;
 const MAX_DISKS: usize = 4;
 const MAX_RUNS: usize = 1 << 20;
 const COW_RUN_WIRE_BYTES: usize = 13;
-/// 16 GiB.
 const MAX_PAGES: usize = 1 << 22;
 
 /// One processor after the first one. A processor that waits for its start message has no registers of worth.
@@ -119,16 +116,37 @@ impl StoredWindows {
                 return Err("too many processors");
             }
             others.put_u32(self.others.len() as u32);
-            self.others.iter().try_for_each(|one| one.put(&mut others))?;
+            self.others
+                .iter()
+                .try_for_each(|one| one.put(&mut others))?;
         }
         let others = others.into_vec();
-        let exact_len = 4 + 32 + 4 + manifest_bytes.len() + 1 + 4 + agent_bytes.len() + disks_bytes + others.len();
+        let exact_len = 4
+            + 32
+            + 4
+            + manifest_bytes.len()
+            + 1
+            + 4
+            + agent_bytes.len()
+            + disks_bytes
+            + others.len();
 
         out.clear();
         out.reserve(exact_len);
-        let version = if others.is_empty() { VERSION } else { MORE_PROCESSORS };
+        let version = if others.is_empty() {
+            VERSION
+        } else {
+            MORE_PROCESSORS
+        };
         out.extend_from_slice(&version.to_le_bytes());
-        encode_body(out, &self.processor, &manifest_bytes, self.network_card, &agent_bytes, &self.disks);
+        encode_body(
+            out,
+            &self.processor,
+            &manifest_bytes,
+            self.network_card,
+            &agent_bytes,
+            &self.disks,
+        );
         out.extend_from_slice(&others);
         Ok(())
     }
@@ -150,7 +168,11 @@ impl StoredWindows {
         let manifest = manifest.map_err(|_| "the state of Windows is damaged")?;
         let network_card = reader.take_bool()?;
         let agent = reader.take_bytes(64)?;
-        let agent = if agent.is_empty() { None } else { Some(LocalTcpServer::decode_end(&agent)?) };
+        let agent = if agent.is_empty() {
+            None
+        } else {
+            Some(LocalTcpServer::decode_end(&agent)?)
+        };
         let count = reader.take_u32()? as usize;
         if count > MAX_DISKS {
             return Err("too many disks");
@@ -165,12 +187,20 @@ impl StoredWindows {
             if !(1..=MAX_OTHERS).contains(&count) {
                 return Err("a wrong number of processors");
             }
+            others.reserve_exact(count);
             for _ in 0..count {
                 others.push(StoredProcessor::take(&mut reader)?);
             }
         }
         reader.finish()?;
-        Ok(Self { processor, manifest, others, network_card, agent, disks })
+        Ok(Self {
+            processor,
+            manifest,
+            others,
+            network_card,
+            agent,
+            disks,
+        })
     }
 }
 
@@ -214,7 +244,10 @@ fn validate_disks(disks: &[Vec<CowRun>]) -> Result<usize, &'static str> {
             if run.first < end || run.pages == 0 || pages > MAX_PAGES {
                 return Err("the changed pages have a wrong order");
             }
-            end = run.first.checked_add(run.pages.into()).ok_or("the changed pages have a wrong order")?;
+            end = run
+                .first
+                .checked_add(run.pages.into())
+                .ok_or("the changed pages have a wrong order")?;
         }
         total_bytes = total_bytes
             .checked_add(4 + runs.len().saturating_mul(COW_RUN_WIRE_BYTES))
@@ -235,12 +268,19 @@ fn step_run(
         1 => true,
         _ => return Err("invalid boolean in Windows snapshot blob"),
     };
-    let run = CowRun { first, pages: run_pages, dropped };
+    let run = CowRun {
+        first,
+        pages: run_pages,
+        dropped,
+    };
     *pages = pages.saturating_add(run.pages as usize);
     if run.first < *end || run.pages == 0 || *pages > MAX_PAGES {
         return Err("the changed pages have a wrong order");
     }
-    *end = run.first.checked_add(run.pages.into()).ok_or("the changed pages have a wrong order")?;
+    *end = run
+        .first
+        .checked_add(run.pages.into())
+        .ok_or("the changed pages have a wrong order")?;
     Ok(run)
 }
 

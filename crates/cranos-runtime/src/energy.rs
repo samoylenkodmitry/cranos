@@ -1,13 +1,10 @@
 //! The power of the processor. The processor counts its energy in a register of 32 bits that begins again
 //! after some minutes, so CranOS reads it about once in a second.
 
-/// The least time between two readings. A shorter time gives a rough number.
 const STEP_NS: u64 = 1_000_000_000;
-/// After a longer pause the register can have passed its end more than once.
 const LONGEST_NS: u64 = 60_000_000_000;
 
 pub struct EnergyMeter {
-    /// The register counts in parts of a joule: 1 / 2^exponent.
     exponent: u32,
     last: Option<(u32, u64)>,
 }

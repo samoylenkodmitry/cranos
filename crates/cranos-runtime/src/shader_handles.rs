@@ -1024,6 +1024,17 @@ fn slot_get_handle<P>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct StageLookupQuery<'a> {
+    requester: SurfaceScope,
+    source_kind: ShaderSourceKind,
+    source_hash: u64,
+    constants: &'a [(&'a str, f64)],
+    entry: &'a str,
+    semantic_v1_entry: &'a str,
+    target_sm: u32,
+}
+
 impl<P> ShaderHandleRegistry<P> {
     /// Creates a new registry configured with an optional active GPU SM target and optional
     /// pinned compiler ID (`0` allows initial pinning from an embedded/base `CRNP` v2 pack).
@@ -1370,17 +1381,19 @@ impl<P> ShaderHandleRegistry<P> {
         reclaimed
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn locate_pack_stage(
         &self,
-        requester: SurfaceScope,
-        source_kind: ShaderSourceKind,
-        source_hash: u64,
-        constants: &[(&str, f64)],
-        entry: &str,
-        semantic_v1_entry: &str,
-        target_sm: u32,
+        query: StageLookupQuery<'_>,
     ) -> Result<LocatedPackStage<'_>, ShaderRegistryError> {
+        let StageLookupQuery {
+            requester,
+            source_kind,
+            source_hash,
+            constants,
+            entry,
+            semantic_v1_entry,
+            target_sm,
+        } = query;
         if !is_supported_sm(target_sm) {
             return Err(ShaderRegistryError::UnsupportedSm(target_sm));
         }
@@ -1479,7 +1492,10 @@ impl<P> ShaderHandleRegistry<P> {
 
     /// Probes pack visibility and handle cache for `requester`, returning raw validated `CRNV`
     /// bytes only on a cache miss so GPU upload can execute without holding registry locks.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public shader lookup API preserves flat stage query parameters"
+    )]
     pub fn resolve_cached_stage(
         &self,
         requester: SurfaceScope,
@@ -1490,7 +1506,7 @@ impl<P> ShaderHandleRegistry<P> {
         semantic_v1_entry: &str,
         target_sm: u32,
     ) -> Result<StageLookupResult, ShaderRegistryError> {
-        let located = self.locate_pack_stage(
+        let located = self.locate_pack_stage(StageLookupQuery {
             requester,
             source_kind,
             source_hash,
@@ -1498,7 +1514,7 @@ impl<P> ShaderHandleRegistry<P> {
             entry,
             semantic_v1_entry,
             target_sm,
-        )?;
+        })?;
         if let Some(cached) = self.stage_cache.get(&located.key, located.pack_owner)
             && let Some(stored) = self.get_handle(cached)
             && stored.attr.pack_id == Some(located.pack_id)
@@ -1514,7 +1530,10 @@ impl<P> ShaderHandleRegistry<P> {
     /// Resolves a shader stage from verified packs visible to `requester`, validates `CRNV` SM/format,
     /// invokes `build_payload`, and returns a cached or newly minted opaque handle attributed to the
     /// pack's `(owner, compiler_id, source_hash, target_sm)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public shader resolution API preserves flat stage query parameters"
+    )]
     pub fn resolve_and_mint<F, E>(
         &mut self,
         requester: SurfaceScope,
@@ -1530,7 +1549,7 @@ impl<P> ShaderHandleRegistry<P> {
         F: FnMut(&CrnvBlob<'_>) -> Result<P, E>,
     {
         let located = self
-            .locate_pack_stage(
+            .locate_pack_stage(StageLookupQuery {
                 requester,
                 source_kind,
                 source_hash,
@@ -1538,7 +1557,7 @@ impl<P> ShaderHandleRegistry<P> {
                 entry,
                 semantic_v1_entry,
                 target_sm,
-            )
+            })
             .map_err(ResolveStageError::Registry)?;
 
         if let Some(cached) = self.stage_cache.get(&located.key, located.pack_owner)

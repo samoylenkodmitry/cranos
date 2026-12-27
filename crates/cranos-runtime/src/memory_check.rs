@@ -4,8 +4,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
+use crate::notices::push_u64_dec;
 use cranos_boot_info::bad_memory::{Added, BadPages, PAGE};
 
 /// The largest block of one job. A guest gets its memory in the same blocks.
@@ -14,12 +14,8 @@ pub const BLOCK: u64 = 2 << 20;
 pub const MIN_BLOCK: u64 = 64 << 10;
 /// The work between two looks at the stop signal.
 pub const STEP: u64 = 16 << 10;
-/// Each bit has both values two times.
 const PASSES: u32 = 4;
-/// The passes after a wrong word. They tell a bad page from a single wrong read.
 const MORE_PASSES: u32 = 32;
-/// The core loses a block when a program needs the core or the memory. After this many tries the
-/// round goes on without the block.
 const TRIES: u8 = 8;
 
 const PAGES: usize = (BLOCK / PAGE) as usize;
@@ -33,10 +29,12 @@ pub trait Memory {
     fn read(&mut self, address: u64) -> u64;
 }
 
-/// The value of the word at `address` in this pass. The third pass gives each address its own value,
-/// so it also finds two addresses that reach the same word.
 fn pattern(address: u64, pass: u32) -> u64 {
-    let value = if pass & 2 == 0 { 0x5555_aaaa_5555_aaaa } else { address.wrapping_mul(0x9e37_79b9_7f4a_7c15) };
+    let value = if pass & 2 == 0 {
+        0x5555_aaaa_5555_aaaa
+    } else {
+        address.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    };
     if pass & 1 == 0 { value } else { !value }
 }
 
@@ -51,7 +49,6 @@ pub struct Wrong {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     start: u64,
-    /// The number of passes with a wrong word, for each page.
     passes: [u8; PAGES],
     pub first: Option<Wrong>,
 }
@@ -80,10 +77,23 @@ impl Found {
 
 /// Checks the pages from `start` to `end`, at most one [`BLOCK`]. `go_on` runs before each [`STEP`].
 /// With its first `false` the check ends and gives no result. It does not touch the memory after that.
-pub fn check(memory: &mut impl Memory, start: u64, end: u64, mut go_on: impl FnMut() -> bool) -> Option<Found> {
+pub fn check(
+    memory: &mut impl Memory,
+    start: u64,
+    end: u64,
+    mut go_on: impl FnMut() -> bool,
+) -> Option<Found> {
     debug_assert!(start.is_multiple_of(PAGE) && end.is_multiple_of(PAGE) && end - start <= BLOCK);
-    let mut found = Found { start, passes: [0; PAGES], first: None };
-    let steps = || (start..end).step_by(STEP as usize).map(|from| (from, end.min(from + STEP)));
+    let mut found = Found {
+        start,
+        passes: [0; PAGES],
+        first: None,
+    };
+    let steps = || {
+        (start..end)
+            .step_by(STEP as usize)
+            .map(|from| (from, end.min(from + STEP)))
+    };
     let words = |(from, to): (u64, u64)| (from..to).step_by(8);
     let mut pass = 0;
     while pass < PASSES || (found.first.is_some() && pass < PASSES + MORE_PASSES) {
@@ -106,7 +116,11 @@ pub fn check(memory: &mut impl Memory, start: u64, end: u64, mut go_on: impl FnM
                     let (wrote, read) = (pattern(address, pass), memory.read(address));
                     if read != wrote {
                         wrong = true;
-                        found.first.get_or_insert(Wrong { address, wrote, read });
+                        found.first.get_or_insert(Wrong {
+                            address,
+                            wrote,
+                            read,
+                        });
                     }
                 }
                 found.passes[((page - start) >> PAGE_SHIFT) as usize] += u8::from(wrong);
@@ -131,7 +145,6 @@ pub struct Area {
 pub struct Round {
     areas: Vec<Area>,
     area: usize,
-    /// The part of the present area that the round has left behind.
     behind: u64,
     tries: u8,
     checked: u64,
@@ -139,7 +152,10 @@ pub struct Round {
 
 impl Round {
     pub fn new(areas: Vec<Area>) -> Self {
-        Self { areas, ..Self::default() }
+        Self {
+            areas,
+            ..Self::default()
+        }
     }
 
     pub fn total(&self) -> u64 {
@@ -164,7 +180,9 @@ impl Round {
 
     /// The round goes on after the block. `part` was free and is checked now.
     pub fn done(&mut self, part: Option<(u64, u64)>) {
-        let Some((start, end)) = self.next() else { return };
+        let Some((start, end)) = self.next() else {
+            return;
+        };
         let area = self.areas[self.area];
         self.tries = 0;
         self.checked += part.map_or(0, |(from, to)| to - from);
@@ -203,7 +221,6 @@ pub struct Report {
     pub in_use: u32,
 }
 
-/// The number of addresses in a [`Report`].
 const SHOWN: usize = 8;
 
 /// The notice for a new bad page. A program could have used the memory before.
@@ -218,7 +235,6 @@ uses this part. Files can be damaged. Test the memory modules.";
 pub struct Notices {
     /// The pages that a notice named as in use. A file keeps them for the next start.
     pub in_use: BadPages,
-    /// The last notice of this round. The same words two times say nothing new.
     said: Option<&'static str>,
 }
 
@@ -234,7 +250,11 @@ impl Notices {
 
     /// The notice for the present state. `new` tells that a page joined the list of bad pages.
     pub fn next(&mut self, new: bool, in_use: &[u64]) -> Option<&'static str> {
-        let newly_used = in_use.iter().filter(|&&page| self.in_use.add(page) == Added::New).count() > 0;
+        let newly_used = in_use
+            .iter()
+            .filter(|&&page| self.in_use.add(page) == Added::New)
+            .count()
+            > 0;
         let notice = match (newly_used, new) {
             (true, _) => NOTICE_IN_USE,
             // The notice about a page in use says more.
@@ -245,9 +265,30 @@ impl Notices {
     }
 }
 
+fn push_hex_prefixed_u64(out: &mut String, mut val: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("0x");
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
+    while val != 0 {
+        buf[len] = HEX[(val & 0xF) as usize];
+        val >>= 4;
+        len += 1;
+    }
+    for &b in buf[..len].iter().rev() {
+        out.push(b as char);
+    }
+}
+
 fn write_gib(bytes: u64, out: &mut String) {
     let tenths = (bytes >> 20) * 10 / 1024;
-    let _ = write!(out, "{}.{}", tenths / 10, tenths % 10);
+    push_u64_dec(out, tenths / 10);
+    out.push('.');
+    push_u64_dec(out, tenths % 10);
 }
 
 impl Report {
@@ -288,14 +329,15 @@ impl Report {
             0 => out.push_str("no bad page"),
             1 => out.push_str("1 bad page"),
             many => {
-                let _ = write!(out, "{many} bad pages");
+                push_u64_dec(out, u64::from(many));
+                out.push_str(" bad pages");
             }
         }
     }
 
     /// One line for a person.
     pub fn line(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(48);
         self.write_line_into(&mut out);
         out
     }
@@ -313,7 +355,9 @@ impl Report {
             (_, 0) => out.push_str("CranOS does not use the bad memory."),
             (1, _) => out.push_str("The firmware or CranOS still uses this page."),
             (_, some) => {
-                let _ = write!(out, "The firmware or CranOS still uses {some} of these pages.");
+                out.push_str("The firmware or CranOS still uses ");
+                push_u64_dec(out, u64::from(some));
+                out.push_str(" of these pages.");
             }
         }
         out.push_str(" Test the memory modules. ");
@@ -324,15 +368,15 @@ impl Report {
 
     /// The state of the bad pages and what the person can do.
     pub fn detail(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(160);
         self.write_detail_into(&mut out);
         out
     }
 
     fn write_addresses_into(&self, text: &mut String) {
-        for (idx, address) in self.bad.iter().enumerate() {
+        for (idx, &address) in self.bad.iter().enumerate() {
             text.push_str(if idx == 0 { "Address " } else { ", " });
-            let _ = write!(text, "{address:#x}");
+            push_hex_prefixed_u64(text, address);
         }
         if self.bad_pages as usize > self.bad.len() {
             text.push_str(" and more");
@@ -343,26 +387,30 @@ impl Report {
     pub fn write_json_into(&self, out: &mut String) {
         out.clear();
         out.reserve(96 + self.bad.len() * 14);
-        let state = if self.runs { "runs" } else { "done" };
-        let _ = write!(
-            out,
-            "{{\"state\":\"{state}\",\"checked_mib\":{},\"total_mib\":{},\"bad_pages\":{},\"in_use\":{},\"bad\":[",
-            self.checked >> 20,
-            self.total >> 20,
-            self.bad_pages,
-            self.in_use,
-        );
-        for (idx, address) in self.bad.iter().enumerate() {
+        out.push_str("{\"state\":\"");
+        out.push_str(if self.runs { "runs" } else { "done" });
+        out.push_str("\",\"checked_mib\":");
+        push_u64_dec(out, self.checked >> 20);
+        out.push_str(",\"total_mib\":");
+        push_u64_dec(out, self.total >> 20);
+        out.push_str(",\"bad_pages\":");
+        push_u64_dec(out, u64::from(self.bad_pages));
+        out.push_str(",\"in_use\":");
+        push_u64_dec(out, u64::from(self.in_use));
+        out.push_str(",\"bad\":[");
+        for (idx, &address) in self.bad.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "\"{address:#x}\"");
+            out.push('"');
+            push_hex_prefixed_u64(out, address);
+            out.push('"');
         }
         out.push_str("]}");
     }
 
     pub fn json(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(96 + self.bad.len() * 14);
         self.write_json_into(&mut out);
         out
     }

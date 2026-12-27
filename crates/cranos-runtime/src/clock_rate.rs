@@ -10,27 +10,18 @@
 
 use alloc::string::String;
 
-/// No processor with AVX2 has a rate outside of these limits.
 const POSSIBLE_HZ: core::ops::RangeInclusive<u64> = 400_000_000..=10_000_000_000;
-/// Two short measurements without a pause differ less than this.
 const SHORT_PPM: u64 = 5_000;
 const SHORT_TRIES: usize = 8;
 
-/// The ACPI timer counts at this rate and shows at least 24 bits.
 const TIMER_HZ: u64 = 3_579_545;
 const WRAP: u64 = 1 << 24;
-/// The readings may add this error at most. The quartz of the timer adds up to about 50 ppm.
 const ERROR_PPM: u64 = 20;
-/// The first guest waits for the result. After this time a result with a larger error is good enough,
-/// because the first rate can be far worse.
 const LOOSE_AFTER_S: u64 = 2;
 const LOOSE_ERROR_PPM: u64 = 1_000;
-/// The measurement ends at this time in any case.
 const END_AFTER_S: u64 = 12;
-/// A result this far from the first rate needs a second one that agrees with it.
 const FAR_PPM: u64 = 50_000;
 const AGREE_PPM: u64 = 2_500;
-/// Two boots of one computer measure the same rate within this limit.
 const SAME_PPM: u64 = 100;
 
 /// Finds the port of the timer in the ACPI table `FACP`.
@@ -127,18 +118,13 @@ pub enum Rate {
 #[derive(Clone, Copy, Debug)]
 pub struct Check {
     begin: u64,
-    /// The time limits use the first rate. A false result must not move them.
     first: u64,
-    /// The first rate, or the far result that the next one has to confirm.
     expected: u64,
-    /// Length of the measurement with the far result, in cycles.
     far: Option<u64>,
     shown: u64,
     start: Reading,
     end: Reading,
     ticks: u64,
-    /// The timer starts again at zero after 4.7 seconds. After a longer time without a reading the number
-    /// of its rounds is a guess from the expected rate, and a wrong rate then confirms itself.
     sure: bool,
 }
 

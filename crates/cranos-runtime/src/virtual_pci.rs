@@ -13,7 +13,6 @@
 use alloc::vec::Vec;
 
 use crate::guest_acpi::{ACPI_ECAM_BASE, ACPI_PM1A_EVT_PORT};
-use crate::win_snapshot::bin::{BinReader, BinWriter};
 use crate::virtual_e1000::{
     E1000_DEVICE_ID, E1000_REVISION_ID, E1000_SUBSYS_DEVICE_ID, E1000_SUBSYS_VENDOR_ID,
     E1000_VENDOR_ID, VIRTUAL_E1000_BAR0_GPA, VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI,
@@ -24,6 +23,7 @@ use crate::virtual_nvme::{
 };
 use crate::virtual_xhci::{VIRTUAL_XHCI_BAR0_GPA, VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
 use crate::win_platform::{BOCHS_FB_GPA, BOCHS_FB_SIZE};
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 
 pub const BOCHS_MMIO_GPA: u64 = 0xC100_0000;
 pub const BOCHS_MMIO_SIZE: u64 = 0x1000;
@@ -43,9 +43,7 @@ pub const PCI_STATUS_CAP_LIST: u16 = 0x0010;
 pub const NVME_MSI_CAP_OFF: usize = 0x40;
 /// PCI Capability ID for Message Signaled Interrupts (MSI).
 pub const PCI_CAP_ID_MSI: u8 = 0x05;
-/// MSI Message Control read-only capability bits: 64-bit address (bit 7) + Per-Vector Masking (bit 8).
 const MSI_CTRL_RO_BITS: u16 = (1 << 7) | (1 << 8);
-/// MSI Message Control writable mask: MSI Enable (bit 0). MMC=0 (1 vector), so MME stays 0.
 const MSI_CTRL_RW_MASK: u16 = 0x0001;
 
 /// Edge-triggered x86 LAPIC MSI message decoded from `00:03.0`'s MSI capability registers.
@@ -241,7 +239,15 @@ struct PciDevice {
 }
 
 impl PciDevice {
-    fn new(dev: u8, func: u8, vendor: u16, device: u16, class: u8, subclass: u8, progif: u8) -> Self {
+    fn new(
+        dev: u8,
+        func: u8,
+        vendor: u16,
+        device: u16,
+        class: u8,
+        subclass: u8,
+        progif: u8,
+    ) -> Self {
         let mut cfg = [0u8; 256];
         cfg[0..2].copy_from_slice(&vendor.to_le_bytes());
         cfg[2..4].copy_from_slice(&device.to_le_bytes());
@@ -531,7 +537,11 @@ impl VirtualPciBus {
         if bus != 0 || reg >= 256 {
             return;
         }
-        let Some(d) = self.devices.iter_mut().find(|d| d.dev == dev && d.func == func) else {
+        let Some(d) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.dev == dev && d.func == func)
+        else {
             return;
         };
         d.write_masked(reg, width, val);
@@ -628,10 +638,8 @@ impl VirtualPciBus {
     fn dev_pci_state(&self, idx: usize, latch: PciIrqLatch) -> NvmePciState {
         let dev = &self.devices[idx];
         let cmd = dev.command();
-        let ctrl = u16::from_le_bytes([
-            dev.cfg[NVME_MSI_CAP_OFF + 2],
-            dev.cfg[NVME_MSI_CAP_OFF + 3],
-        ]);
+        let ctrl =
+            u16::from_le_bytes([dev.cfg[NVME_MSI_CAP_OFF + 2], dev.cfg[NVME_MSI_CAP_OFF + 3]]);
         let addr_lo = u32::from_le_bytes(
             dev.cfg[NVME_MSI_CAP_OFF + 4..NVME_MSI_CAP_OFF + 8]
                 .try_into()
@@ -833,11 +841,7 @@ impl VirtualPciBus {
 
     /// Recomputes `00:04.0` xHCI interrupt delivery across single-vector MSI (with Per-Vector
     /// Masking & pending latch) and level-triggered legacy INTx (GSI 10).
-    pub fn recompute_xhci_irq(
-        &mut self,
-        logical_asserted: bool,
-        new_event: bool,
-    ) -> NvmeIrqUpdate {
+    pub fn recompute_xhci_irq(&mut self, logical_asserted: bool, new_event: bool) -> NvmeIrqUpdate {
         let st = self.xhci_pci_state();
         Self::recompute_dev_irq(
             &mut self.devices[IDX_XHCI],
@@ -952,21 +956,35 @@ impl VirtualPciBus {
                         w.put_u32(size);
                         w.put_bool(sizing);
                     }
-                    BarKind::Mem32 { addr, size, flags, sizing } => {
+                    BarKind::Mem32 {
+                        addr,
+                        size,
+                        flags,
+                        sizing,
+                    } => {
                         w.put_u8(2);
                         w.put_u32(addr);
                         w.put_u32(size);
                         w.put_u32(flags);
                         w.put_bool(sizing);
                     }
-                    BarKind::Mem64Lo { addr_lo, size, flags, sizing } => {
+                    BarKind::Mem64Lo {
+                        addr_lo,
+                        size,
+                        flags,
+                        sizing,
+                    } => {
                         w.put_u8(3);
                         w.put_u32(addr_lo);
                         w.put_u64(size);
                         w.put_u32(flags);
                         w.put_bool(sizing);
                     }
-                    BarKind::Mem64Hi { addr_hi, size, sizing } => {
+                    BarKind::Mem64Hi {
+                        addr_hi,
+                        size,
+                        sizing,
+                    } => {
                         w.put_u8(4);
                         w.put_u32(addr_hi);
                         w.put_u64(size);

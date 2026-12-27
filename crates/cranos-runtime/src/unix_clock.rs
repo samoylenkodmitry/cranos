@@ -10,7 +10,6 @@ use crate::time_zone::{DateTime, days_in_month};
 
 const SECOND: i64 = 1_000_000_000;
 const UNKNOWN: i64 = i64::MIN;
-/// The hardware clock counts whole seconds, so a smaller difference says nothing.
 const STEP: i64 = 2 * SECOND;
 
 pub struct UnixClock(AtomicI64);
@@ -22,13 +21,17 @@ impl UnixClock {
 
     /// `boot_ns` is the time since the boot at which the Unix time was `unix_ns`.
     pub fn set(&self, unix_ns: i64, boot_ns: u64) {
-        self.0.store(unix_ns.saturating_sub_unsigned(boot_ns), Ordering::Release);
+        self.0
+            .store(unix_ns.saturating_sub_unsigned(boot_ns), Ordering::Release);
     }
 
     /// Takes the hardware clock. Returns `false` when the time of this clock is good enough.
     pub fn follow(&self, hardware: i64, boot_ns: u64) -> bool {
         let unix_ns = hardware.saturating_mul(SECOND);
-        if self.now_ns(boot_ns).is_some_and(|now| now.abs_diff(unix_ns) < STEP as u64) {
+        if self
+            .now_ns(boot_ns)
+            .is_some_and(|now| now.abs_diff(unix_ns) < STEP as u64)
+        {
             return false;
         }
         self.set(unix_ns, boot_ns);
@@ -63,7 +66,13 @@ pub type Registers = [u8; 7];
 /// not exist.
 pub fn hardware_time(registers: Registers) -> Option<i64> {
     let [second, minute, hour, day, month, year, mode] = registers;
-    let number = |v: u8| if mode & 0x04 != 0 { Some(v) } else { (v & 0x0F < 10).then_some((v >> 4) * 10 + (v & 0x0F)) };
+    let number = |v: u8| {
+        if mode & 0x04 != 0 {
+            Some(v)
+        } else {
+            (v & 0x0F < 10).then_some((v >> 4) * 10 + (v & 0x0F))
+        }
+    };
     let (afternoon, hour) = (hour & 0x80 != 0, number(hour & 0x7F)?);
     let hour = match mode & 0x02 != 0 {
         true => hour,

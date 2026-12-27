@@ -245,7 +245,10 @@ pub fn write_sse_done_into(
 
 /// Appends a complete non-streaming `chat.completion` JSON response directly into `out` with zero
 /// intermediate allocations.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public OpenAI completion serializer preserves flat wire fields"
+)]
 pub fn write_completion_json_into(
     out: &mut String,
     req_id: &str,
@@ -314,7 +317,10 @@ pub fn write_completion_json_into(
 
 /// Appends one `/desktop` JSON window object directly into `out` with zero intermediate
 /// allocations.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public /desktop JSON serializer preserves flat window geometry fields"
+)]
 pub fn write_desktop_window_json_into(
     out: &mut String,
     app_lower: &str,
@@ -327,6 +333,7 @@ pub fn write_desktop_window_json_into(
     w: i32,
     h: i32,
 ) {
+    out.reserve(112 + app_lower.len());
     out.push_str("{\"app\":\"");
     out.push_str(app_lower);
     out.push_str("\",\"ws\":");

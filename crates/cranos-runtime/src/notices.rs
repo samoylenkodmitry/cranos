@@ -343,6 +343,16 @@ impl Notice {
     }
 }
 
+struct NewNotice {
+    source: Source,
+    name: String,
+    title: String,
+    text: String,
+    picture: Option<Picture>,
+    at_ns: u64,
+    banner_until_ns: u64,
+}
+
 /// The last messages. It lives in memory only.
 pub struct NoticeList {
     kept: VecDeque<Notice>,
@@ -377,15 +387,15 @@ impl NoticeList {
             self.kept.pop_back();
         }
         self.make_room(|n| n.source == Source::Desktop);
-        self.push(
-            Source::Desktop,
-            String::from("CranOS"),
-            String::new(),
+        self.push(NewNotice {
+            source: Source::Desktop,
+            name: String::from("CranOS"),
+            title: String::new(),
             text,
-            None,
-            now_ns,
-            0,
-        );
+            picture: None,
+            at_ns: now_ns,
+            banner_until_ns: 0,
+        });
         if let Some(notice) = self.kept.back_mut() {
             notice.missed = missed;
         }
@@ -395,15 +405,15 @@ impl NoticeList {
     pub fn add_disk(&mut self, title: String, text: String, folder: String, now_ns: u64) {
         self.make_room(|n| n.source == Source::Desktop);
         let until = now_ns.saturating_add(DISK_BANNER_NS);
-        self.push(
-            Source::Desktop,
-            String::from("CranOS"),
+        self.push(NewNotice {
+            source: Source::Desktop,
+            name: String::from("CranOS"),
             title,
             text,
-            None,
-            now_ns,
-            until,
-        );
+            picture: None,
+            at_ns: now_ns,
+            banner_until_ns: until,
+        });
         if let Some(notice) = self.kept.back_mut() {
             // It needs an action, so the bell counts it until the person opens the list.
             (notice.folder, notice.missed) = (folder, true);
@@ -416,15 +426,15 @@ impl NoticeList {
         self.answered(setting);
         self.make_room(|n| n.source == Source::Desktop);
         let until = now_ns.saturating_add(QUESTION_NS);
-        self.push(
-            Source::Desktop,
-            String::from("CranOS"),
-            String::new(),
-            String::from(text),
-            None,
-            now_ns,
-            until,
-        );
+        self.push(NewNotice {
+            source: Source::Desktop,
+            name: String::from("CranOS"),
+            title: String::new(),
+            text: String::from(text),
+            picture: None,
+            at_ns: now_ns,
+            banner_until_ns: until,
+        });
         if let Some(notice) = self.kept.back_mut() {
             (notice.setting, notice.missed) = (Some(setting), true);
         }
@@ -454,8 +464,8 @@ impl NoticeList {
         } else {
             now_ns.saturating_add(BANNER_NS)
         };
-        self.push(
-            Source::Program {
+        self.push(NewNotice {
+            source: Source::Program {
                 guest,
                 launch_id,
                 number,
@@ -464,9 +474,9 @@ impl NoticeList {
             title,
             text,
             picture,
-            now_ns,
-            until,
-        );
+            at_ns: now_ns,
+            banner_until_ns: until,
+        });
     }
 
     fn make_room(&mut self, of_one: impl Fn(&Notice) -> bool) {
@@ -477,32 +487,22 @@ impl NoticeList {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push(
-        &mut self,
-        source: Source,
-        name: String,
-        title: String,
-        text: String,
-        picture: Option<Picture>,
-        at_ns: u64,
-        banner_until_ns: u64,
-    ) {
+    fn push(&mut self, item: NewNotice) {
         if self.kept.len() >= MAX_KEPT {
             self.kept.pop_front();
         }
         let (id, setting, folder, missed) = (self.next, None, String::new(), false);
         self.kept.push_back(Notice {
             id,
-            source,
-            name,
-            title,
-            text,
-            picture,
+            source: item.source,
+            name: item.name,
+            title: item.title,
+            text: item.text,
+            picture: item.picture,
             folder,
             setting,
-            at_ns,
-            banner_until_ns,
+            at_ns: item.at_ns,
+            banner_until_ns: item.banner_until_ns,
             missed,
         });
         self.next += 1;

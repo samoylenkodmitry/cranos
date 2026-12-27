@@ -795,7 +795,6 @@ mod late_disk_tests {
     use super::*;
     use core::cell::Cell;
 
-    /// The first disk works after 2 ms and the second one after 35 ms.
     #[test]
     fn the_start_goes_on_with_the_first_disk_and_gets_the_second_one_later() {
         let clock = Cell::new(0u64);

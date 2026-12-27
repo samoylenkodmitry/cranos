@@ -25,16 +25,19 @@ pub struct CardToken {
     pub copy: u64,
 }
 
-/// A mapping of the saved memory: a resource and its place in the window of the guest.
 type Mapping = (u32, u64);
 
 #[derive(Clone, Debug)]
 pub(super) enum Place {
-    /// A guest runs with this client.
     Guest,
-    Parked { token: CardToken, since_ns: u64, mappings: Vec<Mapping> },
-    /// The woken guest waits for its pages.
-    Attaching { mappings: Vec<Mapping> },
+    Parked {
+        token: CardToken,
+        since_ns: u64,
+        mappings: Vec<Mapping>,
+    },
+    Attaching {
+        mappings: Vec<Mapping>,
+    },
 }
 
 impl Place {
@@ -65,7 +68,9 @@ impl VenusBridge {
     /// Returns true when nothing is on its way between the guest and its worker. Only then the
     /// memory of the guest and the worker fit together.
     pub fn is_quiet(&self, grant: ClientGrant) -> bool {
-        let Some(client) = self.client(grant) else { return false };
+        let Some(client) = self.client(grant) else {
+            return false;
+        };
         client.opened
             && !client.dead
             && matches!(client.place, Place::Guest)
@@ -89,11 +94,9 @@ impl VenusBridge {
         if !self.is_quiet(grant) {
             return Err(String::from("the graphics card still works for this guest"));
         }
-        if self
-            .clients
-            .iter()
-            .any(|c| matches!(&c.place, Place::Parked { token: t, .. } if t.program == token.program))
-        {
+        if self.clients.iter().any(
+            |c| matches!(&c.place, Place::Parked { token: t, .. } if t.program == token.program),
+        ) {
             return Err(String::from("this program has a parked card already"));
         }
         let client_idx = self.clients.iter().position(|c| c.grant == grant);
@@ -131,7 +134,8 @@ impl VenusBridge {
     /// Gives the parked card to the guest that starts from the saved memory with this token. The token
     /// does not work again after that. See [`VenusBridge::attach_state`] for the next step.
     pub fn attach(&mut self, token: &CardToken) -> Result<ClientGrant, String> {
-        let own = |c: &ClientState| matches!(&c.place, Place::Parked { token: own, .. } if own == token);
+        let own =
+            |c: &ClientState| matches!(&c.place, Place::Parked { token: own, .. } if own == token);
         let client_idx = self.clients.iter().position(own);
         let client_idx = client_idx.ok_or_else(|| String::from("no parked card has this token"))?;
         let client = &mut self.clients[client_idx];
@@ -142,7 +146,8 @@ impl VenusBridge {
         if self.pending_unmaps.iter().any(|unmap| unmap.grant == grant) {
             return Err(String::from("the old guest still has pages of this card"));
         }
-        let Place::Parked { mappings, .. } = core::mem::replace(&mut client.place, Place::Guest) else {
+        let Place::Parked { mappings, .. } = core::mem::replace(&mut client.place, Place::Guest)
+        else {
             return Err(String::from("no parked card has this token"));
         };
         client.place = Place::Attaching { mappings };
@@ -160,7 +165,13 @@ impl VenusBridge {
     }
 
     fn request_mappings(&mut self, client_idx: usize) -> Result<(), String> {
-        let hdr = CtrlHdr { cmd_type: 0, flags: 0, fence_id: 0, ctx_id: 0, ring_idx: 0 };
+        let hdr = CtrlHdr {
+            cmd_type: 0,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 0,
+            ring_idx: 0,
+        };
         let len = match &self.clients[client_idx].place {
             Place::Attaching { mappings } => mappings.len(),
             _ => 0,
@@ -175,7 +186,13 @@ impl VenusBridge {
             };
             if let Some((resource_id, guest_offset, size)) = next {
                 self.request_map(
-                    client_idx, NO_DESCRIPTOR, hdr, CTRL_HDR_BYTES, resource_id, guest_offset, size,
+                    client_idx,
+                    NO_DESCRIPTOR,
+                    hdr,
+                    CTRL_HDR_BYTES,
+                    resource_id,
+                    guest_offset,
+                    size,
                 )?;
             }
         }
@@ -209,9 +226,7 @@ impl VenusBridge {
     /// Ends the worker of a program that does not continue any more. Its token dies with it. Returns the
     /// grant of the worker.
     pub fn end_parked(&mut self, program: &str) -> Option<ClientGrant> {
-        let own = |c: &&ClientState| {
-            matches!(&c.place, Place::Parked { token, .. } if token.program == program)
-        };
+        let own = |c: &&ClientState| matches!(&c.place, Place::Parked { token, .. } if token.program == program);
         let grant = self.clients.iter().find(own)?.grant;
         // The old guest confirms its own pages. A parked client has no others.
         self.close_client(grant).ok()?;
@@ -220,19 +235,28 @@ impl VenusBridge {
 
     /// Returns true when a living worker waits for this token.
     pub fn holds(&self, token: &CardToken) -> bool {
-        let own = |c: &ClientState| matches!(&c.place, Place::Parked { token: own, .. } if own == token);
-        self.clients.iter().any(|client| own(client) && !client.dead)
+        let own =
+            |c: &ClientState| matches!(&c.place, Place::Parked { token: own, .. } if own == token);
+        self.clients
+            .iter()
+            .any(|client| own(client) && !client.dead)
     }
 
     pub fn parked_count(&self) -> usize {
-        self.clients.iter().filter(|client| client.place.is_parked()).count()
+        self.clients
+            .iter()
+            .filter(|client| client.place.is_parked())
+            .count()
     }
 
     /// Populates `out` with programs holding a parked card (oldest first), reusing `out`.
     pub fn parked_into(&self, out: &mut Vec<ParkedCard>) {
         out.clear();
         for client in &self.clients {
-            if let Place::Parked { token, since_ns, .. } = &client.place {
+            if let Place::Parked {
+                token, since_ns, ..
+            } = &client.place
+            {
                 out.push(ParkedCard {
                     program: token.program.clone(),
                     since_ns: *since_ns,
@@ -246,7 +270,7 @@ impl VenusBridge {
 
     /// The programs with a parked card. The one that waits for the longest time comes first.
     pub fn parked(&self) -> Vec<ParkedCard> {
-        let mut cards = Vec::new();
+        let mut cards = Vec::with_capacity(self.parked_count());
         self.parked_into(&mut cards);
         cards
     }

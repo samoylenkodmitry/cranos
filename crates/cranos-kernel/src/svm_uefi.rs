@@ -11,7 +11,6 @@
 //! - Live CranOS desktop window output via `live_window::publish_cpu_xrgb`
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,6 +43,16 @@ use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
     write_uefi_result_json_into, write_uefi_status_json_into, write_utf8_lossy_tail_into,
     write_vmmcall_trace_into, write_warm_reset_nvme_trace_into, write_warm_reset_trace_into,
     write_wrmsr_trace_into,
+};
+use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
+    format_disk_idx_stack, format_fs_read_err, format_joined_3, format_joined_5,
+    format_uefi_cannot_store_reason, format_uefi_managed_image_missing_err,
+    format_uefi_nvme_not_found_err, format_uefi_ovmf_size_err, recycle_piece_buf,
+    take_zeroed_piece_buf, with_uefi_namespace_backing_id, write_uefi_guest_fault_err_into,
+    write_uefi_guest_mem_err_into, write_uefi_mmio_insn_err_into, write_uefi_npf_exec_err_into,
+    write_uefi_npf_fetch_err_into, write_uefi_raw_hw_identity_into, write_uefi_stop_error_into,
+    write_uefi_unexpected_vmexit_err_into, write_uefi_vmexit_shutdown_reason_into,
+    write_uefi_warm_reset_limit_err_into,
 };
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::page_copies::StartPages;
@@ -300,11 +309,8 @@ pub fn resolve_managed_image_backing(
     shared: bool,
     agent_enabled: bool,
 ) -> Result<ActiveWindowsBacking, String> {
-    let mut file = crate::ext4::OpenFile::open(image_path).map_err(|_| {
-        format!(
-            "Windows 11 managed image ({image_path}) is not provisioned. Import Windows into {image_path} or open the explicit temporary Physical Windows Desktop instead."
-        )
-    })?;
+    let mut file = crate::ext4::OpenFile::open(image_path)
+        .map_err(|_| format_uefi_managed_image_missing_err(image_path))?;
     let rev_tag = managed_image_rev_tag(&mut file);
     Ok(ActiveWindowsBacking::ManagedImage {
         profile_id: String::from(profile_id),
@@ -1148,6 +1154,8 @@ struct ImageReads {
     wanted: Option<(u64, usize)>,
     /// The blocks that came for the waiting commands.
     here: Vec<Piece>,
+    /// Recycled zeroable piece buffers to avoid per-fetch heap thrash.
+    free_bufs: Vec<Vec<u8>>,
     /// The last command found no block.
     missing: bool,
 }
@@ -1217,7 +1225,15 @@ impl ImageReads {
     /// A command with an answer needs its blocks no more. The blocks of a waiting command stay.
     fn command_ended(&mut self) {
         let waits = self.missing;
-        self.here.retain_mut(|piece| !core::mem::take(&mut piece.used) || waits);
+        let mut idx = 0;
+        while idx < self.here.len() {
+            if core::mem::take(&mut self.here[idx].used) && !waits {
+                let piece = self.here.swap_remove(idx);
+                recycle_piece_buf(&mut self.free_bufs, piece.bytes, 8, 512 * 1024);
+            } else {
+                idx += 1;
+            }
+        }
     }
 }
 
@@ -1269,7 +1285,8 @@ impl UefiDiskSet {
             }
             let count = crate::nvme::disk_count();
             for idx in 0..count {
-                if let Ok(disk) = GuestDisk::open(&format!("disk:{idx}")) {
+                let disk_spec = format_disk_idx_stack(idx);
+                if let Ok(disk) = GuestDisk::open(disk_spec.as_str()) {
                     namespaces.push(disk);
                 }
             }
@@ -1305,7 +1322,8 @@ impl UefiDiskSet {
         disk.image.count(from, bytes);
         disk.image.away = true;
         let source = disk.image.reader.take().unwrap_or_else(|| disk.source.clone());
-        Some(Fetch { disk: at, source, piece: Piece { at: from, bytes: alloc::vec![0; bytes], good: false, used: false }, took_ns: 0 })
+        let piece_bytes = take_zeroed_piece_buf(&mut disk.image.free_bufs, bytes);
+        Some(Fetch { disk: at, source, piece: Piece { at: from, bytes: piece_bytes, good: false, used: false }, took_ns: 0 })
     }
 
     /// The image never changes, so the blocks are right for each later command too.
@@ -1505,34 +1523,37 @@ impl GuestDisk {
         {
             let disk_idx = idx_str
                 .parse::<usize>()
-                .map_err(|_| format!("invalid disk index in '{raw}'"))?;
+                .map_err(|_| format_joined_3("invalid disk index in '", raw, "'"))?;
             let info = crate::nvme::disk_info(disk_idx)
-                .ok_or_else(|| format!("NVMe disk:{disk_idx} not found"))?;
+                .ok_or_else(|| format_uefi_nvme_not_found_err(disk_idx))?;
             let total_sectors = (info.total_sectors * (info.sector_size as u64)) / NVME_SECTOR_BYTES;
-            let hw_identity = format!(
-                "nvme:{}:{}:ns{}:{}",
+            let mut hw_identity = String::new();
+            write_uefi_raw_hw_identity_into(
+                &mut hw_identity,
                 info.serial.trim(),
                 info.model.trim(),
                 info.nsid,
-                total_sectors
+                total_sectors,
             );
             return Ok(Self::new(DiskSource::Raw { disk_idx, hw_identity }, total_sectors));
         }
         let file = crate::ext4::OpenFile::open(raw)
-            .map_err(|e| format!("failed to open disk image '{raw}': {e}"))?;
+            .map_err(|e| format_joined_5("failed to open disk image '", raw, "': ", e, ""))?;
         let total_sectors = file.size() / NVME_SECTOR_BYTES;
         Ok(Self::new(DiskSource::File { path: String::from(raw), file }, total_sectors))
     }
 
     fn namespace_spec(&mut self) -> NvmeNamespaceSpec {
-        let backing_id = match &self.source {
-            DiskSource::File { path, .. } => format!("cranos:uefi:file:{path}"),
-            DiskSource::Raw { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
-            DiskSource::Memory { name, .. } => format!("cranos:uefi:{name}"),
-        };
         let mut page0 = [0u8; 4096];
         let gpt_lba1 = (self.total_sectors >= 2 && self.source.read(0, &mut page0)).then_some(&page0[512..1024]);
-        NvmeNamespaceSpec::from_backing_and_gpt(self.total_sectors, backing_id.as_bytes(), gpt_lba1)
+        let (prefix, tail) = match &self.source {
+            DiskSource::File { path, .. } => ("file:", path.as_str()),
+            DiskSource::Raw { hw_identity, .. } => ("", hw_identity.as_str()),
+            DiskSource::Memory { name, .. } => ("", *name),
+        };
+        with_uefi_namespace_backing_id(prefix, tail, |backing_id| {
+            NvmeNamespaceSpec::from_backing_and_gpt(self.total_sectors, backing_id, gpt_lba1)
+        })
     }
 
     fn write_sectors_budgeted(
@@ -2124,10 +2145,10 @@ fn read_firmware_bytes(path: &str) -> Result<Vec<u8>, String> {
     let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
     if esp_path.is_some() || !path.contains(':') {
         crate::fat32::read_file(esp_path.unwrap_or(path), MAX_OVMF_BYTES)
-            .map_err(|e| format!("fat32 read {path}: {e}"))
+            .map_err(|e| format_fs_read_err("fat32", path, e))
     } else {
         crate::ext4::read_file_all(path, MAX_OVMF_BYTES)
-            .map_err(|e| format!("ext4 read {path}: {e}"))
+            .map_err(|e| format_fs_read_err("ext4", path, &e))
     }
 }
 
@@ -2659,10 +2680,7 @@ impl<'a> Machine<'a> {
             .unwrap_or_else(|| resolve_default_firmware_path().unwrap_or(DEFAULT_FIRMWARE_PATH));
         let fw_bytes = read_firmware_bytes(fw_path)?;
         if fw_bytes.len() < 0x20000 || !fw_bytes.len().is_multiple_of(4096) {
-            return Err(format!(
-                "invalid OVMF firmware size {} B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
-                fw_bytes.len()
-            ));
+            return Err(format_uefi_ovmf_size_err(fw_bytes.len()));
         }
         let mut disk = UefiDiskSet::open(cfg.disk_spec.as_deref())?;
         if cfg.role != Role::Desktop {
@@ -2787,7 +2805,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         }
     };
     if cfg.role == Role::Programs && copy.is_none() {
-        return Err(format!("{NO_COPY}{copy_refused}"));
+        return Err(format_joined_3(NO_COPY, &copy_refused, ""));
     }
     let started_from = if copy.is_some() { "copy" } else { "firmware" };
     if let Some(copy) = &copy {
@@ -2891,11 +2909,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         net_recovery,
         rx_ip_scratch: [0; GUEST_NET_MTU],
         fb_publish_buf: Vec::new(),
-        serial_out: Vec::new(),
-        debug_out: Vec::new(),
-        trace_log: Vec::new(),
-        nvme_trace: Vec::new(),
-        hypercalls: Vec::new(),
+        serial_out: Vec::with_capacity(4096),
+        debug_out: Vec::with_capacity(4096),
+        trace_log: Vec::with_capacity(32),
+        nvme_trace: Vec::with_capacity(64),
+        hypercalls: Vec::with_capacity(32),
         rests_empty: false,
         rests_until_ns: None,
         unseen_events: 0,
@@ -3348,32 +3366,49 @@ impl Guest<'_> {
             }
         } else if wants_store {
             UEFI_STORE_REQ.store(false, Ordering::Release);
-            let mut flash = alloc::vec![0u8; fw_bytes.len()];
-            unsafe { read_flash_slice(flash_frames, fw_start_off, &mut flash) };
             let done = if s.started_from != "firmware" {
                 Err(String::from("this guest came from a stored one"))
-            } else if flash[fw_varstore_len..] != fw_bytes[fw_varstore_len..] {
-                Err(String::from("the guest changed its firmware"))
             } else {
-                flash.truncate(fw_varstore_len);
-                let quiet = s.quiet;
-                let stopped = stored::Stopped {
-                    vm_id,
-                    npt,
-                    exec,
-                    first: p,
-                    all,
-                    apics,
-                    picture: fb_frames,
-                    picture_gpa: b.bochs_fb_gpa,
-                    varstore: flash,
-                    now: cpu::moment(),
-                    agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
+                let mut varstore = Vec::new();
+                let mut chunk_buf = [0u8; 4096];
+                let mut flash_changed = false;
+                let mut off = fw_varstore_len;
+                let read_chunk = |at: usize, dst: &mut [u8]| {
+                    unsafe { read_flash_slice(flash_frames, at, dst) };
                 };
-                own_core::on_desktop(|| {
-                    stored::source_of(fw_bytes, disk, ram_bytes)
-                        .and_then(|source| stored::keep(stopped, disk, source, quiet))
-                })
+                while off < fw_bytes.len() {
+                    let n = (fw_bytes.len() - off).min(chunk_buf.len());
+                    read_chunk(fw_start_off + off, &mut chunk_buf[..n]);
+                    if chunk_buf[..n] != fw_bytes[off..off + n] {
+                        flash_changed = true;
+                        break;
+                    }
+                    off += n;
+                }
+                if flash_changed {
+                    Err(String::from("the guest changed its firmware"))
+                } else {
+                    varstore.resize(fw_varstore_len, 0);
+                    read_chunk(fw_start_off, &mut varstore);
+                    let quiet = s.quiet;
+                    let stopped = stored::Stopped {
+                        vm_id,
+                        npt,
+                        exec,
+                        first: p,
+                        all,
+                        apics,
+                        picture: fb_frames,
+                        picture_gpa: b.bochs_fb_gpa,
+                        varstore,
+                        now: cpu::moment(),
+                        agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
+                    };
+                    own_core::on_desktop(|| {
+                        stored::source_of(fw_bytes, disk, ram_bytes)
+                            .and_then(|source| stored::keep(stopped, disk, source, quiet))
+                    })
+                }
             };
             match done {
                 Ok(()) => {
@@ -3384,12 +3419,13 @@ impl Guest<'_> {
                     b.wants_still = false;
                     apics.wake_all();
                     kprintln!("[uefi] cannot store this guest: {why}");
-                    UEFI_STATUS.lock().store_error = why.clone();
                     // No later moment helps. The programs that wait get this answer.
                     if cfg.role == Role::Preparation {
-                        b.shutdown_reason = format!("CranOS cannot store it: {why}");
+                        b.shutdown_reason = format_uefi_cannot_store_reason(&why);
+                        UEFI_STATUS.lock().store_error = why;
                         return Ok(Some(Slice::Ended));
                     }
+                    UEFI_STATUS.lock().store_error = why;
                 }
             }
         }
@@ -3596,9 +3632,7 @@ impl Guest<'_> {
                 let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
                 let efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
                 let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
-                *last_error = format!(
-                    "guest fault exit={exit_code:#x} RIP={rip:#x} CS.base={cs_base:#x} CR0={cr0:#x} EFER={efer:#x}"
-                );
+                write_uefi_guest_fault_err_into(last_error, exit_code, rip, cs_base, cr0, efer);
                 b.shutdown_reason = String::from("guest_fault");
                 return Ok(Some(Slice::Ended));
             }
@@ -3780,7 +3814,8 @@ impl Guest<'_> {
                             }
                         }
                         HV_X64_MSR_CRASH_CTL if (val & CRASH_NOTIFY) != 0 => {
-                            let stop_error = exec.hyperv.stop_error().map(|part| format!("{part:#x}")).join(" ");
+                            let mut stop_error = String::new();
+                            write_uefi_stop_error_into(&mut stop_error, exec.hyperv.stop_error());
                             kprintln!("[uefi] the guest stopped with the error {stop_error}");
                             UEFI_STATUS.lock().stop_error = stop_error;
                             // A new start of Windows brings no program back. The next click gets a new container.
@@ -4255,10 +4290,7 @@ impl Guest<'_> {
                             return Ok(Some(Slice::Ended));
                         }
                         WarmResetOutcome::LimitReached { limit, source } => {
-                            *last_error = format!(
-                                "Windows guest exceeded warm reset limit ({limit} resets; last={})",
-                                source.as_str()
-                            );
+                            write_uefi_warm_reset_limit_err_into(last_error, limit, source.as_str());
                             if cfg.role != Role::Programs {
                                 *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
                             }
@@ -4291,7 +4323,7 @@ impl Guest<'_> {
                     Ok(npt.is_private_ram(gpa))
                 };
                 if let Err(why) = &handled {
-                    *last_error = format!("no memory for the guest at {gpa:#x}: {why}");
+                    write_uefi_guest_mem_err_into(last_error, gpa, why);
                     b.shutdown_reason = String::from("guest_memory");
                     return Ok(Some(Slice::Ended));
                 }
@@ -4302,9 +4334,7 @@ impl Guest<'_> {
                 } else if (exit_info1 & (1 << 4)) != 0 {
                     // Instruction-fetch NPF to unmapped physical memory — fail closed cleanly!
                     let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
-                    *last_error = format!(
-                        "NPF exec fault at RIP={rip:#x} CS.base={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
-                    );
+                    write_uefi_npf_exec_err_into(last_error, rip, cs_base, gpa, exit_info1);
                     b.shutdown_reason = String::from("npf_exec_fault");
                     return Ok(Some(Slice::Ended));
                 } else {
@@ -4334,9 +4364,7 @@ impl Guest<'_> {
                             rip,
                         )
                     }) else {
-                        *last_error = format!(
-                            "NPF insn fetch failed at RIP={rip:#x} CS={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
-                        );
+                        write_uefi_npf_fetch_err_into(last_error, rip, cs_base, gpa, exit_info1);
                         b.shutdown_reason = String::from("npf_fetch_error");
                         return Ok(Some(Slice::Ended));
                     };
@@ -4900,9 +4928,13 @@ impl Guest<'_> {
                             wr_u64(vmcb, SAVE_RIP, rip.wrapping_add(ilen));
                         }
                     } else {
-                        *last_error = format!(
-                            "unsupported MMIO insn {:02x} {:02x} {:02x} {:02x} at RIP={rip:#x} GPA={gpa:#x} (LM={long_mode}, D32={cs_default_32})",
-                            code[0], code[1], code[2], code[3]
+                        write_uefi_mmio_insn_err_into(
+                            last_error,
+                            [code[0], code[1], code[2], code[3]],
+                            rip,
+                            gpa,
+                            long_mode,
+                            cs_default_32,
                         );
                         b.shutdown_reason = String::from("unsupported_mmio_insn");
                         return Ok(Some(Slice::Ended));
@@ -4910,10 +4942,14 @@ impl Guest<'_> {
                 }
             }
             other => {
-                *last_error = format!(
-                    "unexpected SVM exit {other:#x} info1={exit_info1:#x} info2={exit_info2:#x} RIP={rip:#x}"
+                write_uefi_unexpected_vmexit_err_into(
+                    last_error,
+                    other,
+                    exit_info1,
+                    exit_info2,
+                    rip,
                 );
-                b.shutdown_reason = format!("vmexit_{other:#x}");
+                write_uefi_vmexit_shutdown_reason_into(&mut b.shutdown_reason, other);
                 return Ok(Some(Slice::Ended));
             }
         }

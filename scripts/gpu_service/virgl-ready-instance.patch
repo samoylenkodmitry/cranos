@@ -1,6 +1,7 @@
 The driver of the card takes 150 ms and more for the first instance of a process. Each context has its own
 process. This change keeps processes with a ready instance for the next contexts of a client. The variable
-VIRGL_RENDER_SPARES turns it on.
+VIRGL_RENDER_SPARES turns it on. A client can start before its program is known. The variable
+VIRGL_RENDER_CACHE_HOME names the folder for the files of the driver, and a process uses it after its first instance.
 Copyright 2021 Google LLC
 SPDX-License-Identifier: MIT
 
@@ -405,15 +406,16 @@ SPDX-License-Identifier: MIT
     args->ret = vk->EnumerateInstanceVersion(&instance_version);
 --- a/src/venus/vkr_library.c
 +++ b/src/venus/vkr_library.c
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #include "vkr_library.h"
  
  #include <dlfcn.h>
 +#include <pthread.h>
++#include <stdlib.h>
  
  void
  vkr_library_preload_icd(void)
-@@ -31,6 +32,62 @@
+@@ -31,6 +33,72 @@
  
     vkr_library_unload(&lib);
  #endif
@@ -472,6 +474,16 @@ SPDX-License-Identifier: MIT
 +   if (warm_up.running)
 +      pthread_join(warm_up.thread, NULL);
 +   warm_up.running = false;
++
++   /* The driver reads the files in this folder at the next instance after it
++    * learned the folder.  The first instance can come before the files, so the
++    * driver learns the folder here.
++    */
++   const char *cache_home = getenv("VIRGL_RENDER_CACHE_HOME");
++   if (cache_home) {
++      setenv("XDG_CACHE_HOME", cache_home, 1);
++      unsetenv("VIRGL_RENDER_CACHE_HOME");
++   }
 +   pthread_mutex_unlock(&warm_up.mutex);
  }
  

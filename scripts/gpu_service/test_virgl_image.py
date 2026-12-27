@@ -101,6 +101,7 @@ def check(archive: Path | None):
                              ("test_display_client.py", []),
                              ("test_parked_card.py", []),
                              ("test_ready_instance.py", []),
+                             ("test_ready_worker.py", []),
                              ("test_worker_users.py", [])):
             subprocess.run([sys.executable, HERE / script, daemon, *args], env=env, check=True, timeout=90)
 

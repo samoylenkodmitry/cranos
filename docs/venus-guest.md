@@ -395,13 +395,52 @@ starts 250 ms after the last context, because two setups at once take
 longer. A context without a ready process starts one as before. A waiting
 process holds 22 MiB of the service memory and ends with its program.
 
-The first instance after a power-on also waits for the files of the driver
-on the disk. The service makes one instance in a process of its own right
-after its start. This process ends at once, and the files stay in memory.
-
 The first device of a process still takes 80 ms.
 [This test](../scripts/gpu_service/test_ready_instance.py) checks the
 order and the end of the processes with any Vulkan driver.
+
+### A ready worker
+
+A worker that starts with its program makes its two processes too late. The
+first context comes about 70 ms after the click, and the instance needs more
+time. So the service keeps one worker without a program. Its renderer and its
+two processes are ready before the click. The next program takes this
+worker, also when it is the first start of a container.
+
+Measured under Linux on an RTX 2070, the time from the request for a worker
+to an instance:
+
+| | Worker and context | Instance |
+| --- | --- | --- |
+| The worker starts with the program | 4 ms | 218 to 266 ms |
+| Ready worker | 1 ms | 6 ms |
+
+The program sends its first command without a pause here. In a guest the
+window server and the program need some time before it, so a start gains
+less.
+
+The first ready worker starts together with the service. This also brings
+the files of the driver from the disk to the memory. The next one starts
+three seconds after the last start or end of a program, because two setups
+at once take longer. A program that comes earlier starts its own worker as
+before. The waiting worker holds 40 MiB of the service memory and 1 MiB of
+the card memory. It uses no processor time. It ends when the service gives
+the card back. A ready worker without its render server gives no answer to a
+program, and the service starts a new worker for it.
+
+A worker cannot change its user later. So the ready worker takes the user of
+an empty folder for compiled shaders from the start. At the start of a
+program the service moves the files of the container to this folder: the old
+user reads them, and the ready worker writes them. The old folder gets empty
+and serves another ready worker. A temporary start also uses the folder. The
+service removes the files after its end.
+
+The driver reads the files at the first instance after it learned the
+folder. The first instance of a ready worker comes before the files. So the
+renderer hides the folder from this instance and names it before the
+instance of the program (`VIRGL_RENDER_CACHE_HOME`).
+[This test](../scripts/gpu_service/test_ready_worker.py) checks the users,
+the files and the end of the ready worker with any Vulkan driver.
 
 ### Compiled shaders
 
@@ -422,7 +461,7 @@ The kernel names a container by a number when it opens a worker. A temporary
 start and a program that keeps no memory have no number, so they leave
 nothing. Each folder has a user of its own, and the worker of the container
 gets this user. No other worker can list, read or change the files. A second
-worker of the same container at the same time starts without a folder.
+worker of the same container at the same time gets no files and leaves none.
 
 The folders use at most a tenth of the service memory. The service empties
 the folder with the longest wait when less than a quarter of this place is

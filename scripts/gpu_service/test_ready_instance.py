@@ -2,8 +2,8 @@
 """A new context takes a process that has an instance of the driver already.
 
 The first instance of a process takes long on a card, see virgl-ready-instance.patch. The test looks at the
-processes of the renderer. A process with a loaded driver has made its instance or makes it now. The service also
-loads the files of the driver at its start.
+processes of the renderer. A process with a loaded driver has made its instance or makes it now. The ready worker of
+the service also loads the files of the driver at its start.
 
     python3 test_ready_instance.py SERVICE [--driver-files ICD.json]
 """
@@ -83,14 +83,14 @@ def check_files(exe, env, driver_files):
         if pages_in_memory(driver):
             print("SKIP the load of the driver at the start: the folder for temporary files is not on a disk")
             return
-        service = Service(exe, dict(env, VK_DRIVER_FILES=str(files)))
+        shaders = Path(folder, "shaders")
+        shaders.mkdir()
+        service = Service(exe, dict(env, VK_DRIVER_FILES=str(files)), "--shader-folder", str(shaders), "--ready-worker", "0")
         try:
             wait_for("driver in memory", lambda: pages_in_memory(driver))
-            wait_for("end of the process that loads the driver",
-                     lambda: not any(map(alive, children(service.proc.pid))))
         finally:
             service.close()
-    print("PASS the service loads the driver at its start, and the process for it ends")
+    print("PASS the service loads the driver at its start")
 
 
 class Guest(Program):

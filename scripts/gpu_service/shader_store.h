@@ -28,6 +28,8 @@ struct shader_store {
     uint64_t opened;
     /* The last try to empty the folder failed, so nobody gets it again. */
     bool broken;
+    /* A program without a container had the folder. Nobody gets its files. */
+    bool left;
 };
 
 static struct shader_store g_shader_stores[SHADER_STORES];
@@ -77,6 +79,7 @@ static bool shader_store_empty(struct shader_store *store) {
         _exit(nftw(path, shader_store_remove, 16, FTW_DEPTH | FTW_PHYS) == 0 ? 0 : 1);
     }
     store->container = 0;
+    store->left = false;
     store->broken = !shader_store_wait(pid);
     return !store->broken;
 }
@@ -105,39 +108,54 @@ static bool shader_folder_is_full(void) {
         && (now.f_bavail < now.f_blocks / 4 || (now.f_files && now.f_favail < now.f_files / 4));
 }
 
-/* The folder of a container for one worker, or NULL. The program then starts as without a store. */
-static struct shader_store *shader_store_open(uint64_t container) {
-    if (!g_shader_folder || !container) return NULL;
-    struct shader_store *mine = shader_store_find(container), *unused = NULL;
-    for (uint32_t i = 0; i < SHADER_STORES && !unused; i++) {
+/* An empty folder without a container, or NULL. */
+static struct shader_store *shader_store_new(void) {
+    struct shader_store *unused = NULL;
+    if (!g_shader_folder) return NULL;
+    for (uint32_t i = 0; i < SHADER_STORES; i++) {
         struct shader_store *store = &g_shader_stores[i];
-        if (!store->container && !store->broken) unused = store;
+        if (store->container || store->broken || shader_store_in_use(store)) continue;
+        if (store->left && !shader_store_empty(store)) continue;
+        if (!unused) unused = store;
     }
-    if (mine && shader_store_in_use(mine)) return NULL;
-    /* A store of another container goes when there is no place for a new one or little memory. */
-    if (!mine && !unused) {
+    /* A store of another container goes when there is no place for a new one. */
+    if (!unused) {
         unused = shader_store_oldest(NULL);
         if (!unused || !shader_store_empty(unused)) return NULL;
     }
-    if (!mine) {
-        char path[256];
-        uint32_t user = shader_store_user(unused);
-        if (!shader_store_path(unused, path, sizeof(path))) return NULL;
-        if (mkdir(path, 0700) != 0 && errno != EEXIST) return NULL;
-        if (geteuid() == 0 && chown(path, user, user) != 0) return NULL;
-        mine = unused;
-        mine->container = container;
-    }
-    for (struct shader_store *old; shader_folder_is_full() && (old = shader_store_oldest(mine));)
+    char path[256];
+    uint32_t user = shader_store_user(unused);
+    if (!shader_store_path(unused, path, sizeof(path))) return NULL;
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return NULL;
+    if (geteuid() == 0 && chown(path, user, user) != 0) return NULL;
+    return unused;
+}
+
+/* The container starts with this folder. Folders of other containers go when there is little memory. */
+static void shader_store_name(struct shader_store *store, uint64_t container) {
+    store->container = container;
+    store->opened = ++g_shader_opens;
+    for (struct shader_store *old; shader_folder_is_full() && (old = shader_store_oldest(store));)
         (void)shader_store_empty(old);
-    mine->opened = ++g_shader_opens;
+}
+
+/* The folder of a container for one worker, or NULL. The program then starts as without a store. */
+static struct shader_store *shader_store_open(uint64_t container) {
+    if (!g_shader_folder || !container) return NULL;
+    struct shader_store *mine = shader_store_find(container);
+    if (mine && shader_store_in_use(mine)) return NULL;
+    if (!mine) mine = shader_store_new();
+    if (mine) shader_store_name(mine, container);
     return mine;
 }
 
-/* Each driver looks for its folder in this variable. */
-static bool shader_store_use(const struct shader_store *store) {
+/* Each driver looks for its folder in the first variable. The renderer copies the second one to it after the first
+ * instance of a process, see virgl-ready-instance.patch. The driver reads the files at the next instance after it
+ * learned the folder. So a worker without a program must not tell it the folder. */
+static bool shader_store_use(const struct shader_store *store, bool has_program) {
     char path[256];
-    return shader_store_path(store, path, sizeof(path)) && setenv("XDG_CACHE_HOME", path, 1) == 0;
+    return shader_store_path(store, path, sizeof(path))
+        && setenv(has_program ? "XDG_CACHE_HOME" : "VIRGL_RENDER_CACHE_HOME", path, 1) == 0;
 }
 
 #endif

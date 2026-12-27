@@ -94,6 +94,7 @@ pub mod gpu_service;
 pub mod gpu_audio_session_hotpath;
 pub mod gpu_startup_policy;
 pub mod gpu_vas;
+pub mod gpu_vas_domain;
 pub mod hda_xhci_hotpath;
 pub mod host_desktop;
 pub mod host_nvenc;

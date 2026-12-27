@@ -165,6 +165,7 @@ devices() {
   queue_timed driver "${driver[@]}"
   queue_timed uvc_camera "${efi[@]}" --camera dist/uvc-camera.elf
   queue_timed services_ipc "${efi[@]}" --probe dist/services-probe.elf
+  queue_timed gpu_vas "${efi[@]}"
   queue_timed nonblocking_fetch "${efi[@]}"
   queue_timed dev_loop "${driver[@]}"
   queue_timed worker "${efi[@]}" --worker dist/worker.elf

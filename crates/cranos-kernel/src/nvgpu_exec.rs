@@ -1088,6 +1088,8 @@ struct NativeComputeState {
     boost_refresh_ns: u64,
     // Isolated per-client VAS tracker registration for this bare-metal Turing PDB.
     vas_id: Option<GpuVasId>,
+    // Per-client GMMU domain token for bare-metal native compute client.
+    domain_token: Option<cranos_runtime::gpu_vas::GpuVasToken>,
     // Reusable pushbuffer scratch for `dma_copy_batch_async` (eliminates per-submit heap allocs).
     copy_pb_scratch: Vec<u32>,
 }
@@ -1117,6 +1119,16 @@ fn with_vas_manager<R>(f: impl FnOnce(&mut GpuVasManager) -> R) -> R {
 /// distinct hardware PDBs, physical confinement counters, and pending TLB invalidations.
 pub fn vas_status_json() -> String {
     with_vas_manager(|mgr| mgr.status_json(is_compute_ready(), is_shared_compute_ready()))
+}
+
+/// Returns a read-only JSON snapshot of the per-client 5-level Turing GMMU VAS domain.
+pub fn vas_clients_json() -> String {
+    crate::gpu_vas_host::clients_status_json(is_compute_ready(), is_shared_compute_ready())
+}
+
+/// Runs the isolated bare-metal per-client GPU VAS & 5-level Turing GMMU verification suite.
+pub fn vas_selftest_json() -> String {
+    crate::gpu_vas_host::run_selftest_json()
 }
 
 pub fn with_compute<R>(
@@ -3422,6 +3434,12 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             }
         }
     });
+    let domain_token = crate::gpu_vas_host::create_client_vas(
+        GpuClientId(1),
+        "native-compute",
+        cranos_runtime::gpu_vas::GpuClientQuota::default(),
+    )
+    .ok();
     unsafe {
         COMPUTE = Some(ComputeState {
             backend: ComputeBackend::Native(Box::new(NativeComputeState {
@@ -3447,6 +3465,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
                 boost_active: false,
                 boost_refresh_ns: 0,
                 vas_id: native_vas_id,
+                domain_token,
                 copy_pb_scratch: Vec::with_capacity(100 * 9 + 6),
             })),
             kernels,
@@ -3462,6 +3481,9 @@ pub fn teardown() {
     if let Some(st) = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() } {
         match st.backend {
             ComputeBackend::Native(n) => {
+                if let Some(tok) = n.domain_token {
+                    let _ = crate::gpu_vas_host::destroy_client_vas(GpuClientId(1), tok);
+                }
                 if let Some(vas_id) = n.vas_id {
                     flush_tlb_for_pdb(n.bar0, n.mmu.root.vram_paddr, false);
                     with_vas_manager(|mgr| {

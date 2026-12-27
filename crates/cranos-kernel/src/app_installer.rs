@@ -37,6 +37,7 @@ use cranos_runtime::installer::{
     InstallStage, StorageWait, StorageWaitStep, TargetChoice, aur_question, display_disk_path,
     pack_progress, package_list_has_aur, parse_builder_progress_line, unpack_progress,
 };
+use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::parse_installer_request_json;
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     BuilderReceiptOutcome, is_valid_arch_package_name, parse_builder_receipt_json,
     scan_arch_official_results, scan_aur_rpc_results, write_installer_added_no_app_ok_into,
@@ -555,29 +556,32 @@ fn probe_builder_capabilities_uncached(
     }
 }
 
-fn cached_builder_capabilities(
-    catalog: &Catalog,
-) -> (BuilderCapabilities, u64) {
+fn cached_builder_capabilities(catalog: &Catalog) -> (BuilderCapabilities, u64) {
     let storage_ready = crate::storage_bridge::is_service_ready();
     let guests_stay_in_folder = crate::storage_bridge::guests_stay_in_folder();
-    let probe_epoch = STATE.lock().probe_epoch;
-    let key = BuilderProbeKey {
+    let mut st = STATE.lock();
+    let probe_epoch = st.probe_epoch;
+    if let Some((_, caps)) = st.builder_cache.as_ref().filter(|(known, _)| {
+        known.storage_ready == storage_ready
+            && known.guests_stay_in_folder == guests_stay_in_folder
+            && known.probe_epoch == probe_epoch
+            && known.catalog == *catalog
+    }) {
+        return (caps.clone(), probe_epoch);
+    }
+    st.wanted.builder = Some(BuilderProbeKey {
         catalog: Arc::clone(catalog),
         storage_ready,
         guests_stay_in_folder,
         probe_epoch,
-    };
-    let mut st = STATE.lock();
-    let known = st
-        .builder_cache
-        .as_ref()
-        .filter(|(known, _)| *known == key)
-        .map(|(_, caps)| caps.clone());
-    if known.is_none() {
-        st.wanted.builder = Some(key);
-    }
-    let unknown = || BuilderCapabilities { presence: BuilderPresence::Unknown, ..Default::default() };
-    (known.unwrap_or_else(unknown), probe_epoch)
+    });
+    (
+        BuilderCapabilities {
+            presence: BuilderPresence::Unknown,
+            ..Default::default()
+        },
+        probe_epoch,
+    )
 }
 
 impl Wanted {
@@ -910,7 +914,7 @@ pub fn snapshot() -> InstallerSnapshot {
         status: st.search.status.clone(),
         error: st.search.error.clone(),
         results,
-        selected_pkg: st.search.selected.as_ref().map(|(name, _)| name.clone()),
+        selected_pkg: selected.map(|(name, _)| name),
         target_container,
         asks_target: st.target.asks(),
         web: st.web,
@@ -1058,7 +1062,7 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
     )
     .await;
 
-    let mut hits: Vec<PackageSearchHit> = Vec::new();
+    let mut hits: Vec<PackageSearchHit> = Vec::with_capacity(24);
     let mut errors: Vec<String> = Vec::new();
 
     match official_res {
@@ -1091,7 +1095,7 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
 
     match aur_res {
         Ok(resp) if resp.status == 200 => {
-            let mut aur_hits: Vec<PackageSearchHit> = Vec::new();
+            let mut aur_hits: Vec<PackageSearchHit> = Vec::with_capacity(48);
             scan_aur_rpc_results(&resp.body, 48, |name, ver, desc, votes| {
                 if hits.iter().any(|h| h.name == name) {
                     return;
@@ -1779,18 +1783,20 @@ pub fn http_install(client: HttpClient, payload: &str) {
 }
 
 fn parse_install(payload: &str) -> Result<InstallOptions, String> {
-    let val: serde_json::Value = serde_json::from_str(payload).map_err(|_| "invalid JSON")?;
-    let text = |name: &str| val[name].as_str();
-    let choice = |name: &str, default| val[name].as_bool().unwrap_or(default);
+    let spec = parse_installer_request_json(payload)?;
     Ok(InstallOptions {
-        package: text("package").ok_or("missing package name")?.into(),
-        source: text("source").and_then(PackageSource::parse).unwrap_or(PackageSource::Official),
-        target_container: text("target_container").filter(|target| !target.is_empty()).map(String::from),
-        web: choice("web", true),
-        gpu: choice("gpu", true),
-        audio: choice("audio", true),
-        persistent_home: choice("persistent_home", true),
-        auto_clipboard: choice("auto_clipboard", false),
+        package: spec.package.into_owned(),
+        source: spec
+            .source
+            .as_deref()
+            .and_then(PackageSource::parse)
+            .unwrap_or(PackageSource::Official),
+        target_container: spec.target_container.map(alloc::borrow::Cow::into_owned),
+        web: spec.web,
+        gpu: spec.gpu,
+        audio: spec.audio,
+        persistent_home: spec.persistent_home,
+        auto_clipboard: spec.auto_clipboard,
     })
 }
 

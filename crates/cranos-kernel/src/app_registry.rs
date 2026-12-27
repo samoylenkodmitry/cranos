@@ -11,6 +11,9 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_config_bridge_hotpath::is_ignored_program_files_dir;
+use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
+    extract_steam_acf_fields_into, native_builtin_app_id,
+};
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     parse_steam_manifest_app_id, pick_best_program_files_exe, pick_best_steam_exe,
     probe_windows_vm_images, push_unique_str, write_dedicated_windows_label_into,
@@ -87,10 +90,8 @@ fn native_apps() -> Vec<AppRecord> {
     let embedded = crate::embedded_apps::registered();
     let mut out = Vec::with_capacity(BUILTINS.len() + embedded.len());
     for app in BUILTINS {
-        let mut id = String::with_capacity(7 + app.id().len());
-        write_prefixed_str_into(&mut id, "native_", app.id());
         out.push(AppRecord {
-            id,
+            id: String::from(native_builtin_app_id(app)),
             label: String::from(app.name()),
             source: AppSource::Native,
             command: String::from(app.id()),
@@ -197,11 +198,12 @@ fn detect_win11_vm_available() -> bool {
 }
 
 fn discover_windows_apps() -> Vec<AppRecord> {
-    let mut apps: Vec<AppRecord> = Vec::new();
+    let mut apps: Vec<AppRecord> = Vec::with_capacity(16);
     let mut path_buf = String::with_capacity(128);
 
     // 1. Scan all Windows Steam libraries across mounted NTFS volumes (VR + flat games).
-    let mut lib_roots: Vec<String> = Vec::new();
+    let vol_count = ntfs::volume_count().min(4);
+    let mut lib_roots: Vec<String> = Vec::with_capacity(vol_count * 5 + 4);
     for entry in live_window::catalog().iter() {
         for m in &entry.mounts {
             let p = m.host_path.trim_end_matches('/');
@@ -210,7 +212,6 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             }
         }
     }
-    let vol_count = ntfs::volume_count().min(4);
     for vol in 0..vol_count {
         for suffix in [
             "steamwin",
@@ -226,6 +227,8 @@ fn discover_windows_apps() -> Vec<AppRecord> {
 
     let mut steamapps = String::with_capacity(96);
     let mut game_dir = String::with_capacity(128);
+    let mut manifest_name = String::with_capacity(64);
+    let mut install_dir = String::with_capacity(64);
     for root in &lib_roots {
         write_suffixed_str_into(&mut steamapps, root, "/steamapps");
         let Ok(files) = ntfs::list_dir(&steamapps) else {
@@ -245,13 +248,9 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             let Ok((bytes, _)) = ntfs::read_file_all(&path_buf, 64 * 1024) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let Some(name) = vr_games::parse_vdf_value(&text, "name") else {
+            if !extract_steam_acf_fields_into(&bytes, &mut manifest_name, &mut install_dir) {
                 continue;
-            };
-            let Some(install_dir) = vr_games::parse_vdf_value(&text, "installdir") else {
-                continue;
-            };
+            }
             write_steam_game_dir_into(&mut game_dir, root, &install_dir);
             let Ok(gfiles) = ntfs::list_dir(&game_dir) else {
                 continue;
@@ -271,7 +270,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             write_prefixed_str_into(&mut path_buf, "win_steam_", app_id);
             apps.push(AppRecord {
                 id: sanitize_id(&path_buf),
-                label: name,
+                label: manifest_name.clone(),
                 source: AppSource::Windows,
                 command: exe_path,
                 backend: AppBackend::LinuxWine,
@@ -364,7 +363,7 @@ fn installed_images(images: &[ext4::DiscoveredContainerImage]) -> Vec<String> {
             push_unique_str(&mut names, img);
         }
     }
-    names.sort();
+    names.sort_unstable();
     names
 }
 
@@ -421,7 +420,9 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
 
     // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
     // images while skipping unconfigured historical/test images and already-configured duplicates.
-    let mut program_types = Vec::new();
+    let pt_cap = found.images.iter().map(|i| i.program_types.len()).sum::<usize>()
+        + found.installed.iter().map(|i| i.program_types.len()).sum::<usize>();
+    let mut program_types = Vec::with_capacity(pt_cap);
     let mut prof_scratch = String::with_capacity(48);
     for img in &found.images {
         program_types.extend(img.program_types.iter().cloned());
@@ -429,15 +430,15 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
         if existing_idx.is_none() && is_legacy_unconfigured_image(&img.image) {
             continue;
         }
-        let assigned_prof = match existing_idx {
-            Some(idx) => profiles[idx].id.clone(),
+        let prof_idx = match existing_idx {
+            Some(idx) => idx,
             None => {
                 write_suffixed_str_into(&mut prof_scratch, &img.image, "_shared");
                 let default_prof_id = sanitize_id(&prof_scratch);
                 let mut label = String::with_capacity(img.image.len().max(13) + 10);
                 write_discovered_container_label_into(&mut label, &img.image);
                 let mut prof = ContainerProfile::new_default(
-                    default_prof_id.clone(),
+                    default_prof_id,
                     label,
                     img.image.clone(),
                 );
@@ -449,7 +450,7 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
                     None
                 };
                 profiles.push(prof);
-                default_prof_id
+                profiles.len() - 1
             }
         };
         for prog in &img.programs {
@@ -474,7 +475,7 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
                     } else {
                         AppBackend::LinuxContainer
                     },
-                    container_target: ContainerTarget::Assigned(assigned_prof.clone()),
+                    container_target: ContainerTarget::Assigned(profiles[prof_idx].id.clone()),
                     steam_app_id: None,
                     library_root: None,
                 });
@@ -527,6 +528,7 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
 
     // Auto-discover Windows Steam games and desktop apps from mounted NTFS volumes (strictly
     // `LinuxWine`; host NTFS paths are never routed into managed Windows 11 VM images).
+    merged_apps.reserve(found.windows_apps.len());
     for wa in &found.windows_apps {
         if !merged_apps.iter().any(|a| a.id == wa.id) {
             merged_apps.push(wa.clone());
@@ -606,8 +608,8 @@ pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
 pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
     let installed = crate::read_later::read_later(|| ext4::inspect_installed_image(image)).await;
     look_first();
-    let mut progs: Vec<String> = Vec::new();
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut progs: Vec<String> = Vec::with_capacity(8);
+    let mut out: Vec<(String, String)> = Vec::with_capacity(8);
     {
         let c = CACHE.lock();
         for app in &c.apps {
@@ -698,8 +700,7 @@ fn select_profiles_for_launch(
             .iter()
             .find(|p| p.id == *pid)
             .cloned()
-            .into_iter()
-            .collect(),
+            .map_or_else(Vec::new, |p| alloc::vec![p]),
         ContainerTarget::AnyShared | ContainerTarget::Dedicated => profiles.to_vec(),
     }
 }

@@ -1,0 +1,895 @@
+The driver of the card takes 70 to 190 ms for a device. The renderer keeps the parameters of the first device of each
+context in the folder of the container. At the next start of the container a waiting process makes this device before
+the program asks for it. The program gets it when it asks for exactly the same, and it gets a new one else. The
+variable VIRGL_RENDER_AHEAD=1 turns this on. VIRGL_RENDER_FILES_FD tells when the files of the container are complete.
+Apply this after virgl-ready-instance.patch.
+Copyright 2021 Google LLC
+SPDX-License-Identifier: MIT
+
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -208,6 +208,7 @@ render_client_start_spares(struct render_client *client, int count, int delay_ms
+          .valid = true,
+          .spare = true,
+          .spare_delay_ms = delay_ms,
++         .number = client->spare_count++,
+       };
+       spare->worker = render_client_start_worker(client, &ctx_args, &spare->remote_fd);
+       if (!spare->worker || client->server->state == RENDER_SERVER_STATE_SUBPROCESS) {
+@@ -260,6 +261,7 @@ render_client_create_context(struct render_client *client,
+ 
+    struct render_context_args ctx_args;
+    init_context_args(&ctx_args, client->init_flags, req, -1);
++   ctx_args.number = client->context_count++;
+ 
+    rec->worker = render_client_take_spare(client, &ctx_args, out_remote_fd);
+    if (!rec->worker)
+--- a/server/render_client.h
++++ b/server/render_client.h
+@@ -19,6 +19,9 @@ struct render_client {
+    /* workers that make an instance before the request for their context */
+    struct list_head spares;
+    int first_spares;
++
++   uint32_t context_count;
++   uint32_t spare_count;
+ };
+ 
+ struct render_client *
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -12,6 +12,7 @@
+ #include "virgl_util.h"
+ 
+ #include "render_state.h"
++#include "vkr_ahead.h"
+ #include "vkr_library.h"
+ 
+ void
+@@ -352,6 +353,29 @@ render_context_init(struct render_context *ctx, const struct render_context_args
+    return true;
+ }
+ 
++/* A client can start before its program is known, and its files come with the
++ * program.  VIRGL_RENDER_FILES_FD is the end of a pipe for reading.  The other end
++ * closes when the files are complete.  Returns false when a request comes before or
++ * when nobody needs the worker anymore.
++ */
++static bool
++render_context_wait_files(int ctx_fd)
++{
++   const char *files_fd = getenv("VIRGL_RENDER_FILES_FD");
++   if (!files_fd)
++      return true;
++
++   struct pollfd fds[2] = {
++      { .fd = ctx_fd, .events = POLLIN },
++      { .fd = atoi(files_fd) },
++   };
++   while (poll(fds, ARRAY_SIZE(fds), -1) < 0) {
++      if (errno != EINTR)
++         return false;
++   }
++   return fds[1].revents && !(fds[0].revents & POLLHUP);
++}
++
+ /* The setup of the driver runs in a thread.  The client waits for the first
+  * answer of its context and must not wait for the driver too.
+  *
+@@ -365,6 +389,8 @@ render_context_wait_args(const struct render_context_args *spare,
+    (void)poll(&fd, 1, spare->spare_delay_ms);
+ 
+    vkr_library_warm_up();
++   if (render_context_wait_files(spare->ctx_fd))
++      vkr_ahead_start(spare->number);
+ 
+    struct render_socket socket;
+    render_socket_init(&socket, spare->ctx_fd);
+@@ -393,6 +419,7 @@ render_context_main(const struct render_context_args *args)
+    }
+ 
+    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
++   vkr_ahead_set_number(args->number);
+ 
+    if (!render_state_init(args->init_flags)) {
+       close(args->ctx_fd);
+@@ -411,6 +438,7 @@ render_context_main(const struct render_context_args *args)
+    render_state_fini();
+ 
+ finish:
++   vkr_ahead_finish();
+    vkr_library_warm_up_finish();
+    return ok;
+ }
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -46,6 +46,9 @@ struct render_context_args {
+     */
+    bool spare;
+    int spare_delay_ms;
++
++   /* counts the contexts of the client from zero */
++   uint32_t number;
+ };
+ 
+ bool
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -62,6 +62,7 @@ vrend_winsys_glx_sources = [
+ 
+ venus_sources = [
+    'venus/vkr_acceleration_structure.c',
++   'venus/vkr_ahead.c',
+    'venus/vkr_allocator.c',
+    'venus/vkr_buffer.c',
+    'venus/vkr_command_buffer.c',
+--- /dev/null
++++ b/src/venus/vkr_ahead.c
+@@ -0,0 +1,446 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vkr_ahead.h"
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "venus-protocol/vn_protocol_renderer_device.h"
++#include "venus-protocol/vn_protocol_renderer_instance.h"
++
++#include "util/u_thread.h"
++
++#include "vkr_context.h"
++#include "vkr_device.h"
++#include "vkr_instance.h"
++#include "vkr_library.h"
++
++#define VKR_AHEAD_MAGIC 0x31444156u /* VAD1 */
++#define VKR_AHEAD_MAX_SIZE (64u << 10)
++
++struct vkr_ahead_record {
++   uint32_t magic;
++   uint32_t physical_device_index;
++   uint32_t extensions;
++   uint32_t instance_size;
++   uint32_t device_size;
++   uint8_t data[];
++};
++
++enum vkr_ahead_state {
++   VKR_AHEAD_NONE,
++   VKR_AHEAD_MAKES_INSTANCE,
++   VKR_AHEAD_MAKES_DEVICE,
++   VKR_AHEAD_READY,
++};
++
++static struct {
++   pthread_mutex_t mutex;
++   pthread_cond_t cond;
++   pthread_t thread;
++   bool running;
++   uint32_t number;
++
++   enum vkr_ahead_state state;
++   bool instance_taken;
++   bool device_taken;
++   /* The program wants something else, or its instance ends. */
++   bool dropped;
++   bool leaves;
++
++   /* what the last start asked for */
++   struct vkr_ahead_record *record;
++   VkInstance instance;
++   VkPhysicalDevice physical_device;
++   VkDevice device;
++   int64_t start_ms;
++   int64_t device_ms;
++
++   /* what this start asks for */
++   uint8_t *instance_info;
++   size_t instance_size;
++   bool kept;
++} ahead = {
++   .mutex = PTHREAD_MUTEX_INITIALIZER,
++   .cond = PTHREAD_COND_INITIALIZER,
++   .number = VKR_AHEAD_MAX_CONTEXTS,
++};
++
++static int64_t
++vkr_ahead_now_ms(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return now.tv_sec * 1000ll + now.tv_nsec / 1000000;
++}
++
++static bool
++vkr_ahead_path(char *path, size_t size, const char *suffix)
++{
++   const char *on = getenv("VIRGL_RENDER_AHEAD");
++   const char *folder = getenv("XDG_CACHE_HOME");
++   if (!on || strcmp(on, "1") || !folder || ahead.number >= VKR_AHEAD_MAX_CONTEXTS)
++      return false;
++
++   const int len =
++      snprintf(path, size, "%s/virgl-device-%u%s", folder, ahead.number, suffix);
++   return len > 0 && (size_t)len < size;
++}
++
++static struct vkr_ahead_record *
++vkr_ahead_load(void)
++{
++   char path[512];
++   if (!vkr_ahead_path(path, sizeof(path), ""))
++      return NULL;
++
++   const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++   if (fd < 0)
++      return NULL;
++
++   /* The program writes the file again when it makes its device.  So a program without
++    * a device, or a driver that ends here, leaves none for the next start.
++    */
++   unlink(path);
++
++   struct vkr_ahead_record *record = NULL;
++   struct stat st;
++   if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(*record) &&
++       st.st_size <= (off_t)VKR_AHEAD_MAX_SIZE)
++      record = malloc(st.st_size);
++   if (record && (read(fd, record, st.st_size) != st.st_size ||
++                  record->magic != VKR_AHEAD_MAGIC ||
++                  (uint64_t)record->instance_size + record->device_size !=
++                     st.st_size - sizeof(*record))) {
++      free(record);
++      record = NULL;
++   }
++   close(fd);
++   return record;
++}
++
++/* A decoder without a context.  The stored data names no object. */
++struct vkr_ahead_decoder {
++   struct vkr_cs_decoder dec;
++   struct hash_table *objects;
++   mtx_t object_mutex;
++   bool fatal;
++};
++
++static bool
++vkr_ahead_decoder_init(struct vkr_ahead_decoder *decoder, const void *data, size_t size)
++{
++   memset(decoder, 0, sizeof(*decoder));
++   decoder->objects = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
++   if (!decoder->objects)
++      return false;
++
++   mtx_init(&decoder->object_mutex, mtx_plain);
++   mtx_init(&decoder->dec.resource_mutex, mtx_plain);
++   decoder->dec.object_table = decoder->objects;
++   decoder->dec.object_mutex = &decoder->object_mutex;
++   decoder->dec.fatal_error = &decoder->fatal;
++   vkr_cs_decoder_set_buffer_stream(&decoder->dec, data, size);
++   return true;
++}
++
++static void
++vkr_ahead_decoder_fini(struct vkr_ahead_decoder *decoder)
++{
++   vkr_cs_decoder_fini(&decoder->dec);
++   mtx_destroy(&decoder->object_mutex);
++   _mesa_hash_table_destroy(decoder->objects, NULL);
++}
++
++static VkInstance
++vkr_ahead_make_instance(const struct vulkan_library *lib,
++                        const struct vkr_ahead_record *record)
++{
++   PFN_vkCreateInstance create_instance =
++      (PFN_vkCreateInstance)lib->GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
++   struct vkr_ahead_decoder decoder;
++   if (!create_instance ||
++       !vkr_ahead_decoder_init(&decoder, record->data, record->instance_size))
++      return VK_NULL_HANDLE;
++
++   VkInstance instance = VK_NULL_HANDLE;
++   VkInstanceCreateInfo info;
++   vn_decode_VkInstanceCreateInfo_temp((struct vn_cs_decoder *)&decoder.dec, &info);
++   if (!decoder.fatal && !info.enabledLayerCount && !info.enabledExtensionCount) {
++      VkApplicationInfo app_info;
++      vkr_instance_patch_app_info(&info, &app_info);
++      if (create_instance(&info, NULL, &instance) != VK_SUCCESS)
++         instance = VK_NULL_HANDLE;
++   }
++   vkr_ahead_decoder_fini(&decoder);
++   return instance;
++}
++
++static VkPhysicalDevice
++vkr_ahead_find_physical_device(const struct vulkan_library *lib,
++                               VkInstance instance,
++                               uint32_t index)
++{
++   PFN_vkEnumeratePhysicalDevices enumerate_devices =
++      (PFN_vkEnumeratePhysicalDevices)lib->GetInstanceProcAddr(
++         instance, "vkEnumeratePhysicalDevices");
++   VkPhysicalDevice handles[16];
++   uint32_t count = ARRAY_SIZE(handles);
++   if (!enumerate_devices || enumerate_devices(instance, &count, handles) < 0 ||
++       index >= count)
++      return VK_NULL_HANDLE;
++   return handles[index];
++}
++
++static VkDevice
++vkr_ahead_make_device(const struct vulkan_library *lib,
++                      const struct vkr_ahead_record *record,
++                      VkInstance instance,
++                      VkPhysicalDevice physical_device)
++{
++   PFN_vkCreateDevice create_device =
++      (PFN_vkCreateDevice)lib->GetInstanceProcAddr(instance, "vkCreateDevice");
++   struct vkr_ahead_decoder decoder;
++   if (!create_device ||
++       !vkr_ahead_decoder_init(&decoder, record->data + record->instance_size,
++                               record->device_size))
++      return VK_NULL_HANDLE;
++
++   VkDevice device = VK_NULL_HANDLE;
++   VkDeviceCreateInfo info;
++   vn_decode_VkDeviceCreateInfo_temp((struct vn_cs_decoder *)&decoder.dec, &info);
++   const char **exts = NULL;
++   if (!decoder.fatal && vkr_device_add_extensions(&info, record->extensions, &exts) &&
++       create_device(physical_device, &info, NULL, &device) != VK_SUCCESS)
++      device = VK_NULL_HANDLE;
++   free(exts);
++   vkr_ahead_decoder_fini(&decoder);
++   return device;
++}
++
++static void
++vkr_ahead_set_state(enum vkr_ahead_state state)
++{
++   pthread_mutex_lock(&ahead.mutex);
++   ahead.state = state;
++   pthread_cond_broadcast(&ahead.cond);
++   pthread_mutex_unlock(&ahead.mutex);
++}
++
++static void *
++vkr_ahead_thread(UNUSED void *data)
++{
++   u_thread_setname("virgl-ahead");
++
++   /* This also names the folder of the files. */
++   vkr_library_warm_up_finish();
++
++   static struct vulkan_library lib;
++   ahead.start_ms = vkr_ahead_now_ms();
++   ahead.record = vkr_ahead_load();
++   if (!ahead.record || !vkr_library_load(&lib)) {
++      vkr_ahead_set_state(VKR_AHEAD_READY);
++      return NULL;
++   }
++
++   ahead.instance = vkr_ahead_make_instance(&lib, ahead.record);
++   if (ahead.instance)
++      ahead.physical_device = vkr_ahead_find_physical_device(
++         &lib, ahead.instance, ahead.record->physical_device_index);
++   vkr_ahead_set_state(VKR_AHEAD_MAKES_DEVICE);
++
++   VkDevice device = VK_NULL_HANDLE;
++   if (ahead.physical_device)
++      device = vkr_ahead_make_device(&lib, ahead.record, ahead.instance,
++                                     ahead.physical_device);
++   if (device)
++      u_thread_setname("virgl-ready");
++
++   pthread_mutex_lock(&ahead.mutex);
++   ahead.device = device;
++   ahead.device_ms = vkr_ahead_now_ms();
++   ahead.state = VKR_AHEAD_READY;
++   pthread_cond_broadcast(&ahead.cond);
++   while (device && !ahead.device_taken && !ahead.dropped && !ahead.leaves)
++      pthread_cond_wait(&ahead.cond, &ahead.mutex);
++   const bool ends = device && !ahead.device_taken && !ahead.leaves;
++   pthread_mutex_unlock(&ahead.mutex);
++
++   if (ends) {
++      PFN_vkGetDeviceProcAddr get_device_proc_addr =
++         (PFN_vkGetDeviceProcAddr)lib.GetInstanceProcAddr(ahead.instance,
++                                                          "vkGetDeviceProcAddr");
++      PFN_vkDestroyDevice destroy_device =
++         (PFN_vkDestroyDevice)get_device_proc_addr(device, "vkDestroyDevice");
++      destroy_device(device, NULL);
++   }
++   return NULL;
++}
++
++void
++vkr_ahead_set_number(uint32_t number)
++{
++   ahead.number = number;
++}
++
++void
++vkr_ahead_start(uint32_t number)
++{
++   ahead.number = number;
++   ahead.state = VKR_AHEAD_MAKES_INSTANCE;
++   ahead.running = !pthread_create(&ahead.thread, NULL, vkr_ahead_thread, NULL);
++   if (!ahead.running)
++      ahead.state = VKR_AHEAD_NONE;
++}
++
++bool
++vkr_ahead_take_instance(const void *info, size_t size, VkInstance *out_instance)
++{
++   bool ok = false;
++
++   pthread_mutex_lock(&ahead.mutex);
++   while (ahead.state == VKR_AHEAD_MAKES_INSTANCE)
++      pthread_cond_wait(&ahead.cond, &ahead.mutex);
++
++   if (ahead.instance && !ahead.instance_taken && !ahead.dropped &&
++       ahead.record->instance_size == size && !memcmp(ahead.record->data, info, size)) {
++      *out_instance = ahead.instance;
++      ahead.instance_taken = true;
++      ok = true;
++   } else {
++      ahead.dropped = true;
++      pthread_cond_broadcast(&ahead.cond);
++   }
++
++   free(ahead.instance_info);
++   ahead.instance_info = size <= VKR_AHEAD_MAX_SIZE ? malloc(size) : NULL;
++   ahead.instance_size = ahead.instance_info ? size : 0;
++   if (ahead.instance_info)
++      memcpy(ahead.instance_info, info, size);
++   pthread_mutex_unlock(&ahead.mutex);
++
++   return ok;
++}
++
++static bool
++vkr_ahead_is_same(uint32_t physical_device_index,
++                  uint32_t extensions,
++                  const void *info,
++                  size_t size)
++{
++   const struct vkr_ahead_record *record = ahead.record;
++   return record && record->physical_device_index == physical_device_index &&
++          record->extensions == extensions && record->device_size == size &&
++          !memcmp(record->data + record->instance_size, info, size);
++}
++
++bool
++vkr_ahead_take_device(VkPhysicalDevice physical_device,
++                      uint32_t physical_device_index,
++                      uint32_t extensions,
++                      const void *info,
++                      size_t size,
++                      VkDevice *out_device)
++{
++   bool ok = false;
++
++   pthread_mutex_lock(&ahead.mutex);
++   if (ahead.instance_taken && !ahead.device_taken && !ahead.dropped &&
++       ahead.physical_device == physical_device &&
++       vkr_ahead_is_same(physical_device_index, extensions, info, size)) {
++      const int64_t now_ms = vkr_ahead_now_ms();
++      while (ahead.state == VKR_AHEAD_MAKES_DEVICE)
++         pthread_cond_wait(&ahead.cond, &ahead.mutex);
++      if (ahead.device) {
++         *out_device = ahead.device;
++         ahead.device_taken = true;
++         ok = true;
++         vkr_log("context %u: device made in %d ms, %d ms before its request",
++                 ahead.number, (int)(ahead.device_ms - ahead.start_ms),
++                 (int)(now_ms - ahead.device_ms));
++      }
++   }
++   if (!ok) {
++      if (ahead.record && !ahead.kept)
++         vkr_log("context %u: another device than at the last start", ahead.number);
++      ahead.dropped = true;
++   }
++   pthread_cond_broadcast(&ahead.cond);
++   pthread_mutex_unlock(&ahead.mutex);
++
++   return ok;
++}
++
++void
++vkr_ahead_keep(uint32_t physical_device_index,
++               uint32_t extensions,
++               const void *info,
++               size_t size)
++{
++   /* The first device of the context counts. */
++   if (ahead.kept || !ahead.instance_info)
++      return;
++   ahead.kept = true;
++
++   const size_t total = sizeof(struct vkr_ahead_record) + ahead.instance_size + size;
++   char path[512], other[512];
++   if (total > VKR_AHEAD_MAX_SIZE || !vkr_ahead_path(path, sizeof(path), "") ||
++       !vkr_ahead_path(other, sizeof(other), ".new"))
++      return;
++
++   struct vkr_ahead_record *record = malloc(total);
++   if (!record)
++      return;
++   *record = (struct vkr_ahead_record){
++      .magic = VKR_AHEAD_MAGIC,
++      .physical_device_index = physical_device_index,
++      .extensions = extensions,
++      .instance_size = ahead.instance_size,
++      .device_size = size,
++   };
++   memcpy(record->data, ahead.instance_info, ahead.instance_size);
++   memcpy(record->data + ahead.instance_size, info, size);
++
++   const int fd = open(other, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++   if (fd >= 0) {
++      const bool ok = write(fd, record, total) == (ssize_t)total;
++      close(fd);
++      if (!ok || rename(other, path))
++         unlink(other);
++   }
++   free(record);
++}
++
++static void
++vkr_ahead_end(bool leaves)
++{
++   if (!ahead.running)
++      return;
++
++   pthread_mutex_lock(&ahead.mutex);
++   ahead.dropped = true;
++   ahead.leaves = leaves;
++   pthread_cond_broadcast(&ahead.cond);
++   pthread_mutex_unlock(&ahead.mutex);
++
++   pthread_join(ahead.thread, NULL);
++   ahead.running = false;
++}
++
++void
++vkr_ahead_drop(void)
++{
++   vkr_ahead_end(false);
++}
++
++void
++vkr_ahead_finish(void)
++{
++   vkr_ahead_end(true);
++}
+--- /dev/null
++++ b/src/venus/vkr_ahead.h
+@@ -0,0 +1,59 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_AHEAD_H
++#define VKR_AHEAD_H
++
++#include "vkr_common.h"
++
++/* A driver can take 100 ms and more for a device.  This module makes the instance
++ * and the device of a context before the program asks for them.
++ *
++ * It keeps what the same context asked for at the last start in the file
++ * $XDG_CACHE_HOME/virgl-device-<number>.  The program gets the ready objects only
++ * when it asks for exactly the same.  VIRGL_RENDER_AHEAD=1 turns it on.
++ */
++
++/* Some contexts of a client are always the same, for example the one of its
++ * window server.  number counts the contexts of the client from zero.
++ */
++#define VKR_AHEAD_MAX_CONTEXTS 4
++
++/* Tells which context this process has. */
++void
++vkr_ahead_set_number(uint32_t number);
++
++/* Starts a thread that makes the objects.  Call this when the files are complete. */
++void
++vkr_ahead_start(uint32_t number);
++
++/* The program asks for an instance.  info has the encoded VkInstanceCreateInfo. */
++bool
++vkr_ahead_take_instance(const void *info, size_t size, VkInstance *out_instance);
++
++/* The program asks for a device.  extensions has the ones that the renderer adds. */
++bool
++vkr_ahead_take_device(VkPhysicalDevice physical_device,
++                      uint32_t physical_device_index,
++                      uint32_t extensions,
++                      const void *info,
++                      size_t size,
++                      VkDevice *out_device);
++
++/* The program has its device.  The next start makes it before. */
++void
++vkr_ahead_keep(uint32_t physical_device_index,
++               uint32_t extensions,
++               const void *info,
++               size_t size);
++
++/* The instance ends.  A device that nobody took ends before it. */
++void
++vkr_ahead_drop(void);
++
++/* Waits for the end of the thread before the end of the process. */
++void
++vkr_ahead_finish(void);
++
++#endif /* VKR_AHEAD_H */
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -67,6 +67,9 @@ struct vkr_cs_decoder {
+    bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+ 
++   /* the start of the current command */
++   const uint8_t *command;
++
+    /* Support vkExecuteCommandStreamsMESA for command buffer recording and indirect
+     * submission. Only a single level nested decoder state is needed. Base level is
+     * always from context or ring submit buffer, and no resource tracking is needed.
+@@ -244,8 +247,9 @@ vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resourc
+ }
+ 
+ static inline bool
+-vkr_cs_decoder_has_command(const struct vkr_cs_decoder *dec)
++vkr_cs_decoder_has_command(struct vkr_cs_decoder *dec)
+ {
++   dec->command = dec->cur;
+    return dec->cur < dec->end;
+ }
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -7,10 +7,12 @@
+ 
+ #include "venus-protocol/vn_protocol_renderer_device.h"
+ 
++#include "vkr_ahead.h"
+ #include "vkr_command_buffer.h"
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_instance.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
+ 
+@@ -77,6 +79,39 @@ vkr_device_init_proc_table(struct vkr_device *dev,
+                                   api_version, &ext_table, &dev->proc_table);
+ }
+ 
++bool
++vkr_device_add_extensions(VkDeviceCreateInfo *create_info,
++                          uint32_t extensions,
++                          const char ***out_exts)
++{
++   static const char *const names[] = {
++      "VK_KHR_external_memory_fd",
++      "VK_EXT_external_memory_dma_buf",
++      "VK_KHR_external_fence_fd",
++   };
++
++   *out_exts = NULL;
++   if (!extensions)
++      return true;
++
++   uint32_t count = create_info->enabledExtensionCount;
++   const char **exts = malloc(sizeof(*exts) * (count + ARRAY_SIZE(names)));
++   if (!exts)
++      return false;
++
++   for (uint32_t i = 0; i < count; i++)
++      exts[i] = create_info->ppEnabledExtensionNames[i];
++   for (uint32_t i = 0; i < ARRAY_SIZE(names); i++) {
++      if (extensions & (1u << i))
++         exts[count++] = names[i];
++   }
++
++   create_info->ppEnabledExtensionNames = exts;
++   create_info->enabledExtensionCount = count;
++   *out_exts = exts;
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateDevice *args)
+@@ -128,30 +163,19 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    }
+ 
+    /* append extensions for our own use */
++   uint32_t extensions = 0;
++   if (physical_dev->KHR_external_memory_fd)
++      extensions |= VKR_DEVICE_KHR_EXTERNAL_MEMORY_FD;
++   if (physical_dev->EXT_external_memory_dma_buf)
++      extensions |= VKR_DEVICE_EXT_EXTERNAL_MEMORY_DMA_BUF;
++   if (physical_dev->KHR_external_fence_fd)
++      extensions |= VKR_DEVICE_KHR_EXTERNAL_FENCE_FD;
++
+    const char **exts = NULL;
+-   uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
+-   ext_count += physical_dev->KHR_external_memory_fd;
+-   ext_count += physical_dev->EXT_external_memory_dma_buf;
+-   ext_count += physical_dev->KHR_external_fence_fd;
+-   if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+-      exts = malloc(sizeof(*exts) * ext_count);
+-      if (!exts) {
+-         args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+-         return;
+-      }
+-      for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
+-         exts[i] = args->pCreateInfo->ppEnabledExtensionNames[i];
+-
+-      ext_count = args->pCreateInfo->enabledExtensionCount;
+-      if (physical_dev->KHR_external_memory_fd)
+-         exts[ext_count++] = "VK_KHR_external_memory_fd";
+-      if (physical_dev->EXT_external_memory_dma_buf)
+-         exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+-      if (physical_dev->KHR_external_fence_fd)
+-         exts[ext_count++] = "VK_KHR_external_fence_fd";
+-
+-      ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+-      ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
++   if (!vkr_device_add_extensions((VkDeviceCreateInfo *)args->pCreateInfo, extensions,
++                                  &exts)) {
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
+    }
+ 
+    struct vkr_device *dev =
+@@ -162,15 +186,32 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   /* the type, the flags, the physical device and the pointer stand before the info,
++    * the allocator and the device after it
++    */
++   const struct vkr_cs_decoder *dec = (const struct vkr_cs_decoder *)dispatch->decoder;
++   const uint8_t *info = dec->command + 24;
++   const size_t info_size = dec->cur - 24 - info;
++   uint32_t index = 0;
++   while (index < ctx->instance->physical_device_count &&
++          ctx->instance->physical_devices[index] != physical_dev)
++      index++;
++
+    vn_replace_vkCreateDevice_args_handle(args);
+-   args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+-                                &dev->base.handle.device);
++   if (vkr_ahead_take_device(args->physicalDevice, index, extensions, info, info_size,
++                             &dev->base.handle.device))
++      args->ret = VK_SUCCESS;
++   else
++      args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
++                                   &dev->base.handle.device);
+    if (args->ret != VK_SUCCESS) {
+       free(exts);
+       free(dev);
+       return;
+    }
+ 
++   vkr_ahead_keep(index, extensions, info, info_size);
++
+    dev->physical_device = physical_dev;
+ 
+    vkr_device_init_proc_table(dev, physical_dev->api_version,
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -32,6 +32,17 @@ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ void
+ vkr_context_init_device_dispatch(struct vkr_context *ctx);
+ 
++/* the extensions that the renderer needs for its own use */
++#define VKR_DEVICE_KHR_EXTERNAL_MEMORY_FD (1u << 0)
++#define VKR_DEVICE_EXT_EXTERNAL_MEMORY_DMA_BUF (1u << 1)
++#define VKR_DEVICE_KHR_EXTERNAL_FENCE_FD (1u << 2)
++
++/* Adds these extensions to create_info.  The caller frees *out_exts after its use. */
++bool
++vkr_device_add_extensions(VkDeviceCreateInfo *create_info,
++                          uint32_t extensions,
++                          const char ***out_exts);
++
+ void
+ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy_vk);
+ 
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -7,6 +7,7 @@
+ 
+ #include "venus-protocol/vn_protocol_renderer_instance.h"
+ 
++#include "vkr_ahead.h"
+ #include "vkr_context.h"
+ #include "vkr_library.h"
+ #include "vkr_physical_device.h"
+@@ -189,16 +190,8 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+    create_info->ppEnabledExtensionNames = ext_names;
+ 
+    /* patch apiVersion */
+-   VkApplicationInfo app_info = {
+-      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+-      .apiVersion = VK_API_VERSION_1_1,
+-   };
+-   if (create_info->pApplicationInfo) {
+-      app_info = *create_info->pApplicationInfo;
+-      if (app_info.apiVersion < VK_API_VERSION_1_1)
+-         app_info.apiVersion = VK_API_VERSION_1_1;
+-   }
+-   create_info->pApplicationInfo = &app_info;
++   VkApplicationInfo app_info;
++   vkr_instance_patch_app_info(create_info, &app_info);
+ 
+    struct vkr_instance *instance = vkr_context_alloc_object(
+       ctx, sizeof(*instance), VK_OBJECT_TYPE_INSTANCE, args->pInstance);
+@@ -209,8 +202,17 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+ 
+    instance->api_version = app_info.apiVersion;
+ 
++   /* the type, the flags and the pointer stand before the info, the allocator and the
++    * instance after it
++    */
++   const struct vkr_cs_decoder *dec = (const struct vkr_cs_decoder *)dispatch->decoder;
++   const uint8_t *info = dec->command + 16;
++   const size_t info_size = dec->cur - 24 - info;
++
+    vn_replace_vkCreateInstance_args_handle(args);
+-   args->ret = vk->CreateInstance(create_info, NULL, &instance->base.handle.instance);
++   if (ctx->validate_level != VKR_CONTEXT_VALIDATE_NONE ||
++       !vkr_ahead_take_instance(info, info_size, &instance->base.handle.instance))
++      args->ret = vk->CreateInstance(create_info, NULL, &instance->base.handle.instance);
+    if (args->ret != VK_SUCCESS) {
+       free(instance);
+       return;
+@@ -261,8 +263,10 @@ vkr_instance_destroy(struct vkr_context *ctx,
+                                               instance->validation_messenger, NULL);
+    }
+ 
+-   if (destroy_vk || ctx->on_worker_thread)
++   if (destroy_vk || ctx->on_worker_thread) {
++      vkr_ahead_drop();
+       vk->DestroyInstance(instance->base.handle.instance, NULL);
++   }
+ 
+    free(instance->physical_device_handles);
+    free(instance->physical_devices);
+--- a/src/venus/vkr_instance.h
++++ b/src/venus/vkr_instance.h
+@@ -35,4 +35,20 @@ vkr_instance_destroy(struct vkr_context *ctx,
+                      struct vkr_instance *instance,
+                      bool destroy_vk);
+ 
++/* Sets the application info that the renderer gives to the driver. */
++static inline void
++vkr_instance_patch_app_info(VkInstanceCreateInfo *create_info, VkApplicationInfo *app_info)
++{
++   *app_info = (VkApplicationInfo){
++      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++      .apiVersion = VK_API_VERSION_1_1,
++   };
++   if (create_info->pApplicationInfo) {
++      *app_info = *create_info->pApplicationInfo;
++      if (app_info->apiVersion < VK_API_VERSION_1_1)
++         app_info->apiVersion = VK_API_VERSION_1_1;
++   }
++   create_info->pApplicationInfo = app_info;
++}
++
+ #endif /* VKR_INSTANCE_H */

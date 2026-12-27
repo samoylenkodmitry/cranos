@@ -702,11 +702,27 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint
     // The window server of a guest makes a context, and its program makes another one. The renderer
     // prepares a process with an instance of the driver for each, see virgl-ready-instance.patch.
     setenv("VIRGL_RENDER_SPARES", "2", 0);
+    // Each process also makes the device of the last start of this container, see virgl-ready-device.patch. A
+    // worker without a program closes this pipe after it has the files of its container.
+    int files[2] = {-1, -1};
+    if (shaders) {
+        char number[16];
+        setenv("VIRGL_RENDER_AHEAD", "1", 0);
+        if (!client_gen && pipe(files) == 0) {
+            (void)fcntl(files[1], F_SETFD, FD_CLOEXEC);
+            snprintf(number, sizeof(number), "%d", files[0]);
+            setenv("VIRGL_RENDER_FILES_FD", number, 1);
+        }
+    }
     uint32_t max_ver = 0, max_size = 0;
     int rc = init_venus_renderer(&max_ver, &max_size, notify >= 0);
     if (!client_gen && (rc != 0 || !wait_for_program(sock_fd, &client_gen, &offered, shaders))) {
         if (rc == 0) virgl_renderer_cleanup(NULL);
         _exit(rc != 0);
+    }
+    if (files[0] >= 0) {
+        close(files[0]);
+        close(files[1]);
     }
     struct cranos_gpu_client_open_resp init_resp;
     memset(&init_resp, 0, sizeof(init_resp));

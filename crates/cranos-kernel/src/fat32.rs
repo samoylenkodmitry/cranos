@@ -1294,6 +1294,20 @@ pub fn data_mounts() -> Vec<String> {
     out
 }
 
+pub(crate) fn preferred_data_mount() -> Option<String> {
+    let vols = data_volumes();
+    let preferred = preferred_data_vol(vols)?;
+    let index = vols.iter().position(|v| core::ptr::eq(v, preferred))?;
+    let mut mount = String::with_capacity(12);
+    write_fat32_data_mount_into(index, &mut mount);
+    Some(mount)
+}
+
+pub(crate) fn volume_free_bytes(mount: &str) -> Result<u64> {
+    let (vol, _) = resolve_esp_borrowed(mount)?;
+    now(async { vol.free_bytes(&mut Io::new(vol, true)?).await })
+}
+
 /// The volumes that CranOS can write, with their free space.
 #[derive(Clone, Debug, Default)]
 pub struct Sizes {

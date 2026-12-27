@@ -431,3 +431,41 @@ fn dropping_a_restore_unblocks_the_installations_own_writer() {
     assert_eq!(target.0.writes, 0);
     put(&current, &mut target.0, "doc", b"x").unwrap();
 }
+
+fn delete(ns: &Namespace, d: &mut Disk, key: &str) -> Result<usize> {
+    let mut buf = message(key);
+    ns.access(d, DELETE, 0, &mut buf)
+}
+
+#[test]
+fn delete_reclaims_quota_and_file_slots_and_survives_torn_commit() {
+    let mut d = Disk::new();
+    let a = open(0, "A.ELF", b"x");
+    let b = open(1, "B.ELF", b"y");
+    put(&b, &mut d, "keep", b"sibling").unwrap();
+
+    // Fill slot A to exact MAX_FILES (8 files) and QUOTA (64 KiB across 4 full files + 4 empty).
+    let chunk = vec![0x5a; MAX_FILE];
+    for i in 0..4 {
+        put(&a, &mut d, &format!("f{i}"), &chunk).unwrap();
+    }
+    for i in 4..MAX_FILES {
+        put(&a, &mut d, &format!("f{i}"), b"").unwrap();
+    }
+    assert_eq!(put(&a, &mut d, "overflow", b"z"), Err(FULL));
+    assert_eq!(delete(&a, &mut d, "absent"), Err(MISSING));
+
+    // Torn delete leaves all committed files intact on the previous bank.
+    d.limit = PAGE;
+    assert_eq!(delete(&a, &mut d, "f0"), Err(IO));
+    assert_eq!(read(&a, &mut d, "f0").unwrap(), chunk);
+    d.limit = BANK;
+
+    // Clean delete frees both byte quota and file-slot count immediately.
+    assert_eq!(delete(&a, &mut d, "f0").unwrap(), MAX_FILE);
+    assert_eq!(read(&a, &mut d, "f0"), Err(MISSING));
+    put(&a, &mut d, "recovered", &chunk).unwrap();
+    assert_eq!(read(&a, &mut d, "recovered").unwrap(), chunk);
+    // Sibling namespace untouched.
+    assert_eq!(read(&b, &mut d, "keep").unwrap(), b"sibling");
+}

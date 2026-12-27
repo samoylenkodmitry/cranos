@@ -592,6 +592,7 @@ impl Process {
             op,
             files::READ
                 | files::WRITE
+                | files::DELETE
                 | files::READ_SELECTED
                 | audio::PLAY
                 | audio::STREAM
@@ -603,7 +604,10 @@ impl Process {
             }
             let start = cpu::now_nanos();
             let len = (reply & service::LENGTH) as usize;
-            if matches!(op, files::READ | files::WRITE | files::READ_SELECTED) {
+            if matches!(
+                op,
+                files::READ | files::WRITE | files::DELETE | files::READ_SELECTED
+            ) {
                 match self.services.file_request(op, len, buffer) {
                     Ok(request) => work.io = Some((start, request)),
                     Err(error) => work.event = error,

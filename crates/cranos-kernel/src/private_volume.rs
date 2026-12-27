@@ -1,5 +1,7 @@
 //! Bind a trusted installation to one dedicated namespace. Only owned
 //! request data can outlive an entry. A stop drops the private reply.
+pub mod personal;
+
 use crate::nvme;
 use alloc::sync::Arc;
 use core::pin::Pin;

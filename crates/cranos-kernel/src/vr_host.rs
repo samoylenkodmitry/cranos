@@ -947,7 +947,7 @@ impl VrHostState {
                 sess.frames_sent()
             );
             if let Some(rec) = sess.active_recording.take() {
-                match rec.finish_and_store(Then::Nothing) {
+                match rec.finish_and_store(Then::Toast("Saved recording")) {
                     Ok(summary) => {
                         kprintln!(
                             "[vr] finalized MP4 on disconnect ({} frames, {} ms)",
@@ -2174,22 +2174,20 @@ impl VrHostState {
                         &req.polygon_uv,
                     ) {
                         Ok(out) => {
-                            let saved_path = save_capture(
+                            let _ = save_capture(
                                 "cranvr-cutout",
                                 "png",
                                 "image/png",
                                 "cutout",
                                 out.png.clone(),
-                                Then::Nothing,
-                            )
-                            .ok()
-                            .map(|name| join2("/vr/captures/", &name));
+                                Then::Headset(CaptureKind::Screenshot, "Saved cutout"),
+                            );
                             CutoutImage {
                                 id: req.id,
                                 size_px: out.size_px,
                                 bounds_uv: out.bounds_uv,
                                 png: out.png,
-                                saved_path,
+                                saved_path: None,
                                 error: None,
                             }
                         }
@@ -3069,7 +3067,7 @@ impl VrHostState {
         self.begin_channel_close(CROP_RECORDER_CHANNEL);
         if let Some(sess) = self.session.as_mut() {
             if let Some(prev) = sess.active_recording.take() {
-                let _ = prev.finish_and_store(Then::Nothing);
+                let _ = prev.finish_and_store(Then::Headset(CaptureKind::Video, "Saved recording"));
             }
             let codec = sess.preferred_video_codec();
             match ActiveMp4Recording::start(

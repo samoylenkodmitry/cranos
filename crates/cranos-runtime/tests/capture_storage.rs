@@ -2,6 +2,7 @@ use cranos_runtime::capture_storage::{
     CaptureSaveOutcome, CaptureStore, DATA_VOLUME_HEADROOM_BYTES, ESP_CAPTURE_HEADROOM_BYTES,
     RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR, SavedCaptureNote, WritableVolumeInfo, capture_subdir,
     choose_capture_target, classify_capture_file, is_safe_capture_filename, make_unique_short_name,
+    write_storage_destination_summary,
 };
 use cranos_runtime::work_state::{SaveToken, WorkState};
 
@@ -69,7 +70,10 @@ fn target_selection_prefers_cranos_data_volume_and_protects_esp_headroom() {
     )
     .expect("esp has exact headroom");
     assert!(esp_ok.is_esp);
-    assert_eq!(esp_ok.full_path, "/esp/CRANOS/Pictures/Screenshots/shot.png");
+    assert_eq!(
+        esp_ok.full_path,
+        "/esp/CRANOS/Pictures/Screenshots/shot.png"
+    );
     assert_eq!(esp_ok.min_free_reserve, ESP_CAPTURE_HEADROOM_BYTES);
 
     // Refuses ESP when write would drop remaining free space below 128 MiB reserve.
@@ -86,7 +90,8 @@ fn target_selection_prefers_cranos_data_volume_and_protects_esp_headroom() {
     assert!(!is_safe_capture_filename("../evil.png"));
     assert!(!is_safe_capture_filename("a/b.png"));
     assert!(
-        choose_capture_target(&volumes, Some(512 << 20), "screenshot", "../evil.png", 1024).is_err()
+        choose_capture_target(&volumes, Some(512 << 20), "screenshot", "../evil.png", 1024)
+            .is_err()
     );
 }
 
@@ -184,7 +189,8 @@ fn capture_subdirs_and_user_notes_cover_screenshots_cutouts_recordings_and_quest
             "Synced",
         ),
     ] {
-        let target = choose_capture_target(&volumes, None, kind, name, 4096).expect("target resolves");
+        let target =
+            choose_capture_target(&volumes, None, kind, name, 4096).expect("target resolves");
         assert_eq!(target.full_dir, expected_dir);
         let expected_path = format!("{expected_dir}/{name}");
         assert_eq!(target.full_path, expected_path);
@@ -227,7 +233,10 @@ fn durable_confirm_gates_saved_state_and_retains_failed_ram_captures_for_retry()
     // Pending captures must remain Unsaved until durable write + verify completes.
     assert_eq!(store.work_state(), WorkState::Unsaved);
     assert_eq!(store.ram_only_count(), 1);
-    assert!(store.begin_retries().is_empty(), "in-flight save must not duplicate");
+    assert!(
+        store.begin_retries().is_empty(),
+        "in-flight save must not duplicate"
+    );
 
     // Stale/mismatched SaveToken must be ignored without marking Saved or clearing in-flight.
     let stale_token = SaveToken {
@@ -248,7 +257,9 @@ fn durable_confirm_gates_saved_state_and_retains_failed_ram_captures_for_retry()
     let volatile_note = store.complete_save(
         &pending.name,
         pending.token,
-        CaptureSaveOutcome::Volatile("no writable CranOS storage with required free headroom".into()),
+        CaptureSaveOutcome::Volatile(
+            "no writable CranOS storage with required free headroom".into(),
+        ),
     );
     assert_eq!(volatile_note.persisted_path, None);
     assert!(volatile_note.persist_error.is_some());
@@ -298,7 +309,13 @@ fn bounded_ram_budget_evicts_saved_caches_only_and_preserves_unsaved_captures() 
 
     // Persist capture 1 (400 B) -> durably Saved with warm 400 B RAM cache.
     let p1 = store
-        .stage_capture("shot-1.png".into(), "image/png", "screenshot", vec![1; 400], 1)
+        .stage_capture(
+            "shot-1.png".into(),
+            "image/png",
+            "screenshot",
+            vec![1; 400],
+            1,
+        )
         .unwrap();
     store.complete_save(
         &p1.name,
@@ -308,7 +325,13 @@ fn bounded_ram_budget_evicts_saved_caches_only_and_preserves_unsaved_captures() 
 
     // Stage capture 2 (400 B) and fail disk write -> Unsaved RAM-only (400 B).
     let p2 = store
-        .stage_capture("shot-2.png".into(), "image/png", "screenshot", vec![2; 400], 2)
+        .stage_capture(
+            "shot-2.png".into(),
+            "image/png",
+            "screenshot",
+            vec![2; 400],
+            2,
+        )
         .unwrap();
     store.complete_save(
         &p2.name,
@@ -327,11 +350,21 @@ fn bounded_ram_budget_evicts_saved_caches_only_and_preserves_unsaved_captures() 
     assert!(e1.bytes.is_none(), "saved RAM cache should be dropped");
     let e2 = store.find_by_name("shot-2.png").unwrap();
     assert!(!e2.is_persisted());
-    assert_eq!(e2.bytes.as_ref().unwrap().len(), 400, "unsaved capture must stay in RAM");
+    assert_eq!(
+        e2.bytes.as_ref().unwrap().len(),
+        400,
+        "unsaved capture must stay in RAM"
+    );
 
     // Both shot-2 (400 B failed) and rec-3 (500 B pending) are Unsaved: admitting 300 B must refuse
     // rather than evicting either unsaved capture!
-    let rejected = store.stage_capture("shot-4.png".into(), "image/png", "screenshot", vec![4; 300], 4);
+    let rejected = store.stage_capture(
+        "shot-4.png".into(),
+        "image/png",
+        "screenshot",
+        vec![4; 300],
+        4,
+    );
     assert!(rejected.is_err());
     assert_eq!(p3.bytes.len(), 500);
     assert_eq!(store.ram_bytes(), 900);
@@ -356,7 +389,13 @@ fn collision_rename_stays_bounded_and_invalidates_hydration() {
     let first_name = format!("{long_stem}-001.png");
     assert!(is_safe_capture_filename(&first_name));
     let pending = store
-        .stage_capture(first_name.clone(), "image/png", "screenshot", vec![9; 64], 10)
+        .stage_capture(
+            first_name.clone(),
+            "image/png",
+            "screenshot",
+            vec![9; 64],
+            10,
+        )
         .unwrap();
 
     let mut current = pending.name;
@@ -365,11 +404,118 @@ fn collision_rename_stays_bounded_and_invalidates_hydration() {
             .rename_on_collision(&current)
             .expect("collision rename must succeed");
         assert_ne!(next, current);
-        assert!(is_safe_capture_filename(&next), "renamed name invalid: {next}");
-        assert!(!store.is_hydrated(), "collision must invalidate hydration cache");
+        assert!(
+            is_safe_capture_filename(&next),
+            "renamed name invalid: {next}"
+        );
+        assert!(
+            !store.is_hydrated(),
+            "collision must invalidate hydration cache"
+        );
         current = next;
     }
 
     let entry = store.find_by_name(&current).expect("renamed entry tracked");
     assert_eq!(entry.work_state(), WorkState::Unsaved);
+}
+
+#[test]
+fn explicit_discard_frees_unsaved_ram_capture_and_guards_inflight_and_persisted() {
+    let mut store = CaptureStore::with_limits(800, 600);
+
+    // Capture 1: durably persisted (400 B).
+    let p1 = store
+        .stage_capture(
+            "saved-1.png".into(),
+            "image/png",
+            "screenshot",
+            vec![1; 400],
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        store.discard_unsaved(&p1.name),
+        Err("capture save is in progress")
+    );
+    store.complete_save(
+        &p1.name,
+        p1.token,
+        CaptureSaveOutcome::Durable("/data0/Pictures/Screenshots/saved-1.png".into()),
+    );
+    assert_eq!(
+        store.discard_unsaved(&p1.name),
+        Err("capture is already persisted on disk")
+    );
+
+    // Capture 2: failed video recording retained in RAM (500 B), evicting saved-1's warm cache.
+    let p2 = store
+        .stage_capture("rec-fail.mp4".into(), "video/mp4", "video", vec![2; 500], 2)
+        .unwrap();
+    store.complete_save(
+        &p2.name,
+        p2.token,
+        CaptureSaveOutcome::Failed("write fault".into()),
+    );
+    assert_eq!(store.ram_bytes(), 500);
+    assert_eq!(store.ram_only_count(), 1);
+    assert_eq!(store.work_state(), WorkState::Unsaved);
+
+    // Cannot admit a 400 B capture while 500 B is unsaved (500 + 400 > 800).
+    assert!(
+        store
+            .stage_capture("cut-3.png".into(), "image/png", "cutout", vec![3; 400], 3)
+            .is_err()
+    );
+
+    // Path traversal and missing names are rejected cleanly.
+    assert_eq!(
+        store.discard_unsaved("../bad.mp4"),
+        Err("invalid capture filename")
+    );
+    assert_eq!(
+        store.discard_unsaved("missing.mp4"),
+        Err("capture not found")
+    );
+
+    // Explicit user discard frees RAM budget and restores aggregate Saved state.
+    assert_eq!(store.discard_unsaved(&p2.name), Ok(500));
+    assert_eq!(store.ram_bytes(), 0);
+    assert_eq!(store.ram_only_count(), 0);
+    assert_eq!(store.work_state(), WorkState::Saved);
+    assert!(store.find_by_name(&p2.name).is_none());
+
+    // Now the 400 B cutout admits cleanly.
+    let p3 = store
+        .stage_capture("cut-3.png".into(), "image/png", "cutout", vec![3; 400], 3)
+        .expect("budget restored after explicit discard");
+    assert_eq!(p3.bytes.len(), 400);
+    assert_eq!(store.ram_bytes(), 400);
+}
+
+#[test]
+fn storage_destination_summary_shows_paths_and_pending_ram_count() {
+    let mut out = String::new();
+    write_storage_destination_summary(&mut out, Some("/data0"), 0);
+    assert_eq!(
+        out,
+        "Saves to /data0/Pictures/Screenshots & Videos/Recordings"
+    );
+
+    write_storage_destination_summary(&mut out, Some("/data0"), 2);
+    assert_eq!(
+        out,
+        "Saves to /data0/Pictures/Screenshots & Videos/Recordings (2 unsaved in RAM)"
+    );
+
+    write_storage_destination_summary(&mut out, None, 0);
+    assert_eq!(
+        out,
+        "RAM-only (no writable FAT32 storage with required free headroom)"
+    );
+
+    write_storage_destination_summary(&mut out, None, 3);
+    assert_eq!(
+        out,
+        "RAM-only (no writable FAT32 storage with required free headroom) — 3 pending in RAM"
+    );
 }

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -205,7 +206,7 @@ def main() -> None:
         )
 
         data_disk = tmp / "cranos_data.img"
-        build_gpt_fat32_data_disk(data_disk, size_mib=40, label="CRANOS_DATA")
+        build_gpt_fat32_data_disk(data_disk, size_mib=48, label="CRANOS_DATA")
         nvme_data = (
             "-drive",
             f"id=crandata,if=none,format=raw,file={data_disk}",
@@ -213,7 +214,7 @@ def main() -> None:
             "nvme,serial=CRANDATA1,drive=crandata",
         )
 
-        saved_hashes: dict[str, str] = {}
+        saved_meta: dict[str, tuple[str, str, str]] = {}
 
         def boot1_save(port: int) -> None:
             req_json, req_bytes = make_requester(port)
@@ -234,14 +235,71 @@ def main() -> None:
                 assert shot["persisted"] is True, shot
                 assert shot["path"].startswith("/data0/Pictures/Screenshots/cranvr-screenshot-"), shot
                 assert shot["path"].endswith(".png"), shot
-                assert shot["note"].startswith("Saved: /data0/Pictures/Screenshots/"), shot
+                assert shot["note"] == f"Saved: {shot['path']}", shot
                 raw = req_bytes(shot["url"])
                 assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) == shot["bytes"], (idx, len(raw), shot)
-                saved_hashes[shot["name"]] = hashlib.sha256(raw).hexdigest()
+                saved_meta[shot["name"]] = (
+                    hashlib.sha256(raw).hexdigest(),
+                    "/data0/Pictures/Screenshots/",
+                    "screenshot",
+                )
 
-            assert len(saved_hashes) == 2, saved_hashes
+            # Polygon cutout persists to Pictures/Screenshots with durable confirmation.
+            cutout = req_json("/vr/captures/cutout", {})
+            assert cutout["ok"] is True and cutout["persisted"] is True, cutout
+            assert cutout["path"].startswith("/data0/Pictures/Screenshots/cranvr-cutout-"), cutout
+            assert cutout["path"].endswith(".png"), cutout
+            assert cutout["note"] == f"Saved: {cutout['path']}", cutout
+            cut_raw = req_bytes(cutout["url"])
+            assert cut_raw.startswith(b"\x89PNG\r\n\x1a\n") and len(cut_raw) == cutout["bytes"], cutout
+            saved_meta[cutout["name"]] = (
+                hashlib.sha256(cut_raw).hexdigest(),
+                "/data0/Pictures/Screenshots/",
+                "cutout",
+            )
+
+            # Zero-reencode MP4 recording persists to Videos/Recordings with valid ftyp+moov boxes.
+            rec = req_json("/vr/captures/recording", {})
+            assert rec["ok"] is True and rec["persisted"] is True, rec
+            assert rec["path"].startswith("/data0/Videos/Recordings/cranvr-recording-"), rec
+            assert rec["path"].endswith(".mp4"), rec
+            assert rec["note"] == f"Saved: {rec['path']}", rec
+            rec_raw = req_bytes(rec["url"])
+            assert len(rec_raw) == rec["bytes"] and b"ftyp" in rec_raw[:32] and b"moov" in rec_raw, rec
+            saved_meta[rec["name"]] = (
+                hashlib.sha256(rec_raw).hexdigest(),
+                "/data0/Videos/Recordings/",
+                "video",
+            )
+
+            # Synced Quest screenshot & video route through BareMetalClientCaptureReceiver.
+            q_shot = req_json("/vr/captures/quest_sync?kind=screenshot", {})
+            assert q_shot["ok"] is True and q_shot["persisted"] is True, q_shot
+            assert q_shot["path"].startswith("/data0/Pictures/Screenshots/quest-sync-"), q_shot
+            assert q_shot["note"] == f"Synced: {q_shot['path']}", q_shot
+            q_shot_raw = req_bytes(q_shot["url"])
+            assert q_shot_raw.startswith(b"\x89PNG\r\n\x1a\n") and len(q_shot_raw) == q_shot["bytes"], q_shot
+            saved_meta[q_shot["name"]] = (
+                hashlib.sha256(q_shot_raw).hexdigest(),
+                "/data0/Pictures/Screenshots/",
+                "screenshot",
+            )
+
+            q_vid = req_json("/vr/captures/quest_sync?kind=video", {})
+            assert q_vid["ok"] is True and q_vid["persisted"] is True, q_vid
+            assert q_vid["path"].startswith("/data0/Videos/Recordings/quest-sync-"), q_vid
+            assert q_vid["note"] == f"Synced: {q_vid['path']}", q_vid
+            q_vid_raw = req_bytes(q_vid["url"])
+            assert b"ftyp" in q_vid_raw[:32] and len(q_vid_raw) == q_vid["bytes"], q_vid
+            saved_meta[q_vid["name"]] = (
+                hashlib.sha256(q_vid_raw).hexdigest(),
+                "/data0/Videos/Recordings/",
+                "video",
+            )
+
+            assert len(saved_meta) == 6, saved_meta
             listing = req_json("/vr/captures")
-            assert listing["count"] == 2 and listing["ram_only_count"] == 0, listing
+            assert listing["count"] == 6 and listing["ram_only_count"] == 0, listing
             assert listing["work_state"] == "saved", listing
             assert all(c["work_state"] == "saved" for c in listing["captures"]), listing
             assert listing["storage_root"] == "/data0", listing
@@ -288,21 +346,22 @@ def main() -> None:
             time.sleep(0.1)
             ws_ed2 = req_json("/desktop/work_state")
             assert ws_ed2["editor"]["volatile_ram"] is True and ws_ed2["editor"]["state"] == "unsaved", ws_ed2
-            print("PASS Boot 1 persisted 2 lossless PNG screenshots to /data0/Pictures/Screenshots/ and verified work_state", flush=True)
+            print("PASS Boot 1 persisted screenshots, cutout, MP4 recording & Quest captures to Pictures/Screenshots and Videos/Recordings", flush=True)
 
         probe(tmp, esp, extra_devices=nvme_data, exercise=boot1_save)
 
         def boot2_reboot_hydrate(port: int) -> None:
             req_json, req_bytes = make_requester(port)
             listing = req_json("/vr/captures")
-            assert listing["count"] == 2 and listing["ram_only_count"] == 0, listing
+            assert listing["count"] == 6 and listing["ram_only_count"] == 0, listing
             assert listing["work_state"] == "saved", listing
             names = {c["name"]: c for c in listing["captures"]}
-            assert set(names.keys()) == set(saved_hashes.keys()), (names.keys(), saved_hashes.keys())
-            for name, expected_sha in saved_hashes.items():
+            assert set(names.keys()) == set(saved_meta.keys()), (names.keys(), saved_meta.keys())
+            for name, (expected_sha, expected_dir, expected_kind) in saved_meta.items():
                 meta = names[name]
                 assert meta["persisted"] is True and meta["work_state"] == "saved", meta
-                assert meta["path"].startswith("/data0/Pictures/Screenshots/"), meta
+                assert meta["path"].startswith(expected_dir), (meta, expected_dir)
+                assert meta["kind"] == expected_kind, (meta, expected_kind)
                 raw = req_bytes(f"/vr/captures/{name}")
                 assert hashlib.sha256(raw).hexdigest() == expected_sha, f"reboot hash mismatch for {name}"
             # External POST /ram/reload must also mark volatile_ram sticky across template opens.
@@ -320,7 +379,7 @@ def main() -> None:
             time.sleep(0.1)
             ws2_after = req_json("/desktop/work_state")
             assert ws2_after["editor"]["volatile_ram"] is True and ws2_after["editor"]["state"] == "unsaved", ws2_after
-            print("PASS Boot 2 hydrated both persisted captures across cold reboot with exact SHA-256", flush=True)
+            print("PASS Boot 2 hydrated all 6 persisted captures across Pictures/Screenshots and Videos/Recordings with exact SHA-256", flush=True)
 
         probe(tmp, esp, extra_devices=nvme_data, exercise=boot2_reboot_hydrate)
 
@@ -334,13 +393,34 @@ def main() -> None:
             assert shot["note"].startswith("RAM only ("), shot
             raw = req_bytes(shot["url"])
             assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) == shot["bytes"], shot
+
+            rec = req_json("/vr/captures/recording", {})
+            assert rec["ok"] is True and rec["persisted"] is False and rec["path"] is None, rec
+            assert rec["persist_error"] and "headroom" in rec["persist_error"], rec
+            assert rec["note"].startswith("RAM only ("), rec
+            rec_raw = req_bytes(rec["url"])
+            assert b"ftyp" in rec_raw[:32] and b"moov" in rec_raw and len(rec_raw) == rec["bytes"], rec
+
             listing = req_json("/vr/captures")
-            assert listing["count"] == 1 and listing["ram_only_count"] == 1, listing
+            assert listing["count"] == 2 and listing["ram_only_count"] == 2, listing
             assert listing["work_state"] == "unsaved", listing
-            assert listing["captures"][0]["work_state"] == "unsaved", listing
+            assert all(c["work_state"] == "unsaved" for c in listing["captures"]), listing
             ws3 = req_json("/desktop/work_state")
             assert ws3["captures"] == "unsaved" and ws3["native"] == "unsaved", ws3
-            print("PASS Boot 3 enforced 128 MiB ESP reserve, reported RAM-only honestly, and kept bytes in RAM", flush=True)
+
+            # Explicit user discard frees the chosen unsaved RAM capture without losing the other.
+            disc = req_json(f"/vr/captures/discard?name={rec['name']}", {})
+            assert disc["ok"] is True and disc["discarded"] is True and disc["freed_bytes"] == rec["bytes"], disc
+            try:
+                req_bytes(rec["url"])
+            except urllib.error.HTTPError as err:
+                assert err.code == 404, err.code
+            else:
+                raise AssertionError("discarded capture still readable")
+            listing_after = req_json("/vr/captures")
+            assert listing_after["count"] == 1 and listing_after["ram_only_count"] == 1, listing_after
+            assert req_bytes(shot["url"]) == raw
+            print("PASS Boot 3 enforced 128 MiB ESP reserve, retained screenshot+MP4 in RAM, and verified explicit discard", flush=True)
 
         probe(tmp, esp, exercise=boot3_ram_only_reserve)
 
@@ -362,7 +442,7 @@ def main() -> None:
 
         def boot4_slow_disk(port: int) -> None:
             req_json, req_bytes = make_requester(port)
-            assert req_json("/vr/captures")["count"] == 2
+            assert req_json("/vr/captures")["count"] == 6
             # The first picture takes longer in the encoder.
             req_json("/vr/captures/screenshot", {})
             shots, longest = [], []
@@ -395,20 +475,25 @@ def main() -> None:
                 longest.append(max(waits))
             assert max(longest) < LONGEST_MS, f"the desktop waited for the disk: {longest} ms"
             disk.slow, disk.fail = {}, {"write"}
-            refused = req_json("/vr/captures/screenshot", {})
-            assert refused["ok"] and not refused["persisted"] and refused["persist_error"], refused
+            refused_shot = req_json("/vr/captures/screenshot", {})
+            assert refused_shot["ok"] and not refused_shot["persisted"] and refused_shot["persist_error"], refused_shot
+            refused_rec = req_json("/vr/captures/recording", {})
+            assert refused_rec["ok"] and not refused_rec["persisted"] and refused_rec["persist_error"], refused_rec
             assert req_json("/desktop/work_state")["captures"] == "unsaved"
             tried = req_json("/vr/captures/sync", {})
-            assert not tried["ok"] and (tried["persisted"], tried["failed"]) == (0, 1), tried
+            assert not tried["ok"] and (tried["persisted"], tried["failed"]) == (0, 2), tried
             assert req_json("/desktop/work_state")["captures"] == "unsaved"
             disk.fail = set()
             tried = req_json("/vr/captures/sync", {})
-            assert tried["ok"] and (tried["persisted"], tried["failed"]) == (1, 0), tried
+            assert tried["ok"] and (tried["persisted"], tried["failed"]) == (2, 0), tried
             listing = req_json("/vr/captures")
-            assert listing["count"] == 6 and listing["ram_only_count"] == 0, listing
+            assert listing["count"] == 11 and listing["ram_only_count"] == 0, listing
             assert listing["work_state"] == "saved", listing
             assert req_json("/desktop/work_state")["captures"] == "saved"
-            print("PASS Boot 4 kept the desktop running and saved a refused picture later", flush=True)
+            by_name = {c["name"]: c for c in listing["captures"]}
+            assert by_name[refused_shot["name"]]["path"].startswith("/data0/Pictures/Screenshots/"), by_name[refused_shot["name"]]
+            assert by_name[refused_rec["name"]]["path"].startswith("/data0/Videos/Recordings/"), by_name[refused_rec["name"]]
+            print("PASS Boot 4 kept the desktop running and saved refused screenshot + MP4 recording later", flush=True)
             # The picture and then the restart, without a pause.
             disk.slow = {"read": 0.1, "flush": 2}
 
@@ -431,11 +516,16 @@ def main() -> None:
         def boot5_last_picture(port: int) -> None:
             req_json, req_bytes = make_requester(port)
             listing = req_json("/vr/captures")
-            assert listing["count"] == 7 and listing["ram_only_count"] == 0, listing
+            assert listing["count"] == 12 and listing["ram_only_count"] == 0, listing
             for meta in listing["captures"]:
                 raw = req_bytes(f"/vr/captures/{meta['name']}")
-                assert raw.startswith(b"\x89PNG\r\n\x1a\n") and raw.endswith(b"IEND\xaeB`\x82"), meta
-            print("PASS Boot 5 has the picture from the moment before the restart", flush=True)
+                if meta["kind"] == "video":
+                    assert meta["path"].startswith("/data0/Videos/Recordings/"), meta
+                    assert b"ftyp" in raw[:32], meta
+                else:
+                    assert meta["path"].startswith("/data0/Pictures/Screenshots/"), meta
+                    assert raw.startswith(b"\x89PNG\r\n\x1a\n") and raw.endswith(b"IEND\xaeB`\x82"), meta
+            print("PASS Boot 5 has all 12 captures (screenshots, cutout, MP4 recordings, Quest syncs) intact after power cut", flush=True)
 
         probe(tmp, esp, extra_devices=slow_data, exercise=boot5_last_picture)
         disk.close()

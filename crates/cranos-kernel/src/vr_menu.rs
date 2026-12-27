@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use std::net::Ipv4Addr;
 
 use cranos_runtime::audio::{AudioConfig, OutputSink};
+use cranos_runtime::capture_storage::write_storage_destination_summary;
 use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
     VrHandControlsView, VrMenuButtonView, VrMenuControlsView, VrMenuHeadsetView, VrMenuJsonWriter,
     VrMenuOptView, VrMenuPressView,
@@ -20,7 +21,6 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     vr_floor_height_cm_from_offset_mm, vr_scale_pct_from_f32, write_prefixed_err_into,
     write_vr_desktop_label_into, write_vr_lan_label_into, write_vr_pairing_title_into,
     write_vr_primary_display_label_into, write_vr_quest_headset_label_into,
-    write_vr_storage_detail_into,
 };
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::round_refresh_rates_into;
 use cranos_runtime::system_config::VrConfig;
@@ -253,14 +253,14 @@ pub fn build_app_model(
         paired.push(PairedHeadset { key: hex, name });
     }
 
-    let recording_storage_detail = match vr_captures::active_storage_root() {
-        Some(root) => {
-            let mut detail = String::with_capacity(root.len().saturating_add(48));
-            write_vr_storage_detail_into(&mut detail, &root);
-            detail
-        }
-        None => String::from("RAM-only (no writable FAT32 storage with required free headroom)"),
-    };
+    let storage_root = vr_captures::active_storage_root();
+    let ram_only = vr_captures::ram_only_count();
+    let mut recording_storage_detail = String::with_capacity(96);
+    write_storage_destination_summary(
+        &mut recording_storage_detail,
+        storage_root.as_deref(),
+        ram_only,
+    );
 
     let mut desktop_label = String::with_capacity(48);
     write_vr_desktop_label_into(&mut desktop_label, disp_w, disp_h);

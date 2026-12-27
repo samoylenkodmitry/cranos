@@ -15,6 +15,8 @@
 #define PROBE_USER 999u
 #define WORKER_USER(number) (1000u + (number) % 30000u)
 #define ENCODER_USER(number) (31000u + (number) % 20000u)
+/* A worker with a folder for compiled shaders takes the user of this folder, see shader_store.h. */
+#define STORE_USER(index) (51000u + (index))
 
 /* Call it before PR_SET_PDEATHSIG, because the kernel forgets that signal here. A service without root (a
  * test on a desktop) keeps its user. */

@@ -200,7 +200,6 @@ impl BringupIo for MockBringupIo {
     }
 }
 
-/// Legacy single-pass Arena::reserve oracle matching the original multi-scan semantics.
 fn legacy_arena_reserve(
     slots: &mut [Option<(usize, usize)>],
     capacity: usize,

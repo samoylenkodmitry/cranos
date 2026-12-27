@@ -27,17 +27,6 @@ impl LiveTelemetry for RecordedLiveTelemetry<'_> {
     }
 }
 
-/// Deterministic test evaluator implementing [`AppEvaluator`] cleanly for declarative mini-scripts.
-/// Supports:
-/// - `NoSuchControl()` -> `DiagnosticPhase::Controls` (`unknown control 'NoSuchControl'`)
-/// - `bad_first_frame()` -> `DiagnosticPhase::FirstFrame`
-/// - `file_write(...)` / `mmio_write32(...)` -> `authorize_intrinsic` (`DiagnosticPhase::Rights`)
-/// - `sensor(<key>)` -> reads optional sensor through `AppHost` preserving `None` as `StateValue::Null`
-/// - `timer(<ms>)` -> schedules timer through `AppHost`
-/// - `init(<slot>,<val>)` -> initializes state slot ONLY if absent (compatible upgrade)
-/// - `step(<n>)` -> sets `step` slot
-/// - `button(<label>, inc:<slot>)` / `button(<label>, crash)` / `input(<field>)` -> emits controls
-/// - `text(<literal>)` / `text_slot(<slot>)` -> renders text & exposes queries
 #[derive(Default)]
 struct ScriptTestEvaluator;
 
@@ -47,7 +36,11 @@ impl ScriptTestEvaluator {
         let body = trimmed
             .strip_prefix("fn App(){")
             .and_then(|s| s.strip_suffix('}'))
-            .or_else(|| trimmed.strip_prefix("fn App() {").and_then(|s| s.strip_suffix('}')))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("fn App() {")
+                    .and_then(|s| s.strip_suffix('}'))
+            })
             .ok_or_else(|| PreviewDiagnostic::parse("expected 'fn App() { ... }'"))?;
         Ok(body
             .split(';')
@@ -98,9 +91,9 @@ impl AppEvaluator for ScriptTestEvaluator {
                         ));
                     }
                     "timer" => {
-                        let ms = args
-                            .parse::<u64>()
-                            .map_err(|_| PreviewDiagnostic::first_frame("invalid timer duration"))?;
+                        let ms = args.parse::<u64>().map_err(|_| {
+                            PreviewDiagnostic::first_frame("invalid timer duration")
+                        })?;
                         host.schedule_timer(ms)?;
                     }
                     "sensor" => {
@@ -114,7 +107,7 @@ impl AppEvaluator for ScriptTestEvaluator {
                             other => {
                                 return Err(PreviewDiagnostic::first_frame(format!(
                                     "unknown sensor '{other}'"
-                                )))
+                                )));
                             }
                         };
                         let val = host.read_sensor(s)?;
@@ -123,9 +116,9 @@ impl AppEvaluator for ScriptTestEvaluator {
                         frame.queries.push((format!("sensor:{args}"), sv));
                     }
                     "task_val" => {
-                        let (tname, field) = args
-                            .split_once(',')
-                            .ok_or_else(|| PreviewDiagnostic::first_frame("task_val(name,field)"))?;
+                        let (tname, field) = args.split_once(',').ok_or_else(|| {
+                            PreviewDiagnostic::first_frame("task_val(name,field)")
+                        })?;
                         let val = host.read_task_value(tname.trim(), field.trim())?;
                         let sv = StateValue::from_optional_u32(val);
                         state.set_query(format!("task:{}", field.trim()), sv.clone());
@@ -186,10 +179,7 @@ impl AppEvaluator for ScriptTestEvaluator {
                 )));
             }
         }
-        state.set_query(
-            "clock_ms",
-            StateValue::Int(host.now_ms() as i64),
-        );
+        state.set_query("clock_ms", StateValue::Int(host.now_ms() as i64));
         Ok(frame)
     }
 
@@ -229,7 +219,10 @@ impl AppEvaluator for ScriptTestEvaluator {
                         host.stage_write("/ram/escape", "denied")?;
                     } else if let Some(raw_id) = action.strip_prefix("action:") {
                         let aid = ActionId(raw_id.parse::<u64>().unwrap_or(0));
-                        host.invoke_action(aid, ActionCaller::GeneratedApp(cranos_runtime::lifecycle::InstanceId(0)))?;
+                        host.invoke_action(
+                            aid,
+                            ActionCaller::GeneratedApp(cranos_runtime::lifecycle::InstanceId(0)),
+                        )?;
                     } else if let Some(ms_str) = action.strip_prefix("timer:") {
                         let ms = ms_str.parse::<u64>().unwrap_or(100);
                         host.schedule_timer(ms)?;
@@ -285,7 +278,12 @@ fn fake_clock_and_optional_sensor_telemetry_preserve_none_without_inventing_zero
     // 1) Task registry sample stream with missing sensor (`None`) gaps.
     let mut tasks = TaskRegistry::new();
     tasks
-        .apply("thermal", cranos_runtime::tasks::Action::Run("cpu_c 250 8 2 line"), 0, |_| Ok(()))
+        .apply(
+            "thermal",
+            cranos_runtime::tasks::Action::Run("cpu_c 250 8 2 line"),
+            0,
+            |_| Ok(()),
+        )
         .unwrap();
     let readings = [(0, None), (250, Some(64)), (500, None), (750, Some(72))];
     for (ms, reading) in readings {
@@ -508,7 +506,8 @@ fn action_id_invocation_deduplicates_sampler_across_callers_and_separates_same_t
     assert_eq!(read_count, 1);
 
     // Now test TWO same-title running generated-app instances with independent state & input!
-    let code = "fn App() { init(count,0); Button(Add, inc:count:1); TextField(note); Text(@count); }";
+    let code =
+        "fn App() { init(count,0); Button(Add, inc:count:1); TextField(note); Text(@count); }";
     let mut preview = PreviewServices::new(
         AppRights::standard_ui(),
         FakeClock::new(0),
@@ -530,8 +529,12 @@ fn action_id_invocation_deduplicates_sampler_across_callers_and_separates_same_t
         .unwrap();
     reg.commit_candidate(verified, |_, _, _| Ok(())).unwrap();
 
-    let s1 = reg.spawn_instance("counter", Some("Inspector"), true).unwrap();
-    let s2 = reg.spawn_instance("counter", Some("Inspector"), true).unwrap();
+    let s1 = reg
+        .spawn_instance("counter", Some("Inspector"), true)
+        .unwrap();
+    let s2 = reg
+        .spawn_instance("counter", Some("Inspector"), true)
+        .unwrap();
     let inst1 = s1.instance_id().unwrap();
     let surf1 = s1.surface_id().unwrap();
     let inst2 = s2.instance_id().unwrap();
@@ -594,10 +597,22 @@ fn action_id_invocation_deduplicates_sampler_across_callers_and_separates_same_t
     )
     .unwrap();
 
-    assert_eq!(reg.instance(inst1).unwrap().state.slot("count"), Some(&StateValue::Int(2)));
-    assert_eq!(reg.instance(inst1).unwrap().state.text("note"), Some("alpha"));
-    assert_eq!(reg.instance(inst2).unwrap().state.slot("count"), Some(&StateValue::Int(0)));
-    assert_eq!(reg.instance(inst2).unwrap().state.text("note"), Some("beta"));
+    assert_eq!(
+        reg.instance(inst1).unwrap().state.slot("count"),
+        Some(&StateValue::Int(2))
+    );
+    assert_eq!(
+        reg.instance(inst1).unwrap().state.text("note"),
+        Some("alpha")
+    );
+    assert_eq!(
+        reg.instance(inst2).unwrap().state.slot("count"),
+        Some(&StateValue::Int(0))
+    );
+    assert_eq!(
+        reg.instance(inst2).unwrap().state.text("note"),
+        Some("beta")
+    );
 
     // Also verify a live button handler invoking a published ActionId via explicit grant!
     struct Sink<'a>(&'a mut TaskRegistry, &'a mut Vec<ActionId>);
@@ -698,11 +713,15 @@ fn action_id_invocation_deduplicates_sampler_across_callers_and_separates_same_t
     assert_ne!(surf1_new, surf1);
     reg.stop_instance(inst1).unwrap();
     assert!(reg.instance_by_handle(s1.handle).unwrap().grants.is_none());
-    assert!(reg.dispatch_handle(s1.handle, Command::Stop { run: inst1.0 }).is_err());
+    assert!(
+        reg.dispatch_handle(s1.handle, Command::Stop { run: inst1.0 })
+            .is_err()
+    );
 }
 
 #[test]
-fn failed_previews_return_structured_diagnostics_and_leave_active_code_state_writes_and_timers_untouched() {
+fn failed_previews_return_structured_diagnostics_and_leave_active_code_state_writes_and_timers_untouched()
+ {
     let mut reg = AppRegistry::new();
     let mut eval = ScriptTestEvaluator;
     let mut writes = 0usize;
@@ -960,10 +979,7 @@ fn staged_preview_commits_atomically_and_undo_restores_both_code_and_prior_state
     );
     assert_eq!(reg.app("editor").unwrap().current.id, r1.revision_id);
     assert_eq!(reg.app("editor").unwrap().current.code, code_v1);
-    assert_eq!(
-        reg.app("editor").unwrap().live_state.slot("step"),
-        None
-    );
+    assert_eq!(reg.app("editor").unwrap().live_state.slot("step"), None);
 
     // Commit V2 atomically cleanly.
     let r2 = reg
@@ -977,8 +993,14 @@ fn staged_preview_commits_atomically_and_undo_restores_both_code_and_prior_state
     assert_ne!(r2.revision_id, r1.revision_id);
     assert_eq!(disk_code, code_v2);
     assert_eq!(disk_slot, Some(StateValue::Int(12)));
-    assert_eq!(reg.app("editor").unwrap().live_state.slot("count"), Some(&StateValue::Int(12)));
-    assert_eq!(reg.app("editor").unwrap().live_state.slot("step"), Some(&StateValue::Int(5)));
+    assert_eq!(
+        reg.app("editor").unwrap().live_state.slot("count"),
+        Some(&StateValue::Int(12))
+    );
+    assert_eq!(
+        reg.app("editor").unwrap().live_state.slot("step"),
+        Some(&StateValue::Int(5))
+    );
 
     // Mutate state in V2 after commit (`count` = 17, note changed).
     let mut v2_mutated = reg.app("editor").unwrap().live_state.clone();
@@ -987,9 +1009,15 @@ fn staged_preview_commits_atomically_and_undo_restores_both_code_and_prior_state
     reg.update_live_state("editor", v2_mutated);
 
     // Undo MUST fail safely if persistence fails, keeping V2 and 99 untouched.
-    assert!(reg.undo("editor", |_, _, _| Err("io error".into())).is_err());
+    assert!(
+        reg.undo("editor", |_, _, _| Err("io error".into()))
+            .is_err()
+    );
     assert_eq!(reg.app("editor").unwrap().current.id, r2.revision_id);
-    assert_eq!(reg.app("editor").unwrap().live_state.slot("count"), Some(&StateValue::Int(99)));
+    assert_eq!(
+        reg.app("editor").unwrap().live_state.slot("count"),
+        Some(&StateValue::Int(99))
+    );
 
     // Successful Undo MUST restore BOTH Rev 1 code AND Rev 1 state snapshot (count=12, note="v1-saved-note", no `step`!).
     let undo_receipt = reg
@@ -1007,7 +1035,13 @@ fn staged_preview_commits_atomically_and_undo_restores_both_code_and_prior_state
     let restored = reg.app("editor").unwrap();
     assert_eq!(restored.current.id, r1.revision_id);
     assert_eq!(restored.current.code, code_v1);
-    assert_eq!(restored.live_state.slot("count"), Some(&StateValue::Int(12)));
+    assert_eq!(
+        restored.live_state.slot("count"),
+        Some(&StateValue::Int(12))
+    );
     assert_eq!(restored.live_state.slot("step"), None);
-    assert_eq!(restored.live_state.text("title_note"), Some("v1-saved-note"));
+    assert_eq!(
+        restored.live_state.text("title_note"),
+        Some("v1-saved-note")
+    );
 }

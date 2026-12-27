@@ -28,6 +28,7 @@ Boot 5 (two servers that give a time before the build of this CranOS):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 from pathlib import Path
 import re
@@ -457,11 +458,23 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cranos-sntp-") as folder:
         tmp = Path(folder)
+        # Keep the initial latency-checked sync boot solo before overlapping the sleep-bound cases.
         run_sync_boot(tmp, args.efi)
-        run_disabled_boot(tmp, args.efi)
-        two_servers(tmp, args.efi, (0.0, 0.0), 40 * 60.0, one_answer, turned_off)
-        two_servers(tmp, args.efi, (9 * DAY, 0.0), DAY, disagree)
-        two_servers(tmp, args.efi, (OLD, OLD), 0.0, too_old)
+
+        def sub(name: str) -> Path:
+            path = tmp / name
+            path.mkdir()
+            return path
+
+        tasks = (
+            lambda: two_servers(sub("disagree"), args.efi, (9 * DAY, 0.0), DAY, disagree),
+            lambda: two_servers(sub("toggle"), args.efi, (0.0, 0.0), 40 * 60.0, one_answer, turned_off),
+            lambda: run_disabled_boot(sub("disabled"), args.efi),
+            lambda: two_servers(sub("old"), args.efi, (OLD, OLD), 0.0, too_old),
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for fut in [pool.submit(fn) for fn in tasks]:
+                fut.result()
         print("SNTP_BOOT_PASS", flush=True)
 
 

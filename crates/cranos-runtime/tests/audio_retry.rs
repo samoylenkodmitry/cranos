@@ -1,10 +1,8 @@
-//! The attempts to restore a lost output must not keep the desktop core busy.
 use cranos_runtime::audio::retry::{Attempt, PROOF_NS, Retry};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
 
-/// Poll each millisecond until the next attempt. Return the pause in milliseconds.
 fn pause(retry: &Retry, now: &mut u64) -> u64 {
     let start = *now;
     while !retry.is_due(*now) {
@@ -32,7 +30,12 @@ fn a_device_that_never_answers_gets_fewer_attempts() {
         retry.tried(now, Attempt::Failed);
         assert!(!retry.lose(now), "a lost output is lost once");
     }
-    assert_eq!(pauses, [0, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]);
+    assert_eq!(
+        pauses,
+        [
+            0, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000
+        ]
+    );
 }
 
 #[test]
@@ -64,11 +67,20 @@ fn a_device_that_fails_after_each_restoration_gets_fewer_attempts() {
         now += 1_000 * SECOND;
         play(&mut retry, &mut now, PROOF_NS - 2 * SECOND);
     }
-    assert_eq!(pauses, [0, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+    assert_eq!(
+        pauses,
+        [
+            0, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000
+        ]
+    );
     retry.lose(now);
     pause(&retry, &mut now);
     retry.tried(now, Attempt::Restored);
     play(&mut retry, &mut now, PROOF_NS + SECOND);
     retry.lose(now);
-    assert_eq!(pause(&retry, &mut now), 0, "a repaired output starts again at once");
+    assert_eq!(
+        pause(&retry, &mut now),
+        0,
+        "a repaired output starts again at once"
+    );
 }

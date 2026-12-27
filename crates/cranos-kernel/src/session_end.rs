@@ -45,6 +45,7 @@ const READ_NS: u64 = 5_000_000_000;
 const COMPILER: u64 = u64::MAX;
 const WINDOWS: u64 = u64::MAX - 1;
 const FILES: u64 = u64::MAX - 2;
+const SHADERS: u64 = u64::MAX - 3;
 const INSTALL: u64 = 1 << 63;
 const ONE_OF: u64 = 1 << 62;
 const KEPT: u64 = 1 << 61;
@@ -674,6 +675,8 @@ fn stop(id: u64) {
             svm_uefi::request_stop();
         }
         FILES => file_ops::stop_all(),
+        // Its wait has a limit of its own.
+        SHADERS => {}
         id if id & INSTALL != 0 => {
             if let Err(why) = app_installer::cancel_install(id & !INSTALL) {
                 crate::kprintln!("[session] {why}");
@@ -755,6 +758,10 @@ fn programs(keeps: bool) -> Vec<Program> {
             "The compiler".into(),
             Way::Nothing,
         ));
+    }
+    // The programs that end last also leave compiled shaders.
+    if out.is_empty() && is_active() && crate::compiled_shaders::is_busy() {
+        out.push(without_window(SHADERS, crate::compiled_shaders::title(), Way::Nothing));
     }
     out
 }

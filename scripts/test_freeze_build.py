@@ -8,7 +8,15 @@ import struct
 import tempfile
 import unittest
 
-from freeze_build import TARGET, project, verified_settings, write_inputs, write_volume
+from freeze_build import (
+    LIVE_MACRO_WORKERS_LIMIT,
+    SCOPED_UNIT_BYTES,
+    TARGET,
+    project,
+    verified_settings,
+    write_inputs,
+    write_volume,
+)
 
 
 class Projection(unittest.TestCase):
@@ -79,7 +87,7 @@ class Projection(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_inputs(folder, [files])
         with (self.root / "cranos/src/data").open("wb") as stream:
-            stream.truncate(16 << 20)
+            stream.truncate(SCOPED_UNIT_BYTES)
         with self.assertRaisesRegex(ValueError, "oversized unit inputs"):
             self.project(scoped=True)
 
@@ -111,10 +119,29 @@ class Projection(unittest.TestCase):
                   b'cargo:rustc-cfg=getrandom_backend="custom"\n'
                   b"cargo:rustc-env=STD_ENV_ARCH=x86_64\n"
                   b"cargo:rustc-env=CARGO_PKG_VERSION=0.4.4\n"
+                  b"cargo:rustc-env=CRANPOSE_SOURCE_REF=795c0c9652509d8bef6d0e92d141df7e95dd631d\n"
                   b'cargo:rustc-env=CFG_LIST=["a", "b=c"]\n')
         stdout = tracked + fields
         digest = hashlib.sha256(stdout).hexdigest()
         self.assertEqual(verified_settings(stdout, digest, package), fields.decode().splitlines())
+        # Scoped v5 also normalizes cargo:: double-colon directives, multi-name check-cfg,
+        # cfg(feature, values(...)), leading-underscore check-cfg, and rerun-if-env-changed.
+        v5_raw = (
+            b"cargo::rerun-if-env-changed=CRANPOSE_SOURCE_REF\n"
+            b"cargo::rustc-check-cfg=cfg(cranpose_web_runtime)\n"
+            b'cargo:rustc-check-cfg=cfg(feature, values("result"))\n'
+            b'cargo::rustc-check-cfg=cfg(__ashldi3, values("optimized-c"))\n'
+            b"cargo:rustc-check-cfg=cfg(portable_atomic_no_asm,portable_atomic_s_mode)\n"
+        )
+        self.assertEqual(
+            verified_settings(v5_raw, hashlib.sha256(v5_raw).hexdigest(), package, scoped=True),
+            [
+                "cargo:rustc-check-cfg=cfg(cranpose_web_runtime)",
+                'cargo:rustc-check-cfg=cfg(feature, values("result"))',
+                'cargo:rustc-check-cfg=cfg(__ashldi3, values("optimized-c"))',
+                "cargo:rustc-check-cfg=cfg(portable_atomic_no_asm, portable_atomic_s_mode)",
+            ],
+        )
         self.assertEqual(verified_settings(b"", hashlib.sha256(b"").hexdigest(), package), [])
         with self.assertRaises(ValueError):
             verified_settings(stdout + b"cargo:rustc-cfg=extra\n", digest, package)
@@ -156,9 +183,62 @@ class Projection(unittest.TestCase):
         for kind in ("proc-macro", "custom-build", "cdylib"):
             self.graph = json.loads(base)
             self.graph["units"][1]["target"]["kind"] = [kind]
+            self.graph["units"][1]["target"]["crate_types"] = [kind]
             with self.assertRaises(ValueError):
                 self.project()
         self.assertFalse(self.dest.exists())
+
+    def test_scoped_projects_proc_macros_generated_inputs_and_mixed_rlib(self):
+        # Mix cdylib+rlib (like perf_compare), a proc-macro dependency, and a build script
+        # emitting verified cargo: records plus nested generated OUT_DIR files (incl. 0-byte).
+        self.graph["units"][1]["target"]["kind"] = ["cdylib", "rlib"]
+        self.graph["units"][1]["target"]["crate_types"] = ["cdylib", "rlib"]
+        self.graph["units"].append({
+            "pkg_id": "pm_dep", "mode": "build", "platform": None,
+            "target": {"kind": ["proc-macro"], "crate_types": ["proc-macro"], "name": "pm_dep",
+                       "edition": "2021", "src_path": str(self.root / "vendor/pm/src/lib.rs")},
+            "dependencies": [], "features": [],
+        })
+        self.graph["units"].append({
+            "pkg_id": "lib", "mode": "run-custom-build", "platform": str(self.root / "cranos" / TARGET),
+            "target": {"kind": ["custom-build"], "crate_types": ["bin"], "name": "build-script-build",
+                       "edition": "2024", "src_path": str(self.root / "vendor/dep/build.rs")},
+            "dependencies": [], "features": [],
+        })
+        self.graph["units"][1]["dependencies"].extend([
+            {"index": 2, "extern_crate_name": "pm_dep"},
+            {"index": 3, "extern_crate_name": "build_script_build"},
+        ])
+        worker = self.base / "pm_dep.elf"
+        worker.write_bytes(b"\x7fELF" + b"\x00" * 4096)
+        gen_wgsl = self.base / "shape.wgsl"
+        gen_wgsl.write_bytes(b"@fragment fn fs() {}\n")
+        gen_empty = self.base / "empty.bin"
+        gen_empty.write_bytes(b"")
+
+        project(
+            self.root, self.dest, "b" * 64, "a" * 64, self.graph, self.meta,
+            scoped=True,
+            proc_macros={"pm_dep": {"worker": worker, "public_consumers": {"lib"}}},
+            unit_settings={"lib": ["cargo:rustc-env=CRANPOSE_SOURCE_REF=795c0c9652509d8bef6d0e92d141df7e95dd631d"]},
+            unit_generated={"lib": [("shaders/shape.wgsl", gen_wgsl), ("empty.bin", gen_empty)]},
+        )
+        plan_lines = (self.dest / "plan").read_text().splitlines()
+        self.assertIn("proc-macro:pm_dep macros/pm_dep.elf", plan_lines)
+        self.assertIn("cargo:rustc-env=CRANPOSE_SOURCE_REF=795c0c9652509d8bef6d0e92d141df7e95dd631d", plan_lines)
+        self.assertIn(
+            f"generated:vendor/dep/out/shaders/shape.wgsl {hashlib.sha256(gen_wgsl.read_bytes()).hexdigest()}",
+            plan_lines,
+        )
+        self.assertIn(
+            f"generated:vendor/dep/out/empty.bin {hashlib.sha256(b'').hexdigest()}",
+            plan_lines,
+        )
+        inputs0 = (self.dest / "inputs/0").read_text().splitlines()
+        self.assertIn("vendor/dep/out/shaders/shape.wgsl", inputs0)
+        self.assertIn("vendor/dep/out/empty.bin", inputs0)
+        self.assertEqual((self.dest / "macros/pm_dep.elf").stat().st_mode & 0o777, 0o755)
+        self.assertGreater(LIVE_MACRO_WORKERS_LIMIT, worker.stat().st_size)
 
 
 if __name__ == "__main__":

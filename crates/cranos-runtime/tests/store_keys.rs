@@ -1,12 +1,13 @@
-//! The keys behind the password of the lock screen. The tests use the pages of the lock screen, four files and
-//! a power cut at each write. A cut comes before a write, in the middle of a file or behind it.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Protection, Screen, Task, Typed, protection};
+use cranos_runtime::lock::{
+    self, Derive, Disk, File, Key, Press, Protection, Screen, Task, Typed, protection,
+};
 use cranos_runtime::sealed::{self, MainKey, Save};
-use cranos_runtime::store_keys::{Closed, Found, Id, Keys, Kind, Name, Older, Outside, State, Write};
+use cranos_runtime::store_keys::{
+    Closed, Found, Id, Keys, Kind, Name, Older, Outside, State, Write,
+};
 
 use sha2::{Digest, Sha256};
 
@@ -18,7 +19,9 @@ const NEW: &str = "tomorrow";
 fn random(out: &mut [u8]) -> Result<(), &'static str> {
     static STATE: AtomicU64 = AtomicU64::new(1);
     for part in out.chunks_mut(8) {
-        let number = STATE.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let number = STATE
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         part.copy_from_slice(&number.to_le_bytes()[..part.len()]);
     }
     Ok(())
@@ -34,7 +37,6 @@ fn salt() -> [u8; 16] {
     salt
 }
 
-/// What a write does to its file when the power fails.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cut {
     Before,
@@ -48,9 +50,7 @@ struct BootDisk {
     writes: Vec<Name>,
     cut: Option<(usize, Cut)>,
     off: bool,
-    /// The key of the firmware is gone.
     retired: usize,
-    /// A read of these files fails.
     unreadable: Vec<Name>,
 }
 
@@ -69,7 +69,10 @@ impl Outside for BootDisk {
         if self.off {
             return Err("no power".into());
         }
-        let cut = self.cut.filter(|(at, _)| *at == self.writes.len()).map(|(_, cut)| cut);
+        let cut = self
+            .cut
+            .filter(|(at, _)| *at == self.writes.len())
+            .map(|(_, cut)| cut);
         self.writes.push(name);
         let len = match cut {
             Some(Cut::Before) => None,
@@ -80,7 +83,11 @@ impl Outside for BootDisk {
             self.files.insert(name, data[..len].to_vec());
         }
         self.off = cut.is_some();
-        if self.off { Err("no power".into()) } else { Ok(()) }
+        if self.off {
+            Err("no power".into())
+        } else {
+            Ok(())
+        }
     }
 
     fn retire(&mut self, board: &Id) -> Result<(), String> {
@@ -90,19 +97,19 @@ impl Outside for BootDisk {
     }
 }
 
-/// The number of the key in the firmware.
 const BOARD: Id = [9; 16];
 
 fn board_key() -> Option<MainKey> {
-    Some(MainKey { id: BOARD, key: sealed::Key::take(&mut [9; 32]) })
+    Some(MainKey {
+        id: BOARD,
+        key: sealed::Key::take(&mut [9; 32]),
+    })
 }
 
-/// The part of the kernel between the lock screen and the keys.
 struct Hands {
     keys: Keys,
     disk: BootDisk,
     works: Vec<(u64, Derive)>,
-    /// No processor has time for the second calculation.
     is_slow: bool,
     random: fn(&mut [u8]) -> Result<(), &'static str>,
 }
@@ -121,7 +128,10 @@ impl Hands {
     }
 
     fn bring(&mut self, writes: Vec<Write>) {
-        let count = writes.iter().take_while(|(name, data)| self.disk.write(*name, data).is_ok()).count();
+        let count = writes
+            .iter()
+            .take_while(|(name, data)| self.disk.write(*name, data).is_ok())
+            .count();
         self.keys.written(count);
     }
 }
@@ -162,19 +172,37 @@ struct Computer {
 
 impl Computer {
     fn start(files: &Files) -> Self {
-        Self::start_with(BootDisk { files: files.clone(), ..BootDisk::default() })
+        Self::start_with(BootDisk {
+            files: files.clone(),
+            ..BootDisk::default()
+        })
     }
 
     fn start_with(disk: BootDisk) -> Self {
         let file = |name| disk.file(name);
         let lock = protection(file(Name::LockKey), file(Name::LockCopy));
-        let keys = Keys::at_start(file(Name::StoreKey), file(Name::StoreCopy), &lock, board_key());
+        let keys = Keys::at_start(
+            file(Name::StoreKey),
+            file(Name::StoreCopy),
+            &lock,
+            board_key(),
+        );
         let screen = Screen::at_start(lock, 0, 0);
-        Self { screen, hands: Hands { keys, disk, works: Vec::new(), is_slow: false, random } }
+        Self {
+            screen,
+            hands: Hands {
+                keys,
+                disk,
+                works: Vec::new(),
+                is_slow: false,
+                random,
+            },
+        }
     }
 
     fn enter(&mut self, text: &str) {
-        text.chars().for_each(|letter| self.screen.press(Press::Char(letter), 0, &mut self.hands));
+        text.chars()
+            .for_each(|letter| self.screen.press(Press::Char(letter), 0, &mut self.hands));
         self.screen.press(Press::Enter, 0, &mut self.hands);
         while self.screen.has_work(0) {
             self.screen.work(1, 0, &mut self.hands);
@@ -184,13 +212,19 @@ impl Computer {
 
     fn unlock(mut self, password: &str) -> Self {
         self.enter(password);
-        assert!(!self.screen.is_shown(), "'{password}' does not open the desktop");
+        assert!(
+            !self.screen.is_shown(),
+            "'{password}' does not open the desktop"
+        );
         self
     }
 
-    /// `old`: the password of the computer. An empty text is no password.
     fn change(&mut self, old: &str, new: &str) {
-        let task = if new.is_empty() { Task::Remove } else { Task::Change };
+        let task = if new.is_empty() {
+            Task::Remove
+        } else {
+            Task::Change
+        };
         self.screen.open(task, salt(), 2);
         if !old.is_empty() {
             self.enter(old);
@@ -200,7 +234,6 @@ impl Computer {
         }
     }
 
-    /// Types a password from before. Returns true when the desktop is back.
     fn type_old(&mut self, password: &str) -> bool {
         self.screen.open(Task::Old, salt(), 2);
         self.enter(password);
@@ -211,7 +244,6 @@ impl Computer {
         self.hands.disk.files.clone()
     }
 
-    /// The password that the computer has now. Exactly one of the two opens it.
     fn password<'a>(files: &Files, old: &'a str, new: &'a str) -> &'a str {
         let opens = |password: &str| {
             let mut one = Self::start(files);
@@ -230,12 +262,26 @@ impl Computer {
 
     fn start_and_unlock(files: &Files, password: &str) -> Self {
         let computer = Self::start(files);
-        if password.is_empty() { computer } else { computer.unlock(password) }
+        if password.is_empty() {
+            computer
+        } else {
+            computer.unlock(password)
+        }
     }
 
     fn save(&self, kind: Kind) -> Copy {
-        let main = self.hands.keys.for_save(kind).unwrap().expect("the copy lies open");
-        Copy(Save::new(main, &random).unwrap().finish("program", b"about", &[]).unwrap())
+        let main = self
+            .hands
+            .keys
+            .for_save(kind)
+            .unwrap()
+            .expect("the copy lies open");
+        Copy(
+            Save::new(main, &random)
+                .unwrap()
+                .finish("program", b"about", &[])
+                .unwrap(),
+        )
     }
 
     fn opens(&self, copy: &Copy) -> bool {
@@ -248,10 +294,8 @@ impl Computer {
     }
 }
 
-/// The head of an encrypted copy in the store.
 struct Copy(Vec<u8>);
 
-/// Another system reads the disk and knows this password. It leaves the lock screen out.
 fn thief_opens(files: &Files, lock: Option<&Vec<u8>>, password: &str, copy: &Copy) -> bool {
     let mut files = files.clone();
     for name in [Name::LockKey, Name::LockCopy] {
@@ -267,7 +311,6 @@ fn thief_opens(files: &Files, lock: Option<&Vec<u8>>, password: &str, copy: &Cop
     computer.opens(copy)
 }
 
-/// A computer with the password [`OLD`], a program and a system in its store.
 fn with_password() -> (Files, Copy, Copy) {
     let mut computer = Computer::start(&Files::new());
     computer.change("", OLD);
@@ -275,19 +318,26 @@ fn with_password() -> (Files, Copy, Copy) {
     (computer.files(), program, system)
 }
 
-/// Cuts the power at each write of `act`. `check` sees the files after the cut.
-fn cut_everywhere(files: &Files, act: impl Fn(&mut Computer), check: impl Fn(&Files, &str)) -> usize {
+fn cut_everywhere(
+    files: &Files,
+    act: impl Fn(&mut Computer),
+    check: impl Fn(&Files, &str),
+) -> usize {
     let begin = |cut| {
-        let mut computer = Computer::start_with(BootDisk { files: files.clone(), cut, ..BootDisk::default() });
+        let mut computer = Computer::start_with(BootDisk {
+            files: files.clone(),
+            cut,
+            ..BootDisk::default()
+        });
         act(&mut computer);
         computer
     };
     let whole = begin(None);
     check(&whole.files(), "no cut");
     let count = whole.hands.disk.writes.len();
-    for at in 0..count {
+    for (at, write) in whole.hands.disk.writes.iter().enumerate() {
         for cut in [Cut::Before, Cut::Inside, Cut::Behind] {
-            let name = format!("{cut:?} write {at}, {:?}", whole.hands.disk.writes[at]);
+            let name = format!("{cut:?} write {at}, {write:?}");
             let computer = begin(Some((at, cut)));
             assert!(computer.hands.disk.off, "{name}");
             check(&computer.files(), &name);
@@ -305,22 +355,34 @@ fn a_password_closes_new_copies() {
     assert!(computer.hands.keys.for_save(Kind::Programs).is_err());
     let computer = computer.unlock(OLD);
     assert!(computer.opens(&program) && computer.opens(&system));
-    assert_eq!(computer.hands.disk.writes, [], "a usual unlock writes no key");
+    assert_eq!(
+        computer.hands.disk.writes,
+        [],
+        "a usual unlock writes no key"
+    );
     // The two kinds have two keys, and each key has a number.
     assert_ne!(sealed::key_id(&program.0), sealed::key_id(&system.0));
     // The disk alone opens nothing, also without the file of the lock.
     assert!(!thief_opens(&files, None, "", &program) && !thief_opens(&files, None, "", &system));
 }
 
-/// Another kernel takes over in the running computer.
 #[test]
 fn the_next_kernel_gets_only_the_key_of_the_firmware() {
     let (files, program, system) = with_password();
     let mut computer = Computer::start_and_unlock(&files, OLD);
     assert!(computer.opens(&program) && computer.opens(&system));
-    assert!(computer.hands.keys.leave().is_none(), "a key behind the password goes to the next kernel");
+    assert!(
+        computer.hands.keys.leave().is_none(),
+        "a key behind the password goes to the next kernel"
+    );
     assert!(!computer.opens(&program) && !computer.opens(&system));
-    assert!([Kind::Programs, Kind::Systems].iter().all(|&kind| computer.hands.keys.for_save(kind).is_err()));
+    assert!(
+        [Kind::Programs, Kind::Systems].iter().all(|&kind| computer
+            .hands
+            .keys
+            .for_save(kind)
+            .is_err())
+    );
 
     let mut open = Computer::start(&Files::new());
     let system = open.save(Kind::Systems);
@@ -336,7 +398,10 @@ fn a_wrong_password_opens_nothing_and_writes_nothing() {
     let mut computer = Computer::start(&files);
     computer.enter("sesame");
     assert!(computer.screen.is_locked() && !computer.opens(&program));
-    assert_eq!((computer.hands.keys.state(), computer.files() == files), (State::Locked, true));
+    assert_eq!(
+        (computer.hands.keys.state(), computer.files() == files),
+        (State::Locked, true)
+    );
     assert_eq!(computer.hands.disk.writes, []);
     // A right result of the second calculation without the word of the lock opens nothing either.
     computer.hands.is_slow = true;
@@ -364,7 +429,10 @@ fn a_power_cut_during_the_first_password_leaves_a_whole_state() {
             }
         },
     );
-    assert_eq!(count, 5, "two files of the store and three writes of the lock");
+    assert_eq!(
+        count, 5,
+        "two files of the store and three writes of the lock"
+    );
 }
 
 #[test]
@@ -380,14 +448,23 @@ fn a_power_cut_during_a_change_keeps_all_copies() {
         |files, name| {
             let password = Computer::password(files, OLD, NEW);
             let computer = Computer::start_and_unlock(files, password);
-            assert!(computer.opens(&program) && computer.opens(&system), "{name}: '{password}' opens no copy");
+            assert!(
+                computer.opens(&program) && computer.opens(&system),
+                "{name}: '{password}' opens no copy"
+            );
             if password == NEW {
                 // The unlock after the cut takes the rest of the old password away.
-                assert!(!thief_opens(&computer.files(), Some(&old_lock), OLD, &program), "{name}");
+                assert!(
+                    !thief_opens(&computer.files(), Some(&old_lock), OLD, &program),
+                    "{name}"
+                );
             }
             // The next start needs nothing more.
             let again = Computer::start_and_unlock(&computer.files(), password);
-            assert!(again.opens(&program) && again.hands.disk.writes.is_empty(), "{name}");
+            assert!(
+                again.opens(&program) && again.hands.disk.writes.is_empty(),
+                "{name}"
+            );
         },
     );
     assert_eq!(count, 7);
@@ -400,7 +477,16 @@ fn a_change_of_the_password_writes_no_copy_and_makes_no_key() {
     computer.change(OLD, NEW);
     let new = computer.save(Kind::Programs);
     assert_eq!(sealed::key_id(&new.0), sealed::key_id(&program.0));
-    assert_eq!(computer.hands.disk.writes.iter().filter(|name| **name == Name::LockKey).count(), 1);
+    assert_eq!(
+        computer
+            .hands
+            .disk
+            .writes
+            .iter()
+            .filter(|name| **name == Name::LockKey)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -415,7 +501,10 @@ fn a_power_cut_during_a_removal_keeps_the_programs() {
         |files, name| {
             let password = Computer::password(files, OLD, "");
             let computer = Computer::start_and_unlock(files, password);
-            assert!(computer.opens(&program), "{name}: '{password}' does not open the program");
+            assert!(
+                computer.opens(&program),
+                "{name}: '{password}' does not open the program"
+            );
             // The key of the systems never lies open.
             assert!(!thief_opens(files, None, "", &system), "{name}");
             assert_eq!(computer.opens(&system), !password.is_empty(), "{name}");
@@ -430,26 +519,33 @@ fn a_key_that_retired_closes_no_new_copy() {
     let mut computer = Computer::start(&files).unlock(OLD);
     computer.change(OLD, "");
     let files = computer.files();
-    assert!(thief_opens(&files, None, "", &program), "the kept programs open without the password");
+    assert!(
+        thief_opens(&files, None, "", &program),
+        "the kept programs open without the password"
+    );
     cut_everywhere(
         &files,
         |computer| computer.change("", NEW),
         |files, name| {
             let password = Computer::password(files, "", NEW);
             let computer = Computer::start_and_unlock(files, password);
-            assert!(computer.opens(&program), "{name}: '{password}' does not open the program");
+            assert!(
+                computer.opens(&program),
+                "{name}: '{password}' does not open the program"
+            );
             if password == NEW {
                 let new = computer.save(Kind::Programs);
                 assert_ne!(sealed::key_id(&new.0), sealed::key_id(&program.0), "{name}");
                 assert!(!thief_opens(&computer.files(), None, "", &new), "{name}");
-                assert!(!thief_opens(&computer.files(), None, "", &program), "{name}: the old key still lies open");
+                assert!(
+                    !thief_opens(&computer.files(), None, "", &program),
+                    "{name}: the old key still lies open"
+                );
             }
         },
     );
 }
 
-/// Somebody kept the key that lay open. This person changes `STORE.KEY` and its copy, so that CranOS uses this key
-/// for new copies.
 #[test]
 fn nobody_brings_a_key_that_retired_back_without_the_password() {
     // One door: its lock, its salt, its cost and the number of its keys. Then the keys: kind, number, closed key.
@@ -465,8 +561,14 @@ fn nobody_brings_a_key_that_retired_back_without_the_password() {
     let new = sealed::key_id(&computer.save(Kind::Programs).0).unwrap();
     let whole = &files[&Name::StoreKey];
     assert_eq!((whole.len() - KEYS - 32) % ROW, 0);
-    let rows: Vec<[u8; ROW]> = whole[KEYS..whole.len() - 32].chunks(ROW).map(|row| row.try_into().unwrap()).collect();
-    assert!(rows.iter().any(|row| row[1..17] == old && row[0] & LAY_OPEN != 0));
+    let rows: Vec<[u8; ROW]> = whole[KEYS..whole.len() - 32]
+        .chunks(ROW)
+        .map(|row| row.try_into().unwrap())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row[1..17] == old && row[0] & LAY_OPEN != 0)
+    );
     let changed = |change: &dyn Fn(&mut Vec<[u8; ROW]>)| {
         let mut rows = rows.clone();
         change(&mut rows);
@@ -489,9 +591,15 @@ fn nobody_brings_a_key_that_retired_back_without_the_password() {
     for change in [&clear as &dyn Fn(&mut Vec<_>), &both] {
         let computer = changed(change);
         for kind in [Kind::Programs, Kind::Systems] {
-            assert!(computer.hands.keys.for_save(kind).is_err(), "CranOS uses a key of a changed file");
+            assert!(
+                computer.hands.keys.for_save(kind).is_err(),
+                "CranOS uses a key of a changed file"
+            );
         }
-        assert!(computer.hands.disk.writes.is_empty(), "CranOS overwrites the file");
+        assert!(
+            computer.hands.disk.writes.is_empty(),
+            "CranOS overwrites the file"
+        );
     }
     // Without the new key CranOS makes another one.
     let id = sealed::key_id(&changed(&without_new).save(Kind::Programs).0).unwrap();
@@ -508,7 +616,10 @@ fn a_password_from_an_older_cranos_gets_keys_at_the_first_unlock() {
         |files, name| {
             let computer = Computer::start(files).unlock(OLD);
             let copy = computer.save(Kind::Programs);
-            assert!(Computer::start(&computer.files()).unlock(OLD).opens(&copy), "{name}");
+            assert!(
+                Computer::start(&computer.files()).unlock(OLD).opens(&copy),
+                "{name}"
+            );
         },
     );
     assert_eq!(count, 2);
@@ -526,7 +637,12 @@ fn an_older_cranos_that_changed_the_password_takes_no_key_away() {
     let new = computer.save(Kind::Programs);
     // The keys behind the older password are still there.
     let after = computer.files();
-    assert!(thief_opens(&after, Some(&files[&Name::LockKey]), OLD, &program));
+    assert!(thief_opens(
+        &after,
+        Some(&files[&Name::LockKey]),
+        OLD,
+        &program
+    ));
     assert!(Computer::start(&after).unlock(OLD).opens(&new));
 }
 
@@ -541,7 +657,10 @@ fn a_removed_lock_file_leaves_the_keys_closed() {
     computer.change("", NEW);
     let after = computer.files();
     let lock = with_password_of(&files);
-    assert!(thief_opens(&after, Some(&lock), OLD, &program), "the old password is worth nothing now");
+    assert!(
+        thief_opens(&after, Some(&lock), OLD, &program),
+        "the old password is worth nothing now"
+    );
 }
 
 fn with_password_of(files: &Files) -> Vec<u8> {
@@ -553,7 +672,10 @@ fn one_good_file_is_enough() {
     let (files, program, _) = with_password();
     for bad in [Name::StoreKey, Name::StoreCopy] {
         let whole = files[&bad].clone();
-        let mut wrongs: Vec<Vec<u8>> = (0..whole.len()).step_by(7).map(|len| whole[..len].to_vec()).collect();
+        let mut wrongs: Vec<Vec<u8>> = (0..whole.len())
+            .step_by(7)
+            .map(|len| whole[..len].to_vec())
+            .collect();
         wrongs.extend((0..whole.len()).step_by(5).map(|at| {
             let mut wrong = whole.clone();
             wrong[at] ^= 0x10;
@@ -577,7 +699,10 @@ fn one_good_file_is_enough() {
             },
             |files, name| {
                 let password = Computer::password(files, OLD, NEW);
-                assert!(Computer::start_and_unlock(files, password).opens(&program), "{bad:?} was bad, {name}");
+                assert!(
+                    Computer::start_and_unlock(files, password).opens(&program),
+                    "{bad:?} was bad, {name}"
+                );
             },
         );
     }
@@ -607,7 +732,10 @@ fn a_disk_without_an_answer_gets_no_new_keys() {
     assert_eq!(computer.why_not(&program), Some(Closed::Unreadable));
     assert!(computer.hands.keys.for_save(Kind::Programs).is_err());
     computer.change(OLD, NEW);
-    assert!(computer.screen.is_shown(), "the change of the password would lose the keys");
+    assert!(
+        computer.screen.is_shown(),
+        "the change of the password would lose the keys"
+    );
     assert!(computer.files() == files);
     // The person tries it again. The disk still gives no answer, and then it does.
     let read_again = |computer: &mut Computer| {
@@ -624,7 +752,11 @@ fn a_disk_without_an_answer_gets_no_new_keys() {
     let computer = computer.unlock(OLD);
     assert!(computer.opens(&program) && computer.files() == files);
     // With one good file the other one can stay away.
-    let disk = BootDisk { files, unreadable: vec![Name::StoreKey], ..BootDisk::default() };
+    let disk = BootDisk {
+        files,
+        unreadable: vec![Name::StoreKey],
+        ..BootDisk::default()
+    };
     assert!(Computer::start_with(disk).unlock(OLD).opens(&program));
 }
 
@@ -640,11 +772,15 @@ fn a_full_disk_changes_nothing() {
         (computer.hands.disk.cut, computer.hands.disk.off) = (None, false);
         (0..3).for_each(|_| computer.enter("third"));
         assert!(!computer.screen.is_shown(), "write {at}");
-        assert!(Computer::start(&computer.files()).unlock("third").opens(&program), "write {at}");
+        assert!(
+            Computer::start(&computer.files())
+                .unlock("third")
+                .opens(&program),
+            "write {at}"
+        );
     }
 }
 
-/// Each try with a first password makes a new key. No copy ever has the key of a failed one.
 #[test]
 fn a_failed_first_password_leaves_no_door() {
     let sizes = |files: &Files| [Name::StoreKey, Name::StoreCopy].map(|name| files[&name].len());
@@ -663,7 +799,10 @@ fn a_failed_first_password_leaves_no_door() {
         computer.change("", NEW);
         assert_eq!(sizes(&computer.files()), wanted, "write {at}");
         let program = computer.save(Kind::Programs);
-        assert!(Computer::start_and_unlock(&computer.files(), NEW).opens(&program), "write {at}");
+        assert!(
+            Computer::start_and_unlock(&computer.files(), NEW).opens(&program),
+            "write {at}"
+        );
     }
 }
 
@@ -674,14 +813,22 @@ fn a_change_waits_for_the_keys() {
     computer.screen.open(Task::Change, salt(), 2);
     (0..3).for_each(|turn| computer.enter([OLD, NEW, NEW][turn]));
     computer.hands.is_slow = true;
-    NEW.chars().for_each(|letter| computer.screen.press(Press::Char(letter), 0, &mut computer.hands));
+    NEW.chars().for_each(|letter| {
+        computer
+            .screen
+            .press(Press::Char(letter), 0, &mut computer.hands)
+    });
     computer.screen.press(Press::Enter, 0, &mut computer.hands);
     (0..100).for_each(|_| computer.screen.work(1, 0, &mut computer.hands));
     assert!(computer.screen.waits_for_keys() && computer.hands.disk.writes.is_empty());
     computer.hands.is_slow = false;
     computer.screen.work(1, 0, &mut computer.hands);
     assert!(!computer.screen.is_shown());
-    assert!(Computer::start(&computer.files()).unlock(NEW).opens(&program));
+    assert!(
+        Computer::start(&computer.files())
+            .unlock(NEW)
+            .opens(&program)
+    );
 }
 
 #[test]
@@ -690,7 +837,10 @@ fn a_bad_source_of_random_numbers_makes_no_key() {
     computer.hands.random = no_random;
     computer.change("", OLD);
     assert!(!computer.screen.is_shown(), "the lock needs no such key");
-    assert_eq!(computer.hands.keys.for_save(Kind::Programs).err(), Some("the processor repeats itself"));
+    assert_eq!(
+        computer.hands.keys.for_save(Kind::Programs).err(),
+        Some("the processor repeats itself")
+    );
     // The next unlock makes the keys.
     let computer = Computer::start(&computer.files()).unlock(OLD);
     let copy = computer.save(Kind::Programs);
@@ -702,9 +852,16 @@ fn a_key_that_reached_no_disk_closes_no_copy() {
     let (mut files, ..) = with_password();
     files.retain(|name, _| matches!(name, Name::LockKey | Name::LockCopy));
     for at in 0..2 {
-        let disk = BootDisk { files: files.clone(), cut: Some((at, Cut::Before)), ..BootDisk::default() };
+        let disk = BootDisk {
+            files: files.clone(),
+            cut: Some((at, Cut::Before)),
+            ..BootDisk::default()
+        };
         let computer = Computer::start_with(disk).unlock(OLD);
-        assert!(computer.hands.keys.for_save(Kind::Programs).is_err(), "write {at}");
+        assert!(
+            computer.hands.keys.for_save(Kind::Programs).is_err(),
+            "write {at}"
+        );
     }
 }
 
@@ -712,7 +869,11 @@ fn a_key_that_reached_no_disk_closes_no_copy() {
 fn a_fast_result_waits_for_the_word_of_the_lock() {
     let (files, program, _) = with_password();
     let mut computer = Computer::start(&files);
-    OLD.chars().for_each(|letter| computer.screen.press(Press::Char(letter), 0, &mut computer.hands));
+    OLD.chars().for_each(|letter| {
+        computer
+            .screen
+            .press(Press::Char(letter), 0, &mut computer.hands)
+    });
     computer.screen.press(Press::Enter, 0, &mut computer.hands);
     computer.hands.run();
     assert_eq!(computer.hands.keys.state(), State::Locked);
@@ -726,8 +887,17 @@ fn a_fast_result_waits_for_the_word_of_the_lock() {
 fn a_file_of_another_password_opens_nothing_and_stays() {
     let (files, program, _) = with_password();
     // Somebody gave the lock another password under the same number. The file of the store does not fit.
-    let Protection::Password(key) = protection(File::Content(&files[&Name::LockKey]), File::Missing) else { panic!() };
-    let mut keys = Keys::at_start(File::Content(&files[&Name::StoreKey]), File::Missing, &Protection::Password(key.clone()), None);
+    let Protection::Password(key) =
+        protection(File::Content(&files[&Name::LockKey]), File::Missing)
+    else {
+        panic!()
+    };
+    let mut keys = Keys::at_start(
+        File::Content(&files[&Name::StoreKey]),
+        File::Missing,
+        &Protection::Password(key.clone()),
+        None,
+    );
     struct Other<'a>(&'a mut Keys, Option<(u64, Derive)>);
     impl Disk for Other<'_> {
         fn write_attempts(&mut self, _: u32) -> Result<(), String> {
@@ -748,7 +918,10 @@ fn a_file_of_another_password_opens_nothing_and_stays() {
     keys.checked(true);
     keys.derived(number, sealed::Key::take(&mut work.step(u32::MAX).unwrap()));
     assert!(keys.step(&random).is_none(), "CranOS overwrites the file");
-    assert!(matches!(keys.find(&sealed::key_id(&program.0).unwrap()), Found::Nothing));
+    assert!(matches!(
+        keys.find(&sealed::key_id(&program.0).unwrap()),
+        Found::Nothing
+    ));
     assert!(keys.for_save(Kind::Programs).is_err());
 }
 
@@ -757,7 +930,14 @@ fn the_first_password_takes_the_key_of_the_firmware_away() {
     let mut computer = Computer::start(&Files::new());
     let system = computer.save(Kind::Systems);
     assert_eq!(sealed::key_id(&system.0), Some(BOARD));
-    assert!(computer.hands.keys.for_save(Kind::Programs).is_ok_and(|key| key.is_none()), "the programs lie open");
+    assert!(
+        computer
+            .hands
+            .keys
+            .for_save(Kind::Programs)
+            .is_ok_and(|key| key.is_none()),
+        "the programs lie open"
+    );
     computer.change("", OLD);
     assert!(computer.hands.disk.retired == 1 && computer.hands.keys.has_old_system());
     assert_eq!(computer.why_not(&system), Some(Closed::NoKey));
@@ -768,25 +948,41 @@ fn the_first_password_takes_the_key_of_the_firmware_away() {
     assert!(computer.hands.disk.retired == 1 && !computer.hands.keys.has_old_system());
     // The loader makes the next key at the next start.
     assert!(computer.hands.keys.for_save(Kind::Systems).is_err());
-    assert!(computer.hands.keys.for_save(Kind::Programs).is_ok_and(|key| key.is_none()));
-    assert!(Computer::start(&computer.files()).hands.keys.for_save(Kind::Systems).is_ok());
+    assert!(
+        computer
+            .hands
+            .keys
+            .for_save(Kind::Programs)
+            .is_ok_and(|key| key.is_none())
+    );
+    assert!(
+        Computer::start(&computer.files())
+            .hands
+            .keys
+            .for_save(Kind::Systems)
+            .is_ok()
+    );
     // A computer with a password uses no key without one.
     let locked = Computer::start(&with_password().0);
     assert_eq!(locked.why_not(&system), Some(Closed::Later));
     assert_eq!(locked.unlock(OLD).why_not(&system), Some(Closed::NoKey));
-    let names = [Name::StoreCopy, Name::StoreKey, Name::LockCopy, Name::LockKey, Name::LockCopy];
+    let names = [
+        Name::StoreCopy,
+        Name::StoreKey,
+        Name::LockCopy,
+        Name::LockKey,
+        Name::LockCopy,
+    ];
     assert_eq!(computer.hands.disk.writes[..5], names);
     let _ = lock::encode(None);
 }
 
-/// Somebody removed `LOCK.KEY` with another system.
 fn without_lock(files: &Files) -> Files {
     let mut files = files.clone();
     files.remove(&Name::LockKey).unwrap();
     files
 }
 
-/// Two programs lie behind two older passwords. `present`: the password of the computer now.
 fn two_old_doors(present: &str) -> (Files, [Copy; 2], Vec<u8>) {
     let (files, first, _) = with_password();
     let lock = files[&Name::LockKey].clone();
@@ -813,19 +1009,39 @@ fn a_password_from_before_opens_the_kept_programs() {
         let mut computer = Computer::start_and_unlock(&files, present);
         assert!(thief_opens(&files, Some(&lock), OLD, &first));
         let own = (!present.is_empty()).then(|| computer.save(Kind::Programs));
-        assert!([&first, &second].iter().all(|copy| computer.hands.keys.is_behind_old(&id(copy))), "{present}");
+        assert!(
+            [&first, &second]
+                .iter()
+                .all(|copy| computer.hands.keys.is_behind_old(&id(copy))),
+            "{present}"
+        );
         // One password opens its own programs and no other ones.
-        assert!(computer.type_old(OLD), "{present}: {:?}", computer.screen.view(0));
+        assert!(
+            computer.type_old(OLD),
+            "{present}: {:?}",
+            computer.screen.view(0)
+        );
         let is_open = thief_opens(&computer.files(), Some(&lock), OLD, &first);
-        assert_eq!(is_open, present.is_empty(), "the door for the older password is still there");
+        assert_eq!(
+            is_open,
+            present.is_empty(),
+            "the door for the older password is still there"
+        );
         assert!(computer.opens(&first) && !computer.opens(&second));
-        assert!(!computer.hands.keys.is_behind_old(&id(&first)) && computer.hands.keys.is_behind_old(&id(&second)));
+        assert!(
+            !computer.hands.keys.is_behind_old(&id(&first))
+                && computer.hands.keys.is_behind_old(&id(&second))
+        );
         let mut computer = Computer::start_and_unlock(&computer.files(), present);
         assert!(computer.opens(&first) && !computer.opens(&second));
         assert!(computer.type_old("second"));
         let files = computer.files();
         let mut computer = Computer::start_and_unlock(&files, present);
-        assert!(computer.opens(&first) && computer.opens(&second) && own.iter().all(|copy| computer.opens(copy)));
+        assert!(
+            computer.opens(&first)
+                && computer.opens(&second)
+                && own.iter().all(|copy| computer.opens(copy))
+        );
         // No door is left for an older password, and its key closes no new copy.
         for old in [OLD, "second"] {
             assert!(!computer.type_old(old));
@@ -835,14 +1051,16 @@ fn a_password_from_before_opens_the_kept_programs() {
             computer.change("", NEW);
         }
         let new = computer.save(Kind::Programs);
-        assert!(id(&new) != id(&first) && id(&new) != id(&second), "an older key closes a new copy");
+        assert!(
+            id(&new) != id(&first) && id(&new) != id(&second),
+            "an older key closes a new copy"
+        );
         let computer = Computer::start_and_unlock(&computer.files(), NEW);
         assert!(computer.opens(&first) && computer.opens(&second) && computer.opens(&new));
         assert!(!thief_opens(&computer.files(), None, "", &first));
     }
 }
 
-/// The two entries can have the same password, because a person takes it again.
 #[test]
 fn one_password_from_before_can_open_two_doors() {
     let (files, first, _) = with_password();
@@ -866,13 +1084,31 @@ fn a_wrong_password_from_before_changes_nothing_and_waits_like_the_lock() {
         // Also the present password is a wrong one here.
         for guess in ["a", "b", "c", "d", NEW] {
             assert!(!computer.type_old(guess));
-            assert!(computer.screen.view(0).message.contains("opens no saved memory"), "{:?}", computer.screen.view(0));
+            assert!(
+                computer
+                    .screen
+                    .view(0)
+                    .message
+                    .contains("opens no saved memory"),
+                "{:?}",
+                computer.screen.view(0)
+            );
         }
-        assert!(computer.files() == files && computer.hands.disk.writes.is_empty() && !computer.opens(&first));
+        assert!(
+            computer.files() == files
+                && computer.hands.disk.writes.is_empty()
+                && !computer.opens(&first)
+        );
         // The next attempt waits, also behind a new look at the page.
         computer.screen.cancel();
         assert!(!computer.type_old(OLD) && !computer.opens(&first));
-        assert!(computer.screen.view(0).message.contains("Try again in 30 seconds"));
+        assert!(
+            computer
+                .screen
+                .view(0)
+                .message
+                .contains("Try again in 30 seconds")
+        );
         // The lock itself does not count these attempts.
         computer.screen.cancel();
         computer.screen.lock();
@@ -882,8 +1118,14 @@ fn a_wrong_password_from_before_changes_nothing_and_waits_like_the_lock() {
         }
         let later = lock::wait_ns(lock::FREE_ATTEMPTS);
         computer.screen.open(Task::Old, salt(), 2);
-        OLD.chars().for_each(|letter| computer.screen.press(Press::Char(letter), later, &mut computer.hands));
-        computer.screen.press(Press::Enter, later, &mut computer.hands);
+        OLD.chars().for_each(|letter| {
+            computer
+                .screen
+                .press(Press::Char(letter), later, &mut computer.hands)
+        });
+        computer
+            .screen
+            .press(Press::Enter, later, &mut computer.hands);
         while computer.screen.has_work(later) {
             computer.screen.work(1, later, &mut computer.hands);
         }
@@ -891,7 +1133,6 @@ fn a_wrong_password_from_before_changes_nothing_and_waits_like_the_lock() {
     }
 }
 
-/// Without the keys of the present password nobody checks a guess. It neither counts nor makes the next guesses free.
 #[test]
 fn a_guess_without_a_check_does_not_change_the_count() {
     let (files, _, _) = two_old_doors(NEW);
@@ -901,13 +1142,25 @@ fn a_guess_without_a_check_does_not_change_the_count() {
         std::mem::swap(&mut computer.hands.keys, &mut closed);
         for _ in 0..3 {
             assert!(!computer.type_old("a"));
-            assert!(computer.screen.view(0).message.contains("present password first"));
+            assert!(
+                computer
+                    .screen
+                    .view(0)
+                    .message
+                    .contains("present password first")
+            );
         }
         std::mem::swap(&mut computer.hands.keys, &mut closed);
         assert!(!computer.type_old("a"));
     }
     assert!(!computer.type_old(OLD));
-    assert!(computer.screen.view(0).message.contains("Try again in 30 seconds"));
+    assert!(
+        computer
+            .screen
+            .view(0)
+            .message
+            .contains("Try again in 30 seconds")
+    );
 }
 
 #[test]
@@ -921,20 +1174,31 @@ fn a_power_cut_keeps_the_door_of_a_password_from_before() {
                 computer.enter(present);
             }
             let is_back = computer.type_old(OLD);
-            assert_eq!(is_back, !computer.hands.disk.off, "the person learns nothing of a failed write");
+            assert_eq!(
+                is_back, !computer.hands.disk.off,
+                "the person learns nothing of a failed write"
+            );
         };
         let count = cut_everywhere(&files, act, |files, at| {
             let mut computer = Computer::start_and_unlock(files, present);
-            assert!(own.iter().all(|copy| computer.opens(copy)), "{present} {at}");
-            assert!(computer.opens(&first) || computer.type_old(OLD), "{present} {at}");
+            assert!(
+                own.iter().all(|copy| computer.opens(copy)),
+                "{present} {at}"
+            );
+            assert!(
+                computer.opens(&first) || computer.type_old(OLD),
+                "{present} {at}"
+            );
             assert!(computer.opens(&first), "{present} {at}");
-            assert!(computer.type_old("second") && computer.opens(&second), "{present} {at}");
+            assert!(
+                computer.type_old("second") && computer.opens(&second),
+                "{present} {at}"
+            );
         });
         assert_eq!(count, 3);
     }
 }
 
-/// The person deleted the programs behind the older passwords.
 #[test]
 fn the_door_of_deleted_programs_goes_away() {
     for present in ["", NEW] {
@@ -951,15 +1215,41 @@ fn the_door_of_deleted_programs_goes_away() {
         cut_everywhere(&files, act, |files, at| {
             // After a cut the doors are there or not. The other programs go on.
             let mut computer = Computer::start_and_unlock(files, present);
-            assert!(own.iter().all(|copy| computer.opens(copy)), "{present} {at}");
-            assert!([Some(3), None].contains(&computer.hands.keys.forget_old(|_| false).map(|writes| writes.len())), "{at}");
+            assert!(
+                own.iter().all(|copy| computer.opens(copy)),
+                "{present} {at}"
+            );
+            assert!(
+                [Some(3), None].contains(
+                    &computer
+                        .hands
+                        .keys
+                        .forget_old(|_| false)
+                        .map(|writes| writes.len())
+                ),
+                "{at}"
+            );
         });
         // One program starts new. The password of the other one stays.
         let mut computer = Computer::start_and_unlock(&files, present);
-        let writes = computer.hands.keys.forget_old(|key| *key == id(&second)).unwrap();
+        let writes = computer
+            .hands
+            .keys
+            .forget_old(|key| *key == id(&second))
+            .unwrap();
         computer.hands.bring(writes);
-        assert!(!computer.hands.keys.is_behind_old(&id(&first)) && computer.hands.keys.is_behind_old(&id(&second)));
-        assert!(computer.hands.keys.forget_old(|key| *key == id(&second)).is_none(), "nothing changes");
+        assert!(
+            !computer.hands.keys.is_behind_old(&id(&first))
+                && computer.hands.keys.is_behind_old(&id(&second))
+        );
+        assert!(
+            computer
+                .hands
+                .keys
+                .forget_old(|key| *key == id(&second))
+                .is_none(),
+            "nothing changes"
+        );
         assert!(computer.type_old("second") && computer.opens(&second) && !computer.opens(&first));
         let mut computer = Computer::start_and_unlock(&files, present);
         act(&mut computer);
@@ -973,7 +1263,6 @@ fn the_door_of_deleted_programs_goes_away() {
     }
 }
 
-/// The key of the present password leaves the memory with the other keys.
 #[test]
 fn a_password_from_before_waits_for_the_present_one() {
     let (files, [first, _], _) = two_old_doors(NEW);

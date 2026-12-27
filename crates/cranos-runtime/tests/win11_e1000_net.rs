@@ -116,10 +116,8 @@ fn read_eeprom_microwire(nic: &mut VirtualE1000, mem: &mut FlatMem, addr: u8) ->
 }
 
 fn build_ipv4_tcp_frame(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    src_port: u16,
-    dst_port: u16,
+    (src_ip, src_port): ([u8; 4], u16),
+    (dst_ip, dst_port): ([u8; 4], u16),
     tcp_flags: u8,
     seq: u32,
     payload: &[u8],
@@ -233,7 +231,10 @@ fn e1000_eeprom_both_paths_phy_mdic_link_transitions_and_bar2_io_forwarding() {
         assert_ne!(reg & (1 << 4), 0, "EERD DONE bit must assert immediately");
         let w_eerd = (reg >> 16) as u16;
         let w_eecd = read_eeprom_microwire(&mut nic, &mut mem, addr);
-        assert_eq!(w_eerd, w_eecd, "EECD bit-bang must match EERD at word {addr:#x}");
+        assert_eq!(
+            w_eerd, w_eecd,
+            "EECD bit-bang must match EERD at word {addr:#x}"
+        );
         sum_eerd = sum_eerd.wrapping_add(w_eerd);
         sum_eecd = sum_eecd.wrapping_add(w_eecd);
     }
@@ -245,13 +246,20 @@ fn e1000_eeprom_both_paths_phy_mdic_link_transitions_and_bar2_io_forwarding() {
     let rah0 = nic.read32(0x5404);
     assert_ne!(rah0 & (1 << 31), 0);
     let rah0_b = rah0.to_le_bytes();
-    assert_eq!([ral0[0], ral0[1], ral0[2], ral0[3], rah0_b[0], rah0_b[1]], GUEST_MAC);
+    assert_eq!(
+        [ral0[0], ral0[1], ral0[2], ral0[3], rah0_b[0], rah0_b[1]],
+        GUEST_MAC
+    );
 
     // 2. BAR2 IOADDR/IODATA indirect access mirrors MMIO registers (e.g. STATUS, IMS).
     nic.io_write32(0, 0x0008, &mut mem, |_| {});
     let status_io = nic.io_read32(4);
     assert_eq!(status_io, nic.read32(0x0008));
-    assert_ne!(status_io & (1 << 1), 0, "STATUS.LU must reflect link_up=true");
+    assert_ne!(
+        status_io & (1 << 1),
+        0,
+        "STATUS.LU must reflect link_up=true"
+    );
     nic.io_write32(0, 0x00D0, &mut mem, |_| {});
     nic.io_write32(4, ICR_LSC, &mut mem, |_| {});
     assert_eq!(nic.read32(0x00D0), ICR_LSC);
@@ -264,7 +272,11 @@ fn e1000_eeprom_both_paths_phy_mdic_link_transitions_and_bar2_io_forwarding() {
     assert_eq!(read_phy(&mut nic, &mut mem, 1, 2) & 0xFFFF, 0x0141);
     assert_eq!(read_phy(&mut nic, &mut mem, 1, 3) & 0xFFFF, 0x0C20);
     assert_eq!(read_phy(&mut nic, &mut mem, 1, 17) & 0xFFFF, 0xAC00);
-    assert_ne!(read_phy(&mut nic, &mut mem, 2, 2) & (1 << 30), 0, "wrong PHY addr must error");
+    assert_ne!(
+        read_phy(&mut nic, &mut mem, 2, 2) & (1 << 30),
+        0,
+        "wrong PHY addr must error"
+    );
 
     nic.set_link_up(false);
     assert_eq!(nic.read32(0x0008) & (1 << 1), 0);
@@ -303,10 +315,8 @@ fn e1000_tx_legacy_extended_checksum_offload_tso_and_rx_secrc_scatter() {
     // 2. Extended Context + Data TX with TSO (MSS=1460, 3000B payload -> 3 segments: 1460+1460+80).
     let payload: Vec<u8> = (0..3000usize).map(|i| (i & 0xFF) as u8).collect();
     let mut tso_pkt = build_ipv4_tcp_frame(
-        GUEST_IP,
-        PUBLIC_PEER,
-        49152,
-        443,
+        (GUEST_IP, 49152),
+        (PUBLIC_PEER, 443),
         0x19, // ACK | PSH | FIN
         1000,
         &payload,
@@ -360,19 +370,30 @@ fn e1000_tx_legacy_extended_checksum_offload_tso_and_rx_secrc_scatter() {
 
     sent.clear();
     nic.write32(0x3818, 3, &mut mem, |f| sent.push(f.to_vec()));
-    assert_eq!(sent.len(), 3, "3000B payload with MSS=1460 must produce 3 TSO segments");
+    assert_eq!(
+        sent.len(),
+        3,
+        "3000B payload with MSS=1460 must produce 3 TSO segments"
+    );
 
     let mut router = Router::for_slot(HOST_LINK, 1, None, 0).unwrap();
     // Open TCP flow with a SYN first so Router accepts the ACK/PSH/FIN segments cleanly!
-    let mut syn = build_ipv4_tcp_frame(GUEST_IP, PUBLIC_PEER, 49152, 443, 0x02, 999, &[], true);
-    assert_eq!(router.outgoing(&mut syn[ETHER_HDR_LEN..], 1), Some(PUBLIC_PEER));
+    let mut syn = build_ipv4_tcp_frame((GUEST_IP, 49152), (PUBLIC_PEER, 443), 0x02, 999, &[], true);
+    assert_eq!(
+        router.outgoing(&mut syn[ETHER_HDR_LEN..], 1),
+        Some(PUBLIC_PEER)
+    );
 
     let expected_lens = [1460usize, 1460, 80];
     let expected_seqs = [1000u32, 2460, 3920];
     for (idx, seg) in sent.iter().enumerate() {
         assert_eq!(seg.len(), 54 + expected_lens[idx]);
         let ip = &seg[ETHER_HDR_LEN..];
-        assert_eq!(ipv4_checksum(&ip[..20]), 0, "segment {idx} IPv4 checksum must verify");
+        assert_eq!(
+            ipv4_checksum(&ip[..20]),
+            0,
+            "segment {idx} IPv4 checksum must verify"
+        );
         assert_eq!(
             ipv4_transport_checksum(GUEST_IP, PUBLIC_PEER, 6, &ip[20..]),
             0,
@@ -393,20 +414,22 @@ fn e1000_tx_legacy_extended_checksum_offload_tso_and_rx_secrc_scatter() {
 
     // 3. Multi-descriptor RX scatter (BSIZE=256) with SECRC=0 (appends valid IEEE 802.3 CRC32).
     let mut rx_frame = build_ipv4_tcp_frame(
-        PUBLIC_PEER,
-        GUEST_IP,
-        443,
-        49152,
+        (PUBLIC_PEER, 443),
+        (GUEST_IP, 49152),
         0x10,
         500,
-        &vec![0x5Au8; 300],
+        &[0x5Au8; 300],
         true,
     );
     rx_frame[0..6].copy_from_slice(&GUEST_MAC);
     rx_frame[6..12].copy_from_slice(&GATEWAY_MAC);
     assert_eq!(rx_frame.len(), 354);
     assert!(nic.receive_frame(&rx_frame, &mut mem));
-    assert_eq!(nic.read32(0x2810), 2, "354 + 4 FCS = 358 B across 256 B buffers uses 2 descs");
+    assert_eq!(
+        nic.read32(0x2810),
+        2,
+        "354 + 4 FCS = 358 B across 256 B buffers uses 2 descs"
+    );
 
     let mut r0 = [0u8; 16];
     let mut r1 = [0u8; 16];
@@ -416,7 +439,11 @@ fn e1000_tx_legacy_extended_checksum_offload_tso_and_rx_secrc_scatter() {
     assert_eq!(r0[12], 1, "first scatter desc has DD only");
     assert_eq!(u16::from_le_bytes([r1[8], r1[9]]), 102);
     assert_ne!(r1[12] & 0x03, 0, "final scatter desc has DD|EOP");
-    assert_ne!(r1[12] & ((1 << 5) | (1 << 6)), 0, "RXCSUM IPCS|TCPCS must assert");
+    assert_ne!(
+        r1[12] & ((1 << 5) | (1 << 6)),
+        0,
+        "RXCSUM IPCS|TCPCS must assert"
+    );
 
     let mut wire = vec![0u8; 358];
     assert!(mem.read_gpa(0x1_0000, &mut wire[..256]));
@@ -472,11 +499,26 @@ fn guest_eth_arp_dhcp_icmp_padding_strip_and_pending_tx_retry() {
     assert_eq!(&offer[0..6], &GUEST_MAC);
     let (msg, opts) = parse_dhcp_options(&offer[ETHER_HDR_LEN + 28..]);
     assert_eq!(msg, 2);
-    assert_eq!(&offer[ETHER_HDR_LEN + 28 + 16..ETHER_HDR_LEN + 28 + 20], &GUEST_IP);
-    assert!(opts.iter().any(|(c, v)| *c == 1 && v.as_slice() == SUBNET_MASK));
-    assert!(opts.iter().any(|(c, v)| *c == 3 && v.as_slice() == GATEWAY_IP_ADDR));
-    assert!(opts.iter().any(|(c, v)| *c == 6 && v.as_slice() == GATEWAY_IP_ADDR));
-    assert!(opts.iter().any(|(c, v)| *c == 26 && v.as_slice() == &(MTU as u16).to_be_bytes()));
+    assert_eq!(
+        &offer[ETHER_HDR_LEN + 28 + 16..ETHER_HDR_LEN + 28 + 20],
+        &GUEST_IP
+    );
+    assert!(
+        opts.iter()
+            .any(|(c, v)| *c == 1 && v.as_slice() == SUBNET_MASK)
+    );
+    assert!(
+        opts.iter()
+            .any(|(c, v)| *c == 3 && v.as_slice() == GATEWAY_IP_ADDR)
+    );
+    assert!(
+        opts.iter()
+            .any(|(c, v)| *c == 6 && v.as_slice() == GATEWAY_IP_ADDR)
+    );
+    assert!(
+        opts.iter()
+            .any(|(c, v)| *c == 26 && v.as_slice() == (MTU as u16).to_be_bytes())
+    );
 
     let req_ok = build_dhcp_frame(3, 0x8000, Some(GUEST_IP)); // broadcast flag
     bridge.handle_tx_frame(&req_ok, |_| panic!("DHCP must stay local"));
@@ -496,7 +538,10 @@ fn guest_eth_arp_dhcp_icmp_padding_strip_and_pending_tx_retry() {
     let inf_ack = bridge.pop_local_rx().expect("expected DHCPINFORM ACK");
     let (msg, opts) = parse_dhcp_options(&inf_ack[ETHER_HDR_LEN + 28..]);
     assert_eq!(msg, 5);
-    assert!(!opts.iter().any(|(c, _)| *c == 51), "DHCPINFORM ACK must omit Option 51");
+    assert!(
+        !opts.iter().any(|(c, _)| *c == 51),
+        "DHCPINFORM ACK must omit Option 51"
+    );
 
     // 3. ICMP Echo Request to 10.77.0.1 -> Echo Reply.
     let mut ping = vec![0u8; 60];
@@ -522,7 +567,8 @@ fn guest_eth_arp_dhcp_icmp_padding_strip_and_pending_tx_retry() {
     assert_eq!(&pong[ETHER_HDR_LEN + 24..ETHER_HDR_LEN + 32], b"CRANOS!!");
 
     // 4. Trailing Ethernet padding stripped cleanly to IPv4 Total Length before Router.
-    let mut padded_syn = build_ipv4_tcp_frame(GUEST_IP, PUBLIC_PEER, 50000, 443, 0x02, 1, &[], true);
+    let mut padded_syn =
+        build_ipv4_tcp_frame((GUEST_IP, 50000), (PUBLIC_PEER, 443), 0x02, 1, &[], true);
     assert_eq!(padded_syn.len(), 54);
     padded_syn.resize(64, 0xEE); // 10 bytes of Ethernet trailer padding
     let mut forwarded_len = 0usize;
@@ -531,7 +577,10 @@ fn guest_eth_arp_dhcp_icmp_padding_strip_and_pending_tx_retry() {
         forwarded_len = ip_pkt.len();
         router.outgoing(ip_pkt, 10).is_some()
     });
-    assert_eq!(forwarded_len, 40, "trailing Ethernet padding must be stripped to IPv4 Total Length");
+    assert_eq!(
+        forwarded_len, 40,
+        "trailing Ethernet padding must be stripped to IPv4 Total Length"
+    );
     assert_eq!(router.sent, 1);
 
     // 5. Pending lease (`Some(0)` -> callback returns `false`) still completes e1000 TX descriptor!
@@ -549,7 +598,11 @@ fn guest_eth_arp_dhcp_icmp_padding_strip_and_pending_tx_retry() {
     });
     let mut tx_after = [0u8; 16];
     assert!(mem.read_gpa(0x1000, &mut tx_after));
-    assert_ne!(tx_after[12] & 1, 0, "Pending/Some(0) TX must still complete descriptor DD");
+    assert_ne!(
+        tx_after[12] & 1,
+        0,
+        "Pending/Some(0) TX must still complete descriptor DD"
+    );
     assert_eq!(nic.read32(0x3810), 1);
     assert_eq!(bridge.stats().l3_dropped, 1);
 }
@@ -561,19 +614,29 @@ fn warm_reset_drains_pre_reset_router_replies_without_disturbing_sibling_guest()
     let mut win_bridge = GuestEthBridge::new(GUEST_MAC);
 
     // Both guests open HTTPS flows to the exact same public peer and source port!
-    let win_syn = build_ipv4_tcp_frame(GUEST_IP, PUBLIC_PEER, 51000, 443, 0x02, 100, &[], true);
-    let lin_syn = build_ipv4_tcp_frame(GUEST_IP, PUBLIC_PEER, 51000, 443, 0x02, 200, &[], true);
+    let win_syn = build_ipv4_tcp_frame((GUEST_IP, 51000), (PUBLIC_PEER, 443), 0x02, 100, &[], true);
+    let lin_syn = build_ipv4_tcp_frame((GUEST_IP, 51000), (PUBLIC_PEER, 443), 0x02, 200, &[], true);
     let mut win_wan = win_syn[ETHER_HDR_LEN..].to_vec();
     let mut lin_wan = lin_syn[ETHER_HDR_LEN..].to_vec();
     assert_eq!(win_router.outgoing(&mut win_wan, 1), Some(PUBLIC_PEER));
     assert_eq!(linux_router.outgoing(&mut lin_wan, 1), Some(PUBLIC_PEER));
     let win_mapped = u16::from_be_bytes([win_wan[20], win_wan[21]]);
     let lin_mapped = u16::from_be_bytes([lin_wan[20], lin_wan[21]]);
-    assert_ne!(win_mapped, lin_mapped, "concurrent slots must have disjoint NAT port ranges");
+    assert_ne!(
+        win_mapped, lin_mapped,
+        "concurrent slots must have disjoint NAT port ranges"
+    );
 
     // Queue one reply on EACH guest router BEFORE Win11 warm-resets.
     let make_wan_reply = |mapped_port: u16, seq: u32| -> Vec<u8> {
-        let f = build_ipv4_tcp_frame(PUBLIC_PEER, HOST_LINK.ip, 443, mapped_port, 0x12, seq, b"OK", true);
+        let f = build_ipv4_tcp_frame(
+            (PUBLIC_PEER, 443),
+            (HOST_LINK.ip, mapped_port),
+            0x12,
+            seq,
+            b"OK",
+            true,
+        );
         f[ETHER_HDR_LEN..].to_vec()
     };
     assert!(win_router.incoming(&make_wan_reply(win_mapped, 1), 2));
@@ -596,7 +659,9 @@ fn warm_reset_drains_pre_reset_router_replies_without_disturbing_sibling_guest()
 
     // Sibling Linux guest MUST STILL receive its queued reply AND continue receiving new replies!
     assert!(linux_router.readable());
-    let lin_rx1 = linux_router.pop().expect("sibling reply must survive Win11 warm reset");
+    let lin_rx1 = linux_router
+        .pop()
+        .expect("sibling reply must survive Win11 warm reset");
     assert_eq!(&lin_rx1[40..], b"OK");
     assert!(linux_router.incoming(&make_wan_reply(lin_mapped, 4), 4));
     assert!(linux_router.pop().is_some());
@@ -604,7 +669,9 @@ fn warm_reset_drains_pre_reset_router_replies_without_disturbing_sibling_guest()
     // Dropping Win11's router (VM stop during traffic) leaves sibling Linux undisturbed.
     drop(win_router);
     assert!(linux_router.incoming(&make_wan_reply(lin_mapped, 5), 5));
-    let lin_rx3 = linux_router.pop().expect("sibling must stay online after Win11 stop");
+    let lin_rx3 = linux_router
+        .pop()
+        .expect("sibling must stay online after Win11 stop");
     assert_eq!(&lin_rx3[40..], b"OK");
 }
 
@@ -638,7 +705,14 @@ fn e1000_masked_irq_unmask_icr_clear_and_halted_rx_wakeup_without_tx_or_input() 
         }
     };
 
-    let sample_ip = build_ipv4_tcp_frame(PUBLIC_PEER, GUEST_IP, 443, 52000, 0x18, 1, b"hello", true);
+    let sample_ip = build_ipv4_tcp_frame(
+        (PUBLIC_PEER, 443),
+        (GUEST_IP, 52000),
+        0x18,
+        1,
+        b"hello",
+        true,
+    );
     let rx1 = bridge.wrap_ipv4_rx(&sample_ip[ETHER_HDR_LEN..]).unwrap();
     let rx2 = bridge.wrap_ipv4_rx(&sample_ip[ETHER_HDR_LEN..]).unwrap();
 
@@ -665,7 +739,10 @@ fn e1000_masked_irq_unmask_icr_clear_and_halted_rx_wakeup_without_tx_or_input() 
         }
     );
     let icr = nic.read32(0x00C0);
-    assert_eq!(icr & (ICR_INT_ASSERTED | ICR_RXT0), ICR_INT_ASSERTED | ICR_RXT0);
+    assert_eq!(
+        icr & (ICR_INT_ASSERTED | ICR_RXT0),
+        ICR_INT_ASSERTED | ICR_RXT0
+    );
     assert!(!nic.irq_asserted());
     sync_irq(&mut pci, &nic, &mut ioapic, &mut lapic_irr);
     // EOI must NOT retrigger since GSI 16 is now deasserted!
@@ -691,7 +768,11 @@ fn e1000_masked_irq_unmask_icr_clear_and_halted_rx_wakeup_without_tx_or_input() 
             arm_vintr: None,
         }
     );
-    assert_eq!(nic.read32(0x2810), 2, "both RX frames must have advanced RDH");
+    assert_eq!(
+        nic.read32(0x2810),
+        2,
+        "both RX frames must have advanced RDH"
+    );
     let _ = ICR_TXDW; // keep import exercised
 }
 
@@ -707,8 +788,16 @@ fn e1000_bus_master_gates_tx_rx_dma_independently_of_mmio_io_and_completes_once_
     let cmd = pci.read_ecam((5u64 << 15) | 0x04, 2) as u16;
     pci.write_ecam((5u64 << 15) | 0x04, 2, u32::from(cmd & !PCI_CMD_BUS_MASTER));
     assert!(!pci.e1000_bus_master());
-    assert_ne!(pci.e1000_bar(), 0, "MMIO BAR0 stays active while bus mastering is off");
-    assert_ne!(pci.e1000_io_bar(), 0, "I/O BAR2 stays active while bus mastering is off");
+    assert_ne!(
+        pci.e1000_bar(),
+        0,
+        "MMIO BAR0 stays active while bus mastering is off"
+    );
+    assert_ne!(
+        pci.e1000_io_bar(),
+        0,
+        "I/O BAR2 stays active while bus mastering is off"
+    );
 
     let mut sent = Vec::new();
     nic.set_bus_master(false, &mut mem, |f| sent.push(f.to_vec()));
@@ -720,7 +809,7 @@ fn e1000_bus_master_gates_tx_rx_dma_independently_of_mmio_io_and_completes_once_
     assert_eq!(nic.read32(0x00D0), ICR_TXDW | ICR_RXT0);
 
     // Post one TX descriptor (`TDT = 1`) and attempt one RX delivery while bus mastering is off.
-    let tx_pkt = build_ipv4_tcp_frame(GUEST_IP, PUBLIC_PEER, 54000, 443, 0x02, 1, &[], true);
+    let tx_pkt = build_ipv4_tcp_frame((GUEST_IP, 54000), (PUBLIC_PEER, 443), 0x02, 1, &[], true);
     assert!(mem.write_gpa(0x3_0000, &tx_pkt));
     let mut tx_d = [0u8; 16];
     tx_d[0..8].copy_from_slice(&0x3_0000u64.to_le_bytes());
@@ -729,29 +818,55 @@ fn e1000_bus_master_gates_tx_rx_dma_independently_of_mmio_io_and_completes_once_
     assert!(mem.write_gpa(0x1000, &tx_d));
     nic.write32(0x3818, 1, &mut mem, |f| sent.push(f.to_vec()));
 
-    let rx_src = build_ipv4_tcp_frame(PUBLIC_PEER, GUEST_IP, 443, 54000, 0x12, 1, b"hi", true);
+    let rx_src = build_ipv4_tcp_frame((PUBLIC_PEER, 443), (GUEST_IP, 54000), 0x12, 1, b"hi", true);
     let rx_frame = bridge.wrap_ipv4_rx(&rx_src[ETHER_HDR_LEN..]).unwrap();
-    assert!(!nic.can_receive_frame(), "RX pump must stall while bus mastering is off");
+    assert!(
+        !nic.can_receive_frame(),
+        "RX pump must stall while bus mastering is off"
+    );
     assert!(!nic.receive_frame(&rx_frame, &mut mem));
 
     // Zero DMA progress occurred while bus mastering was disabled.
     assert!(sent.is_empty());
-    assert_eq!(nic.read32(0x3810), 0, "TDH must stay 0 while bus mastering is off");
-    assert_eq!(nic.read32(0x2810), 0, "RDH must stay 0 while bus mastering is off");
+    assert_eq!(
+        nic.read32(0x3810),
+        0,
+        "TDH must stay 0 while bus mastering is off"
+    );
+    assert_eq!(
+        nic.read32(0x2810),
+        0,
+        "RDH must stay 0 while bus mastering is off"
+    );
     let mut tx_check = [0u8; 16];
     assert!(mem.read_gpa(0x1000, &mut tx_check));
-    assert_eq!(tx_check[12] & 1, 0, "DD must stay 0 while bus mastering is off");
-    assert_eq!(nic.read32(0x00C0), 0, "no spurious TX/RX/RXO causes while bus mastering is off");
+    assert_eq!(
+        tx_check[12] & 1,
+        0,
+        "DD must stay 0 while bus mastering is off"
+    );
+    assert_eq!(
+        nic.read32(0x00C0),
+        0,
+        "no spurious TX/RX/RXO causes while bus mastering is off"
+    );
 
     // Re-enable PCI Bus Master Enable WITHOUT another TDT or RDT write -> completes ONCE!
     pci.write_ecam((5u64 << 15) | 0x04, 2, u32::from(cmd | PCI_CMD_BUS_MASTER));
     assert!(pci.e1000_bus_master());
     nic.set_bus_master(true, &mut mem, |f| sent.push(f.to_vec()));
-    assert_eq!(sent.len(), 1, "posted TX must complete once when bus mastering enables");
+    assert_eq!(
+        sent.len(),
+        1,
+        "posted TX must complete once when bus mastering enables"
+    );
     assert_eq!(nic.read32(0x3810), 1);
     assert!(mem.read_gpa(0x1000, &mut tx_check));
     assert_ne!(tx_check[12] & 1, 0);
-    assert!(nic.take_rx_refilled(), "enabling bus mastering with posted RX ring flags RX refill");
+    assert!(
+        nic.take_rx_refilled(),
+        "enabling bus mastering with posted RX ring flags RX refill"
+    );
     assert!(nic.can_receive_frame());
     assert!(nic.receive_frame(&rx_frame, &mut mem));
     assert_eq!(nic.read32(0x2810), 1);
@@ -780,7 +895,11 @@ fn guest_net_recovery_bounds_retries_and_raises_lsc_on_link_return() {
     assert!(rec.should_retry(t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS, false));
     // Immediately after a probe attempt, wait another interval before probing again.
     assert!(!rec.should_retry(t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS + 1, false));
-    assert_eq!(rec.next_retry_ns(), t0 + 2 * DEFAULT_NET_RECOVERY_INTERVAL_NS, "a try moves the next one");
+    assert_eq!(
+        rec.next_retry_ns(),
+        t0 + 2 * DEFAULT_NET_RECOVERY_INTERVAL_NS,
+        "a try moves the next one"
+    );
 
     // Late host network startup succeeds -> recovers lease and raises ICR_LSC!
     rec.note_recovered();
@@ -805,10 +924,6 @@ fn guest_net_recovery_bounds_retries_and_raises_lsc_on_link_return() {
     assert_eq!(nic.read32(0x00C0), ICR_INT_ASSERTED | ICR_LSC);
 }
 
-/// One processor with the network driver of Windows while Windows pauses it. The driver leaves the
-/// received frame in the ring, asks for the next interrupt with `ICS` and allows it with `IMS`.
-/// Returns the time
-/// of the rest of Windows in one second and the number of interrupts.
 fn paused_driver(itr: u32, access_ns: u64) -> (u64, u64) {
     let mut mem = FlatMem::new(128 * 1024);
     let mut nic = VirtualE1000::with_mac(GUEST_MAC, true);
@@ -821,7 +936,10 @@ fn paused_driver(itr: u32, access_ns: u64) -> (u64, u64) {
         if !nic.irq_line(now) {
             // The thread that ends the pause works until the next interrupt.
             let next = nic.irq_due_ns().expect("the driver asked for an interrupt");
-            assert!(next > now, "an interrupt that waits has a time in the future");
+            assert!(
+                next > now,
+                "an interrupt that waits has a time in the future"
+            );
             rest += next - now;
             now = next;
             continue;
@@ -848,12 +966,18 @@ fn a_paused_driver_leaves_time_for_the_rest_of_windows() {
     // 2 us for one use of a register as on the hardware, 14 us as in a guest inside a guest.
     let (rest, irqs) = paused_driver(0, 2_000);
     assert!(rest > 900_000_000, "{rest} ns");
-    assert!((7_000..=7_813).contains(&irqs), "{irqs} interrupts in one second");
+    assert!(
+        (7_000..=7_813).contains(&irqs),
+        "{irqs} interrupts in one second"
+    );
     let (rest, _) = paused_driver(0, 14_000);
     assert!(rest > 400_000_000, "{rest} ns");
     // The driver wants at most 2000 interrupts each second.
     let (_, irqs) = paused_driver(1953, 2_000);
-    assert!((1_900..=2_001).contains(&irqs), "{irqs} interrupts in one second");
+    assert!(
+        (1_900..=2_001).contains(&irqs),
+        "{irqs} interrupts in one second"
+    );
 }
 
 #[test]

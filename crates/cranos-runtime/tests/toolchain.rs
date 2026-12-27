@@ -246,7 +246,7 @@ fn grant_with_executable_enforces_explicit_selection_and_excludes_exec_from_work
         run(catalog.grant_with_executable(
             &mut disk,
             Workspace::default(),
-            &[core.clone()],
+            std::slice::from_ref(&core),
             Some("bin/rustc"),
         ))
         .unwrap_err(),

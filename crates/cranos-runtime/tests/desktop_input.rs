@@ -1,12 +1,11 @@
-//! Exercise the kernel input ring without a device or a serial port.
 extern crate alloc;
 
 #[allow(dead_code)]
-#[path = "../../cranos-kernel/src/sync.rs"]
-mod sync;
-#[allow(dead_code)]
 #[path = "../../cranos-kernel/src/input.rs"]
 mod input;
+#[allow(dead_code)]
+#[path = "../../cranos-kernel/src/sync.rs"]
+mod sync;
 mod serial {
     pub fn try_read_byte() -> Option<u8> {
         None
@@ -31,7 +30,6 @@ use std::sync::{Mutex, atomic::Ordering};
 
 use input::{InputEvent, KeyCode};
 
-/// The tests share one queue.
 static QUEUE: Mutex<()> = Mutex::new(());
 
 fn tap(ch: char) -> Option<(KeyCode, bool)> {
@@ -105,7 +103,6 @@ fn full_text_and_busy_retries_preserve_order_and_complete_key_pairs() {
     assert!(!input::has_pending());
 }
 
-/// Sets the clock and reads one event at this time. The last value tells if a held key repeats.
 fn at(ms: u64) -> Option<(InputEvent, bool)> {
     let now = ms * 1_000_000;
     cpu::NOW.store(now, Ordering::Relaxed);
@@ -117,7 +114,12 @@ fn a_held_key_repeats_until_its_release() {
     const A: u8 = 0x04;
     let _queue = QUEUE.lock().unwrap_or_else(|error| error.into_inner());
     let key = KeyCode::Char('a');
-    let down = InputEvent::KeyDown { key, shift: false, ctrl: false, alt: false };
+    let down = InputEvent::KeyDown {
+        key,
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
     let press = |ms| {
         input::push_key(A, true);
         assert_eq!(at(ms), Some((down, false)));
@@ -138,7 +140,10 @@ fn a_held_key_repeats_until_its_release() {
     press(20_000);
     input::push_key(A, false);
     for _ in 0..2000 {
-        input::push(InputEvent::MouseButton { button: 0, pressed: true });
+        input::push(InputEvent::MouseButton {
+            button: 0,
+            pressed: true,
+        });
     }
     while let Some((event, _)) = at(20_010) {
         assert!(matches!(event, InputEvent::MouseButton { .. }), "{event:?}");
@@ -177,18 +182,41 @@ fn live_cancel_marks_only_already_queued_stop_keys_and_survives_overflow() {
     });
 
     let first = input::pop_key(60_000_000_000).expect("first escape");
-    assert!(matches!(first.event, InputEvent::KeyDown { key: KeyCode::Escape, .. }));
+    assert!(matches!(
+        first.event,
+        InputEvent::KeyDown {
+            key: KeyCode::Escape,
+            ..
+        }
+    ));
     assert!(first.stop_consumed);
 
     let second = input::pop_key(60_000_000_000).expect("hardware escape down");
-    assert!(matches!(second.event, InputEvent::KeyDown { key: KeyCode::Escape, .. }));
+    assert!(matches!(
+        second.event,
+        InputEvent::KeyDown {
+            key: KeyCode::Escape,
+            ..
+        }
+    ));
     assert!(second.stop_consumed);
 
     let up = input::pop_key(60_000_000_000).expect("hardware escape up");
-    assert!(matches!(up.event, InputEvent::KeyUp { key: KeyCode::Escape }));
+    assert!(matches!(
+        up.event,
+        InputEvent::KeyUp {
+            key: KeyCode::Escape
+        }
+    ));
 
     let fresh = input::pop_key(60_000_000_000).expect("later escape");
-    assert!(matches!(fresh.event, InputEvent::KeyDown { key: KeyCode::Escape, .. }));
+    assert!(matches!(
+        fresh.event,
+        InputEvent::KeyDown {
+            key: KeyCode::Escape,
+            ..
+        }
+    ));
     assert!(!fresh.stop_consumed);
     assert!(input::take_live_cancel());
 
@@ -201,7 +229,10 @@ fn live_cancel_marks_only_already_queued_stop_keys_and_survives_overflow() {
     });
     assert!(input::take_live_cancel());
     for _ in 0..2000 {
-        input::push(InputEvent::MouseButton { button: 0, pressed: true });
+        input::push(InputEvent::MouseButton {
+            button: 0,
+            pressed: true,
+        });
     }
     while let Some(ev) = input::pop_key(60_000_000_000) {
         assert!(matches!(ev.event, InputEvent::MouseButton { .. }), "{ev:?}");
@@ -213,7 +244,13 @@ fn live_cancel_marks_only_already_queued_stop_keys_and_survives_overflow() {
         alt: false,
     });
     let after_overflow = input::pop_key(60_000_000_000).expect("escape after overflow");
-    assert!(matches!(after_overflow.event, InputEvent::KeyDown { key: KeyCode::Escape, .. }));
+    assert!(matches!(
+        after_overflow.event,
+        InputEvent::KeyDown {
+            key: KeyCode::Escape,
+            ..
+        }
+    ));
     assert!(!after_overflow.stop_consumed);
     input::clear_live_cancel();
 }

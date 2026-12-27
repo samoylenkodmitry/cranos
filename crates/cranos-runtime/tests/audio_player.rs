@@ -1,4 +1,3 @@
-//! Play numbered frames through a model of the cyclic device buffer.
 use cranos_runtime::audio::{
     AudioConfig, FRAME_BYTES, OutputSink, PACKET_BYTES, PLAYBACK_BYTES, RATE,
     gaps::{Cause, Causes, Gap, GapSource, KEPT},
@@ -22,10 +21,8 @@ struct Machine {
     next: usize,
     rejected: usize,
     speakers: Vec<usize>,
-    /// The ends of sound at the speakers.
     gaps: u64,
     sounds: bool,
-    /// The silent frames between sounds, and those since the last sound.
     silent: usize,
     pause: usize,
     headset: Vec<usize>,
@@ -71,13 +68,13 @@ impl Machine {
         }
     }
 
-    /// A guest writes one period. It cannot repeat a rejected one.
     fn period(&mut self) {
         let pcm: Vec<u8> = (self.next..self.next + PERIOD)
             .flat_map(|n| frame(n).into_iter().flat_map(i16::to_le_bytes))
             .collect();
         self.next += PERIOD;
-        self.rejected += usize::from(self.player.mixer.write_or_drop(self.now, SOURCE, &pcm) == Some(0));
+        self.rejected +=
+            usize::from(self.player.mixer.write_or_drop(self.now, SOURCE, &pcm) == Some(0));
     }
 
     fn wait(&mut self, ns: u64) {
@@ -101,14 +98,20 @@ impl Machine {
     }
 
     fn step(&mut self) -> Action {
-        let action = self.player.step(self.now, self.route, self.position, &mut self.buffer);
+        let action = self
+            .player
+            .step(self.now, self.route, self.position, &mut self.buffer);
         let mixer = &self.player.mixer;
         assert_eq!(mixer.causes.total(), mixer.underruns);
-        assert!(mixer.active_sources().iter().all(|s| s.causes.total() == s.underruns));
+        assert!(
+            mixer
+                .active_sources()
+                .iter()
+                .all(|s| s.causes.total() == s.underruns)
+        );
         action
     }
 
-    /// Another core takes a packet. It cannot start the device.
     fn packet_step(&mut self) {
         if self.position.is_some() {
             assert_eq!(self.step(), Action::Keep);
@@ -128,15 +131,15 @@ impl Machine {
             if bytes == 0 {
                 return action;
             }
-            for frame in packet[..bytes].chunks_exact(FRAME_BYTES) {
-                let [a, b, c, d] = frame.try_into().unwrap();
-                self.headset
-                    .extend(number([i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]));
+            for &[a, b, c, d] in packet[..bytes].as_chunks::<FRAME_BYTES>().0 {
+                self.headset.extend(number([
+                    i16::from_le_bytes([a, b]),
+                    i16::from_le_bytes([c, d]),
+                ]));
             }
         }
     }
 
-    /// Write a period each five ms. Poll the desktop after each interval.
     fn run(&mut self, periods: usize, poll_ns: u64) {
         let end = self.now + periods as u64 * 5 * MS;
         let (mut write, mut poll) = (self.now, self.now);
@@ -153,7 +156,6 @@ impl Machine {
         }
     }
 
-    /// Another source writes periods that take part in the mix without sound.
     fn other(&mut self, periods: usize) {
         for _ in 0..periods {
             let written = self.player.mixer.write(self.now, OTHER, &[1; PACKET_BYTES]);
@@ -198,7 +200,10 @@ fn each_route_plays_each_frame_once() {
         let played = |on| if on { all(800 * PERIOD) } else { Vec::new() };
         assert!(m.speakers == played(expected.0), "{sink:?} speakers");
         assert!(m.headset == played(expected.1), "{sink:?} headset");
-        assert_eq!((m.rejected, m.player.mixer.underruns), (0, 2 * u64::from(expected.0)));
+        assert_eq!(
+            (m.rejected, m.player.mixer.underruns),
+            (0, 2 * u64::from(expected.0))
+        );
         assert_eq!(m.position, None);
     }
 }
@@ -206,7 +211,11 @@ fn each_route_plays_each_frame_once() {
 #[test]
 fn a_route_change_never_repeats_a_frame() {
     use OutputSink::*;
-    for sinks in [[Speakers, Headset, Speakers], [Headset, Both, Speakers], [Both, Headset, Both]] {
+    for sinks in [
+        [Speakers, Headset, Speakers],
+        [Headset, Both, Speakers],
+        [Both, Headset, Both],
+    ] {
         let mut m = Machine::new(route(sinks[0], false, true, true));
         for sink in sinks {
             m.route = route(sink, false, true, true);
@@ -216,10 +225,17 @@ fn a_route_change_never_repeats_a_frame() {
         for (name, heard) in [("speakers", &m.speakers), ("headset", &m.headset)] {
             assert!(heard.is_sorted_by(|a, b| a < b), "{sinks:?} {name}");
         }
-        let both = m.speakers.iter().filter(|n| m.headset.binary_search(n).is_ok()).count();
+        let both = m
+            .speakers
+            .iter()
+            .filter(|n| m.headset.binary_search(n).is_ok())
+            .count();
         let mirrored = sinks.iter().filter(|s| **s == Both).count() * 100 * PERIOD;
         // Up to 50 ms of mirrored frames leave the device buffer when it stops.
-        assert!((mirrored.saturating_sub(2 * 2400)..=mirrored + 2400).contains(&both), "{sinks:?} {both}");
+        assert!(
+            (mirrored.saturating_sub(2 * 2400)..=mirrored + 2400).contains(&both),
+            "{sinks:?} {both}"
+        );
         assert_eq!(m.rejected, 0);
     }
 }
@@ -240,7 +256,10 @@ fn a_step_after_each_packet_covers_a_blocked_desktop() {
         m.pause(300);
         // The last underrun is the end of the source.
         let gaps = m.player.mixer.underruns - 1;
-        assert_eq!((gaps, m.rejected != 0), if covered { (0, false) } else { (1, true) });
+        assert_eq!(
+            (gaps, m.rejected != 0),
+            if covered { (0, false) } else { (1, true) }
+        );
         assert_eq!(m.speakers == all(m.next), covered);
         assert_eq!(m.player.mixer.dropped_frames, (m.rejected * PERIOD) as u64);
     }
@@ -265,9 +284,12 @@ fn bursty_guests_mix_without_gaps_and_end_alone() {
             }
             m.packet_step();
         }
-        if ms >= 1_000 && ms < 4_000 && ms % 16 == 9 {
+        if (1_000..4_000).contains(&ms) && ms % 16 == 9 {
             while second < (ms - 1_000) / 5 {
-                assert_eq!(m.player.mixer.write(m.now, OTHER, &samples), Some(PACKET_BYTES));
+                assert_eq!(
+                    m.player.mixer.write(m.now, OTHER, &samples),
+                    Some(PACKET_BYTES)
+                );
                 second += 1;
             }
             m.packet_step();
@@ -278,7 +300,10 @@ fn bursty_guests_mix_without_gaps_and_end_alone() {
         m.wait(MS);
     }
     let sources = m.player.mixer.active_sources();
-    assert_eq!(sources.iter().map(|s| s.underruns).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        sources.iter().map(|s| s.underruns).collect::<Vec<_>>(),
+        [0, 1]
+    );
     assert_eq!(m.rejected, 0);
     assert!(m.speakers == all(m.speakers.len()));
 }
@@ -301,7 +326,10 @@ fn a_new_source_costs_a_late_one_at_most_one_gap() {
             if ms >= 1_000 && ms % 16 == 9 {
                 // The new source starts with 25 ms of samples in its queue.
                 while other < 5 + (ms - 1_000) / 5 {
-                    assert_eq!(m.player.mixer.write(m.now, OTHER, &[1; PACKET_BYTES]), Some(PACKET_BYTES));
+                    assert_eq!(
+                        m.player.mixer.write(m.now, OTHER, &[1; PACKET_BYTES]),
+                        Some(PACKET_BYTES)
+                    );
                     other += 1;
                 }
                 m.packet_step();
@@ -311,12 +339,20 @@ fn a_new_source_costs_a_late_one_at_most_one_gap() {
             }
             m.wait(MS);
             if ms == 999 {
-                assert_eq!((m.gaps, m.player.mixer.underruns), (0, 0), "{late} ms alone");
+                assert_eq!(
+                    (m.gaps, m.player.mixer.underruns),
+                    (0, 0),
+                    "{late} ms alone"
+                );
             }
         }
         let silent = m.silent * 1_000 / RATE;
         // One gap restores the whole lead. Shorter gaps would come again as clicks.
-        assert!(m.gaps <= 1 && silent <= 40, "{late} ms late: {} gaps, {silent} ms", m.gaps);
+        assert!(
+            m.gaps <= 1 && silent <= 40,
+            "{late} ms late: {} gaps, {silent} ms",
+            m.gaps
+        );
         assert_eq!(m.player.mixer.underruns, m.gaps, "{late} ms late");
         assert!(m.speakers == all(m.speakers.len()));
     }
@@ -343,7 +379,11 @@ fn an_interruption_makes_one_gap_and_one_underrun() {
         }
         m.pause(300);
         let gaps = 1 + u64::from(lost > 10);
-        assert_eq!((m.gaps, m.player.mixer.underruns), (gaps, gaps), "{lost} ms");
+        assert_eq!(
+            (m.gaps, m.player.mixer.underruns),
+            (gaps, gaps),
+            "{lost} ms"
+        );
         assert!(m.speakers == all(m.next));
     }
 }
@@ -370,7 +410,11 @@ fn a_stopped_position_is_a_loss_and_the_client_goes_on() {
     m.route = route(OutputSink::Speakers, false, false, true);
     m.run(100, 5 * MS);
     m.pause(300);
-    let resumed = m.speakers.iter().position(|n| *n + 32 * PERIOD >= lost).unwrap();
+    let resumed = m
+        .speakers
+        .iter()
+        .position(|n| *n + 32 * PERIOD >= lost)
+        .unwrap();
     assert!(m.speakers[resumed..].is_sorted_by(|a, b| a + 1 == *b));
     assert_eq!(m.speakers.last(), Some(&(m.next - 1)));
 }
@@ -394,7 +438,6 @@ fn a_device_without_a_buffer_does_not_hold_the_client() {
     assert_eq!(m.player.mixer.active_sources()[0].queued_frames, 0);
 }
 
-/// Play for one second. The last step leaves a full lead and an empty queue.
 fn playing(sources: usize) -> Machine {
     let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
     if sources == 2 {
@@ -417,10 +460,13 @@ fn playing(sources: usize) -> Machine {
 }
 
 fn causes(late_alone: u64, late_in_mix: u64, device_empty: u64) -> Causes {
-    Causes { late_alone, late_in_mix, device_empty }
+    Causes {
+        late_alone,
+        late_in_mix,
+        device_empty,
+    }
 }
 
-/// Compare the counters of the mixer and of each source with the only gap.
 fn only_gap(m: &Machine, total: Causes, each: &[Causes]) -> Gap {
     let mixer = &m.player.mixer;
     assert_eq!((mixer.causes, mixer.underruns), (total, total.total()));
@@ -428,12 +474,19 @@ fn only_gap(m: &Machine, total: Causes, each: &[Causes]) -> Gap {
     assert_eq!(sources.iter().map(|s| s.causes).collect::<Vec<_>>(), each);
     assert!(sources.iter().all(|s| s.underruns == s.causes.total()));
     let gaps: Vec<Gap> = mixer.gaps.iter().copied().collect();
-    assert_eq!((gaps.len(), gaps[0].number, gaps[0].moment.now), (1, 1, m.now));
+    assert_eq!(
+        (gaps.len(), gaps[0].number, gaps[0].moment.now),
+        (1, 1, m.now)
+    );
     gaps[0]
 }
 
 fn source(gap: &Gap, owner: Source) -> GapSource {
-    *gap.sources.iter().flatten().find(|s| s.owner == owner).unwrap()
+    *gap.sources
+        .iter()
+        .flatten()
+        .find(|s| s.owner == owner)
+        .unwrap()
 }
 
 #[test]
@@ -458,17 +511,29 @@ fn a_late_guest_alone_is_late_for_the_poll_and_for_its_own_packet() {
         }
         let gap = only_gap(&m, causes(1, 0, 0), &[causes(1, 0, 0)]);
         let guest = source(&gap, SOURCE);
-        assert_eq!((guest.cause, gap.moment.device_ahead), (Some(Cause::LateAlone), Some(0)));
+        assert_eq!(
+            (guest.cause, gap.moment.device_ahead),
+            (Some(Cause::LateAlone), Some(0))
+        );
         if blocked {
             // The packet that found the gap is in the queue already.
-            assert_eq!((guest.queued_frames, guest.since_packet_ns), (PERIOD, Some(0)));
+            assert_eq!(
+                (guest.queued_frames, guest.since_packet_ns),
+                (PERIOD, Some(0))
+            );
             assert_eq!(guest.pause_ns, Some(m.now - packet));
-            assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (Some(0), Some(60 * MS)));
+            assert_eq!(
+                (gap.moment.lead, gap.moment.since_step_ns),
+                (Some(0), Some(60 * MS))
+            );
         } else {
             assert_eq!((guest.queued_frames, guest.pause_ns), (0, None));
             assert_eq!(guest.since_packet_ns, Some(m.now - packet));
             // 47 of the 50 ms are gone.
-            assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (Some(144), Some(5 * MS)));
+            assert_eq!(
+                (gap.moment.lead, gap.moment.since_step_ns),
+                (Some(144), Some(5 * MS))
+            );
         }
     }
 }
@@ -513,9 +578,15 @@ fn a_source_in_time_without_a_step_shows_an_empty_device() {
         let gap = only_gap(&m, causes(0, 0, 1), &[causes(0, 0, 1)]);
         let guest = source(&gap, SOURCE);
         assert_eq!(guest.cause, Some(Cause::DeviceEmpty));
-        assert_eq!((guest.queued_frames, guest.since_packet_ns), (5 * PERIOD, Some(0)));
+        assert_eq!(
+            (guest.queued_frames, guest.since_packet_ns),
+            (5 * PERIOD, Some(0))
+        );
         let wait = if after { 100 } else { 80 };
-        assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (Some(0), Some(wait * MS)));
+        assert_eq!(
+            (gap.moment.lead, gap.moment.since_step_ns),
+            (Some(0), Some(wait * MS))
+        );
     }
 }
 
@@ -549,7 +620,10 @@ fn the_player_knows_the_frames_that_the_device_takes_at_its_start() {
     assert_eq!(m.player.start_ahead, Some(RATE as i64 / 100));
     // The next start has its own value. The old one stays until then.
     m.pause(400);
-    assert_eq!((m.position, m.player.start_ahead), (None, Some(RATE as i64 / 100)));
+    assert_eq!(
+        (m.position, m.player.start_ahead),
+        (None, Some(RATE as i64 / 100))
+    );
     m.run(120, 5 * MS);
     assert_eq!(m.player.start_ahead, Some(0));
 }
@@ -558,7 +632,9 @@ fn the_player_knows_the_frames_that_the_device_takes_at_its_start() {
 fn a_fast_device_shows_its_own_frames() {
     let mut m = playing(1);
     // The device takes 40 ms more. The next packet comes 15 ms after the last one.
-    m.position = m.position.map(|at| (at + 40 * RATE / 1_000) % m.buffer.len());
+    m.position = m
+        .position
+        .map(|at| (at + 40 * RATE / 1_000) % m.buffer.len());
     m.wait(10 * MS);
     m.period();
     m.packet_step();
@@ -603,10 +679,16 @@ fn the_last_gaps_stay_in_order_and_keep_a_closed_source() {
     }
     m.player.close(SOURCE);
     let gaps: Vec<Gap> = m.player.mixer.gaps.iter().copied().collect();
-    assert_eq!(gaps.iter().map(|g| g.number).collect::<Vec<_>>(), (5..=20).collect::<Vec<_>>());
+    assert_eq!(
+        gaps.iter().map(|g| g.number).collect::<Vec<_>>(),
+        (5..=20).collect::<Vec<_>>()
+    );
     assert!(gaps.is_sorted_by(|a, b| a.moment.now < b.moment.now));
     assert_eq!(gaps[KEPT - 1].moment.now, last);
-    assert_eq!(source(&gaps[KEPT - 1], SOURCE).cause, Some(Cause::LateAlone));
+    assert_eq!(
+        source(&gaps[KEPT - 1], SOURCE).cause,
+        Some(Cause::LateAlone)
+    );
     // The counters of the output outlive the source.
     assert_eq!(m.player.mixer.causes, causes(20, 0, 0));
 }
@@ -635,7 +717,10 @@ fn a_silent_source_leaves_without_a_gap_and_comes_back() {
         // The program ends. Its guest sends silence for two seconds and then nothing.
         for period in 0..500 {
             if period < 400 {
-                let written = m.player.mixer.write_or_drop(m.now, SOURCE, &[0; PACKET_BYTES]);
+                let written = m
+                    .player
+                    .mixer
+                    .write_or_drop(m.now, SOURCE, &[0; PACKET_BYTES]);
                 assert_eq!(written, Some(PACKET_BYTES));
             }
             if sources == 2 {
@@ -646,10 +731,16 @@ fn a_silent_source_leaves_without_a_gap_and_comes_back() {
             }
             m.wait(5 * MS);
         }
-        assert_eq!((m.player.mixer.causes, m.speakers.len()), (Causes::default(), sound));
+        assert_eq!(
+            (m.player.mixer.causes, m.speakers.len()),
+            (Causes::default(), sound)
+        );
         // One second of silence, the lead and the time for short pauses.
         assert_eq!(stop.is_some(), sources == 1);
-        assert!(stop.is_none_or(|ms| (1_200..1_400).contains(&ms)), "{stop:?}");
+        assert!(
+            stop.is_none_or(|ms| (1_200..1_400).contains(&ms)),
+            "{stop:?}"
+        );
 
         // The next sound plays from its first frame, without the delay of the time before.
         m.gaps = 0;
@@ -662,16 +753,37 @@ fn a_silent_source_leaves_without_a_gap_and_comes_back() {
             m.wait(5 * MS);
         }
         assert_eq!((m.player.mixer.causes, m.gaps), (Causes::default(), 0));
-        assert_eq!(m.speakers[sound..], (sound..m.speakers.len()).collect::<Vec<_>>());
-        assert!(m.next - m.speakers.len() <= LEAD + 2 * PERIOD, "{} frames wait", m.next - m.speakers.len());
+        assert_eq!(
+            m.speakers[sound..],
+            (sound..m.speakers.len()).collect::<Vec<_>>()
+        );
+        assert!(
+            m.next - m.speakers.len() <= LEAD + 2 * PERIOD,
+            "{} frames wait",
+            m.next - m.speakers.len()
+        );
     }
 }
 
 #[test]
 fn an_idle_core_plays_a_native_program_while_the_desktop_is_late() {
     for (covered, expected) in [
-        (false, Counts { missed: 1, ..Counts::default() }),
-        (true, Counts { turns: 15, refills: 7, longest_ns: 3, ..Counts::default() }),
+        (
+            false,
+            Counts {
+                missed: 1,
+                ..Counts::default()
+            },
+        ),
+        (
+            true,
+            Counts {
+                turns: 15,
+                refills: 7,
+                longest_ns: 3,
+                ..Counts::default()
+            },
+        ),
     ] {
         let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
         let spare = SpareCore::new();
@@ -715,7 +827,15 @@ fn a_late_step_of_the_idle_core_counts_as_missed() {
             Some(3)
         });
     }
-    assert_eq!(spare.counts(), Counts { refills: 2, missed: 1, longest_ns: 3, ..Counts::default() });
+    assert_eq!(
+        spare.counts(),
+        Counts {
+            refills: 2,
+            missed: 1,
+            longest_ns: 3,
+            ..Counts::default()
+        }
+    );
 }
 
 #[test]
@@ -728,7 +848,13 @@ fn an_idle_core_tries_again_after_a_lock() {
     spare.turn(now + 14 * MS, || None);
     spare.look(now + 15 * MS, || None);
     spare.turn(now + 19 * MS, || Some(5));
-    let expected = Counts { turns: 3, refills: 1, locked: 2, longest_ns: 5, ..Counts::default() };
+    let expected = Counts {
+        turns: 3,
+        refills: 1,
+        locked: 2,
+        longest_ns: 5,
+        ..Counts::default()
+    };
     assert_eq!(spare.counts(), expected);
 }
 
@@ -751,8 +877,13 @@ fn a_step_moves_at_most_one_lead() {
     }
 }
 
-
-fn stereo_write(m: &mut cranos_runtime::audio::mixer::Mixer, now: u64, src: Source, l: i16, r: i16) {
+fn stereo_write(
+    m: &mut cranos_runtime::audio::mixer::Mixer,
+    now: u64,
+    src: Source,
+    l: i16,
+    r: i16,
+) {
     let mut pcm = Vec::with_capacity(PACKET_BYTES);
     for _ in 0..PERIOD {
         pcm.extend_from_slice(&l.to_le_bytes());
@@ -786,7 +917,7 @@ fn feed_mixed_both(cfg: AudioConfig, l_a: i16, l_b: i16) -> (Vec<[i16; 2]>, Vec<
             if bytes == 0 {
                 break;
             }
-            for f in pkt[..bytes].chunks_exact(FRAME_BYTES) {
+            for f in pkt[..bytes].as_chunks::<FRAME_BYTES>().0 {
                 let s = [
                     i16::from_le_bytes([f[0], f[1]]),
                     i16::from_le_bytes([f[2], f[3]]),
@@ -828,8 +959,16 @@ fn both_route_fans_out_concurrent_sources_and_independent_sink_gains() {
     };
     let (spk, vr) = feed_mixed_both(cfg_both, 4_000, 6_000);
     assert!(!spk.is_empty() && !vr.is_empty());
-    assert!(spk.iter().any(|&[l, r]| l == 5_000 && r == -5_000), "{:?}", &spk[..4]);
-    assert!(vr.iter().any(|&[l, r]| l == 10_000 && r == -10_000), "{:?}", &vr[..4]);
+    assert!(
+        spk.iter().any(|&[l, r]| l == 5_000 && r == -5_000),
+        "{:?}",
+        &spk[..4]
+    );
+    assert!(
+        vr.iter().any(|&[l, r]| l == 10_000 && r == -10_000),
+        "{:?}",
+        &vr[..4]
+    );
 
     // 2. Both mode with Speakers muted still delivers mixed PCM to Headset only.
     let cfg_vr_only = AudioConfig {

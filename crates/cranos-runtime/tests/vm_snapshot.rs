@@ -1,9 +1,10 @@
 use cranos_runtime::time_zone::Zone;
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
-    SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
-    VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
-    encode_manifest, kept_size, newest_store_index, sha256_chunk, verify_disk_chunk,
+    SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot,
+    VirtioDevSnapshot, VirtioQueueSnapshot, decode_disk_header, decode_manifest,
+    encode_disk_snapshot, encode_manifest, kept_size, newest_store_index, sha256_chunk,
+    verify_disk_chunk,
 };
 
 #[test]
@@ -291,19 +292,17 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
 
     let idx = SnapshotStoreIndex {
         seq: 7,
-        slots: vec![
-            SnapshotStoreSlot {
-                app_key: String::from("venus/chrome+venus"),
-                offset: SnapshotStoreIndex::DATA_BASE_OFFSET,
-                byte_len: 300 * 1024 * 1024,
-                image_size: 943_718_400,
-                home_write_seq: 42,
-                generation: 3,
-                mem_mib: 4096,
-                chunk_count: 150,
-                vcpu_count: 6,
-            },
-        ],
+        slots: vec![SnapshotStoreSlot {
+            app_key: String::from("venus/chrome+venus"),
+            offset: SnapshotStoreIndex::DATA_BASE_OFFSET,
+            byte_len: 300 * 1024 * 1024,
+            image_size: 943_718_400,
+            home_write_seq: 42,
+            generation: 3,
+            mem_mib: 4096,
+            chunk_count: 150,
+            vcpu_count: 6,
+        }],
         ..Default::default()
     };
     let page = encode_store_index(&idx).unwrap();
@@ -314,7 +313,10 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
     let next_off = idx
         .find_free_region(2 * 1024 * 1024 * 1024, 300 * 1024 * 1024, None)
         .unwrap();
-    assert_eq!(next_off, SnapshotStoreIndex::DATA_BASE_OFFSET + 300 * 1024 * 1024);
+    assert_eq!(
+        next_off,
+        SnapshotStoreIndex::DATA_BASE_OFFSET + 300 * 1024 * 1024
+    );
     // Corrupting any byte fails SHA-256 verification.
     let mut bad = page;
     bad[20] ^= 0x80;
@@ -387,10 +389,17 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
                 (576, 1984, true, true),
             ] {
                 let size = kept_size(configured, today, is_common);
-                assert_eq!(candidate.matches_guest(key, original, home, size, 1), fits, "{configured}");
+                assert_eq!(
+                    candidate.matches_guest(key, original, home, size, 1),
+                    fits,
+                    "{configured}"
+                );
                 assert!(!candidate.matches_guest(key, original, home, size, 2));
             }
-            let huge = SnapshotManifest { mem_mib: 1 << 20, ..candidate.clone() };
+            let huge = SnapshotManifest {
+                mem_mib: 1 << 20,
+                ..candidate.clone()
+            };
             assert!(!huge.matches_guest(key, original, home, kept_size(0, 1984, false), 1));
             assert!(!candidate.matches_guest(key, original, home, 2048, 2));
         }
@@ -465,7 +474,8 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     use cranos_runtime::vm_snapshot::{
         SNAPSHOT_COOKIE_BYTES, SNAPSHOT_COOKIE_BYTES_V2, SNAPSHOT_COOKIE_MOUNTS_BYTES,
         SNAPSHOT_COOKIE_SHORT_BYTES, SNAPSHOT_COOKIE_VERSION, SNAPSHOT_COOKIE_VERSION_V2,
-        SnapshotCookie, can_restore_app_cookie, can_restore_base_cookie, cookie_version_from_header,
+        SnapshotCookie, can_restore_app_cookie, can_restore_base_cookie,
+        cookie_version_from_header,
     };
 
     let base_v1 = SnapshotCookie {
@@ -484,7 +494,10 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     };
     let enc_v1 = base_v1.encode_for_version(SNAPSHOT_COOKIE_VERSION).unwrap();
     assert_eq!(enc_v1.len(), SNAPSHOT_COOKIE_BYTES);
-    assert_eq!(cookie_version_from_header(&enc_v1), Some(SNAPSHOT_COOKIE_VERSION));
+    assert_eq!(
+        cookie_version_from_header(&enc_v1),
+        Some(SNAPSHOT_COOKIE_VERSION)
+    );
     assert_eq!(SnapshotCookie::decode(&enc_v1).unwrap(), base_v1);
 
     // Populating mounts or share_group fails closed on v1 encode and v1 capability check.
@@ -496,10 +509,29 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         ..base_v1.clone()
     };
     assert!(mounted_group.encode().is_err());
-    assert!(mounted_group.encode_for_version(SNAPSHOT_COOKIE_VERSION).is_err());
-    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION, "alpha:ro", None, ""));
-    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION, "", Some("group_a"), ""));
-    assert!(can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION, "", None, "/grants/1/a.txt"));
+    assert!(
+        mounted_group
+            .encode_for_version(SNAPSHOT_COOKIE_VERSION)
+            .is_err()
+    );
+    assert!(!can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION,
+        "alpha:ro",
+        None,
+        ""
+    ));
+    assert!(!can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION,
+        "",
+        Some("group_a"),
+        ""
+    ));
+    assert!(can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION,
+        "",
+        None,
+        "/grants/1/a.txt"
+    ));
 
     // v2 round-trips mounts and share_group cleanly inside the 2048-byte layout.
     assert!(can_restore_base_cookie(
@@ -508,12 +540,20 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         Some("group_a"),
         ""
     ));
-    let enc_v2 = mounted_group.encode_for_version(SNAPSHOT_COOKIE_VERSION_V2).unwrap();
+    let enc_v2 = mounted_group
+        .encode_for_version(SNAPSHOT_COOKIE_VERSION_V2)
+        .unwrap();
     assert_eq!(enc_v2.len(), SNAPSHOT_COOKIE_BYTES_V2);
-    assert_eq!(cookie_version_from_header(&enc_v2), Some(SNAPSHOT_COOKIE_VERSION_V2));
+    assert_eq!(
+        cookie_version_from_header(&enc_v2),
+        Some(SNAPSHOT_COOKIE_VERSION_V2)
+    );
     assert_eq!(SnapshotCookie::decode(&enc_v2).unwrap(), mounted_group);
     // The zone goes only into a v2 page. A v1 page and a page of an older desktop stay valid.
-    let zoned = |zone| SnapshotCookie { zone: Some(zone), ..base_v1.clone() };
+    let zoned = |zone| SnapshotCookie {
+        zone: Some(zone),
+        ..base_v1.clone()
+    };
     assert_eq!(zoned(Zone::UTC).encode().unwrap(), enc_v1[..]);
     for zone in Zone::all().chain([Zone::UTC]) {
         let page = zoned(zone).encode_v2().unwrap();
@@ -521,7 +561,9 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         assert_eq!(page[..1600], base_v1.encode_v2().unwrap()[..1600]);
     }
     assert_eq!(enc_v2[1600..], [0; 448]);
-    let mut other = zoned(Zone::find("Asia/Tokyo").unwrap()).encode_v2().unwrap();
+    let mut other = zoned(Zone::find("Asia/Tokyo").unwrap())
+        .encode_v2()
+        .unwrap();
     other[1608..1612].copy_from_slice(b"Mars");
     assert_eq!(SnapshotCookie::decode(&other).unwrap(), base_v1);
     // Truncated v2 buffer is rejected.
@@ -530,19 +572,48 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     // Overlong strings and interior NULs are rejected.
     let too_long_mounts = "a".repeat(SNAPSHOT_COOKIE_MOUNTS_BYTES);
     let too_long_group = "g".repeat(SNAPSHOT_COOKIE_SHORT_BYTES);
-    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, &too_long_mounts, None, ""));
-    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, "", Some(&too_long_group), ""));
-    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, "a\0b", None, ""));
+    assert!(!can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION_V2,
+        &too_long_mounts,
+        None,
+        ""
+    ));
+    assert!(!can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION_V2,
+        "",
+        Some(&too_long_group),
+        ""
+    ));
+    assert!(!can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION_V2,
+        "a\0b",
+        None,
+        ""
+    ));
 
     // Exact version matching: unsupported/future versions (0, 3, u32::MAX) must fail closed
     // across base restore, fresh app snapshot restore, and cookie encoding.
     assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION, ""));
-    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION, "/grants/1/a.txt"));
-    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION_V2, "/grants/1/a.txt"));
-    assert!(!can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION_V2, "bad\0path"));
+    assert!(can_restore_app_cookie(
+        SNAPSHOT_COOKIE_VERSION,
+        "/grants/1/a.txt"
+    ));
+    assert!(can_restore_app_cookie(
+        SNAPSHOT_COOKIE_VERSION_V2,
+        "/grants/1/a.txt"
+    ));
+    assert!(!can_restore_app_cookie(
+        SNAPSHOT_COOKIE_VERSION_V2,
+        "bad\0path"
+    ));
     for unsupported in [0u32, 3u32, u32::MAX] {
         assert!(!can_restore_base_cookie(unsupported, "", None, ""));
-        assert!(!can_restore_base_cookie(unsupported, "alpha:ro", Some("group_a"), ""));
+        assert!(!can_restore_base_cookie(
+            unsupported,
+            "alpha:ro",
+            Some("group_a"),
+            ""
+        ));
         assert!(!can_restore_app_cookie(unsupported, ""));
         assert!(!can_restore_app_cookie(unsupported, "/grants/1/a.txt"));
         assert!(base_v1.encode_for_version(unsupported).is_err());
@@ -552,7 +623,9 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
 
 #[test]
 fn a_new_copy_takes_the_place_of_the_oldest_ones() {
-    use cranos_runtime::vm_snapshot::{MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot};
+    use cranos_runtime::vm_snapshot::{
+        MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot,
+    };
     const MIB: u64 = 1 << 20;
     let slot = |key: &str, offset, byte_len| SnapshotStoreSlot {
         app_key: key.into(),
@@ -561,26 +634,42 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
         ..Default::default()
     };
     let keys = |index: &SnapshotStoreIndex| {
-        index.slots.iter().map(|s| s.app_key.clone()).collect::<Vec<_>>()
+        index
+            .slots
+            .iter()
+            .map(|s| s.app_key.clone())
+            .collect::<Vec<_>>()
     };
     let mut index = SnapshotStoreIndex::default();
     for (key, offset) in [("a", 2), ("b", 12), ("c", 22)] {
         index.add(slot(key, offset * MIB, 9 * MIB + 1));
     }
     // The generations count upwards from the oldest entry.
-    assert_eq!(index.slots.iter().map(|s| s.generation).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(
+        index.slots.iter().map(|s| s.generation).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
 
     // The older copy of the same program goes first. Its place is enough.
     let mut same = index.clone();
-    assert_eq!(same.make_room(32 * MIB, 10 * MIB, "b"), Some((12 * MIB, vec![])));
+    assert_eq!(
+        same.make_room(32 * MIB, 10 * MIB, "b"),
+        Some((12 * MIB, vec![]))
+    );
     assert_eq!(keys(&same), ["a", "c"]);
     // Another program needs the place of the oldest one.
     let mut other = index.clone();
-    assert_eq!(other.make_room(32 * MIB, 10 * MIB, "d"), Some((2 * MIB, vec!["a".into()])));
+    assert_eq!(
+        other.make_room(32 * MIB, 10 * MIB, "d"),
+        Some((2 * MIB, vec!["a".into()]))
+    );
     assert_eq!(keys(&other), ["b", "c"]);
     // A large copy needs two places side by side.
     let mut large = index.clone();
-    assert_eq!(large.make_room(32 * MIB, 20 * MIB, "d"), Some((2 * MIB, vec!["a".into(), "b".into()])));
+    assert_eq!(
+        large.make_room(32 * MIB, 20 * MIB, "d"),
+        Some((2 * MIB, vec!["a".into(), "b".into()]))
+    );
     assert_eq!(keys(&large), ["c"]);
     // A copy that never fits keeps the other programs.
     let mut never = index.clone();
@@ -599,10 +688,18 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
 
 #[test]
 fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
-    use cranos_runtime::{linux_base, vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot}};
+    use cranos_runtime::{
+        linux_base,
+        vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot},
+    };
     const MIB: u64 = 1 << 20;
     let mut index = SnapshotStoreIndex::default();
-    for (key, offset, mib) in [(linux_base::KEY, 2, 4), ("base:desktop", 8, 4), ("a", 14, 8), ("b", 24, 6)] {
+    for (key, offset, mib) in [
+        (linux_base::KEY, 2, 4),
+        ("base:desktop", 8, 4),
+        ("a", 14, 8),
+        ("b", 24, 6),
+    ] {
         index.add(SnapshotStoreSlot {
             app_key: key.into(),
             offset: offset * MIB,
@@ -610,11 +707,25 @@ fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
             ..Default::default()
         });
     }
-    let removed = |mib: u64| index.clone().make_room(32 * MIB, mib * MIB, "c").map(|(_, removed)| removed);
+    let removed = |mib: u64| {
+        index
+            .clone()
+            .make_room(32 * MIB, mib * MIB, "c")
+            .map(|(_, removed)| removed)
+    };
     assert_eq!(removed(4), Some(vec!["base:desktop".to_string()]));
-    assert_eq!(removed(10), Some(vec!["base:@linux".to_string(), "base:desktop".into()]));
-    assert_eq!(removed(14), Some(vec!["base:desktop".to_string(), "a".into()]));
-    assert_eq!(removed(20), Some(vec!["base:desktop".to_string(), "a".into(), "b".into()]));
+    assert_eq!(
+        removed(10),
+        Some(vec!["base:@linux".to_string(), "base:desktop".into()])
+    );
+    assert_eq!(
+        removed(14),
+        Some(vec!["base:desktop".to_string(), "a".into()])
+    );
+    assert_eq!(
+        removed(20),
+        Some(vec!["base:desktop".to_string(), "a".into(), "b".into()])
+    );
     assert_eq!(removed(28).unwrap()[..2], ["base:@linux", "base:desktop"]);
 }
 
@@ -625,24 +736,39 @@ fn a_copy_can_grow_without_the_place_of_another_program() {
     let mut index = SnapshotStoreIndex::default();
     let mut save = |key: &str, mib: u64| {
         let (offset, removed) = index.make_room(4096 * MIB, mib * MIB, key).unwrap();
-        index.add(SnapshotStoreSlot { app_key: key.into(), offset, byte_len: mib * MIB, ..Default::default() });
+        index.add(SnapshotStoreSlot {
+            app_key: key.into(),
+            offset,
+            byte_len: mib * MIB,
+            ..Default::default()
+        });
         removed
     };
-    for (key, mib) in [("a", 1688), ("b", 1688), ("a", 1694), ("b", 1750), ("a", 1700)] {
+    for (key, mib) in [
+        ("a", 1688),
+        ("b", 1688),
+        ("a", 1694),
+        ("b", 1750),
+        ("a", 1700),
+    ] {
         assert!(save(key, mib).is_empty(), "{key} with {mib} MiB");
     }
     assert_eq!(save("a", 2100), ["b"]);
     assert!(save("c", 1000).is_empty());
 }
 
-/// A copy moves inside the store. The old place stays its place until the end.
 #[test]
 fn a_copy_moves_beside_itself() {
     use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot};
     const MIB: u64 = 1 << 20;
     let mut index = SnapshotStoreIndex::default();
     for (key, offset) in [("a", 2), ("b", 12)] {
-        index.add(SnapshotStoreSlot { app_key: key.into(), offset: offset * MIB, byte_len: 10 * MIB, ..Default::default() });
+        index.add(SnapshotStoreSlot {
+            app_key: key.into(),
+            offset: offset * MIB,
+            byte_len: 10 * MIB,
+            ..Default::default()
+        });
     }
     let slots = index.slots.clone();
     let place = index.place_beside(32 * MIB, 10 * MIB, "a").unwrap();
@@ -651,13 +777,22 @@ fn a_copy_moves_beside_itself() {
     assert_eq!(index.place_beside(32 * MIB, 11 * MIB, "a"), None);
     assert_eq!(index.slots, slots);
     // The program closed again in the meantime.
-    let old = SnapshotStoreSlot { generation: slots[0].generation + 9, ..slots[0].clone() };
+    let old = SnapshotStoreSlot {
+        generation: slots[0].generation + 9,
+        ..slots[0].clone()
+    };
     assert!(!index.move_copy(&old, place, 10 * MIB));
     assert_eq!(index.slots, slots);
     // The age stays, so the same copy leaves the store first.
     assert!(index.move_copy(&slots[0], place, 9 * MIB));
-    let moved = SnapshotStoreSlot { offset: place, byte_len: 9 * MIB, ..slots[0].clone() };
-    assert!(index.slots.contains(&moved) && index.slots.contains(&slots[1]) && index.slots.len() == 2);
+    let moved = SnapshotStoreSlot {
+        offset: place,
+        byte_len: 9 * MIB,
+        ..slots[0].clone()
+    };
+    assert!(
+        index.slots.contains(&moved) && index.slots.contains(&slots[1]) && index.slots.len() == 2
+    );
     assert_eq!(index.place_beside(32 * MIB, 10 * MIB, "b"), Some(2 * MIB));
 }
 
@@ -666,7 +801,10 @@ fn a_copy_on_the_disk_leaves_the_ram_first() {
     use cranos_runtime::vm_snapshot::{MemoryNeed::*, memory_of_closed_programs as choose};
     assert_eq!(choose(&[], Some(100)), Nothing);
     // The oldest copy on the disk loses nothing.
-    assert_eq!(choose(&[None, Some(7), Some(0), Some(0)], Some(100)), Take(2));
+    assert_eq!(
+        choose(&[None, Some(7), Some(0), Some(0)], Some(100)),
+        Take(2)
+    );
     assert_eq!(choose(&[None, Some(0)], None), Take(1));
     // A short wait saves the only copy, also when another program has no place on the disk.
     assert_eq!(choose(&[Some(100), Some(200)], Some(100)), Wait);
@@ -680,10 +818,13 @@ fn a_copy_on_the_disk_leaves_the_ram_first() {
 }
 
 fn rules(rows: &[(&str, bool)]) -> cranos_runtime::kept_memory::Rules {
-    cranos_runtime::kept_memory::Rules::new(rows.iter().map(|(name, keeps)| (String::from(*name), *keeps)).collect())
+    cranos_runtime::kept_memory::Rules::new(
+        rows.iter()
+            .map(|(name, keeps)| (String::from(*name), *keeps))
+            .collect(),
+    )
 }
 
-/// The bytes that a CranOS without the marks reads: the head and the entries.
 fn entries_of(page: &[u8], keys: &[&str]) -> usize {
     let len = 24 + keys.iter().map(|key| 2 + key.len() + 49).sum::<usize>();
     assert!(len < page.len() - 32);
@@ -692,13 +833,24 @@ fn entries_of(page: &[u8], keys: &[&str]) -> usize {
 
 #[test]
 fn an_older_version_reads_an_index_with_marks_as_before() {
-    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index};
+    use cranos_runtime::vm_snapshot::{
+        SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index,
+    };
     let key = |i: usize| format!("{i:0>128}");
     let slots = (0..16)
-        .map(|i| SnapshotStoreSlot { app_key: key(i), offset: i as u64, vcpu_count: 7, ..Default::default() })
+        .map(|i| SnapshotStoreSlot {
+            app_key: key(i),
+            offset: i as u64,
+            vcpu_count: 7,
+            ..Default::default()
+        })
         .collect();
     // The largest old index has 16 long names. Each row of the catalog can have two marks.
-    let mut index = SnapshotStoreIndex { seq: 9, slots, ..Default::default() };
+    let mut index = SnapshotStoreIndex {
+        seq: 9,
+        slots,
+        ..Default::default()
+    };
     let old = encode_store_index(&index).unwrap();
     index.clean = (0..64).map(|i| u64::MAX - i).collect();
     index.wiping = true;
@@ -711,7 +863,10 @@ fn an_older_version_reads_an_index_with_marks_as_before() {
     assert!(old[len..old.len() - 32].iter().all(|byte| *byte == 0));
     // The index of an older version has no marks.
     let old = decode_store_index(&old).unwrap();
-    assert_eq!((old.slots, old.clean, old.wiping), (index.slots, vec![], false));
+    assert_eq!(
+        (old.slots, old.clean, old.wiping),
+        (index.slots, vec![], false)
+    );
 }
 
 #[test]
@@ -730,7 +885,10 @@ fn a_wipe_covers_each_free_block_and_no_block_of_a_copy() {
         slot("a/next~1", 6 * MIB, 6 * MIB),
         slot("a/off~1", 12 * MIB, 2 * MIB),
     ];
-    let mut index = SnapshotStoreIndex { slots, ..Default::default() };
+    let mut index = SnapshotStoreIndex {
+        slots,
+        ..Default::default()
+    };
     let off = rules(&[("a/off~1", false), ("a/next~1", true)]);
     assert!(!index.needs_wipe(&rules(&[("a/off~1", true)])));
     assert!(!index.needs_wipe(&cranos_runtime::kept_memory::Rules::unknown()));
@@ -745,11 +903,17 @@ fn a_wipe_covers_each_free_block_and_no_block_of_a_copy() {
         free.push((place, len));
         at = place + len;
     }
-    let is_free = |byte: u64| free.iter().any(|&(place, len)| (place..place + len).contains(&byte));
+    let is_free = |byte: u64| {
+        free.iter()
+            .any(|&(place, len)| (place..place + len).contains(&byte))
+    };
     for block in 0..28 * MIB / 4096 {
         let byte = block * 4096;
         let used = byte < 2 * MIB
-            || index.slots.iter().any(|s| (s.offset..s.offset + s.byte_len).contains(&byte));
+            || index
+                .slots
+                .iter()
+                .any(|s| (s.offset..s.offset + s.byte_len).contains(&byte));
         assert_eq!(is_free(byte), !used, "block at {byte}");
     }
     assert_eq!(index.next_free(28 * MIB, 28 * MIB, MIB), None);
@@ -778,26 +942,41 @@ fn a_copy_that_begins_during_a_wipe_needs_another_wipe_later() {
     assert!(index.needs_wipe(&off));
 }
 
-/// A boot test stores such memory. CranOS must read it like its own.
 #[test]
 fn the_memory_of_the_boot_test_has_the_right_format() {
     let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
     let file = std::env::temp_dir().join(format!("cranos-saved-memory-{}", std::process::id()));
     let run = "import pathlib, saved_memory, sys; saved_memory.write_store(pathlib.Path(sys.argv[1]), {'base:one': 2, 'two': 6}, 2)";
-    let status = std::process::Command::new("python3").args(["-B", "-c", run]).arg(&file).env("PYTHONPATH", scripts).status();
+    let status = std::process::Command::new("python3")
+        .args(["-B", "-c", run])
+        .arg(&file)
+        .env("PYTHONPATH", scripts)
+        .status();
     assert!(status.unwrap().success());
     let data = std::fs::read(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     let index = newest_store_index(&[0, 4096].map(|at| data[at..at + 4096].try_into().unwrap()));
-    assert_eq!(index.slots.iter().map(|slot| slot.app_key.as_str()).collect::<Vec<_>>(), ["base:one", "two"]);
+    assert_eq!(
+        index
+            .slots
+            .iter()
+            .map(|slot| slot.app_key.as_str())
+            .collect::<Vec<_>>(),
+        ["base:one", "two"]
+    );
     for slot in &index.slots {
         let data = &data[slot.offset as usize..][..slot.byte_len as usize];
         let header = decode_disk_header(data).unwrap();
         let platform = header.manifest.platform.as_ref().unwrap();
         assert!(platform.app_key == slot.app_key && platform.image.has_identity());
-        assert_eq!((header.manifest.mem_mib, header.chunk_offsets.len() as u32), (slot.mem_mib, slot.chunk_count));
+        assert_eq!(
+            (header.manifest.mem_mib, header.chunk_offsets.len() as u32),
+            (slot.mem_mib, slot.chunk_count)
+        );
         for (desc, at) in header.manifest.chunks.iter().zip(&header.chunk_offsets) {
-            assert!(verify_disk_chunk(desc, &data[*at as usize..][..desc.byte_len as usize]).is_ok());
+            assert!(
+                verify_disk_chunk(desc, &data[*at as usize..][..desc.byte_len as usize]).is_ok()
+            );
         }
     }
 }
@@ -814,9 +993,15 @@ fn the_programs_of_a_shared_guest_are_a_part_of_its_copy() {
     let group = SavedGroup {
         capabilities: 5,
         next_app_id: 8,
-        apps: vec![app(2, "writer", "Schreiber \u{e4}\u{f6}"), app(7, "calc", "")],
+        apps: vec![
+            app(2, "writer", "Schreiber \u{e4}\u{f6}"),
+            app(7, "calc", ""),
+        ],
     };
-    let image = SnapshotImage { size: 1 << 20, superblock_sha256: [7; 32] };
+    let image = SnapshotImage {
+        size: 1 << 20,
+        superblock_sha256: [7; 32],
+    };
     let manifest = |group: Option<SavedGroup>| SnapshotManifest {
         name: String::from("app:pkg_a/zygote"),
         mem_mib: 2048,
@@ -824,18 +1009,31 @@ fn the_programs_of_a_shared_guest_are_a_part_of_its_copy() {
         vcpus: vec![VcpuSnapshot::default()],
         device: DeviceSnapshot::default(),
         chunks: Vec::new(),
-        platform: Some(PlatformSnapshot { image, group, ..PlatformSnapshot::default() }),
+        platform: Some(PlatformSnapshot {
+            image,
+            group,
+            ..PlatformSnapshot::default()
+        }),
     };
     let bytes = encode_manifest(&manifest(Some(group.clone()))).unwrap();
     assert_eq!(bytes[8], 5);
-    assert_eq!(decode_manifest(&bytes).unwrap(), manifest(Some(group.clone())));
+    assert_eq!(
+        decode_manifest(&bytes).unwrap(),
+        manifest(Some(group.clone()))
+    );
     // An older CranOS still reads the copy of a program alone.
     let alone = encode_manifest(&manifest(None)).unwrap();
     assert_eq!(alone[8], 4);
     assert_eq!(decode_manifest(&alone).unwrap(), manifest(None));
 
-    let many = SavedGroup { apps: vec![app(1, "x", "x"); 17], ..group.clone() };
+    let many = SavedGroup {
+        apps: vec![app(1, "x", "x"); 17],
+        ..group.clone()
+    };
     assert!(encode_manifest(&manifest(Some(many))).is_err());
-    let long = SavedGroup { apps: vec![app(1, &"x".repeat(256), "x")], ..group };
+    let long = SavedGroup {
+        apps: vec![app(1, &"x".repeat(256), "x")],
+        ..group
+    };
     assert!(encode_manifest(&manifest(Some(long))).is_err());
 }

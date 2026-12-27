@@ -1,5 +1,3 @@
-//! A host controller and a stick in memory check the steps after an error. Each side has its own
-//! packet count, like the hardware.
 use cranos_runtime::usb_storage::{Broken, Endpoint, Host, Link, Order, PIECE, Trouble, Wire};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,7 +13,6 @@ fn now<T>(job: impl Future<Output = T>) -> T {
 
 const INPUT: Endpoint = Endpoint::new(0x81);
 const OUTPUT: Endpoint = Endpoint::new(0x02);
-/// The code of the controller for an order that does not fit to the state of the endpoint.
 const WRONG_STATE: u32 = 19;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,18 +22,14 @@ enum State {
     Stopped,
 }
 
-/// One endpoint at both sides of the cable.
 #[derive(Clone, Copy, Debug)]
 struct Ends {
     state: State,
-    /// The controller still holds a transfer that did not end.
     holds: bool,
-    /// The packet counts of the controller and of the stick.
     counts: [u8; 2],
     stick_halted: bool,
 }
 
-/// What happens to the next bulk transfer.
 #[derive(Clone, Copy, PartialEq)]
 enum Next {
     Stall(usize),
@@ -48,9 +41,7 @@ enum Next {
 struct Machine {
     ends: HashMap<u8, Ends>,
     next: Option<Next>,
-    /// The stick refuses control requests. `Silence`: it gives no answer.
     control: Option<Next>,
-    /// The cable is out after this number of orders.
     leaves: Option<usize>,
     orders: Vec<Order>,
     pauses: Vec<u64>,
@@ -61,9 +52,20 @@ struct Bus(RefCell<Machine>);
 
 impl Bus {
     fn new(next: Option<Next>) -> Self {
-        let fresh = Ends { state: State::Runs, holds: false, counts: [1, 1], stick_halted: false };
-        let ends = [1, INPUT.place, OUTPUT.place].map(|place| (place, fresh)).into();
-        Self(RefCell::new(Machine { ends, next, ..Machine::default() }))
+        let fresh = Ends {
+            state: State::Runs,
+            holds: false,
+            counts: [1, 1],
+            stick_halted: false,
+        };
+        let ends = [1, INPUT.place, OUTPUT.place]
+            .map(|place| (place, fresh))
+            .into();
+        Self(RefCell::new(Machine {
+            ends,
+            next,
+            ..Machine::default()
+        }))
     }
 
     fn link(&self) -> Link<&Self> {
@@ -74,13 +76,18 @@ impl Bus {
         self.0.borrow().orders.clone()
     }
 
-    /// Both sides agree, and no old transfer is left.
     fn assert_ready(&self) {
         for (place, ends) in &self.0.borrow().ends {
             assert!(!ends.holds, "the endpoint {place} holds an old transfer");
-            assert!(ends.state != State::Halted && !ends.stick_halted, "the endpoint {place} is halted");
+            assert!(
+                ends.state != State::Halted && !ends.stick_halted,
+                "the endpoint {place} is halted"
+            );
             // A control request starts its own count.
-            assert!(*place == 1 || ends.counts[0] == ends.counts[1], "the packet counts of the endpoint {place}");
+            assert!(
+                *place == 1 || ends.counts[0] == ends.counts[1],
+                "the packet counts of the endpoint {place}"
+            );
         }
     }
 }
@@ -90,14 +97,20 @@ impl Host for &Bus {
         assert!(limit > 0);
         let machine = &mut *self.0.borrow_mut();
         machine.orders.push(order);
-        if machine.leaves.is_some_and(|last| machine.orders.len() > last) {
+        if machine
+            .leaves
+            .is_some_and(|last| machine.orders.len() > last)
+        {
             return Err(Trouble::Gone);
         }
         match order {
             Order::Bulk { input, len } => {
                 let place = if input { INPUT.place } else { OUTPUT.place };
                 let ends = machine.ends.get_mut(&place).unwrap();
-                assert!(ends.state != State::Halted, "a transfer on a halted endpoint");
+                assert!(
+                    ends.state != State::Halted,
+                    "a transfer on a halted endpoint"
+                );
                 assert!(!ends.holds, "a transfer behind an old one");
                 ends.state = State::Runs;
                 match machine.next.take() {
@@ -127,7 +140,10 @@ impl Host for &Bus {
             }
             Order::Control(setup) => {
                 let ends = machine.ends.get_mut(&1).unwrap();
-                assert!(ends.state != State::Halted && !ends.holds, "a request on a halted endpoint");
+                assert!(
+                    ends.state != State::Halted && !ends.holds,
+                    "a request on a halted endpoint"
+                );
                 ends.state = State::Runs;
                 match machine.control {
                     None => {}
@@ -178,7 +194,10 @@ impl Host for &Bus {
             Order::Renew => {
                 for place in [INPUT.place, OUTPUT.place] {
                     let ends = machine.ends.get_mut(&place).unwrap();
-                    assert!(ends.state != State::Runs || !ends.holds, "the endpoint {place} still runs");
+                    assert!(
+                        ends.state != State::Runs || !ends.holds,
+                        "the endpoint {place} still runs"
+                    );
                     (ends.state, ends.holds, ends.counts[0]) = (State::Runs, false, 0);
                 }
                 Ok(0)
@@ -204,7 +223,10 @@ impl Host for &Bus {
 #[test]
 fn the_places_come_from_the_addresses() {
     assert_eq!((INPUT.place, OUTPUT.place), (3, 4));
-    assert_eq!((Endpoint::new(0x8F).place, Endpoint::new(0x0F).place), (31, 30));
+    assert_eq!(
+        (Endpoint::new(0x8F).place, Endpoint::new(0x0F).place),
+        (31, 30)
+    );
 }
 
 #[test]
@@ -231,7 +253,10 @@ fn a_stall_keeps_the_bytes_before_it() {
             assert_eq!(now(link.output(&[0; 512], 9)), Ok(100));
         }
         let steps = &bus.orders()[1..];
-        assert_eq!(steps[..2], [Order::Unhalt(end.place), Order::Rewind(end.place)]);
+        assert_eq!(
+            steps[..2],
+            [Order::Unhalt(end.place), Order::Rewind(end.place)]
+        );
         assert_eq!(steps.len(), 3, "{steps:?}");
         bus.assert_ready();
         assert_eq!(now(link.output(&[0; 31], 9)), Ok(31));
@@ -245,10 +270,17 @@ fn after_a_reset_both_sides_agree() {
         for input in [true, false] {
             let bus = Bus::new(Some(next));
             let mut link = bus.link();
-            let failed = if input { now(link.input(512, 9)).err() } else { now(link.output(&[0; 31], 9)).err() };
+            let failed = if input {
+                now(link.input(512, 9)).err()
+            } else {
+                now(link.output(&[0; 31], 9)).err()
+            };
             assert_eq!(failed, Some(Broken::Failed));
             assert_eq!(now(link.reset()), Ok(()));
-            assert!(bus.0.borrow().pauses.iter().sum::<u64>() >= 20_000_000, "the stick needs time");
+            assert!(
+                bus.0.borrow().pauses.iter().sum::<u64>() >= 20_000_000,
+                "the stick needs time"
+            );
             bus.assert_ready();
             assert_eq!(now(link.output(&[0; 31], 9)), Ok(31));
             assert_eq!(now(link.input(13, 9)).unwrap().len(), 13);

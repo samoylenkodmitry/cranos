@@ -9,8 +9,6 @@ pub(super) struct Trb {
 }
 
 impl Trb {
-    /// The controller publishes an event with the cycle bit in the last word.
-    /// An earlier read of the address can pair an old pointer with a new completion.
     #[inline]
     pub(super) fn read_event(cycle: bool, mut read: impl FnMut(usize) -> u32) -> Option<Self> {
         let control = read(3);

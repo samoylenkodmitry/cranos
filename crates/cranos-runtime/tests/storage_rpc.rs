@@ -1,9 +1,10 @@
-//! Exercise the kernel's single VFS2 slot through the production spinlock.
 extern crate alloc;
 
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::session_end::Disks;
-use cranos_runtime::storage_rpc::{EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage};
+use cranos_runtime::storage_rpc::{
+    EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
+};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, PartitionOwner, StorageLeaseTable};
 use cranos_runtime::vfs_bridge::{OP_READ, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
 use std::convert::Infallible;
@@ -32,7 +33,10 @@ fn message(byte: u8) -> VfsMessage {
 }
 
 fn receives(mailbox: &RpcMailbox, check: impl FnOnce(u16, &VfsMessage)) -> bool {
-    let received = mailbox.receive(|op, frame| Ok::<_, Infallible>(check(op, frame)));
+    let received = mailbox.receive(|op, frame| {
+        check(op, frame);
+        Ok::<_, Infallible>(())
+    });
     received.unwrap().is_some()
 }
 
@@ -145,18 +149,24 @@ fn failed_sends_do_not_block_the_next_request() {
     assert_eq!(mailbox.poll(1, false).unwrap().unwrap().payload, [133]);
 }
 
-/// The guest kernel removes a page of the buffer for a moment while it moves the page.
 #[test]
 fn a_page_fault_during_the_delivery_keeps_the_request() {
     const BUFFER: u64 = guest::RANGE;
     let ram = guest::Ram::new();
     for page in 0..2 {
-        ram.map(BUFFER + page * 4096, 0x10_0000 + page * 4096, guest::WRITABLE_PAGE);
+        ram.map(
+            BUFFER + page * 4096,
+            0x10_0000 + page * 4096,
+            guest::WRITABLE_PAGE,
+        );
     }
     let mailbox = RpcMailbox::new();
     mailbox.start(1);
     let payload: Vec<u8> = (0..5000).map(|i| i as u8).collect();
-    let request = VfsMessage { payload: payload.clone(), ..message(11) };
+    let request = VfsMessage {
+        payload: payload.clone(),
+        ..message(11)
+    };
     mailbox.submit(1, OP_WRITE, request).unwrap();
     let receive = || {
         mailbox.receive(|_, frame| unsafe {
@@ -165,7 +175,10 @@ fn a_page_fault_during_the_delivery_keeps_the_request() {
     };
 
     ram.map(BUFFER + 4096, 0x10_1000, 0);
-    let fault = PageFault { address: BUFFER + 4096, error_code: 0b110 };
+    let fault = PageFault {
+        address: BUFFER + 4096,
+        error_code: 0b110,
+    };
     assert_eq!(receive(), Err(CopyError::Page(fault)));
     assert!(mailbox.pending());
     assert!(mailbox.poll(1, false).is_none());
@@ -258,15 +271,24 @@ fn queued_eject_behind_slow_write_keeps_disk_mounted_on_timeout_before_receipt()
     let mut broker = StorageRpcBroker::new();
 
     // A slow write is in flight in the storage service.
-    let write = broker.enqueue(generation, OP_WRITE, message(1), 100).unwrap();
+    let write = broker
+        .enqueue(generation, OP_WRITE, message(1), 100)
+        .unwrap();
     assert!(broker.advance(1, &mailbox));
     assert!(receives(&mailbox, |op, _| assert_eq!(op, OP_WRITE)));
 
     // User clicks Eject All while the write runs; partitions become Unmounting and duplicate clicks fail fast.
-    let view = ServiceView { generation, ready: true, stopping: false, eject_received: false };
+    let view = ServiceView {
+        generation,
+        ready: true,
+        stopping: false,
+        eject_received: false,
+    };
     assert!(eject::may_eject(view, 0).is_ok());
     assert_eq!(leases.begin_unmount(generation), 1);
-    let eject_ticket = broker.enqueue(generation, OP_SYNC_UNMOUNT, message(0), 150).unwrap();
+    let eject_ticket = broker
+        .enqueue(generation, OP_SYNC_UNMOUNT, message(0), 150)
+        .unwrap();
     assert!(eject::may_eject(view, generation).is_err());
 
     // The slow write times out at t=100; broker puts OP_SYNC_UNMOUNT into RequestReady, blocked behind
@@ -321,26 +343,63 @@ fn queued_eject_after_slow_write_completes_cleanly_and_reports_flush_error() {
     assert!(mailbox.complete(Some((OP_SYNC_UNMOUNT, err_reply))));
     assert!(!broker.advance(60, &mailbox));
 
-    let view = ServiceView { generation: 1, ready: true, stopping: false, eject_received: true };
-    let mut last = LastEject { generation: 1, ticket: None, fault: None };
-    let done = eject::finish_eject(1, view, broker.take_completed(unmount).unwrap(), Some(&mut last));
-    assert_eq!(done.result.as_ref().map_err(String::as_str), Err("Not every change is saved on: vol0"));
+    let view = ServiceView {
+        generation: 1,
+        ready: true,
+        stopping: false,
+        eject_received: true,
+    };
+    let mut last = LastEject {
+        generation: 1,
+        ticket: None,
+        fault: None,
+    };
+    let done = eject::finish_eject(
+        1,
+        view,
+        broker.take_completed(unmount).unwrap(),
+        Some(&mut last),
+    );
+    assert_eq!(
+        done.result.as_ref().map_err(String::as_str),
+        Err("Not every change is saved on: vol0")
+    );
     assert!(!done.cancel_unmount);
     assert!(done.stop_service);
-    assert_eq!(last.fault.as_deref(), Some("Not every change is saved on: vol0"));
+    assert_eq!(
+        last.fault.as_deref(),
+        Some("Not every change is saved on: vol0")
+    );
 }
 
 #[test]
 fn restart_waits_for_pending_manual_eject_and_keeps_failure_even_after_crash() {
-    let running = ServiceView { generation: 1, ready: true, stopping: false, eject_received: false };
-    let mut last = LastEject { generation: 1, ticket: None, fault: None };
+    let running = ServiceView {
+        generation: 1,
+        ready: true,
+        stopping: false,
+        eject_received: false,
+    };
+    let mut last = LastEject {
+        generation: 1,
+        ticket: None,
+        fault: None,
+    };
 
     // While a manual eject is pending, LastEject pumps instead of submitting a second OP_SYNC_UNMOUNT.
-    assert_eq!(eject::step_last_eject(&mut last, running, true, false), LastStep::Pump);
+    assert_eq!(
+        eject::step_last_eject(&mut last, running, true, false),
+        LastStep::Pump
+    );
 
     // If the storage guest crashes (`generation == 0`) before the manual eject is reaped,
     // LastEject still reports Saving instead of prematurely declaring Clean.
-    let stopped = ServiceView { generation: 0, ready: false, stopping: false, eject_received: false };
+    let stopped = ServiceView {
+        generation: 0,
+        ready: false,
+        stopping: false,
+        eject_received: false,
+    };
     assert_eq!(
         eject::step_last_eject(&mut last, stopped, true, false),
         LastStep::Status(Disks::Saving)
@@ -362,20 +421,44 @@ fn restart_waits_for_pending_manual_eject_and_keeps_failure_even_after_crash() {
 
     // Conversely, if a manual eject timed out before receipt (guest still running),
     // clearing it lets LastEject submit its own unbounded OP_SYNC_UNMOUNT immediately.
-    let mut retry_last = LastEject { generation: 2, ticket: None, fault: None };
-    let gen2 = ServiceView { generation: 2, ready: true, stopping: false, eject_received: false };
-    assert_eq!(eject::step_last_eject(&mut retry_last, gen2, false, false), LastStep::Submit(2));
+    let mut retry_last = LastEject {
+        generation: 2,
+        ticket: None,
+        fault: None,
+    };
+    let gen2 = ServiceView {
+        generation: 2,
+        ready: true,
+        stopping: false,
+        eject_received: false,
+    };
+    assert_eq!(
+        eject::step_last_eject(&mut retry_last, gen2, false, false),
+        LastStep::Submit(2)
+    );
     retry_last.ticket = Some(RpcTicket(77));
     assert_eq!(
         eject::step_last_eject(&mut retry_last, gen2, false, false),
-        LastStep::Poll { generation: 2, ticket: RpcTicket(77) }
+        LastStep::Poll {
+            generation: 2,
+            ticket: RpcTicket(77)
+        }
     );
 }
 
 #[test]
 fn delayed_completion_for_old_generation_leaves_new_service_untouched() {
-    let gen2_ready = ServiceView { generation: 2, ready: true, stopping: false, eject_received: false };
-    let mut last_for_gen2 = LastEject { generation: 2, ticket: None, fault: None };
+    let gen2_ready = ServiceView {
+        generation: 2,
+        ready: true,
+        stopping: false,
+        eject_received: false,
+    };
+    let mut last_for_gen2 = LastEject {
+        generation: 2,
+        ticket: None,
+        fault: None,
+    };
 
     // A stale manual eject from generation 1 finishes after generation 2 has started.
     let stale_err = eject::finish_eject(1, gen2_ready, Err(STATUS_EIO), Some(&mut last_for_gen2));
@@ -391,10 +474,24 @@ fn delayed_completion_for_old_generation_leaves_new_service_untouched() {
     assert!(!stale_ok.cancel_unmount);
 
     // And a slow eject after receipt on generation 2 keeps generation 2 unmounting without stopping it.
-    let gen2_received = ServiceView { generation: 2, ready: true, stopping: false, eject_received: true };
-    assert_eq!(eject::may_eject(gen2_received, 0).as_ref().map_err(String::as_str), Err(EJECT_STILL_SAVES));
-    let still_saving = eject::finish_eject(2, gen2_received, Err(STATUS_EIO), Some(&mut last_for_gen2));
-    assert_eq!(still_saving.result.as_ref().map_err(String::as_str), Err(EJECT_STILL_SAVES));
+    let gen2_received = ServiceView {
+        generation: 2,
+        ready: true,
+        stopping: false,
+        eject_received: true,
+    };
+    assert_eq!(
+        eject::may_eject(gen2_received, 0)
+            .as_ref()
+            .map_err(String::as_str),
+        Err(EJECT_STILL_SAVES)
+    );
+    let still_saving =
+        eject::finish_eject(2, gen2_received, Err(STATUS_EIO), Some(&mut last_for_gen2));
+    assert_eq!(
+        still_saving.result.as_ref().map_err(String::as_str),
+        Err(EJECT_STILL_SAVES)
+    );
     assert!(!still_saving.cancel_unmount);
     assert!(!still_saving.stop_service);
     assert!(last_for_gen2.fault.is_none());
@@ -404,10 +501,19 @@ fn delayed_completion_for_old_generation_leaves_new_service_untouched() {
 fn begin_last_eject_after_guest_exit_before_manual_reap_preserves_failure() {
     // Manual eject is pending for generation 1, then the guest exits (`live_generation == 0`)
     // before `begin_last_eject()` runs later in the same tick.
-    let stopped = ServiceView { generation: 0, ready: false, stopping: false, eject_received: false };
+    let stopped = ServiceView {
+        generation: 0,
+        ready: false,
+        stopping: false,
+        eject_received: false,
+    };
     let tracked = eject::last_eject_generation(stopped.generation, 1);
     assert_eq!(tracked, 1);
-    let mut last = LastEject { generation: tracked, ticket: None, fault: None };
+    let mut last = LastEject {
+        generation: tracked,
+        ticket: None,
+        fault: None,
+    };
 
     assert_eq!(
         eject::step_last_eject(&mut last, stopped, true, false),

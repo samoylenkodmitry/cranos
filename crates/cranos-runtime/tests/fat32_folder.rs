@@ -1,5 +1,3 @@
-//! Runs the FAT32 writer of the kernel on a disk in memory. Folders grow, lose power and come from
-//! older versions of CranOS. `fsck.fat` checks the result when the machine has it.
 extern crate alloc;
 
 #[path = "../../cranos-kernel/src/fat32.rs"]
@@ -27,7 +25,6 @@ struct Disk {
     sectors: BTreeMap<usize, [u8; SECTOR]>,
     cluster: usize,
     writes: usize,
-    /// The power fails at this write. The seed selects its sectors that reach the disk.
     cut: Option<(usize, u64)>,
 }
 
@@ -35,7 +32,11 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 static TEST: Mutex<()> = Mutex::new(());
 
 fn disk<T>(f: impl FnOnce(&mut Disk) -> T) -> T {
-    f(DISK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap())
+    f(DISK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .unwrap())
 }
 
 impl Disk {
@@ -66,10 +67,8 @@ mod cpu {
     }
 }
 
-/// The number of the NVMe disks. A second one is a mirror of the first.
 static DISKS: AtomicUsize = AtomicUsize::new(1);
 
-/// The part of the driver that the writer uses. Each write is on the disk when it returns.
 mod nvme {
     use super::{DISKS, Relaxed, SECTOR, disk};
     use std::pin::Pin;
@@ -88,7 +87,9 @@ mod nvme {
                 Some((cut, mut state)) if d.writes >= cut => {
                     if d.writes == cut && state != 0 {
                         for (i, part) in data.chunks(SECTOR).enumerate() {
-                            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                            state = state
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
                             if state >> 63 == 1 {
                                 d.write(offset + i * SECTOR, part);
                             }
@@ -122,15 +123,16 @@ mod nvme {
     }
 
     pub fn gpt_partitions(first: usize) -> Vec<GptPartition> {
-        (first..DISKS.load(Relaxed)).map(|disk_idx| GptPartition {
-            guid: [1 + disk_idx as u8; 16],
-            disk_idx,
-            part_num: 1,
-            kind: "EFI System",
-            start_lba: 0,
-            sector_size: SECTOR,
-        })
-        .collect()
+        (first..DISKS.load(Relaxed))
+            .map(|disk_idx| GptPartition {
+                guid: [1 + disk_idx as u8; 16],
+                disk_idx,
+                part_num: 1,
+                kind: "EFI System",
+                start_lba: 0,
+                sector_size: SECTOR,
+            })
+            .collect()
     }
 
     pub struct OpenDisk;
@@ -165,7 +167,12 @@ mod nvme {
 
     pub mod background {
         pub fn poll() {}
-        pub async fn transfer(_: &super::OpenDisk, offset: usize, data: &mut [u8], _write: bool) -> super::Result<()> {
+        pub async fn transfer(
+            _: &super::OpenDisk,
+            offset: usize,
+            data: &mut [u8],
+            _write: bool,
+        ) -> super::Result<()> {
             super::read_bytes(0, offset as u64, data)
         }
     }
@@ -181,7 +188,11 @@ fn a_late_disk_comes_after_the_volumes_from_before() {
     let _guard = format(1);
     DISKS.store(2, Relaxed);
     fat32::init(1);
-    let (count, first, late) = (fat32::esp_count(), fat32::mounted_esp([1; 16]), fat32::mounted_esp([2; 16]));
+    let (count, first, late) = (
+        fat32::esp_count(),
+        fat32::mounted_esp([1; 16]),
+        fat32::mounted_esp([2; 16]),
+    );
     // A new look at a disk replaces its volumes.
     fat32::init(1);
     let again = fat32::esp_count();
@@ -190,7 +201,6 @@ fn a_late_disk_comes_after_the_volumes_from_before() {
     mount();
 }
 
-/// A new filesystem with the folder `EFI`.
 fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
     let mut boot = [0u8; SECTOR];
@@ -202,7 +212,8 @@ fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     boot[21] = 0xF8;
     boot[24] = 32;
     boot[26] = 64;
-    boot[32..36].copy_from_slice(&((DATA / SECTOR + CLUSTERS * cluster_sectors) as u32).to_le_bytes());
+    boot[32..36]
+        .copy_from_slice(&((DATA / SECTOR + CLUSTERS * cluster_sectors) as u32).to_le_bytes());
     boot[36..40].copy_from_slice(&(FAT_SECTORS as u32).to_le_bytes());
     boot[44..48].copy_from_slice(&2u32.to_le_bytes());
     boot[48..50].copy_from_slice(&1u16.to_le_bytes());
@@ -212,12 +223,18 @@ fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     boot[71..82].copy_from_slice(b"NO NAME    ");
     boot[82..90].copy_from_slice(b"FAT32   ");
     boot[510..].copy_from_slice(&[0x55, 0xAA]);
-    let mut new = Disk { cluster: cluster_sectors * SECTOR, ..Disk::default() };
+    let mut new = Disk {
+        cluster: cluster_sectors * SECTOR,
+        ..Disk::default()
+    };
     new.write(0, &boot);
     new.write(6 * SECTOR, &boot);
     for copy in 0..2 {
         let table = [0x0FFF_FFF8u32, 0x0FFF_FFFF, 0x0FFF_FFFF].map(u32::to_le_bytes);
-        new.write((RESERVED + copy * FAT_SECTORS) * SECTOR, table.as_flattened());
+        new.write(
+            (RESERVED + copy * FAT_SECTORS) * SECTOR,
+            table.as_flattened(),
+        );
     }
     // A used disk has old bytes in its free clusters.
     new.write(DATA + new.cluster, &[b'x'; 400 * SECTOR]);
@@ -237,7 +254,6 @@ fn number(data: &[u8]) -> usize {
     data.iter().rev().fold(0, |n, byte| n << 8 | *byte as usize)
 }
 
-/// The place of a cluster on the disk.
 fn place(cluster: usize) -> usize {
     DATA + (cluster - 2) * disk(|d| d.cluster)
 }
@@ -250,10 +266,12 @@ fn next(cluster: usize) -> usize {
     number(&bytes(RESERVED * SECTOR + cluster * 4, 4))
 }
 
-/// The clusters of a folder in the root folder.
 fn clusters(folder: &str) -> Vec<usize> {
     let root = bytes(place(2), disk(|d| d.cluster));
-    let entry = root.chunks(32).find(|entry| entry.starts_with(format!("{folder:11}").as_bytes())).unwrap();
+    let entry = root
+        .chunks(32)
+        .find(|entry| entry.starts_with(format!("{folder:11}").as_bytes()))
+        .unwrap();
     let mut clusters = vec![first_cluster(entry)];
     while next(clusters[clusters.len() - 1]) < EOC {
         clusters.push(next(clusters[clusters.len() - 1]));
@@ -262,7 +280,10 @@ fn clusters(folder: &str) -> Vec<usize> {
 }
 
 fn folder_bytes(folder: &str) -> Vec<u8> {
-    clusters(folder).iter().flat_map(|cluster| bytes(place(*cluster), disk(|d| d.cluster))).collect()
+    clusters(folder)
+        .iter()
+        .flat_map(|cluster| bytes(place(*cluster), disk(|d| d.cluster)))
+        .collect()
 }
 
 fn write_folder(folder: &str, data: &[u8]) {
@@ -273,16 +294,25 @@ fn write_folder(folder: &str, data: &[u8]) {
     }
 }
 
-/// Each file has a whole chain of its own, and each name in a folder is there once. Returns the
-/// number of clusters that belong to no file.
 fn check_filesystem() -> usize {
-    let table = |copy: usize| bytes((RESERVED + copy * FAT_SECTORS) * SECTOR, FAT_SECTORS * SECTOR);
-    assert!(table(0) == table(1), "the copies of the table are different");
+    let table = |copy: usize| {
+        bytes(
+            (RESERVED + copy * FAT_SECTORS) * SECTOR,
+            FAT_SECTORS * SECTOR,
+        )
+    };
+    assert!(
+        table(0) == table(1),
+        "the copies of the table are different"
+    );
     let mut used = BTreeSet::new();
     let mut chain = |mut cluster: usize, name: &str| {
         let mut clusters = Vec::new();
         while cluster != 0 && cluster < EOC {
-            assert!((2..CLUSTERS + 2).contains(&cluster), "{name} uses cluster {cluster}");
+            assert!(
+                (2..CLUSTERS + 2).contains(&cluster),
+                "{name} uses cluster {cluster}"
+            );
             assert!(used.insert(cluster), "{name} shares cluster {cluster}");
             clusters.push(cluster);
             cluster = next(cluster);
@@ -293,8 +323,10 @@ fn check_filesystem() -> usize {
     let cluster_len = disk(|d| d.cluster);
     let mut folders = vec![(String::from("/"), 2)];
     while let Some((folder, first)) = folders.pop() {
-        let data: Vec<_> =
-            chain(first, &folder).iter().flat_map(|cluster| bytes(place(*cluster), cluster_len)).collect();
+        let data: Vec<_> = chain(first, &folder)
+            .iter()
+            .flat_map(|cluster| bytes(place(*cluster), cluster_len))
+            .collect();
         let mut shorts = BTreeSet::new();
         for entry in data.chunks(32).take_while(|entry| entry[0] != 0) {
             if entry[0] == 0xE5 || entry[0] == b'.' || entry[11] == 0x0F {
@@ -302,32 +334,51 @@ fn check_filesystem() -> usize {
             }
             let name = format!("{folder}{}/", String::from_utf8_lossy(&entry[..11]));
             assert!(shorts.insert(entry[..11].to_vec()), "{name} is there twice");
-            assert!(matches!(entry[11], 0x10 | 0x20), "{name} has the type {:#x}", entry[11]);
+            assert!(
+                matches!(entry[11], 0x10 | 0x20),
+                "{name} has the type {:#x}",
+                entry[11]
+            );
             if entry[11] == 0x10 {
                 folders.push((name, first_cluster(entry)));
             } else {
                 let size = number(&entry[28..]);
-                assert_eq!(chain(first_cluster(entry), &name).len(), size.div_ceil(cluster_len), "{name}");
+                assert_eq!(
+                    chain(first_cluster(entry), &name).len(),
+                    size.div_ceil(cluster_len),
+                    "{name}"
+                );
             }
         }
     }
-    let in_use = table(0)[8..(CLUSTERS + 2) * 4].chunks(4).filter(|entry| number(entry) != 0).count();
+    let in_use = table(0)[8..(CLUSTERS + 2) * 4]
+        .chunks(4)
+        .filter(|entry| number(entry) != 0)
+        .count();
     in_use - used.len()
 }
 
-/// The filesystem is right, and no cluster is lost. A program of another project agrees.
 fn check_all() {
     assert_eq!(check_filesystem(), 0, "clusters without a file");
-    let Some(fsck) = ["/usr/sbin/fsck.fat", "/usr/bin/fsck.fat"].into_iter().find(|path| std::path::Path::new(path).exists())
+    let Some(fsck) = ["/usr/sbin/fsck.fat", "/usr/bin/fsck.fat"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
     else {
         assert!(std::env::var_os("CI").is_none(), "the CI needs dosfstools");
         return;
     };
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fat32_folder.img");
     save_image(&path);
-    let output = std::process::Command::new(fsck).arg("-n").arg(&path).output().unwrap();
+    let output = std::process::Command::new(fsck)
+        .arg("-n")
+        .arg(&path)
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success() && text.lines().count() == 2, "{text}");
+    assert!(
+        output.status.success() && text.lines().count() == 2,
+        "{text}"
+    );
 }
 
 fn save_image(path: &std::path::Path) {
@@ -366,10 +417,11 @@ fn save(path: &str, data: &[u8]) -> Result<(), &'static str> {
 }
 
 fn contents(i: usize, len: usize) -> Vec<u8> {
-    (0..len).map(|at| b'a' + ((at / 7 + i) % 26) as u8).collect()
+    (0..len)
+        .map(|at| b'a' + ((at / 7 + i) % 26) as u8)
+        .collect()
 }
 
-/// Each of these names needs five entries.
 fn path(i: usize) -> String {
     format!("/esp/EFI/a name with more than two parts, number {i:03}.txt")
 }
@@ -382,15 +434,25 @@ fn fill(count: usize) {
 
 fn check_files(numbers: impl IntoIterator<Item = usize>) {
     for i in numbers {
-        assert_eq!(read(&path(i)).as_ref(), Some(&contents(i, 700)), "{}", path(i));
+        assert_eq!(
+            read(&path(i)).as_ref(),
+            Some(&contents(i, 700)),
+            "{}",
+            path(i)
+        );
     }
 }
 
-/// Cuts the power at each write of `change`.
 fn cut_everywhere(change: impl Fn() -> Result<(), &'static str>, check: impl Fn(bool)) {
     let start = disk(|d| d.clone());
     let restore = |cut| {
-        disk(|d| *d = Disk { cut, writes: 0, ..start.clone() });
+        disk(|d| {
+            *d = Disk {
+                cut,
+                writes: 0,
+                ..start.clone()
+            }
+        });
         mount();
     };
     restore(None);
@@ -411,9 +473,6 @@ fn cut_everywhere(change: impl Fn() -> Result<(), &'static str>, check: impl Fn(
     change().unwrap();
 }
 
-/// Makes a folder as older versions of CranOS left it. The end mark stays in the first cluster when
-/// the folder grows. Then each save of a new long name adds an entry that nobody can read. Only the
-/// last save of a name has the contents that `check_files` expects.
 fn old_folder(cluster_sectors: usize, saves: &[usize]) -> (MutexGuard<'static, ()>, usize) {
     let guard = format(cluster_sectors);
     let slots = cluster_sectors * SECTOR / 32;
@@ -421,7 +480,10 @@ fn old_folder(cluster_sectors: usize, saves: &[usize]) -> (MutexGuard<'static, (
     fill(visible);
     let version = |i: usize| {
         let old = saves[i + 1..].contains(&saves[i]);
-        contents(saves[i] + if old { i + 1 } else { 0 }, if old { 3000 } else { 700 })
+        contents(
+            saves[i] + if old { i + 1 } else { 0 },
+            if old { 3000 } else { 700 },
+        )
     };
     // The first name after the growth.
     save(&path(saves[0]), &version(0)).unwrap();
@@ -519,7 +581,11 @@ fn a_part_of_a_name_after_a_power_loss_does_not_change_the_next_name() {
 fn a_save_shows_the_hidden_files_of_an_older_version() {
     for cluster_sectors in [1, 8] {
         // The person saved 90 several times. Each time an error came.
-        let saves: &[usize] = if cluster_sectors == 1 { &[90, 90, 91] } else { &[90, 90, 91, 90] };
+        let saves: &[usize] = if cluster_sectors == 1 {
+            &[90, 90, 91]
+        } else {
+            &[90, 90, 91, 90]
+        };
         let (guard, visible) = old_folder(cluster_sectors, saves);
         assert_eq!(read(&path(90)), None);
         save(&path(92), &contents(92, 700)).unwrap();
@@ -559,14 +625,23 @@ fn a_power_loss_while_hidden_files_come_back_keeps_all_files() {
 
 #[test]
 fn unknown_bytes_after_the_end_of_a_folder_stay() {
-    let cases: [(&str, fn(&mut [u8])); 7] = [
+    type DirMutation = (&'static str, fn(&mut [u8]));
+    let cases: [DirMutation; 7] = [
         ("old bytes of a file", |data| data.fill(b'x')),
         ("nothing", |data| data.fill(0)),
-        ("only deleted entries", |data| data.chunks_mut(32).for_each(|entry| entry[0] = 0xE5)),
-        ("a file with a free cluster", |data| data[4 * 32 + 26] = 0xF0),
-        ("a file with the cluster of another file", |data| data[4 * 32 + 26] = 4),
+        ("only deleted entries", |data| {
+            data.chunks_mut(32).for_each(|entry| entry[0] = 0xE5)
+        }),
+        ("a file with a free cluster", |data| {
+            data[4 * 32 + 26] = 0xF0
+        }),
+        ("a file with the cluster of another file", |data| {
+            data[4 * 32 + 26] = 4
+        }),
         ("a file with a wrong size", |data| data[4 * 32 + 30] = 1),
-        ("good entries, then old bytes", |data| data[32 * 5..].fill(b'x')),
+        ("good entries, then old bytes", |data| {
+            data[32 * 5..].fill(b'x')
+        }),
     ];
     for cluster_sectors in [1, 8] {
         for (name, change) in cases {
@@ -577,12 +652,22 @@ fn unknown_bytes_after_the_end_of_a_folder_stay() {
             mount();
             let table = bytes(RESERVED * SECTOR, 2 * FAT_SECTORS * SECTOR);
             let error = save(&path(91), &contents(91, 700)).unwrap_err();
-            assert_eq!(error, "the folder on the EFI partition has unknown bytes after its end", "{name}");
+            assert_eq!(
+                error, "the folder on the EFI partition has unknown bytes after its end",
+                "{name}"
+            );
             assert!(folder_bytes("EFI") == data, "{name}");
-            assert!(bytes(RESERVED * SECTOR, 2 * FAT_SECTORS * SECTOR) == table, "{name}");
+            assert!(
+                bytes(RESERVED * SECTOR, 2 * FAT_SECTORS * SECTOR) == table,
+                "{name}"
+            );
             check_files(0..visible);
             // The first cluster has 4 or 1 free entries. The end mark needs one of them.
-            assert_eq!(save("/esp/EFI/SHORT.TXT", b"short").is_ok(), cluster_sectors == 1, "{name}");
+            assert_eq!(
+                save("/esp/EFI/SHORT.TXT", b"short").is_ok(),
+                cluster_sectors == 1,
+                "{name}"
+            );
             check_files(0..visible);
         }
     }
@@ -625,12 +710,24 @@ fn hidden_folders_and_empty_files_come_back() {
     let mut data = folder_bytes("EFI");
     let mut at = (128 + 10) * 32;
     for i in 0..3 {
-        for path in [empty(i), empty(3), String::from("/esp/EFI/one folder with a long name")] {
+        for path in [
+            empty(i),
+            empty(3),
+            String::from("/esp/EFI/one folder with a long name"),
+        ] {
             fat32::ensure_dir("/esp/OLD").unwrap();
             let path = path.replace("EFI", "OLD");
-            if path.ends_with("txt") { save(&path, b"").unwrap() } else { fat32::ensure_dir(&path).unwrap() }
+            if path.ends_with("txt") {
+                save(&path, b"").unwrap()
+            } else {
+                fat32::ensure_dir(&path).unwrap()
+            }
             let mut other = folder_bytes("OLD");
-            let len = other[64..].chunks(32).position(|entry| entry[0] == 0).unwrap() * 32;
+            let len = other[64..]
+                .chunks(32)
+                .position(|entry| entry[0] == 0)
+                .unwrap()
+                * 32;
             data[at..at + len].copy_from_slice(&other[64..64 + len]);
             at += len;
             other[64..].fill(0);
@@ -644,7 +741,10 @@ fn hidden_folders_and_empty_files_come_back() {
         assert_eq!(read(&empty(i)), Some(Vec::new()));
     }
     save("/esp/EFI/one folder with a long name/file.txt", b"new").unwrap();
-    assert_eq!(fat32::list_dir("/esp/EFI").unwrap().len(), visible + 2 + 4 + 2);
+    assert_eq!(
+        fat32::list_dir("/esp/EFI").unwrap().len(),
+        visible + 2 + 4 + 2
+    );
     check_filesystem();
 }
 
@@ -654,13 +754,20 @@ fn a_save_changes_only_its_own_folder() {
     // One of the visible files becomes a folder. The save goes through the old folder.
     fat32::ensure_dir("/esp/OLD/SUB").unwrap();
     let mut data = folder_bytes("EFI");
-    data[64..5 * 32].chunks_mut(32).for_each(|entry| entry[0] = 0xE5);
+    data[64..5 * 32]
+        .chunks_mut(32)
+        .for_each(|entry| entry[0] = 0xE5);
     data[6 * 32..7 * 32].copy_from_slice(&folder_bytes("OLD")[64..96]);
     data[5 * 32] = 0xE5;
     write_folder("EFI", &data);
     let folder = folder_bytes("EFI");
     fat32::ensure_dir("/esp/EFI/SUB").unwrap();
-    let number = fat32::save_new("/esp/EFI/SUB/a new file with a long name.txt", b"new".to_vec().into(), 0).unwrap();
+    let number = fat32::save_new(
+        "/esp/EFI/SUB/a new file with a long name.txt",
+        b"new".to_vec().into(),
+        0,
+    )
+    .unwrap();
     assert!(fat32::finish(u64::MAX / 2));
     assert_eq!(fat32::result(number), Some(Ok(())));
     fat32::ensure_dir("/esp/OTHER").unwrap();

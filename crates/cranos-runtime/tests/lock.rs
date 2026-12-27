@@ -1,12 +1,14 @@
 use cranos_runtime::lock::{
-    Derive, Disk, FREE_ATTEMPTS, File, Key, Press, Protection, Screen, Task, decode_attempts, encode,
-    encode_attempts, protection, remote_allowed, rounds_for, wait_ns,
+    Derive, Disk, FREE_ATTEMPTS, File, Key, Press, Protection, Screen, Task, decode_attempts,
+    encode, encode_attempts, protection, remote_allowed, rounds_for, wait_ns,
 };
 
 const SECOND: u64 = 1_000_000_000;
 
 fn hash(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
-    Derive::new(password.as_bytes(), salt, rounds).step(u32::MAX).unwrap()
+    Derive::new(password.as_bytes(), salt, rounds)
+        .step(u32::MAX)
+        .unwrap()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -20,8 +22,14 @@ fn key(password: &str) -> Key {
 #[test]
 fn has_the_known_results() {
     // From RFC 7914, section 11, and from the published list for SHA-256 and the inputs of RFC 6070.
-    assert_eq!(hex(&hash("passwd", b"salt", 1)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
-    assert_eq!(hex(&hash("password", b"salt", 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    assert_eq!(
+        hex(&hash("passwd", b"salt", 1)),
+        "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+    );
+    assert_eq!(
+        hex(&hash("password", b"salt", 4096)),
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    );
 }
 
 #[test]
@@ -44,7 +52,9 @@ fn the_file_keeps_the_password_without_showing_it() {
     let key = key("correct horse");
     let file = encode(Some(&key));
     assert!(!file.windows(5).any(|part| part == b"horse"));
-    let Protection::Password(read) = protection(File::Content(&file), File::Missing) else { panic!("no password") };
+    let Protection::Password(read) = protection(File::Content(&file), File::Missing) else {
+        panic!("no password")
+    };
     assert_eq!(read, key);
     assert!(read.accepts(&read.derive("correct horse").step(100).unwrap()));
     assert!(!read.accepts(&read.derive("correct horsE").step(100).unwrap()));
@@ -60,17 +70,29 @@ fn a_damaged_file_uses_its_copy_and_never_opens() {
     assert_eq!(protection(Missing, Missing), Protection::Open);
     // The person removed the password. An old copy does not bring it back.
     assert_eq!(protection(Missing, Content(&good)), Protection::Open);
-    assert_eq!(protection(Content(&encode(None)), Content(&good)), Protection::Open);
-    assert_eq!(protection(Content(&encode(None)[..11]), Content(&good)), locked);
+    assert_eq!(
+        protection(Content(&encode(None)), Content(&good)),
+        Protection::Open
+    );
+    assert_eq!(
+        protection(Content(&encode(None)[..11]), Content(&good)),
+        locked
+    );
     assert_eq!(protection(Content(&good), Missing), locked);
     assert_eq!(protection(Content(&bad), Content(&good)), locked);
     assert_eq!(protection(Unreadable, Content(&good)), locked);
-    assert_eq!(protection(Content(&bad), Content(&bad)), Protection::Damaged);
+    assert_eq!(
+        protection(Content(&bad), Content(&bad)),
+        Protection::Damaged
+    );
     assert_eq!(protection(Content(&bad), Missing), Protection::Damaged);
     assert_eq!(protection(Unreadable, Missing), Protection::Damaged);
     assert_eq!(protection(Content(&[]), Missing), Protection::Damaged);
     for end in 0..good.len() {
-        assert_eq!(protection(Content(&good[..end]), Missing), Protection::Damaged);
+        assert_eq!(
+            protection(Content(&good[..end]), Missing),
+            Protection::Damaged
+        );
     }
     // A cost of hours would lock the person out.
     let mut slow = good[..8].to_vec();
@@ -83,7 +105,9 @@ fn a_damaged_file_uses_its_copy_and_never_opens() {
 #[test]
 fn waits_longer_after_each_wrong_attempt() {
     assert_eq!(wait_ns(FREE_ATTEMPTS - 1), 0);
-    let waits: Vec<u64> = (FREE_ATTEMPTS..FREE_ATTEMPTS + 7).map(|count| wait_ns(count) / SECOND).collect();
+    let waits: Vec<u64> = (FREE_ATTEMPTS..FREE_ATTEMPTS + 7)
+        .map(|count| wait_ns(count) / SECOND)
+        .collect();
     assert_eq!(waits, [30, 60, 120, 240, 480, 900, 900]);
     assert_eq!(wait_ns(u32::MAX) / SECOND, 900);
 }
@@ -93,7 +117,6 @@ struct Files {
     attempts: u32,
     key: Option<Option<Key>>,
     full: bool,
-    /// The disk takes no number of an attempt.
     counts_nothing: bool,
 }
 
@@ -116,11 +139,11 @@ impl Disk for Files {
 }
 
 fn type_in(screen: &mut Screen, text: &str, now: u64, disk: &mut Files) {
-    text.chars().for_each(|letter| screen.press(Press::Char(letter), now, disk));
+    text.chars()
+        .for_each(|letter| screen.press(Press::Char(letter), now, disk));
     screen.press(Press::Enter, now, disk);
 }
 
-/// Types a password and waits for the result of its check.
 fn enter(screen: &mut Screen, text: &str, now: u64, disk: &mut Files) {
     type_in(screen, text, now, disk);
     while screen.is_busy() {
@@ -138,14 +161,23 @@ fn only_the_password_opens_the_desktop() {
     assert!(screen.is_locked() && screen.is_shown());
     enter(&mut screen, "sesame", 0, &mut disk);
     assert!(screen.is_locked());
-    assert_eq!((screen.view(0).message.as_str(), screen.view(0).letters, disk.attempts), ("Wrong password.", 0, 1));
+    assert_eq!(
+        (
+            screen.view(0).message.as_str(),
+            screen.view(0).letters,
+            disk.attempts
+        ),
+        ("Wrong password.", 0, 1)
+    );
     // No key leaves the screen without the password.
     screen.press(Press::Escape, 0, &mut disk);
     screen.press(Press::Enter, 0, &mut disk);
     screen.cancel();
     screen.open(Task::Remove, [0; 16], 1);
     assert!(screen.is_locked() && !screen.view(0).cancel);
-    "opem".chars().for_each(|letter| screen.press(Press::Char(letter), 0, &mut disk));
+    "opem"
+        .chars()
+        .for_each(|letter| screen.press(Press::Char(letter), 0, &mut disk));
     screen.press(Press::Backspace, 0, &mut disk);
     enter(&mut screen, "n sesame", 0, &mut disk);
     assert!(!screen.is_shown() && !screen.is_locked());
@@ -170,7 +202,10 @@ fn a_restart_gives_no_new_attempt() {
     assert_eq!(disk.attempts, FREE_ATTEMPTS);
     enter(&mut screen, "open sesame", 29 * SECOND, &mut disk);
     assert!(screen.is_locked() && disk.attempts == FREE_ATTEMPTS);
-    assert_eq!(screen.view(28 * SECOND).message, "Wrong password. Try again in 2 seconds.");
+    assert_eq!(
+        screen.view(28 * SECOND).message,
+        "Wrong password. Try again in 2 seconds."
+    );
     // The power goes. The clock starts at zero and the wait too.
     let mut screen = locked(disk.attempts);
     enter(&mut screen, "open sesame", 29 * SECOND, &mut disk);
@@ -180,7 +215,6 @@ fn a_restart_gives_no_new_attempt() {
     assert!(!screen.is_shown() && disk.attempts == 0);
 }
 
-/// Goes on with the check at the time `now`. Returns true when the check has ended.
 fn ends(screen: &mut Screen, now: u64, disk: &mut Files) -> bool {
     while screen.has_work(now) {
         screen.work(3, now, disk);
@@ -192,11 +226,20 @@ const UNSAVED: &str = "CranOS cannot save the number of attempts. Each attempt t
 
 #[test]
 fn an_attempt_without_a_saved_number_waits_before_its_check() {
-    let (mut screen, mut disk) = (locked(0), Files { counts_nothing: true, ..Files::default() });
+    let (mut screen, mut disk) = (
+        locked(0),
+        Files {
+            counts_nothing: true,
+            ..Files::default()
+        },
+    );
     // The right password waits like a wrong one, so the time says nothing about it.
     for (at, password) in [(0, "guess"), (40 * SECOND, "open sesame")] {
         type_in(&mut screen, password, at, &mut disk);
-        assert_eq!((screen.view(at).message.as_str(), screen.view(at).busy), (UNSAVED, true));
+        assert_eq!(
+            (screen.view(at).message.as_str(), screen.view(at).busy),
+            (UNSAVED, true)
+        );
         assert!(!ends(&mut screen, at + 30 * SECOND - 1, &mut disk) && screen.is_locked());
         // More keys start no second check.
         type_in(&mut screen, "open sesame", at + SECOND, &mut disk);
@@ -214,7 +257,13 @@ fn an_attempt_without_a_saved_number_waits_before_its_check() {
 
 #[test]
 fn a_write_that_fails_after_30_seconds_adds_no_second_wait() {
-    let (mut screen, mut disk) = (locked(0), Files { counts_nothing: true, ..Files::default() });
+    let (mut screen, mut disk) = (
+        locked(0),
+        Files {
+            counts_nothing: true,
+            ..Files::default()
+        },
+    );
     type_in(&mut screen, "open sesame", 0, &mut disk);
     // The write returned its error at this time.
     assert!(ends(&mut screen, 30 * SECOND, &mut disk) && !screen.is_locked());
@@ -222,14 +271,23 @@ fn a_write_that_fails_after_30_seconds_adds_no_second_wait() {
 
 #[test]
 fn unsaved_attempts_count_in_memory_and_reach_a_disk_that_works_again() {
-    let (mut screen, mut disk) = (locked(0), Files { counts_nothing: true, ..Files::default() });
+    let (mut screen, mut disk) = (
+        locked(0),
+        Files {
+            counts_nothing: true,
+            ..Files::default()
+        },
+    );
     for turn in 0..u64::from(FREE_ATTEMPTS) {
         type_in(&mut screen, "guess", turn * 30 * SECOND, &mut disk);
         assert!(ends(&mut screen, (turn + 1) * 30 * SECOND, &mut disk) && screen.is_locked());
     }
     let now = u64::from(FREE_ATTEMPTS) * 30 * SECOND;
     // The usual wait after five wrong attempts comes on top.
-    assert_eq!(screen.view(now).message, "Wrong password. Try again in 30 seconds.");
+    assert_eq!(
+        screen.view(now).message,
+        "Wrong password. Try again in 30 seconds."
+    );
     disk.counts_nothing = false;
     enter(&mut screen, "guess", now + 30 * SECOND, &mut disk);
     assert_eq!(disk.attempts, FREE_ATTEMPTS + 1);
@@ -268,7 +326,10 @@ fn sets_a_password_after_two_equal_entries_and_one_check() {
     assert!(screen.is_shown() && !screen.is_locked());
     enter(&mut screen, "new", 0, &mut disk);
     enter(&mut screen, "mew", 0, &mut disk);
-    assert_eq!(screen.view(0).message, "The two passwords are different. Start again.");
+    assert_eq!(
+        screen.view(0).message,
+        "The two passwords are different. Start again."
+    );
     enter(&mut screen, "new", 0, &mut disk);
     enter(&mut screen, "new", 0, &mut disk);
     assert!(disk.key.is_none() && screen.is_shown());
@@ -278,7 +339,11 @@ fn sets_a_password_after_two_equal_entries_and_one_check() {
     assert!(!screen.is_shown() && screen.has_password());
     let saved = disk.key.take().unwrap();
     let file = encode(saved.as_ref());
-    let mut screen = Screen::at_start(protection(File::Content(&file), File::Missing), disk.attempts, 0);
+    let mut screen = Screen::at_start(
+        protection(File::Content(&file), File::Missing),
+        disk.attempts,
+        0,
+    );
     enter(&mut screen, "new", 0, &mut disk);
     assert!(!screen.is_shown());
 }
@@ -289,7 +354,10 @@ fn a_cancel_or_a_full_disk_changes_nothing() {
     enter(&mut screen, "open sesame", 0, &mut disk);
     screen.open(Task::Change, [9; 16], 10);
     enter(&mut screen, "wrong", 0, &mut disk);
-    assert_eq!((screen.view(0).title, disk.attempts), ("Enter the present password", 1));
+    assert_eq!(
+        (screen.view(0).title, disk.attempts),
+        ("Enter the present password", 1)
+    );
     enter(&mut screen, "open sesame", 0, &mut disk);
     enter(&mut screen, "new", 0, &mut disk);
     enter(&mut screen, "new", 0, &mut disk);
@@ -331,10 +399,15 @@ fn a_lock_during_a_change_forgets_the_change() {
 
 #[test]
 fn a_damaged_password_names_the_way_out() {
-    let (mut screen, mut disk) = (Screen::at_start(Protection::Damaged, 0, 0), Files::default());
+    let (mut screen, mut disk) = (
+        Screen::at_start(Protection::Damaged, 0, 0),
+        Files::default(),
+    );
     enter(&mut screen, "anything", 0, &mut disk);
     let view = screen.view(0);
-    assert!(screen.is_locked() && view.field.is_none() && view.message.contains("EFI/cranos/LOCK.KEY"));
+    assert!(
+        screen.is_locked() && view.field.is_none() && view.message.contains("EFI/cranos/LOCK.KEY")
+    );
 }
 
 #[test]
@@ -366,7 +439,12 @@ fn a_damaged_count_gives_no_advantage() {
 #[test]
 fn a_locked_computer_answers_only_callers_with_its_token() {
     assert!(remote_allowed("GET", "/health", false) && remote_allowed("GET", "/reboot", false));
-    for (method, path) in [("POST", "/reboot"), ("GET", "/screen.bmp"), ("POST", "/input"), ("GET", "/new")] {
+    for (method, path) in [
+        ("POST", "/reboot"),
+        ("GET", "/screen.bmp"),
+        ("POST", "/input"),
+        ("GET", "/new"),
+    ] {
         assert!(!remote_allowed(method, path, false), "{path}");
         assert!(remote_allowed(method, path, true));
     }

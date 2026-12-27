@@ -36,7 +36,11 @@ fn stream_preferences_scale_stays_even_and_applies_settings() {
     assert_eq!(prefs.target_eye_width(quest3), 2048);
 
     for &pct in &SCALE_PRESETS {
-        assert!(prefs.apply_setting("stream.scale", &pct.to_string()).is_ok());
+        assert!(
+            prefs
+                .apply_setting("stream.scale", &pct.to_string())
+                .is_ok()
+        );
     }
     assert!(prefs.apply_setting("stream.scale", "75").is_err());
 
@@ -53,8 +57,15 @@ fn stream_preferences_scale_stays_even_and_applies_settings() {
     assert!(prefs.apply_setting("stream.fps", "144").is_err());
 
     for &mbps in &BITRATE_PRESETS_MBPS {
-        assert!(prefs.apply_setting("stream.mbps", &mbps.to_string()).is_ok());
-        assert_eq!(prefs.effective_bitrate_bps(false), u64::from(mbps) * 1_000_000);
+        assert!(
+            prefs
+                .apply_setting("stream.mbps", &mbps.to_string())
+                .is_ok()
+        );
+        assert_eq!(
+            prefs.effective_bitrate_bps(false),
+            u64::from(mbps) * 1_000_000
+        );
     }
     assert_eq!(StreamPreferences::snap_bitrate_mbps(210), 200);
     assert_eq!(StreamPreferences::snap_bitrate_mbps(350), 300);
@@ -79,10 +90,10 @@ fn frame_timing_stats_tracks_rolling_means_and_rejects_outliers() {
 
     // Invalid, missing-received, reversed, and outlier samples are all ignored.
     stats.record(10 * MS, 16 * MS, 40 * MS, 0);
-    stats.record(0, 16 * MS, 40 * MS, 1 * MS);
-    stats.record(20 * MS, 16 * MS, 40 * MS, 1 * MS);
-    stats.record(10 * MS, 45 * MS, 40 * MS, 1 * MS);
-    stats.record(10 * MS, 16 * MS, 900 * MS, 1 * MS);
+    stats.record(0, 16 * MS, 40 * MS, MS);
+    stats.record(20 * MS, 16 * MS, 40 * MS, MS);
+    stats.record(10 * MS, 45 * MS, 40 * MS, MS);
+    stats.record(10 * MS, 16 * MS, 900 * MS, MS);
     stats.record(10 * MS, 16 * MS, 5 * MS, 20 * MS);
     assert_eq!(stats.samples(), 0);
 
@@ -160,7 +171,10 @@ fn game_predictor_clamps_head_damps_braking_and_locks_aim_to_grip() {
     let (braking, _) = predictor.predict_controller(1, t0 + 2 * dt_sample, &s2, None, 0.030);
     let smooth_dx = smooth.position[0] - s1.position[0];
     let braking_dx = braking.position[0] - s2.position[0];
-    assert!(braking_dx < smooth_dx * 0.5, "smooth_dx={smooth_dx} braking_dx={braking_dx}");
+    assert!(
+        braking_dx < smooth_dx * 0.5,
+        "smooth_dx={smooth_dx} braking_dx={braking_dx}"
+    );
 
     // Aim pose stays rigidly locked to grip pose under rotation + translation.
     let grip = MotionPose {
@@ -181,7 +195,10 @@ fn game_predictor_clamps_head_damps_braking_and_locks_aim_to_grip() {
     let dy = aim_pred.position[1] - grip_pred.position[1];
     let dz = aim_pred.position[2] - grip_pred.position[2];
     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    assert!((dist - 0.1).abs() < 1e-4, "rigid grip-to-aim distance drifted: {dist}");
+    assert!(
+        (dist - 0.1).abs() < 1e-4,
+        "rigid grip-to-aim distance drifted: {dist}"
+    );
 
     // Non-finite inputs fail closed without poisoning subsequent valid samples.
     let nan_pose = MotionPose {
@@ -234,7 +251,6 @@ fn rolling_timing_and_horizon_windows_evict_stale_spikes_on_wrap() {
     h.on_frame_shown(12, t0 + 16 * MS + 20 * MS);
     assert!((h.median_seconds().unwrap() - 0.020).abs() < 1e-4);
 }
-
 
 #[test]
 fn eye_frame_queue_and_idr_gate_eliminate_burst_idr_storms() {

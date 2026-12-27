@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::start_reads::{Ahead, Lists, Reads, end_of_start};
-pub use cranos_runtime::start_reads::Answer;
+pub use cranos_runtime::start_reads::{Answer, Bytes};
 use cranos_runtime::vfs_bridge::MAX_VFS_BULK_PAYLOAD_BYTES;
 
 use crate::nvme::Work;
@@ -204,7 +204,23 @@ impl StartReads {
         }
     }
 
-    /// The data for a read of the program.
+    /// The data for a read of the program, if it is in the memory now. Any core can call this. It never waits for
+    /// the desktop core or for the disk.
+    pub fn look(&self, at: u64, len: usize) -> Option<Bytes> {
+        if !self.recording.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.state.try_lock()?;
+        let Answer::Data(data) = state.ahead.read(at, len) else {
+            return None;
+        };
+        if let Some(seen) = &mut state.seen {
+            seen.add(at, len);
+        }
+        Some(data)
+    }
+
+    /// The data for a read of the program. Only for the desktop core.
     pub fn read(&self, at: u64, len: usize) -> Answer {
         if !self.recording.load(Ordering::Acquire) {
             return Answer::None;

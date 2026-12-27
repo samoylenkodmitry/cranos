@@ -4639,7 +4639,7 @@ pub(crate) async fn run_smp_guest<'a>(
     // The console of a storage guest gets a byte only after a wake, so nobody looks at it each millisecond.
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl() && args.storage_service.is_none();
     let start = Arc::new(StartRecord::new(args.asked_ns));
-    args.devices.mmio_bus.record_card(&start);
+    args.devices.mmio_bus.record(&start);
     let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
     let cow_bitmap = args.npt.as_ref().and_then(NptTable::cow_bitmap);
     let tsc_hz = crate::cpu::tsc_hz();

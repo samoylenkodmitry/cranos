@@ -6273,11 +6273,7 @@ pub async fn run_installed_with_handoff_mode(
             let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, snap_vcpus);
             let taken = opened_blk_ro.take();
             let blk = match taken.as_ref() {
-                Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
-                    len: f.size(),
-                    channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
-                    waits: false,
-                },
+                Some(f) => f.proxy(&crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx], false),
                 None => crate::svm_mmio::BlkBacking::Slice(&[]),
             };
             (blk, Some((reservation, taken)))
@@ -6803,11 +6799,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     let (blk_ro, dedicated_ap, smp_vcpus) = if use_smp {
         AP_GPU_BLK_CHANNEL.reset();
         (
-            crate::svm_mmio::BlkBacking::ApProxy {
-                len: blk_ro_file.size(),
-                channel: &AP_GPU_BLK_CHANNEL,
-                waits: false,
-            },
+            blk_ro_file.proxy(&AP_GPU_BLK_CHANNEL, false),
             None,
             Some((
                 crate::svm_smp::SmpVcpuReservation::new_for_slot(
@@ -6824,11 +6816,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::smp::physical_cores(),
         );
         (
-            crate::svm_mmio::BlkBacking::ApProxy {
-                len: blk_ro_file.size(),
-                channel: &AP_GPU_BLK_CHANNEL,
-                waits: true,
-            },
+            blk_ro_file.proxy(&AP_GPU_BLK_CHANNEL, true),
             Some((ap_apic_id, blk_ro_file)),
             None,
         )
@@ -7260,11 +7248,7 @@ async fn workspace_job_with_blk(
             unreachable!("app reservation uses App slot");
         };
         let blk = match opened_blk_ro.as_ref() {
-            Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
-                len: f.size(),
-                channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
-                waits: false,
-            },
+            Some(f) => f.proxy(&crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx], false),
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
         (blk, Some((reservation, opened_blk_ro.take())))

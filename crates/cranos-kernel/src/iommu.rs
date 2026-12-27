@@ -15,8 +15,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, f
 
 use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::collect_nvidia_slot_bdfs_by;
 use cranos_runtime::kernel_iommu_s3_handoff_hotpath::{
-    IommuAmdDirect, IvrsIvhdHeader, decode_pci_bar_raw, gop_overlaps_ram_range, parse_ivrs_first_ivhd,
-    parse_pci_bridge_bus_range, write_iommu_direct_status_json_into,
+    IommuAmdDirect, IvrsIvhdHeader, decode_pci_bar_raw, gop_overlaps_ram_range,
+    parse_ivrs_first_ivhd, parse_pci_bridge_bus_range, write_iommu_direct_status_json_into,
 };
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::InlineBdfSet;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
@@ -29,27 +29,26 @@ use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_pci_vid_did_mismatch_into, write_storage_text_parts_into, write_u64_framed_err_into,
 };
 
-pub use cranos_runtime::iommu_domain::{
-    DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
-    MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, MsiAttachError, PciDeviceTarget, PciFuncInfo,
-    PciMsixCapability, QuarantineReason, READ_WINDOW_GPA, RamDisposition, ReadWindow, TeardownOutcome,
-    TeardownReset, VtdRegSnapshot,
-};
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, BootDisplayEvidence, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable,
     GUEST_GPU_DOMID, IommuEventLog, IommuHardware, IsolationSession, MAX_READ_WINDOW_PD_PAGES,
-    PAGE_SIZE_2M, PAGE_SIZE_4K,
-    PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFunctionReservationTable, PciInterruptCap,
-    PciMmioBarInfo, PciMsiCapability, PciMsiConfigIo, PciMsixTableIo, VtdDriverUnitConfig,
-    attach_and_verify_pci_msi, attach_and_verify_pci_msix, branch_iopt_entry,
-    disable_and_verify_pci_msi, disable_and_verify_pci_msix, is_io_page_fault_for_device,
-    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, parse_pci_interrupt_capability,
-    parse_pci_msix_capability_optional, passthrough_dte, quiesce_pci_command,
-    select_vtd_drhd_index_for_bdf_with_bridges, validate_driver_dma_span,
+    PAGE_SIZE_2M, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE,
+    PciFunctionReservationTable, PciInterruptCap, PciMmioBarInfo, PciMsiCapability, PciMsiConfigIo,
+    PciMsixTableIo, VtdDriverUnitConfig, attach_and_verify_pci_msi, attach_and_verify_pci_msix,
+    branch_iopt_entry, disable_and_verify_pci_msi, disable_and_verify_pci_msix,
+    is_io_page_fault_for_device, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
+    parse_pci_interrupt_capability, parse_pci_msix_capability_optional, passthrough_dte,
+    quiesce_pci_command, select_vtd_drhd_index_for_bdf_with_bridges, validate_driver_dma_span,
     validate_driver_pci_target_with_boot_display, validate_vtd_driver_dma_hpa_width,
     validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
     vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts, vtd_root_entry, vtd_slpt_branch,
     vtd_slpt_leaf_4k,
+};
+pub use cranos_runtime::iommu_domain::{
+    DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
+    MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, MsiAttachError, PciDeviceTarget, PciFuncInfo,
+    PciMsixCapability, QuarantineReason, READ_WINDOW_GPA, RamDisposition, ReadWindow,
+    TeardownOutcome, TeardownReset, VtdRegSnapshot,
 };
 
 use crate::acpi;
@@ -178,8 +177,7 @@ static ACTIVE_DRIVER_BDF: AtomicU32 = AtomicU32::new(0);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static PCI_RESERVATIONS: SpinMutex<PciFunctionReservationTable> =
     SpinMutex::new(PciFunctionReservationTable::new());
-static DRIVER_MSI_SLOTS: SpinMutex<DriverMsiSlotTable> =
-    SpinMutex::new(DriverMsiSlotTable::new());
+static DRIVER_MSI_SLOTS: SpinMutex<DriverMsiSlotTable> = SpinMutex::new(DriverMsiSlotTable::new());
 static mut RINGS: Option<IommuRings> = None;
 static mut VTD_TABLES: Option<VtdTables> = None;
 
@@ -340,7 +338,9 @@ impl Drop for GpuIsolationHandle {
 pub fn open_gpu_read_window(window: ReadWindow) -> Result<(), String> {
     let mut lock = ACTIVE_GPU_IOMMU.lock();
     let Some(active) = lock.as_mut() else {
-        return Err(String::from("no active GPU IOMMU domain for weights read window"));
+        return Err(String::from(
+            "no active GPU IOMMU domain for weights read window",
+        ));
     };
     if let Err(err) = active.guard.open_read_window(window) {
         if active.guard.read_window().is_some() {
@@ -518,7 +518,9 @@ fn read_pci_cfg_header(bus: u8, dev: u8, func: u8) -> [u8; 256] {
 /// (`cap_id == 0x11`) independently of whether MSI (`0x05`) is also present or `PciIrq` was
 /// requested, returning the decoded table/PBA layout so every `PciMmio` BAR grant can reject
 /// overlap with the kernel-owned MSI-X table or PBA while preserving devices without interrupts.
-pub fn probe_pci_msix_capability(lease: &PciFunctionLease) -> Result<Option<PciMsixCapability>, String> {
+pub fn probe_pci_msix_capability(
+    lease: &PciFunctionLease,
+) -> Result<Option<PciMsixCapability>, String> {
     let t = lease.target();
     let cfg = read_pci_cfg_header(t.bus, t.dev, t.func);
     parse_pci_msix_capability_optional(&cfg)
@@ -541,7 +543,7 @@ impl DriverMsiLease {
         let t = lease.target();
         let bdf = (t.bus, t.dev, t.func);
         if guard.bdf() != bdf {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(72);
             write_pci_bdf_error_into(
                 "PCI MSI attach BDF ",
                 bdf,
@@ -582,7 +584,7 @@ impl DriverMsiLease {
                         MsiAttachError::FailedClean(String::from("PCI MSI-X table offset overflow"))
                     })?;
                 if table_end > probed.size {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(88);
                     write_pci_msix_bounds_err_into(
                         bdf,
                         "table",
@@ -605,7 +607,7 @@ impl DriverMsiLease {
                         MsiAttachError::FailedClean(String::from("PCI MSI-X PBA offset overflow"))
                     })?;
                 if pba_end > pba_bar.size {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(88);
                     write_pci_msix_bounds_err_into(
                         bdf,
                         "PBA",
@@ -617,7 +619,7 @@ impl DriverMsiLease {
                     return Err(MsiAttachError::FailedClean(msg));
                 }
                 ring0::map_mmio_uc(probed.phys_base, probed.size).map_err(|e| {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(88 + e.len());
                     write_pci_msix_map_err_into(bdf, cap.table_bir, probed.phys_base, e, &mut msg);
                     MsiAttachError::FailedClean(msg)
                 })?;
@@ -1119,10 +1121,16 @@ unsafe fn build_vtd_slpt_4kib(
             return;
         }
         if cfg.slpt_levels == 4 {
-            write_volatile(tables.io_pml4_pa as *mut u64, vtd_slpt_branch(tables.io_pdpt_pa));
+            write_volatile(
+                tables.io_pml4_pa as *mut u64,
+                vtd_slpt_branch(tables.io_pdpt_pa),
+            );
             clflush_page_if_needed(tables.io_pml4_pa, cfg.coherent);
         }
-        write_volatile(tables.io_pdpt_pa as *mut u64, vtd_slpt_branch(tables.io_pd_pa));
+        write_volatile(
+            tables.io_pdpt_pa as *mut u64,
+            vtd_slpt_branch(tables.io_pd_pa),
+        );
         clflush_page_if_needed(tables.io_pdpt_pa, cfg.coherent);
         let mut pt_enabled = [false; MAX_DRIVER_IOPT_PT_PAGES];
         for i in 0..pages {
@@ -1134,7 +1142,10 @@ unsafe fn build_vtd_slpt_4kib(
             }
             let pt_pa = tables.io_driver_pts[pd_slot];
             if !pt_enabled[pd_slot] {
-                write_volatile((tables.io_pd_pa as *mut u64).add(pd_slot), vtd_slpt_branch(pt_pa));
+                write_volatile(
+                    (tables.io_pd_pa as *mut u64).add(pd_slot),
+                    vtd_slpt_branch(pt_pa),
+                );
                 pt_enabled[pd_slot] = true;
             }
             let hpa = dma_hpa + (i as u64) * (PAGE_SIZE_4K as u64);
@@ -1268,7 +1279,9 @@ impl IommuHardware for BareMetalVtd {
         guest_bytes: usize,
     ) -> Result<(), String> {
         let Some(first_func) = funcs.first() else {
-            return Err(String::from("Intel VT-d attach requires at least one PCI function"));
+            return Err(String::from(
+                "Intel VT-d attach requires at least one PCI function",
+            ));
         };
         if funcs.iter().any(|f| f.bus != first_func.bus) {
             return Err(String::from(
@@ -1517,7 +1530,8 @@ fn read_all_pci_mmio_bars() -> Vec<PciMmioBarInfo> {
         let mut bar = 0u8;
         while bar < bar_count {
             let lo = pci_read32(d.bus, d.dev, d.func, 0x10 + bar * 4);
-            let can_64 = ((lo >> 1) & 0x3) == 2 && bar + 1 < bar_count && (lo & 1) == 0 && lo != 0xFFFF_FFFF;
+            let can_64 =
+                ((lo >> 1) & 0x3) == 2 && bar + 1 < bar_count && (lo & 1) == 0 && lo != 0xFFFF_FFFF;
             let hi = can_64.then(|| pci_read32(d.bus, d.dev, d.func, 0x10 + (bar + 1) * 4));
             bar += decode_pci_bar_raw(
                 d.bus,
@@ -1599,8 +1613,8 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, &'static str> {
     if let Some(r) = unsafe { (*slot).as_ref() } {
         return Ok(r);
     }
-    let dev_table_pa =
-        mem::alloc_dma_zeroed(DEV_TABLE_BYTES, 4096).ok_or("alloc 2 MiB AMD-Vi device table failed")?;
+    let dev_table_pa = mem::alloc_dma_zeroed(DEV_TABLE_BYTES, 4096)
+        .ok_or("alloc 2 MiB AMD-Vi device table failed")?;
     let cmd_buf_pa =
         mem::alloc_dma_zeroed(RING_BYTES, 4096).ok_or("alloc AMD-Vi command buffer failed")?;
     let evt_buf_pa =
@@ -1774,14 +1788,24 @@ unsafe fn write_window_tables(rings: &IommuRings, window: Option<ReadWindow>) {
         let Some(window) = window else {
             return fence(Ordering::SeqCst);
         };
-        core::ptr::write_bytes(rings.io_window_pds_pa as *mut u8, 0, MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K);
+        core::ptr::write_bytes(
+            rings.io_window_pds_pa as *mut u8,
+            0,
+            MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K,
+        );
         for (page, slot, entry) in window.entries() {
-            write_volatile((rings.io_window_pds_pa as *mut u64).add(page * 512 + slot), entry);
+            write_volatile(
+                (rings.io_window_pds_pa as *mut u64).add(page * 512 + slot),
+                entry,
+            );
         }
         fence(Ordering::SeqCst);
         for page in 0..window.bytes().div_ceil(1 << 30) {
             let table = rings.io_window_pds_pa + page * PAGE_SIZE_4K as u64;
-            write_volatile(first.add(page as usize), branch_iopt_entry(table, 2) & !DTE_FLAG_IW);
+            write_volatile(
+                first.add(page as usize),
+                branch_iopt_entry(table, 2) & !DTE_FLAG_IW,
+            );
         }
     }
     fence(Ordering::SeqCst);
@@ -1849,15 +1873,27 @@ impl IommuHardware for BareMetalIommu {
             mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, base_ctrl);
             let dt_entry = self.rings.dev_table_pa | (((DEV_TABLE_BYTES >> 12) - 1) as u64);
             mmio_wr64(self.mmio_base, MMIO_DEV_TABLE_OFFSET, dt_entry);
-            mmio_wr64(self.mmio_base, MMIO_CMD_BUF_OFFSET, self.rings.cmd_buf_pa | RING_LEN_FIELD_512);
+            mmio_wr64(
+                self.mmio_base,
+                MMIO_CMD_BUF_OFFSET,
+                self.rings.cmd_buf_pa | RING_LEN_FIELD_512,
+            );
             mmio_wr64(self.mmio_base, MMIO_CMD_HEAD_OFFSET, 0);
             mmio_wr64(self.mmio_base, MMIO_CMD_TAIL_OFFSET, 0);
-            mmio_wr64(self.mmio_base, MMIO_EVT_BUF_OFFSET, self.rings.evt_buf_pa | RING_LEN_FIELD_512);
+            mmio_wr64(
+                self.mmio_base,
+                MMIO_EVT_BUF_OFFSET,
+                self.rings.evt_buf_pa | RING_LEN_FIELD_512,
+            );
             mmio_wr64(self.mmio_base, MMIO_EVT_HEAD_OFFSET, 0);
             mmio_wr64(self.mmio_base, MMIO_EVT_TAIL_OFFSET, 0);
             mmio_wr64(self.mmio_base, MMIO_STATUS_OFFSET, 0);
             fence(Ordering::SeqCst);
-            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, base_ctrl | CONTROL_MANAGED_MASK);
+            mmio_wr64(
+                self.mmio_base,
+                MMIO_CONTROL_OFFSET,
+                base_ctrl | CONTROL_MANAGED_MASK,
+            );
         }
         self.cmd_tail = 0;
         Ok(())
@@ -1947,11 +1983,7 @@ impl IommuHardware for BareMetalIommu {
                     read_volatile(p.add(3)),
                 ]
             };
-            if is_io_page_fault_for_device(
-                evt,
-                expected_devid,
-                self.qemu_amdvi_devfn_quirk,
-            ) {
+            if is_io_page_fault_for_device(evt, expected_devid, self.qemu_amdvi_devfn_quirk) {
                 return true;
             }
         }
@@ -1969,7 +2001,11 @@ impl IommuHardware for BareMetalIommu {
 
     fn restore_iommu_registers(&mut self) {
         unsafe {
-            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, self.saved_ctrl & !CONTROL_MANAGED_MASK);
+            mmio_wr64(
+                self.mmio_base,
+                MMIO_CONTROL_OFFSET,
+                self.saved_ctrl & !CONTROL_MANAGED_MASK,
+            );
             mmio_wr64(self.mmio_base, MMIO_DEV_TABLE_OFFSET, self.saved_devtab);
             mmio_wr64(self.mmio_base, MMIO_CMD_BUF_OFFSET, self.saved_cmd);
             mmio_wr64(self.mmio_base, MMIO_EVT_BUF_OFFSET, self.saved_evt);
@@ -2071,7 +2107,10 @@ impl GpuIsolationGuard {
             let _ = guard.release_with_reset(TeardownReset::FlrSupportedFuncs);
             return Err(String::from("active GPU IOMMU handle already registered"));
         }
-        *slot = Some(ActiveGpuIsolation { guard, window: None });
+        *slot = Some(ActiveGpuIsolation {
+            guard,
+            window: None,
+        });
         Ok(GpuIsolationHandle { _private: () })
     }
 
@@ -2177,9 +2216,11 @@ impl PciFunctionLease {
     pub fn quarantine_forever(&mut self) {
         if self.active {
             self.active = false;
-            PCI_RESERVATIONS
-                .lock()
-                .quarantine((self.target.bus, self.target.dev, self.target.func));
+            PCI_RESERVATIONS.lock().quarantine((
+                self.target.bus,
+                self.target.dev,
+                self.target.func,
+            ));
         }
     }
 }
@@ -2202,7 +2243,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
     bar_index: u8,
 ) -> Result<ProbedPciBar, String> {
     if bar_index >= 6 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(32);
         write_u64_framed_err_into("invalid PCI BAR index ", u64::from(bar_index), "", &mut msg);
         return Err(msg);
     }
@@ -2221,7 +2262,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
         }
     }
     if skip_next {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_pci_bar_error_into(
             (bus, dev, func),
             "BAR",
@@ -2234,7 +2275,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
     let off_lo = 0x10 + bar_index * 4;
     let orig_lo = pci_read32(bus, dev, func, off_lo);
     if (orig_lo & 1) != 0 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_pci_bar_error_into(
             (bus, dev, func),
             "BAR",
@@ -2249,7 +2290,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
         0x0 => false,
         0x2 => {
             if bar_index >= 5 {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(64);
                 write_pci_bar_error_into(
                     (bus, dev, func),
                     "64-bit BAR",
@@ -2262,7 +2303,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
             true
         }
         _ => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(64);
             write_pci_bar_type_err_into((bus, dev, func), bar_index, bar_type, &mut msg);
             return Err(msg);
         }
@@ -2274,8 +2315,14 @@ pub fn probe_unclaimed_pci_bar_mmio(
     };
     let base = u64::from(orig_lo & !0xFu32) | (u64::from(orig_hi) << 32);
     if base == 0 {
-        let mut msg = String::new();
-        write_pci_bar_error_into((bus, dev, func), "BAR", bar_index, " is unassigned", &mut msg);
+        let mut msg = String::with_capacity(56);
+        write_pci_bar_error_into(
+            (bus, dev, func),
+            "BAR",
+            bar_index,
+            " is unassigned",
+            &mut msg,
+        );
         return Err(msg);
     }
 
@@ -2290,7 +2337,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
         pci_write32(bus, dev, func, off_lo + 4, orig_hi);
         let mask = u64::from(mask_lo & !0xFu32) | (u64::from(mask_hi) << 32);
         if mask == 0 {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(64);
             write_pci_bar_error_into(
                 (bus, dev, func),
                 "BAR",
@@ -2304,7 +2351,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
     } else {
         let mask = u64::from(mask_lo & !0xFu32);
         if mask == 0 {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(64);
             write_pci_bar_error_into(
                 (bus, dev, func),
                 "BAR",
@@ -2318,8 +2365,8 @@ pub fn probe_unclaimed_pci_bar_mmio(
     };
     pci_write16(bus, dev, func, 0x04, PCI_CMD_INTX_DISABLE);
 
-    if size < 4 || size > (1u64 << 30) || !size.is_power_of_two() || (base & (size - 1)) != 0 {
-        let mut msg = String::new();
+    if !(4..=(1u64 << 30)).contains(&size) || !size.is_power_of_two() || (base & (size - 1)) != 0 {
+        let mut msg = String::with_capacity(96);
         write_pci_bar_geometry_err_into((bus, dev, func), bar_index, base, size, &mut msg);
         return Err(msg);
     }
@@ -2429,7 +2476,10 @@ impl DriverPciIsolationGuard {
         } else {
             IsolationSession::attach_driver(hw, func_info, dma_hpa, dma_bytes)?
         };
-        ACTIVE_DRIVER_BDF.store(0x8000_0000 | u32::from(func_info.devid()), Ordering::Release);
+        ACTIVE_DRIVER_BDF.store(
+            0x8000_0000 | u32::from(func_info.devid()),
+            Ordering::Release,
+        );
         Ok((
             Self {
                 bdf: (target.bus, target.dev, target.func),
@@ -2491,7 +2541,10 @@ impl DriverPciIsolationGuard {
         } else {
             IsolationSession::attach_driver(hw, func_info, dma_hpa, dma_bytes)?
         };
-        ACTIVE_DRIVER_BDF.store(0x8000_0000 | u32::from(func_info.devid()), Ordering::Release);
+        ACTIVE_DRIVER_BDF.store(
+            0x8000_0000 | u32::from(func_info.devid()),
+            Ordering::Release,
+        );
         Ok((
             Self {
                 bdf: (target.bus, target.dev, target.func),
@@ -2528,8 +2581,7 @@ impl DriverPciIsolationGuard {
             write_storage_text_parts_into("IOMMU unavailable: ", &e, "", &mut msg);
             msg
         })?;
-        let (guard, _) =
-            Self::attach_vtd_driver_inner(&vtd, lease.target(), |_| Ok((0, 0)), None)?;
+        let (guard, _) = Self::attach_vtd_driver_inner(&vtd, lease.target(), |_| Ok((0, 0)), None)?;
         Ok(guard)
     }
 
@@ -2592,7 +2644,11 @@ impl DriverPciIsolationGuard {
                 },
                 None,
             )?;
-            return Ok((guard, rings.driver_probe_mapped_pa, rings.driver_probe_canary_pa));
+            return Ok((
+                guard,
+                rings.driver_probe_mapped_pa,
+                rings.driver_probe_canary_pa,
+            ));
         }
         let vtd = probe_dmar().map_err(|e| {
             let mut msg = String::new();
@@ -2690,7 +2746,12 @@ fn pcie_flr_silenced(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     let dev_cap = pci_read32(bus, dev, func, cap + 0x04);
     if (dev_cap & (1 << 28)) == 0 {
         let mut msg = String::new();
-        write_pci_bdf_error_into("", (bus, dev, func), " does not advertise FLReset+", &mut msg);
+        write_pci_bdf_error_into(
+            "",
+            (bus, dev, func),
+            " does not advertise FLReset+",
+            &mut msg,
+        );
         return Err(msg);
     }
     let t0 = cpu::now_nanos();
@@ -2720,7 +2781,12 @@ fn pcie_flr_silenced(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     let device = (id >> 16) as u16;
     if vendor == 0xFFFF || vendor == 0 {
         let mut msg = String::new();
-        write_pci_bdf_error_into("", (bus, dev, func), " did not return from PCIe FLR", &mut msg);
+        write_pci_bdf_error_into(
+            "",
+            (bus, dev, func),
+            " did not return from PCIe FLR",
+            &mut msg,
+        );
         return Err(msg);
     }
 
@@ -2828,7 +2894,13 @@ fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
     let lo = pci_read32(bus, dev, func, 0x10);
     if (lo & 1) != 0 {
         let mut msg = String::with_capacity(64);
-        write_pci_bar_error_into((bus, dev, func), "BAR", 0, " is I/O space, not MMIO", &mut msg);
+        write_pci_bar_error_into(
+            (bus, dev, func),
+            "BAR",
+            0,
+            " is I/O space, not MMIO",
+            &mut msg,
+        );
         return Err(msg);
     }
     let mut base = u64::from(lo & !0xFu32);
@@ -2856,23 +2928,34 @@ struct WindowProbe {
 
 impl WindowProbe {
     fn ok(&self) -> bool {
-        self.idle && self.read_ok && self.write_refused && self.closed && self.read_after_close_refused
+        self.idle
+            && self.read_ok
+            && self.write_refused
+            && self.closed
+            && self.read_after_close_refused
     }
 
     // Shows a page of 2 MiB to the device. The device tries to write there. Then it copies 64 bytes from there to
     // `target_iova` through its own buffer. After the end of the window it tries to read again.
-    fn run(guard: &mut DriverPciIsolationGuard, bar0: u64, target_iova: u64, target: u64) -> Result<Self, String> {
+    fn run(
+        guard: &mut DriverPciIsolationGuard,
+        bar0: u64,
+        target_iova: u64,
+        target: u64,
+    ) -> Result<Self, String> {
         const BYTES: usize = 64;
         const EDU_BUF: u64 = EDU_DMA_BUF_OFFSET + 1024;
         // QEMU before 11.1 finds only the first 4 KiB of a 2 MiB entry, so the bytes lie there.
         static PAGE: AtomicU64 = AtomicU64::new(0);
         if PAGE.load(Ordering::Acquire) == 0 {
-            let page = mem::alloc_dma_zeroed(PAGE_SIZE_4K, PAGE_SIZE_2M).ok_or_else(|| String::from("no memory"))?;
+            let page = mem::alloc_dma_zeroed(PAGE_SIZE_4K, PAGE_SIZE_2M)
+                .ok_or_else(|| String::from("no memory"))?;
             PAGE.store(page, Ordering::Release);
         }
         let page = PAGE.load(Ordering::Acquire);
         unsafe { core::ptr::write_bytes(page as *mut u8, 0x5A, PAGE_SIZE_4K) };
-        let window = ReadWindow::new(page, PAGE_SIZE_2M as u64).ok_or_else(|| String::from("no window"))?;
+        let window =
+            ReadWindow::new(page, PAGE_SIZE_2M as u64).ok_or_else(|| String::from("no window"))?;
         let seen = READ_WINDOW_GPA;
         let copy = |from: u64, to: u64, direction: u64| {
             unsafe {
@@ -2886,8 +2969,13 @@ impl WindowProbe {
         };
         let bytes = |at: u64| unsafe { read_volatile(at as *const [u8; BYTES]) };
         let before = bytes(page);
-        let mut result =
-            Self { idle: false, read_ok: false, write_refused: false, closed: false, read_after_close_refused: false };
+        let mut result = Self {
+            idle: false,
+            read_ok: false,
+            write_refused: false,
+            closed: false,
+            read_after_close_refused: false,
+        };
         let events = guard.read_event_log().count;
         guard.open_read_window(window)?;
         // The buffer at the start of the device holds other bytes, so a write would show. The write comes before the
@@ -3040,7 +3128,11 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
             mmio_wr64(bar0, EDU_REG_DMA_DST, iova + 256);
             mmio_wr64(bar0, EDU_REG_DMA_CNT, expected.len() as u64);
             fence(Ordering::SeqCst);
-            mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+            mmio_wr64(
+                bar0,
+                EDU_REG_DMA_CMD,
+                EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV,
+            );
         }
         dma_from_dev_ok = wait_edu_dma_idle(bar0, 500);
     }
@@ -3057,7 +3149,11 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
             mmio_wr64(bar0, EDU_REG_DMA_DST, canary_pa);
             mmio_wr64(bar0, EDU_REG_DMA_CNT, 64);
             fence(Ordering::SeqCst);
-            mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+            mmio_wr64(
+                bar0,
+                EDU_REG_DMA_CMD,
+                EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV,
+            );
         }
         oob_dma_idle = wait_edu_dma_idle(bar0, 500);
         if oob_dma_idle {
@@ -3070,12 +3166,19 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
     }
 
     let window = if oob_dma_idle && matches!(guard.session, DriverIsolationSession::AmdVi(_)) {
-        Some(WindowProbe::run(&mut guard, bar0, iova + 1024, mapped_pa + 1024))
+        Some(WindowProbe::run(
+            &mut guard,
+            bar0,
+            iova + 1024,
+            mapped_pa + 1024,
+        ))
     } else {
         None
     };
     let window_idle = !matches!(&window, Some(Ok(probe)) if !probe.idle);
-    let window_ok = window.as_ref().is_none_or(|w| w.as_ref().is_ok_and(WindowProbe::ok));
+    let window_ok = window
+        .as_ref()
+        .is_none_or(|w| w.as_ref().is_ok_and(WindowProbe::ok));
     let window_view = match &window {
         Some(Ok(w)) => IommuWindowProbeView::Outcome {
             read_ok: w.read_ok,
@@ -3155,7 +3258,11 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
 /// slot functions while AMD-Vi still confines DMA to guest RAM, restores passthrough + disables
 /// AMD-Vi + clears IO page tables (or quarantines the domain and RAM if drain/reset/detach fails),
 /// frees reusable guest RAM, and optionally re-initializes GSP.
-pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> Result<String, String> {
+pub fn handoff_gpu_roundtrip(
+    mem_mib: usize,
+    do_flr: bool,
+    reinit_gsp: bool,
+) -> Result<String, String> {
     if is_quarantined() {
         return Err(String::from(
             "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
@@ -3174,7 +3281,12 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         .ok_or_else(|| String::from("no NVIDIA GPU function discovered"))?;
     let bar0 = ring0::gpu_devices()
         .into_iter()
-        .find(|d| d.bus == primary.bus && d.dev == primary.dev && d.func == primary.func && d.bar0_mapped_uc)
+        .find(|d| {
+            d.bus == primary.bus
+                && d.dev == primary.dev
+                && d.func == primary.func
+                && d.bar0_mapped_uc
+        })
         .map_or(0u64, |d| d.bar0);
     let was_ready = crate::nvgpu::is_ready();
 
@@ -3242,10 +3354,18 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         let t_re = cpu::now_nanos();
         match crate::nvgpu::init_gsp() {
             Ok(msg) => (true, cpu::now_nanos().saturating_sub(t_re) / 1_000_000, msg),
-            Err(err) => (false, cpu::now_nanos().saturating_sub(t_re) / 1_000_000, err),
+            Err(err) => (
+                false,
+                cpu::now_nanos().saturating_sub(t_re) / 1_000_000,
+                err,
+            ),
         }
     } else if reinit_gsp {
-        (false, 0, String::from("skipped: teardown left PCI DMA silenced"))
+        (
+            false,
+            0,
+            String::from("skipped: teardown left PCI DMA silenced"),
+        )
     } else {
         (true, 0, String::from("skipped"))
     };

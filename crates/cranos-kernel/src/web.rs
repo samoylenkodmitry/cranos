@@ -24,25 +24,28 @@ use cranos_runtime::stbridge_vfs_iommu_hotpath::{
 
 use crate::net::{self, AsyncTcpStream};
 use crate::openai::{JsonVal, parse_json};
+use crate::sync::SpinMutex;
 use crate::tls;
 
-static mut SEARXNG_BASE_URL: Option<String> = None;
+static SEARXNG_BASE_URL: SpinMutex<Option<String>> = SpinMutex::new(None);
 
 /// Sets an optional self-hosted SearXNG base URL (e.g. `http://192.168.50.10:8080`).
 pub fn set_searxng_url(url: &str) {
     let trimmed = url.trim().trim_end_matches('/');
-    unsafe {
-        SEARXNG_BASE_URL = if trimmed.is_empty() {
-            None
-        } else {
-            Some(String::from(trimmed))
-        };
+    let mut guard = SEARXNG_BASE_URL.lock();
+    if trimmed.is_empty() {
+        *guard = None;
+    } else if let Some(existing) = guard.as_mut() {
+        existing.clear();
+        existing.push_str(trimmed);
+    } else {
+        *guard = Some(String::from(trimmed));
     }
 }
 
 /// Returns the configured SearXNG base URL, if any.
 pub fn searxng_url() -> Option<String> {
-    unsafe { (*(&raw const SEARXNG_BASE_URL)).clone() }
+    SEARXNG_BASE_URL.lock().clone()
 }
 
 /// Decoded HTTP response.
@@ -62,8 +65,8 @@ pub struct SearchResult {
     pub source: &'static str,
 }
 
-/// Returns `true` once a raw HTTP/1.x response buffer holds the complete message body
-/// according to `Content-Length` or `Transfer-Encoding: chunked` (`0\r\n...\r\n`).
+// Returns `true` once a raw HTTP/1.x response buffer holds the complete message body
+// according to `Content-Length` or `Transfer-Encoding: chunked` (`0\r\n...\r\n`).
 pub(crate) fn http_response_complete(raw: &[u8]) -> bool {
     http_response_complete_rt(raw)
 }
@@ -122,14 +125,23 @@ pub async fn fetch_url_async(
         })?;
         let ip = net::dns_resolve_async(pu.host).await.map_err(|e| {
             let mut msg = String::with_capacity(48 + pu.host.len() + e.len());
-            write_web_dns_err_into(pu.host, &e, &mut msg);
+            write_web_dns_err_into(pu.host, e, &mut msg);
             msg
         })?;
         write_http_get_request_into(pu.path, pu.host, &mut req);
         let mut raw = if pu.https {
-            tls::https_exchange_async(ip, pu.host, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
+            tls::https_exchange_async(
+                ip,
+                pu.host,
+                pu.port,
+                req.as_bytes(),
+                max_raw + 8192,
+                timeout_ms,
+            )
+            .await?
         } else {
-            http_plain_exchange_async(ip, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
+            http_plain_exchange_async(ip, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms)
+                .await?
         };
         let Some(head) = parse_http_response_head(&raw) else {
             let mut msg = String::with_capacity(32 + current.len());
@@ -191,13 +203,13 @@ fn strip_tags_plain(s: &str) -> String {
 }
 
 fn parse_ddg_url(href: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(href.len());
     write_ddg_resolved_url_into(href, &mut out);
     out
 }
 
 async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let mut url = String::new();
+    let mut url = String::with_capacity(64 + query.len() * 3);
     write_ddg_search_url_into(query, &mut url);
     let resp = fetch_url_async(&url, 180 * 1024, 6000).await?;
     let html = String::from_utf8_lossy(&resp.body);
@@ -229,8 +241,16 @@ async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>
         let Some(a_close) = after_gt.find("</a>") else {
             break;
         };
-        let title = strip_tags_plain(&after_gt[..a_close]);
         let next_chunk = &after_gt[a_close + 4..];
+        if href_buf.is_empty() {
+            cursor = next_chunk;
+            continue;
+        }
+        let title = strip_tags_plain(&after_gt[..a_close]);
+        if title.is_empty() {
+            cursor = next_chunk;
+            continue;
+        }
         let snippet_window_end = next_chunk
             .find("class=\"result__a\"")
             .unwrap_or(next_chunk.len().min(2048));
@@ -250,25 +270,23 @@ async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>
         } else {
             String::new()
         };
-        if !title.is_empty() && !href_buf.is_empty() {
-            out.push(SearchResult {
-                title,
-                url: parse_ddg_url(&href_buf),
-                snippet,
-                source: "ddg",
-            });
-        }
+        out.push(SearchResult {
+            title,
+            url: parse_ddg_url(&href_buf),
+            snippet,
+            source: "ddg",
+        });
         cursor = next_chunk;
     }
     Ok(out)
 }
 
 async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let mut url = String::new();
+    let mut url = String::with_capacity(96 + query.len() * 3);
     write_wikipedia_search_url_into(query, limit, &mut url);
     let resp = fetch_url_async(&url, 96 * 1024, 6000).await?;
     if resp.status != 200 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(32);
         write_web_http_status_err_into("Wikipedia", resp.status, &mut msg);
         return Err(msg);
     }
@@ -284,7 +302,7 @@ async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchR
         let title = item.get("title").and_then(JsonVal::as_str).unwrap_or("");
         let snip = item.get("snippet").and_then(JsonVal::as_str).unwrap_or("");
         if !title.is_empty() {
-            let mut article_url = String::new();
+            let mut article_url = String::with_capacity(36 + title.len() * 3);
             write_wikipedia_article_url_into(title, &mut article_url);
             out.push(SearchResult {
                 title: String::from(title),
@@ -298,11 +316,11 @@ async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchR
 }
 
 async fn search_github_repos_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let mut url = String::new();
+    let mut url = String::with_capacity(96 + query.len() * 3);
     write_github_search_url_into(query, limit, &mut url);
     let resp = fetch_url_async(&url, 128 * 1024, 6000).await?;
     if resp.status != 200 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(32);
         write_web_http_status_err_into("GitHub API", resp.status, &mut msg);
         return Err(msg);
     }
@@ -314,12 +332,21 @@ async fn search_github_repos_async(query: &str, limit: usize) -> Result<Vec<Sear
         .ok_or_else(|| String::from("missing items array in GitHub response"))?;
     let mut out = Vec::with_capacity(items.len().min(limit));
     for item in items.iter().take(limit) {
-        let name = item.get("full_name").and_then(JsonVal::as_str).unwrap_or("");
+        let name = item
+            .get("full_name")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
         let html_url = item.get("html_url").and_then(JsonVal::as_str).unwrap_or("");
-        let desc = item.get("description").and_then(JsonVal::as_str).unwrap_or("");
-        let stars = item.get("stargazers_count").and_then(JsonVal::as_u64).unwrap_or(0);
+        let desc = item
+            .get("description")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        let stars = item
+            .get("stargazers_count")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(0);
         if !name.is_empty() {
-            let mut title = String::new();
+            let mut title = String::with_capacity(name.len() + 20);
             write_github_repo_title_into(name, stars, &mut title);
             out.push(SearchResult {
                 title,
@@ -337,11 +364,11 @@ async fn search_searxng_async(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchResult>, String> {
-    let mut url = String::new();
+    let mut url = String::with_capacity(base.len() + 48 + query.len() * 3);
     write_searxng_search_url_into(base, query, &mut url);
     let resp = fetch_url_async(&url, 160 * 1024, 6000).await?;
     if resp.status != 200 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(32);
         write_web_http_status_err_into("SearXNG", resp.status, &mut msg);
         return Err(msg);
     }
@@ -450,14 +477,31 @@ pub async fn web_fetch_markdown_async(
 ) -> Result<(u16, String, String), String> {
     let lim = max_chars.clamp(256, 32_768);
     let resp = fetch_url_async(&url, (lim * 8).clamp(32 * 1024, 384 * 1024), 7000).await?;
-    let raw_text = String::from_utf8_lossy(&resp.body);
-    let is_html = contains_ascii_ignore_case(&resp.content_type, "html")
-        || raw_text.trim_start().starts_with("<!")
-        || raw_text.trim_start().starts_with("<html");
-    let body = if is_html {
-        html_to_markdown(&raw_text, lim)
-    } else {
-        String::from(truncate_utf8_chars_prefix(&raw_text, lim))
+    let content_is_html = contains_ascii_ignore_case(&resp.content_type, "html");
+    let body = match String::from_utf8(resp.body) {
+        Ok(mut text) => {
+            let is_html = content_is_html
+                || text.trim_start().starts_with("<!")
+                || text.trim_start().starts_with("<html");
+            if is_html {
+                html_to_markdown(&text, lim)
+            } else {
+                let keep = truncate_utf8_chars_prefix(&text, lim).len();
+                text.truncate(keep);
+                text
+            }
+        }
+        Err(err) => {
+            let raw_text = String::from_utf8_lossy(err.as_bytes());
+            let is_html = content_is_html
+                || raw_text.trim_start().starts_with("<!")
+                || raw_text.trim_start().starts_with("<html");
+            if is_html {
+                html_to_markdown(&raw_text, lim)
+            } else {
+                String::from(truncate_utf8_chars_prefix(&raw_text, lim))
+            }
+        }
     };
     Ok((resp.status, resp.final_url, body))
 }

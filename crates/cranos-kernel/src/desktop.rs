@@ -6,9 +6,7 @@
 //! input routing. Zero hotkey memorization required.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use cranos_runtime::desktop_host_openai_hotpath::{
     load_limited_lines_into, parse_app_id_index, parse_snap_zone_index,
@@ -198,13 +196,18 @@ impl AppId {
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
             // The list of Files has the keyboard. Ctrl+F or a click starts a search.
-            Self::Files | Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
-                InputTarget::None
-            }
+            Self::Files
+            | Self::Models
+            | Self::Triage
+            | Self::Guest
+            | Self::ComposeApp
+            | Self::CranVr => InputTarget::None,
         }
     }
 
-    pub const fn to_builtin_boot_app(self) -> Option<cranos_runtime::system_config::BuiltinBootApp> {
+    pub const fn to_builtin_boot_app(
+        self,
+    ) -> Option<cranos_runtime::system_config::BuiltinBootApp> {
         use cranos_runtime::system_config::BuiltinBootApp;
         match self {
             Self::Chat => Some(BuiltinBootApp::Chat),
@@ -222,7 +225,9 @@ impl AppId {
     }
 
     /// The program with a window of its own. App Installer is a page of System Settings.
-    pub const fn from_builtin_boot_app(app: cranos_runtime::system_config::BuiltinBootApp) -> Option<Self> {
+    pub const fn from_builtin_boot_app(
+        app: cranos_runtime::system_config::BuiltinBootApp,
+    ) -> Option<Self> {
         use cranos_runtime::system_config::BuiltinBootApp;
         Some(match app {
             BuiltinBootApp::Chat => Self::Chat,
@@ -291,13 +296,48 @@ impl SnapZone {
         let hw = ((aw - g) * 0.5).max(MIN_WIN_W * 0.6);
         let hh = ((ah - g) * 0.5).max(MIN_WIN_H * 0.7);
         match self {
-            Self::Left => WinRect { x: p, y: p, w: hw, h: ah },
-            Self::Right => WinRect { x: p + hw + g, y: p, w: aw - hw - g, h: ah },
-            Self::Maximize => WinRect { x: 0.0, y: 0.0, w: ws_w, h: ws_h },
-            Self::TopLeft => WinRect { x: p, y: p, w: hw, h: hh },
-            Self::TopRight => WinRect { x: p + hw + g, y: p, w: aw - hw - g, h: hh },
-            Self::BottomLeft => WinRect { x: p, y: p + hh + g, w: hw, h: ah - hh - g },
-            Self::BottomRight => WinRect { x: p + hw + g, y: p + hh + g, w: aw - hw - g, h: ah - hh - g },
+            Self::Left => WinRect {
+                x: p,
+                y: p,
+                w: hw,
+                h: ah,
+            },
+            Self::Right => WinRect {
+                x: p + hw + g,
+                y: p,
+                w: aw - hw - g,
+                h: ah,
+            },
+            Self::Maximize => WinRect {
+                x: 0.0,
+                y: 0.0,
+                w: ws_w,
+                h: ws_h,
+            },
+            Self::TopLeft => WinRect {
+                x: p,
+                y: p,
+                w: hw,
+                h: hh,
+            },
+            Self::TopRight => WinRect {
+                x: p + hw + g,
+                y: p,
+                w: aw - hw - g,
+                h: hh,
+            },
+            Self::BottomLeft => WinRect {
+                x: p,
+                y: p + hh + g,
+                w: hw,
+                h: ah - hh - g,
+            },
+            Self::BottomRight => WinRect {
+                x: p + hw + g,
+                y: p + hh + g,
+                w: aw - hw - g,
+                h: ah - hh - g,
+            },
         }
     }
 }
@@ -330,7 +370,9 @@ impl InputTarget {
             Self::EditorBody | Self::EditorName => AppId::Editor,
             Self::WebQuery => AppId::Web,
             Self::TerminalCmd => AppId::Terminal,
-            Self::WifiSsid | Self::WifiPassphrase | Self::ContainerLabel | Self::InstallerQuery => AppId::Triage,
+            Self::WifiSsid | Self::WifiPassphrase | Self::ContainerLabel | Self::InstallerQuery => {
+                AppId::Triage
+            }
         })
     }
 
@@ -621,7 +663,9 @@ impl DesktopState {
     }
 
     pub fn show_toast_for(&mut self, msg: String, now_ns: u64, time_ns: u64) {
-        self.notices.list.add_own(&msg, now_ns, crate::lock_screen::covers_desktop());
+        self.notices
+            .list
+            .add_own(&msg, now_ns, crate::lock_screen::covers_desktop());
         if crate::ended_programs::refused(&msg) {
             return;
         }
@@ -645,7 +689,11 @@ impl DesktopState {
     }
 
     pub fn focused(&self) -> Option<AppId> {
-        self.z_order.iter().rev().copied().find(|&id| self.is_visible(id))
+        self.z_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| self.is_visible(id))
     }
 
     pub fn is_focused(&self, id: AppId) -> bool {
@@ -968,7 +1016,7 @@ impl DesktopState {
 
     /// Computes effective workspace-local rectangles `(AppId, WinRect)` in back-to-front paint order.
     pub fn visible_rects(&self) -> Vec<(AppId, WinRect)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.z_order.len());
         self.visible_rects_into(&mut out);
         out
     }
@@ -1177,17 +1225,18 @@ impl EditorUiState {
 
     /// Names of the files that a restart deletes: the ones in memory and the changed text in the window.
     pub fn files_in_memory(&self) -> Vec<String> {
-        let mut names: Vec<_> = crate::cranscript::ram_list()
-            .into_iter()
-            .map(|(mut path, _)| {
-                strip_prefix_repeated_in_place(&mut path, "/ram/");
-                path
-            })
-            .collect();
-        let template = EDITOR_TEMPLATES.iter().any(|(.., source)| *source == self.source);
+        let ram = crate::cranscript::ram_list();
+        let mut names = Vec::with_capacity(ram.len() + usize::from(self.dirty));
+        for (mut path, _) in ram {
+            strip_prefix_repeated_in_place(&mut path, "/ram/");
+            names.push(path);
+        }
+        let template = EDITOR_TEMPLATES
+            .iter()
+            .any(|(.., source)| *source == self.source);
         let name = self.filename.trim_start_matches("/ram/");
         if self.dirty && !template && !names.iter().any(|known| known == name) {
-            names.push(name.into());
+            names.push(String::from(name));
         }
         names
     }
@@ -1246,12 +1295,12 @@ impl Default for TerminalUiState {
         Self {
             input: String::new(),
             input_overflow: false,
-            lines: vec![
-                TermLine {
-                    text: String::from("CranOS Bare-Metal Terminal: type `help`, shell commands, `asm <x86>`, or CranScript."),
-                    kind: 2,
-                },
-            ],
+            lines: alloc::vec![TermLine {
+                text: String::from(
+                    "CranOS Bare-Metal Terminal: type `help`, shell commands, `asm <x86>`, or CranScript.",
+                ),
+                kind: 2,
+            }],
         }
     }
 }
@@ -1293,58 +1342,66 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
     let mut out = if let Some(live) = crate::storage_bridge::try_list_dir_live(p) {
         live?
     } else if p == "/ram" || p.starts_with("/ram/") {
-        crate::cranscript::ram_list()
-            .into_iter()
-            .map(|(mut name, sz)| {
-                strip_prefix_repeated_in_place(&mut name, "/ram/");
-                FsDirEntry {
-                    name,
-                    inode: 0,
-                    is_dir: false,
-                    size: sz as u64,
-                }
-            })
-            .collect()
+        let list = crate::cranscript::ram_list();
+        let mut entries = Vec::with_capacity(list.len());
+        for (mut name, sz) in list {
+            strip_prefix_repeated_in_place(&mut name, "/ram/");
+            entries.push(FsDirEntry {
+                name,
+                inode: 0,
+                is_dir: false,
+                size: sz as u64,
+            });
+        }
+        entries
     } else if volume_kind(p) == Some("ntfs") {
         let list = crate::ntfs::list_dir(p).map_err(String::from)?;
-        list.into_iter()
-            .map(|e| FsDirEntry {
+        let mut entries = Vec::with_capacity(list.len());
+        for e in list {
+            entries.push(FsDirEntry {
                 name: e.name,
                 inode: 0,
                 is_dir: e.is_dir,
                 size: e.size,
-            })
-            .collect()
+            });
+        }
+        entries
     } else if volume_kind(p) == Some("data") {
         let list = crate::fat32::list_dir(p).map_err(String::from)?;
-        list.into_iter()
-            .map(|(name, is_dir, sz)| FsDirEntry {
+        let mut entries = Vec::with_capacity(list.len());
+        for (name, is_dir, sz) in list {
+            entries.push(FsDirEntry {
                 name,
                 inode: 0,
                 is_dir,
                 size: sz as u64,
-            })
-            .collect()
+            });
+        }
+        entries
     } else if volume_kind(p) == Some("exfat") {
         let list = crate::exfat::list_dir(p).map_err(String::from)?;
-        list.into_iter()
-            .map(|e| FsDirEntry {
+        let mut entries = Vec::with_capacity(list.len());
+        for e in list {
+            entries.push(FsDirEntry {
                 name: e.name,
                 inode: 0,
                 is_dir: e.is_dir,
                 size: e.size,
-            })
-            .collect()
+            });
+        }
+        entries
     } else if volume_kind(p) == Some("iso") {
         let list = crate::iso9660::list_dir(p).map_err(String::from)?;
-        list.into_iter()
-            .map(|e| FsDirEntry {
+        let mut entries = Vec::with_capacity(list.len());
+        for e in list {
+            entries.push(FsDirEntry {
                 name: e.name,
                 inode: 0,
                 is_dir: e.is_dir,
                 size: e.size,
-            })
-            .collect()
+            });
+        }
+        entries
     } else if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
@@ -1352,15 +1409,18 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
             .unwrap_or("/");
         let rel = if rel.is_empty() { "/" } else { rel };
         let list = crate::fat32::list_dir(rel).map_err(String::from)?;
-        list.into_iter()
-            .filter(|(name, _, _)| !crate::wifi::is_restricted_secret_path(name))
-            .map(|(name, is_dir, sz)| FsDirEntry {
-                name,
-                inode: 0,
-                is_dir,
-                size: sz as u64,
-            })
-            .collect()
+        let mut entries = Vec::with_capacity(list.len());
+        for (name, is_dir, sz) in list {
+            if !crate::wifi::is_restricted_secret_path(&name) {
+                entries.push(FsDirEntry {
+                    name,
+                    inode: 0,
+                    is_dir,
+                    size: sz as u64,
+                });
+            }
+        }
+        entries
     } else {
         crate::ext4::list_dir(p).map_err(String::from)?
     };
@@ -1420,8 +1480,8 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         return Err(String::from("access denied: reserved credential file"));
     }
     if p.starts_with("/ram/") {
-        let txt = crate::cranscript::ram_read(p)
-            .ok_or_else(|| String::from("file not found in /ram"))?;
+        let txt =
+            crate::cranscript::ram_read(p).ok_or_else(|| String::from("file not found in /ram"))?;
         let mut raw = txt.into_bytes();
         let total = raw.len() as u64;
         raw.truncate(max_bytes);
@@ -1778,8 +1838,49 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
                 (2, out, false, false)
             }
             Err(e) => {
-                let mut out = String::with_capacity(48);
-                let _ = write!(out, "sandbox: {e:?}");
+                let mut out = String::with_capacity(64);
+                out.push_str("sandbox: ");
+                match e {
+                    crate::sandbox::SandboxError::NotReady(msg) => {
+                        out.push_str("not ready: ");
+                        out.push_str(msg);
+                    }
+                    crate::sandbox::SandboxError::Assemble(msg) => {
+                        out.push_str("assemble: ");
+                        out.push_str(&msg);
+                    }
+                    crate::sandbox::SandboxError::Fault(f) => {
+                        out.push_str("fault vec=");
+                        let mut dec = [0u8; 20];
+                        let mut v = f.fault.vector;
+                        let mut pos = dec.len();
+                        loop {
+                            pos -= 1;
+                            dec[pos] = b'0' + (v % 10) as u8;
+                            v /= 10;
+                            if v == 0 {
+                                break;
+                            }
+                        }
+                        if let Ok(s) = core::str::from_utf8(&dec[pos..]) {
+                            out.push_str(s);
+                        }
+                        out.push_str(" rip=0x");
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        let mut hbuf = [0u8; 16];
+                        for (i, b) in hbuf.iter_mut().enumerate() {
+                            *b = HEX[((f.fault.rip >> ((15 - i) * 4)) & 0xF) as usize];
+                        }
+                        if let Ok(s) = core::str::from_utf8(&hbuf) {
+                            out.push_str(s);
+                        }
+                        if !f.pf_reason.is_empty() {
+                            out.push_str(" (");
+                            out.push_str(&f.pf_reason);
+                            out.push(')');
+                        }
+                    }
+                }
                 (3, out, false, false)
             }
         };

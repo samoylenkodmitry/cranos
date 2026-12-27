@@ -15,6 +15,7 @@ use cranos_runtime::net_irq::{ArmOutcome, NicIrqStats};
 use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
 use cranos_runtime::wifi::init::{FirmwareStep, WifiInitOps, WifiInitOutcome, WifiInitScheduler};
+use cranos_runtime::wifi::mlme::WifiStatusSnapshot;
 use cranos_runtime::wifi::notice::WifiLiveStatus;
 use cranos_runtime::wifi::profile::{WifiCredentials, WifiProfile, WifiProfileStore};
 
@@ -135,6 +136,7 @@ struct WifiService {
     store: WifiProfileStore,
     pending_autoconnect: bool,
     last_ui_sig: WifiUiSig,
+    status_scratch: WifiStatusSnapshot,
 }
 
 const FW_DECODE_BUDGET_NS: u64 = 2_000_000;
@@ -390,16 +392,13 @@ fn read_hw_rng64() -> Option<u64> {
     read_rdseed64().or_else(read_rdrand64)
 }
 
-/// Generates a 32-byte WPA2 SNonce strictly from hardware entropy (`RDSEED` / `RDRAND`) mixed
-/// through HMAC-SHA1 with STA MAC, monotonic counter, and timestamp. Fails closed if hardware
-/// randomness is unavailable (never falls back to predictable time-only nonces).
 fn generate_snonce(sta_mac: [u8; 6]) -> Result<[u8; 32], String> {
     let mut seed = [0u8; 64];
-    for chunk in seed[..32].chunks_exact_mut(8) {
+    for chunk in seed[..32].as_chunks_mut::<8>().0 {
         let v = read_hw_rng64().ok_or_else(|| {
             String::from("hardware RNG (RDSEED/RDRAND) unavailable for WPA2 SNonce")
         })?;
-        chunk.copy_from_slice(&v.to_le_bytes());
+        *chunk = v.to_le_bytes();
     }
     seed[32..40].copy_from_slice(&cpu::now_nanos().to_le_bytes());
     seed[40..48].copy_from_slice(&NONCE_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
@@ -451,20 +450,23 @@ impl WifiService {
     }
 
     fn try_autoconnect_from_scan(&mut self, now_ns: u64) {
-        let Some(profile) = self
-            .store
-            .best_match_for_ssids(self.ctrl.mlme().scan_results().iter().map(|b| b.ssid.as_str()))
-            .cloned()
-        else {
+        let Some(profile_ref) = self.store.best_match_for_ssids(
+            self.ctrl
+                .mlme()
+                .scan_results()
+                .iter()
+                .map(|b| b.ssid.as_str()),
+        ) else {
             return;
         };
-        let snonce = match snonce_for_profile(&profile, self.ctrl.hw().mac()) {
+        let snonce = match snonce_for_profile(profile_ref, self.ctrl.hw().mac()) {
             Ok(n) => n,
             Err(err) => {
                 kprintln!("[wifi] Auto-connect aborted: {err}");
                 return;
             }
         };
+        let profile = profile_ref.clone();
         kprintln!(
             "[wifi] Auto-connecting saved profile: {}",
             RedactedWifiProfileDisplay {
@@ -639,6 +641,7 @@ fn publish_ready_hw(mut hw: Ax200Hw) -> bool {
         store: profile_store,
         pending_autoconnect: has_autoconnect,
         last_ui_sig: WifiUiSig::default(),
+        status_scratch: WifiStatusSnapshot::default(),
     };
 
     if has_autoconnect {
@@ -811,12 +814,12 @@ pub fn connect_saved(ssid: &str) -> Result<(), String> {
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
-    let profile = svc
+    let profile_ref = svc
         .store
         .find(ssid)
-        .cloned()
         .ok_or_else(|| String::from("saved Wi-Fi profile not found"))?;
-    let snonce = snonce_for_profile(&profile, svc.ctrl.hw().mac())?;
+    let snonce = snonce_for_profile(profile_ref, svc.ctrl.hw().mac())?;
+    let profile = profile_ref.clone();
     svc.pending_autoconnect = false;
     kprintln!(
         "[wifi] Connecting saved profile: {}",
@@ -1024,31 +1027,24 @@ pub fn status_json() -> String {
     if WIFI_STOPPED.load(Ordering::Acquire) {
         let view = unavailable_status_view(false, Some("Wi-Fi device stopped"));
         let mut out = String::with_capacity(512);
-        let _ = write_wifi_status_json_into(
-            &mut out,
-            &view,
-            core::iter::empty(),
-            core::iter::empty(),
-        );
+        let _ =
+            write_wifi_status_json_into(&mut out, &view, core::iter::empty(), core::iter::empty());
         return out;
     }
 
-    let guard = WIFI_STATE.lock();
-    let Some(svc) = guard.as_ref() else {
+    let mut guard = WIFI_STATE.lock();
+    let Some(svc) = guard.as_mut() else {
         let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
         let init_err_guard = WIFI_INIT_ERROR.lock();
         let view = unavailable_status_view(airgap, init_err_guard.as_deref());
         let mut out = String::with_capacity(512);
-        let _ = write_wifi_status_json_into(
-            &mut out,
-            &view,
-            core::iter::empty(),
-            core::iter::empty(),
-        );
+        let _ =
+            write_wifi_status_json_into(&mut out, &view, core::iter::empty(), core::iter::empty());
         return out;
     };
 
-    let snap = svc.ctrl.status();
+    svc.ctrl.mlme().status_into(&mut svc.status_scratch);
+    let data_port_open = svc.ctrl.is_data_port_open();
     let hw = svc.ctrl.hw();
     let (tx_packets, rx_packets) = hw.counters();
     let (tx_errors, rx_ccmp_errors, rx_replays) = hw.error_counters();
@@ -1056,21 +1052,21 @@ pub fn status_json() -> String {
     let view = WifiStatusView {
         available: true,
         airgap_blocked: false,
-        state: snap.state.as_str(),
-        data_port_open: snap.data_port_open,
+        state: svc.status_scratch.state.as_str(),
+        data_port_open,
         mac: hw.mac(),
         fw_version: hw.firmware_version(),
-        ssid: snap.ssid.as_deref(),
-        bssid: snap.bssid,
-        channel: snap.channel,
-        freq_mhz: snap.freq_mhz,
-        rssi_dbm: snap.rssi_dbm,
-        security: snap.security.map(|s| s.as_str()),
+        ssid: svc.ctrl.mlme().current_ssid(),
+        bssid: svc.status_scratch.bssid,
+        channel: svc.status_scratch.channel,
+        freq_mhz: svc.status_scratch.freq_mhz,
+        rssi_dbm: svc.status_scratch.rssi_dbm,
+        security: svc.status_scratch.security.map(|s| s.as_str()),
         link_mode: hw.link_mode().as_str(),
         channel_width_mhz: hw.channel_width_mhz(),
         link_speed_mbps: hw.link_speed_mbps(),
-        retry_attempts: snap.retry_attempts,
-        last_error: snap.last_error.as_deref(),
+        retry_attempts: svc.status_scratch.retry_attempts,
+        last_error: svc.ctrl.last_error_str(),
         tx_packets,
         rx_packets,
         tx_errors,

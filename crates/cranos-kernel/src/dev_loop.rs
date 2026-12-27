@@ -6,7 +6,6 @@
 //! receipts (`CRNDEV01`) and a user-authorized [`AutonomyPolicy`] that the LLM can never mutate.
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -39,8 +38,8 @@ use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     write_dev_field_range_err_into, write_dev_policy_503_err_into,
     write_dev_policy_denial_err_into, write_dev_side_effect_receipt_err_into,
     write_dev_store_unavailable_into, write_dev_test_detail_into, write_dev_test_submit_json_into,
-    write_driver_trial_rev_detail_into, write_esp_cranos_path_into,
-    write_kernel_guest_stderr_into, write_kernel_trial_detail_into, write_rollback_detail_into,
+    write_driver_trial_rev_detail_into, write_esp_cranos_path_into, write_kernel_guest_stderr_into,
+    write_kernel_trial_detail_into, write_rollback_detail_into,
 };
 use cranos_runtime::tool_json_hotpath::{extract_json_str_cow, extract_json_u64};
 use cranos_runtime::tools_script_mload_hotpath::{
@@ -141,13 +140,13 @@ struct DevLoopState {
     active_bank: Option<usize>,
     store_unavailable: Option<String>,
     snapshots: SourceSnapshotStore,
-    builds: BTreeMap<u64, DevBuildReport>,
-    tests: BTreeMap<u64, DevTestReport>,
+    builds: Vec<(u64, DevBuildReport)>,
+    tests: Vec<(u64, DevTestReport)>,
     pending_build: Option<(u64, u64, [u8; 32], BuildBackend)>,
     pending_test: Option<(u64, [u8; 32])>,
     pending_driver_trial: Option<PendingDriverTrialLink>,
-    verified_trial_receipts: BTreeMap<TrialIdentityKey, u64>,
-    verified_kernel_guest_receipts: BTreeMap<[u8; 32], u64>,
+    verified_trial_receipts: Vec<(TrialIdentityKey, u64)>,
+    verified_kernel_guest_receipts: Vec<([u8; 32], u64)>,
     last_build_id: Option<u64>,
     last_test_id: Option<u64>,
 }
@@ -159,13 +158,13 @@ impl DevLoopState {
             active_bank: None,
             store_unavailable: None,
             snapshots: SourceSnapshotStore::new(),
-            builds: BTreeMap::new(),
-            tests: BTreeMap::new(),
+            builds: Vec::new(),
+            tests: Vec::new(),
             pending_build: None,
             pending_test: None,
             pending_driver_trial: None,
-            verified_trial_receipts: BTreeMap::new(),
-            verified_kernel_guest_receipts: BTreeMap::new(),
+            verified_trial_receipts: Vec::new(),
+            verified_kernel_guest_receipts: Vec::new(),
             last_build_id: None,
             last_test_id: None,
         }
@@ -204,9 +203,6 @@ fn ensure_store_available() -> Result<(), (u16, String)> {
     Ok(())
 }
 
-/// Stages a new receipt on an off-lock clone of `DevLedger`, durably commits and reconciles it
-/// against ESP two-bank storage, and ONLY publishes the committed ledger into `DEV_STATE` once
-/// verified durable. Never hands out an uncommitted receipt ID or exposes an unverified mutation.
 fn commit_new_receipt(input: NewReceipt<'_>) -> Result<u64, (u16, String)> {
     let _persist = persist_lock();
     let (mut staged, prev_gen, active_bank) = {
@@ -283,11 +279,7 @@ fn opt_hash32(obj: &JsonObject<'_>, field: &str) -> Result<Option<[u8; 32]>, (u1
         }),
         Some(Err(())) => {
             let mut msg = String::new();
-            write_dev_field_err_into(
-                &mut msg,
-                field,
-                "must be a 64-character hex SHA-256 string",
-            );
+            write_dev_field_err_into(&mut msg, field, "must be a 64-character hex SHA-256 string");
             Err((400, msg))
         }
     }
@@ -324,14 +316,75 @@ fn opt_u64_range(
     }
 }
 
-fn trim_map<T>(map: &mut BTreeMap<u64, T>) {
-    while map.len() > MAX_TRACKED_JOBS {
-        if let Some(&oldest) = map.keys().next() {
-            map.remove(&oldest);
-        } else {
-            break;
+fn upsert_bounded_job<T>(jobs: &mut Vec<(u64, T)>, id: u64, val: T) {
+    if jobs.last().is_some_and(|(last_id, _)| id > *last_id) {
+        if jobs.len() >= MAX_TRACKED_JOBS {
+            let excess = jobs.len() - MAX_TRACKED_JOBS + 1;
+            jobs.drain(0..excess);
+        }
+        jobs.push((id, val));
+        return;
+    }
+    match jobs.binary_search_by_key(&id, |(k, _)| *k) {
+        Ok(idx) => jobs[idx].1 = val,
+        Err(pos) => {
+            jobs.insert(pos, (id, val));
+            if jobs.len() > MAX_TRACKED_JOBS {
+                let excess = jobs.len() - MAX_TRACKED_JOBS;
+                jobs.drain(0..excess);
+            }
         }
     }
+}
+
+fn get_job<T>(jobs: &[(u64, T)], id: u64) -> Option<&T> {
+    let idx = jobs.binary_search_by_key(&id, |(k, _)| *k).ok()?;
+    Some(&jobs[idx].1)
+}
+
+fn upsert_bounded_receipt<K: Eq>(entries: &mut Vec<(K, u64)>, key: K, receipt_id: u64) {
+    if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+        *existing = receipt_id;
+        return;
+    }
+    if entries.len() >= MAX_VERIFIED_TRIAL_RECEIPTS
+        && let Some((min_idx, _)) = entries.iter().enumerate().min_by_key(|(_, (_, rid))| *rid)
+    {
+        entries.swap_remove(min_idx);
+    }
+    entries.push((key, receipt_id));
+}
+
+fn remove_trial_receipt(
+    entries: &mut Vec<(TrialIdentityKey, u64)>,
+    name: &str,
+    rev: u32,
+    sha: [u8; 32],
+    src: Option<[u8; 32]>,
+) {
+    if let Some(pos) = entries
+        .iter()
+        .position(|((k_name, k_rev, k_sha, k_src), _)| {
+            k_name == name && *k_rev == rev && *k_sha == sha && *k_src == src
+        })
+    {
+        entries.swap_remove(pos);
+    }
+}
+
+fn find_trial_receipt(
+    entries: &[(TrialIdentityKey, u64)],
+    name: &str,
+    rev: u32,
+    sha: [u8; 32],
+    src: Option<[u8; 32]>,
+) -> Option<u64> {
+    entries
+        .iter()
+        .find(|((k_name, k_rev, k_sha, k_src), _)| {
+            k_name == name && *k_rev == rev && *k_sha == sha && *k_src == src
+        })
+        .map(|(_, rid)| *rid)
 }
 
 /// Restores the crash-safe two-bank development receipt ledger and user-authorized autonomy policy
@@ -365,10 +418,6 @@ pub fn restore() {
     }
 }
 
-/// Attempts to durably commit the receipt for a completed `driver.trial` job.
-/// Retains `pending_driver_trial` on commit failure so subsequent explicit operations retry rather
-/// than silently dropping the job's receipt linkage, while avoiding per-frame I/O hammering in
-/// background `poll()` when `force_retry` is `false`.
 fn flush_pending_driver_trial(force_retry: bool) -> Result<(), (u16, String)> {
     let job_id = {
         let st = DEV_STATE.lock();
@@ -415,22 +464,17 @@ fn flush_pending_driver_trial(force_retry: bool) -> Result<(), (u16, String)> {
             {
                 st.pending_driver_trial = None;
             }
-            let key = (link.name, link.revision, elf_sha256, link.source_sha256);
             if passed {
-                st.verified_trial_receipts.insert(key, receipt_id);
-                while st.verified_trial_receipts.len() > MAX_VERIFIED_TRIAL_RECEIPTS {
-                    let Some(oldest_key) = st
-                        .verified_trial_receipts
-                        .iter()
-                        .min_by_key(|(_, rec_id)| **rec_id)
-                        .map(|(k, _)| k.clone())
-                    else {
-                        break;
-                    };
-                    st.verified_trial_receipts.remove(&oldest_key);
-                }
+                let key = (link.name, link.revision, elf_sha256, link.source_sha256);
+                upsert_bounded_receipt(&mut st.verified_trial_receipts, key, receipt_id);
             } else {
-                st.verified_trial_receipts.remove(&key);
+                remove_trial_receipt(
+                    &mut st.verified_trial_receipts,
+                    &link.name,
+                    link.revision,
+                    elf_sha256,
+                    link.source_sha256,
+                );
             }
             Ok(())
         }
@@ -512,8 +556,7 @@ pub fn poll() -> bool {
         }
         let mut st = DEV_STATE.lock();
         st.pending_build = None;
-        st.builds.insert(rep.build_id, rep);
-        trim_map(&mut st.builds);
+        upsert_bounded_job(&mut st.builds, rep.build_id, rep);
     }
 
     // 2. Poll async isolated headless test worker slot.
@@ -571,22 +614,13 @@ pub fn poll() -> bool {
             && rep.ok
             && let Some(rid) = rep.receipt_id
         {
-            st.verified_kernel_guest_receipts
-                .insert(rep.artifact_sha256, rid);
-            while st.verified_kernel_guest_receipts.len() > MAX_VERIFIED_TRIAL_RECEIPTS {
-                let Some(oldest_key) = st
-                    .verified_kernel_guest_receipts
-                    .iter()
-                    .min_by_key(|(_, rec_id)| **rec_id)
-                    .map(|(k, _)| *k)
-                else {
-                    break;
-                };
-                st.verified_kernel_guest_receipts.remove(&oldest_key);
-            }
+            upsert_bounded_receipt(
+                &mut st.verified_kernel_guest_receipts,
+                rep.artifact_sha256,
+                rid,
+            );
         }
-        st.tests.insert(rep.test_id, rep);
-        trim_map(&mut st.tests);
+        upsert_bounded_job(&mut st.tests, rep.test_id, rep);
     }
 
     // 3. Record chained kernel receipt as soon as a tracked `driver.trial` finishes.
@@ -708,8 +742,8 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     return Err((404, format_dev_id_mismatch_err("build", running_id)));
                 }
                 let info = DEV_STATE.lock().pending_build;
-                let (sid, sha, bk) =
-                    info.map_or((0, [0; 32], BuildBackend::NativeProcess), |(_, s, h, b)| {
+                let (sid, sha, bk) = info
+                    .map_or((0, [0; 32], BuildBackend::NativeProcess), |(_, s, h, b)| {
                         (s, h, b)
                     });
                 let cancelled = slot.cancel(running_id, || DevBuildReport {
@@ -757,7 +791,8 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
             };
             let mut st = DEV_STATE.lock();
             st.pending_build = None;
-            st.builds.insert(
+            upsert_bounded_job(
+                &mut st.builds,
                 id,
                 DevBuildReport {
                     build_id: id,
@@ -776,7 +811,6 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     error: Some(String::from("build cancelled")),
                 },
             );
-            trim_map(&mut st.builds);
             drop(st);
             match commit_res {
                 Ok(receipt_id) => {
@@ -853,7 +887,8 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
             };
             let mut st = DEV_STATE.lock();
             st.pending_test = None;
-            st.tests.insert(
+            upsert_bounded_job(
+                &mut st.tests,
                 id,
                 DevTestReport {
                     test_id: id,
@@ -871,7 +906,6 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     error: Some(String::from("test cancelled")),
                 },
             );
-            trim_map(&mut st.tests);
             drop(st);
             match commit_res {
                 Ok(receipt_id) => {
@@ -903,11 +937,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
     }
 }
 
-/// Enforces `AutonomyPolicy` on the legacy `driver` LLM tool so the model cannot bypass policy.
-pub(crate) fn authorize_llm_driver_action(
-    action: &str,
-    name: Option<&str>,
-) -> Result<(), String> {
+pub(crate) fn authorize_llm_driver_action(action: &str, name: Option<&str>) -> Result<(), String> {
     let subject = name.unwrap_or("driver");
     match action {
         "trial" => check_policy_or_record_denial(
@@ -960,7 +990,6 @@ pub(crate) fn authorize_llm_driver_action(
     }
 }
 
-/// Enforces `AutonomyPolicy` on the legacy `boot_slots` LLM tool so the model cannot bypass policy.
 pub(crate) fn authorize_llm_boot_slot_action(action: &str) -> Result<(), String> {
     match action {
         "arm_last" => check_policy_or_record_denial(
@@ -1003,7 +1032,7 @@ pub fn test_status_json(id: u64) -> String {
         return out;
     }
     let st = DEV_STATE.lock();
-    let Some(rep) = st.tests.get(&id) else {
+    let Some(rep) = get_job(&st.tests, id) else {
         let mut out = String::with_capacity(64);
         write_dev_test_unknown_json_into(&mut out, id);
         return out;
@@ -1223,17 +1252,19 @@ fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
     Ok(out)
 }
 
-fn handle_source_search(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_source_search(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     ensure_store_available()?;
     let query_cow = opt_str(obj, "query")?;
     let query = query_cow
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| (400, String::from("source.search requires non-empty 'query'")))?;
+        .ok_or_else(|| {
+            (
+                400,
+                String::from("source.search requires non-empty 'query'"),
+            )
+        })?;
     let snapshot_id = opt_u64_id(obj, "snapshot_id")?;
     let limit = opt_u64_range(obj, "limit", 1, 25)?.map_or(10usize, |n| n as usize);
 
@@ -1279,20 +1310,26 @@ fn handle_source_search(
     Ok(out)
 }
 
-fn handle_source_patch(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
-    check_policy_or_record_denial(caller, DevOp::SourcePatch, false, "source.patch", None, None)?;
+fn handle_source_patch(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
+    check_policy_or_record_denial(
+        caller,
+        DevOp::SourcePatch,
+        false,
+        "source.patch",
+        None,
+        None,
+    )?;
     let parent_id = opt_u64_id(obj, "parent_id")?;
-    let mut patches = Vec::new();
+    let mut patches: Vec<(Cow<'_, str>, Option<Cow<'_, str>>)> = Vec::new();
     obj.visit_patch_files_object("files", |path, text| {
-        patches.push((path.into_owned(), text.map(|t| t.into_owned().into_bytes())));
+        patches.push((path, text));
     })
     .map_err(|err| match err {
         JsonPatchFilesError::NotAnObject => (
             400,
-            String::from("source.patch requires object field 'files' mapping paths to UTF-8 strings or null"),
+            String::from(
+                "source.patch requires object field 'files' mapping paths to UTF-8 strings or null",
+            ),
         ),
         JsonPatchFilesError::InvalidValue { key } => (
             400,
@@ -1303,11 +1340,16 @@ fn handle_source_patch(
             ),
         ),
     })?;
+    let mut borrowed = Vec::with_capacity(patches.len());
+    for (p, t) in &patches {
+        borrowed.push((p.as_ref(), t.as_deref().map(str::as_bytes)));
+    }
     // Stage snapshot off-lock on a clone and publish it ONLY after durable receipt commit succeeds.
     let mut staged_snapshots = DEV_STATE.lock().snapshots.clone();
-    let snap = staged_snapshots
-        .create_snapshot(parent_id, &patches)
+    let (snap_id, _snap_sha) = staged_snapshots
+        .create_snapshot_borrowed_id(parent_id, &borrowed)
         .map_err(|e| (422, e))?;
+    let snap = staged_snapshots.get(snap_id).expect("created snapshot");
     let mut detail = String::with_capacity(40);
     write_source_patch_detail_into(&mut detail, snap.id, snap.files.len());
     let mut subject = String::with_capacity(24);
@@ -1324,8 +1366,7 @@ fn handle_source_patch(
         parent_receipt_id: None,
         detail: &detail,
     })?;
-    DEV_STATE.lock().snapshots = staged_snapshots;
-    let mut out = String::new();
+    let mut out = String::with_capacity(192);
     write_dev_source_patch_json_into(
         &mut out,
         receipt_id,
@@ -1334,13 +1375,11 @@ fn handle_source_patch(
         &snap.sha256,
         snap.files.keys().map(String::as_str),
     );
+    DEV_STATE.lock().snapshots = staged_snapshots;
     Ok(out)
 }
 
-fn handle_build_submit(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_build_submit(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let snapshot_id = opt_u64_id(obj, "snapshot_id")?;
     let expected_sha = opt_hash32(obj, "source_sha256")?;
     let (snap_id, src_sha, files_owned) = {
@@ -1350,7 +1389,12 @@ fn handle_build_submit(
             (None, Some(h)) => st.snapshots.get_by_sha256(h),
             (None, None) => st.snapshots.latest(),
         };
-        let snap = found.ok_or_else(|| (404, String::from("no matching immutable source snapshot found")))?;
+        let snap = found.ok_or_else(|| {
+            (
+                404,
+                String::from("no matching immutable source snapshot found"),
+            )
+        })?;
         if let Some(exp) = expected_sha
             && snap.sha256 != exp
         {
@@ -1359,11 +1403,10 @@ fn handle_build_submit(
                 String::from("declared source_sha256 does not match immutable snapshot digest"),
             ));
         }
-        let files_owned: Vec<(String, Vec<u8>)> = snap
-            .files
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut files_owned = Vec::with_capacity(snap.files.len());
+        for (k, v) in &snap.files {
+            files_owned.push((k.clone(), v.clone()));
+        }
         (snap.id, snap.sha256, files_owned)
     };
     let mut subject = String::with_capacity(24);
@@ -1439,16 +1482,19 @@ fn handle_build_submit(
     let build_id = {
         let mut slot = build_slot();
         if slot.busy() {
-            return Err((409, String::from("a dev build.submit job is already running")));
+            return Err((
+                409,
+                String::from("a dev build.submit job is already running"),
+            ));
         }
         let receipt = slot
             .start(|| {
                 let build_id = build_service::begin_build();
                 (build_id, async move {
-                    let refs: Vec<(&str, &[u8])> = files_owned
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_slice()))
-                        .collect();
+                    let mut refs = Vec::with_capacity(files_owned.len());
+                    for (k, v) in &files_owned {
+                        refs.push((k.as_str(), v.as_slice()));
+                    }
                     let req = WorkspaceRequest {
                         backend,
                         files: &refs,
@@ -1479,13 +1525,18 @@ fn handle_build_submit(
                                         false,
                                         None,
                                         None,
-                                        Some(String::from("build produced no published ELF artifact")),
+                                        Some(String::from(
+                                            "build produced no published ELF artifact",
+                                        )),
                                     ),
                                     Err(err) => (
                                         false,
                                         None,
                                         None,
-                                        Some(join2("build produced no published ELF artifact: ", &err)),
+                                        Some(join2(
+                                            "build produced no published ELF artifact: ",
+                                            &err,
+                                        )),
                                     ),
                                 },
                             };
@@ -1571,7 +1622,7 @@ fn handle_build_status(obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
         return Ok(out);
     }
     let st = DEV_STATE.lock();
-    let Some(rep) = st.builds.get(&id) else {
+    let Some(rep) = get_job(&st.builds, id) else {
         return Err((404, format_unknown_build_id_err(id)));
     };
     let mut out = String::with_capacity(
@@ -1602,10 +1653,7 @@ fn handle_build_status(obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     Ok(out)
 }
 
-fn handle_test_run(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_test_run(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     // Allow polling an existing test run by strict positive `test_id` without re-launching.
     if let Some(tid) = opt_u64_id(obj, "test_id")? {
         return Ok(test_status_json(tid));
@@ -1656,12 +1704,12 @@ fn handle_test_run(
                 build_service::build_output(Some(bid), artifact.as_deref(), is_kernel_guest)
                     .map_err(|e| (422, e))?;
             let actual_sha = sha256(&bytes);
-            let parent = DEV_STATE
-                .lock()
-                .builds
-                .get(&bid)
-                .filter(|rep| rep.ok && rep.artifact_sha256 == Some(actual_sha))
-                .and_then(|rep| rep.receipt_id);
+            let parent = {
+                let st = DEV_STATE.lock();
+                get_job(&st.builds, bid)
+                    .filter(|rep| rep.ok && rep.artifact_sha256 == Some(actual_sha))
+                    .and_then(|rep| rep.receipt_id)
+            };
             (bytes, parent)
         }
         (None, Some(esp_name)) => {
@@ -1670,8 +1718,8 @@ fn handle_test_run(
             }
             let mut path = String::new();
             write_esp_cranos_path_into(&mut path, esp_name);
-            let bytes = fat32::read_complete(&path, max_elf_bytes)
-                .map_err(|e| (422, String::from(e)))?;
+            let bytes =
+                fat32::read_complete(&path, max_elf_bytes).map_err(|e| (422, String::from(e)))?;
             (bytes, None)
         }
         (None, None) => {
@@ -1711,7 +1759,10 @@ fn handle_test_run(
     let test_id = {
         let mut slot = test_slot();
         if slot.busy() {
-            return Err((409, String::from("a dev test.run worker is already running")));
+            return Err((
+                409,
+                String::from("a dev test.run worker is already running"),
+            ));
         }
         let receipt = slot
             .start(|| {
@@ -1780,7 +1831,9 @@ fn handle_test_run(
                         ..WorkerConfig::default()
                     };
                     match HeadlessProcess::load(&elf, cfg) {
-                        Ok(proc) => match worker::run_loaded_worker(proc, Workspace::default()).await {
+                        Ok(proc) => match worker::run_loaded_worker(proc, Workspace::default())
+                            .await
+                        {
                             Ok((out, _ws)) => {
                                 let ok = out.exit_code == 0 && out.fault_vector.is_none();
                                 DevTestReport {
@@ -1796,8 +1849,9 @@ fn handle_test_run(
                                     receipt_error: None,
                                     stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                                     stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                                    error: (!ok)
-                                        .then(|| format_worker_exited_err(out.exit_code, out.fault_vector)),
+                                    error: (!ok).then(|| {
+                                        format_worker_exited_err(out.exit_code, out.fault_vector)
+                                    }),
                                 }
                             }
                             Err(err) => DevTestReport {
@@ -1849,26 +1903,16 @@ fn handle_test_run(
     Ok(out)
 }
 
-fn handle_driver_trial(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_driver_trial(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let name_cow = opt_str(obj, "name")?;
     let name = name_cow.as_deref().unwrap_or("driver");
-    let revision = opt_u64_range(obj, "revision", 1, u64::from(u32::MAX))?
-        .map_or(1u32, |n| n as u32);
+    let revision =
+        opt_u64_range(obj, "revision", 1, u64::from(u32::MAX))?.map_or(1u32, |n| n as u32);
     let build_id = opt_u64_id(obj, "build_id")?;
     let artifact = opt_str(obj, "artifact")?;
     let esp_elf = opt_str(obj, "elf")?;
     let declared_src = opt_hash32(obj, "source_sha256")?;
-    check_policy_or_record_denial(
-        caller,
-        DevOp::DriverTrial,
-        false,
-        name,
-        declared_src,
-        None,
-    )?;
+    check_policy_or_record_denial(caller, DevOp::DriverTrial, false, name, declared_src, None)?;
     flush_pending_driver_trial(true)?;
 
     // Derive authoritative source digest and build parent receipt strictly from the exact
@@ -1892,26 +1936,33 @@ fn handle_driver_trial(
                 build_service::build_output(Some(bid), artifact.as_deref(), false)
                     .map_err(|e| (422, e))?;
             let actual_elf_sha = sha256(&bytes);
-            let maybe_rep = DEV_STATE.lock().builds.get(&bid).map(|rep| {
-                (
-                    rep.ok,
-                    rep.artifact_sha256,
-                    rep.receipt_id,
-                    rep.source_sha256,
-                )
-            });
+            let maybe_rep = {
+                let st = DEV_STATE.lock();
+                get_job(&st.builds, bid).map(|rep| {
+                    (
+                        rep.ok,
+                        rep.artifact_sha256,
+                        rep.receipt_id,
+                        rep.source_sha256,
+                    )
+                })
+            };
             match maybe_rep {
                 Some((rep_ok, rep_art_sha, rep_receipt_id, rep_src_sha)) => {
                     if !rep_ok || rep_art_sha != Some(actual_elf_sha) {
                         return Err((
                             422,
-                            String::from("build artifact digest does not match authoritative build report"),
+                            String::from(
+                                "build artifact digest does not match authoritative build report",
+                            ),
                         ));
                     }
                     let Some(build_rec_id) = rep_receipt_id else {
                         return Err((
                             422,
-                            String::from("build receipt was not durably committed; refusing unverified lineage"),
+                            String::from(
+                                "build receipt was not durably committed; refusing unverified lineage",
+                            ),
                         ));
                     };
                     if let Some(decl) = declared_src
@@ -1919,7 +1970,9 @@ fn handle_driver_trial(
                     {
                         return Err((
                             422,
-                            String::from("declared source_sha256 does not match authoritative build source digest"),
+                            String::from(
+                                "declared source_sha256 does not match authoritative build source digest",
+                            ),
                         ));
                     }
                     (Some(rep_src_sha), Some(build_rec_id))
@@ -1928,7 +1981,9 @@ fn handle_driver_trial(
                     if declared_src.is_some() {
                         return Err((
                             422,
-                            String::from("cannot attach unverified source_sha256 without an authoritative dev build report"),
+                            String::from(
+                                "cannot attach unverified source_sha256 without an authoritative dev build report",
+                            ),
                         ));
                     }
                     (None, None)
@@ -1939,7 +1994,9 @@ fn handle_driver_trial(
             if declared_src.is_some() {
                 return Err((
                     422,
-                    String::from("cannot attach source_sha256 to an external ESP binary without matching build_id"),
+                    String::from(
+                        "cannot attach source_sha256 to an external ESP binary without matching build_id",
+                    ),
                 ));
             }
             (None, None)
@@ -1976,7 +2033,8 @@ fn handle_driver_trial(
     if let Some(job_id) = extract_json_u64(&resp, "id") {
         let mut st = DEV_STATE.lock();
         // Starting a new trial supersedes any prior verified trial receipt for this driver name.
-        st.verified_trial_receipts.retain(|(k_name, _, _, _), _| k_name != name);
+        st.verified_trial_receipts
+            .retain(|((k_name, _, _, _), _)| k_name != name);
         st.pending_driver_trial = Some(PendingDriverTrialLink {
             job_id,
             name: String::from(name),
@@ -1990,13 +2048,14 @@ fn handle_driver_trial(
     Ok(resp)
 }
 
-fn handle_driver_install(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_driver_install(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let flush_res = flush_pending_driver_trial(true);
-    let name_cow = opt_str(obj, "name")?
-        .ok_or_else(|| (400, String::from("driver.install requires string field 'name'")))?;
+    let name_cow = opt_str(obj, "name")?.ok_or_else(|| {
+        (
+            400,
+            String::from("driver.install requires string field 'name'"),
+        )
+    })?;
     let name = name_cow.as_ref();
     let rev_check = opt_u64_id(obj, "revision")?;
     let src_check = opt_hash32(obj, "source_sha256")?;
@@ -2009,35 +2068,39 @@ fn handle_driver_install(
         Some((_rev, elf_sha, src_sha, is_pci)) => (is_pci, Some(elf_sha), src_sha),
         None => (false, None, None),
     };
-    check_policy_or_record_denial(
-        caller,
-        DevOp::DriverInstall,
-        is_pci,
-        name,
-        src_sha,
-        elf_sha,
-    )?;
+    check_policy_or_record_denial(caller, DevOp::DriverInstall, is_pci, name, src_sha, elf_sha)?;
     // Fail closed if the completed trial receipt still could not be durably committed.
     flush_res?;
 
     // Tie the install receipt strictly to the exact durable passing trial identity (including
     // revision and digests) rather than scanning older revisions by digest alone.
     let (parent_receipt_id, verified_key) = if let Some((pending_rev, sha, src, _)) = pending_info {
-        let key = (String::from(name), pending_rev, sha, src);
-        let Some(trial_rec_id) = DEV_STATE.lock().verified_trial_receipts.get(&key).copied() else {
+        let Some(trial_rec_id) = find_trial_receipt(
+            &DEV_STATE.lock().verified_trial_receipts,
+            name,
+            pending_rev,
+            sha,
+            src,
+        ) else {
             return Err((
                 422,
                 format_no_passing_driver_trial_receipt_err(name, pending_rev),
             ));
         };
-        (Some(trial_rec_id), Some(key))
+        (Some(trial_rec_id), Some((pending_rev, sha, src)))
     } else {
         (None, None)
     };
     match driver_host::install_from_dev_op(name, rev_check, elf_check, src_check) {
         Ok(resp) => {
-            if let Some(ref key) = verified_key {
-                DEV_STATE.lock().verified_trial_receipts.remove(key);
+            if let Some((pending_rev, sha, src)) = verified_key {
+                remove_trial_receipt(
+                    &mut DEV_STATE.lock().verified_trial_receipts,
+                    name,
+                    pending_rev,
+                    sha,
+                    src,
+                );
             }
             match commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
@@ -2083,10 +2146,12 @@ fn handle_driver_install(
     }
 }
 
+type KernelTrialOutcome = Result<(String, Option<[u8; 32]>, Option<u64>), String>;
+
 fn finish_kernel_trial_receipt(
     caller: DevCaller,
     tries: u32,
-    res: Result<(String, Option<[u8; 32]>, Option<u64>), String>,
+    res: KernelTrialOutcome,
 ) -> Result<String, (u16, String)> {
     match res {
         Ok((resp, digest, verified_guest)) => {
@@ -2146,7 +2211,14 @@ fn parse_kernel_trial(
     caller: DevCaller,
     obj: &JsonObject<'_>,
 ) -> Result<ParsedKernelTrial, (u16, String)> {
-    check_policy_or_record_denial(caller, DevOp::KernelTrial, false, "kernel:slot_b", None, None)?;
+    check_policy_or_record_denial(
+        caller,
+        DevOp::KernelTrial,
+        false,
+        "kernel:slot_b",
+        None,
+        None,
+    )?;
     let tries = opt_u64_range(obj, "tries", 1, 5)?.map_or(2u32, |n| n as u32);
     let build_id = opt_u64_id(obj, "build_id")?;
     let artifact = opt_str(obj, "artifact")?.map(Cow::into_owned);
@@ -2174,8 +2246,9 @@ fn check_guest_verified(digest: [u8; 32], require_guest_test: bool) -> Result<Op
     let verified_guest = DEV_STATE
         .lock()
         .verified_kernel_guest_receipts
-        .get(&digest)
-        .copied();
+        .iter()
+        .find(|(k, _)| *k == digest)
+        .map(|(_, rid)| *rid);
     if require_guest_test && verified_guest.is_none() {
         Err(String::from(
             "kernel.trial requires a passing kernel_guest test.run receipt for this candidate SHA-256",
@@ -2214,10 +2287,7 @@ async fn handle_kernel_trial_later(
     finish_kernel_trial_receipt(caller, req.tries, res)
 }
 
-fn handle_kernel_trial(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_kernel_trial(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let req = parse_kernel_trial(caller, obj)?;
     let res = if let Some(bid) = req.build_id {
         let (_name, bytes) = build_service::build_output(Some(bid), req.artifact.as_deref(), true)
@@ -2243,8 +2313,7 @@ fn finish_kernel_promote_receipt(
 ) -> Result<String, (u16, String)> {
     match res {
         Ok(resp) => {
-            let digest = extract_json_str_cow(&resp, "sha256")
-                .and_then(|s| hex_decode_32(&s).ok());
+            let digest = extract_json_str_cow(&resp, "sha256").and_then(|s| hex_decode_32(&s).ok());
             match commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::KernelPromote,
@@ -2318,7 +2387,14 @@ fn handle_kernel_promote(caller: DevCaller) -> Result<String, (u16, String)> {
 }
 
 async fn handle_rollback_kernel_later(caller: DevCaller) -> Result<String, (u16, String)> {
-    check_policy_or_record_denial(caller, DevOp::Rollback, false, "kernel:recovery", None, None)?;
+    check_policy_or_record_denial(
+        caller,
+        DevOp::Rollback,
+        false,
+        "kernel:recovery",
+        None,
+        None,
+    )?;
     let res = boot_slots::clear_slot_b_later().await;
     finish_rollback_receipt(caller, "kernel", "kernel:recovery", res)
 }
@@ -2376,17 +2452,16 @@ fn finish_rollback_receipt(
     }
 }
 
-fn handle_rollback(
-    caller: DevCaller,
-    obj: &JsonObject<'_>,
-) -> Result<String, (u16, String)> {
+fn handle_rollback(caller: DevCaller, obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let target_cow = opt_str(obj, "target")?;
     let target = target_cow.as_deref().unwrap_or("driver");
     let driver_name = match target {
-        "driver" => Some(
-            opt_str(obj, "name")?
-                .ok_or_else(|| (400, String::from("driver rollback requires string field 'name'")))?,
-        ),
+        "driver" => Some(opt_str(obj, "name")?.ok_or_else(|| {
+            (
+                400,
+                String::from("driver rollback requires string field 'name'"),
+            )
+        })?),
         "kernel" => None,
         other => {
             return Err((

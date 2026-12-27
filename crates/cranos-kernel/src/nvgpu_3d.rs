@@ -57,15 +57,12 @@ const NVC597_SET_SHADER_LOCAL_MEMORY_WINDOW: u32 = 0x077C;
 const NVC597_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
 const NVC597_SET_COLOR_TARGET_A_0: u32 = 0x0800;
 const NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8: u32 = 0x0000_00D5;
-#[allow(dead_code)]
 const NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8: u32 = 0x0000_00CF;
-#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_COLOR_TARGET_FORMAT_V_R8: u32 = 0x0000_00F3;
 const NVC597_SET_COLOR_TARGET_MEMORY_LAYOUT_PITCH: u32 = 1 << 12;
 const NVC597_SET_VERTEX_ARRAY_START: u32 = 0x0D74;
 const NVC597_SET_COLOR_CLEAR_VALUE_0: u32 = 0x0D80;
 const NVC597_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0DA4;
-#[allow(dead_code)]
 const NVC597_SET_SCISSOR_ENABLE_0: u32 = 0x0E00;
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_VERTEX_STREAM_SUBSTITUTE_A: u32 = 0x0F84;
@@ -283,7 +280,7 @@ impl TicDesc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub enum SamplerAddress {
     Wrap = 0,
     Mirror = 1,
@@ -508,7 +505,6 @@ const fn color_target_fmt(bpp: u32, bgra: bool) -> u32 {
 }
 
 /// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8`, `BGRA8`, or `R8` color target 0.
-#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn emit_bind_color_target_pitch_bpp(
     pb: &mut Vec<u32>,
     dst_va: u64,
@@ -891,7 +887,6 @@ pub fn emit_invalidate_shaders(pb: &mut Vec<u32>) {
 }
 
 /// Emits one vertex attribute format word at `location`.
-#[allow(dead_code)]
 pub fn emit_vertex_attr(pb: &mut Vec<u32>, location: u32, encoded: u32) {
     if location < 32 {
         pb.extend_from_slice(&[
@@ -902,7 +897,6 @@ pub fn emit_vertex_attr(pb: &mut Vec<u32>, location: u32, encoded: u32) {
 }
 
 /// Emits scissor rectangle `x, y, width, height` on viewport 0.
-#[allow(dead_code)]
 pub fn emit_scissor(pb: &mut Vec<u32>, x: u32, y: u32, width: u32, height: u32) {
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_SCISSOR_ENABLE_0, 3),

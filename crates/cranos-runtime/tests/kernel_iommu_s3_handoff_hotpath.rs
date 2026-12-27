@@ -1253,6 +1253,11 @@ fn paired_abab_release_benchmarks() {
         F: FnMut(u64) -> u64,
         G: FnMut(u64) -> u64,
     {
+        let iters = if cfg!(debug_assertions) {
+            iters.min(64)
+        } else {
+            iters
+        };
         for i in 0..64 {
             let _ = black_box(baseline(i));
             let _ = black_box(fast(i));

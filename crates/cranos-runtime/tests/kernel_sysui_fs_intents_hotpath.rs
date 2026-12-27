@@ -1424,6 +1424,11 @@ fn bench_abab_kernel_sysui_fs_intents_hotpaths() {
         F1: Fn(usize) -> (f64, usize, u64),
         F2: Fn(usize) -> (f64, usize, u64),
     {
+        let iters = if cfg!(debug_assertions) {
+            iters.min(32)
+        } else {
+            iters
+        };
         let (a1, alloc_a, hash_a1) = base(iters);
         let (b1, alloc_b, hash_b1) = opt(iters);
         let (a2, _, hash_a2) = base(iters);

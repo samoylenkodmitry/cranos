@@ -16,22 +16,27 @@ use cranos_runtime::windows_container::{
 use super::*;
 use crate::ntfs::{Disk, Places, places, windows_disk};
 
-/// The agent of CranOS for Windows. A build without it opens no Windows program.
 static AGENT: &[u8] = include_bytes!(env!("CRANOS_WINDOWS_AGENT_FILE"));
 
 impl UefiDiskSet {
-    /// Adds the disk with the agent to the disk of Windows.
     pub(super) fn add_agent_disk(&mut self) -> Result<(), String> {
         if AGENT.is_empty() {
-            return Err(String::from("this build of CranOS has no agent for Windows"));
+            return Err(String::from(
+                "this build of CranOS has no agent for Windows",
+            ));
         }
         let bytes = Arc::new(agent_disk(AGENT));
         let sectors = bytes.len() as u64 / NVME_SECTOR_BYTES;
-        self.namespaces.push(GuestDisk::new(DiskSource::Memory { name: "agent", bytes }, sectors));
+        self.namespaces.push(GuestDisk::new(
+            DiskSource::Memory {
+                name: "agent",
+                bytes,
+            },
+            sectors,
+        ));
         Ok(())
     }
 
-    /// Lets Windows open the agent instead of its desktop.
     pub(super) fn write_settings(&mut self) -> Result<(), String> {
         let disk = self.namespaces.first_mut().ok_or("the guest has no disk")?;
         let layer = Layer(RefCell::new(LayerState {
@@ -39,8 +44,11 @@ impl UefiDiskSet {
             budget: &mut self.budget,
             scratch: Vec::new(),
         }));
-        for start in partitions(|sector, to| (&layer).read(sector * NVME_SECTOR_BYTES, to).is_ok())? {
-            let Some(software) = places(&layer, start, SOFTWARE)? else { continue };
+        for start in partitions(|sector, to| (&layer).read(sector * NVME_SECTOR_BYTES, to).is_ok())?
+        {
+            let Some(software) = places(&layer, start, SOFTWARE)? else {
+                continue;
+            };
             // Windows writes the last settings when it closes its disk.
             let not_closed = |why: &str| {
                 let mut msg = String::with_capacity(40 + why.len());
@@ -50,9 +58,18 @@ impl UefiDiskSet {
             if let Some(why) = windows_disk(&layer, 0, start).closes(FsKind::Ntfs, true) {
                 return Err(not_closed(why));
             }
-            let system = places(&layer, start, SYSTEM)?.ok_or("this Windows has no settings for its disks")?;
-            let mut system = Registry::open(LayerFile { layer: &layer, places: system }).map_err(not_closed)?;
-            let mut software = Registry::open(LayerFile { layer: &layer, places: software }).map_err(not_closed)?;
+            let system = places(&layer, start, SYSTEM)?
+                .ok_or("this Windows has no settings for its disks")?;
+            let mut system = Registry::open(LayerFile {
+                layer: &layer,
+                places: system,
+            })
+            .map_err(not_closed)?;
+            let mut software = Registry::open(LayerFile {
+                layer: &layer,
+                places: software,
+            })
+            .map_err(not_closed)?;
             let letter = give_letter(&mut system)?;
             set_clock(&mut system, letter)?;
             set_programs(&mut software, letter)?;
@@ -69,7 +86,6 @@ struct LayerState<'a> {
     scratch: Vec<u8>,
 }
 
-/// A disk of the guest with its changed blocks.
 struct Layer<'a>(RefCell<LayerState<'a>>);
 
 const STACK_SECTOR_BYTES: usize = 4096;
@@ -141,7 +157,6 @@ struct LayerFile<'a, 'b> {
 }
 
 impl LayerFile<'_, '_> {
-    /// Calls `part` with each place on the disk that holds a piece of the wanted bytes.
     fn each(
         &self,
         mut at: u64,
@@ -172,10 +187,14 @@ impl LayerFile<'_, '_> {
 
 impl File for LayerFile<'_, '_> {
     fn read(&mut self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
-        self.each(at, to.len(), |place, range| self.layer.read(place, &mut to[range]))
+        self.each(at, to.len(), |place, range| {
+            self.layer.read(place, &mut to[range])
+        })
     }
 
     fn write(&mut self, at: u64, from: &[u8]) -> Result<(), &'static str> {
-        self.each(at, from.len(), |place, range| self.layer.write(place, &from[range]))
+        self.each(at, from.len(), |place, range| {
+            self.layer.write(place, &from[range])
+        })
     }
 }

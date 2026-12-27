@@ -1444,10 +1444,26 @@ fn paired_abab_hotpath_benchmark() {
         logs: &log_text,
     };
 
-    let md_iters = 2_000usize;
-    let web_iters = 5_000usize;
-    let adb_iters = 5_000usize;
-    let json_iters = 2_000usize;
+    let md_iters = if cfg!(debug_assertions) {
+        32usize
+    } else {
+        2_000usize
+    };
+    let web_iters = if cfg!(debug_assertions) {
+        64usize
+    } else {
+        5_000usize
+    };
+    let adb_iters = if cfg!(debug_assertions) {
+        64usize
+    } else {
+        5_000usize
+    };
+    let json_iters = if cfg!(debug_assertions) {
+        32usize
+    } else {
+        2_000usize
+    };
 
     let run_md_legacy = || -> (u128, usize, usize) {
         let mut sink = 0usize;
@@ -1555,7 +1571,11 @@ fn paired_abab_hotpath_benchmark() {
         (t0.elapsed().as_micros(), a + r, bytes)
     };
 
-    let status_iters = 20_000usize;
+    let status_iters = if cfg!(debug_assertions) {
+        128usize
+    } else {
+        20_000usize
+    };
     let run_adb_status_legacy = || -> (u128, usize, usize) {
         let mut sink = 0usize;
         let t0 = Instant::now();

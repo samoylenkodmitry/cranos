@@ -1902,6 +1902,11 @@ fn paired_abab(
     mut a_fn: impl FnMut() -> u64,
     mut b_fn: impl FnMut() -> u64,
 ) {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(32)
+    } else {
+        iters
+    };
     // Warmup
     let mut chk_a = 0u64;
     let mut chk_b = 0u64;

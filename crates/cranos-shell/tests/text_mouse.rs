@@ -1,4 +1,4 @@
-//! The mouse on the text fields. The test draws them without a kernel.
+// The mouse on the text fields. The test draws them without a kernel.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,19 +21,19 @@ use cranpose_ui::{Key, KeyEvent, Modifiers};
 
 const PAGE: Rules = Rules { lines: 100, max: 4000, secret: false };
 
-/// The state of a program with one text. The callback of the field changes it.
+// The state of a program with one text. The callback of the field changes it.
 #[derive(Default)]
 struct Model {
     text: String,
     edit: Option<TextEdit>,
     history: History,
-    /// Calls of the callback without a place in the text.
+    // Calls of the callback without a place in the text.
     focused: usize,
-    /// Presses of the elements around the text.
+    // Presses of the elements around the text.
     others: usize,
     changes: Option<MutableState<u32>>,
     scroll: Option<ScrollState>,
-    /// Width of the text from the start of its line to each character. All characters have one byte.
+    // Width of the text from the start of its line to each character. All characters have one byte.
     widths: Vec<f32>,
 }
 
@@ -50,7 +50,7 @@ fn changed() {
     changes.set(changes.get_non_reactive() + 1);
 }
 
-/// Reads the state and hands it to a field.
+// Reads the state and hands it to a field.
 #[composable(no_skip)]
 fn Scene(field: fn(String, Option<TextEdit>, OnEdit)) {
     let changes = rememberMutableStateOf(|| 0);
@@ -103,7 +103,7 @@ impl Screen {
         tree.find_by_tag(tag).unwrap_or_else(|| panic!("no {tag}")).layout_bounds
     }
 
-    /// Presses at the first point, goes through the others and releases at the last one.
+    // Presses at the first point, goes through the others and releases at the last one.
     fn drag(&mut self, points: &[(f32, f32)]) {
         for (index, &(x, y)) in points.iter().enumerate() {
             self.shell.primary().set_cursor(x, y);
@@ -120,7 +120,7 @@ impl Screen {
         self.drag(&[(x, y)]);
     }
 
-    /// The next click is the first one of a row.
+    // The next click is the first one of a row.
     fn pause(&mut self) {
         self.nanos += 1_000_000_000;
         self.frames();
@@ -130,7 +130,7 @@ impl Screen {
         self.shell.set_modifiers(Modifiers { shift, ..Modifiers::default() });
     }
 
-    /// A key for the element with the focus ring.
+    // A key for the element with the focus ring.
     fn ring(&mut self, key: Key) {
         self.shell.on_key_event(&KeyEvent::key_down(key, ""));
         self.shell.on_key_event(&KeyEvent::key_up(key));

@@ -1,4 +1,4 @@
-//! Run the kernel's dense token protocol with a manually advanced completion queue.
+// Run the kernel's dense token protocol with a manually advanced completion queue.
 #[path = "../../../cranos-kernel/src/nvgpu_llm/forward.rs"]
 mod forward;
 

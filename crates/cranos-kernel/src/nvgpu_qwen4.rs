@@ -4693,7 +4693,7 @@ pub fn draft_tokens(
 }
 
 /// Single-token convenience wrapper over `forward_batch`.
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub fn forward_token(
     model: &Qwen4ExpModel<'_>,
     token: u32,
@@ -4736,7 +4736,8 @@ pub fn forward_token(
 ///   sensors, and Venus frames between chunks.
 /// - When `commit == false` (speculative verify): runs `1..=8` tokens in one read-only batch so
 ///   `commit_batch(k_acc)` sees exact speculative state coordinates.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[expect(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn forward_batch(
     model: &Qwen4ExpModel<'_>,
     tokens: &[u32],
@@ -4781,7 +4782,8 @@ pub fn forward_batch(
 /// Prefills an arbitrary token slice in frame-deadline-bounded chunks, yielding back to Core 0
 /// at every chunk boundary for input, thermal sampling, and early cancellation or thermal pause.
 /// Returns the exact count of tokens committed into the GPU KV and recurrent state.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[expect(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn forward_prefill_chunked(
     model: &Qwen4ExpModel<'_>,
     tokens: &[u32],
@@ -4865,7 +4867,6 @@ fn forward_committed_chunks(
 /// Advances via [`step_forward_batch`] so Core 0 returns to the main desktop loop between layer
 /// windows (keeping `/desktop/pause` within frame budget while Venus clients, input, thermal
 /// checks, and cancellation stay responsive).
-#[allow(clippy::too_many_arguments)]
 pub fn begin_forward_batch(
     model: &Qwen4ExpModel<'_>,
     tokens: &[u32],

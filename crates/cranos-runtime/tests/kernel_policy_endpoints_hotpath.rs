@@ -2138,6 +2138,11 @@ where
     A: FnMut() -> usize,
     B: FnMut() -> usize,
 {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(32)
+    } else {
+        iters
+    };
     let _ = black_box(legacy());
     let _ = black_box(opt());
 

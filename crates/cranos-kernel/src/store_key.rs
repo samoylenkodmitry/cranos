@@ -162,9 +162,9 @@ pub fn old_system_left() {
 
 /// A person typed a password.
 pub fn typed(typed: &Typed, key: &lock::Key) {
-    let work = KEYS.lock().typed(typed, key, pal::random());
-    let now = now_nanos();
-    spare_work::give(work.into_iter().map(|(number, work)| derive(number, work, now)).collect());
+    if let Some((number, work)) = KEYS.lock().typed(typed, key, pal::random()) {
+        spare_work::give(vec![derive(number, work, now_nanos())]);
+    }
 }
 
 pub fn checked(right: bool) {
@@ -190,8 +190,10 @@ pub fn is_behind_old(id: &Id) -> bool {
 /// A person typed a password from before.
 pub fn typed_old(typed: &Typed) {
     let works = KEYS.lock().typed_old(typed);
-    let now = now_nanos();
-    spare_work::give(works.into_iter().map(|(number, work)| derive(number, work, now)).collect());
+    if !works.is_empty() {
+        let now = now_nanos();
+        spare_work::give(works.into_iter().map(|(number, work)| derive(number, work, now)).collect());
+    }
 }
 
 /// The person left the page for the password from before.
@@ -256,7 +258,11 @@ fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
 pub fn step() -> bool {
     let mut writes = WRITES.lock();
     if writes.is_none() {
-        let needed = FORGET.load(Ordering::Acquire).then(crate::vm_snapshot_store::needed_keys).flatten();
+        let needed = if FORGET.load(Ordering::Acquire) && is_ready() {
+            crate::vm_snapshot_store::needed_keys()
+        } else {
+            None
+        };
         let mut keys = KEYS.lock();
         let forget = |keys: &mut Keys| {
             let needed = needed.filter(|_| keys.is_ready())?;

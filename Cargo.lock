@@ -555,8 +555,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-client"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "crangram-crypto",
  "crangram-mtproto",
@@ -572,8 +572,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-crypto"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "aes 0.8.4",
  "hmac 0.12.1",
@@ -590,8 +590,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-mtproto"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "crangram-crypto",
  "crangram-tl",
@@ -602,8 +602,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-secret"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "crangram-crypto",
  "crangram-tl",
@@ -614,8 +614,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-tl"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "miniz_oxide 0.8.9",
  "thiserror 2.0.24",
@@ -623,8 +623,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-ui"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "coroflow",
  "crangram-client",
@@ -633,6 +633,7 @@ dependencies = [
  "crangram-tl",
  "crangram-voip",
  "cranpose",
+ "cranpose-animation",
  "cranpose-coroflow",
  "cranpose-navigation",
  "cranpose-services",
@@ -641,8 +642,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-voip"
-version = "0.1.5"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=70fddb0f9b2abbaa6fec52168a6d4aeacd085157#70fddb0f9b2abbaa6fec52168a6d4aeacd085157"
+version = "0.1.6"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=6d97b0bec0b8b33cf46585c24692b1c65d804778#6d97b0bec0b8b33cf46585c24692b1c65d804778"
 dependencies = [
  "aes 0.8.4",
  "crangram-crypto",

@@ -6,7 +6,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use cranos_runtime::app_config_bridge_hotpath::{
     ConfigDiskRow, ConfigImageRow, ConfigStatusView, ConfigVolumeRow, write_system_config_json,
@@ -172,15 +172,17 @@ pub enum ConfigChange {
     SetWindowsProcessors(u8),
 }
 
-/// CranOS read the settings file, or the disk has none yet.
+// CranOS read the settings file, or the disk has none yet.
 static KNOWN: AtomicBool = AtomicBool::new(false);
-/// Lock-free mirror of `CONFIG.gpu_mode` for hot startup/model-load policy checks.
+// Lock-free mirror of `CONFIG.gpu_mode` for hot startup/model-load policy checks.
 static GPU_MODE_PREF: AtomicU8 = AtomicU8::new(GpuModePreference::Auto.to_u8());
-/// Lock-free mirror of `CONFIG.vr.floor_offset_mm` for per-frame VR pose hot paths.
+// Lock-free mirror of `CONFIG.vr.floor_offset_mm` for per-frame VR pose hot paths.
 static VR_FLOOR_OFFSET_MM: AtomicI32 = AtomicI32::new(0);
-/// Lock-free mirror of `CONFIG.windows_processors()` for 250 ms polling & `/vm/uefi/status`.
+// Lock-free mirror of `CONFIG.windows_processors()` for 250 ms polling & `/vm/uefi/status`.
 static WINDOWS_PROCESSORS: AtomicU8 =
     AtomicU8::new(cranos_runtime::windows_container::DEFAULT_PROCESSORS as u8);
+// Monotonic revision bumped after every `CONFIG` mutation for 60 Hz UI snapshot caching.
+static CONFIG_REV: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn sync_hot_atomics(cfg: &SystemConfig) {
@@ -217,6 +219,7 @@ pub fn restore() {
             let look = cfg.look;
             sync_hot_atomics(&cfg);
             *CONFIG.lock() = cfg;
+            CONFIG_REV.fetch_add(1, Ordering::Release);
             vr_host::sync_from_system_config(&vr);
             crate::audio::sync_from_system_config(audio);
             cranos_shell::theme::set_look(look);
@@ -231,8 +234,13 @@ pub fn restore() {
             let defaults = SystemConfig::default();
             sync_hot_atomics(&defaults);
             *CONFIG.lock() = defaults;
+            CONFIG_REV.fetch_add(1, Ordering::Release);
         }
     }
+}
+
+pub(crate) fn revision() -> u64 {
+    CONFIG_REV.load(Ordering::Acquire)
 }
 
 pub fn snapshot() -> SystemConfig {
@@ -314,6 +322,7 @@ fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err)?;
     sync_hot_atomics(&next);
     *CONFIG.lock() = next.clone();
+    CONFIG_REV.fetch_add(1, Ordering::Release);
     Ok(next)
 }
 
@@ -322,6 +331,7 @@ fn persist_config_in_place(next: SystemConfig) -> Result<(), String> {
     fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err)?;
     sync_hot_atomics(&next);
     *CONFIG.lock() = next;
+    CONFIG_REV.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -359,7 +369,11 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             }
             ConfigChange::VrRuntime(rt) => cfg.vr.runtime = rt,
             ConfigChange::VrFloorOffsetMm(mm) => cfg.vr.floor_offset_mm = mm,
-            ConfigChange::SetIntent { media, verb, target } => {
+            ConfigChange::SetIntent {
+                media,
+                verb,
+                target,
+            } => {
                 cfg.set_intent_binding(media, verb, target)?;
             }
             ConfigChange::ClearIntent { media, verb } => {
@@ -406,10 +420,15 @@ pub fn guess(set: impl FnOnce(&mut SystemConfig)) {
         let mut cfg = CONFIG.lock();
         set(&mut cfg);
         sync_hot_atomics(&cfg);
-        KNOWN.load(Ordering::Relaxed).then(|| cfg.encode().map_err(String::from))
+        CONFIG_REV.fetch_add(1, Ordering::Release);
+        KNOWN
+            .load(Ordering::Relaxed)
+            .then(|| cfg.encode().map_err(String::from))
     };
     if let Some(res) = encoded {
-        let saved = res.and_then(|bytes| fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err));
+        let saved = res.and_then(|bytes| {
+            fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err)
+        });
         if let Err(error) = saved {
             kprintln!("[config] CranOS cannot keep its first guess: {error}");
         }
@@ -443,13 +462,17 @@ pub fn save_vr_stream(stream: StreamPreferences) -> Result<(), String> {
     persist_config_in_place(next)
 }
 
-/// The home folders and the volumes of this computer. A container reads them and writes nothing.
+// The home folders and the volumes of this computer. A container reads them and writes nothing.
 fn share_folders() -> Vec<ContainerMount> {
     let ext4_vols = ext4::volume_count();
     let ntfs_vols = crate::ntfs::volume_count();
     let mut mounts = Vec::with_capacity(ext4_vols + ntfs_vols + 5);
     let mut push_valid = |alias: String, host_path: String| {
-        let mount = ContainerMount { alias, host_path, mode: MountMode::ReadOnly };
+        let mount = ContainerMount {
+            alias,
+            host_path,
+            mode: MountMode::ReadOnly,
+        };
         // The catalog has no form for some names, for example a name with a space.
         if mount.validate().is_ok() {
             mounts.push(mount);
@@ -491,7 +514,10 @@ fn share_folders() -> Vec<ContainerMount> {
 
 /// Scans live NVMe namespaces, verified GPT/raw/file-backed `CRANVOL1` home volumes,
 /// and installed `vol0:/cranos/*.img` container images cross-referenced against `LINUX.CFG`.
-pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes: fat32::Sizes) -> StorageSnapshot {
+pub fn storage_snapshot(
+    discovered_images: Vec<DiscoveredContainerImage>,
+    sizes: fat32::Sizes,
+) -> StorageSnapshot {
     let count = nvme::disk_count();
     let mut disks = Vec::with_capacity(count);
     for idx in 0..count {
@@ -510,35 +536,33 @@ pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes:
 
     let discovered = discover_all_homes();
     let catalog = live_window::catalog();
-    let volumes = discovered
-        .into_iter()
-        .map(|vol| {
-            let match_count = catalog.iter().filter(|e| e.home == Some(vol.id)).count();
-            let bound_apps = if match_count == 0 {
-                Vec::new()
-            } else {
-                let mut apps = Vec::with_capacity(match_count);
-                for e in catalog.iter() {
-                    if e.home == Some(vol.id) {
-                        apps.push(e.label.clone());
-                    }
+    let mut volumes = Vec::with_capacity(discovered.len());
+    for vol in discovered {
+        let match_count = catalog.iter().filter(|e| e.home == Some(vol.id)).count();
+        let bound_apps = if match_count == 0 {
+            Vec::new()
+        } else {
+            let mut apps = Vec::with_capacity(match_count);
+            for e in catalog.iter() {
+                if e.home == Some(vol.id) {
+                    apps.push(e.label.clone());
                 }
-                apps
-            };
-            VolumeEntry {
-                id_hex: vol.id.to_hex(),
-                kind: vol.source.kind(),
-                disk_idx: vol.source.disk_idx(),
-                gpt_part: vol.source.gpt_part(),
-                file_path: vol.source.file_path().map(String::from),
-                location: vol.source.display_location(),
-                short_name: vol.source.short_name(),
-                size_mib: vol.size_mib,
-                duplicate: vol.duplicate,
-                bound_apps,
             }
-        })
-        .collect();
+            apps
+        };
+        volumes.push(VolumeEntry {
+            id_hex: vol.id.to_hex(),
+            kind: vol.source.kind(),
+            disk_idx: vol.source.disk_idx(),
+            gpt_part: vol.source.gpt_part(),
+            file_path: vol.source.file_path().map(String::from),
+            location: vol.source.display_location(),
+            short_name: vol.source.short_name(),
+            size_mib: vol.size_mib,
+            duplicate: vol.duplicate,
+            bound_apps,
+        });
+    }
 
     StorageSnapshot {
         disks,
@@ -552,50 +576,50 @@ pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes:
     }
 }
 
-/// Snapshots internal physical partitions from the storage lease table for ext4-first home
-/// volume selection and NTFS constraint clarity.
+// Snapshots internal physical partitions from the storage lease table for ext4-first home
+// volume selection and NTFS constraint clarity.
 pub(crate) fn home_volume_candidates() -> Vec<HomeVolumeCandidate> {
     let service_running = crate::storage_bridge::is_service_ready();
     let leases = crate::storage_bridge::LEASES.lock();
     let linux_closed = leases.closed.why();
-    leases
-        .snapshot()
-        .into_iter()
-        .filter(|(desc, _)| !cranos_runtime::sticks::is_stick(&desc.vol_name))
-        .map(|(desc, owner)| {
-            let (mounted_by_service, service_rw, legacy_cranvol) = match owner {
-                PartitionOwner::StorageService { rw, mounted, .. } => (mounted, rw, false),
-                PartitionOwner::LegacyCranvol => (false, false, true),
-                PartitionOwner::HostReadOnly | PartitionOwner::Unmounting { .. } => {
-                    (false, false, false)
-                }
-            };
-            let windows_state = leases.windows.iter().find_map(|(name, state)| {
-                if *state == WindowsDisk::Asleep
-                    && matches!(desc.fs_kind, FsKind::Ntfs | FsKind::Exfat | FsKind::Vfat)
-                {
-                    Some(*state)
-                } else if name == &desc.vol_name {
-                    Some(*state)
-                } else {
-                    None
-                }
-            });
-            HomeVolumeCandidate {
-                vol: desc.vol_name,
-                fs: desc.fs_kind,
-                mib: desc.byte_len >> 20,
-                is_esp: desc.is_esp,
-                writable_backing: desc.writable_backing,
-                service_running,
-                mounted_by_service,
-                service_rw,
-                legacy_cranvol,
-                linux_closed: linux_closed.map(String::from),
-                windows_state,
+    let snap = leases.snapshot();
+    let mut out = Vec::with_capacity(snap.len());
+    for (desc, owner) in snap {
+        if cranos_runtime::sticks::is_stick(&desc.vol_name) {
+            continue;
+        }
+        let (mounted_by_service, service_rw, legacy_cranvol) = match owner {
+            PartitionOwner::StorageService { rw, mounted, .. } => (mounted, rw, false),
+            PartitionOwner::LegacyCranvol => (false, false, true),
+            PartitionOwner::HostReadOnly | PartitionOwner::Unmounting { .. } => {
+                (false, false, false)
             }
-        })
-        .collect()
+        };
+        let windows_state = leases.windows.iter().find_map(|(name, state)| {
+            if (*state == WindowsDisk::Asleep
+                && matches!(desc.fs_kind, FsKind::Ntfs | FsKind::Exfat | FsKind::Vfat))
+                || name == &desc.vol_name
+            {
+                Some(*state)
+            } else {
+                None
+            }
+        });
+        out.push(HomeVolumeCandidate {
+            vol: desc.vol_name,
+            fs: desc.fs_kind,
+            mib: desc.byte_len >> 20,
+            is_esp: desc.is_esp,
+            writable_backing: desc.writable_backing,
+            service_running,
+            mounted_by_service,
+            service_rw,
+            legacy_cranvol,
+            linux_closed: linux_closed.map(String::from),
+            windows_state,
+        });
+    }
+    out
 }
 
 /// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)
@@ -643,10 +667,13 @@ pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> 
     Ok(result)
 }
 
-/// The person wants this program, so CranOS can start it before the first click.
+// The person wants this program, so CranOS can start it before the first click.
 fn note_installed(image: &str, program: &str) {
     let catalog = live_window::catalog();
-    if let Some(entry) = catalog.iter().find(|entry| entry.image() == image && entry.program() == program) {
+    if let Some(entry) = catalog
+        .iter()
+        .find(|entry| entry.image() == image && entry.program() == program)
+    {
         crate::prepare::note_installed(entry);
     }
 }
@@ -798,81 +825,79 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
         }
         ContainerActionKind::Upsert => {
             let index = patch.index;
-            let mut existing = index.and_then(|i| live_window::catalog().get(i).cloned());
+            let catalog = live_window::catalog();
+            let existing = index.and_then(|i| catalog.get(i));
             let image = patch
                 .image
-                .or_else(|| existing.as_ref().map(|e| String::from(e.image())))
+                .or_else(|| existing.map(|e| String::from(e.image())))
                 .ok_or_else(|| String::from("missing 'image'"))?;
             let program = patch
                 .program
-                .or_else(|| existing.as_ref().map(|e| String::from(e.program())))
+                .or_else(|| existing.map(|e| String::from(e.program())))
                 .ok_or_else(|| String::from("missing 'program'"))?;
             let label = patch
                 .label
-                .or_else(|| existing.as_mut().map(|e| core::mem::take(&mut e.label)))
+                .or_else(|| existing.map(|e| e.label.clone()))
                 .ok_or_else(|| String::from("missing 'label'"))?;
-            let web = patch
-                .web
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.web));
+            let web = patch.web.unwrap_or_else(|| existing.is_some_and(|e| e.web));
             let audio = patch
                 .audio
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.audio));
+                .unwrap_or_else(|| existing.is_some_and(|e| e.audio));
             let vfs_ro = patch
                 .vfs_ro
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vfs_ro));
+                .unwrap_or_else(|| existing.is_some_and(|e| e.vfs_ro));
             let allow_grants = patch
                 .allow_grants
-                .unwrap_or_else(|| existing.as_ref().map_or(true, |e| e.allow_grants));
+                .unwrap_or_else(|| existing.is_none_or(|e| e.allow_grants));
             let share_group = match patch.share_group {
-                JsonNullable::Absent => existing.as_mut().and_then(|e| e.share_group.take()),
+                JsonNullable::Absent => existing.and_then(|e| e.share_group.clone()),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };
             let mounts = match patch.mounts {
-                None => existing
-                    .as_mut()
-                    .map_or_else(Vec::new, |e| core::mem::take(&mut e.mounts)),
+                None => existing.map_or_else(Vec::new, |e| e.mounts.clone()),
                 Some(parsed) => parsed,
             };
             let render = match patch.render {
-                JsonNullable::Absent => existing.as_ref().and_then(|e| e.render),
+                JsonNullable::Absent => existing.and_then(|e| e.render),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };
             let nvenc = patch
                 .nvenc
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.nvenc));
+                .unwrap_or_else(|| existing.is_some_and(|e| e.nvenc));
             let vrbus = patch
                 .vrbus
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vrbus));
+                .unwrap_or_else(|| existing.is_some_and(|e| e.vrbus));
             let openvr = match patch.openvr {
-                JsonNullable::Absent => existing.as_ref().and_then(|e| e.openvr),
+                JsonNullable::Absent => existing.and_then(|e| e.openvr),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };
             let home = match patch.home_id {
-                JsonNullable::Absent => existing.as_ref().and_then(|e| e.home),
+                JsonNullable::Absent => existing.and_then(|e| e.home),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };
             let home_dir = match patch.home_dir {
-                JsonNullable::Absent => existing.as_mut().and_then(|e| e.home_dir.take()),
+                JsonNullable::Absent => existing.and_then(|e| e.home_dir.clone()),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };
             let effective_home = if home_dir.is_some() { None } else { home };
             let memory_mib = patch
                 .memory_mib
-                .unwrap_or_else(|| existing.as_ref().map_or(0, |e| e.memory_mib));
+                .unwrap_or_else(|| existing.map_or(0, |e| e.memory_mib));
             let vcpus = patch
                 .vcpus
-                .unwrap_or_else(|| existing.as_ref().map_or(0, |e| e.vcpus));
+                .unwrap_or_else(|| existing.map_or(0, |e| e.vcpus));
             let keep_memory = patch
                 .keep_memory
-                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.keep_memory));
-            let extra = existing.as_ref().and_then(|e| e.extra);
-            let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
+                .unwrap_or_else(|| existing.is_none_or(|e| e.keep_memory));
+            let extra = existing.and_then(|e| e.extra);
+            let vr_grant = existing.and_then(|e| e.vr_grant);
             let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
+            drop(catalog);
 
             let entry = Entry::new(
                 image,
@@ -892,7 +917,10 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
-            .map(|e| e.with_clipboard_policy(clipboard_policy).with_keep_memory(keep_memory))
+            .map(|e| {
+                e.with_clipboard_policy(clipboard_policy)
+                    .with_keep_memory(keep_memory)
+            })
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;

@@ -23,13 +23,15 @@ use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
-    ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
-    InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState, WinRect,
+    ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState, InputTarget,
+    KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState, WinRect,
 };
 
 use cranos_runtime::text_edit::{History, TextEdit};
 
-use crate::app_views::{ChatState, ChatView, EditorView, KiwixView, ModelsState, ModelsView, TerminalView, WebView};
+use crate::app_views::{
+    ChatState, ChatView, EditorView, KiwixView, ModelsState, ModelsView, TerminalView, WebView,
+};
 use crate::desktop_apps::WindowFrame;
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::{PerfMetrics, SessionPhase};
@@ -81,7 +83,10 @@ pub struct SystemSummary {
 #[derive(Clone, Debug)]
 pub enum UiAction {
     /// The person takes back the right of a program to change an open file.
-    StopFileChanges { guest: cranos_runtime::surface::Binding, grant: u64 },
+    StopFileChanges {
+        guest: cranos_runtime::surface::Binding,
+        grant: u64,
+    },
     SendPrompt(String),
     StopGeneration,
     ToggleThinking,
@@ -124,7 +129,9 @@ pub enum UiAction {
     InstallerToggleOption(&'static str),
     InstallerSetTargetContainer(Option<String>),
     /// See [`crate::app_installer::install_selected`].
-    InstallerInstall { confirmed: bool },
+    InstallerInstall {
+        confirmed: bool,
+    },
     InstallerCancel(u64),
     InstallerRescan,
     RefreshVrMenu,
@@ -153,14 +160,20 @@ pub enum UiAction {
     OpenSetting(&'static str),
     WinDockClick(AppId),
     /// Shows the page with all containers. A click in the dock hides it when it is in front.
-    ShowContainers { dock: bool },
+    ShowContainers {
+        dock: bool,
+    },
     WinClose(AppId),
     StartGuest(Option<usize>, bool),
     OpenOrResumeContainer(usize),
     CloseGuest(u64),
     /// Shows a guest in the common window. A dock click on the guest in front hides the window.
     /// `launch`: the program in a shared guest. `dock`: a second click hides the window.
-    ShowGuest { binding: cranos_runtime::surface::Binding, launch: Option<u32>, dock: bool },
+    ShowGuest {
+        binding: cranos_runtime::surface::Binding,
+        launch: Option<u32>,
+        dock: bool,
+    },
     /// See [`crate::session_end::quit`].
     QuitGuest(u64),
     /// Ends a closed program that keeps the graphics card. The text is the key of its memory.
@@ -203,9 +216,15 @@ pub enum UiAction {
         target: cranos_runtime::intent::IntentTarget,
     },
     /// Opens the address of a question. `allow` stops the questions for this session.
-    OpenLink { question: crate::links::Question, allow: bool },
+    OpenLink {
+        question: crate::links::Question,
+        allow: bool,
+    },
     /// The answer to the question about saved memory without a key.
-    OldMemory { question: cranos_runtime::old_memory::Question, answer: cranos_runtime::old_memory::Answer },
+    OldMemory {
+        question: cranos_runtime::old_memory::Question,
+        answer: cranos_runtime::old_memory::Answer,
+    },
     FilesSetDefault {
         media: cranos_runtime::intent::MediaType,
         verb: cranos_runtime::intent::IntentVerb,
@@ -282,12 +301,20 @@ pub enum UiAction {
 impl UiAction {
     /// Opens a built-in app. The app of the guests is the page with all containers.
     pub fn open(id: AppId) -> Self {
-        if id == AppId::Guest { Self::ShowContainers { dock: false } } else { Self::WinOpen(id) }
+        if id == AppId::Guest {
+            Self::ShowContainers { dock: false }
+        } else {
+            Self::WinOpen(id)
+        }
     }
 
     /// A click on the icon of a built-in app in the dock.
     pub fn dock_click(id: AppId) -> Self {
-        if id == AppId::Guest { Self::ShowContainers { dock: true } } else { Self::WinDockClick(id) }
+        if id == AppId::Guest {
+            Self::ShowContainers { dock: true }
+        } else {
+            Self::WinDockClick(id)
+        }
     }
 }
 
@@ -398,6 +425,7 @@ impl ContainerEditorDraft {
         }
     }
 
+    #[expect(clippy::wrong_self_convention)]
     pub fn into_entry(&self) -> Result<cranos_runtime::linux_app::Entry, &'static str> {
         cranos_runtime::linux_app::Entry::new(
             self.image.clone(),
@@ -441,7 +469,10 @@ impl core::fmt::Debug for WifiUiState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WifiUiState")
             .field("ssid_input", &self.ssid_input)
-            .field("passphrase_len", &str_char_count_fast(&self.passphrase_input))
+            .field(
+                "passphrase_len",
+                &str_char_count_fast(&self.passphrase_input),
+            )
             .field("open_network", &self.open_network)
             .field("save_profile", &self.save_profile)
             .field("auto_connect", &self.auto_connect)
@@ -543,6 +574,7 @@ pub struct UiShared {
 }
 
 impl UiShared {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         sys: SystemSummary,
         discovered_models: Vec<DiscoveredModel>,
@@ -640,7 +672,11 @@ impl UiShared {
 
     pub fn scroll_app_by(&mut self, id: AppId, delta: f32) -> bool {
         if id == AppId::Files {
-            return match (self.files.reading, self.files_preview_scroll, self.files_list_scroll) {
+            return match (
+                self.files.reading,
+                self.files_preview_scroll,
+                self.files_list_scroll,
+            ) {
                 (true, Some(text), _) => ui_scroll_moved(text.dispatch_raw_delta(delta)),
                 (false, _, Some(list)) => ui_scroll_moved(list.dispatch_scroll_delta(-delta)),
                 _ => false,
@@ -780,6 +816,8 @@ fn empty_wifi_info() -> crate::wifi::WifiInterfaceInfo {
 
 struct UiFrameSnapshotCache {
     chat: Option<(UiFingerprint, Option<TextEdit>, Rc<ChatState>)>,
+    chat_messages: CachedRcSlice<ChatMessage>,
+    chat_draft: CachedStrRc,
     kiwix: CachedRcSnapshot<KiwixUiState>,
     web: CachedRcSnapshot<WebUiState>,
     terminal: CachedRcSnapshot<TerminalUiState>,
@@ -791,10 +829,12 @@ struct UiFrameSnapshotCache {
     power_label: CachedStrRc,
     installer_query: CachedStrRc,
     hotkey_recording_id: CachedStrRc,
+    cfg: CachedRcSnapshot<cranos_runtime::system_config::SystemConfig>,
     storage: CachedRcSnapshot<crate::system_config::StorageSnapshot>,
     container_editor: CachedRcSnapshot<ContainerEditorDraft>,
     triage_report: CachedRcSnapshot<str>,
     sys: CachedRcSnapshot<SystemSummary>,
+    empty_cfg: Rc<cranos_runtime::system_config::SystemConfig>,
     empty_installer: Rc<crate::app_installer::InstallerSnapshot>,
     empty_storage: Rc<crate::system_config::StorageSnapshot>,
     empty_sys: Rc<SystemSummary>,
@@ -807,6 +847,8 @@ impl UiFrameSnapshotCache {
     fn new() -> Self {
         Self {
             chat: None,
+            chat_messages: CachedRcSlice::new(),
+            chat_draft: CachedStrRc::new(),
             kiwix: CachedRcSnapshot::new(),
             web: CachedRcSnapshot::new(),
             terminal: CachedRcSnapshot::new(),
@@ -818,10 +860,12 @@ impl UiFrameSnapshotCache {
             power_label: CachedStrRc::new(),
             installer_query: CachedStrRc::new(),
             hotkey_recording_id: CachedStrRc::new(),
+            cfg: CachedRcSnapshot::new(),
             storage: CachedRcSnapshot::new(),
             container_editor: CachedRcSnapshot::new(),
             triage_report: CachedRcSnapshot::new(),
             sys: CachedRcSnapshot::new(),
+            empty_cfg: Rc::new(cranos_runtime::system_config::SystemConfig::default()),
             empty_installer: Rc::new(crate::app_installer::empty_snapshot()),
             empty_storage: Rc::new(crate::system_config::StorageSnapshot::default()),
             empty_sys: Rc::new(SystemSummary::default()),
@@ -906,14 +950,21 @@ fn fp_discovered_models(models: &[DiscoveredModel]) -> UiFingerprint {
     h.finish()
 }
 
-fn fp_chat(s: &UiShared) -> UiFingerprint {
+fn fp_chat_messages(messages: &[ChatMessage]) -> UiFingerprint {
     let mut h = UiFingerprintHasher::new();
-    h.write_usize(s.messages.len());
-    for m in &s.messages {
+    h.write_usize(messages.len());
+    for m in messages {
         h.write_bool(m.is_user);
         h.write_str(&m.text);
         h.write_str(&m.meta);
     }
+    h.finish()
+}
+
+fn fp_chat(s: &UiShared, messages_fp: UiFingerprint) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_u64(messages_fp.0);
+    h.write_u64(messages_fp.1);
     h.write_usize(s.ai_scripts.len());
     for p in &s.ai_scripts {
         h.write_str(p);
@@ -1190,9 +1241,13 @@ fn build_system_view_props(
     crate::system_ui::SystemViewProps {
         tab,
         cfg: if needs_cfg {
-            crate::system_config::snapshot()
+            let mut h = UiFingerprintHasher::new();
+            h.write_u64(crate::system_config::revision());
+            cache
+                .cfg
+                .get_or_build(h.finish(), crate::system_config::snapshot)
         } else {
-            cranos_runtime::system_config::SystemConfig::default()
+            Rc::clone(&cache.empty_cfg)
         },
         storage: if needs_storage {
             cache
@@ -1252,7 +1307,7 @@ fn build_system_view_props(
         ring0_unlocked: sh_b.ring0_unlocked,
         vr_connected: needs_displays && crate::vr_runtime::is_connected(),
         display_outputs: if needs_displays {
-            sh_b.display_outputs.clone()
+            sh_b.display_outputs.as_ref().map(Rc::clone)
         } else {
             None
         },
@@ -1320,9 +1375,8 @@ pub fn CranosApp(handle: UiHandle) {
     let sc9 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc10 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let win_scrolls: [ScrollState; APP_COUNT] = [
-        sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9, sc10,
-    ];
+    let win_scrolls: [ScrollState; APP_COUNT] =
+        [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9, sc10];
 
     {
         let mut s = shared.borrow_mut();
@@ -1473,10 +1527,10 @@ pub fn CranosApp(handle: UiHandle) {
                                         h.write_usize(count);
                                         h.write_u64(total_bytes);
                                         let mut cache = snap_ws.borrow_mut();
-                                        let text = cache.kiwix_subtitle.get_or_write(
-                                            h.finish(),
-                                            |out| write_kiwix_subtitle_into(out, count, total_bytes),
-                                        );
+                                        let text =
+                                            cache.kiwix_subtitle.get_or_write(h.finish(), |out| {
+                                                write_kiwix_subtitle_into(out, count, total_bytes)
+                                            });
                                         (None, String::from(text))
                                     }
                                     AppId::Files => {
@@ -1491,9 +1545,8 @@ pub fn CranosApp(handle: UiHandle) {
                                         h.write_str(&s.editor.filename);
                                         h.write_bool(s.editor.dirty);
                                         let mut cache = snap_ws.borrow_mut();
-                                        let title = cache.editor_subtitle.get_or_write(
-                                            h.finish(),
-                                            |out| {
+                                        let title =
+                                            cache.editor_subtitle.get_or_write(h.finish(), |out| {
                                                 if s.editor.dirty {
                                                     write_suffixed_str_into(
                                                         out,
@@ -1503,8 +1556,7 @@ pub fn CranosApp(handle: UiHandle) {
                                                 } else {
                                                     out.push_str(&s.editor.filename);
                                                 }
-                                            },
-                                        );
+                                            });
                                         (None, String::from(title))
                                     }
                                     AppId::Guest => (None, crate::live_window::subtitle()),
@@ -1525,7 +1577,13 @@ pub fn CranosApp(handle: UiHandle) {
                                     AppId::Guest => {
                                         let controls = Rc::clone(&s_win);
                                         WindowFrame(
-                                            id, rect, subtitle, is_foc, floating, is_max, s_win,
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
                                             move || {
                                                 crate::live_window::GuestView(
                                                     rev.get(),
@@ -1549,7 +1607,8 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let state = {
                                                     let s = sh.borrow();
-                                                    let fp = fp_chat(&s);
+                                                    let msg_fp = fp_chat_messages(&s.messages);
+                                                    let fp = fp_chat(&s, msg_fp);
                                                     let cur = typing(InputTarget::ChatDraft);
                                                     let mut cache = sc_cache.borrow_mut();
                                                     if let Some((c_fp, c_cur, ref rc)) = cache.chat
@@ -1558,20 +1617,26 @@ pub fn CranosApp(handle: UiHandle) {
                                                     {
                                                         Rc::clone(rc)
                                                     } else {
-                                                        let scripts = cache
-                                                            .ai_scripts
-                                                            .get_or_clone(
+                                                        let messages = cache
+                                                            .chat_messages
+                                                            .get_or_clone(msg_fp, &s.messages);
+                                                        let draft = cache
+                                                            .chat_draft
+                                                            .get_or_update(&s.draft);
+                                                        let scripts =
+                                                            cache.ai_scripts.get_or_clone(
                                                                 fp_str_slice(&s.ai_scripts),
                                                                 &s.ai_scripts,
                                                             );
-                                                        let sys = cache.sys.get_or_build(
-                                                            fp_sys(&s.sys),
-                                                            || s.sys.clone(),
-                                                        );
+                                                        let sys = cache
+                                                            .sys
+                                                            .get_or_build(fp_sys(&s.sys), || {
+                                                                s.sys.clone()
+                                                            });
                                                         let built = Rc::new(ChatState {
-                                                            messages: s.messages.clone(),
+                                                            messages,
                                                             scripts,
-                                                            draft: s.draft.clone(),
+                                                            draft,
                                                             phase: s.phase,
                                                             thinking: s.thinking,
                                                             tools_enabled: s.tools_enabled,
@@ -1602,12 +1667,11 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let (kw, hm) = {
                                                     let s = sh.borrow();
-                                                    let kw = sc_cache
-                                                        .borrow_mut()
-                                                        .kiwix
-                                                        .get_or_build(fp_kiwix(&s.kiwix), || {
-                                                            s.kiwix.clone()
-                                                        });
+                                                    let kw =
+                                                        sc_cache.borrow_mut().kiwix.get_or_build(
+                                                            fp_kiwix(&s.kiwix),
+                                                            || s.kiwix.clone(),
+                                                        );
                                                     (kw, s.sys.has_model)
                                                 };
                                                 KiwixView(
@@ -1665,12 +1729,11 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let (ed, caret_visible, hm) = {
                                                     let s = sh.borrow();
-                                                    let ed = sc_cache
-                                                        .borrow_mut()
-                                                        .editor
-                                                        .get_or_build(fp_editor(&s.editor), || {
-                                                            s.editor.clone()
-                                                        });
+                                                    let ed =
+                                                        sc_cache.borrow_mut().editor.get_or_build(
+                                                            fp_editor(&s.editor),
+                                                            || s.editor.clone(),
+                                                        );
                                                     (ed, s.caret_visible, s.sys.has_model)
                                                 };
                                                 EditorView(
@@ -1733,25 +1796,33 @@ pub fn CranosApp(handle: UiHandle) {
                                                     let s = sh.borrow();
                                                     let mut cache = sc_cache.borrow_mut();
                                                     let fp = fp_models(&s);
-                                                    let models = cache
-                                                        .discovered_models
-                                                        .get_or_clone(
-                                                            fp_discovered_models(
+                                                    if cache.models.is_valid_for(fp) {
+                                                        cache
+                                                            .models
+                                                            .get_or_build(fp, || unreachable!())
+                                                    } else {
+                                                        let models =
+                                                            cache.discovered_models.get_or_clone(
+                                                                fp_discovered_models(
+                                                                    &s.discovered_models,
+                                                                ),
                                                                 &s.discovered_models,
-                                                            ),
-                                                            &s.discovered_models,
-                                                        );
-                                                    let gpu_status =
-                                                        cache.gpu_status.get_or_update(&s.gpu_status);
-                                                    cache.models.get_or_build(fp, || ModelsState {
-                                                        models: Rc::clone(&models),
-                                                        active: s.active_model_idx,
-                                                        gpu_ready: s.gpu_ready,
-                                                        gpu_status: Rc::clone(&gpu_status),
-                                                        loading: s.loading_progress.clone(),
-                                                        error: s.load_error.clone(),
-                                                        scanned: s.models_scanned,
-                                                    })
+                                                            );
+                                                        let gpu_status = cache
+                                                            .gpu_status
+                                                            .get_or_update(&s.gpu_status);
+                                                        cache.models.get_or_build(fp, || {
+                                                            ModelsState {
+                                                                models,
+                                                                active: s.active_model_idx,
+                                                                gpu_ready: s.gpu_ready,
+                                                                gpu_status,
+                                                                loading: s.loading_progress.clone(),
+                                                                error: s.load_error.clone(),
+                                                                scanned: s.models_scanned,
+                                                            }
+                                                        })
+                                                    }
                                                 };
                                                 ModelsView(state, sc, Rc::clone(&sh));
                                             },

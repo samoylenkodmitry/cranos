@@ -48,6 +48,7 @@ use crate::nvme;
 use crate::power;
 use crate::ps2;
 use crate::ring0;
+use crate::sync::SpinMutex;
 use crate::xhci;
 
 // ============================================================================
@@ -65,8 +66,8 @@ pub struct CustomTool {
     pub script: String,
 }
 
-static mut RAM_FILES: Vec<(String, String)> = Vec::new();
-static mut CUSTOM_TOOLS: Vec<CustomTool> = Vec::new();
+static RAM_FILES: SpinMutex<Vec<(String, String)>> = SpinMutex::new(Vec::new());
+static CUSTOM_TOOLS: SpinMutex<Vec<CustomTool>> = SpinMutex::new(Vec::new());
 static CUSTOM_TOOLS_REV: AtomicU64 = AtomicU64::new(0);
 static RAM_FILES_REV: AtomicU64 = AtomicU64::new(0);
 
@@ -74,10 +75,16 @@ fn norm_ram_path(raw: &str) -> String {
     cranos_runtime::builder::normalize_ram_path(raw)
 }
 
-pub fn ram_preflight_batch(writes: &[(String, String)]) -> Result<Vec<(String, String)>, &'static str> {
-    let existing: Vec<String> = unsafe {
-        let files = &*(&raw const RAM_FILES);
-        files.iter().map(|(p, _)| p.clone()).collect()
+pub fn ram_preflight_batch(
+    writes: &[(String, String)],
+) -> Result<Vec<(String, String)>, &'static str> {
+    let existing: Vec<String> = {
+        let files = RAM_FILES.lock();
+        let mut out = Vec::with_capacity(files.len());
+        for (p, _) in files.iter() {
+            out.push(p.clone());
+        }
+        out
     };
     cranos_runtime::builder::preflight_ram_writes(&existing, writes)
 }
@@ -87,8 +94,8 @@ pub fn ram_commit_batch(writes: &[(String, String)]) -> Result<(), &'static str>
         return Ok(());
     }
     let planned = ram_preflight_batch(writes)?;
-    unsafe {
-        let files = &mut *(&raw mut RAM_FILES);
+    {
+        let mut files = RAM_FILES.lock();
         for (norm, body) in planned {
             if let Some((_, existing)) = files.iter_mut().find(|(p, _)| p == &norm) {
                 *existing = body;
@@ -108,13 +115,14 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
     if content.len() > MAX_RAM_FILE_BYTES {
         return Err("file exceeds 256 KiB /ram limit");
     }
-    unsafe {
-        let files = &mut *(&raw mut RAM_FILES);
+    {
+        let mut files = RAM_FILES.lock();
         if let Some((_, body)) = files.iter_mut().find(|(p, _)| ram_path_matches(p, path)) {
             body.clear();
             body.push_str(content);
+            drop(files);
             RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
-            return Ok(body.len());
+            return Ok(content.len());
         }
         if files.len() >= MAX_RAM_FILES {
             return Err("/ram directory full (max 128 files)");
@@ -129,72 +137,69 @@ pub fn ram_append(path: &str, content: &str) -> Result<usize, &'static str> {
     if ram_path_matches("/ram/", path) {
         return Err("filename cannot be empty");
     }
-    unsafe {
-        let files = &mut *(&raw mut RAM_FILES);
+    let final_len = {
+        let mut files = RAM_FILES.lock();
         if let Some((_, body)) = files.iter_mut().find(|(p, _)| ram_path_matches(p, path)) {
             if body.len().saturating_add(content.len()) > MAX_RAM_FILE_BYTES {
                 return Err("file exceeds 256 KiB /ram limit");
             }
             body.push_str(content);
-            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
-            return Ok(body.len());
+            body.len()
+        } else {
+            if content.len() > MAX_RAM_FILE_BYTES {
+                return Err("file exceeds 256 KiB /ram limit");
+            }
+            if files.len() >= MAX_RAM_FILES {
+                return Err("/ram directory full (max 128 files)");
+            }
+            files.push((norm_ram_path(path), String::from(content)));
+            content.len()
         }
-        if content.len() > MAX_RAM_FILE_BYTES {
-            return Err("file exceeds 256 KiB /ram limit");
-        }
-        if files.len() >= MAX_RAM_FILES {
-            return Err("/ram directory full (max 128 files)");
-        }
-        files.push((norm_ram_path(path), String::from(content)));
-    }
+    };
     RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
-    Ok(content.len())
+    Ok(final_len)
 }
 
 pub fn ram_read(path: &str) -> Option<String> {
-    unsafe {
-        let files = &*(&raw const RAM_FILES);
-        files
-            .iter()
-            .find(|(p, _)| ram_path_matches(p, path))
-            .map(|(_, c)| c.clone())
-    }
+    let files = RAM_FILES.lock();
+    files
+        .iter()
+        .find(|(p, _)| ram_path_matches(p, path))
+        .map(|(_, c)| c.clone())
 }
 
 pub fn ram_list() -> Vec<(String, usize)> {
-    unsafe {
-        let files = &*(&raw const RAM_FILES);
-        let mut out = Vec::with_capacity(files.len());
-        for (p, c) in files {
-            out.push((p.clone(), c.len()));
-        }
-        out
+    let files = RAM_FILES.lock();
+    let mut out = Vec::with_capacity(files.len());
+    for (p, c) in files.iter() {
+        out.push((p.clone(), c.len()));
     }
+    out
 }
 
 pub fn ram_remove(path: &str) -> bool {
-    unsafe {
-        let files = &mut *(&raw mut RAM_FILES);
+    let removed = {
+        let mut files = RAM_FILES.lock();
         let before = files.len();
         files.retain(|(p, _)| !ram_path_matches(p, path));
-        if files.len() != before {
-            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
-            return true;
-        }
+        files.len() != before
+    };
+    if removed {
+        RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
     }
-    false
+    removed
 }
 
 /// Lists all `.cs` CranScript programs created by the LLM in `/ram` during this session.
 pub fn ram_scripts() -> Vec<String> {
-    unsafe {
-        let files = &*(&raw const RAM_FILES);
-        files
-            .iter()
-            .filter(|(p, _)| p.ends_with(".cs"))
-            .map(|(p, _)| p.clone())
-            .collect()
+    let files = RAM_FILES.lock();
+    let mut out = Vec::with_capacity(files.len());
+    for (p, _) in files.iter() {
+        if p.ends_with(".cs") {
+            out.push(p.clone());
+        }
     }
+    out
 }
 
 pub fn ram_delete(path: &str) -> bool {
@@ -220,7 +225,7 @@ pub fn ram_hot_reload(path: &str, content: &str) -> Result<usize, String> {
 }
 
 pub fn ram_snapshot() -> Vec<(String, String)> {
-    unsafe { (*(&raw const RAM_FILES)).clone() }
+    RAM_FILES.lock().clone()
 }
 
 pub fn restore_state(files: &[(String, String)], tools: &[CustomTool]) -> (usize, usize) {
@@ -266,11 +271,13 @@ pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Resu
     } else {
         description.trim()
     };
-    unsafe {
-        let list = &mut *(&raw mut CUSTOM_TOOLS);
+    {
+        let mut list = CUSTOM_TOOLS.lock();
         if let Some(existing) = list.iter_mut().find(|t| t.name == clean_name) {
-            existing.description = String::from(clean_desc);
-            existing.script = String::from(script);
+            existing.description.clear();
+            existing.description.push_str(clean_desc);
+            existing.script.clear();
+            existing.script.push_str(script);
         } else {
             if list.len() >= MAX_CUSTOM_TOOLS {
                 return Err(String::from("max 16 custom tools registered"));
@@ -288,16 +295,16 @@ pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Resu
 
 pub fn remove_custom_tool(name: &str) -> bool {
     let clean_name = name.trim();
-    unsafe {
-        let list = &mut *(&raw mut CUSTOM_TOOLS);
+    let removed = {
+        let mut list = CUSTOM_TOOLS.lock();
         let before = list.len();
         list.retain(|t| t.name != clean_name);
-        if list.len() != before {
-            CUSTOM_TOOLS_REV.fetch_add(1, Ordering::AcqRel);
-            return true;
-        }
+        list.len() != before
+    };
+    if removed {
+        CUSTOM_TOOLS_REV.fetch_add(1, Ordering::AcqRel);
     }
-    false
+    removed
 }
 
 /// Concise reference returned by `run_script(arg="hw_docs")` for building bus tools and drivers in CranScript.
@@ -345,7 +352,7 @@ Save any CranScript tool across reboots via register_tool(name, description, scr
 "##;
 
 pub fn custom_tools() -> Vec<CustomTool> {
-    unsafe { (*(&raw const CUSTOM_TOOLS)).clone() }
+    CUSTOM_TOOLS.lock().clone()
 }
 
 pub fn custom_tools_rev() -> u64 {
@@ -353,10 +360,7 @@ pub fn custom_tools_rev() -> u64 {
 }
 
 pub fn find_custom_tool(name: &str) -> Option<CustomTool> {
-    unsafe {
-        let list = &*(&raw const CUSTOM_TOOLS);
-        list.iter().find(|t| t.name == name).cloned()
-    }
+    CUSTOM_TOOLS.lock().iter().find(|t| t.name == name).cloned()
 }
 
 // ============================================================================
@@ -486,7 +490,11 @@ fn lex<'a>(src: &'a str) -> Result<Vec<Tok<'a>>, String> {
             continue;
         }
         if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X' | b'b' | b'B')) {
-            let radix = if matches!(b[i + 1], b'x' | b'X') { 16 } else { 2 };
+            let radix = if matches!(b[i + 1], b'x' | b'X') {
+                16
+            } else {
+                2
+            };
             i += 2;
             let start = i;
             while i < b.len()
@@ -673,34 +681,59 @@ impl ScriptProgram {
         self.stmts.len()
     }
 
-    /// Resolve direct constructor calls without evaluating any script or hardware
-    /// primitive. A callback parameter or local closure can also be callable.
-    /// Ordinary CranScript primitives are lowercase and resolve at runtime.
+    // Resolve direct constructor calls without evaluating any script or hardware
+    // primitive. A callback parameter or local closure can also be callable.
+    // Ordinary CranScript primitives are lowercase and resolve at runtime.
     pub(crate) fn check_constructors(&self, known: &[&str]) -> Result<(), String> {
-        use alloc::collections::BTreeSet;
         #[derive(Default)]
         struct Names<'a> {
-            bound: BTreeSet<&'a str>,
-            called: BTreeSet<&'a str>,
+            bound: Vec<&'a str>,
+            called: Vec<&'a str>,
         }
         impl<'a> Names<'a> {
+            fn insert_bound(&mut self, name: &'a str) {
+                if !self.bound.contains(&name) {
+                    self.bound.push(name);
+                }
+            }
+            fn insert_called(&mut self, name: &'a str) {
+                if !self.called.contains(&name) {
+                    self.called.push(name);
+                }
+            }
             fn block(&mut self, body: &'a [Stmt]) {
                 for stmt in body {
                     match stmt {
                         Stmt::FnDef(name, args, body) => {
-                            self.bound.insert(name);
-                            self.bound.extend(args.iter().map(String::as_str));
+                            self.insert_bound(name);
+                            for arg in args.iter() {
+                                self.insert_bound(arg.as_str());
+                            }
                             self.block(body);
                         }
                         Stmt::Let(name, e) | Stmt::Assign(name, e) => {
-                            self.bound.insert(name);
+                            self.insert_bound(name);
                             self.expr(e);
                         }
                         Stmt::Expr(e) | Stmt::Return(Some(e)) => self.expr(e),
-                        Stmt::IndexAssign(_, a, b) => { self.expr(a); self.expr(b); }
-                        Stmt::If(e, a, b) => { self.expr(e); self.block(a); self.block(b); }
-                        Stmt::While(e, body) => { self.expr(e); self.block(body); }
-                        Stmt::ForRange(_, a, b, body) => { self.expr(a); self.expr(b); self.block(body); }
+                        Stmt::IndexAssign(_, a, b) => {
+                            self.expr(a);
+                            self.expr(b);
+                        }
+                        Stmt::If(e, a, b) => {
+                            self.expr(e);
+                            self.block(a);
+                            self.block(b);
+                        }
+                        Stmt::While(e, body) => {
+                            self.expr(e);
+                            self.block(body);
+                        }
+                        Stmt::ForRange(_, a, b, body) => {
+                            self.expr(a);
+                            self.expr(b);
+                            self.block(body);
+                        }
                         Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
                     }
                 }
@@ -709,32 +742,53 @@ impl ScriptProgram {
                 match expr {
                     Expr::Call(name, args) => {
                         if name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                            self.called.insert(name);
+                            self.insert_called(name);
                         }
-                        for e in args { self.expr(e); }
+                        for e in args {
+                            self.expr(e);
+                        }
                     }
                     Expr::MethodCall(receiver, _, args) => {
                         self.expr(receiver);
-                        for e in args { self.expr(e); }
+                        for e in args {
+                            self.expr(e);
+                        }
                     }
-                    Expr::List(items) => { for e in items { self.expr(e); } }
+                    Expr::List(items) => {
+                        for e in items {
+                            self.expr(e);
+                        }
+                    }
                     Expr::Closure(params, body) => {
-                        self.bound.extend(params.iter().map(String::as_str));
+                        for p in params.iter() {
+                            self.insert_bound(p.as_str());
+                        }
                         self.block(body);
                     }
                     Expr::Unary(_, e) | Expr::Field(e, _) => self.expr(e),
-                    Expr::Index(a, b) | Expr::Binary(_, a, b) => { self.expr(a); self.expr(b); }
-                    Expr::If(e, a, b) => { self.expr(e); self.block(a); self.block(b); }
-                    Expr::Var(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_)
-                    | Expr::Bool(_) | Expr::Null => {}
+                    Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                        self.expr(a);
+                        self.expr(b);
+                    }
+                    Expr::If(e, a, b) => {
+                        self.expr(e);
+                        self.block(a);
+                        self.block(b);
+                    }
+                    Expr::Var(_)
+                    | Expr::Int(_)
+                    | Expr::Float(_)
+                    | Expr::Str(_)
+                    | Expr::Bool(_)
+                    | Expr::Null => {}
                 }
             }
         }
         let mut names = Names::default();
         names.block(&self.stmts);
-        for name in names.called.difference(&names.bound) {
-            if !known.contains(name) {
-                let mut msg = String::new();
+        for name in &names.called {
+            if !names.bound.contains(name) && !known.contains(name) {
+                let mut msg = String::with_capacity(32 + name.len());
                 write_unknown_control_err_into(&mut msg, name);
                 return Err(msg);
             }
@@ -920,7 +974,10 @@ impl<'a> Parser<'a> {
                     let rhs = self.parse_expr()?;
                     self.eat(&Tok::Semi);
                     let lhs = Expr::Var(name.clone());
-                    return Ok(Stmt::Assign(name, Expr::Binary(op, Box::new(lhs), Box::new(rhs))));
+                    return Ok(Stmt::Assign(
+                        name,
+                        Expr::Binary(op, Box::new(lhs), Box::new(rhs)),
+                    ));
                 }
                 if self.toks.get(self.pos + 1) == Some(&Tok::Eq) {
                     let name = self.expect_ident()?;
@@ -958,7 +1015,10 @@ impl<'a> Parser<'a> {
                             self.bump();
                             let rhs = self.parse_expr()?;
                             self.eat(&Tok::Semi);
-                            let cur = Expr::Index(Box::new(Expr::Var(name.clone())), Box::new(idx_e.clone()));
+                            let cur = Expr::Index(
+                                Box::new(Expr::Var(name.clone())),
+                                Box::new(idx_e.clone()),
+                            );
                             return Ok(Stmt::IndexAssign(
                                 name,
                                 idx_e,
@@ -1192,7 +1252,10 @@ impl<'a> Parser<'a> {
             }
             Tok::OrOr => {
                 self.pos += 1;
-                Ok(Expr::Closure(Rc::new(Vec::new()), self.parse_closure_body()?))
+                Ok(Expr::Closure(
+                    Rc::new(Vec::new()),
+                    self.parse_closure_body()?,
+                ))
             }
             Tok::Pipe => {
                 self.pos += 1;
@@ -1620,7 +1683,11 @@ impl Vm {
         Ok(Flow::Normal(last))
     }
 
-    fn exec_stmt<'h>(&mut self, st: &Stmt, mut host: Option<&mut (dyn ScriptHost + 'h)>) -> Result<Flow, String> {
+    fn exec_stmt<'h>(
+        &mut self,
+        st: &Stmt,
+        mut host: Option<&mut (dyn ScriptHost + 'h)>,
+    ) -> Result<Flow, String> {
         self.tick()?;
         match st {
             Stmt::Let(name, expr) => {
@@ -1731,7 +1798,11 @@ impl Vm {
         }
     }
 
-    fn eval<'h>(&mut self, expr: &Expr, mut host: Option<&mut (dyn ScriptHost + 'h)>) -> Result<Val, String> {
+    fn eval<'h>(
+        &mut self,
+        expr: &Expr,
+        mut host: Option<&mut (dyn ScriptHost + 'h)>,
+    ) -> Result<Val, String> {
         self.tick()?;
         match expr {
             Expr::Int(v) => Ok(Val::Int(*v)),
@@ -1821,11 +1892,15 @@ impl Vm {
             Expr::Binary(op, l_e, r_e) => {
                 if matches!(op, BinOp::And) {
                     let l = self.eval(l_e, host.as_deref_mut())?;
-                    return Ok(Val::Bool(l.is_truthy() && self.eval(r_e, host)?.is_truthy()));
+                    return Ok(Val::Bool(
+                        l.is_truthy() && self.eval(r_e, host)?.is_truthy(),
+                    ));
                 }
                 if matches!(op, BinOp::Or) {
                     let l = self.eval(l_e, host.as_deref_mut())?;
-                    return Ok(Val::Bool(l.is_truthy() || self.eval(r_e, host)?.is_truthy()));
+                    return Ok(Val::Bool(
+                        l.is_truthy() || self.eval(r_e, host)?.is_truthy(),
+                    ));
                 }
                 let l = self.eval(l_e, host.as_deref_mut())?;
                 let r = self.eval(r_e, host)?;
@@ -2070,7 +2145,8 @@ impl Vm {
                 Flow::Break | Flow::Continue => Ok(Val::Null),
             };
         }
-        if let Some(Val::Closure(cl)) = self.borrow_var(name).cloned() {
+        if let Some(Val::Closure(cl_ref)) = self.borrow_var(name) {
+            let cl = cl_ref.clone();
             if self.depth >= 32 {
                 return Err(String::from("recursion depth exceeded"));
             }
@@ -2151,20 +2227,34 @@ impl Vm {
                 Ok(Val::List(list))
             }
             "zeros" | "list_fill" => {
-                let n = args.first().ok_or("zeros(n[, val])")?.as_i64()?.clamp(0, 4096) as usize;
+                let n = args
+                    .first()
+                    .ok_or("zeros(n[, val])")?
+                    .as_i64()?
+                    .clamp(0, 4096) as usize;
                 let fill = args.get(1).cloned().unwrap_or(Val::Int(0));
                 Ok(Val::List(vec![fill; n]))
             }
-            "sqrt" => Ok(Val::Float(libm::sqrt(args.first().ok_or("sqrt(x)")?.as_f64()?))),
+            "sqrt" => Ok(Val::Float(libm::sqrt(
+                args.first().ok_or("sqrt(x)")?.as_f64()?,
+            ))),
             "abs" => match args.first() {
                 Some(Val::Int(v)) => Ok(Val::Int(v.abs())),
                 Some(v) => Ok(Val::Float(libm::fabs(v.as_f64()?))),
                 None => Err(String::from("abs(x)")),
             },
-            "sin" => Ok(Val::Float(libm::sin(args.first().ok_or("sin(x)")?.as_f64()?))),
-            "cos" => Ok(Val::Float(libm::cos(args.first().ok_or("cos(x)")?.as_f64()?))),
-            "tan" => Ok(Val::Float(libm::tan(args.first().ok_or("tan(x)")?.as_f64()?))),
-            "ln" => Ok(Val::Float(libm::log(args.first().ok_or("ln(x)")?.as_f64()?))),
+            "sin" => Ok(Val::Float(libm::sin(
+                args.first().ok_or("sin(x)")?.as_f64()?,
+            ))),
+            "cos" => Ok(Val::Float(libm::cos(
+                args.first().ok_or("cos(x)")?.as_f64()?,
+            ))),
+            "tan" => Ok(Val::Float(libm::tan(
+                args.first().ok_or("tan(x)")?.as_f64()?,
+            ))),
+            "ln" => Ok(Val::Float(libm::log(
+                args.first().ok_or("ln(x)")?.as_f64()?,
+            ))),
             "floor" => Ok(Val::Int(
                 libm::floor(args.first().ok_or("floor(x)")?.as_f64()?) as i64,
             )),
@@ -2210,55 +2300,77 @@ impl Vm {
                 Ok(Val::Str(ram_read(&p).ok_or("file not found in /ram")?))
             }
             "file_list" => {
-                let items = ram_list()
-                    .into_iter()
-                    .map(|(p, _)| Val::Str(p))
-                    .collect();
+                let listed = ram_list();
+                let mut items = Vec::with_capacity(listed.len());
+                for (p, _) in listed {
+                    items.push(Val::Str(p));
+                }
                 Ok(Val::List(items))
             }
             "ssd_list" => {
-                let p = args.first().map(Val::as_str_cow).unwrap_or(Cow::Borrowed("/"));
-                let names: Vec<String> = if p.starts_with("/exfat") {
-                    crate::exfat::list_dir(&p)
-                        .map_err(String::from)?
-                        .into_iter()
-                        .take(64)
-                        .map(|e| e.name)
-                        .collect()
+                let p = args
+                    .first()
+                    .map(Val::as_str_cow)
+                    .unwrap_or(Cow::Borrowed("/"));
+                let mut vals = Vec::new();
+                if p.starts_with("/exfat") {
+                    let entries = crate::exfat::list_dir(&p).map_err(String::from)?;
+                    vals.reserve(entries.len().min(64));
+                    for e in entries.into_iter().take(64) {
+                        vals.push(Val::Str(e.name));
+                    }
                 } else if p.starts_with("/iso") {
-                    crate::iso9660::list_dir(&p)
-                        .map_err(String::from)?
-                        .into_iter()
-                        .take(64)
-                        .map(|e| e.name)
-                        .collect()
+                    let entries = crate::iso9660::list_dir(&p).map_err(String::from)?;
+                    vals.reserve(entries.len().min(64));
+                    for e in entries.into_iter().take(64) {
+                        vals.push(Val::Str(e.name));
+                    }
                 } else {
-                    ext4::list_dir(&p)
-                        .map_err(String::from)?
-                        .into_iter()
-                        .take(64)
-                        .map(|e| e.name)
-                        .collect()
-                };
-                Ok(Val::List(names.into_iter().map(Val::Str).collect()))
+                    let entries = ext4::list_dir(&p).map_err(String::from)?;
+                    vals.reserve(entries.len().min(64));
+                    for e in entries.into_iter().take(64) {
+                        vals.push(Val::Str(e.name));
+                    }
+                }
+                Ok(Val::List(vals))
             }
             "ssd_read" => {
                 let p = args.first().ok_or("ssd_read(path)")?.as_str_cow();
-                let start = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(1).max(1) as usize;
-                let max_l = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(40).clamp(1, 500) as usize;
+                let start = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let max_l = args
+                    .get(2)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(40)
+                    .clamp(1, 500) as usize;
                 let text = if p.starts_with("/exfat") {
                     crate::exfat::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?
                 } else if p.starts_with("/iso") {
-                    crate::iso9660::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?
+                    crate::iso9660::read_text_file(&p, start, max_l, 16_384)
+                        .map_err(String::from)?
                 } else {
                     ext4::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?
                 };
                 Ok(Val::Str(text))
             }
             "ssd_read_range" => {
-                let p = args.first().ok_or("ssd_read_range(path,offset,len)")?.as_str_cow();
-                let offset = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0).max(0) as u64;
-                let len = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(4096).clamp(1, 16_384) as usize;
+                let p = args
+                    .first()
+                    .ok_or("ssd_read_range(path,offset,len)")?
+                    .as_str_cow();
+                let offset = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let len = args
+                    .get(2)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(4096)
+                    .clamp(1, 16_384) as usize;
                 let (bytes, _) = if p.starts_with("/exfat") {
                     crate::exfat::read_file_range(&p, offset, len).map_err(String::from)?
                 } else if p.starts_with("/iso") {
@@ -2269,8 +2381,9 @@ impl Vm {
                 Ok(Val::Str(String::from_utf8_lossy(&bytes).into_owned()))
             }
             "block_disks" => {
-                let mut rows = Vec::new();
-                for i in 0..crate::block::disk_count() {
+                let count = crate::block::disk_count();
+                let mut rows = Vec::with_capacity(count);
+                for i in 0..count {
                     if let Some(d) = crate::block::disk_info(i) {
                         rows.push(Val::List(vec![
                             Val::Int(i as i64),
@@ -2283,7 +2396,11 @@ impl Vm {
                 Ok(Val::List(rows))
             }
             "block_read" => {
-                let idx = args.first().ok_or("block_read(disk_idx,byte_offset,len)")?.as_i64()?.max(0) as usize;
+                let idx = args
+                    .first()
+                    .ok_or("block_read(disk_idx,byte_offset,len)")?
+                    .as_i64()?
+                    .max(0) as usize;
                 let off = args.get(1).ok_or("block_read")?.as_i64()?.max(0) as u64;
                 let len = args.get(2).ok_or("block_read")?.as_i64()?.clamp(0, 16_384) as usize;
                 let mut vals = Vec::with_capacity(len);
@@ -2303,8 +2420,9 @@ impl Vm {
                 Ok(Val::List(vals))
             }
             "usb_disks" => {
-                let mut rows = Vec::new();
-                for i in 0..xhci::disk_count() {
+                let count = xhci::disk_count();
+                let mut rows = Vec::with_capacity(count);
+                for i in 0..count {
                     if let Some(d) = xhci::disk_info(i) {
                         rows.push(Val::List(vec![
                             Val::Int(i as i64),
@@ -2322,9 +2440,15 @@ impl Vm {
             }
             "ventoy_info" => Ok(Val::Str(crate::iso9660::ventoy_status())),
             // Direct Ring-0 hardware & GPU bring-up bindings (all fault-trapped!)
-            "gpu_bar0" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.0).unwrap_or(0) as i64)),
-            "gpu_bar1" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.1).unwrap_or(0) as i64)),
-            "gpu_bar3" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.2).unwrap_or(0) as i64)),
+            "gpu_bar0" => Ok(Val::Int(
+                ring0::primary_gpu_bars().map(|b| b.0).unwrap_or(0) as i64,
+            )),
+            "gpu_bar1" => Ok(Val::Int(
+                ring0::primary_gpu_bars().map(|b| b.1).unwrap_or(0) as i64,
+            )),
+            "gpu_bar3" => Ok(Val::Int(
+                ring0::primary_gpu_bars().map(|b| b.2).unwrap_or(0) as i64,
+            )),
             "jit_arena" => Ok(Val::Int(ring0::jit_arena_phys() as i64)),
             "pci_read32" => {
                 let b = args.first().ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
@@ -2421,16 +2545,15 @@ impl Vm {
             "acpi_rsdp" => Ok(Val::Int(acpi::rsdp_phys() as i64)),
             "smbios_addr" => Ok(Val::Int(crate::forensics::smbios_phys() as i64)),
             "efi_mmap" => {
-                let rows = crate::forensics::memory_map_snapshot()
-                    .into_iter()
-                    .map(|(start, len, kind)| {
-                        Val::List(vec![
-                            Val::Int(start as i64),
-                            Val::Int(len as i64),
-                            Val::Int(kind as i64),
-                        ])
-                    })
-                    .collect();
+                let snap = crate::forensics::memory_map_snapshot();
+                let mut rows = Vec::with_capacity(snap.len());
+                for (start, len, kind) in snap {
+                    rows.push(Val::List(vec![
+                        Val::Int(start as i64),
+                        Val::Int(len as i64),
+                        Val::Int(kind as i64),
+                    ]));
+                }
                 Ok(Val::List(rows))
             }
             "gop_info" => {
@@ -2446,7 +2569,11 @@ impl Vm {
             }
             "cpu_regs" => {
                 let regs = ring0::cpu_control_regs();
-                Ok(Val::List(regs.into_iter().map(|r| Val::Int(r as i64)).collect()))
+                let mut out = Vec::with_capacity(regs.len());
+                for r in regs {
+                    out.push(Val::Int(r as i64));
+                }
+                Ok(Val::List(out))
             }
             "pci_ecam" => {
                 let (base, start_bus, end_bus) = acpi::find_mcfg_ecam_base().unwrap_or((0, 0, 0));
@@ -2479,58 +2606,93 @@ impl Vm {
                 Ok(Val::Bool(true))
             }
             "dma_alloc" => {
-                let sz = args.first().ok_or("dma_alloc(size,align?)")?.as_i64()?.max(0) as usize;
-                let align = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(4096).max(1) as usize;
+                let sz = args
+                    .first()
+                    .ok_or("dma_alloc(size,align?)")?
+                    .as_i64()?
+                    .max(0) as usize;
+                let align = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(4096)
+                    .max(1) as usize;
                 Ok(Val::Int(ring0::alloc_script_dma(sz, align)? as i64))
             }
             "ring0_unlocked" => Ok(Val::Bool(ring0::is_write_unlocked())),
             "usb_controllers" => {
-                let list = xhci::controllers_info()
-                    .into_iter()
-                    .map(|(b, d, f, cap, max_p, ports)| {
-                        Val::List(vec![
-                            Val::Int(b as i64),
-                            Val::Int(d as i64),
-                            Val::Int(f as i64),
-                            Val::Int(cap as i64),
-                            Val::Int(max_p as i64),
-                            Val::List(ports.into_iter().map(|p| Val::Int(p as i64)).collect()),
-                        ])
-                    })
-                    .collect();
+                let ctrls = xhci::controllers_info();
+                let mut list = Vec::with_capacity(ctrls.len());
+                for (b, d, f, cap, max_p, ports) in ctrls {
+                    let mut port_vals = Vec::with_capacity(ports.len());
+                    for p in ports {
+                        port_vals.push(Val::Int(p as i64));
+                    }
+                    list.push(Val::List(vec![
+                        Val::Int(b as i64),
+                        Val::Int(d as i64),
+                        Val::Int(f as i64),
+                        Val::Int(cap as i64),
+                        Val::Int(max_p as i64),
+                        Val::List(port_vals),
+                    ]));
+                }
                 Ok(Val::List(list))
             }
             "usb_control_in" => {
-                let ctrl = args.first().ok_or("usb_control_in(ctrl,port,bm,b,val,idx,len)")?.as_i64()?.max(0) as usize;
+                let ctrl = args
+                    .first()
+                    .ok_or("usb_control_in(ctrl,port,bm,b,val,idx,len)")?
+                    .as_i64()?
+                    .max(0) as usize;
                 let port = args.get(1).ok_or("usb_control_in")?.as_i64()? as u8;
                 let bm = args.get(2).ok_or("usb_control_in")?.as_i64()? as u8;
                 let br = args.get(3).ok_or("usb_control_in")?.as_i64()? as u8;
                 let wv = args.get(4).ok_or("usb_control_in")?.as_i64()? as u16;
                 let wi = args.get(5).ok_or("usb_control_in")?.as_i64()? as u16;
-                let len = args.get(6).ok_or("usb_control_in")?.as_i64()?.clamp(0, 1024) as u16;
+                let len = args
+                    .get(6)
+                    .ok_or("usb_control_in")?
+                    .as_i64()?
+                    .clamp(0, 1024) as u16;
                 if (bm & 0x80) == 0 {
-                    return Err(String::from("usb_control_in requires bm_req bit 7 set (IN)"));
+                    return Err(String::from(
+                        "usb_control_in requires bm_req bit 7 set (IN)",
+                    ));
                 }
                 let bytes = xhci::raw_control_transfer(ctrl, port, bm, br, wv, wi, &[], len)?;
-                Ok(Val::List(bytes.into_iter().map(|b| Val::Int(b as i64)).collect()))
+                let mut out = Vec::with_capacity(bytes.len());
+                for b in bytes {
+                    out.push(Val::Int(b as i64));
+                }
+                Ok(Val::List(out))
             }
             "usb_control_out" => {
-                let ctrl = args.first().ok_or("usb_control_out(ctrl,port,bm,b,val,idx,bytes)")?.as_i64()?.max(0) as usize;
+                let ctrl = args
+                    .first()
+                    .ok_or("usb_control_out(ctrl,port,bm,b,val,idx,bytes)")?
+                    .as_i64()?
+                    .max(0) as usize;
                 let port = args.get(1).ok_or("usb_control_out")?.as_i64()? as u8;
                 let bm = args.get(2).ok_or("usb_control_out")?.as_i64()? as u8;
                 let br = args.get(3).ok_or("usb_control_out")?.as_i64()? as u8;
                 let wv = args.get(4).ok_or("usb_control_out")?.as_i64()? as u16;
                 let wi = args.get(5).ok_or("usb_control_out")?.as_i64()? as u16;
                 if (bm & 0x80) != 0 {
-                    return Err(String::from("usb_control_out requires bm_req bit 7 clear (OUT)"));
+                    return Err(String::from(
+                        "usb_control_out requires bm_req bit 7 clear (OUT)",
+                    ));
                 }
-                let mut payload = Vec::new();
-                if let Some(Val::List(items)) = args.get(6) {
+                let mut payload = if let Some(Val::List(items)) = args.get(6) {
+                    let mut buf = Vec::with_capacity(items.len());
                     for it in items {
-                        payload.push(it.as_i64()? as u8);
+                        buf.push(it.as_i64()? as u8);
                     }
-                }
+                    buf
+                } else {
+                    Vec::new()
+                };
                 let _ = xhci::raw_control_transfer(ctrl, port, bm, br, wv, wi, &payload, 0)?;
+                payload.clear();
                 Ok(Val::Bool(true))
             }
             "elf_run" => {
@@ -2565,7 +2727,11 @@ impl Vm {
                 let a1 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a2 = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a3 = args.get(5).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
-                let (_, bytes) = crate::build_service::build_output(Some(build_id as u64), Some(&artifact), false)?;
+                let (_, bytes) = crate::build_service::build_output(
+                    Some(build_id as u64),
+                    Some(&artifact),
+                    false,
+                )?;
                 let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
                     .map_err(|e| format_debug_err("", &e))?;
                 Ok(Val::Int(run.rax as i64))
@@ -2595,7 +2761,10 @@ impl Vm {
                 Ok(Val::Int(((r << 16) | (g << 8) | b) as i64))
             }
             "fb_clear" | "clear" => {
-                let rgb = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(0x0A0E17) as u32;
+                let rgb = args
+                    .first()
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(0x0A0E17) as u32;
                 fb::canvas_clear(rgb);
                 Ok(Val::Null)
             }
@@ -2643,7 +2812,10 @@ impl Vm {
                 Ok(Val::Null)
             }
             "fb_fill_circle" | "fill_circle" => {
-                let cx = args.first().ok_or("fb_fill_circle(cx,cy,r,rgb)")?.as_i64()?;
+                let cx = args
+                    .first()
+                    .ok_or("fb_fill_circle(cx,cy,r,rgb)")?
+                    .as_i64()?;
                 let cy = args.get(1).ok_or("fb_fill_circle")?.as_i64()?;
                 let r = args.get(2).ok_or("fb_fill_circle")?.as_i64()?;
                 let rgb = args.get(3).ok_or("fb_fill_circle")?.as_i64()? as u32;
@@ -2651,7 +2823,10 @@ impl Vm {
                 Ok(Val::Null)
             }
             "fb_tri" | "tri" => {
-                let x0 = args.first().ok_or("fb_tri(x0,y0,x1,y1,x2,y2,rgb)")?.as_i64()?;
+                let x0 = args
+                    .first()
+                    .ok_or("fb_tri(x0,y0,x1,y1,x2,y2,rgb)")?
+                    .as_i64()?;
                 let y0 = args.get(1).ok_or("fb_tri")?.as_i64()?;
                 let x1 = args.get(2).ok_or("fb_tri")?.as_i64()?;
                 let y1 = args.get(3).ok_or("fb_tri")?.as_i64()?;
@@ -2662,7 +2837,10 @@ impl Vm {
                 Ok(Val::Null)
             }
             "fb_fill_tri" | "fill_tri" => {
-                let x0 = args.first().ok_or("fb_fill_tri(x0,y0,x1,y1,x2,y2,rgb)")?.as_i64()?;
+                let x0 = args
+                    .first()
+                    .ok_or("fb_fill_tri(x0,y0,x1,y1,x2,y2,rgb)")?
+                    .as_i64()?;
                 let y0 = args.get(1).ok_or("fb_fill_tri")?.as_i64()?;
                 let x1 = args.get(2).ok_or("fb_fill_tri")?.as_i64()?;
                 let y1 = args.get(3).ok_or("fb_fill_tri")?.as_i64()?;
@@ -2673,7 +2851,10 @@ impl Vm {
                 Ok(Val::Null)
             }
             "fb_raycast" | "raycast" => {
-                let px = args.first().ok_or("fb_raycast(px,py,ang,map,mw,mh,vx,vy,vw,vh)")?.as_f64()?;
+                let px = args
+                    .first()
+                    .ok_or("fb_raycast(px,py,ang,map,mw,mh,vx,vy,vw,vh)")?
+                    .as_f64()?;
                 let py = args.get(1).ok_or("fb_raycast")?.as_f64()?;
                 let ang = args.get(2).ok_or("fb_raycast")?.as_f64()?;
                 let map = args.get(3).ok_or("fb_raycast")?.as_str_cow();
@@ -2682,16 +2863,28 @@ impl Vm {
                 let vx = args.get(6).and_then(|v| v.as_i64().ok()).unwrap_or(0);
                 let vy = args.get(7).and_then(|v| v.as_i64().ok()).unwrap_or(0);
                 let (fw, fh) = fb::canvas_dims();
-                let vw = args.get(8).and_then(|v| v.as_i64().ok()).unwrap_or(fw as i64);
-                let vh = args.get(9).and_then(|v| v.as_i64().ok()).unwrap_or(fh as i64);
+                let vw = args
+                    .get(8)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(fw as i64);
+                let vh = args
+                    .get(9)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(fh as i64);
                 fb::canvas_raycast(px, py, ang, &map, mw, mh, vx, vy, vw, vh);
                 Ok(Val::Null)
             }
             "fb_text" | "text" => {
-                let x = args.first().ok_or("fb_text(x,y,text,rgb,scale)")?.as_i64()?;
+                let x = args
+                    .first()
+                    .ok_or("fb_text(x,y,text,rgb,scale)")?
+                    .as_i64()?;
                 let y = args.get(1).ok_or("fb_text")?.as_i64()?;
                 let text = args.get(2).ok_or("fb_text")?.as_str_cow();
-                let rgb = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0xF8FAFC) as u32;
+                let rgb = args
+                    .get(3)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(0xF8FAFC) as u32;
                 let sc = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(2);
                 fb::canvas_text(x, y, &text, rgb, sc);
                 Ok(Val::Null)
@@ -2700,40 +2893,82 @@ impl Vm {
             "audio_ready" => Ok(Val::Bool(hda::is_ready())),
             "audio_beep" => {
                 let freq = args.first().ok_or("audio_beep(freq,ms)")?.as_f64()?;
-                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 3000) as u32;
-                let dur = hda::play_tone_blocking(freq, ms, hda::WaveKind::Sine)
-                    .map_err(String::from)?;
+                let ms = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(180)
+                    .clamp(15, 3000) as u32;
+                let dur =
+                    hda::play_tone_blocking(freq, ms, hda::WaveKind::Sine).map_err(String::from)?;
                 Ok(Val::Int(dur as i64))
             }
             "audio_wave" => {
                 let freq = args.first().ok_or("audio_wave(freq,ms,wave)")?.as_f64()?;
-                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 3000) as u32;
-                let w = args.get(2).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("sine"));
+                let ms = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(180)
+                    .clamp(15, 3000) as u32;
+                let w = args
+                    .get(2)
+                    .map(Val::as_str_cow)
+                    .unwrap_or(Cow::Borrowed("sine"));
                 let dur = hda::play_tone_blocking(freq, ms, hda::WaveKind::parse(&w))
                     .map_err(String::from)?;
                 Ok(Val::Int(dur as i64))
             }
             "audio_sfx" => {
                 let freq = args.first().ok_or("audio_sfx(freq,ms,wave)")?.as_f64()?;
-                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(80).clamp(15, 2000) as u32;
-                let w = args.get(2).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("square"));
-                Ok(Val::Bool(hda::play_sfx_async(freq, ms, hda::WaveKind::parse(&w))))
+                let ms = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(80)
+                    .clamp(15, 2000) as u32;
+                let w = args
+                    .get(2)
+                    .map(Val::as_str_cow)
+                    .unwrap_or(Cow::Borrowed("square"));
+                Ok(Val::Bool(hda::play_sfx_async(
+                    freq,
+                    ms,
+                    hda::WaveKind::parse(&w),
+                )))
             }
             "audio_chord" => {
-                let spec = args.first().ok_or("audio_chord(spec,ms,wave)")?.as_str_cow();
-                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 2000) as u32;
-                let w = args.get(2).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("sine"));
-                Ok(Val::Bool(hda::play_chord_async(&spec, ms, hda::WaveKind::parse(&w))))
+                let spec = args
+                    .first()
+                    .ok_or("audio_chord(spec,ms,wave)")?
+                    .as_str_cow();
+                let ms = args
+                    .get(1)
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(180)
+                    .clamp(15, 2000) as u32;
+                let w = args
+                    .get(2)
+                    .map(Val::as_str_cow)
+                    .unwrap_or(Cow::Borrowed("sine"));
+                Ok(Val::Bool(hda::play_chord_async(
+                    &spec,
+                    ms,
+                    hda::WaveKind::parse(&w),
+                )))
             }
             "audio_drum" => {
-                let kind = args.first().ok_or("audio_drum(kick|snare|hihat|clap|tom)")?.as_str_cow();
+                let kind = args
+                    .first()
+                    .ok_or("audio_drum(kick|snare|hihat|clap|tom)")?
+                    .as_str_cow();
                 Ok(Val::Bool(hda::play_drum_async(&kind)))
             }
             "audio_play" => {
                 let melody = args.first().ok_or("audio_play(melody)")?.as_str_cow();
-                let w = args.get(1).map(Val::as_str_cow).unwrap_or(Cow::Borrowed("sine"));
-                let (n, dur) = hda::play_melody(&melody, hda::WaveKind::parse(&w))
-                    .map_err(String::from)?;
+                let w = args
+                    .get(1)
+                    .map(Val::as_str_cow)
+                    .unwrap_or(Cow::Borrowed("sine"));
+                let (n, dur) =
+                    hda::play_melody(&melody, hda::WaveKind::parse(&w)).map_err(String::from)?;
                 let mut out = String::with_capacity(32);
                 write_cranscript_audio_played_into(&mut out, n, dur);
                 Ok(Val::Str(out))
@@ -2748,11 +2983,19 @@ impl Vm {
                 let field = args.get(1).ok_or("expected peak or latest")?.as_str_cow();
                 Ok(crate::tasks::value(&name, &field)?.map_or(Val::Null, |v| Val::Int(v as i64)))
             }
-            "temp_cpu" => Ok(power::snapshot().temp_c.map_or(Val::Null, |v| Val::Int(v as i64))),
-            "temp_gpu" => Ok(power::snapshot().gpu_temp_c.map_or(Val::Null, |v| Val::Int(v as i64))),
+            "temp_cpu" => Ok(power::snapshot()
+                .temp_c
+                .map_or(Val::Null, |v| Val::Int(v as i64))),
+            "temp_gpu" => Ok(power::snapshot()
+                .gpu_temp_c
+                .map_or(Val::Null, |v| Val::Int(v as i64))),
             "cpu_mhz" => {
                 let mhz = power::snapshot().pstate_mhz;
-                Ok(if mhz == 0 { Val::Null } else { Val::Int(mhz as i64) })
+                Ok(if mhz == 0 {
+                    Val::Null
+                } else {
+                    Val::Int(mhz as i64)
+                })
             }
             "fan_cpu" => Ok(power::snapshot()
                 .fan_duty
@@ -2761,7 +3004,11 @@ impl Vm {
                 .gpu_fan_duty
                 .map_or(Val::Null, |d| Val::Int(((d as u32 * 100) / 255) as i64))),
             "rand" => {
-                let max = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(1000).max(1) as u64;
+                let max = args
+                    .first()
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(1000)
+                    .max(1) as u64;
                 Ok(Val::Int((self.next_rand() % max) as i64))
             }
             "clamp" => {
@@ -2772,7 +3019,11 @@ impl Vm {
             }
             "key_poll" => Ok(Val::Str(Self::poll_key_string())),
             "wait_key" => {
-                let ms = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(3000).clamp(0, 15000) as u64;
+                let ms = args
+                    .first()
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(3000)
+                    .clamp(0, 15000) as u64;
                 let until = cpu::now_nanos() + ms * 1_000_000;
                 loop {
                     let k = Self::poll_key_string();
@@ -2796,7 +3047,11 @@ impl Vm {
             }
             "net_arp_scan" => Ok(Val::Str(net::arp_scan_lan().map_err(String::from)?)),
             "net_sniff" => {
-                let ms = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(800).clamp(100, 3000) as u64;
+                let ms = args
+                    .first()
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(800)
+                    .clamp(100, 3000) as u64;
                 Ok(Val::Str(net::sniff_wire(ms).map_err(String::from)?))
             }
             "net_http_get" => {
@@ -2831,7 +3086,7 @@ pub struct ScriptRunError {
     pub interactive_canvas: bool,
 }
 
-/// Lexes and parses a CranScript program into a reusable AST.
+// Lexes and parses a CranScript program into a reusable AST.
 pub(crate) fn parse_program(code: &str) -> Result<Rc<ScriptProgram>, String> {
     let toks = lex(code)?;
     let mut parser = Parser { toks, pos: 0 };
@@ -2839,7 +3094,7 @@ pub(crate) fn parse_program(code: &str) -> Result<Rc<ScriptProgram>, String> {
     Ok(Rc::new(ScriptProgram { stmts }))
 }
 
-/// Evaluates a parsed CranScript program against a custom host runtime, invoking `App()` if defined.
+// Evaluates a parsed CranScript program against a custom host runtime, invoking `App()` if defined.
 pub(crate) fn exec_program_hosted(
     program: &ScriptProgram,
     max_steps: usize,
@@ -2857,7 +3112,7 @@ pub(crate) fn exec_program_hosted(
     })
 }
 
-/// Invokes a captured `ScriptClosure` against a custom host runtime with a shared step budget.
+// Invokes a captured `ScriptClosure` against a custom host runtime with a shared step budget.
 pub(crate) fn invoke_closure_hosted(
     closure: &ScriptClosure,
     args: Vec<Val>,

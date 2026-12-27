@@ -22,10 +22,14 @@ impl AsyncVolume for Disk {
 }
 
 async fn mount(volume: &[u8; 16]) -> Result<Disk> {
+    let disk_count = nvme::disk_count();
+    if disk_count == 0 {
+        return Err(UNAVAILABLE);
+    }
     let expected = files::header(volume);
     let mut mounted = None;
-    let mut page = vec![0; PAGE];
-    for i in 0..nvme::disk_count() {
+    let mut page: Option<Vec<u8>> = None;
+    for i in 0..disk_count {
         let info = nvme::disk_info(i).ok_or(UNAVAILABLE)?;
         if !matches!(info.sector_size, 512 | 4096)
             || info.total_sectors.checked_mul(info.sector_size as u64) != Some(SIZE as u64)
@@ -33,8 +37,9 @@ async fn mount(volume: &[u8; 16]) -> Result<Disk> {
             continue;
         }
         let mut disk = Disk(nvme::OpenDisk::new(i).map_err(|_| UNAVAILABLE)?);
-        disk.read_pages(0, &mut page).await?;
-        if page == expected && mounted.replace(disk).is_some() {
+        let buf = page.get_or_insert_with(|| vec![0; PAGE]);
+        disk.read_pages(0, buf).await?;
+        if buf.as_slice() == expected.as_slice() && mounted.replace(disk).is_some() {
             return Err(UNAVAILABLE);
         }
     }

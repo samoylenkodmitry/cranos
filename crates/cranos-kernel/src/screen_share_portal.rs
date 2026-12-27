@@ -1,14 +1,15 @@
 //! Kernel status and self-test diagnostics wrapper for
 //! [`cranos_runtime::screen_share_portal`].
 
-use alloc::format;
 use alloc::string::String;
 
+use cranos_runtime::kernel_submod_snap_mmio_blk_hotpath::{
+    ScreenSharePolicyJsonView, write_screen_share_policy_json_line_into,
+};
 use cranos_runtime::screen_share_portal::{
     MAX_SHARE_GRANTS, SHARE_POLICY_VERSION, ScreenSharePolicyConfig, ScreenShareSelftestReport,
     run_selftest,
 };
-use serde_json::json;
 
 use crate::sync::SpinMutex;
 use crate::{lock_screen, vr_host};
@@ -47,59 +48,34 @@ static SCREEN_SHARE_STATE: SpinMutex<KernelScreenShareState> =
 /// (`GET /desktop/screen-share/policy`).
 pub fn policy_json() -> String {
     let lock_screen_active = lock_screen::is_locked();
-    let vr_active = vr_host::is_busy();
+    let vr_streaming_active = vr_host::is_busy();
 
-    let (queries, cfg, last_selftest) = {
+    let (queries, cfg, last_selftest, detail_len) = {
         let mut st = SCREEN_SHARE_STATE.lock();
         st.queries = st.queries.saturating_add(1);
-        let selftest = st.last_selftest.as_ref().map(|r| {
-            json!({
-                "passed": r.passed,
-                "owner_approval_and_sensitive_deny_verified": r.owner_approval_and_sensitive_deny_verified,
-                "dynamic_mask_and_lock_blackout_verified": r.dynamic_mask_and_lock_blackout_verified,
-                "close_auto_revoke_verified": r.close_auto_revoke_verified,
-                "fps_quota_and_kill_switch_verified": r.fps_quota_and_kill_switch_verified,
-                "codec_crc_verified": r.codec_crc_verified,
-                "detail": r.detail,
-            })
-        });
-        (st.queries, st.policy, selftest)
+        let dl = st.last_selftest.as_ref().map_or(0, |r| r.detail.len());
+        (st.queries, st.policy, st.last_selftest.clone(), dl)
     };
 
-    let out = json!({
-        "ok": true,
-        "queries": queries,
-        "codec": {
-            "magic": "CRNSHR01",
-            "version": SHARE_POLICY_VERSION,
-            "generation": cfg.generation,
-        },
-        "policy": {
-            "portal_enabled": cfg.portal_enabled,
-            "allow_container_monitor_share": cfg.allow_container_monitor_share,
-            "redact_sensitive_windows": cfg.redact_sensitive_windows,
-            "blackout_on_lock_screen": cfg.blackout_on_lock_screen,
-            "max_share_fps": cfg.max_share_fps,
-            "max_session_ttl_secs": cfg.max_session_ttl_secs,
-            "max_grants_per_requester": cfg.max_grants_per_requester,
-            "grant_table_capacity": MAX_SHARE_GRANTS,
-        },
-        "security_invariants": {
-            "owner_approval_mandatory": true,
-            "sensitive_window_direct_share_forbidden": true,
-            "lock_screen_full_blackout_unconditional": true,
-            "target_close_auto_revocation": true,
-            "redaction_overflow_fail_closed_blackout": true,
-        },
-        "live_environment": {
-            "lock_screen_active": lock_screen_active,
-            "vr_streaming_active": vr_active,
-            "all_shares_blacked_out": lock_screen_active,
-        },
-        "last_selftest": last_selftest,
-    })
-    .to_string();
-    format!("{out}\n")
+    let view = ScreenSharePolicyJsonView {
+        queries,
+        generation: cfg.generation,
+        share_policy_version: SHARE_POLICY_VERSION,
+        portal_enabled: cfg.portal_enabled,
+        allow_container_monitor_share: cfg.allow_container_monitor_share,
+        redact_sensitive_windows: cfg.redact_sensitive_windows,
+        blackout_on_lock_screen: cfg.blackout_on_lock_screen,
+        max_share_fps: cfg.max_share_fps,
+        max_session_ttl_secs: cfg.max_session_ttl_secs,
+        max_grants_per_requester: cfg.max_grants_per_requester,
+        grant_table_capacity: MAX_SHARE_GRANTS,
+        lock_screen_active,
+        vr_streaming_active,
+        last_selftest: last_selftest.as_ref(),
+    };
+    let mut out = String::with_capacity(960 + detail_len);
+    write_screen_share_policy_json_line_into(&view, &mut out);
+    out
 }
 
 /// Runs the built-in screen-share portal security, vault masking, lock blackout, and `CRNSHR01`
@@ -107,7 +83,9 @@ pub fn policy_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let body = format!("{}\n", report.to_json());
+    let mut body = String::with_capacity(280 + report.detail.len());
+    report.write_json_into(&mut body);
+    body.push('\n');
     {
         let mut st = SCREEN_SHARE_STATE.lock();
         st.last_selftest = Some(report);

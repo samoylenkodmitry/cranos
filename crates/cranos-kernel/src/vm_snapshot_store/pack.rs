@@ -100,14 +100,13 @@ impl Shared {
 
     /// Encrypts a part of the chunk and adds it to the hash.
     fn seal(self: Arc<Self>, number: usize, mut bytes: Option<Vec<u8>>, at: usize, mut hash: Sha256) -> Option<Work> {
+        let all_len = self.raw(number, &bytes).len();
+        let end = all_len.min(at + BLOCK);
         if let (Some(key), Some(bytes)) = (&self.key, &mut bytes) {
-            let end = bytes.len().min(at + BLOCK);
             key.crypt(number as u64, at, &mut bytes[at..end]);
         }
-        let all = self.raw(number, &bytes);
-        let end = all.len().min(at + BLOCK);
-        hash.update(&all[at..end]);
-        if end < all.len() {
+        hash.update(&self.raw(number, &bytes)[at..end]);
+        if end < all_len {
             return Some(Work::new(move || self.seal(number, bytes, end, hash)));
         }
         self.end(number, bytes, hash.finalize().into());
@@ -154,12 +153,14 @@ impl Chunks {
     /// The next chunk, when it is ready. Free processors work on some chunks behind it.
     pub fn take(&mut self) -> Option<Packed> {
         let end = self.shared.memory.chunks().min(self.taken + WINDOW);
-        let new = (self.given..end).map(|number| {
-            let shared = self.shared.clone();
-            Work::new(move || shared.begin(number))
-        });
-        spare_work::give(new.collect());
-        self.given = end;
+        if self.given < end {
+            let new = (self.given..end).map(|number| {
+                let shared = self.shared.clone();
+                Work::new(move || shared.begin(number))
+            });
+            spare_work::give(new.collect());
+            self.given = end;
+        }
         let packed = self.shared.ready.lock().remove(&self.taken)?;
         self.taken += 1;
         Some(packed)

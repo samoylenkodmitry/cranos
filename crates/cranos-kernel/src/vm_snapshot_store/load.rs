@@ -115,11 +115,14 @@ impl Load {
     /// waits for an `urgent` load. The other loads leave the drive to its other users.
     pub fn step(&mut self, urgent: bool, accept: &dyn Fn(&SnapshotManifest) -> bool) -> Result<bool, Fault> {
         let end = cpu::now_nanos() + STEP_NS;
+        let had_parts = self.parts.is_some();
         while self.parts.is_none() {
             let Some(bytes) = self.receive_header()? else { return Ok(false) };
             self.take_header(&bytes, accept)?;
         }
-        self.with_store(|_| ())?;
+        if had_parts {
+            self.with_store(|_| ())?;
+        }
         let (_, chunks) = self.parts.as_mut().ok_or(Fault::Read)?;
         let ready = chunks.step(urgent, end);
         if ready == Err(chunk_reader::Fault::Hash) {

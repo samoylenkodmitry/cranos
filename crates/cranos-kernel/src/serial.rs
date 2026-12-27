@@ -2,6 +2,9 @@ use alloc::string::String;
 use core::arch::asm;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use cranos_runtime::kernel_submod_snap_mmio_blk_hotpath::{
+    copy_log_ring_tail_into, vec_into_string_lossy,
+};
 use cranos_runtime::serial_fifo::{ConsoleFmtWriter, FifoTx, fifo_burst_from_iir};
 
 const COM1: u16 = 0x3F8;
@@ -34,7 +37,8 @@ fn push_log_byte(b: u8) {
 pub fn recent_logs(max_bytes: usize) -> String {
     // Reserve the snapshot buffer before acquiring `SERIAL_LOCK` and perform UTF-8
     // conversion after releasing it so `SERIAL_LOCK` never wraps heap allocation.
-    let mut bytes = alloc::vec::Vec::with_capacity(max_bytes.min(LOG_RING_CAP));
+    let take_cap = max_bytes.min(LOG_RING_CAP);
+    let mut bytes = alloc::vec::Vec::with_capacity(take_cap);
     while SERIAL_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -45,22 +49,10 @@ pub fn recent_logs(max_bytes: usize) -> String {
         let pos = *(&raw const LOG_WRITE_POS);
         let wrapped = *(&raw const LOG_WRAPPED);
         let ring = &*(&raw const LOG_RING);
-        let total = if wrapped { LOG_RING_CAP } else { pos };
-        let take = total.min(bytes.capacity());
-        if wrapped {
-            let start = (pos + LOG_RING_CAP - take) % LOG_RING_CAP;
-            if start < pos {
-                bytes.extend_from_slice(&ring[start..pos]);
-            } else {
-                bytes.extend_from_slice(&ring[start..LOG_RING_CAP]);
-                bytes.extend_from_slice(&ring[..pos]);
-            }
-        } else {
-            bytes.extend_from_slice(&ring[pos - take..pos]);
-        }
+        copy_log_ring_tail_into(ring, pos, wrapped, take_cap, &mut bytes);
     }
     SERIAL_LOCK.store(false, Ordering::Release);
-    String::from_utf8_lossy(&bytes).into_owned()
+    vec_into_string_lossy(bytes)
 }
 
 #[inline]

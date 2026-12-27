@@ -57,17 +57,19 @@ pub(super) async fn look(number: u64) {
         (!store.looked).then(|| slots.cloned().collect::<Vec<_>>())
     };
     let Some(slots) = open_store(number, programs).flatten() else { return };
-    let (mut copies, mut has_unread) = (Vec::new(), false);
+    let (mut without, mut has_unread) = (Vec::new(), false);
     for slot in slots {
         match key_id(number, &slot).await {
-            Ok(Some(id)) => copies.push((slot, id)),
+            Ok(Some(id)) => {
+                let found = store_key::find(&id);
+                if found != Found::Key(()) {
+                    without.push((slot, id, found));
+                }
+            }
             Ok(None) => {}
             Err(()) => has_unread = true,
         }
     }
-    // A key can come during the reads. Nothing waits from here on.
-    let mut without: Vec<_> = copies.into_iter().map(|(slot, id)| (slot, id, store_key::find(&id))).collect();
-    without.retain(|(.., found)| *found != Found::Key(()));
     let removed = open_store(number, |store| {
         if core::mem::replace(&mut store.looked, true) {
             return false;
@@ -133,22 +135,19 @@ pub fn look_again() {
 /// The names of the copies whose key this computer does not have. The second value says that a password from before
 /// opens the copy. `None`: CranOS does not know the copies yet.
 pub fn without_key() -> Option<Vec<(String, bool)>> {
-    Some(copies_without_key()?.into_iter().map(|(name, id)| (name, store_key::is_behind_old(&id))).collect())
+    let store = STORE.lock();
+    let store = store.as_ref().filter(|store| store.looked)?;
+    let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
+    Some(copies.map(|(slot, id)| (slot.app_key.clone(), store_key::is_behind_old(id))).collect())
 }
 
 /// The numbers of the keys that a copy still needs. `None`: CranOS does not know them, or the disk did not give the
 /// start of each copy.
 pub fn needed_keys() -> Option<Vec<Id>> {
-    let is_known = STORE.lock().as_ref().is_some_and(|store| !store.has_unread);
-    Some(copies_without_key().filter(|_| is_known)?.into_iter().map(|copy| copy.1).collect())
-}
-
-/// The names of these copies and the numbers of their keys.
-fn copies_without_key() -> Option<Vec<(String, Id)>> {
     let store = STORE.lock();
-    let store = store.as_ref().filter(|store| store.looked)?;
+    let store = store.as_ref().filter(|store| store.looked && !store.has_unread)?;
     let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
-    Some(copies.map(|(slot, id)| (slot.app_key.clone(), *id)).collect())
+    Some(copies.map(|(_, id)| *id).collect())
 }
 
 /// Waits for the key of the saved memory of a program that starts now. An error says that the key needs the

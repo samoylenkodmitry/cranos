@@ -194,13 +194,14 @@ async fn wipe() -> Result<(), String> {
     // No index on the disk may name a copy with zeros.
     write_index(out.number).await.map_err(String::from)?;
     let mut at = Some(*WIPED.lock()).filter(|(number, _)| *number == out.number).map_or(0, |(_, at)| at);
-    let zeros = vec![0; PIECE];
+    let mut zeros: Option<Vec<u8>> = None;
     let mut unflushed = 0;
     loop {
         wait_for_loads().await;
         let free = out.store(|store| store.index.next_free(store.capacity, at, PIECE as u64))?;
         let Some((place, len)) = free else { break };
-        out.write(place, &zeros[..len as usize]).await?;
+        let zeros_buf = zeros.get_or_insert_with(|| vec![0; PIECE]);
+        out.write(place, &zeros_buf[..len as usize]).await?;
         at = place + len;
         *WIPED.lock() = (out.number, at);
         unflushed += len;

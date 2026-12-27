@@ -59,6 +59,7 @@
 #include "display_link.h"
 #include "worker_user.h"
 #include "shader_store.h"
+#include "shader_files.h"
 #include "gpu_telemetry.h"
 
 static struct gpu_telemetry_state g_telemetry;
@@ -585,6 +586,90 @@ static bool display_drained(void) {
     return true;
 }
 
+/* The files of one container on their way from CranOS or to it. */
+struct moved_shaders {
+    uint64_t container;
+    size_t len;
+    int fd;
+};
+
+static struct moved_shaders g_given = {.fd = -1}, g_taken = {.fd = -1};
+
+static void drop_shaders(struct moved_shaders *files) {
+    if (files->fd >= 0) close(files->fd);
+    *files = (struct moved_shaders){.fd = -1};
+}
+
+static enum cranos_gpu_status give_shaders(const uint8_t *payload, size_t len) {
+    struct cranos_gpu_shaders_give_req req;
+    if (len < sizeof(req)) return CRANOS_GPU_ERR_INVALID;
+    memcpy(&req, payload, sizeof(req));
+    payload += sizeof(req);
+    len -= sizeof(req);
+    if (!g_shader_folder) return CRANOS_GPU_ERR_UNSUPPORTED;
+    if (req.offset == 0) {
+        drop_shaders(&g_given);
+        g_given.fd = memfd_create("shaders", MFD_CLOEXEC);
+        g_given.container = req.container;
+    }
+    if (g_given.fd < 0 || !req.container || req.container != g_given.container || req.offset != g_given.len
+        || len > CRANOS_GPU_MAX_SHADER_FILES - g_given.len
+        || !write_exact_deadline(g_given.fd, payload, len, -1)) {
+        drop_shaders(&g_given);
+        return CRANOS_GPU_ERR_INVALID;
+    }
+    g_given.len += len;
+    return CRANOS_GPU_OK;
+}
+
+/* The worker of the container writes the files as the user of the folder. Another worker only closes them. The files
+ * of an earlier start in this service are newer. */
+static void use_given_shaders(const struct shader_store *shaders) {
+    char path[256];
+    if (shaders && g_given.len && shaders->container == g_given.container
+        && shader_store_path(shaders, path, sizeof(path)) && shader_folder_is_empty(path)) {
+        void *data = mmap(NULL, g_given.len, PROT_READ, MAP_PRIVATE, g_given.fd, 0);
+        if (data != MAP_FAILED) {
+            shader_files_write(path, data, g_given.len);
+            munmap(data, g_given.len);
+        }
+    }
+    drop_shaders(&g_given);
+}
+
+/* Reads the folder of a container without a worker. The user of the folder does this. */
+static void read_shaders(uint64_t container) {
+    char path[256];
+    struct shader_store *store = shader_store_find(container);
+    drop_shaders(&g_taken);
+    g_taken.container = container;
+    if (!store || shader_store_in_use(store) || !shader_store_path(store, path, sizeof(path))) return;
+    g_taken.fd = memfd_create("shaders", MFD_CLOEXEC);
+    struct stat st;
+    if (g_taken.fd < 0) return;
+    pid_t pid = fork();
+    if (pid == 0) _exit(shader_store_take_user(store) && shader_files_pack(path, g_taken.fd) ? 0 : 1);
+    if (shader_store_wait(pid) && fstat(g_taken.fd, &st) == 0
+        && (uint64_t)st.st_size <= CRANOS_GPU_MAX_SHADER_FILES) g_taken.len = (size_t)st.st_size;
+}
+
+/* The length of the answer in `out`, or 0 for a wrong request. */
+static size_t take_shaders(const uint8_t *payload, size_t len, uint8_t *out) {
+    struct cranos_gpu_shaders_take_req req;
+    if (len != sizeof(req)) return 0;
+    memcpy(&req, payload, sizeof(req));
+    if (!req.container) return 0;
+    if (req.offset == 0) read_shaders(req.container);
+    if (req.container != g_taken.container || req.offset > g_taken.len) return 0;
+    struct cranos_gpu_shaders_take_resp resp = {.size = g_taken.len};
+    size_t part = g_taken.len - req.offset;
+    if (part > CRANOS_GPU_MAX_PAYLOAD - sizeof(resp)) part = CRANOS_GPU_MAX_PAYLOAD - sizeof(resp);
+    memcpy(out, &resp, sizeof(resp));
+    if (part && pread(g_taken.fd, out + sizeof(resp), part, (off_t)req.offset) != (ssize_t)part) return 0;
+    if (req.offset + part == g_taken.len) drop_shaders(&g_taken);
+    return sizeof(resp) + part;
+}
+
 static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint32_t offered,
                               const struct shader_store *shaders) {
     if ((shaders && !shader_store_use(shaders))
@@ -594,6 +679,8 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint
     }
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
+
+    use_given_shaders(shaders);
 
     // The window server of a guest makes a context, and its program makes another one. The renderer
     // prepares a process with an instance of the driver for each, see virgl-ready-instance.patch.
@@ -2130,6 +2217,19 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (hdr.opcode == CRANOS_GPU_OP_SHADERS_GIVE) {
+            send_msg(out_fd, hdr.opcode, give_shaders(req_buf, hdr.payload_len), hdr.client_generation, hdr.seq,
+                     NULL, 0);
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_SHADERS_TAKE) {
+            size_t len = take_shaders(req_buf, hdr.payload_len, resp_buf);
+            send_msg(out_fd, hdr.opcode, len ? CRANOS_GPU_OK : CRANOS_GPU_ERR_INVALID, hdr.client_generation,
+                     hdr.seq, resp_buf, len);
+            continue;
+        }
+
         if (hdr.opcode == CRANOS_GPU_OP_CLIENT_OPEN) {
             uint32_t gen = hdr.client_generation;
             if (gen == 0 || gen <= g_highest_generation) {
@@ -2185,6 +2285,7 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
                     if (g_pins[i].fd >= 0) close(g_pins[i].fd);
                 }
+                drop_shaders(&g_taken);
                 if (display_receipt >= 0) close(display_receipt);
                 if (scanout.fd >= 0 && scanout.generation != gen) {
                     close(scanout.fd);
@@ -2198,6 +2299,7 @@ int main(int argc, char **argv) {
             }
             if (pipefd[1] >= 0) close(pipefd[1]);
             close(sv[1]);
+            if (shaders && shaders->container == g_given.container) drop_shaders(&g_given);
 
             int64_t init_deadline = deadline_after_ms(g_worker_init_timeout_ms);
             int sndbuf = 65536;

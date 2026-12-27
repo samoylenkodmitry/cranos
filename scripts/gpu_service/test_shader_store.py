@@ -12,10 +12,12 @@ from pathlib import Path
 import struct
 import tempfile
 
-from test_gpu_service import OP_CLIENT_CLOSE
+from test_gpu_service import ERR_INVALID, OP_CLIENT_CLOSE
 from test_parked_card import DEVICE, Service, create, info, u32, u64
 from test_worker_users import Guest, become_root, library, status
 
+OP_SHADERS_GIVE, OP_SHADERS_TAKE = 41, 42
+MESSAGE = 1 << 20
 STORES, FIRST_USER = 32, 51000
 SHADER, LAYOUT, PIPELINE = 901, 902, 903
 
@@ -49,6 +51,33 @@ class Container(Guest):
 
     def close(self):
         self.service.ask(OP_CLIENT_CLOSE, self.number)
+
+
+def take(service, container):
+    """The files of a container as CranOS stores them."""
+    data, size = b"", 1
+    while len(data) < size:
+        answer = service.ask(OP_SHADERS_TAKE, 0, u64(container, len(data)))
+        size = struct.unpack_from("<Q", answer)[0]
+        data += answer[8:]
+        if not size:
+            return b""
+    return data
+
+
+def give(service, container, data):
+    for at in range(0, len(data), MESSAGE - 16):
+        service.ask(OP_SHADERS_GIVE, 0, u64(container, at) + data[at:at + MESSAGE - 16])
+
+
+def packed(*named):
+    return b"".join(struct.pack("<IH", len(data), len(name)) + name + data for name, data in named)
+
+
+def holds(worker, name):
+    """A process has a file with this name open or in its memory."""
+    links = [os.readlink(link) for link in Path(f"/proc/{worker}/fd").iterdir()]
+    return any(name in one for one in links + [Path(f"/proc/{worker}/maps").read_text()])
 
 
 def files(folder):
@@ -86,7 +115,11 @@ def main():
         store = Path(folder, "shaders")
         store.mkdir(mode=0o711)
         store.chmod(0o711)
-        run(args.service, env, store)
+        saved = run(args.service, env, store)
+        store = Path(folder, "after")
+        store.mkdir()
+        store.chmod(0o711)
+        after_power_off(args.service, env, store, saved)
 
 
 def run(exe, env, store):
@@ -108,7 +141,14 @@ def run(exe, env, store):
     assert files(store / "0") == kept, "the next start compiled the same shader again"
     print("PASS the next start of the container takes them, and a second worker at the same time gets no folder")
 
+    guest.close()
+    saved = take(service, 7)
+    assert len(saved) > sum(kept.values()) and take(service, 7) == saved
+    assert not take(service, 99)
+    print(f"PASS CranOS gets the files after the end of the container: {len(saved) >> 10} KiB")
+
     other = Container(service, next(numbers), 8).compile(3)
+    assert not take(service, 8), "the service read the files while the driver could write them"
     assert other.user() == FIRST_USER + 1 and files(store / "1")
     mine, name = store / "0", next(iter(kept))
     assert as_user(FIRST_USER, lambda: (mine / name).read_bytes()), "the container cannot read its own files"
@@ -132,7 +172,7 @@ def run(exe, env, store):
     (mine / "deep/link").symlink_to(outside.parent)
     for path in (mine / "deep/er", mine / "deep/link", mine / "deep"):
         os.chown(path, FIRST_USER, FIRST_USER, follow_symlinks=False)
-    guest.close()
+    assert not take(service, 7), "a link is no file of the driver"
     for container in range(100, 100 + STORES - 2):
         Container(service, next(numbers), container).close()
     assert files(store / "0"), "a folder went although there was place"
@@ -141,6 +181,37 @@ def run(exe, env, store):
     assert files(store / "1"), "the folder of a running container went"
     print("PASS a new container takes the place of the one that waited longest")
     last.close()
+    other.close()
+    service.close()
+    return saved
+
+
+def after_power_off(exe, env, store, saved):
+    """A new service gets the files from CranOS before the container starts."""
+    service = Service(exe, env, "--shader-folder", str(store))
+    give(service, 3, saved)
+    other = Container(service, 1, 4)
+    assert not holds(other.worker, "memfd:shaders") and not os.listdir(store / "0"), "another container got the files"
+    first = Container(service, 2, 3).compile()
+    before = {path: path.stat().st_mtime_ns for path in (store / "1").rglob("*") if path.is_file()}
+    assert before and not holds(first.worker, "memfd:shaders")
+    first.close()
+    assert take(service, 3) == saved, "the first start compiled the same shader again"
+    print("PASS the first start after a power-off takes them, and no other container does")
+
+    # The files of this service are newer than the stored ones.
+    give(service, 3, packed((b"old", b"x")))
+    Container(service, 3, 3).close()
+    assert take(service, 3) == saved
+    # Wrong data writes nothing outside of the folder and stops nothing.
+    give(service, 5, packed((b"../out", b"x"), (b"/out", b"x"), (b"a/../../out", b"x"), (b"a//b", b"x"), (b"a\0b", b"x"),
+                            (b"", b"x"), (b"good/one", b"yes")) + b"\xff" * 9)
+    Container(service, 4, 5).close()
+    assert files(store) == {**files(store), "2/good/one": 3} and len(files(store / "2")) == 1
+    assert not list(store.parent.rglob("out"))
+    service.ask(OP_SHADERS_GIVE, 0, u64(5, 4) + b"late", expected=ERR_INVALID)
+    service.ask(OP_SHADERS_TAKE, 0, u64(5), expected=ERR_INVALID)
+    print("PASS wrong data stays inside the folder")
     other.close()
     service.close()
 

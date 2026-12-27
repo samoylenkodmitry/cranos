@@ -52,6 +52,20 @@ static int shader_store_remove(const char *path, const struct stat *st, int kind
     return at->level == 0 ? 0 : remove(path);
 }
 
+/* In a child of the service, while no worker of the container runs. A process that it left could still write. A test
+ * without root has only one user. */
+static bool shader_store_take_user(const struct shader_store *store) {
+    if (!take_user(shader_store_user(store))) return false;
+    if (geteuid() == shader_store_user(store)) (void)kill(-1, SIGKILL);
+    return true;
+}
+
+static bool shader_store_wait(pid_t pid) {
+    int status = -1;
+    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return pid > 0 && status == 0;
+}
+
 /* The files come from a worker, and a program can take its worker over. So the user of the folder removes them:
  * a link in it leads to nothing that this user could not remove before. */
 static bool shader_store_empty(struct shader_store *store) {
@@ -59,16 +73,19 @@ static bool shader_store_empty(struct shader_store *store) {
     if (!shader_store_path(store, path, sizeof(path))) return false;
     pid_t pid = fork();
     if (pid == 0) {
-        if (!take_user(shader_store_user(store))) _exit(1);
-        /* A process of the old container could write again. A test without root has only one user. */
-        if (geteuid() == shader_store_user(store)) (void)kill(-1, SIGKILL);
+        if (!shader_store_take_user(store)) _exit(1);
         _exit(nftw(path, shader_store_remove, 16, FTW_DEPTH | FTW_PHYS) == 0 ? 0 : 1);
     }
-    int status = -1;
-    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     store->container = 0;
-    store->broken = pid <= 0 || status != 0;
+    store->broken = !shader_store_wait(pid);
     return !store->broken;
+}
+
+static struct shader_store *shader_store_find(uint64_t container) {
+    for (uint32_t i = 0; container && i < SHADER_STORES; i++) {
+        if (g_shader_stores[i].container == container) return &g_shader_stores[i];
+    }
+    return NULL;
 }
 
 /* The container that has waited longest for its next start. */
@@ -91,11 +108,10 @@ static bool shader_folder_is_full(void) {
 /* The folder of a container for one worker, or NULL. The program then starts as without a store. */
 static struct shader_store *shader_store_open(uint64_t container) {
     if (!g_shader_folder || !container) return NULL;
-    struct shader_store *mine = NULL, *unused = NULL;
-    for (uint32_t i = 0; i < SHADER_STORES; i++) {
+    struct shader_store *mine = shader_store_find(container), *unused = NULL;
+    for (uint32_t i = 0; i < SHADER_STORES && !unused; i++) {
         struct shader_store *store = &g_shader_stores[i];
-        if (store->container == container) mine = store;
-        else if (!store->container && !store->broken && !unused) unused = store;
+        if (!store->container && !store->broken) unused = store;
     }
     if (mine && shader_store_in_use(mine)) return NULL;
     /* A store of another container goes when there is no place for a new one or little memory. */

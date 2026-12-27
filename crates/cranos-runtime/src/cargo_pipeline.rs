@@ -26,7 +26,7 @@ use crate::cargo_graph::{
     BuildGraph, BuildUnit, CargoGraphError, CompileTarget, RustcInvocation, UnitId, UnitKind,
 };
 use crate::elf_archive::Archive;
-use crate::elf_link::{LinkConfig, LinkInput, LinkStats, link};
+use crate::elf_link::{LinkConfig, LinkInput, LinkScratch, LinkStats, link_into};
 use crate::elf_loader_policy::{
     AslrLayoutPlan, AslrMode, BinaryTrustTier, ElfImageSpec, ElfLoadDeny, ElfLoaderPolicy,
     ElfLoaderPolicyError, ElfObjectType, ElfSegmentSpec, MAX_LOAD_SEGMENTS, MAX_PLANNED_REGIONS,
@@ -656,7 +656,7 @@ impl MemoryArtifactStore {
         if self.total_payload_bytes <= max_payload_bytes || self.len == 0 {
             return 0;
         }
-        let mut stack_live = [0usize; 128];
+        let mut stack_live = [0usize; 256];
         let mut heap_live: Vec<usize> = Vec::new();
         let live_slots: &[usize] = if self.len <= stack_live.len() {
             let mut n = 0usize;
@@ -689,7 +689,7 @@ impl MemoryArtifactStore {
 
         let mut remaining_bytes = self.total_payload_bytes;
         let mut evicted = 0usize;
-        let mut stack_drop = [0u64; 8];
+        let mut stack_drop = [0u64; 16];
         let mut heap_drop: Vec<bool> = Vec::new();
         let use_stack = self.occupied.len() <= stack_drop.len() * 64;
         if !use_stack {
@@ -787,8 +787,8 @@ impl MemoryArtifactStore {
         }
         out.clear();
 
-        // Collect live slots in canonical sorted 32-byte key order (stack buffer for <= 128).
-        let mut stack_slots = [0usize; 128];
+        // Collect live slots in canonical sorted 32-byte key order (stack buffer for <= 256).
+        let mut stack_slots = [0usize; 256];
         let mut heap_slots: Vec<usize> = Vec::new();
         let ordered_slots: &[usize] = if self.len <= stack_slots.len() {
             let mut n = 0usize;
@@ -1749,16 +1749,16 @@ pub fn parse_build_script_stdout_into(
     out.warnings.truncate(n_warnings);
 
     if out.cfgs.len() > 1 {
-        out.cfgs.sort();
+        out.cfgs.sort_unstable();
     }
     if out.envs.len() > 1 {
-        out.envs.sort_by(|a, b| a.0.cmp(&b.0));
+        out.envs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
     if out.rerun_if_changed.len() > 1 {
-        out.rerun_if_changed.sort();
+        out.rerun_if_changed.sort_unstable();
     }
     if out.rerun_if_env_changed.len() > 1 {
-        out.rerun_if_env_changed.sort();
+        out.rerun_if_env_changed.sort_unstable();
     }
     out.output_sha256 = compute_build_script_output_sha256(out);
     Ok(())
@@ -2115,6 +2115,7 @@ impl CargoPipeline {
         let mut build_scripts_run = 0usize;
         let mut completed_units = 0usize;
         let mut bin_idx = 0usize;
+        let mut link_scratch: Option<LinkScratch> = None;
 
         for wave in 0..graph.wave_count() {
             if cancel.is_cancelled() {
@@ -2461,11 +2462,17 @@ impl CargoPipeline {
                                 });
                             }
                             link_inputs.extend_from_slice(sysroot_rlibs);
-                            let linked =
-                                link(&link_inputs, &config.link_config).map_err(|message| {
-                                    PipelineError::LinkFailed { unit: uid, message }
-                                })?;
-                            (linked.elf, Some(linked.stats))
+                            let ls = link_scratch.get_or_insert_with(LinkScratch::new);
+                            let mut elf_bytes = Vec::new();
+                            let stats = link_into(
+                                &link_inputs,
+                                &config.link_config,
+                                MAX_ARTIFACT_BYTES,
+                                ls,
+                                &mut elf_bytes,
+                            )
+                            .map_err(|message| PipelineError::LinkFailed { unit: uid, message })?;
+                            (elf_bytes, Some(stats))
                         };
 
                         if elf_bytes.len() > MAX_ARTIFACT_BYTES {
@@ -2622,7 +2629,7 @@ fn collect_transitive_target_libs_into(
     }
     // Sort reverse-topologically (dependents before deeper prerequisites) for single-pass archive
     // resolution order, breaking ties deterministically by UnitId.
-    libs.sort_by(|a, b| {
+    libs.sort_unstable_by(|a, b| {
         let wa = graph.units()[a.index()].wave;
         let wb = graph.units()[b.index()].wave;
         wb.cmp(&wa).then_with(|| a.cmp(b))

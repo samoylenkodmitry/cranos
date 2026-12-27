@@ -15,7 +15,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
-use core::fmt::{self, Write as _};
+use core::fmt;
+
+use crate::openai_sse::push_u64_dec;
 
 /// Maximum UTF-8 byte length permitted for any host or guest mount path.
 pub const MAX_MOUNT_PATH_BYTES: usize = 512;
@@ -873,8 +875,8 @@ fn validate_nested_narrowing(
     Ok(())
 }
 
-fn sanitize_audit_path(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_MOUNT_PATH_BYTES));
+fn sanitize_audit_path_into(raw: &str, out: &mut String) {
+    out.clear();
     for ch in raw.chars() {
         if out.len() >= MAX_MOUNT_PATH_BYTES {
             break;
@@ -885,7 +887,6 @@ fn sanitize_audit_path(raw: &str) -> String {
             out.push(ch);
         }
     }
-    out
 }
 
 fn canonical_portal_guest_path(
@@ -898,7 +899,11 @@ fn canonical_portal_guest_path(
         _ => volume.as_str(),
     };
     let mut out = String::with_capacity(PORTAL_GUEST_ROOT.len() + 24 + basename.len());
-    let _ = write!(out, "{PORTAL_GUEST_ROOT}/{}/{basename}", grant_id.as_u64());
+    out.push_str(PORTAL_GUEST_ROOT);
+    out.push('/');
+    push_u64_dec(&mut out, grant_id.as_u64());
+    out.push('/');
+    out.push_str(basename);
     out
 }
 
@@ -1326,16 +1331,17 @@ impl ContainerMountBroker {
         })
     }
 
-    /// Resolves and authorizes `guest_path` for `container_id` and `op`, recording an audit receipt.
-    pub fn authorize_guest_path(
+    /// Resolves and authorizes `guest_path` for `container_id` and `op` using caller-owned
+    /// `scratch`, recording an audit receipt while recycling evicted audit entry buffers.
+    pub fn authorize_guest_path_with_scratch(
         &mut self,
         container_id: &ContainerId,
         guest_path: &str,
         op: AccessOp,
         now_ms: u64,
         resolved_symlink_target: Option<&str>,
+        scratch: &mut MountPathScratch,
     ) -> Result<AuthorizedHostTarget, MountPolicyError> {
-        let mut scratch = MountPathScratch::new();
         let result = self
             .check_guest_path_borrowed(
                 container_id.as_str(),
@@ -1343,7 +1349,7 @@ impl ContainerMountBroker {
                 op,
                 now_ms,
                 resolved_symlink_target,
-                &mut scratch,
+                scratch,
             )
             .map(|r| AuthorizedHostTarget {
                 container_id: container_id.clone(),
@@ -1357,6 +1363,171 @@ impl ContainerMountBroker {
         result
     }
 
+    /// Resolves and authorizes `guest_path` for `container_id` and `op`, recording an audit receipt.
+    pub fn authorize_guest_path(
+        &mut self,
+        container_id: &ContainerId,
+        guest_path: &str,
+        op: AccessOp,
+        now_ms: u64,
+        resolved_symlink_target: Option<&str>,
+    ) -> Result<AuthorizedHostTarget, MountPolicyError> {
+        let mut scratch = MountPathScratch::new();
+        self.authorize_guest_path_with_scratch(
+            container_id,
+            guest_path,
+            op,
+            now_ms,
+            resolved_symlink_target,
+            &mut scratch,
+        )
+    }
+
+    /// Resolves and authorizes `guest_path` with zero steady-state heap allocations once `scratch`
+    /// and the bounded audit ring are warmed, returning a borrowed target view.
+    pub fn authorize_guest_path_borrowed<'a>(
+        &'a mut self,
+        container_id: &str,
+        guest_path: &str,
+        op: AccessOp,
+        now_ms: u64,
+        resolved_symlink_target: Option<&str>,
+        scratch: &'a mut MountPathScratch,
+    ) -> Result<AuthorizedHostTargetRef<'a>, MountPolicyError> {
+        let (audit_ok, decision) = match self.check_guest_path_borrowed(
+            container_id,
+            guest_path,
+            op,
+            now_ms,
+            resolved_symlink_target,
+            scratch,
+        ) {
+            Ok(r) => (
+                Some((
+                    r.volume.len(),
+                    r.effective_access,
+                    r.via_portal_id,
+                    r.volume,
+                )),
+                Ok(()),
+            ),
+            Err(err) => (None, Err(err)),
+        };
+        match (audit_ok, decision) {
+            (Some((_, effective_access, via_portal_id, vol)), Ok(())) => {
+                // Copy volume slice onto stack (MAX_VOLUME_ID_BYTES = 32) so immutable borrow ends
+                // before pushing into `self.audit_log`.
+                let mut vol_buf = [0u8; MAX_VOLUME_ID_BYTES];
+                let vol_len = vol.len().min(MAX_VOLUME_ID_BYTES);
+                vol_buf[..vol_len].copy_from_slice(&vol.as_bytes()[..vol_len]);
+                let vol_str = core::str::from_utf8(&vol_buf[..vol_len]).unwrap_or("");
+                self.push_audit_parts(
+                    container_id,
+                    scratch.guest_canon.as_str(),
+                    op,
+                    now_ms,
+                    Ok((vol_str, scratch.host_path.as_str(), via_portal_id)),
+                );
+                let spec = self
+                    .containers
+                    .get(container_id)
+                    .expect("validated container exists");
+                let vol_ref = match via_portal_id {
+                    Some(pid) => self
+                        .portals
+                        .get(&pid)
+                        .expect("validated portal exists")
+                        .volume
+                        .as_str(),
+                    None => {
+                        let vol_s = core::str::from_utf8(&vol_buf[..vol_len]).unwrap_or("");
+                        spec.mounts
+                            .iter()
+                            .find(|m| m.volume.as_str() == vol_s)
+                            .map_or("", |m| m.volume.as_str())
+                    }
+                };
+                Ok(AuthorizedHostTargetRef {
+                    container_id: spec.container_id.as_str(),
+                    volume: vol_ref,
+                    host_path: scratch.host_path.as_str(),
+                    guest_path: scratch.guest_canon.as_str(),
+                    effective_access,
+                    via_portal_id,
+                })
+            }
+            (_, Err(err)) => {
+                self.push_audit_parts(container_id, guest_path, op, now_ms, Err(&err));
+                Err(err)
+            }
+            (None, Ok(())) => unreachable!(),
+        }
+    }
+
+    fn push_audit_parts(
+        &mut self,
+        container_id: &str,
+        guest_path: &str,
+        op: AccessOp,
+        now_ms: u64,
+        outcome: Result<(&str, &str, Option<PortalGrantId>), &MountPolicyError>,
+    ) {
+        let recycled = if self.audit_log.len() >= MAX_AUDIT_ENTRIES {
+            self.audit_log.pop_front()
+        } else {
+            None
+        };
+        let seq = self.next_audit_seq;
+        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+        let mut entry = recycled.unwrap_or_else(|| MountAuditEntry {
+            seq: 0,
+            now_ms: 0,
+            container_id: ContainerId(String::new()),
+            guest_path: String::new(),
+            op,
+            decision: MountAuditDecision::Allowed,
+            volume: None,
+            resolved_host_path: None,
+            via_portal_id: None,
+        });
+        entry.seq = seq;
+        entry.now_ms = now_ms;
+        entry.container_id.0.clear();
+        entry.container_id.0.push_str(container_id);
+        entry.op = op;
+        match outcome {
+            Ok((vol, host_path, via_portal_id)) => {
+                entry.guest_path.clear();
+                entry.guest_path.push_str(guest_path);
+                entry.decision = MountAuditDecision::Allowed;
+                match entry.volume.as_mut() {
+                    Some(v) => {
+                        v.0.clear();
+                        v.0.push_str(vol);
+                    }
+                    None => entry.volume = Some(VolumeId(String::from(vol))),
+                }
+                match entry.resolved_host_path.as_mut() {
+                    Some(h) => {
+                        h.clear();
+                        h.push_str(host_path);
+                    }
+                    None => entry.resolved_host_path = Some(String::from(host_path)),
+                }
+                entry.via_portal_id = via_portal_id;
+            }
+            Err(err) => {
+                entry.guest_path.clear();
+                sanitize_audit_path_into(guest_path, &mut entry.guest_path);
+                entry.decision = MountAuditDecision::Denied(err.clone());
+                entry.volume = None;
+                entry.resolved_host_path = None;
+                entry.via_portal_id = None;
+            }
+        }
+        self.audit_log.push_back(entry);
+    }
+
     fn push_audit(
         &mut self,
         container_id: &ContainerId,
@@ -1365,36 +1536,115 @@ impl ContainerMountBroker {
         now_ms: u64,
         result: &Result<AuthorizedHostTarget, MountPolicyError>,
     ) {
-        if self.audit_log.len() >= MAX_AUDIT_ENTRIES {
-            self.audit_log.pop_front();
+        match result {
+            Ok(target) => self.push_audit_parts(
+                container_id.as_str(),
+                &target.guest_path,
+                op,
+                now_ms,
+                Ok((
+                    target.volume.as_str(),
+                    target.host_path.as_str(),
+                    target.via_portal_id,
+                )),
+            ),
+            Err(err) => {
+                self.push_audit_parts(container_id.as_str(), guest_path, op, now_ms, Err(err));
+            }
         }
-        let seq = self.next_audit_seq;
-        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
-        let entry = match result {
-            Ok(target) => MountAuditEntry {
-                seq,
-                now_ms,
-                container_id: container_id.clone(),
-                guest_path: target.guest_path.clone(),
-                op,
-                decision: MountAuditDecision::Allowed,
-                volume: Some(target.volume.clone()),
-                resolved_host_path: Some(target.host_path.clone()),
-                via_portal_id: target.via_portal_id,
-            },
-            Err(err) => MountAuditEntry {
-                seq,
-                now_ms,
-                container_id: container_id.clone(),
-                guest_path: sanitize_audit_path(guest_path),
-                op,
-                decision: MountAuditDecision::Denied(err.clone()),
-                volume: None,
-                resolved_host_path: None,
-                via_portal_id: None,
-            },
+    }
+
+    /// Populates `out` with active bind mounts and portals for `container_id`, reusing existing
+    /// element `String` capacities for zero steady-state allocations.
+    pub fn list_visible_mounts_into(
+        &self,
+        container_id: &str,
+        now_ms: u64,
+        out: &mut Vec<VisibleMountSummary>,
+    ) -> Result<&ContainerIsolationSpec, MountPolicyError> {
+        let spec = self
+            .containers
+            .get(container_id)
+            .ok_or(MountPolicyError::UnknownContainer)?;
+        let mut written = 0usize;
+        let mut push_or_reuse = |guest_path: &str,
+                                 volume: &str,
+                                 host_subpath: &str,
+                                 access: MountAccess,
+                                 kind: VisibleMountKind,
+                                 scope: Option<PortalScope>,
+                                 follow_symlinks: bool| {
+            if let Some(rel_idx) = out[written..]
+                .iter()
+                .position(|s| s.guest_path == guest_path)
+                && rel_idx != 0
+            {
+                out.swap(written, written + rel_idx);
+            }
+            if let Some(slot) = out.get_mut(written) {
+                if slot.guest_path != guest_path {
+                    slot.guest_path.clear();
+                    slot.guest_path.push_str(guest_path);
+                }
+                if slot.volume.0 != volume {
+                    slot.volume.0.clear();
+                    slot.volume.0.push_str(volume);
+                }
+                if slot.host_subpath != host_subpath {
+                    slot.host_subpath.clear();
+                    slot.host_subpath.push_str(host_subpath);
+                }
+                slot.access = access;
+                slot.kind = kind;
+                slot.scope = scope;
+                slot.follow_symlinks_within_root = follow_symlinks;
+            } else {
+                out.push(VisibleMountSummary {
+                    guest_path: String::from(guest_path),
+                    volume: VolumeId(String::from(volume)),
+                    host_subpath: String::from(host_subpath),
+                    access,
+                    kind,
+                    scope,
+                    follow_symlinks_within_root: follow_symlinks,
+                });
+            }
+            written += 1;
         };
-        self.audit_log.push_back(entry);
+        for rule in &spec.mounts {
+            if rule.access == MountAccess::Hidden {
+                continue;
+            }
+            push_or_reuse(
+                &rule.guest_mount_path,
+                rule.volume.as_str(),
+                &rule.host_subpath,
+                rule.access,
+                VisibleMountKind::BindMount,
+                None,
+                rule.follow_symlinks_within_root,
+            );
+        }
+        for grant in self.portals.values() {
+            if grant.container_id.as_str() != container_id
+                || grant.revoked
+                || !grant.lifetime.is_active(grant.created_ms, now_ms)
+            {
+                continue;
+            }
+            push_or_reuse(
+                &grant.guest_portal_path,
+                grant.volume.as_str(),
+                &grant.canonical_host_path,
+                grant.access,
+                VisibleMountKind::Portal(grant.grant_id),
+                Some(grant.scope),
+                grant.scope == PortalScope::DirectoryTree,
+            );
+        }
+        out.truncate(written);
+        out.sort_unstable_by(|a, b| a.guest_path.cmp(&b.guest_path));
+        Ok(spec)
     }
 
     /// Returns the transparent active mount and portal visibility view for `container_id`.
@@ -1403,44 +1653,10 @@ impl ContainerMountBroker {
         container_id: &ContainerId,
         now_ms: u64,
     ) -> Result<ContainerVisibilityReport, MountPolicyError> {
+        let mut visible_mounts = Vec::new();
         let spec = self
-            .containers
-            .get(container_id)
-            .ok_or(MountPolicyError::UnknownContainer)?
+            .list_visible_mounts_into(container_id.as_str(), now_ms, &mut visible_mounts)?
             .clone();
-        let mut visible_mounts = Vec::with_capacity(spec.mounts.len() + 4);
-        for rule in &spec.mounts {
-            if rule.access == MountAccess::Hidden {
-                continue;
-            }
-            visible_mounts.push(VisibleMountSummary {
-                guest_path: rule.guest_mount_path.clone(),
-                volume: rule.volume.clone(),
-                host_subpath: rule.host_subpath.clone(),
-                access: rule.access,
-                kind: VisibleMountKind::BindMount,
-                scope: None,
-                follow_symlinks_within_root: rule.follow_symlinks_within_root,
-            });
-        }
-        for grant in self.portals.values() {
-            if &grant.container_id != container_id
-                || grant.revoked
-                || !grant.lifetime.is_active(grant.created_ms, now_ms)
-            {
-                continue;
-            }
-            visible_mounts.push(VisibleMountSummary {
-                guest_path: grant.guest_portal_path.clone(),
-                volume: grant.volume.clone(),
-                host_subpath: grant.canonical_host_path.clone(),
-                access: grant.access,
-                kind: VisibleMountKind::Portal(grant.grant_id),
-                scope: Some(grant.scope),
-                follow_symlinks_within_root: grant.scope == PortalScope::DirectoryTree,
-            });
-        }
-        visible_mounts.sort_by(|a, b| a.guest_path.cmp(&b.guest_path));
         Ok(ContainerVisibilityReport {
             spec,
             default_deny: true,
@@ -1470,42 +1686,47 @@ impl ContainerMountBroker {
         if out.capacity() < want_cap {
             out.reserve(want_cap);
         }
-        let _ = writeln!(
-            out,
-            "{POLICY_HEADER}\nNEXT_PORTAL_ID {}",
-            self.next_portal_id
-        );
+        out.push_str(POLICY_HEADER);
+        out.push_str("\nNEXT_PORTAL_ID ");
+        push_u64_dec(out, self.next_portal_id);
+        out.push('\n');
         for spec in self.containers.values() {
-            let _ = write!(out, "CONTAINER {} ", spec.container_id.as_str());
+            out.push_str("CONTAINER ");
+            out.push_str(spec.container_id.as_str());
+            out.push(' ');
             match spec.shared_group.as_deref() {
                 Some(group) => write_percent_encoded(out, group),
                 None => out.push('-'),
             }
-            let _ = writeln!(
-                out,
-                " {} {} {} {} {}",
-                bool_bit(spec.allow_network),
-                bool_bit(spec.allow_gpu),
-                bool_bit(spec.allow_audio),
-                bool_bit(spec.allow_usb),
-                bool_bit(spec.persist_home),
-            );
+            for flag in [
+                spec.allow_network,
+                spec.allow_gpu,
+                spec.allow_audio,
+                spec.allow_usb,
+                spec.persist_home,
+            ] {
+                out.push(' ');
+                out.push(if flag { '1' } else { '0' });
+            }
+            out.push('\n');
             for rule in &spec.mounts {
-                let _ = write!(
-                    out,
-                    "MOUNT {} {} ",
-                    spec.container_id.as_str(),
-                    rule.volume.as_str(),
-                );
+                out.push_str("MOUNT ");
+                out.push_str(spec.container_id.as_str());
+                out.push(' ');
+                out.push_str(rule.volume.as_str());
+                out.push(' ');
                 write_percent_encoded(out, &rule.host_subpath);
                 out.push(' ');
                 write_percent_encoded(out, &rule.guest_mount_path);
-                let _ = writeln!(
-                    out,
-                    " {} {}",
-                    rule.access.as_str(),
-                    bool_bit(rule.follow_symlinks_within_root),
-                );
+                out.push(' ');
+                out.push_str(rule.access.as_str());
+                out.push(' ');
+                out.push(if rule.follow_symlinks_within_root {
+                    '1'
+                } else {
+                    '0'
+                });
+                out.push('\n');
             }
         }
         for grant in self.portals.values() {
@@ -1514,24 +1735,27 @@ impl ContainerMountBroker {
                 PortalLifetime::TtlMs(ms) => ("ttl_ms", ms),
                 PortalLifetime::Persistent => ("persistent", 0),
             };
-            let _ = write!(
-                out,
-                "PORTAL {} {} {} ",
-                grant.grant_id.as_u64(),
-                grant.container_id.as_str(),
-                grant.volume.as_str(),
-            );
+            out.push_str("PORTAL ");
+            push_u64_dec(out, grant.grant_id.as_u64());
+            out.push(' ');
+            out.push_str(grant.container_id.as_str());
+            out.push(' ');
+            out.push_str(grant.volume.as_str());
+            out.push(' ');
             write_percent_encoded(out, &grant.canonical_host_path);
-            let _ = writeln!(
-                out,
-                " {} {} {} {} {} {}",
-                grant.scope.as_str(),
-                grant.access.as_str(),
-                life_kind,
-                life_val,
-                grant.created_ms,
-                bool_bit(grant.revoked),
-            );
+            out.push(' ');
+            out.push_str(grant.scope.as_str());
+            out.push(' ');
+            out.push_str(grant.access.as_str());
+            out.push(' ');
+            out.push_str(life_kind);
+            out.push(' ');
+            push_u64_dec(out, life_val);
+            out.push(' ');
+            push_u64_dec(out, grant.created_ms);
+            out.push(' ');
+            out.push(if grant.revoked { '1' } else { '0' });
+            out.push('\n');
         }
     }
 
@@ -1815,10 +2039,6 @@ fn decode_portal_record(
         },
     );
     Ok(())
-}
-
-const fn bool_bit(val: bool) -> &'static str {
-    if val { "1" } else { "0" }
 }
 
 fn parse_bool_bit(raw: &str) -> Result<bool, MountPolicyError> {

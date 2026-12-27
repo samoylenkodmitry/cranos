@@ -864,37 +864,115 @@ impl DisplayTopology {
         Self::build_valid_into(valid, store, available_vram_bytes, false, out)
     }
 
-    /// Transactionally validates and applies `update`, mutating `store` only on success.
-    pub fn apply_update(
+    /// Transactionally validates and applies `update` directly into `out`, reusing `out`'s
+    /// allocations and mutating `store` only on success.
+    pub fn apply_update_into(
         outputs: &[ConnectedOutput],
         store: &mut DisplayProfileStore,
         update: &TopologyUpdate,
         available_vram_bytes: Option<u64>,
-    ) -> Result<Self, TopologyError> {
-        let valid_outputs = collect_valid_vec(outputs)?;
+        out: &mut DisplayTopology,
+    ) -> Result<(), TopologyError> {
+        let Some(first) = outputs.first() else {
+            return Err(TopologyError::NoConnectedDisplays);
+        };
+        const STACK_HEADS: usize = 8;
+        let dummy = ValidOutput {
+            out: first,
+            preferred_mode: ConnectorMode {
+                width: 0,
+                height: 0,
+                refresh_mhz: 0,
+                preferred: false,
+            },
+            mode_fingerprint: 0,
+        };
+        let mut stack: [ValidOutput<'_>; STACK_HEADS] = [dummy; STACK_HEADS];
+        let mut heap: Option<Vec<ValidOutput<'_>>> = None;
+        let valid_len = collect_valid_outputs(outputs, &mut stack, &mut heap)?;
+        let valid_outputs = match &heap {
+            Some(v) => v.as_slice(),
+            None => &stack[..valid_len],
+        };
+
+        let can_transact_in_place = !update.reset_auto
+            && store.profiles.len() <= STACK_HEADS
+            && valid_outputs
+                .iter()
+                .all(|v| store.profile_for(&v.out.name).is_some())
+            && store
+                .primary_connector
+                .as_deref()
+                .is_none_or(|s| s.len() <= 64)
+            && match &store.arrangement {
+                LayoutArrangement::Single(s) => s.len() <= 64,
+                _ => true,
+            };
+
+        if can_transact_in_place {
+            let mut saved_scalars = [ProfileScalars::ZERO; STACK_HEADS];
+            let saved_len = store.profiles.len();
+            for (dst, p) in saved_scalars[..saved_len].iter_mut().zip(&store.profiles) {
+                *dst = ProfileScalars::from_profile(p);
+            }
+            let saved_primary = store
+                .primary_connector
+                .as_deref()
+                .map(StackName64::from_str);
+            let saved_arr = SavedArrangement::from_arrangement(&store.arrangement);
+
+            let res = Self::apply_update_to_store(
+                valid_outputs,
+                store,
+                update,
+                available_vram_bytes,
+                out,
+            );
+            if let Err(err) = res {
+                store.profiles.truncate(saved_len);
+                for (p, s) in store.profiles.iter_mut().zip(&saved_scalars[..saved_len]) {
+                    s.restore(p);
+                }
+                match saved_primary {
+                    Some(name) => assign_opt_str(&mut store.primary_connector, name.as_str()),
+                    None => store.primary_connector = None,
+                }
+                saved_arr.restore(&mut store.arrangement);
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         let mut candidate = if update.reset_auto {
             DisplayProfileStore::new()
         } else {
             store.clone()
         };
+        Self::apply_update_to_store(
+            valid_outputs,
+            &mut candidate,
+            update,
+            available_vram_bytes,
+            out,
+        )?;
+        *store = candidate;
+        Ok(())
+    }
 
+    fn apply_update_to_store(
+        valid_outputs: &[ValidOutput<'_>],
+        candidate: &mut DisplayProfileStore,
+        update: &TopologyUpdate,
+        available_vram_bytes: Option<u64>,
+        out: &mut DisplayTopology,
+    ) -> Result<(), TopologyError> {
         // Ensure every currently connected monitor has a baseline saved profile before patching.
         if valid_outputs
             .iter()
             .any(|v| candidate.profile_for(&v.out.name).is_none())
         {
-            let mut baseline = Self {
-                arrangement: LayoutArrangement::ExtendRight,
-                placements: Vec::new(),
-                primary_connector: String::new(),
-                virtual_physical_width: 0,
-                virtual_physical_height: 0,
-                virtual_logical_width: 0,
-                virtual_logical_height: 0,
-                min_scanout_vram_bytes: 0,
-            };
-            Self::build_valid_into(&valid_outputs, &candidate, None, false, &mut baseline)?;
-            for p in &baseline.placements {
+            Self::build_valid_into(valid_outputs, candidate, None, false, out)?;
+            for p in &out.placements {
                 if candidate.profile_for(&p.name).is_none() {
                     candidate.upsert_profile(SavedMonitorProfile {
                         name: p.name.clone(),
@@ -918,17 +996,17 @@ impl DisplayTopology {
             {
                 return Err(TopologyError::UnknownConnector);
             }
-            candidate.arrangement = arr.clone();
+            assign_arrangement(&mut candidate.arrangement, arr);
             if let LayoutArrangement::Single(target) = arr {
                 for p in &mut candidate.profiles {
                     p.enabled = p.name == *target;
                     p.primary = p.name == *target;
                 }
-                candidate.primary_connector = Some(target.clone());
+                assign_opt_str(&mut candidate.primary_connector, target);
             } else {
                 // Returning from Single to a multi-monitor arrangement re-enables connected heads
                 // unless the same update explicitly disables a monitor.
-                for v in &valid_outputs {
+                for v in valid_outputs {
                     if let Some(prof) = candidate.profiles.iter_mut().find(|p| p.name == v.out.name)
                     {
                         prof.enabled = true;
@@ -937,57 +1015,69 @@ impl DisplayTopology {
             }
         }
 
-        let mut requested_primary = update.primary.clone();
+        let mut requested_primary: Option<&str> = update.primary.as_deref();
         for patch in &update.monitors {
             let Some(v) = valid_outputs.iter().find(|v| v.out.name == patch.name) else {
                 return Err(TopologyError::UnknownConnector);
             };
-            let out = v.out;
+            let conn = v.out;
             if let Some(scale) = patch.scale_pct
                 && !(MIN_SCALE_PCT..=MAX_SCALE_PCT).contains(&scale)
             {
                 return Err(TopologyError::InvalidScale);
             }
             let fp = v.mode_fingerprint;
-            let mut prof = candidate
-                .profile_for(&out.name)
-                .cloned()
-                .unwrap_or_else(|| SavedMonitorProfile {
-                    name: out.name.clone(),
-                    mode_fingerprint: fp,
-                    width: v.preferred_mode.width,
-                    height: v.preferred_mode.height,
-                    refresh_mhz: v.preferred_mode.refresh_mhz,
-                    scale_pct: DEFAULT_SCALE_PCT,
-                    custom_x: 0,
-                    custom_y: 0,
-                    enabled: true,
-                    primary: false,
-                });
-            prof.mode_fingerprint = fp;
-
-            match (patch.width, patch.height, patch.refresh_mhz) {
+            let existing_idx = candidate.profiles.iter().position(|p| p.name == conn.name);
+            let (cur_w, cur_h) = match existing_idx {
+                Some(idx) => (
+                    candidate.profiles[idx].width,
+                    candidate.profiles[idx].height,
+                ),
+                None => (v.preferred_mode.width, v.preferred_mode.height),
+            };
+            let resolved_mode = match (patch.width, patch.height, patch.refresh_mhz) {
                 (Some(w), Some(h), mhz) => {
-                    let Some(mode) = out.find_supported_mode(w, h, mhz) else {
+                    let Some(mode) = conn.find_supported_mode(w, h, mhz) else {
                         return Err(TopologyError::UnsupportedMode);
                     };
-                    prof.width = mode.width;
-                    prof.height = mode.height;
-                    prof.refresh_mhz = mode.refresh_mhz;
+                    Some((mode.width, mode.height, mode.refresh_mhz))
                 }
                 (None, None, Some(mhz)) => {
-                    let Some(mode) = out.find_supported_mode(prof.width, prof.height, Some(mhz))
-                    else {
+                    let Some(mode) = conn.find_supported_mode(cur_w, cur_h, Some(mhz)) else {
                         return Err(TopologyError::UnsupportedMode);
                     };
-                    prof.refresh_mhz = mode.refresh_mhz;
+                    Some((cur_w, cur_h, mode.refresh_mhz))
                 }
                 (Some(_), None, _) | (None, Some(_), _) => {
                     return Err(TopologyError::UnsupportedMode);
                 }
-                (None, None, None) => {}
-            }
+                (None, None, None) => None,
+            };
 
+            let prof = match existing_idx {
+                Some(idx) => &mut candidate.profiles[idx],
+                None => {
+                    candidate.profiles.push(SavedMonitorProfile {
+                        name: conn.name.clone(),
+                        mode_fingerprint: fp,
+                        width: v.preferred_mode.width,
+                        height: v.preferred_mode.height,
+                        refresh_mhz: v.preferred_mode.refresh_mhz,
+                        scale_pct: DEFAULT_SCALE_PCT,
+                        custom_x: 0,
+                        custom_y: 0,
+                        enabled: true,
+                        primary: false,
+                    });
+                    candidate.profiles.last_mut().expect("pushed profile")
+                }
+            };
+            prof.mode_fingerprint = fp;
+            if let Some((w, h, mhz)) = resolved_mode {
+                prof.width = w;
+                prof.height = h;
+                prof.refresh_mhz = mhz;
+            }
             if let Some(scale) = patch.scale_pct {
                 prof.scale_pct = scale;
             }
@@ -1001,21 +1091,20 @@ impl DisplayTopology {
                 prof.enabled = enabled;
             }
             if patch.primary == Some(true) {
-                requested_primary = Some(out.name.clone());
+                requested_primary = Some(conn.name.as_str());
             }
-            candidate.upsert_profile(prof);
         }
 
         if let Some(primary_name) = requested_primary {
             if !valid_outputs.iter().any(|v| v.out.name == primary_name) {
                 return Err(TopologyError::UnknownConnector);
             }
-            if let Some(prof) = candidate.profile_for(&primary_name)
+            if let Some(prof) = candidate.profile_for(primary_name)
                 && !prof.enabled
             {
                 return Err(TopologyError::AtLeastOneActiveDisplayRequired);
             }
-            candidate.primary_connector = Some(primary_name.clone());
+            assign_opt_str(&mut candidate.primary_connector, primary_name);
             for prof in &mut candidate.profiles {
                 prof.primary = prof.name == primary_name;
             }
@@ -1029,6 +1118,45 @@ impl DisplayTopology {
             return Err(TopologyError::AtLeastOneActiveDisplayRequired);
         }
 
+        Self::build_valid_into(valid_outputs, candidate, available_vram_bytes, true, out)?;
+        // Persist resolved coordinates back into candidate store in-place without cloning names.
+        for p in &out.placements {
+            if let Some(existing) = candidate.profiles.iter_mut().find(|s| s.name == p.name) {
+                existing.mode_fingerprint = p.mode_fingerprint;
+                existing.width = p.mode.width;
+                existing.height = p.mode.height;
+                existing.refresh_mhz = p.mode.refresh_mhz;
+                existing.scale_pct = p.scale_pct;
+                existing.custom_x = p.physical_rect.x;
+                existing.custom_y = p.physical_rect.y;
+                existing.enabled = p.enabled;
+                existing.primary = p.primary;
+            } else {
+                candidate.profiles.push(SavedMonitorProfile {
+                    name: p.name.clone(),
+                    mode_fingerprint: p.mode_fingerprint,
+                    width: p.mode.width,
+                    height: p.mode.height,
+                    refresh_mhz: p.mode.refresh_mhz,
+                    scale_pct: p.scale_pct,
+                    custom_x: p.physical_rect.x,
+                    custom_y: p.physical_rect.y,
+                    enabled: p.enabled,
+                    primary: p.primary,
+                });
+            }
+        }
+        assign_opt_str(&mut candidate.primary_connector, &out.primary_connector);
+        Ok(())
+    }
+
+    /// Transactionally validates and applies `update`, mutating `store` only on success.
+    pub fn apply_update(
+        outputs: &[ConnectedOutput],
+        store: &mut DisplayProfileStore,
+        update: &TopologyUpdate,
+        available_vram_bytes: Option<u64>,
+    ) -> Result<Self, TopologyError> {
         let mut topology = Self {
             arrangement: LayoutArrangement::ExtendRight,
             placements: Vec::new(),
@@ -1039,30 +1167,7 @@ impl DisplayTopology {
             virtual_logical_height: 0,
             min_scanout_vram_bytes: 0,
         };
-        Self::build_valid_into(
-            &valid_outputs,
-            &candidate,
-            available_vram_bytes,
-            true,
-            &mut topology,
-        )?;
-        // Persist resolved coordinates back into candidate store so hotplug reconnect restores them.
-        for p in &topology.placements {
-            candidate.upsert_profile(SavedMonitorProfile {
-                name: p.name.clone(),
-                mode_fingerprint: p.mode_fingerprint,
-                width: p.mode.width,
-                height: p.mode.height,
-                refresh_mhz: p.mode.refresh_mhz,
-                scale_pct: p.scale_pct,
-                custom_x: p.physical_rect.x,
-                custom_y: p.physical_rect.y,
-                enabled: p.enabled,
-                primary: p.primary,
-            });
-        }
-        candidate.primary_connector = Some(topology.primary_connector.clone());
-        *store = candidate;
+        Self::apply_update_into(outputs, store, update, available_vram_bytes, &mut topology)?;
         Ok(topology)
     }
 
@@ -1361,6 +1466,168 @@ fn collect_valid_outputs<'a>(
     Ok(len)
 }
 
+#[derive(Clone, Copy)]
+struct ProfileScalars {
+    mode_fingerprint: u32,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    scale_pct: u16,
+    custom_x: i32,
+    custom_y: i32,
+    enabled: bool,
+    primary: bool,
+}
+
+impl ProfileScalars {
+    const ZERO: Self = Self {
+        mode_fingerprint: 0,
+        width: 0,
+        height: 0,
+        refresh_mhz: 0,
+        scale_pct: DEFAULT_SCALE_PCT,
+        custom_x: 0,
+        custom_y: 0,
+        enabled: false,
+        primary: false,
+    };
+
+    fn from_profile(p: &SavedMonitorProfile) -> Self {
+        Self {
+            mode_fingerprint: p.mode_fingerprint,
+            width: p.width,
+            height: p.height,
+            refresh_mhz: p.refresh_mhz,
+            scale_pct: p.scale_pct,
+            custom_x: p.custom_x,
+            custom_y: p.custom_y,
+            enabled: p.enabled,
+            primary: p.primary,
+        }
+    }
+
+    fn restore(self, p: &mut SavedMonitorProfile) {
+        p.mode_fingerprint = self.mode_fingerprint;
+        p.width = self.width;
+        p.height = self.height;
+        p.refresh_mhz = self.refresh_mhz;
+        p.scale_pct = self.scale_pct;
+        p.custom_x = self.custom_x;
+        p.custom_y = self.custom_y;
+        p.enabled = self.enabled;
+        p.primary = self.primary;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StackName64 {
+    buf: [u8; 64],
+    len: u8,
+}
+
+impl StackName64 {
+    const EMPTY: Self = Self {
+        buf: [0; 64],
+        len: 0,
+    };
+
+    fn from_str(s: &str) -> Self {
+        let mut out = Self::EMPTY;
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(out.buf.len());
+        out.buf[..n].copy_from_slice(&bytes[..n]);
+        out.len = n as u8;
+        out
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArrangementTag {
+    ExtendRight,
+    ExtendLeft,
+    ExtendAbove,
+    ExtendBelow,
+    Mirror,
+    Single,
+    Custom,
+}
+
+#[derive(Clone, Copy)]
+struct SavedArrangement {
+    tag: ArrangementTag,
+    single: StackName64,
+}
+
+impl SavedArrangement {
+    fn from_arrangement(arr: &LayoutArrangement) -> Self {
+        match arr {
+            LayoutArrangement::ExtendRight => Self {
+                tag: ArrangementTag::ExtendRight,
+                single: StackName64::EMPTY,
+            },
+            LayoutArrangement::ExtendLeft => Self {
+                tag: ArrangementTag::ExtendLeft,
+                single: StackName64::EMPTY,
+            },
+            LayoutArrangement::ExtendAbove => Self {
+                tag: ArrangementTag::ExtendAbove,
+                single: StackName64::EMPTY,
+            },
+            LayoutArrangement::ExtendBelow => Self {
+                tag: ArrangementTag::ExtendBelow,
+                single: StackName64::EMPTY,
+            },
+            LayoutArrangement::Mirror => Self {
+                tag: ArrangementTag::Mirror,
+                single: StackName64::EMPTY,
+            },
+            LayoutArrangement::Single(name) => Self {
+                tag: ArrangementTag::Single,
+                single: StackName64::from_str(name),
+            },
+            LayoutArrangement::Custom => Self {
+                tag: ArrangementTag::Custom,
+                single: StackName64::EMPTY,
+            },
+        }
+    }
+
+    fn restore(&self, dst: &mut LayoutArrangement) {
+        match self.tag {
+            ArrangementTag::ExtendRight => *dst = LayoutArrangement::ExtendRight,
+            ArrangementTag::ExtendLeft => *dst = LayoutArrangement::ExtendLeft,
+            ArrangementTag::ExtendAbove => *dst = LayoutArrangement::ExtendAbove,
+            ArrangementTag::ExtendBelow => *dst = LayoutArrangement::ExtendBelow,
+            ArrangementTag::Mirror => *dst = LayoutArrangement::Mirror,
+            ArrangementTag::Custom => *dst = LayoutArrangement::Custom,
+            ArrangementTag::Single => {
+                let s = self.single.as_str();
+                match dst {
+                    LayoutArrangement::Single(existing) => {
+                        existing.clear();
+                        existing.push_str(s);
+                    }
+                    _ => *dst = LayoutArrangement::Single(String::from(s)),
+                }
+            }
+        }
+    }
+}
+
+fn assign_opt_str(dst: &mut Option<String>, src: &str) {
+    match dst.as_mut() {
+        Some(existing) => {
+            existing.clear();
+            existing.push_str(src);
+        }
+        None => *dst = Some(String::from(src)),
+    }
+}
+
 fn assign_arrangement(dst: &mut LayoutArrangement, src: &LayoutArrangement) {
     match (dst, src) {
         (LayoutArrangement::Single(d), LayoutArrangement::Single(s)) => {
@@ -1369,27 +1636,6 @@ fn assign_arrangement(dst: &mut LayoutArrangement, src: &LayoutArrangement) {
         }
         (dst, src) => *dst = src.clone(),
     }
-}
-
-fn collect_valid_vec(outputs: &[ConnectedOutput]) -> Result<Vec<ValidOutput<'_>>, TopologyError> {
-    let mut valid = Vec::with_capacity(outputs.len());
-    for o in outputs {
-        if o.name.is_empty() {
-            continue;
-        }
-        let Some(preferred_mode) = select_preferred_mode(&o.modes) else {
-            continue;
-        };
-        valid.push(ValidOutput {
-            out: o,
-            preferred_mode,
-            mode_fingerprint: o.mode_fingerprint(),
-        });
-    }
-    if valid.is_empty() {
-        return Err(TopologyError::NoConnectedDisplays);
-    }
-    Ok(valid)
 }
 
 fn scaled_dim(pixels: u32, scale_pct: u16) -> u32 {

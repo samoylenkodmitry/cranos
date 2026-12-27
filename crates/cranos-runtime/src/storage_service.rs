@@ -275,7 +275,7 @@ pub enum PartitionOwner {
 }
 
 impl PartitionOwner {
-    /// The start of the storage service that has the partition.
+    // The start of the storage service that has the partition.
     const fn generation(self) -> Option<u64> {
         match self {
             Self::StorageService { generation, .. } | Self::Unmounting { generation, .. } => Some(generation),
@@ -299,9 +299,9 @@ struct PartitionEntry {
     desc: PartitionDesc,
     owner: PartitionOwner,
     service_slot: Option<usize>,
-    /// A service that could write ended without an unmount. The next mount repairs the disk.
+    // A service that could write ended without an unmount. The next mount repairs the disk.
     needs_mount: bool,
-    /// The starts of the service that ended like this, and the times.
+    // The starts of the service that ended like this, and the times.
     crashes: Vec<(u64, Time)>,
 }
 
@@ -328,21 +328,21 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 
 /// The error of a write of the service into a claimed file. See [`StorageLeaseTable::claim_file`].
 pub const CLAIMED_WRITE: &str = "the storage service wrote into a file that CranOS uses";
-/// The largest number of parts of a claimed file.
+// The largest number of parts of a claimed file.
 const MAX_PARTS: usize = 4096;
-/// CranOS and the storage service exchange the place and the length of each part.
+// CranOS and the storage service exchange the place and the length of each part.
 const PART_BYTES: usize = 16;
 
-/// A file that CranOS writes past its file system.
+// A file that CranOS writes past its file system.
 #[derive(Clone, Debug)]
 struct FileClaim {
     id: u64,
     disk_idx: usize,
-    /// The path in the storage service, like `/vol0/cranos/snapshots.img`.
+    // The path in the storage service, like `/vol0/cranos/snapshots.img`.
     path: String,
-    /// The parts in the order of the file.
+    // The parts in the order of the file.
     extents: Vec<PhysicalExtent>,
-    /// The start and the end of the parts in the order of the disk.
+    // The start and the end of the parts in the order of the disk.
     spans: Vec<(u64, u64)>,
     min_start: u64,
     max_end: u64,
@@ -380,9 +380,9 @@ pub struct Restarts {
 
 impl Restarts {
     const SECOND: u64 = 1_000_000_000;
-    /// The waits before the next starts. After more crashes one more start does not help.
+    // The waits before the next starts. After more crashes one more start does not help.
     const WAITS: [u64; 3] = [0, 2 * Self::SECOND, 8 * Self::SECOND];
-    /// An older crash does not count.
+    // An older crash does not count.
     const PERIOD: u64 = 600 * Self::SECOND;
 
     pub const fn new() -> Self {
@@ -507,13 +507,13 @@ pub struct StorageLeaseTable {
     files: Vec<FileClaim>,
     last_file: u64,
     last_generation: u64,
-    /// The starts of the service that refuse requests for claimed files.
+    // The starts of the service that refuse requests for claimed files.
     protectors: Vec<u64>,
     /// Closes all partitions of the computer for changes.
     pub closed: Closed,
-    /// The last look at each disk for a sleeping Linux.
+    // The last look at each disk for a sleeping Linux.
     memory: Vec<Option<OnDisk>>,
-    /// See [`Closed::Renamed`].
+    // See [`Closed::Renamed`].
     renamed: Option<usize>,
     /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
     pub windows: Vec<(String, WindowsDisk)>,
@@ -552,7 +552,7 @@ impl StorageLeaseTable {
         Self::windows_close_reason(&self.windows, desc)
     }
 
-    /// Populates `out` with the volumes that Windows did not close, reusing `out`.
+    /// Populates `out` with the volumes that Windows did not close, reusing `out` element capacities.
     pub fn looked_at_into(
         &mut self,
         disk: usize,
@@ -560,7 +560,7 @@ impl StorageLeaseTable {
         windows: &[(u64, WindowsDisk)],
         out: &mut Vec<(String, WindowsDisk)>,
     ) {
-        out.clear();
+        let mut written = 0usize;
         if self.memory.len() <= disk {
             self.memory.resize(disk + 1, None);
         }
@@ -577,13 +577,21 @@ impl StorageLeaseTable {
             let vol = &entry.desc.vol_name;
             let known = self.windows.iter().position(|(name, _)| name == vol);
             if known.map(|at| self.windows[at].1) != Some(state) && state != WindowsDisk::Closed {
-                out.push((vol.clone(), state));
+                if let Some((dst_vol, dst_state)) = out.get_mut(written) {
+                    dst_vol.clear();
+                    dst_vol.push_str(vol);
+                    *dst_state = state;
+                } else {
+                    out.push((vol.clone(), state));
+                }
+                written += 1;
             }
             match known {
                 Some(at) => self.windows[at].1 = state,
                 None => self.windows.push((vol.clone(), state)),
             }
         }
+        out.truncate(written);
     }
 
     /// Keeps what a look at a disk found: the memory of a sleeping Linux and the state of each NTFS volume by
@@ -665,21 +673,60 @@ impl StorageLeaseTable {
         }
     }
 
+    /// Zero-allocation counterpart of [`Self::open_late`], writing volume name and serial into
+    /// caller-owned buffers.
+    pub fn open_late_into(
+        &mut self,
+        generation: u64,
+        slot: usize,
+        vol_out: &mut String,
+        serial_out: &mut String,
+    ) -> bool {
+        let Some(at) = self
+            .entries
+            .iter()
+            .position(|e| e.service_slot == Some(slot))
+        else {
+            return false;
+        };
+        let may_write = !self.closed.is_closed()
+            && self
+                .closed_by_windows(&self.entries[at].desc.vol_name)
+                .is_none();
+        let claimed = self
+            .files
+            .iter()
+            .any(|file| self.entries[at].desc.holds(file));
+        let entry = &mut self.entries[at];
+        let PartitionOwner::StorageService {
+            generation: owner,
+            rw,
+            mounted: false,
+        } = &mut entry.owner
+        else {
+            return false;
+        };
+        if *owner != generation {
+            return false;
+        }
+        *rw &= may_write;
+        vol_out.clear();
+        vol_out.push_str(&entry.desc.vol_name);
+        entry
+            .desc
+            .write_virtio_serial(slot, *rw, claimed, serial_out);
+        true
+    }
+
     /// The disk of this place of the service answers again. Returns the name of the volume and the new serial
     /// text for the service. The volume never gets more rights than at the start.
     pub fn open_late(&mut self, generation: u64, slot: usize) -> Option<(String, String)> {
-        let at = self.entries.iter().position(|e| e.service_slot == Some(slot))?;
-        let may_write = !self.closed.is_closed() && self.closed_by_windows(&self.entries[at].desc.vol_name).is_none();
-        let claimed = self.files.iter().any(|file| self.entries[at].desc.holds(file));
-        let entry = &mut self.entries[at];
-        let PartitionOwner::StorageService { generation: owner, rw, mounted: false } = &mut entry.owner else {
-            return None;
-        };
-        if *owner != generation {
+        let mut vol = String::new();
+        let mut serial = String::new();
+        if !self.open_late_into(generation, slot, &mut vol, &mut serial) {
             return None;
         }
-        *rw &= may_write;
-        Some((entry.desc.vol_name.clone(), entry.desc.virtio_serial(slot, *rw, claimed)))
+        Some((vol, serial))
     }
 
     /// Writes all service slot indices mounted by `generation` into `out` without allocating.
@@ -851,6 +898,12 @@ impl StorageLeaseTable {
         path: &str,
         extents: Vec<PhysicalExtent>,
     ) -> Result<u64, &'static str> {
+        if extents.is_empty() {
+            return Err("the file has no clear place on the disk");
+        }
+        if self.has_file(path) {
+            return Err("the file is already in use");
+        }
         let mut spans = Vec::with_capacity(extents.len());
         let mut sorted = true;
         let mut prev_end = 0u64;
@@ -865,6 +918,9 @@ impl StorageLeaseTable {
         }
         if !sorted {
             spans.sort_unstable();
+            if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+                return Err("the file has no clear place on the disk");
+            }
         }
         let in_use = |&(start, end): &(u64, u64)| {
             self.files.iter().any(|file| file.overlaps(disk_idx, start, end))
@@ -872,10 +928,7 @@ impl StorageLeaseTable {
                     r.disk_idx == disk_idx && ranges_overlap(r.byte_start, r.byte_end, start, end)
                 })
         };
-        if spans.is_empty() || (!sorted && spans.windows(2).any(|pair| pair[0].1 > pair[1].0)) {
-            return Err("the file has no clear place on the disk");
-        }
-        if self.has_file(path) || spans.iter().any(in_use) {
+        if spans.iter().any(in_use) {
             return Err("the file is already in use");
         }
         self.last_file += 1;
@@ -904,9 +957,10 @@ impl StorageLeaseTable {
         self.files.iter().any(|file| file.path == path)
     }
 
-    /// Populates `out` with claimed files belonging to `generation`, reusing `out` capacity.
+    /// Populates `out` with claimed files belonging to `generation`, reusing existing element
+    /// `String` and `Vec<u8>` capacities for zero steady-state allocations.
     pub fn files_of_service_into(&self, generation: u64, out: &mut Vec<(String, u64, Vec<u8>)>) {
-        out.clear();
+        let mut written = 0usize;
         for entry in self
             .entries
             .iter()
@@ -914,13 +968,22 @@ impl StorageLeaseTable {
         {
             for file in self.files.iter().filter(|file| entry.desc.holds(file)) {
                 let bytes = file.extents.iter().map(|e| e.len).sum();
-                out.push((
-                    file.path.clone(),
-                    bytes,
-                    parts_to_bytes(&entry.desc, &file.extents),
-                ));
+                if let Some((dst_path, dst_bytes, dst_parts)) = out.get_mut(written) {
+                    dst_path.clear();
+                    dst_path.push_str(&file.path);
+                    *dst_bytes = bytes;
+                    parts_to_bytes_into(&entry.desc, &file.extents, dst_parts);
+                } else {
+                    out.push((
+                        file.path.clone(),
+                        bytes,
+                        parts_to_bytes(&entry.desc, &file.extents),
+                    ));
+                }
+                written += 1;
             }
         }
+        out.truncate(written);
     }
 
     /// Returns the path, the size and the parts of each claimed file on the volumes of this start of
@@ -1291,11 +1354,27 @@ impl StorageLeaseTable {
         Ok((entry.desc.disk_idx, phys_off))
     }
 
-    /// Snapshot of all registered partitions and their current ownership written into `out`.
+    /// Snapshot of all registered partitions and their current ownership written into `out`,
+    /// reusing existing `vol_name` and `volume_id` capacities for zero steady-state allocations.
     pub fn snapshot_into(&self, out: &mut Vec<(PartitionDesc, PartitionOwner)>) {
-        out.clear();
-        out.reserve(self.entries.len());
-        for e in &self.entries {
+        let count = self.entries.len();
+        out.truncate(count);
+        for (dst, src) in out.iter_mut().zip(self.entries.iter()) {
+            dst.0.vol_name.clear();
+            dst.0.vol_name.push_str(&src.desc.vol_name);
+            dst.0.disk_idx = src.desc.disk_idx;
+            dst.0.part_num = src.desc.part_num;
+            dst.0.byte_start = src.desc.byte_start;
+            dst.0.byte_len = src.desc.byte_len;
+            dst.0.sector_size = src.desc.sector_size;
+            dst.0.fs_kind = src.desc.fs_kind;
+            dst.0.is_esp = src.desc.is_esp;
+            dst.0.writable_backing = src.desc.writable_backing;
+            dst.0.volume_id.clear();
+            dst.0.volume_id.extend_from_slice(&src.desc.volume_id);
+            dst.1 = src.owner;
+        }
+        for e in &self.entries[out.len()..] {
             out.push((e.desc.clone(), e.owner));
         }
     }

@@ -935,6 +935,109 @@ impl<F: File> Registry<F> {
         Ok(())
     }
 
+    /// Visits each value name of `key` as a borrowed `&str` with zero heap allocations in steady
+    /// state (reusing `self.val_scratch` for UTF-16 names).
+    pub fn for_each_name(&mut self, key: u32, mut f: impl FnMut(&str)) -> Result<(), &'static str> {
+        Self::key_into(&mut self.file, self.size, key, &mut self.key_buf)?;
+        let count = u32_at(&self.key_buf, 36) as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        let val_list_at = u32_at(&self.key_buf, 40);
+        Self::cell_into(&mut self.file, self.size, val_list_at, &mut self.list_buf)?;
+        if self.list_buf.len() < count * 4 {
+            return Err(DAMAGED);
+        }
+        let mut stack_utf8 = [0u8; 256];
+        for i in 0..count {
+            let at = u32_at(&self.list_buf, i * 4);
+            Self::cell_into(&mut self.file, self.size, at, &mut self.value_buf)?;
+            if self.value_buf.len() < 20 || &self.value_buf[..2] != b"vk" {
+                return Err(DAMAGED);
+            }
+            let end = 20 + usize::from(u16_at(&self.value_buf, 2));
+            if self.value_buf.len() < end {
+                return Err(DAMAGED);
+            }
+            let plain = u16_at(&self.value_buf, 16) & PLAIN_VALUE != 0;
+            let raw = &self.value_buf[20..end];
+            if plain && raw.is_ascii() {
+                if let Ok(s) = core::str::from_utf8(raw) {
+                    f(s);
+                }
+            } else if plain {
+                let mut len = 0usize;
+                let mut fits = true;
+                for &byte in raw {
+                    let mut enc = [0u8; 4];
+                    let ch_bytes = char::from(byte).encode_utf8(&mut enc).as_bytes();
+                    if len + ch_bytes.len() > stack_utf8.len() {
+                        fits = false;
+                        break;
+                    }
+                    stack_utf8[len..len + ch_bytes.len()].copy_from_slice(ch_bytes);
+                    len += ch_bytes.len();
+                }
+                if fits {
+                    if let Ok(s) = core::str::from_utf8(&stack_utf8[..len]) {
+                        f(s);
+                    }
+                } else {
+                    self.val_scratch.clear();
+                    for &byte in raw {
+                        let mut enc = [0u8; 4];
+                        self.val_scratch
+                            .extend_from_slice(char::from(byte).encode_utf8(&mut enc).as_bytes());
+                    }
+                    if let Ok(s) = core::str::from_utf8(&self.val_scratch) {
+                        f(s);
+                    }
+                }
+            } else {
+                let mut len = 0usize;
+                let mut fits = true;
+                let units = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| u16::from_le_bytes(pair));
+                for decoded in char::decode_utf16(units) {
+                    let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+                    let mut enc = [0u8; 4];
+                    let ch_bytes = ch.encode_utf8(&mut enc).as_bytes();
+                    if len + ch_bytes.len() > stack_utf8.len() {
+                        fits = false;
+                        break;
+                    }
+                    stack_utf8[len..len + ch_bytes.len()].copy_from_slice(ch_bytes);
+                    len += ch_bytes.len();
+                }
+                if fits {
+                    if let Ok(s) = core::str::from_utf8(&stack_utf8[..len]) {
+                        f(s);
+                    }
+                } else {
+                    self.val_scratch.clear();
+                    let units = raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| u16::from_le_bytes(pair));
+                    for decoded in char::decode_utf16(units) {
+                        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+                        let mut enc = [0u8; 4];
+                        self.val_scratch
+                            .extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                    }
+                    if let Ok(s) = core::str::from_utf8(&self.val_scratch) {
+                        f(s);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn names(&mut self, key: u32) -> Result<Vec<String>, &'static str> {
         let mut out = Vec::new();
         self.names_into(key, &mut out)?;
@@ -995,7 +1098,7 @@ impl<F: File> Registry<F> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloc::{format, vec};
+    use alloc::vec;
 
     use super::*;
 
@@ -1238,7 +1341,20 @@ pub(crate) mod tests {
         let services = registry.find_or_create("Services").unwrap();
         let mut keys: Vec<(String, u32)> = Vec::new();
         for i in 0..1000 {
-            let name = format!("Service{:03}", i * 7 % 1000);
+            let n = i * 7 % 1000;
+            let buf = [
+                b'S',
+                b'e',
+                b'r',
+                b'v',
+                b'i',
+                b'c',
+                b'e',
+                b'0' + (n / 100) as u8,
+                b'0' + ((n / 10) % 10) as u8,
+                b'0' + (n % 10) as u8,
+            ];
+            let name = String::from(core::str::from_utf8(&buf).unwrap());
             // Only the last keys go the slow way through the whole list.
             let at = add_test(&mut registry, &key_record(&name, services, 0, &[0; 8])).unwrap();
             keys.push((name, at));

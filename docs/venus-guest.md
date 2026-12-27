@@ -413,9 +413,10 @@ start of the container reads the files of the last one. The caches in the
 home of a program do not replace them.
 
 Measured under Linux on an RTX 2070, through the same renderer: a GTK 4
-program with the Vulkan renderer needs 1.77 s for a picture without the files
-and 0.54 s with them. A browser engine needs 1.48 s and 1.13 s for one page.
-The files of each one have less than 400 KiB.
+program with the Vulkan renderer needs 1.68 s for a picture without the files
+and 0.49 s with them. A browser engine needs 1.63 s and 1.19 s for one page.
+The files of each one have less than 420 KiB, and a later start changes none
+of them.
 
 The kernel names a container by a number when it opens a worker. A temporary
 start and a program that keeps no memory have no number, so they leave
@@ -425,7 +426,24 @@ worker of the same container at the same time starts without a folder.
 
 The folders use at most a tenth of the service memory. The service empties
 the folder with the longest wait when less than a quarter of this place is
-free, or when the 33rd container needs one. The files end with the service.
+free, or when the 33rd container needs one.
+
+The files also stay over a power-off
+([container_shaders.rs](../crates/cranos-runtime/src/container_shaders.rs)).
+The kernel asks for them after the end of the last worker of a container.
+Then no driver writes, so no file is half complete. A process with the user
+of the folder reads them. The kernel stores the files of all containers as
+one record beside the started systems, with the same encryption. After the
+next power-on the kernel sends the files before the first worker of the
+container starts, and this worker writes them into its empty folder. The
+kernel never looks into the files.
+
+One container stores at most 32 MiB and all containers at most 64 MiB. The
+container with the longest wait goes first. A restart waits up to three
+seconds for the files of the programs that end last. The record loses a
+container when its entry goes from the list of containers, or when the
+person switches "Keep programs after a close" off for it.
+
 [This test](../scripts/gpu_service/test_shader_store.py) checks the use, the
 limits and the users with any Vulkan driver.
 

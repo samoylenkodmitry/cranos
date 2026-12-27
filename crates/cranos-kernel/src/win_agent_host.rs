@@ -423,13 +423,13 @@ impl WinAgentHost {
         self.enabled.then_some(&mut self.tcp)
     }
 
-    /// Returns `true` when outbound TCP segments, unread TCP bytes, or buffered coalesced wire
-    /// frames remain queued for immediate follow-up polling.
     /// The time of the first picture of a program in this container.
     pub fn first_picture_ns(&self) -> Option<u64> {
         self.first_picture_ns
     }
 
+    /// Returns `true` when outbound TCP segments, unread TCP bytes, or buffered coalesced wire
+    /// frames remain queued for immediate follow-up polling.
     pub fn has_pending_work(&self) -> bool {
         self.enabled
             && (self.tcp.has_out_ipv4()

@@ -206,10 +206,145 @@ pub fn tick_timers() -> usize {
         .tick_timers(now_ms(), &mut evaluator, &KernelTelemetry, None);
     let fired = outcomes.len();
     if fired > 0 {
+        mgr.state_gen = mgr.state_gen.saturating_add(1);
         WINDOW_REV.fetch_add(1, Ordering::AcqRel);
         NEEDS_RECOMPOSE.store(true, Ordering::Release);
     }
     fired
+}
+
+/// Invokes a published action by stable `ActionId` from the launcher, chat, or a generated app.
+pub fn invoke_action_by_id(
+    id: ActionId,
+    caller: ActionCaller,
+    arg: Option<&str>,
+) -> Result<String, String> {
+    let app_action_key = {
+        let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.registry
+            .actions()
+            .iter()
+            .find(|a| a.id == id && !matches!(a.target, AppActionTarget::TaskSampler { .. }))
+            .map(|a| a.key.clone())
+    };
+    if let Some(action_key) = app_action_key {
+        let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        let mgr = &mut *mgr_guard;
+        let mut scratch_tasks = cranos_runtime::tasks::Registry::new();
+        let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
+        let res = mgr
+            .registry
+            .invoke_action_with_arg(
+                id,
+                caller,
+                arg,
+                ActionInvokeEnv {
+                    tasks: &mut scratch_tasks,
+                    evaluator: &mut evaluator,
+                    now_ms: now_ms(),
+                    telemetry: &KernelTelemetry,
+                },
+                |_| Ok(()),
+            )
+            .map(|dispatch| match dispatch {
+                ActionDispatchResult::Task(launch) => {
+                    let mut out = String::new();
+                    write_compose_invoke_action_result_into(
+                        launch.action_id.0,
+                        &launch.task_name,
+                        launch.instance.0,
+                        launch.reused_sampler,
+                        &mut out,
+                    );
+                    out
+                }
+                ActionDispatchResult::AppInstance {
+                    handle,
+                    instance,
+                    surface,
+                    ..
+                } => {
+                    let mut out = String::new();
+                    write_compose_spawn_json_into(
+                        handle,
+                        instance.0,
+                        surface.map_or(0, |s| s.0),
+                        "action",
+                        "action",
+                        &mut out,
+                    );
+                    out
+                }
+                ActionDispatchResult::AppControl {
+                    instance,
+                    surface,
+                    frame,
+                    ..
+                } => {
+                    let mut out = String::new();
+                    write_compose_invoke_instance_json_into(
+                        instance.0,
+                        surface.0,
+                        frame.node_count,
+                        &frame.texts,
+                        &mut out,
+                    );
+                    out
+                }
+                ActionDispatchResult::ScriptAction {
+                    instance, frame, ..
+                } => {
+                    let mut out = String::new();
+                    write_compose_invoke_instance_json_into(
+                        instance.0,
+                        0,
+                        frame.node_count,
+                        &frame.texts,
+                        &mut out,
+                    );
+                    out
+                }
+                ActionDispatchResult::PeriodicSampler {
+                    action_id,
+                    instance,
+                    reused_sampler,
+                    ..
+                } => {
+                    HAS_PERIODIC_TIMERS.store(true, Ordering::Release);
+                    let mut out = String::new();
+                    write_compose_invoke_action_result_into(
+                        action_id.0,
+                        &action_key,
+                        instance.0,
+                        reused_sampler,
+                        &mut out,
+                    );
+                    out
+                }
+            })
+            .map_err(|d| preview_diagnostic_string(&d));
+        if res.is_ok() {
+            mgr.state_gen = mgr.state_gen.saturating_add(1);
+            SOURCE_REV.fetch_add(1, Ordering::AcqRel);
+            WINDOW_REV.fetch_add(1, Ordering::AcqRel);
+            NEEDS_RECOMPOSE.store(true, Ordering::Release);
+        }
+        return res;
+    }
+    match crate::tasks::invoke_action(id, caller, false) {
+        Ok(launch) => {
+            let mut out = String::new();
+            write_compose_invoke_action_result_into(
+                launch.action_id.0,
+                &launch.task_name,
+                launch.instance.0,
+                launch.reused_sampler,
+                &mut out,
+            );
+            Ok(out)
+        }
+        Err(e) => Err(String::from(e)),
+    }
 }
 
 /// Returns the active script app name for window chrome telemetry.
@@ -658,6 +793,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     None,
                 ) {
                     Ok(frame) => {
+                        mgr.state_gen = mgr.state_gen.saturating_add(1);
                         WINDOW_REV.fetch_add(1, Ordering::AcqRel);
                         NEEDS_RECOMPOSE.store(true, Ordering::Release);
                         let mut out = String::new();
@@ -734,114 +870,10 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             let Some(raw_id) = action_id else {
                 return (Err(String::from("missing 'action_id'")), false);
             };
-            let id = ActionId(raw_id);
-            let is_non_task_app_action = {
-                let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-                mgr.registry
-                    .actions()
-                    .iter()
-                    .any(|a| a.id == id && !matches!(a.target, AppActionTarget::TaskSampler { .. }))
-            };
-            if is_non_task_app_action {
-                let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-                let mgr = &mut *mgr_guard;
-                let mut scratch_tasks = cranos_runtime::tasks::Registry::new();
-                let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
-                let res = mgr
-                    .registry
-                    .invoke_action(
-                        id,
-                        ActionCaller::Chat,
-                        ActionInvokeEnv {
-                            tasks: &mut scratch_tasks,
-                            evaluator: &mut evaluator,
-                            now_ms: now_ms(),
-                            telemetry: &KernelTelemetry,
-                        },
-                        |_| Ok(()),
-                    )
-                    .map(|dispatch| match dispatch {
-                        ActionDispatchResult::Task(launch) => {
-                            let mut out = String::new();
-                            write_compose_invoke_action_result_into(
-                                launch.action_id.0,
-                                &launch.task_name,
-                                launch.instance.0,
-                                launch.reused_sampler,
-                                &mut out,
-                            );
-                            out
-                        }
-                        ActionDispatchResult::AppInstance {
-                            handle,
-                            instance,
-                            surface,
-                            ..
-                        } => {
-                            let mut out = String::new();
-                            write_compose_spawn_json_into(
-                                handle,
-                                instance.0,
-                                surface.map_or(0, |s| s.0),
-                                "action",
-                                "action",
-                                &mut out,
-                            );
-                            out
-                        }
-                        ActionDispatchResult::AppControl {
-                            instance,
-                            surface,
-                            frame,
-                            ..
-                        } => {
-                            let mut out = String::new();
-                            write_compose_invoke_instance_json_into(
-                                instance.0,
-                                surface.0,
-                                frame.node_count,
-                                &frame.texts,
-                                &mut out,
-                            );
-                            out
-                        }
-                        ActionDispatchResult::ScriptAction {
-                            instance, frame, ..
-                        } => {
-                            let mut out = String::new();
-                            write_compose_invoke_instance_json_into(
-                                instance.0,
-                                0,
-                                frame.node_count,
-                                &frame.texts,
-                                &mut out,
-                            );
-                            out
-                        }
-                    })
-                    .map_err(|d| preview_diagnostic_string(&d));
-                if res.is_ok() {
-                    mgr.state_gen = mgr.state_gen.saturating_add(1);
-                    SOURCE_REV.fetch_add(1, Ordering::AcqRel);
-                    WINDOW_REV.fetch_add(1, Ordering::AcqRel);
-                    NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                }
-                return (res, false);
-            }
-            match crate::tasks::invoke_action(id, ActionCaller::Chat, false) {
-                Ok(launch) => {
-                    let mut out = String::new();
-                    write_compose_invoke_action_result_into(
-                        launch.action_id.0,
-                        &launch.task_name,
-                        launch.instance.0,
-                        launch.reused_sampler,
-                        &mut out,
-                    );
-                    (Ok(out), false)
-                }
-                Err(e) => (Err(String::from(e)), false),
-            }
+            (
+                invoke_action_by_id(ActionId(raw_id), ActionCaller::Chat, input),
+                false,
+            )
         }
         other => {
             let mut err = String::with_capacity(120 + other.len());
@@ -905,6 +937,9 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
                     })
                     .ok_or_else(|| String::from("unknown application handle"))
             });
+        if res.is_ok() {
+            mgr.state_gen = mgr.state_gen.saturating_add(1);
+        }
         WINDOW_REV.fetch_add(1, Ordering::AcqRel);
         NEEDS_RECOMPOSE.store(true, Ordering::Release);
         return Some(res);
@@ -3427,12 +3462,17 @@ impl ComposeHost<'_> {
                 match id_res {
                     Ok(raw) if raw > 0 => {
                         let id = ActionId(raw as u64);
+                        let arg = args.get(1).map(Val::to_display);
                         match &mut self.backend {
-                            HostBackend::Headless(h) => h
-                                .host
-                                .invoke_action(id, ActionCaller::GeneratedApp(InstanceId(0)))
-                                .map(|_| Val::Bool(true))
-                                .map_err(|d| preview_diagnostic_string(&d)),
+                            HostBackend::Headless(h) => {
+                                let caller = ActionCaller::GeneratedApp(
+                                    h.host.caller_instance().unwrap_or(InstanceId(0)),
+                                );
+                                h.host
+                                    .invoke_action_with_arg(id, caller, arg.as_deref())
+                                    .map(|_| Val::Bool(true))
+                                    .map_err(|d| preview_diagnostic_string(&d))
+                            }
                             HostBackend::Live(live) => {
                                 if !live.meta.rights.allowed_actions.contains(&id) {
                                     let mut msg = String::with_capacity(64);
@@ -3440,13 +3480,12 @@ impl ComposeHost<'_> {
                                     Err(preview_diagnostic_string(&PreviewDiagnostic::rights(msg)))
                                 } else {
                                     let inst = InstanceId(live.meta.sync_instance.unwrap_or(0));
-                                    crate::tasks::invoke_action(
+                                    invoke_action_by_id(
                                         id,
                                         ActionCaller::GeneratedApp(inst),
-                                        false,
+                                        arg.as_deref(),
                                     )
-                                    .map(|launch| Val::Int(launch.instance.0 as i64))
-                                    .map_err(String::from)
+                                    .map(|_| Val::Bool(true))
                                 }
                             }
                         }
@@ -5165,7 +5204,7 @@ pub fn ComposeAppsView(host_rev: u64) {
     let rev_state = rememberMutableStateOf(|| 0u64);
     let _rev_tick = rev_state.get();
 
-    let (active_rev, state_gen, meta_rc, undo_ready) = {
+    let (active_rev, state_gen, meta_rc, undo_ready, published_actions) = {
         let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
         let target = mgr.active_name.as_deref().unwrap_or("showcase");
         let (app_name, rev, undo) = match mgr.registry.app(target) {
@@ -5194,7 +5233,16 @@ pub fn ComposeAppsView(host_rev: u64) {
                 fresh
             }
         };
-        (rev, sgen, meta, undo)
+        let actions = if mgr.registry.actions().is_empty() {
+            None
+        } else {
+            let mut list = Vec::with_capacity(mgr.registry.actions().len().min(8));
+            for action in mgr.registry.actions().iter().take(8) {
+                list.push((action.id, action.title.clone()));
+            }
+            Some(Rc::new(list))
+        };
+        (rev, sgen, meta, undo, actions)
     };
     let active_name = meta_rc.sync_name.as_str();
 
@@ -5288,6 +5336,33 @@ pub fn ComposeAppsView(host_rev: u64) {
         move || {
             crate::tasks::TaskLauncher(crate::tasks::view_revision());
             crate::interactive::Launcher(crate::interactive::revision());
+            if let Some(ref actions_rc) = published_actions {
+                let actions_row = Rc::clone(actions_rc);
+                Row(
+                    Modifier::empty().fill_max_width(),
+                    RowSpec {
+                        horizontal_arrangement: LinearArrangement::SpacedBy(6.0),
+                        vertical_alignment: VerticalAlignment::CenterVertically,
+                    },
+                    move || {
+                        for (action_id, action_title) in actions_row.iter() {
+                            let id = *action_id;
+                            let mut tag = String::with_capacity(28);
+                            write_prefixed_u64_into(&mut tag, "compose:action:", id.0);
+                            PushButton(
+                                tag,
+                                action_title.clone(),
+                                ButtonKind::Normal,
+                                true,
+                                move || {
+                                    let _ = invoke_action_by_id(id, ActionCaller::Launcher, None);
+                                    rev_state.set(rev_state.get().wrapping_add(1));
+                                },
+                            );
+                        }
+                    },
+                );
+            }
             let tabs_row = Rc::clone(&tabs);
             let meta_row = Rc::clone(&meta_rc);
             let store_reset = Rc::clone(&store);
@@ -5469,7 +5544,7 @@ fn stop_instance_run(instance: u64) {
 #[composable]
 pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let views = {
+    let (views, mgr_state_gen) = {
         let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
         if mgr.registry.instances().is_empty() {
             mgr.window_states.clear();
@@ -5496,9 +5571,10 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
         }
         mgr.window_states
             .retain(|(s, _)| active_surfaces[..active_len].contains(s) || active_spill.contains(s));
-        list
+        (list, mgr.state_gen)
     };
     for (surface, run, title, rev_id) in views {
+        let instance_gen = run.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ mgr_state_gen;
         cranpose::key(0x434D_5053_0000_0000u64 ^ surface, move || {
             let place = first_place(compose_window_initial_x(surface), 460.0, 320.0);
             let win_state = rememberWindowStateAt(place.x, place.y, 460.0, 320.0);
@@ -5519,10 +5595,10 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 let mut st = store.borrow_mut();
                 let mut meta_slot = meta_cache.borrow_mut();
                 let need_fetch = st.revision != rev_id
-                    || st.state_gen != run
+                    || st.state_gen != instance_gen
                     || meta_slot
                         .as_ref()
-                        .is_none_or(|(r, g, _)| *r != rev_id || *g != run);
+                        .is_none_or(|(r, g, _)| *r != rev_id || *g != instance_gen);
                 if need_fetch {
                     let fetched = {
                         let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
@@ -5552,12 +5628,12 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                         })
                     };
                     if let Some((prog_res, snap, rights)) = fetched {
-                        if st.revision != rev_id || st.state_gen != run {
-                            st.hydrate_from(&title, rev_id, run, prog_res, &snap);
+                        if st.revision != rev_id || st.state_gen != instance_gen {
+                            st.hydrate_from(&title, rev_id, instance_gen, prog_res, &snap);
                         }
                         *meta_slot = Some((
                             rev_id,
-                            run,
+                            instance_gen,
                             Rc::new(LiveBackendMeta::new(rights, String::new(), Some(run))),
                         ));
                     }

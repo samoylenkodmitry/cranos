@@ -3557,8 +3557,12 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
             "invoke_action" => match args.first().map(Val::as_i64) {
                 Some(Ok(raw)) if raw > 0 => {
                     let id = ActionId(raw as u64);
+                    let caller = ActionCaller::GeneratedApp(
+                        self.host.caller_instance().unwrap_or(InstanceId(0)),
+                    );
+                    let arg = args.get(1).map(Val::to_display);
                     self.host
-                        .invoke_action(id, ActionCaller::GeneratedApp(InstanceId(0)))
+                        .invoke_action_with_arg(id, caller, arg.as_deref())
                         .map(|()| Val::Bool(true))
                         .map_err(|d| {
                             let mut s = String::new();

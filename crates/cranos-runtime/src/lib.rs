@@ -377,6 +377,7 @@ pub mod toolchain_bootstrap;
 pub mod tools_script_mload_hotpath;
 pub mod touchpad;
 pub mod trash_retention_policy;
+pub mod unified_vfs;
 pub mod unix_clock;
 pub mod unsaved_files;
 pub mod update_acceptance;

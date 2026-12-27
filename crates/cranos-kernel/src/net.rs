@@ -1819,6 +1819,22 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     query_param_cow(path, key).map(Cow::into_owned)
 }
 
+fn parse_param_u64(path: &str, body_part: &str, key: &str) -> u64 {
+    query_param(path, key)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            crate::tools::extract_json_str(body_part, key).and_then(|s| s.parse::<u64>().ok())
+        })
+        .or_else(|| crate::tools::extract_json_u64(body_part, key))
+        .unwrap_or(0)
+}
+
+fn parse_param_str(path: &str, body_part: &str, key: &str) -> String {
+    query_param(path, key)
+        .or_else(|| crate::tools::extract_json_str(body_part, key))
+        .unwrap_or_default()
+}
+
 fn parse_personal_auth(path: &str, body_part: &str) -> (String, String, u64, u64) {
     let ns = query_param(path, "ns")
         .or_else(|| crate::tools::extract_json_str(body_part, "ns"))
@@ -5279,6 +5295,142 @@ impl NetStack {
                 &ns, &handle_ns, token, generation, &from_rel, &to_rel,
             );
             self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vfs/volumes" {
+            let (status, body) = crate::vfs_ro::unified::volumes_json();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vfs/volumes/detach" {
+            let vol = parse_param_str(path, body_part, "volume");
+            let (status, body) = crate::vfs_ro::unified::detach_volume_json(&vol);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vfs/grants" {
+            let (status, body) = crate::vfs_ro::unified::list_grants_json();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vfs/grants" {
+            let mode = parse_param_str(path, body_part, "mode");
+            let consumer = parse_param_str(path, body_part, "consumer");
+            let vol = parse_param_str(path, body_part, "volume");
+            let rel_path = parse_param_str(path, body_part, "path");
+            let is_dir = crate::tools::extract_json_bool(body_part, "is_dir").unwrap_or(false);
+            let volumes_csv = parse_param_str(path, body_part, "volumes");
+            let rights = parse_param_str(path, body_part, "rights");
+            let (status, body) = crate::vfs_ro::unified::create_grant_json(
+                &mode,
+                &consumer,
+                &vol,
+                &rel_path,
+                is_dir,
+                &volumes_csv,
+                &rights,
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vfs/grants/revoke" {
+            let grant_id = parse_param_u64(path, body_part, "grant_id");
+            let (status, body) = crate::vfs_ro::unified::revoke_grant_json(grant_id);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vfs/handle" {
+            let grant_id = parse_param_u64(path, body_part, "grant_id");
+            let consumer = parse_param_str(path, body_part, "consumer");
+            let rel_path = parse_param_str(path, body_part, "path");
+            let (status, body) =
+                crate::vfs_ro::unified::open_handle_json(grant_id, &consumer, &rel_path);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vfs/handle/list" {
+            let handle_id = parse_param_u64(path, "", "handle_id");
+            let consumer = parse_param_str(path, "", "consumer");
+            let (status, body) = crate::vfs_ro::unified::list_handle_json(handle_id, &consumer);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vfs/handle/read" {
+            let handle_id = parse_param_u64(path, "", "handle_id");
+            let consumer = parse_param_str(path, "", "consumer");
+            let offset = parse_param_u64(path, "", "offset");
+            let max_bytes = parse_param_u64(path, "", "max_bytes");
+            let cap = if max_bytes == 0 {
+                65_536
+            } else {
+                max_bytes as usize
+            };
+            match crate::vfs_ro::unified::read_handle_bytes(handle_id, &consumer, offset, cap) {
+                Ok(bytes) => {
+                    self.send_api_http_bytes(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &bytes,
+                    );
+                }
+                Err((status, body)) => {
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/vfs/op/begin" {
+            let handle_id = parse_param_u64(path, body_part, "handle_id");
+            let consumer = parse_param_str(path, body_part, "consumer");
+            let (status, body) = crate::vfs_ro::unified::begin_op_json(handle_id, &consumer);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vfs/cancel" {
+            let op_id = parse_param_u64(path, body_part, "op_id");
+            let (status, body) = crate::vfs_ro::unified::cancel_op_json(op_id);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vfs/op/finish" {
+            let op_id = parse_param_u64(path, "", "op_id");
+            let consumer = parse_param_str(path, "", "consumer");
+            let offset = parse_param_u64(path, "", "offset");
+            let max_bytes = parse_param_u64(path, "", "max_bytes");
+            let cap = if max_bytes == 0 {
+                65_536
+            } else {
+                max_bytes as usize
+            };
+            match crate::vfs_ro::unified::finish_op_bytes(op_id, &consumer, offset, cap) {
+                Ok(bytes) => {
+                    self.send_api_http_bytes(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &bytes,
+                    );
+                }
+                Err((status, body)) => {
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/vfs/mount/list" {
+            let grant_id = parse_param_u64(path, "", "grant_id");
+            let consumer = parse_param_str(path, "", "consumer");
+            let mount_path = parse_param_str(path, "", "path");
+            let (status, body) =
+                crate::vfs_ro::unified::mount_list_json(grant_id, &consumer, &mount_path);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vfs/mount/read" {
+            let grant_id = parse_param_u64(path, "", "grant_id");
+            let consumer = parse_param_str(path, "", "consumer");
+            let mount_path = parse_param_str(path, "", "path");
+            let offset = parse_param_u64(path, "", "offset");
+            let max_bytes = parse_param_u64(path, "", "max_bytes");
+            let cap = if max_bytes == 0 {
+                65_536
+            } else {
+                max_bytes as usize
+            };
+            match crate::vfs_ro::unified::mount_read_bytes(
+                grant_id,
+                &consumer,
+                &mount_path,
+                offset,
+                cap,
+            ) {
+                Ok(bytes) => {
+                    self.send_api_http_bytes(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &bytes,
+                    );
+                }
+                Err((status, body)) => {
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/sandbox/modules" {
             let body = crate::elf_store::list_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

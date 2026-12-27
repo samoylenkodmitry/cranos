@@ -1337,6 +1337,24 @@ pub fn sort_dir_entries(entries: &mut [FsDirEntry]) {
     entries.sort_by(|a, b| cmp_dir_entry_meta(a.is_dir, &a.name, b.is_dir, &b.name));
 }
 
+pub(crate) fn normalize_ext4_vol_path(p: &str) -> alloc::borrow::Cow<'_, str> {
+    if let Some(rest) = p.strip_prefix("/vol") {
+        let (digits, tail) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, "/"),
+        };
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let mut out = String::with_capacity(4 + digits.len() + tail.len());
+            out.push_str("vol");
+            out.push_str(digits);
+            out.push(':');
+            out.push_str(tail);
+            return alloc::borrow::Cow::Owned(out);
+        }
+    }
+    alloc::borrow::Cow::Borrowed(p)
+}
+
 pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
     let p = path.trim();
     let mut out = if let Some(live) = crate::storage_bridge::try_list_dir_live(p) {
@@ -1422,7 +1440,8 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
         }
         entries
     } else {
-        crate::ext4::list_dir(p).map_err(String::from)?
+        let ext4_path = normalize_ext4_vol_path(p);
+        crate::ext4::list_dir(&ext4_path).map_err(String::from)?
     };
     sort_dir_entries(&mut out);
     Ok(out)
@@ -1453,6 +1472,18 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
             .map(String::from)
             .map_err(|_| String::from("binary file on CranOS storage"));
     }
+    if volume_kind(p) == Some("exfat") {
+        let (bytes, _) = crate::exfat::read_file_range(p, 0, 12_000).map_err(String::from)?;
+        return core::str::from_utf8(&bytes)
+            .map(String::from)
+            .map_err(|_| String::from("binary file on exFAT volume"));
+    }
+    if volume_kind(p) == Some("iso") {
+        let (bytes, _) = crate::iso9660::read_file_range(p, 0, 12_000).map_err(String::from)?;
+        return core::str::from_utf8(&bytes)
+            .map(String::from)
+            .map_err(|_| String::from("binary file on ISO image"));
+    }
     if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
@@ -1466,7 +1497,8 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
             .map(String::from)
             .map_err(|_| String::from("this file is not text"));
     }
-    crate::ext4::read_text_file(p, 1, 160, 12_000).map_err(String::from)
+    let ext4_path = normalize_ext4_vol_path(p);
+    crate::ext4::read_text_file(&ext4_path, 1, 160, 12_000).map_err(String::from)
 }
 
 /// Reads up to `max_bytes` from any mounted CranOS filesystem, returning `(bytes, total_size)`.
@@ -1517,10 +1549,11 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let total = bytes.len() as u64;
         return Ok((bytes, total));
     }
+    let ext4_path = normalize_ext4_vol_path(p);
     if max_bytes <= 4 * 1024 * 1024 {
-        return crate::ext4::read_file_range(p, 0, max_bytes).map_err(String::from);
+        return crate::ext4::read_file_range(&ext4_path, 0, max_bytes).map_err(String::from);
     }
-    let bytes = crate::ext4::read_file_all(p, max_bytes)?;
+    let bytes = crate::ext4::read_file_all(&ext4_path, max_bytes)?;
     let total = bytes.len() as u64;
     Ok((bytes, total))
 }

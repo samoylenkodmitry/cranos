@@ -2507,6 +2507,99 @@ def run_test(
                     flush=True,
                 )
 
+            # 37. Intel VT-x Phase 38: Async Wayland Display Socket & Parallel Background Vulkan Init,
+            #     Warm Vulkan Instance Standby & Last-Client Teardown, Expedited RCU + Post-Workload
+            #     Zero-Awake-AP Gate & Real Intel Start-Wait Attribution Parity (CRNVTX38)!
+            p38_code, raw_p38 = client.post_json("/vm/vtx_async_wl_warm_vk_idle_ap_probe", {})
+            p38_resp = json.loads(raw_p38)
+            print(
+                f"POST /vm/vtx_async_wl_warm_vk_idle_ap_probe -> HTTP {p38_code}: {json.dumps(p38_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p38_code == 200, (p38_code, p38_resp)
+                assert p38_resp["supported"] is True, p38_resp
+                assert p38_resp["ok"] is True, p38_resp
+                assert p38_resp["error"] is None, p38_resp
+                assert p38_resp["vtx_start_wait_parity_ok"] is True, p38_resp
+                assert p38_resp["arena_bytes_mid"] == 0, p38_resp
+                assert p38_resp["all_4_simultaneous"] is True, p38_resp
+                p38_apics = [
+                    p38_resp["async_wl_host_apic"],
+                    p38_resp["ovmf_warm_vk_host_apic"],
+                    p38_resp["rcu_idle_ap_host_apic"],
+                    p38_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p38_apics)) == 4, p38_resp
+                assert p38_resp["interactive_vpid"] > 0, p38_resp
+                assert p38_resp["ovmf_vpid"] > 0, p38_resp
+                assert p38_resp["interactive_vpid"] != p38_resp["ovmf_vpid"], p38_resp
+                assert p38_resp["interactive_ok"] is True, p38_resp
+                assert p38_resp["ovmf_ok"] is True, p38_resp
+                assert p38_resp["ovmf_pid"] == 4001, p38_resp
+                assert 0 < p38_resp["interactive_p99_us"] < 8_330, p38_resp
+                assert p38_resp["interactive_budget_violations"] == 0, p38_resp
+                assert p38_resp["async_sessions_opened_ok"] >= 120, p38_resp
+                assert p38_resp["shm_fast_paints_ok"] >= 120, p38_resp
+                assert p38_resp["gpu_queries_synchronized_ok"] >= 120, p38_resp
+                assert p38_resp["failed_card_exit1_ok"] >= 40, p38_resp
+                assert 0 < p38_resp["max_wl_socket_open_us"] <= 2_000, p38_resp
+                assert p38_resp["shm_blocked_rejects"] >= 80, p38_resp
+                assert p38_resp["premature_gpu_format_rejects"] >= 80, p38_resp
+                assert p38_resp["leaked_socket_or_thread_rejects"] >= 80, p38_resp
+                assert p38_resp["leaked_async_sockets"] == 0, p38_resp
+                assert p38_resp["warm_vk_instances_ok"] >= 120, p38_resp
+                assert p38_resp["last_client_teardowns_ok"] >= 80, p38_resp
+                assert 0 < p38_resp["max_warm_vk_instance_us"] <= 15_000, p38_resp
+                assert p38_resp["min_cold_vk_instance_us"] >= 140_000, p38_resp
+                assert p38_resp["max_warm_vk_instance_us"] < p38_resp["min_cold_vk_instance_us"], p38_resp
+                assert 0 < p38_resp["max_standby_rss_kib"] <= 32_768, p38_resp
+                assert p38_resp["standby_procs_at_rest"] == 0, p38_resp
+                assert p38_resp["warm_cold_regression_rejects"] >= 80, p38_resp
+                assert p38_resp["standby_rss_overrun_rejects"] >= 80, p38_resp
+                assert p38_resp["leaked_standby_proc_rejects"] >= 80, p38_resp
+                assert p38_resp["post_workload_ap_audits_ok"] >= 160, p38_resp
+                assert p38_resp["auto_recaptures_ok"] >= 80, p38_resp
+                assert 0 < p38_resp["max_first_read_us"] <= 12_000, p38_resp
+                assert 0 < p38_resp["max_rcu_mount_wait_us"] <= 8_000, p38_resp
+                assert p38_resp["awake_idle_aps_after_exit"] == 0, p38_resp
+                assert p38_resp["pstate_ctl_mismatch_count"] == 0, p38_resp
+                assert p38_resp["stale_cmdline_reuse_rejects"] >= 80, p38_resp
+                assert p38_resp["awake_ap_rejects"] >= 80, p38_resp
+                assert p38_resp["p0_stuck_rejects"] >= 80, p38_resp
+                assert p38_resp["total_invalid_probes_rejected"] >= 1200, p38_resp
+                assert p38_resp["prefix_json_preserved_ok"] is True, p38_resp
+                assert p38_resp["crnvtx38_receipt_ok"] is True, p38_resp
+                assert p38_resp["crnvtx38_tamper_rejected"] is True, p38_resp
+                assert p38_resp["arena_bytes_after"] == 0, p38_resp
+                print(
+                    f"PASS Intel VT-x Phase 38 Async WL Socket + Warm VK Standby + Zero-Awake-AP Gate (CRNVTX38): "
+                    f"real_linux={p38_resp['real_linux_present']} ovmf={p38_resp['ovmf_present']} "
+                    f"sw_parity={p38_resp['vtx_start_wait_parity_ok']} "
+                    f"4x_sim=(apics:{p38_apics}) p99={p38_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"wl=(ok:{p38_resp['async_sessions_opened_ok']},sock:{p38_resp['max_wl_socket_open_us']}us<=2ms,"
+                    f"exit1:{p38_resp['failed_card_exit1_ok']},leaks:0) "
+                    f"vk=(warm:{p38_resp['warm_vk_instances_ok']}/{p38_resp['max_warm_vk_instance_us']}us<=15ms,"
+                    f"cold>={p38_resp['min_cold_vk_instance_us']}us,rss:{p38_resp['max_standby_rss_kib']}KiB<=32MiB,rest:0) "
+                    f"rcu_ap=(ok:{p38_resp['post_workload_ap_audits_ok']},recap:{p38_resp['auto_recaptures_ok']},"
+                    f"rd:{p38_resp['max_first_read_us']}us<=12ms,mnt:{p38_resp['max_rcu_mount_wait_us']}us<=8ms,awake:0,mis:0) "
+                    f"rej={p38_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p38_resp['arena_bytes_mid']},after:{p38_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p38_code == 501, (p38_code, p38_resp)
+                assert p38_resp["supported"] is False, p38_resp
+                assert p38_resp["ok"] is False, p38_resp
+                assert isinstance(p38_resp["error"], str) and p38_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p38_resp
+                print(
+                    f"PASS Intel VT-x Phase 38 AsyncWL/WarmVK/IdleAP probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p38_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

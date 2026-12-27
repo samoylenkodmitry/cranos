@@ -2415,6 +2415,98 @@ def run_test(
                     flush=True,
                 )
 
+            # 36. Intel VT-x Phase 37: wl_headless/GPU-Service vk_init Wait Attribution & Warm-Card
+            #     Acceleration, Stored Linux Cmdline Identity Parity (rcupdate.rcu_expedited=1) &
+            #     Multi-Protocol Cross-Container Launch Isolation (CRNVTX37)!
+            p37_code, raw_p37 = client.post_json("/vm/vtx_vkinit_cmdline_id_multiprotocol_probe", {})
+            p37_resp = json.loads(raw_p37)
+            print(
+                f"POST /vm/vtx_vkinit_cmdline_id_multiprotocol_probe -> HTTP {p37_code}: {json.dumps(p37_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p37_code == 200, (p37_code, p37_resp)
+                assert p37_resp["supported"] is True, p37_resp
+                assert p37_resp["ok"] is True, p37_resp
+                assert p37_resp["error"] is None, p37_resp
+                assert p37_resp["vtx_rcu_expedited_parity_ok"] is True, p37_resp
+                assert p37_resp["arena_bytes_mid"] == 0, p37_resp
+                assert p37_resp["all_4_simultaneous"] is True, p37_resp
+                p37_apics = [
+                    p37_resp["vkinit_host_apic"],
+                    p37_resp["ovmf_cmdline_host_apic"],
+                    p37_resp["multiprotocol_host_apic"],
+                    p37_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p37_apics)) == 4, p37_resp
+                assert p37_resp["interactive_vpid"] > 0, p37_resp
+                assert p37_resp["ovmf_vpid"] > 0, p37_resp
+                assert p37_resp["interactive_vpid"] != p37_resp["ovmf_vpid"], p37_resp
+                assert p37_resp["interactive_ok"] is True, p37_resp
+                assert p37_resp["ovmf_ok"] is True, p37_resp
+                assert p37_resp["ovmf_pid"] == 4001, p37_resp
+                assert 0 < p37_resp["interactive_p99_us"] < 8_333, p37_resp
+                assert p37_resp["interactive_budget_violations"] == 0, p37_resp
+                assert p37_resp["cold_vk_starts_ok"] >= 40, p37_resp
+                assert p37_resp["warm_vk_starts_ok"] >= 80, p37_resp
+                assert p37_resp["x11_direct_starts_ok"] >= 80, p37_resp
+                assert 0 < p37_resp["max_cold_vk_wait_us"] <= 220_000, p37_resp
+                assert 0 < p37_resp["max_warm_vk_wait_us"] <= 140_000, p37_resp
+                assert p37_resp["max_warm_vk_wait_us"] < p37_resp["max_cold_vk_wait_us"], p37_resp
+                assert p37_resp["max_x11_vk_stall_us"] == 0, p37_resp
+                assert p37_resp["unattributed_stall_rejects"] >= 80, p37_resp
+                assert p37_resp["warm_regression_rejects"] >= 80, p37_resp
+                assert p37_resp["misattributed_wait_rejects"] >= 160, p37_resp
+                assert p37_resp["cold_overrun_rejects"] >= 80, p37_resp
+                assert p37_resp["identity_hits_ok"] >= 80, p37_resp
+                assert p37_resp["invalidation_recaptures_ok"] >= 80, p37_resp
+                assert p37_resp["cmdline_blind_collision_rejects"] >= 160, p37_resp
+                assert p37_resp["stale_reuse_rejects"] >= 80, p37_resp
+                assert p37_resp["forged_rcu_zero_rejects"] >= 80, p37_resp
+                assert p37_resp["wayland_launches_ok"] >= 60, p37_resp
+                assert p37_resp["x11_launches_ok"] >= 60, p37_resp
+                assert p37_resp["windows_uefi_launches_ok"] >= 60, p37_resp
+                assert p37_resp["surface_routes_verified_ok"] >= 180, p37_resp
+                assert p37_resp["clean_teardowns_ok"] >= 180, p37_resp
+                assert 0 < p37_resp["max_desktop_read_wait_us"] <= 15_000, p37_resp
+                assert p37_resp["surface_bleed_rejects"] >= 160, p37_resp
+                assert p37_resp["gpu_lease_rejects"] >= 160, p37_resp
+                assert p37_resp["read_starvation_rejects"] >= 80, p37_resp
+                assert p37_resp["leaked_containers"] == 0, p37_resp
+                assert p37_resp["leaked_gpu_leases"] == 0, p37_resp
+                assert p37_resp["total_invalid_probes_rejected"] >= 1000, p37_resp
+                assert p37_resp["prefix_json_preserved_ok"] is True, p37_resp
+                assert p37_resp["crnvtx37_receipt_ok"] is True, p37_resp
+                assert p37_resp["crnvtx37_tamper_rejected"] is True, p37_resp
+                assert p37_resp["arena_bytes_after"] == 0, p37_resp
+                print(
+                    f"PASS Intel VT-x Phase 37 vk_init Warm-Card + RCU Cmdline ID Parity + Multi-Protocol Isolation (CRNVTX37): "
+                    f"real_linux={p37_resp['real_linux_present']} ovmf={p37_resp['ovmf_present']} "
+                    f"rcu_parity={p37_resp['vtx_rcu_expedited_parity_ok']} "
+                    f"4x_sim=(apics:{p37_apics}) p99={p37_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"vk=(cold:{p37_resp['cold_vk_starts_ok']}/{p37_resp['max_cold_vk_wait_us']}us,"
+                    f"warm:{p37_resp['warm_vk_starts_ok']}/{p37_resp['max_warm_vk_wait_us']}us<=140ms,"
+                    f"x11:{p37_resp['x11_direct_starts_ok']}/0us) "
+                    f"id=(hits:{p37_resp['identity_hits_ok']},recap:{p37_resp['invalidation_recaptures_ok']}) "
+                    f"mp=(wl:{p37_resp['wayland_launches_ok']},x11:{p37_resp['x11_launches_ok']},"
+                    f"win:{p37_resp['windows_uefi_launches_ok']},rd:{p37_resp['max_desktop_read_wait_us']}us<=15ms,leaks:0/0) "
+                    f"rej={p37_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p37_resp['arena_bytes_mid']},after:{p37_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p37_code == 501, (p37_code, p37_resp)
+                assert p37_resp["supported"] is False, p37_resp
+                assert p37_resp["ok"] is False, p37_resp
+                assert isinstance(p37_resp["error"], str) and p37_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p37_resp
+                print(
+                    f"PASS Intel VT-x Phase 37 vk_init/CmdlineID/MultiProto probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p37_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

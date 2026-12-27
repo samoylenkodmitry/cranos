@@ -16,13 +16,17 @@ use cranos_runtime::desktop_host_openai_hotpath::{
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::host_desktop::{
     BridgeStatus, CatalogItem, CatalogKind, ContainerCommand, ContainerPersistence,
-    DesktopPixelFormat, DisplayRectPx, HostDesktopPolicy, HostInputAction, RunningContainer,
-    TrackedWindow, WindowDescriptorRef, WindowIdentity, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES,
-    MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    DesktopPixelFormat, HostDesktopPolicy, HostInputAction, RunningContainer, TrackedWindow,
+    WindowDescriptorRef, WindowIdentity, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES, MAX_SNAPSHOT_BYTES,
+    MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     CranvrKeySpec, DesktopBridgeStatusView, map_cranvr_keycode_spec,
     write_desktop_bridge_status_json_into, write_linux_catalog_id_into,
+};
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    LiveContainerViewBuf, desktop_bridge_fallback_live_bounds,
+    desktop_bridge_validate_display_capture, desktop_bridge_validate_native_crop,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::surface::Binding;
@@ -516,18 +520,17 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         if scratch.emitted_live.contains(&surf.binding) {
             continue;
         }
-        let bw = surf.size.0.min(disp_w);
-        let bh = surf.size.1.min(disp_h);
         descs.push(WindowDescriptorRef {
             identity: WindowIdentity::LiveSurface(surf.binding),
             title: surf.title.as_str(),
             owner: "Linux",
-            bounds: DisplayRectPx {
-                x: 0,
-                y: TOP_BAR_H as u32,
-                width: bw.max(1),
-                height: bh.max(1),
-            },
+            bounds: desktop_bridge_fallback_live_bounds(
+                surf.size.0,
+                surf.size.1,
+                disp_w,
+                disp_h,
+                TOP_BAR_H as u32,
+            ),
             isolated_surface: true,
         });
     }
@@ -873,33 +876,14 @@ fn resolve_live_container_command(
     entries: &[linux_app::Entry],
     live_surfaces: &[live_window::LiveSurfaceInfo],
 ) -> Result<ContainerCommand, BridgeStatus> {
-    let mut stack_views = [LiveContainerView {
-        app_index: None,
-        binding: Binding {
-            instance: 0,
-            surface: 0,
-        },
-    }; 16];
-    let mut heap_views = Vec::new();
-    let views: &[LiveContainerView] = if live_surfaces.len() <= stack_views.len() {
-        for (slot, surf) in stack_views.iter_mut().zip(live_surfaces.iter()) {
-            *slot = LiveContainerView {
-                app_index: surf.app_index,
-                binding: surf.binding,
-            };
-        }
-        &stack_views[..live_surfaces.len()]
-    } else {
-        heap_views.reserve(live_surfaces.len());
-        for surf in live_surfaces {
-            heap_views.push(LiveContainerView {
-                app_index: surf.app_index,
-                binding: surf.binding,
-            });
-        }
-        heap_views.as_slice()
-    };
-    resolve_container_action_direct(id, subj, entries.len(), views, |idx| {
+    let mut views = LiveContainerViewBuf::new();
+    for surf in live_surfaces {
+        views.push(LiveContainerView {
+            app_index: surf.app_index,
+            binding: surf.binding,
+        });
+    }
+    resolve_container_action_direct(id, subj, entries.len(), views.as_slice(), |idx| {
         container_persistence(entries, live_surfaces, idx, &entries[idx])
             == ContainerPersistence::SavedAvailable
     })
@@ -1042,16 +1026,8 @@ pub fn capture_display(
     }
     let dst_cap = dst_cap.min(MAX_SNAPSHOT_BYTES);
     let res = fb::read_published_snapshot(after_content_seq, |seq, w, h, fmt, pixels| {
-        let byte_len = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(BridgeStatus::Invalid)?;
-        if byte_len == 0 || byte_len > MAX_SNAPSHOT_BYTES {
-            return Err(BridgeStatus::Invalid);
-        }
-        if byte_len > dst_cap {
-            return Err(BridgeStatus::BufferTooSmall);
-        }
+        let byte_len =
+            desktop_bridge_validate_display_capture(w, h, dst_cap, MAX_SNAPSHOT_BYTES)?;
         let raw =
             unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), byte_len) };
         if !write_chunk(0, raw) {
@@ -1121,14 +1097,14 @@ pub fn capture_window(
                     bitmap,
                 } => {
                     let bytes = bitmap.pixels();
-                    let expected = (width as usize)
-                        .saturating_mul(height as usize)
-                        .saturating_mul(4);
-                    if expected == 0 || bytes.len() < expected || expected > MAX_SNAPSHOT_BYTES {
+                    let expected = desktop_bridge_validate_display_capture(
+                        width,
+                        height,
+                        dst_cap,
+                        MAX_SNAPSHOT_BYTES,
+                    )?;
+                    if bytes.len() < expected {
                         return Err(BridgeStatus::Invalid);
-                    }
-                    if expected > dst_cap {
-                        return Err(BridgeStatus::BufferTooSmall);
                     }
                     if !write_chunk(0, &bytes[..expected]) {
                         return Err(BridgeStatus::Invalid);
@@ -1188,31 +1164,14 @@ pub fn capture_window(
                 return Err(BridgeStatus::Occluded);
             }
             let res = fb::read_published_snapshot(after_content_seq, |seq, w, h, fmt, pixels| {
-                let row_bytes = (bounds.width as usize)
-                    .checked_mul(4)
-                    .ok_or(BridgeStatus::Invalid)?;
-                let byte_len = row_bytes
-                    .checked_mul(bounds.height as usize)
-                    .ok_or(BridgeStatus::Invalid)?;
-                let rx_end = bounds
-                    .x
-                    .checked_add(bounds.width)
-                    .ok_or(BridgeStatus::Invalid)?;
-                let ry_end = bounds
-                    .y
-                    .checked_add(bounds.height)
-                    .ok_or(BridgeStatus::Invalid)?;
-                if byte_len == 0
-                    || byte_len > MAX_SNAPSHOT_BYTES
-                    || rx_end > w
-                    || ry_end > h
-                    || pixels.len() < (w as usize).saturating_mul(h as usize)
-                {
-                    return Err(BridgeStatus::Invalid);
-                }
-                if byte_len > dst_cap {
-                    return Err(BridgeStatus::BufferTooSmall);
-                }
+                let (row_bytes, byte_len) = desktop_bridge_validate_native_crop(
+                    bounds,
+                    w,
+                    h,
+                    pixels.len(),
+                    dst_cap,
+                    MAX_SNAPSHOT_BYTES,
+                )?;
                 for row in 0..bounds.height as usize {
                     let src_start =
                         (bounds.y as usize + row) * (w as usize) + (bounds.x as usize);

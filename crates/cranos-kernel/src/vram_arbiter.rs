@@ -29,6 +29,10 @@ use cranos_runtime::gpu_audio_session_hotpath::{
     VramArbiterStatusView, write_vram_arbiter_status_json_into,
 };
 use cranos_runtime::gpu_startup_policy::GpuStartupMode;
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    vram_align_alloc_request, vram_clamp_chunk_deadline_us, vram_compositor_is_recent,
+    vram_ewma_us_per_token, vram_gpu_step_budget_ns,
+};
 use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     write_vram_bundle_alloc_err_into, write_vram_llm_cap_err_into,
     write_vram_persistent_alloc_err_into,
@@ -145,14 +149,16 @@ pub fn current_ui_vram_budget() -> UiVramBudget {
 /// interactive UI frames that must be protected by bounded GPU inference chunks.
 pub fn compositor_active() -> bool {
     let now = cpu::now_nanos();
-    let venus_recent = {
-        let last = gpu_bridge::last_venus_present_ns();
-        last != 0 && now.saturating_sub(last) < COMPOSITOR_ACTIVE_HOLD_NS
-    };
-    let native_ui_recent = {
-        let last = LAST_UI_ACTIVITY_NS.load(Ordering::Relaxed);
-        last != 0 && now.saturating_sub(last) < COMPOSITOR_ACTIVE_HOLD_NS
-    };
+    let venus_recent = vram_compositor_is_recent(
+        now,
+        gpu_bridge::last_venus_present_ns(),
+        COMPOSITOR_ACTIVE_HOLD_NS,
+    );
+    let native_ui_recent = vram_compositor_is_recent(
+        now,
+        LAST_UI_ACTIVITY_NS.load(Ordering::Relaxed),
+        COMPOSITOR_ACTIVE_HOLD_NS,
+    );
     venus_recent || native_ui_recent || crate::input::has_pending()
 }
 
@@ -164,11 +170,12 @@ pub fn chunk_deadline_us() -> u64 {
 /// Updates the interactive GPU inference chunk deadline in microseconds (`0` resets to 8,000 us).
 #[allow(dead_code)]
 pub fn set_chunk_deadline_us(us: u64) -> u64 {
-    let clamped = if us == 0 {
-        ACTIVE_COMPOSITOR_DEADLINE_US
-    } else {
-        us.clamp(MIN_CHUNK_DEADLINE_US, MAX_CHUNK_DEADLINE_US)
-    };
+    let clamped = vram_clamp_chunk_deadline_us(
+        us,
+        ACTIVE_COMPOSITOR_DEADLINE_US,
+        MIN_CHUNK_DEADLINE_US,
+        MAX_CHUNK_DEADLINE_US,
+    );
     CHUNK_DEADLINE_US.store(clamped, Ordering::Release);
     clamped
 }
@@ -181,23 +188,16 @@ pub fn measured_ms_per_token() -> f32 {
 
 /// Updates the smoothed per-token GPU inference latency from a completed chunk.
 pub fn record_inference_chunk(tokens: usize, elapsed_us: u64) {
-    if tokens == 0 || elapsed_us == 0 {
-        return;
-    }
-    let sample = (elapsed_us / tokens as u64).max(1);
     let prev = MEASURED_US_PER_TOKEN.load(Ordering::Relaxed);
-    let next = if prev == 0 {
-        sample
-    } else {
-        (prev.saturating_mul(3).saturating_add(sample)) / 4
-    };
-    MEASURED_US_PER_TOKEN.store(next.max(1), Ordering::Release);
+    if let Some(next) = vram_ewma_us_per_token(prev, tokens, elapsed_us) {
+        MEASURED_US_PER_TOKEN.store(next, Ordering::Release);
+    }
 }
 
 /// Returns the maximum uninterrupted Core 0 GPU batch-step budget in nanoseconds (`<= 8 ms`
 /// while the compositor is active, `<= 12 ms` when idle) so desktop `/desktop/pause` stays fluid.
 pub fn gpu_step_budget_ns() -> u64 {
-    chunk_deadline_us().min(12_000).saturating_mul(1_000)
+    vram_gpu_step_budget_ns(chunk_deadline_us())
 }
 
 /// Plans bounded prefill/inference tokens for one uninterrupted GPU dispatch chunk.
@@ -409,6 +409,58 @@ pub fn alloc_persistent_ui(
     }
 }
 
+/// Atomically allocates a fixed-size multi-slice persistent bundle directly onto the stack
+/// without allocating a return `Vec<UiVramSlice>`.
+pub fn alloc_persistent_ui_bundle_fixed<const N: usize>(
+    requests: &[(u64, u64); N],
+    zero: bool,
+    backing_gen: u64,
+) -> Result<[UiVramSlice; N], String> {
+    let (base_phys, base_va, allocs) = {
+        let mut g = PERSISTENT_POOL.lock();
+        let st = g
+            .as_mut()
+            .ok_or_else(|| String::from("persistent UI VRAM pool not initialized"))?;
+        let allocs = st.pool.alloc_bundle(requests, backing_gen).map_err(|e| {
+            let mut msg = String::with_capacity(48);
+            write_vram_bundle_alloc_err_into(&mut msg, e);
+            msg
+        })?;
+        (st.base_phys, st.base_va, allocs)
+    };
+    let mut slices = [UiVramSlice {
+        gpu_va: 0,
+        size: 0,
+        from_gop_reserve: true,
+        pool_alloc_id: 0,
+        pool_gen: 0,
+    }; N];
+    if allocs.len() != N {
+        let mut g = PERSISTENT_POOL.lock();
+        if let Some(st) = g.as_mut() {
+            for a in &allocs {
+                let _ = st.pool.cancel_unsubmitted(a.id);
+            }
+        }
+        return Err(String::from("persistent UI VRAM bundle length mismatch"));
+    }
+    for (slot, alloc) in slices.iter_mut().zip(allocs.iter().copied()) {
+        match map_persistent_alloc(base_phys, base_va, alloc, 0, zero) {
+            Ok(slice) => *slot = slice,
+            Err(e) => {
+                let mut g = PERSISTENT_POOL.lock();
+                if let Some(st) = g.as_mut() {
+                    for a in &allocs {
+                        let _ = st.pool.cancel_unsubmitted(a.id);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(slices)
+}
+
 /// Atomically allocates a multi-slice persistent bundle (e.g. 3-slot swapchain for a new display
 /// mode). If any slice fails, every earlier slice rolls back leaving the active mode untouched.
 #[allow(dead_code)]
@@ -543,9 +595,8 @@ pub fn alloc_ui_vram_kind(size: u64, align: u64, kind: u8) -> Result<UiVramSlice
 }
 
 fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<UiVramSlice, String> {
-    let min_align = if kind != 0 { 0x1000 } else { 256 };
-    let align = align.max(min_align).next_power_of_two();
-    let sz = (size.max(min_align) + align - 1) & !(align - 1);
+    let (sz, align) = vram_align_alloc_request(size, align, kind)
+        .ok_or_else(|| String::from("invalid UI VRAM allocation size or alignment"))?;
 
     // 1. Prefer the persistent free-list UI surface pool (disjoint from transient `gop_scratch`).
     if let Ok(slice) = alloc_persistent_ui(sz, align, kind, zero, 0) {

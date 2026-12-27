@@ -43,8 +43,9 @@ def make_image(tmp, color, name="first", mib=0):
     image.base(tmp)
     image.calculator()
     if mib:
-        (root / "large").write_bytes(b"\1" * (mib << 20))
-    write_xcalc_app(root, name, "#%02x%02x%02x" % color, "540x580+285+60", "cat /large > /dev/null" if mib else "")
+        (root / "usr/share").mkdir(parents=True, exist_ok=True)
+        (root / "usr/share/large").write_bytes(b"\1" * (mib << 20))
+    write_xcalc_app(root, name, "#%02x%02x%02x" % color, "540x580+285+60", "cat /usr/share/large > /dev/null" if mib else "")
     path.unlink(missing_ok=True)
     with path.open("wb") as out:
         out.truncate(512 + mib << 20)

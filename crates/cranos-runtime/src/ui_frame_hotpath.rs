@@ -75,27 +75,29 @@ pub fn push_prefixed_u64(out: &mut String, prefix: &str, value: u64) {
     push_u64_dec(out, value);
 }
 
-/// Formats a menu-bar model activity string directly into `out` with zero intermediate allocations.
-pub fn write_model_activity_into(out: &mut String, activity: ModelActivityKind) {
-    out.clear();
+/// Appends a menu-bar model activity string directly onto `out` without clearing.
+pub fn append_model_activity_into(out: &mut String, activity: ModelActivityKind) {
     match activity {
         ModelActivityKind::Loading {
             done_bytes,
             total_bytes,
         } => {
             let percent = done_bytes.saturating_mul(100) / total_bytes.max(1);
+            out.reserve(30);
             out.push_str("Loading ");
             push_u64_dec(out, percent);
             out.push_str(" %");
         }
         ModelActivityKind::Cooling => out.push_str("Waiting for GPU to cool"),
         ModelActivityKind::ToolPrefill { done, total } => {
+            out.reserve(46);
             out.push_str("Tool ");
             push_u64_dec(out, done as u64);
             out.push('/');
             push_u64_dec(out, total as u64);
         }
         ModelActivityKind::ReadingBusy { done, total } => {
+            out.reserve(78);
             out.push_str("Reading ");
             push_u64_dec(out, done as u64);
             out.push('/');
@@ -103,6 +105,7 @@ pub fn write_model_activity_into(out: &mut String, activity: ModelActivityKind) 
             out.push_str(" (busy cores, Esc to cancel)");
         }
         ModelActivityKind::Reading { done, total } => {
+            out.reserve(50);
             out.push_str("Reading ");
             push_u64_dec(out, done as u64);
             out.push('/');
@@ -112,6 +115,7 @@ pub fn write_model_activity_into(out: &mut String, activity: ModelActivityKind) 
             out.push_str("Writing (busy cores, Esc to cancel)");
         }
         ModelActivityKind::WritingRate { tok_per_sec_x10 } => {
+            out.reserve(40);
             out.push_str("Writing, ");
             push_u64_dec(out, tok_per_sec_x10 / 10);
             out.push('.');
@@ -120,6 +124,12 @@ pub fn write_model_activity_into(out: &mut String, activity: ModelActivityKind) 
         }
         ModelActivityKind::Writing => out.push_str("Writing"),
     }
+}
+
+/// Formats a menu-bar model activity string directly into `out` with zero intermediate allocations.
+pub fn write_model_activity_into(out: &mut String, activity: ModelActivityKind) {
+    out.clear();
+    append_model_activity_into(out, activity);
 }
 
 /// Formats the keyboard status-bar accessibility name and value into reusable buffers.
@@ -200,6 +210,41 @@ pub fn write_guest_name_into(out: &mut String, app_label: &str, title: &str) {
     }
 }
 
+/// Appends the normalized canonical path for `path` directly onto `out` without clearing,
+/// expanding short volume aliases (`/data`, `/esp`) and stick roots (`<stick>:/rest`) in-place
+/// with zero intermediate heap allocations.
+pub fn append_full_path_into(out: &mut String, path: &str, is_stick_fn: impl Fn(&str) -> bool) {
+    if let Some((vol, rest)) = path.split_once(":/")
+        && is_stick_fn(vol)
+    {
+        out.reserve(vol.len() + rest.len() + 2);
+        out.push('/');
+        out.push_str(vol);
+        out.push('/');
+        out.push_str(rest);
+        return;
+    }
+    for (short, full) in [("/data", "/data0"), ("/esp", "/esp0")] {
+        if let Some(rest) = path.strip_prefix(short)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            out.reserve(full.len() + rest.len());
+            out.push_str(full);
+            out.push_str(rest);
+            return;
+        }
+    }
+    out.push_str(path);
+}
+
+/// Writes the normalized canonical path for `path` into `out`, reusing `out`'s existing buffer
+/// capacity with zero steady-state allocations even for `/data`, `/esp`, and stick aliases.
+#[inline]
+pub fn write_full_path_into(out: &mut String, path: &str, is_stick_fn: impl Fn(&str) -> bool) {
+    out.clear();
+    append_full_path_into(out, path, is_stick_fn);
+}
+
 /// Normalizes short volume aliases (`/data`, `/esp`) and stick roots (`<stick>:/rest`) without
 /// allocating when `path` is already in canonical form.
 pub fn full_path_cow<'a>(path: &'a str, is_stick_fn: impl Fn(&str) -> bool) -> Cow<'a, str> {
@@ -226,8 +271,8 @@ pub fn full_path_cow<'a>(path: &'a str, is_stick_fn: impl Fn(&str) -> bool) -> C
     Cow::Borrowed(path)
 }
 
-/// Zero-allocation check equivalent to
-/// `format!("{}/{}", base_dir.trim_end_matches('/'), entry_name) == target_path`.
+/// Zero-allocation check equivalent to comparing `"{base_dir}/{entry_name}"` (with trailing `/`
+/// stripped from `base_dir`) against `target_path`.
 #[inline]
 pub fn path_matches_entry(base_dir: &str, entry_name: &str, target_path: &str) -> bool {
     let base = base_dir.trim_end_matches('/');
@@ -237,8 +282,8 @@ pub fn path_matches_entry(base_dir: &str, entry_name: &str, target_path: &str) -
         .is_some_and(|rest| rest == entry_name)
 }
 
-/// Zero-allocation check equivalent to
-/// `format!("{}/", full_path(path).trim_end_matches('/')).starts_with(&format!("{}/", root.trim_end_matches('/')))`.
+/// Zero-allocation check testing whether canonical `path` starts with directory prefix `root`
+/// on a `/` boundary without allocating intermediate normalized strings.
 pub fn normalized_path_starts_with_root(
     path: &str,
     root: &str,
@@ -350,21 +395,44 @@ pub fn write_cores_summary_into(out: &mut String, physical: usize, logical: usiz
     out.push_str(" threads");
 }
 
-/// Formats an IPv4 address (`a.b.c.d`) directly into `out`.
-pub fn write_ipv4_into(out: &mut String, addr: [u8; 4]) {
-    out.clear();
+/// Appends an IPv4 address (`a.b.c.d`) directly onto `out` without clearing using a 15-byte stack buffer.
+pub fn append_ipv4_into(out: &mut String, addr: [u8; 4]) {
+    let mut buf = [0u8; 15];
+    let mut pos = 0usize;
     for (i, &octet) in addr.iter().enumerate() {
         if i > 0 {
-            out.push('.');
+            buf[pos] = b'.';
+            pos += 1;
         }
-        push_u64_dec(out, u64::from(octet));
+        if octet >= 100 {
+            buf[pos] = b'0' + (octet / 100);
+            buf[pos + 1] = b'0' + ((octet / 10) % 10);
+            buf[pos + 2] = b'0' + (octet % 10);
+            pos += 3;
+        } else if octet >= 10 {
+            buf[pos] = b'0' + (octet / 10);
+            buf[pos + 1] = b'0' + (octet % 10);
+            pos += 2;
+        } else {
+            buf[pos] = b'0' + octet;
+            pos += 1;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[..pos]) {
+        out.push_str(s);
     }
 }
 
-/// Formats a lowercase colon-separated MAC address (`aa:bb:cc:dd:ee:ff`) directly into `out`.
-pub fn write_mac_lower_into(out: &mut String, mac: [u8; 6]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+/// Formats an IPv4 address (`a.b.c.d`) directly into `out`.
+#[inline]
+pub fn write_ipv4_into(out: &mut String, addr: [u8; 4]) {
     out.clear();
+    append_ipv4_into(out, addr);
+}
+
+/// Appends a lowercase colon-separated MAC address (`aa:bb:cc:dd:ee:ff`) directly onto `out` without clearing.
+pub fn append_mac_lower_into(out: &mut String, mac: [u8; 6]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 17];
     for (i, &b) in mac.iter().enumerate() {
         let base = i * 3;
@@ -379,9 +447,16 @@ pub fn write_mac_lower_into(out: &mut String, mac: [u8; 6]) {
     }
 }
 
-/// Formats a display resolution and refresh mode (`"1920 x 1080, 60 Hz"` with optional mode count
-/// or `" (best)"` suffix) directly into `out`.
-pub fn write_display_mode_into(
+/// Formats a lowercase colon-separated MAC address (`aa:bb:cc:dd:ee:ff`) directly into `out`.
+#[inline]
+pub fn write_mac_lower_into(out: &mut String, mac: [u8; 6]) {
+    out.clear();
+    append_mac_lower_into(out, mac);
+}
+
+/// Appends a display resolution and refresh mode (`"1920 x 1080, 60 Hz"` with optional mode count
+/// or `" (best)"` suffix) directly onto `out` without clearing.
+pub fn append_display_mode_into(
     out: &mut String,
     width: u32,
     height: u32,
@@ -389,7 +464,7 @@ pub fn write_display_mode_into(
     mode_count: Option<usize>,
     preferred: bool,
 ) {
-    out.clear();
+    out.reserve(56);
     push_u64_dec(out, u64::from(width));
     out.push_str(" x ");
     push_u64_dec(out, u64::from(height));
@@ -406,9 +481,24 @@ pub fn write_display_mode_into(
     }
 }
 
-/// Formats the diagnostics `Drawing` telemetry line directly into `out`.
+/// Formats a display resolution and refresh mode (`"1920 x 1080, 60 Hz"` with optional mode count
+/// or `" (best)"` suffix) directly into `out`.
+#[inline]
+pub fn write_display_mode_into(
+    out: &mut String,
+    width: u32,
+    height: u32,
+    hz: u32,
+    mode_count: Option<usize>,
+    preferred: bool,
+) {
+    out.clear();
+    append_display_mode_into(out, width, height, hz, mode_count, preferred);
+}
+
+/// Appends the diagnostics `Drawing` telemetry line directly onto `out` without clearing.
 #[allow(clippy::too_many_arguments)]
-pub fn write_drawing_stats_into(
+pub fn append_drawing_stats_into(
     out: &mut String,
     mode: &str,
     last_us: u64,
@@ -417,7 +507,7 @@ pub fn write_drawing_stats_into(
     cpu_blits: u64,
     total_bytes: u64,
 ) {
-    out.clear();
+    out.reserve(mode.len() + 128);
     out.push_str(mode);
     out.push_str(", last ");
     push_u64_dec(out, last_us);
@@ -430,6 +520,30 @@ pub fn write_drawing_stats_into(
     out.push_str(" by the processor, ");
     push_u64_dec(out, total_bytes >> 20);
     out.push_str(" MiB");
+}
+
+/// Formats the diagnostics `Drawing` telemetry line directly into `out`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn write_drawing_stats_into(
+    out: &mut String,
+    mode: &str,
+    last_us: u64,
+    avg_us: u64,
+    gpu_blits: u64,
+    cpu_blits: u64,
+    total_bytes: u64,
+) {
+    out.clear();
+    append_drawing_stats_into(
+        out,
+        mode,
+        last_us,
+        avg_us,
+        gpu_blits,
+        cpu_blits,
+        total_bytes,
+    );
 }
 
 /// Parses a triage report severity prefix (`[CRITICAL]`, `[WARN]`, `[OK]`), returning its kind,
@@ -473,9 +587,11 @@ pub fn clip_control_rect(
 }
 
 /// Formats a positional Compose runtime auto-key (`"{prefix}/{kind}#{seq}"` or `"{kind}#{seq}"`)
-/// directly into `out` without intermediate `join("/")` or `format!` allocations.
+/// directly into `out` without intermediate `join("/")` or formatting allocations.
 pub fn write_scoped_auto_key_into(out: &mut String, prefix: &[String], kind: &str, seq: u32) {
     out.clear();
+    let prefix_bytes: usize = prefix.iter().map(|s| s.len() + 1).sum();
+    out.reserve(prefix_bytes + kind.len() + 12);
     for seg in prefix {
         out.push_str(seg);
         out.push('/');
@@ -486,9 +602,11 @@ pub fn write_scoped_auto_key_into(out: &mut String, prefix: &[String], kind: &st
 }
 
 /// Formats an explicit Compose runtime scoped key (`"{prefix}/{raw}"` or `"{raw}"`) directly into
-/// `out` without intermediate `join("/")` or `format!` allocations.
+/// `out` without intermediate `join("/")` or formatting allocations.
 pub fn write_scoped_key_into(out: &mut String, prefix: &[String], raw: &str) {
     out.clear();
+    let prefix_bytes: usize = prefix.iter().map(|s| s.len() + 1).sum();
+    out.reserve(prefix_bytes + raw.len());
     for seg in prefix {
         out.push_str(seg);
         out.push('/');

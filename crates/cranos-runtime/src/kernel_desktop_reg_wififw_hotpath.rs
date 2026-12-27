@@ -170,7 +170,7 @@ pub fn scan_iwl_tlv_summary(raw: &[u8]) -> Result<IwlTlvSummary, IwlTlvScanError
 }
 
 /// Formats an [`IwlTlvScanError`] message directly into `out`, matching `wifi/firmware.rs`
-/// diagnostics byte-for-byte with zero `format!` allocations once `out` has capacity.
+/// diagnostics byte-for-byte with zero allocations once `out` has capacity.
 pub fn write_iwl_tlv_scan_error_into(out: &mut String, err: IwlTlvScanError) {
     out.clear();
     match err {
@@ -181,6 +181,7 @@ pub fn write_iwl_tlv_scan_error_into(out: &mut String, err: IwlTlvScanError) {
             out.push_str("invalid Intel TLV firmware magic");
         }
         IwlTlvScanError::TruncatedTlv { tlv_type, tlv_len } => {
+            out.reserve(56);
             out.push_str("truncated TLV type=");
             push_u64_dec(out, u64::from(tlv_type));
             out.push_str(" len=");
@@ -196,6 +197,7 @@ pub fn write_iwl_tlv_scan_error_into(out: &mut String, err: IwlTlvScanError) {
 #[inline]
 pub fn write_iwl_source_name_into(out: &mut String, base: &str, compressed: bool) {
     out.clear();
+    out.reserve(base.len() + if compressed { 4 } else { 0 });
     out.push_str(base);
     if compressed {
         out.push_str(".zst");
@@ -206,6 +208,7 @@ pub fn write_iwl_source_name_into(out: &mut String, base: &str, compressed: bool
 /// intermediate `Cow<str>` buffer.
 pub fn write_lossy_utf8_into(out: &mut String, bytes: &[u8]) {
     out.clear();
+    out.reserve(bytes.len());
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -283,6 +286,7 @@ where
 #[inline]
 pub fn write_dedicated_windows_label_into(out: &mut String, sanitized_label: &str) {
     out.clear();
+    out.reserve(10 + sanitized_label.len());
     out.push_str("Dedicated ");
     out.push_str(sanitized_label);
 }
@@ -295,64 +299,101 @@ pub fn write_discovered_container_label_into(out: &mut String, image: &str) {
 }
 
 /// Probes each unique candidate managed Windows VM image referenced by `profiles` plus
-/// [`DEFAULT_WIN11_IMAGE_PATH`], recording readable paths into `out` without materializing a
-/// throwaway `RegistryCache`.
-pub fn probe_windows_vm_images<R>(
+/// [`DEFAULT_WIN11_IMAGE_PATH`], reusing `path_scratch` and existing `String` slots inside `out`
+/// for zero steady-state heap allocations across repeated scans.
+pub fn probe_windows_vm_images_with_scratch<R>(
     profiles: &[ContainerProfile],
     mut is_readable: R,
+    path_scratch: &mut String,
     out: &mut Vec<String>,
 ) where
     R: FnMut(&str) -> bool,
 {
-    out.clear();
-    let mut path_buf = String::with_capacity(64);
+    let mut written = 0usize;
     for prof in profiles {
         if is_windows_vm_profile(prof) {
-            normalize_windows_image_path_into(&prof.image, &mut path_buf);
-            if !out.iter().any(|known| known == &path_buf) && is_readable(&path_buf) {
-                out.push(String::from(path_buf.as_str()));
+            normalize_windows_image_path_into(&prof.image, path_scratch);
+            if !out[..written]
+                .iter()
+                .any(|known| known.as_str() == path_scratch.as_str())
+                && is_readable(path_scratch.as_str())
+            {
+                if let Some(slot) = out.get_mut(written) {
+                    slot.clear();
+                    slot.push_str(path_scratch.as_str());
+                } else {
+                    out.push(String::from(path_scratch.as_str()));
+                }
+                written += 1;
             }
         }
     }
-    if !out.iter().any(|known| known == DEFAULT_WIN11_IMAGE_PATH)
+    if !out[..written]
+        .iter()
+        .any(|known| known.as_str() == DEFAULT_WIN11_IMAGE_PATH)
         && is_readable(DEFAULT_WIN11_IMAGE_PATH)
     {
-        out.push(String::from(DEFAULT_WIN11_IMAGE_PATH));
+        if let Some(slot) = out.get_mut(written) {
+            slot.clear();
+            slot.push_str(DEFAULT_WIN11_IMAGE_PATH);
+        } else {
+            out.push(String::from(DEFAULT_WIN11_IMAGE_PATH));
+        }
+        written += 1;
     }
+    out.truncate(written);
+}
+
+/// Probes each unique candidate managed Windows VM image referenced by `profiles` plus
+/// [`DEFAULT_WIN11_IMAGE_PATH`], recording readable paths into `out` without materializing a
+/// throwaway `RegistryCache` or allocating scratch when no Windows VM profiles are present.
+pub fn probe_windows_vm_images<R>(
+    profiles: &[ContainerProfile],
+    is_readable: R,
+    out: &mut Vec<String>,
+) where
+    R: FnMut(&str) -> bool,
+{
+    let mut path_buf = String::new();
+    probe_windows_vm_images_with_scratch(profiles, is_readable, &mut path_buf, out);
 }
 
 // ============================================================================
 // Interactive Apps Pure Formatting Helpers (`interactive.rs`)
 // ============================================================================
 
-/// Writes `"app:open:{handle}"` directly into `out` with zero `format!` allocations.
+/// Writes `"app:open:{handle}"` directly into `out`.
 #[inline]
 pub fn write_app_open_tag_into(out: &mut String, handle: u64) {
     out.clear();
+    out.reserve(29);
     out.push_str("app:open:");
     push_u64_dec(out, handle);
 }
 
-/// Writes `"Rust / {name}"` directly into `out` with zero `format!` allocations.
+/// Writes `"Rust / {name}"` directly into `out`.
 #[inline]
 pub fn write_rust_app_window_id_into(out: &mut String, name: &str) {
     out.clear();
+    out.reserve(7 + name.len());
     out.push_str("Rust / ");
     out.push_str(name);
 }
 
-/// Writes `"Build {build}"` directly into `out` with zero `format!` allocations.
+/// Writes `"Build {build}"` directly into `out`.
 #[inline]
 pub fn write_rust_app_build_detail_into(out: &mut String, build: u64) {
     out.clear();
+    out.reserve(26);
     out.push_str("Build ");
     push_u64_dec(out, build);
 }
 
-/// Writes `"removed {name}"` directly into `out` with zero `format!` allocations.
+/// Writes `"removed {name}"` directly into `out`.
 #[inline]
 pub fn write_removed_app_msg_into(out: &mut String, name: &str) {
     out.clear();
+    out.reserve(8 + name.len());
     out.push_str("removed ");
     out.push_str(name);
 }
@@ -391,10 +432,8 @@ pub struct DesktopBridgeStatusView {
     pub last_buttons: u8,
 }
 
-/// Writes `/vr/desktop/status` JSON directly into `out` without reallocating once `out` has
-/// capacity (`>= 280` bytes).
-pub fn write_desktop_bridge_status_json_into(out: &mut String, v: &DesktopBridgeStatusView) {
-    out.clear();
+/// Appends `/vr/desktop/status` JSON directly onto `out` without clearing.
+pub fn append_desktop_bridge_status_json_into(out: &mut String, v: &DesktopBridgeStatusView) {
     out.reserve(280);
     out.push_str("{\"granted\":");
     out.push_str(if v.granted { "true" } else { "false" });
@@ -423,10 +462,18 @@ pub fn write_desktop_bridge_status_json_into(out: &mut String, v: &DesktopBridge
     out.push('}');
 }
 
+/// Writes `/vr/desktop/status` JSON directly into `out` without reallocating once `out` has
+/// capacity (`>= 280` bytes).
+pub fn write_desktop_bridge_status_json_into(out: &mut String, v: &DesktopBridgeStatusView) {
+    out.clear();
+    append_desktop_bridge_status_json_into(out, v);
+}
+
 /// Writes `"linux:{idx}"` directly into `out`.
 #[inline]
 pub fn write_linux_catalog_id_into(out: &mut String, idx: usize) {
     out.clear();
+    out.reserve(26);
     out.push_str("linux:");
     push_u64_dec(out, idx as u64);
 }

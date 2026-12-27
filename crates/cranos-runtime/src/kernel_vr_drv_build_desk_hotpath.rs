@@ -13,7 +13,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::driver_sdk::truncate_utf8_bytes;
 use crate::openai_sse::push_u64_dec;
 use crate::vr_host_hotpath::{write_json_f32, write_json_str};
 use crate::vr_livewin_gpucomp_hotpath::write_hex_lower_into;
@@ -516,6 +515,25 @@ fn into_opt_u64_field(v: JsonFieldValue<'_>) -> OptU64Field {
     }
 }
 
+fn err_quoted_suffix(key: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(2 + key.len() + suffix.len());
+    out.push('\'');
+    out.push_str(key);
+    out.push('\'');
+    out.push_str(suffix);
+    out
+}
+
+fn err_u32_range(key: &str, n: u64) -> String {
+    let mut out = String::with_capacity(42 + key.len());
+    out.push('\'');
+    out.push_str(key);
+    out.push_str("' out of u32 range (");
+    push_u64_dec(&mut out, n);
+    out.push(')');
+    out
+}
+
 fn req_str_from<'a>(
     field: OptStrField<'a>,
     scratch: &'a str,
@@ -523,7 +541,7 @@ fn req_str_from<'a>(
 ) -> Result<&'a str, String> {
     match field {
         OptStrField::Str(s) => Ok(s.resolve(scratch)),
-        _ => Err(alloc::format!("'{key}' string required")),
+        _ => Err(err_quoted_suffix(key, " string required")),
     }
 }
 
@@ -535,7 +553,7 @@ fn opt_str_from<'a>(
     match field {
         OptStrField::Absent | OptStrField::Null => Ok(None),
         OptStrField::Str(s) => Ok(Some(s.resolve(scratch))),
-        OptStrField::WrongType => Err(alloc::format!("'{key}' must be a string")),
+        OptStrField::WrongType => Err(err_quoted_suffix(key, " must be a string")),
     }
 }
 
@@ -544,7 +562,7 @@ fn opt_u64_absent_from(field: OptU64Field, key: &str) -> Result<Option<u64>, Str
         OptU64Field::Absent => Ok(None),
         OptU64Field::U64(n) => Ok(Some(n)),
         OptU64Field::Null | OptU64Field::WrongType => {
-            Err(alloc::format!("'{key}' must be an unsigned integer"))
+            Err(err_quoted_suffix(key, " must be an unsigned integer"))
         }
     }
 }
@@ -554,8 +572,8 @@ fn opt_u32_nullable_from(field: OptU64Field, key: &str) -> Result<Option<u32>, S
         OptU64Field::Absent | OptU64Field::Null => Ok(None),
         OptU64Field::U64(n) => u32::try_from(n)
             .map(Some)
-            .map_err(|_| alloc::format!("'{key}' out of u32 range ({n})")),
-        OptU64Field::WrongType => Err(alloc::format!("'{key}' must be an unsigned integer")),
+            .map_err(|_| err_u32_range(key, n)),
+        OptU64Field::WrongType => Err(err_quoted_suffix(key, " must be an unsigned integer")),
     }
 }
 
@@ -739,9 +757,7 @@ pub fn parse_driver_fault_request<'a>(
     )?;
     let device_id = match opt_u64_absent_from(device_id, "device_id")? {
         None => 1,
-        Some(n) => {
-            u32::try_from(n).map_err(|_| alloc::format!("'device_id' out of u32 range ({n})"))?
-        }
+        Some(n) => u32::try_from(n).map_err(|_| err_u32_range("device_id", n))?,
     };
     let fault_action = opt_str_from(fault_action, scratch, "fault_action")?;
     let action = opt_str_from(action, scratch, "action")?;
@@ -856,27 +872,28 @@ pub fn apply_vr_stream_config_json(
         ));
     }
     if unknown_key {
-        let mut best_unknown = String::new();
+        const PREFIX: &str = "Unknown stream setting: ";
+        let mut msg = String::with_capacity(PREFIX.len() + 32);
+        msg.push_str(PREFIX);
         let mut found_unknown = false;
-        let mut tmp_scratch = String::new();
         let _ = scan_json_object(
             payload,
-            &mut tmp_scratch,
+            scratch,
             "Expected JSON object body.",
             "Expected JSON object body.",
             |k, _, _| {
                 if !matches!(
                     k,
                     "scale_pct" | "fps" | "bitrate_mbps" | "codec" | "predict_poses"
-                ) && (!found_unknown || k < best_unknown.as_str())
+                ) && (!found_unknown || k < &msg[PREFIX.len()..])
                 {
-                    best_unknown.clear();
-                    best_unknown.push_str(k);
+                    msg.truncate(PREFIX.len());
+                    msg.push_str(k);
                     found_unknown = true;
                 }
             },
         );
-        return Err(alloc::format!("Unknown stream setting: {best_unknown}"));
+        return Err(msg);
     }
 
     let mut num_buf = [0u8; 20];
@@ -1434,7 +1451,33 @@ pub fn append_capped_compiler_log_into(dst: &mut String, raw: &[u8], max_bytes: 
 // 4. Ring-3 Driver Service & Host Receipt Formatters
 // ============================================================================
 
-/// Builds a bounded service stop receipt detail string without `format!`.
+/// Appends a bounded service stop receipt detail directly onto `out` without clearing.
+pub fn append_driver_service_stop_detail_into(
+    out: &mut String,
+    was_running: bool,
+    cancelled_queued: bool,
+    total_revoked: u64,
+    active_grants_after: usize,
+    leaked_bytes: usize,
+    final_state: &str,
+) {
+    out.reserve(112 + final_state.len());
+    out.push_str("stopped (was_running=");
+    out.push_str(if was_running { "true" } else { "false" });
+    out.push_str(" cancelled_queued=");
+    out.push_str(if cancelled_queued { "true" } else { "false" });
+    out.push_str(" revoked=");
+    push_u64_dec(out, total_revoked);
+    out.push_str(" active_grants=");
+    push_usize_dec(out, active_grants_after);
+    out.push_str(" leaked=");
+    push_usize_dec(out, leaked_bytes);
+    out.push_str(" state=");
+    out.push_str(final_state);
+    out.push(')');
+}
+
+/// Builds a bounded service stop receipt detail string in a single exact allocation.
 pub fn format_driver_service_stop_detail(
     was_running: bool,
     cancelled_queued: bool,
@@ -1444,23 +1487,40 @@ pub fn format_driver_service_stop_detail(
     final_state: &str,
 ) -> String {
     let mut out = String::with_capacity(112 + final_state.len());
-    out.push_str("stopped (was_running=");
-    out.push_str(if was_running { "true" } else { "false" });
-    out.push_str(" cancelled_queued=");
-    out.push_str(if cancelled_queued { "true" } else { "false" });
-    out.push_str(" revoked=");
-    push_u64_dec(&mut out, total_revoked);
-    out.push_str(" active_grants=");
-    push_usize_dec(&mut out, active_grants_after);
-    out.push_str(" leaked=");
-    push_usize_dec(&mut out, leaked_bytes);
-    out.push_str(" state=");
-    out.push_str(final_state);
-    out.push(')');
+    append_driver_service_stop_detail_into(
+        &mut out,
+        was_running,
+        cancelled_queued,
+        total_revoked,
+        active_grants_after,
+        leaked_bytes,
+        final_state,
+    );
     out
 }
 
-/// Builds a bounded service termination/fault receipt detail string without `format!`.
+/// Appends a bounded service termination/fault receipt detail directly onto `out` without clearing.
+pub fn append_driver_service_fault_detail_into(
+    out: &mut String,
+    reason: &str,
+    total_revoked: u64,
+    active_grants_after: usize,
+    leaked_bytes: usize,
+    state: &str,
+) {
+    out.reserve(80 + reason.len() + state.len());
+    out.push_str(reason);
+    out.push_str("; revoked=");
+    push_u64_dec(out, total_revoked);
+    out.push_str(" active_grants=");
+    push_usize_dec(out, active_grants_after);
+    out.push_str(" leaked=");
+    push_usize_dec(out, leaked_bytes);
+    out.push_str(" state=");
+    out.push_str(state);
+}
+
+/// Builds a bounded service termination/fault receipt detail string in a single exact allocation.
 pub fn format_driver_service_fault_detail(
     reason: &str,
     total_revoked: u64,
@@ -1469,16 +1529,37 @@ pub fn format_driver_service_fault_detail(
     state: &str,
 ) -> String {
     let mut out = String::with_capacity(80 + reason.len() + state.len());
-    out.push_str(reason);
-    out.push_str("; revoked=");
-    push_u64_dec(&mut out, total_revoked);
-    out.push_str(" active_grants=");
-    push_usize_dec(&mut out, active_grants_after);
-    out.push_str(" leaked=");
-    push_usize_dec(&mut out, leaked_bytes);
-    out.push_str(" state=");
-    out.push_str(state);
+    append_driver_service_fault_detail_into(
+        &mut out,
+        reason,
+        total_revoked,
+        active_grants_after,
+        leaked_bytes,
+        state,
+    );
     out
+}
+
+/// Appends a bounded fault-recovery pass summary directly onto `out` without clearing.
+pub fn append_fault_recovery_pass_detail_into(
+    out: &mut String,
+    completed: u32,
+    fault_rounds: u32,
+    crash_recoveries: u32,
+    sim_resets: u64,
+    total_revoked: u64,
+) {
+    out.reserve(96);
+    out.push_str("recovered ");
+    push_u64_dec(out, u64::from(completed));
+    out.push('/');
+    push_u64_dec(out, u64::from(fault_rounds));
+    out.push_str(" faults (");
+    push_u64_dec(out, u64::from(crash_recoveries));
+    out.push_str(" Ring-3 #UD crashes), resets=");
+    push_u64_dec(out, sim_resets);
+    out.push_str(", revoked=");
+    push_u64_dec(out, total_revoked);
 }
 
 /// Formats a bounded fault-recovery pass summary into a single pre-sized `String`.
@@ -1490,57 +1571,102 @@ pub fn format_fault_recovery_pass_detail(
     total_revoked: u64,
 ) -> String {
     let mut out = String::with_capacity(96);
-    out.push_str("recovered ");
-    push_u64_dec(&mut out, u64::from(completed));
-    out.push('/');
-    push_u64_dec(&mut out, u64::from(fault_rounds));
-    out.push_str(" faults (");
-    push_u64_dec(&mut out, u64::from(crash_recoveries));
-    out.push_str(" Ring-3 #UD crashes), resets=");
-    push_u64_dec(&mut out, sim_resets);
-    out.push_str(", revoked=");
-    push_u64_dec(&mut out, total_revoked);
+    append_fault_recovery_pass_detail_into(
+        &mut out,
+        completed,
+        fault_rounds,
+        crash_recoveries,
+        sim_resets,
+        total_revoked,
+    );
     out
 }
 
-/// Formats a truncated boot receipt detail without intermediate `format!` strings.
+/// Appends a hardware IOMMU quarantine boot receipt detail directly onto `out` without clearing.
+pub fn append_driver_iommu_quarantine_detail_into(
+    out: &mut String,
+    iommu_evt_count: u32,
+    total_revoked: u64,
+    leaked_bytes: usize,
+) {
+    out.reserve(88);
+    out.push_str("quarantined on hardware IOMMU fault (evts=");
+    push_u64_dec(out, u64::from(iommu_evt_count));
+    out.push_str(" revoked=");
+    push_u64_dec(out, total_revoked);
+    out.push_str(" leaked=");
+    push_usize_dec(out, leaked_bytes);
+    out.push(')');
+}
+
+/// Formats a truncated boot receipt detail without intermediate formatting strings.
 pub fn format_driver_iommu_quarantine_detail(
     iommu_evt_count: u32,
     total_revoked: u64,
     leaked_bytes: usize,
 ) -> String {
     let mut out = String::with_capacity(88);
-    out.push_str("quarantined on hardware IOMMU fault (evts=");
-    push_u64_dec(&mut out, u64::from(iommu_evt_count));
-    out.push_str(" revoked=");
-    push_u64_dec(&mut out, total_revoked);
-    out.push_str(" leaked=");
-    push_usize_dec(&mut out, leaked_bytes);
-    out.push(')');
+    append_driver_iommu_quarantine_detail_into(
+        &mut out,
+        iommu_evt_count,
+        total_revoked,
+        leaked_bytes,
+    );
     out
 }
 
-/// Formats an instance ID tag (`"<prefix> (instance=<id>)"`) without `format!`.
-pub fn format_service_instance_detail(prefix: &str, instance_id: u64) -> String {
-    let mut out = String::with_capacity(prefix.len() + 34);
+/// Appends an instance ID tag (`"<prefix> (instance=<id>)"`) directly onto `out` without clearing.
+pub fn append_service_instance_detail_into(out: &mut String, prefix: &str, instance_id: u64) {
+    out.reserve(prefix.len() + 34);
     out.push_str(prefix);
     out.push_str(" (instance=");
-    push_u64_dec(&mut out, instance_id);
+    push_u64_dec(out, instance_id);
     out.push(')');
+}
+
+/// Formats an instance ID tag (`"<prefix> (instance=<id>)"`) into a single pre-sized `String`.
+pub fn format_service_instance_detail(prefix: &str, instance_id: u64) -> String {
+    let mut out = String::with_capacity(prefix.len() + 34);
+    append_service_instance_detail_into(&mut out, prefix, instance_id);
     out
 }
 
-/// Sanitizes error strings for kernel logging and truncates to `max_bytes` UTF-8 safely without `format!`.
-pub fn format_sanitized_log_line(raw: &str, max_bytes: usize) -> String {
-    let trimmed = truncate_utf8_bytes(raw, max_bytes);
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        out.push(if ch.is_ascii_graphic() || ch == ' ' {
-            ch
+/// Appends a sanitized, UTF-8-safely truncated kernel log line onto `out` without clearing
+/// or allocating intermediate truncated `String` buffers.
+pub fn append_sanitized_log_line_into(out: &mut String, raw: &str, max_bytes: usize) {
+    let trimmed = &raw[..raw.floor_char_boundary(max_bytes)];
+    out.reserve(trimmed.len());
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7E).contains(&b) {
+            i += 1;
+            continue;
+        }
+        if start < i {
+            out.push_str(&trimmed[start..i]);
+        }
+        out.push(' ');
+        if b < 0x80 {
+            i += 1;
         } else {
-            ' '
-        });
+            i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        start = i;
     }
+    if start < bytes.len() {
+        out.push_str(&trimmed[start..]);
+    }
+}
+
+/// Sanitizes error strings for kernel logging and truncates to `max_bytes` UTF-8 safely in a
+/// single exact allocation.
+pub fn format_sanitized_log_line(raw: &str, max_bytes: usize) -> String {
+    let trimmed = &raw[..raw.floor_char_boundary(max_bytes)];
+    let mut out = String::with_capacity(trimmed.len());
+    append_sanitized_log_line_into(&mut out, trimmed, trimmed.len());
     out
 }
 
@@ -1571,12 +1697,18 @@ pub fn write_vr_window_title_into(
     }
 }
 
+/// Appends a signed floor-offset notice (`"Standing floor offset: +40 mm"`) onto `out` without clearing.
+pub fn append_vr_floor_offset_notice_into(out: &mut String, mm: i16) {
+    out.reserve(36);
+    out.push_str("Standing floor offset: ");
+    out.push(if mm < 0 { '-' } else { '+' });
+    push_u64_dec(out, i64::from(mm).unsigned_abs());
+    out.push_str(" mm");
+}
+
 /// Formats a signed offset with explicit `+` or `-` prefix (`+40 mm` / `-120 mm`).
 pub fn format_vr_floor_offset_notice(mm: i16) -> String {
     let mut out = String::with_capacity(36);
-    out.push_str("Standing floor offset: ");
-    out.push(if mm < 0 { '-' } else { '+' });
-    push_u64_dec(&mut out, i64::from(mm).unsigned_abs());
-    out.push_str(" mm");
+    append_vr_floor_offset_notice_into(&mut out, mm);
     out
 }

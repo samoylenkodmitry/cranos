@@ -660,29 +660,39 @@ fn push_hex_u64_0x16(out: &mut String, mut v: u64) {
     }
 }
 
-/// Writes `"{label}:{semantic_entry_key}"` into `out` with a single allocation ceiling, bypassing
-/// intermediate key `String` allocations on the default empty-constants path.
+/// Writes `"{label}:{semantic_entry_key}"` into `out` with zero temporary `String` allocations
+/// even when specialization `constants` are non-empty.
 #[inline]
 pub fn write_stage_tag_into(out: &mut String, label: &str, entry: &str, constants: &[(&str, f64)]) {
-    out.clear();
     if constants.is_empty() || entry == "fullscreen_vs" {
+        out.clear();
         out.reserve(label.len() + entry.len() + 1);
         out.push_str(label);
         out.push(':');
         out.push_str(entry);
         return;
     }
-    out.push_str(label);
-    out.push(':');
-    let mut key = String::with_capacity(entry.len() + constants.len().min(8) * 16);
-    semantic_entry_key_into(entry, constants, &mut key);
-    out.push_str(&key);
+    semantic_entry_key_into(entry, constants, out);
+    let prefix_len = label.len() + 1;
+    out.reserve(prefix_len);
+    let mut stack = [0u8; 128];
+    if prefix_len <= stack.len() {
+        stack[..label.len()].copy_from_slice(label.as_bytes());
+        stack[label.len()] = b':';
+        if let Ok(prefix) = core::str::from_utf8(&stack[..prefix_len]) {
+            out.insert_str(0, prefix);
+            return;
+        }
+    }
+    out.insert(0, ':');
+    out.insert_str(0, label);
 }
 
-/// Formats `"3D SLM alloc ({max_slm} B/lane): {err}"` into `out` without `format!`.
+/// Formats `"3D SLM alloc ({max_slm} B/lane): {err}"` into `out`.
 #[inline]
 pub fn write_slm_alloc_err_into(out: &mut String, max_slm: u32, err: &str) {
     out.clear();
+    out.reserve(36 + err.len());
     out.push_str("3D SLM alloc (");
     write_u64_dec_into(out, u64::from(max_slm));
     out.push_str(" B/lane): ");
@@ -726,9 +736,9 @@ pub struct WgslHttpResponseView<'a> {
     pub crnv_bytes: usize,
 }
 
-/// Writes the `POST /gpu/compile_wgsl` HTTP 200 JSON line into `out` with bit-exact parity.
-pub fn write_wgsl_http_response_into(out: &mut String, v: &WgslHttpResponseView<'_>) {
-    out.clear();
+/// Appends the `POST /gpu/compile_wgsl` HTTP 200 JSON line onto `out` without clearing.
+pub fn append_wgsl_http_response_into(out: &mut String, v: &WgslHttpResponseView<'_>) {
+    out.reserve(280 + v.stage_arg.len() + v.entry.len() + v.policy_str.len());
     out.push_str("{\"ok\":true,\"pack_id\":");
     write_u64_dec_into(out, v.pack_id);
     out.push_str(",\"surface_id\":");
@@ -752,6 +762,12 @@ pub fn write_wgsl_http_response_into(out: &mut String, v: &WgslHttpResponseView<
     out.push_str(",\"crnv_bytes\":");
     write_u64_dec_into(out, v.crnv_bytes as u64);
     out.push_str("}\n");
+}
+
+/// Writes the `POST /gpu/compile_wgsl` HTTP 200 JSON line into `out` with bit-exact parity.
+pub fn write_wgsl_http_response_into(out: &mut String, v: &WgslHttpResponseView<'_>) {
+    out.clear();
+    append_wgsl_http_response_into(out, v);
 }
 
 #[inline]
@@ -784,9 +800,9 @@ pub struct WgpuProbeJsonView {
     pub draws: u64,
 }
 
-/// Formats `wgpu_custom::run_3d_probe` JSON line into `out` without `format!`.
-pub fn write_wgpu_probe_json_into(out: &mut String, v: &WgpuProbeJsonView) {
-    out.clear();
+/// Appends `wgpu_custom::run_3d_probe` JSON line onto `out` without clearing.
+pub fn append_wgpu_probe_json_into(out: &mut String, v: &WgpuProbeJsonView) {
+    out.reserve(160);
     out.push_str("{\"ok\":");
     push_bool(out, v.ok);
     out.push_str(",\"hw_0xc597\":");
@@ -802,6 +818,12 @@ pub fn write_wgpu_probe_json_into(out: &mut String, v: &WgpuProbeJsonView) {
     out.push_str(",\"draws\":");
     write_u64_dec_into(out, v.draws);
     out.push_str("}\n");
+}
+
+/// Formats `wgpu_custom::run_3d_probe` JSON line into `out`.
+pub fn write_wgpu_probe_json_into(out: &mut String, v: &WgpuProbeJsonView) {
+    out.clear();
+    append_wgpu_probe_json_into(out, v);
 }
 
 /// Snapshot for `wgpu_custom::run_ext_3d_probe` JSON output.
@@ -821,9 +843,9 @@ pub struct WgpuExtProbeJsonView<'a> {
     pub err: &'a str,
 }
 
-/// Formats `wgpu_custom::run_ext_3d_probe` JSON line into `out` without `format!`.
-pub fn write_wgpu_ext_probe_json_into(out: &mut String, v: &WgpuExtProbeJsonView<'_>) {
-    out.clear();
+/// Appends `wgpu_custom::run_ext_3d_probe` JSON line onto `out` without clearing.
+pub fn append_wgpu_ext_probe_json_into(out: &mut String, v: &WgpuExtProbeJsonView<'_>) {
+    out.reserve(280 + v.nd_err.len() + v.err.len());
     out.push_str("{\"ok\":");
     push_bool(out, v.ok);
     out.push_str(",\"hw_0xc597\":");
@@ -851,21 +873,41 @@ pub fn write_wgpu_ext_probe_json_into(out: &mut String, v: &WgpuExtProbeJsonView
     out.push_str("\"}\n");
 }
 
-/// Formats a prefixed `Debug` error string directly into `String` without `format!` overhead.
+/// Formats `wgpu_custom::run_ext_3d_probe` JSON line into `out`.
+pub fn write_wgpu_ext_probe_json_into(out: &mut String, v: &WgpuExtProbeJsonView<'_>) {
+    out.clear();
+    append_wgpu_ext_probe_json_into(out, v);
+}
+
+/// Appends a prefixed `Debug` error directly onto `out` without clearing.
+#[inline]
+pub fn append_debug_err_into<E: fmt::Debug>(out: &mut String, prefix: &str, err: &E) {
+    out.reserve(prefix.len() + 24);
+    out.push_str(prefix);
+    let _ = out.write_fmt(format_args!("{err:?}"));
+}
+
+/// Formats a prefixed `Debug` error string directly into `String`.
 #[inline]
 pub fn format_debug_err<E: fmt::Debug>(prefix: &str, err: &E) -> String {
     let mut out = String::with_capacity(prefix.len() + 24);
-    out.push_str(prefix);
-    let _ = write!(out, "{err:?}");
+    append_debug_err_into(&mut out, prefix, err);
     out
 }
 
-/// Formats a prefixed `Display` error string directly into `String` without `format!` overhead.
+/// Appends a prefixed `Display` error directly onto `out` without clearing.
+#[inline]
+pub fn append_display_err_into<E: fmt::Display>(out: &mut String, prefix: &str, err: &E) {
+    out.reserve(prefix.len() + 32);
+    out.push_str(prefix);
+    let _ = out.write_fmt(format_args!("{err}"));
+}
+
+/// Formats a prefixed `Display` error string directly into `String`.
 #[inline]
 pub fn format_display_err<E: fmt::Display>(prefix: &str, err: &E) -> String {
     let mut out = String::with_capacity(prefix.len() + 32);
-    out.push_str(prefix);
-    let _ = write!(out, "{err}");
+    append_display_err_into(&mut out, prefix, err);
     out
 }
 

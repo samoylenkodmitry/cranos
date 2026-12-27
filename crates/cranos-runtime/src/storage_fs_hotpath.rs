@@ -8,11 +8,78 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::fs_hotpath::Fat32LfnAccum;
+use crate::openai_sse::{push_i32_dec, push_u64_dec};
 
 const INLINE_PATH_DEPTH: usize = 32;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_usize_dec(out: &mut String, v: usize) {
+    push_u64_dec(out, v as u64);
+}
+
+#[inline]
+fn push_u128_dec(out: &mut String, mut v: u128) {
+    if v <= u128::from(u64::MAX) {
+        push_u64_dec(out, v as u64);
+        return;
+    }
+    let mut buf = [0u8; 39];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u8_2(out: &mut String, v: u8) {
+    let buf = [HEX_LOWER[(v >> 4) as usize], HEX_LOWER[(v & 0x0F) as usize]];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u8_04_prefixed(out: &mut String, v: u8) {
+    let buf = [
+        b'0',
+        b'x',
+        HEX_LOWER[(v >> 4) as usize],
+        HEX_LOWER[(v & 0x0F) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u64_prefixed(out: &mut String, mut v: u64) {
+    out.push_str("0x");
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = HEX_LOWER[(v & 0x0F) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
 
 #[inline]
 fn le16(b: &[u8], off: usize) -> u16 {
@@ -173,7 +240,10 @@ pub fn is_preferred_fat32_data_label(label: &str) -> bool {
 
 /// Formats a canonical FAT32 mount path (such as `/esp0/EFI/cranos/LINUX.CFG`) into `out`.
 pub fn write_fat32_full_path_into(kind: &str, index: usize, rel: &str, out: &mut String) {
-    let _ = write!(out, "/{kind}{index}");
+    out.reserve(kind.len() + rel.len() + 24);
+    out.push('/');
+    out.push_str(kind);
+    push_usize_dec(out, index);
     for part in rel.trim().split('/').filter(|part| !part.is_empty()) {
         out.push('/');
         out.push_str(part);
@@ -222,7 +292,7 @@ pub fn fat32_decode_lfn_sequence_into(entries: &[[u8; 32]], out: &mut String) {
     }
 }
 
-/// Streams `fat32::summary_line()` directly into `out` without intermediate `format!` strings.
+/// Streams `fat32::summary_line()` directly into `out` without intermediate formatting strings.
 pub fn write_fat32_summary_line_into(
     esps: &[(usize, usize)],
     data: &[(usize, usize)],
@@ -232,31 +302,57 @@ pub fn write_fat32_summary_line_into(
         out.push_str("no FAT32 volume mounted");
         return;
     }
-    let _ = write!(out, "{} FAT32 ESP(s)", esps.len());
+    out.reserve(32 + (esps.len() + data.len()).saturating_mul(20));
+    push_usize_dec(out, esps.len());
+    out.push_str(" FAT32 ESP(s)");
     for (i, &(disk_idx, part_num)) in esps.iter().enumerate() {
-        let _ = write!(out, " esp{i}(nvme{disk_idx}p{part_num})");
+        out.push_str(" esp");
+        push_usize_dec(out, i);
+        out.push_str("(nvme");
+        push_usize_dec(out, disk_idx);
+        out.push('p');
+        push_usize_dec(out, part_num);
+        out.push(')');
     }
     if !data.is_empty() {
-        let _ = write!(out, " | {} data:", data.len());
+        out.push_str(" | ");
+        push_usize_dec(out, data.len());
+        out.push_str(" data:");
         for (i, &(disk_idx, part_num)) in data.iter().enumerate() {
-            let _ = write!(out, " data{i}(nvme{disk_idx}p{part_num})");
+            out.push_str(" data");
+            push_usize_dec(out, i);
+            out.push_str("(nvme");
+            push_usize_dec(out, disk_idx);
+            out.push('p');
+            push_usize_dec(out, part_num);
+            out.push(')');
         }
     }
 }
 
-/// Streams `ntfs::summary_line()` directly into `out` without intermediate `format!` strings.
+/// Streams `ntfs::summary_line()` directly into `out` without intermediate formatting strings.
 pub fn write_ntfs_summary_line_into(vols: &[(usize, usize, &str)], out: &mut String) {
     if vols.is_empty() {
         out.push_str("no NTFS volumes");
         return;
     }
-    let _ = write!(out, "{} NTFS vol(s):", vols.len());
+    out.reserve(24 + vols.len().saturating_mul(28));
+    push_usize_dec(out, vols.len());
+    out.push_str(" NTFS vol(s):");
     for (i, &(disk_idx, part_num, label)) in vols.iter().enumerate() {
+        out.push_str(" ntfs");
+        push_usize_dec(out, i);
         if label.is_empty() {
-            let _ = write!(out, " ntfs{i}(nvme{disk_idx}p{part_num})");
+            out.push_str("(nvme");
         } else {
-            let _ = write!(out, " ntfs{i}('{label}',nvme{disk_idx}p{part_num})");
+            out.push_str("('");
+            out.push_str(label);
+            out.push_str("',nvme");
         }
+        push_usize_dec(out, disk_idx);
+        out.push('p');
+        push_usize_dec(out, part_num);
+        out.push(')');
     }
 }
 
@@ -442,7 +538,7 @@ pub struct TextPreviewWindow {
     pub max_bytes: usize,
 }
 
-/// Streams numbered UTF-8 text lines directly into `out` without per-line `format!` allocations,
+/// Streams numbered UTF-8 text lines directly into `out` without per-line allocations,
 /// enforcing the exact `window.max_bytes` truncation budget.
 pub fn write_numbered_text_lines_into(
     text: &str,
@@ -461,7 +557,10 @@ pub fn write_numbered_text_lines_into(
             out.push_str(trunc_marker);
             break;
         }
-        let _ = writeln!(out, "{line_no}: {line}");
+        push_usize_dec(out, line_no);
+        out.push_str(": ");
+        out.push_str(line);
+        out.push('\n');
     }
     if out.len() == start_len
         && let Some(fallback) = empty_fallback
@@ -471,7 +570,7 @@ pub fn write_numbered_text_lines_into(
 }
 
 /// Streams the NTFS numbered text file preview (including lossy UTF-8 decoding) directly into `out`
-/// using a reusable `lossy_scratch` buffer, avoiding per-line `format!` allocations.
+/// using a reusable `lossy_scratch` buffer, avoiding per-line allocations.
 pub fn write_ntfs_text_preview_into(
     path: &str,
     total: u64,
@@ -480,7 +579,11 @@ pub fn write_ntfs_text_preview_into(
     lossy_scratch: &mut String,
     out: &mut String,
 ) {
-    let _ = writeln!(out, "NTFS file {path} ({total} B):");
+    out.push_str("NTFS file ");
+    out.push_str(path);
+    out.push_str(" (");
+    push_u64_dec(out, total);
+    out.push_str(" B):\n");
     let bounded = TextPreviewWindow {
         max_bytes: window.max_bytes.max(512),
         ..window
@@ -714,43 +817,66 @@ pub fn write_nvme_smart_and_gpt_into(
         out.push_str("no NVMe controllers present");
         return;
     }
-    let _ = writeln!(
-        out,
-        "NVMe SMART & Storage Audit ({} ctrl / {} ns):",
-        entries.len(),
-        disk_count,
-    );
+    out.reserve(64 + entries.len().saturating_mul(256) + gpt.len());
+    out.push_str("NVMe SMART & Storage Audit (");
+    push_usize_dec(out, entries.len());
+    out.push_str(" ctrl / ");
+    push_usize_dec(out, disk_count);
+    out.push_str(" ns):\n");
     for c in entries {
         if let Some((state, _)) = c.unavailable_state {
-            let _ = writeln!(
-                out,
-                "  [nvme{}] '{}' sn='{}' state={state}",
-                c.index, c.model, c.serial,
-            );
+            out.push_str("  [nvme");
+            push_usize_dec(out, c.index);
+            out.push_str("] '");
+            out.push_str(c.model);
+            out.push_str("' sn='");
+            out.push_str(c.serial);
+            out.push_str("' state=");
+            out.push_str(state);
+            out.push('\n');
             continue;
         }
-        let _ = writeln!(
-            out,
-            "  [nvme{}] {:02x}:{:02x}.{} '{}' fw='{}' sn='{}'",
-            c.index, c.pci_loc.0, c.pci_loc.1, c.pci_loc.2, c.model, c.firmware, c.serial,
-        );
+        out.push_str("  [nvme");
+        push_usize_dec(out, c.index);
+        out.push_str("] ");
+        push_hex_u8_2(out, c.pci_loc.0);
+        out.push(':');
+        push_hex_u8_2(out, c.pci_loc.1);
+        out.push('.');
+        push_u64_dec(out, u64::from(c.pci_loc.2));
+        out.push_str(" '");
+        out.push_str(c.model);
+        out.push_str("' fw='");
+        out.push_str(c.firmware);
+        out.push_str("' sn='");
+        out.push_str(c.serial);
+        out.push_str("'\n");
         if let Some(s) = c.smart.and_then(|b| NvmeSmartDecoded::parse(b)) {
-            let _ = writeln!(
-                out,
-                "    SMART: crit={:#x} temp={}C spare={}% (thr {}%) wear={}% | read={}GiB written={}GiB | hrs={} cyc={} unsafe={} media_err={} err_log={}",
-                s.crit,
-                s.temp_c,
-                s.spare,
-                s.spare_th,
-                s.used_pct,
-                s.read_gib,
-                s.write_gib,
-                s.power_hrs,
-                s.power_cycles,
-                s.unsafe_sd,
-                s.media_err,
-                s.err_logs,
-            );
+            out.push_str("    SMART: crit=");
+            push_hex_u64_prefixed(out, u64::from(s.crit));
+            out.push_str(" temp=");
+            push_i32_dec(out, s.temp_c);
+            out.push_str("C spare=");
+            push_u64_dec(out, u64::from(s.spare));
+            out.push_str("% (thr ");
+            push_u64_dec(out, u64::from(s.spare_th));
+            out.push_str("%) wear=");
+            push_u64_dec(out, u64::from(s.used_pct));
+            out.push_str("% | read=");
+            push_u128_dec(out, s.read_gib);
+            out.push_str("GiB written=");
+            push_u128_dec(out, s.write_gib);
+            out.push_str("GiB | hrs=");
+            push_u64_dec(out, s.power_hrs);
+            out.push_str(" cyc=");
+            push_u64_dec(out, s.power_cycles);
+            out.push_str(" unsafe=");
+            push_u64_dec(out, s.unsafe_sd);
+            out.push_str(" media_err=");
+            push_u64_dec(out, s.media_err);
+            out.push_str(" err_log=");
+            push_u64_dec(out, s.err_logs);
+            out.push('\n');
         } else {
             out.push_str("    SMART: unavailable\n");
         }
@@ -760,49 +886,75 @@ pub fn write_nvme_smart_and_gpt_into(
 
 /// Streams one prioritized SMART triage alert line directly into `out`.
 pub fn write_nvme_smart_alert_into(c: &NvmeControllerHealthRef<'_>, out: &mut String) {
+    out.reserve(128 + c.model.len());
     if let Some((state, ready)) = c.unavailable_state {
-        let level = if ready { "WARN" } else { "CRITICAL" };
-        let _ = write!(
-            out,
-            "[{level}] nvme{} '{}': state={state}, no SMART log",
-            c.index, c.model,
-        );
+        out.push_str(if ready {
+            "[WARN] nvme"
+        } else {
+            "[CRITICAL] nvme"
+        });
+        push_usize_dec(out, c.index);
+        out.push_str(" '");
+        out.push_str(c.model);
+        out.push_str("': state=");
+        out.push_str(state);
+        out.push_str(", no SMART log");
         return;
     }
     let Some(s) = c.smart.and_then(|b| NvmeSmartDecoded::parse(b)) else {
-        let _ = write!(
-            out,
-            "[WARN] nvme{} '{}': SMART log unavailable",
-            c.index, c.model
-        );
+        out.push_str("[WARN] nvme");
+        push_usize_dec(out, c.index);
+        out.push_str(" '");
+        out.push_str(c.model);
+        out.push_str("': SMART log unavailable");
         return;
     };
     if s.crit != 0 || s.media_err > 0 || (s.spare_th > 0 && s.spare <= s.spare_th) {
-        let _ = write!(
-            out,
-            "[CRITICAL] nvme{} '{}': crit={:#x} media_err={} err_log={} spare={}% (thr {}%) wear={}% temp={}C",
-            c.index,
-            c.model,
-            s.crit,
-            s.media_err,
-            s.err_logs,
-            s.spare,
-            s.spare_th,
-            s.used_pct,
-            s.temp_c,
-        );
+        out.push_str("[CRITICAL] nvme");
+        push_usize_dec(out, c.index);
+        out.push_str(" '");
+        out.push_str(c.model);
+        out.push_str("': crit=");
+        push_hex_u64_prefixed(out, u64::from(s.crit));
+        out.push_str(" media_err=");
+        push_u64_dec(out, s.media_err);
+        out.push_str(" err_log=");
+        push_u64_dec(out, s.err_logs);
+        out.push_str(" spare=");
+        push_u64_dec(out, u64::from(s.spare));
+        out.push_str("% (thr ");
+        push_u64_dec(out, u64::from(s.spare_th));
+        out.push_str("%) wear=");
+        push_u64_dec(out, u64::from(s.used_pct));
+        out.push_str("% temp=");
+        push_i32_dec(out, s.temp_c);
+        out.push('C');
     } else if s.err_logs > 0 || s.temp_c >= 70 || s.used_pct >= 80 {
-        let _ = write!(
-            out,
-            "[WARN] nvme{} '{}': err_log={} wear={}% temp={}C spare={}%",
-            c.index, c.model, s.err_logs, s.used_pct, s.temp_c, s.spare,
-        );
+        out.push_str("[WARN] nvme");
+        push_usize_dec(out, c.index);
+        out.push_str(" '");
+        out.push_str(c.model);
+        out.push_str("': err_log=");
+        push_u64_dec(out, s.err_logs);
+        out.push_str(" wear=");
+        push_u64_dec(out, u64::from(s.used_pct));
+        out.push_str("% temp=");
+        push_i32_dec(out, s.temp_c);
+        out.push_str("C spare=");
+        push_u64_dec(out, u64::from(s.spare));
+        out.push('%');
     } else {
-        let _ = write!(
-            out,
-            "[OK] nvme{} '{}': healthy (temp={}C spare={}% wear={}% media_err=0)",
-            c.index, c.model, s.temp_c, s.spare, s.used_pct,
-        );
+        out.push_str("[OK] nvme");
+        push_usize_dec(out, c.index);
+        out.push_str(" '");
+        out.push_str(c.model);
+        out.push_str("': healthy (temp=");
+        push_i32_dec(out, s.temp_c);
+        out.push_str("C spare=");
+        push_u64_dec(out, u64::from(s.spare));
+        out.push_str("% wear=");
+        push_u64_dec(out, u64::from(s.used_pct));
+        out.push_str("% media_err=0)");
     }
 }
 
@@ -819,15 +971,32 @@ pub fn write_nvme_error_log_entries_into(raw: &[u8], out: &mut String) {
         let sqid = le16(e, 8);
         let cmdid = le16(e, 10);
         let status = le16(e, 12) >> 1;
-        let sc = status & 0xFF;
+        let sc = (status & 0xFF) as u8;
         let sct = (status >> 8) & 0x7;
         let param_loc = le16(e, 14);
         let lba = le_u128_lo(&e[16..24]);
         let nsid = le32(e, 24);
-        let _ = writeln!(
-            out,
-            "    #{idx} cnt={err_cnt} ns={nsid} lba={lba:#x} ({lba}) sct={sct} sc={sc:#04x} sq={sqid} cid={cmdid} loc={param_loc:#x}",
-        );
+        out.push_str("    #");
+        push_usize_dec(out, idx);
+        out.push_str(" cnt=");
+        push_u64_dec(out, err_cnt);
+        out.push_str(" ns=");
+        push_u64_dec(out, u64::from(nsid));
+        out.push_str(" lba=");
+        push_hex_u64_prefixed(out, lba);
+        out.push_str(" (");
+        push_u64_dec(out, lba);
+        out.push_str(") sct=");
+        push_u64_dec(out, u64::from(sct));
+        out.push_str(" sc=");
+        push_hex_u8_04_prefixed(out, sc);
+        out.push_str(" sq=");
+        push_u64_dec(out, u64::from(sqid));
+        out.push_str(" cid=");
+        push_u64_dec(out, u64::from(cmdid));
+        out.push_str(" loc=");
+        push_hex_u64_prefixed(out, u64::from(param_loc));
+        out.push('\n');
         shown += 1;
     }
     if shown == 0 {
@@ -841,12 +1010,17 @@ pub fn write_nvme_error_log_into(entries: &[NvmeControllerHealthRef<'_>], out: &
         out.push_str("no NVMe controllers present");
         return;
     }
+    out.reserve(64 + entries.len().saturating_mul(128));
     out.push_str("NVMe Error Information Log (Admin Log Page 0x01):\n");
     for c in entries {
         if c.unavailable_state.is_some() {
             continue;
         }
-        let _ = writeln!(out, "  [nvme{}] '{}':", c.index, c.model);
+        out.push_str("  [nvme");
+        push_usize_dec(out, c.index);
+        out.push_str("] '");
+        out.push_str(c.model);
+        out.push_str("':\n");
         let Some(raw) = c.error_log else {
             out.push_str("    error log page 0x01 unavailable\n");
             continue;
@@ -861,6 +1035,7 @@ pub fn write_nvme_self_test_log_body_into(raw: &[u8], out: &mut String) {
         out.push_str("    self-test log page 0x06 unsupported or unavailable\n");
         return;
     }
+    out.reserve(160);
     let cur_op = raw[0] & 0x0F;
     let cur_pct = raw[1] & 0x7F;
     let op_s = match cur_op {
@@ -869,7 +1044,11 @@ pub fn write_nvme_self_test_log_body_into(raw: &[u8], out: &mut String) {
         2 => "extended-running",
         _ => "other",
     };
-    let _ = writeln!(out, "    current: {op_s} ({cur_pct}%)");
+    out.push_str("    current: ");
+    out.push_str(op_s);
+    out.push_str(" (");
+    push_u64_dec(out, u64::from(cur_pct));
+    out.push_str("%)\n");
     let max_recs = ((raw.len() - 4) / 28).min(8);
     let mut recs = 0usize;
     for r in 0..max_recs {
@@ -900,12 +1079,20 @@ pub fn write_nvme_self_test_log_body_into(raw: &[u8], out: &mut String) {
             2 => "extended",
             _ => "vendor",
         };
-        let _ = write!(
-            out,
-            "    rec#{r}: type={type_s} result={res_s} seg={seg} poh={poh}h",
-        );
+        out.push_str("    rec#");
+        push_usize_dec(out, r);
+        out.push_str(": type=");
+        out.push_str(type_s);
+        out.push_str(" result=");
+        out.push_str(res_s);
+        out.push_str(" seg=");
+        push_u64_dec(out, u64::from(seg));
+        out.push_str(" poh=");
+        push_u64_dec(out, poh);
+        out.push('h');
         if (valid & 0x02) != 0 {
-            let _ = write!(out, " fail_lba={flba:#x}");
+            out.push_str(" fail_lba=");
+            push_hex_u64_prefixed(out, flba);
         }
         out.push('\n');
         recs += 1;
@@ -922,32 +1109,41 @@ pub fn write_nvme_self_test_log_body_into(raw: &[u8], out: &mut String) {
 /// Streams `"Found <n> program(s)"` directly into `out` without an intermediate `counted` `String`.
 pub fn write_found_programs_toast_into(programs: usize, out: &mut String) {
     let unit = if programs == 1 { "program" } else { "programs" };
-    let _ = write!(out, "Found {programs} {unit}");
+    out.reserve(32);
+    out.push_str("Found ");
+    push_usize_dec(out, programs);
+    out.push(' ');
+    out.push_str(unit);
 }
 
-fn append_size_human_inline(bytes: u64, out: &mut String) {
+/// Appends a human-readable disk size (`"<n> MB"`, `"<n> GB"`, or `"<n>.<d> GB"`) directly into
+/// `out` without clearing `out` or invoking `core::fmt`.
+pub fn write_size_human_into(bytes: u64, out: &mut String) {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if bytes >= GIB {
         let tenths = bytes.saturating_mul(10).div_ceil(GIB);
         let whole = tenths / 10;
         let frac = tenths % 10;
-        if frac == 0 {
-            let _ = write!(out, "{whole} GB");
-        } else {
-            let _ = write!(out, "{whole}.{frac} GB");
+        push_u64_dec(out, whole);
+        if frac != 0 {
+            out.push('.');
+            push_u64_dec(out, frac);
         }
+        out.push_str(" GB");
     } else {
         let mib = bytes.div_ceil(MIB).max(1);
-        let _ = write!(out, "{mib} MB");
+        push_u64_dec(out, mib);
+        out.push_str(" MB");
     }
 }
 
 /// Streams `"{disk} has <human_size> left. Programs cannot save on a full disk."` into `out`.
 pub fn write_disk_low_space_message_into(disk: &str, free_bytes: u64, out: &mut String) {
+    out.reserve(disk.len() + 64);
     out.push_str(disk);
     out.push_str(" has ");
-    append_size_human_inline(free_bytes, out);
+    write_size_human_into(free_bytes, out);
     out.push_str(" left. Programs cannot save on a full disk.");
 }
 

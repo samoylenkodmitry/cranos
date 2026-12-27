@@ -151,21 +151,35 @@ pub fn inject_receipt_id_in_place(resp: &mut String, receipt_id: u64) {
     }
 }
 
-/// Formats `"{prefix}{err}"` using `Display` into a pre-sized `String` without `alloc::format!`.
+/// Appends `"{prefix}{err}"` using `Display` directly onto `out` without clearing.
+#[inline]
+pub fn append_prefixed_display_into<E: Display>(out: &mut String, prefix: &str, err: E) {
+    out.reserve(prefix.len() + 32);
+    out.push_str(prefix);
+    let _ = out.write_fmt(format_args!("{err}"));
+}
+
+/// Formats `"{prefix}{err}"` using `Display` into a pre-sized `String`.
 #[inline]
 pub fn format_prefixed_display<E: Display>(prefix: &str, err: E) -> String {
     let mut out = String::with_capacity(prefix.len() + 32);
-    out.push_str(prefix);
-    let _ = out.write_fmt(format_args!("{err}"));
+    append_prefixed_display_into(&mut out, prefix, err);
     out
 }
 
-/// Formats `"{prefix}{err:?}"` using `Debug` into a pre-sized `String` without `alloc::format!`.
+/// Appends `"{prefix}{err:?}"` using `Debug` directly onto `out` without clearing.
+#[inline]
+pub fn append_prefixed_debug_into<E: Debug>(out: &mut String, prefix: &str, err: &E) {
+    out.reserve(prefix.len() + 28);
+    out.push_str(prefix);
+    let _ = out.write_fmt(format_args!("{err:?}"));
+}
+
+/// Formats `"{prefix}{err:?}"` using `Debug` into a pre-sized `String`.
 #[inline]
 pub fn format_prefixed_debug<E: Debug>(prefix: &str, err: &E) -> String {
     let mut out = String::with_capacity(prefix.len() + 28);
-    out.push_str(prefix);
-    let _ = out.write_fmt(format_args!("{err:?}"));
+    append_prefixed_debug_into(&mut out, prefix, err);
     out
 }
 
@@ -786,15 +800,17 @@ pub fn is_async_kernel_op_json(body: &str) -> bool {
     }
 }
 
-/// Parses and validates `POST /dev/policy` JSON into [`AutonomyPolicyPatch`] without constructing
-/// a `serde_json::Value` DOM.
-pub fn parse_autonomy_policy_patch_json(body: &str) -> Result<AutonomyPolicyPatch, (u16, String)> {
-    let mut scratch = String::new();
+/// Parses and validates `POST /dev/policy` JSON into [`AutonomyPolicyPatch`] using a caller-owned
+/// `scratch` buffer (zero steady-state heap allocations even with escaped JSON keys).
+pub fn parse_autonomy_policy_patch_json_with_scratch(
+    body: &str,
+    scratch: &mut String,
+) -> Result<AutonomyPolicyPatch, (u16, String)> {
     let mut patch = AutonomyPolicyPatch::default();
     let mut err: Option<(u16, String)> = None;
     scan_top_level_object(
         body,
-        &mut scratch,
+        scratch,
         "invalid policy JSON",
         "policy payload must be a JSON object",
         |cur, key, scratch| {
@@ -827,6 +843,13 @@ pub fn parse_autonomy_policy_patch_json(body: &str) -> Result<AutonomyPolicyPatc
         return Err(e);
     }
     Ok(patch)
+}
+
+/// Parses and validates `POST /dev/policy` JSON into [`AutonomyPolicyPatch`] without constructing
+/// a `serde_json::Value` DOM.
+pub fn parse_autonomy_policy_patch_json(body: &str) -> Result<AutonomyPolicyPatch, (u16, String)> {
+    let mut scratch = String::new();
+    parse_autonomy_policy_patch_json_with_scratch(body, &mut scratch)
 }
 
 /// Borrowed parsed fields for `dev_loop::cancel_json`.
@@ -1342,7 +1365,7 @@ pub fn parse_driver_trial_request(
     body: &str,
     default_time_budget_ns: u64,
 ) -> Result<ParsedDriverTrial, String> {
-    let mut scratch = String::with_capacity(128);
+    let mut scratch = String::new();
     let mut name = OptStrField::Absent;
     let mut abi_version = OptU64Field::Absent;
     let mut revision = OptU64Field::Absent;
@@ -1681,6 +1704,59 @@ fn push_pci_bdf(out: &mut String, bus: u8, dev: u8, func: u8) {
     push_u64_dec(out, u64::from(func));
 }
 
+/// Appends any PCI BAR attach error with uniform `PCI BB:DD.F` / `map PCI BB:DD.F` formatting
+/// directly onto `out` without clearing.
+pub fn append_pci_bar_err_into(
+    out: &mut String,
+    kind: PciBarErrKind<'_>,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    bar_index: u8,
+) {
+    let extra = match kind {
+        PciBarErrKind::MapFailed { err, .. } => err.len(),
+        _ => 0,
+    };
+    out.reserve(96 + extra);
+    match kind {
+        PciBarErrKind::TooSmall(effective_len) => {
+            out.push_str("PCI ");
+            push_pci_bdf(out, bus, dev, func);
+            out.push_str(" BAR");
+            push_u64_dec(out, u64::from(bar_index));
+            out.push_str(" effective length ");
+            push_usize_dec(out, effective_len);
+            out.push_str(" too small");
+        }
+        PciBarErrKind::MsixOverlap(effective_len) => {
+            out.push_str("PCI ");
+            push_pci_bdf(out, bus, dev, func);
+            out.push_str(" PciMmio BAR");
+            push_u64_dec(out, u64::from(bar_index));
+            out.push_str(" (");
+            push_hex_u64_prefixed(out, effective_len as u64);
+            out.push_str(" B) overlaps kernel-managed MSI-X table/PBA");
+        }
+        PciBarErrKind::MapFailed { phys_base, err } => {
+            out.push_str("map PCI ");
+            push_pci_bdf(out, bus, dev, func);
+            out.push_str(" BAR");
+            push_u64_dec(out, u64::from(bar_index));
+            out.push_str(" @");
+            push_hex_u64_prefixed(out, phys_base);
+            out.push_str(": ");
+            out.push_str(err);
+        }
+        PciBarErrKind::Duplicate => {
+            out.push_str("duplicate or invalid PCI ");
+            push_pci_bdf(out, bus, dev, func);
+            out.push_str(" BAR");
+            push_u64_dec(out, u64::from(bar_index));
+        }
+    }
+}
+
 /// Formats any PCI BAR attach error with uniform `PCI BB:DD.F` / `map PCI BB:DD.F` formatting.
 pub fn format_pci_bar_err(
     kind: PciBarErrKind<'_>,
@@ -1689,44 +1765,12 @@ pub fn format_pci_bar_err(
     func: u8,
     bar_index: u8,
 ) -> String {
-    let mut out = String::with_capacity(96);
-    match kind {
-        PciBarErrKind::TooSmall(effective_len) => {
-            out.push_str("PCI ");
-            push_pci_bdf(&mut out, bus, dev, func);
-            out.push_str(" BAR");
-            push_u64_dec(&mut out, u64::from(bar_index));
-            out.push_str(" effective length ");
-            push_usize_dec(&mut out, effective_len);
-            out.push_str(" too small");
-        }
-        PciBarErrKind::MsixOverlap(effective_len) => {
-            out.push_str("PCI ");
-            push_pci_bdf(&mut out, bus, dev, func);
-            out.push_str(" PciMmio BAR");
-            push_u64_dec(&mut out, u64::from(bar_index));
-            out.push_str(" (");
-            push_hex_u64_prefixed(&mut out, effective_len as u64);
-            out.push_str(" B) overlaps kernel-managed MSI-X table/PBA");
-        }
-        PciBarErrKind::MapFailed { phys_base, err } => {
-            out.reserve(err.len());
-            out.push_str("map PCI ");
-            push_pci_bdf(&mut out, bus, dev, func);
-            out.push_str(" BAR");
-            push_u64_dec(&mut out, u64::from(bar_index));
-            out.push_str(" @");
-            push_hex_u64_prefixed(&mut out, phys_base);
-            out.push_str(": ");
-            out.push_str(err);
-        }
-        PciBarErrKind::Duplicate => {
-            out.push_str("duplicate or invalid PCI ");
-            push_pci_bdf(&mut out, bus, dev, func);
-            out.push_str(" BAR");
-            push_u64_dec(&mut out, u64::from(bar_index));
-        }
-    }
+    let extra = match kind {
+        PciBarErrKind::MapFailed { err, .. } => err.len(),
+        _ => 0,
+    };
+    let mut out = String::with_capacity(96 + extra);
+    append_pci_bar_err_into(&mut out, kind, bus, dev, func, bar_index);
     out
 }
 
@@ -1809,14 +1853,17 @@ pub enum FaultRoundFailure<'a> {
     },
 }
 
-/// Formats any `run_fault_recovery_trial` failure string without `alloc::format!`.
-pub fn format_fault_round_failure(fail: FaultRoundFailure<'_>) -> String {
-    let mut out = String::with_capacity(96);
+/// Appends any `run_fault_recovery_trial` failure string directly onto `out` without clearing.
+pub fn append_fault_round_failure_into(out: &mut String, fail: FaultRoundFailure<'_>) {
+    let extra = match fail {
+        FaultRoundFailure::RunFailed { phase, err, .. } => phase.len() + err.len(),
+        _ => 0,
+    };
+    out.reserve(96 + extra);
     match fail {
         FaultRoundFailure::RunFailed { round, phase, err } => {
-            out.reserve(err.len());
             out.push_str("round ");
-            push_u64_dec(&mut out, u64::from(round));
+            push_u64_dec(out, u64::from(round));
             out.push(' ');
             out.push_str(phase);
             out.push_str(" run failed: ");
@@ -1828,21 +1875,21 @@ pub fn format_fault_round_failure(fail: FaultRoundFailure<'_>) -> String {
             leaked_bytes,
         } => {
             out.push_str("round ");
-            push_u64_dec(&mut out, u64::from(round));
+            push_u64_dec(out, u64::from(round));
             out.push_str(" detach leak: grants=");
-            push_usize_dec(&mut out, active_grants);
+            push_usize_dec(out, active_grants);
             out.push_str(" leaked_bytes=");
-            push_usize_dec(&mut out, leaked_bytes);
+            push_usize_dec(out, leaked_bytes);
         }
         FaultRoundFailure::ExpectedUdCrash { round, got } => {
             out.push_str("round ");
-            push_u64_dec(&mut out, u64::from(round));
+            push_u64_dec(out, u64::from(round));
             out.push_str(" expected #UD (6) crash, got ");
-            push_opt_u64_debug(&mut out, got);
+            push_opt_u64_debug(out, got);
         }
         FaultRoundFailure::FaultUndetected { round, mode } => {
             out.push_str("round ");
-            push_u64_dec(&mut out, u64::from(round));
+            push_u64_dec(out, u64::from(round));
             out.push_str(" (");
             out.push_str(sim_fault_mode_debug(mode));
             out.push_str(") driver did not detect injected device fault");
@@ -1855,17 +1902,27 @@ pub fn format_fault_round_failure(fail: FaultRoundFailure<'_>) -> String {
             leaked_bytes,
         } => {
             out.push_str("round ");
-            push_u64_dec(&mut out, u64::from(round));
+            push_u64_dec(out, u64::from(round));
             out.push_str(" restart failed: rc=");
-            push_i32_dec(&mut out, rc);
+            push_i32_dec(out, rc);
             out.push_str(" fault=");
-            push_opt_u64_debug(&mut out, fault);
+            push_opt_u64_debug(out, fault);
             out.push_str(" grants=");
-            push_usize_dec(&mut out, grants);
+            push_usize_dec(out, grants);
             out.push_str(" leaked_bytes=");
-            push_usize_dec(&mut out, leaked_bytes);
+            push_usize_dec(out, leaked_bytes);
         }
     }
+}
+
+/// Formats any `run_fault_recovery_trial` failure string into a single exact `String`.
+pub fn format_fault_round_failure(fail: FaultRoundFailure<'_>) -> String {
+    let extra = match fail {
+        FaultRoundFailure::RunFailed { phase, err, .. } => phase.len() + err.len(),
+        _ => 0,
+    };
+    let mut out = String::with_capacity(96 + extra);
+    append_fault_round_failure_into(&mut out, fail);
     out
 }
 
@@ -1955,25 +2012,31 @@ pub struct MacroWorkerExecErrView<'a> {
     pub detail: &'a str,
 }
 
-/// Formats proc-macro worker execution or invalid-reply failure messages without `alloc::format!`.
-pub fn format_macro_worker_err(v: &MacroWorkerExecErrView<'_>) -> String {
-    let mut out = String::with_capacity(144 + v.macro_worker.len() + v.detail.len());
+/// Appends proc-macro worker execution or invalid-reply failure messages directly onto `out`.
+pub fn append_macro_worker_err_into(out: &mut String, v: &MacroWorkerExecErrView<'_>) {
+    out.reserve(144 + v.macro_worker.len() + v.detail.len());
     out.push_str("exit_status=");
-    push_i32_dec(&mut out, v.exit_code);
+    push_i32_dec(out, v.exit_code);
     out.push_str(" backend=native unit=");
-    push_usize_dec(&mut out, v.unit_idx);
+    push_usize_dec(out, v.unit_idx);
     out.push_str(" macro=");
     out.push_str(v.macro_worker);
     if v.include_fault {
         out.push_str(" fault=");
-        push_opt_u64_debug(&mut out, v.fault_vector);
+        push_opt_u64_debug(out, v.fault_vector);
     }
     out.push_str(" worker_allocated_after=");
-    push_usize_dec(&mut out, v.worker_allocated_after);
+    push_usize_dec(out, v.worker_allocated_after);
     out.push_str(" arena_bytes_after=");
-    push_usize_dec(&mut out, v.arena_bytes_after);
+    push_usize_dec(out, v.arena_bytes_after);
     out.push('\n');
     out.push_str(v.detail);
+}
+
+/// Formats proc-macro worker execution or invalid-reply failure messages into a single `String`.
+pub fn format_macro_worker_err(v: &MacroWorkerExecErrView<'_>) -> String {
+    let mut out = String::with_capacity(144 + v.macro_worker.len() + v.detail.len());
+    append_macro_worker_err_into(&mut out, v);
     out
 }
 
@@ -2027,24 +2090,30 @@ pub struct NativeRustcUnitErrView<'a> {
     pub detail: &'a str,
 }
 
-/// Formats native `rustc` unit compilation failure diagnostic without `alloc::format!`.
-pub fn format_native_rustc_unit_err(v: &NativeRustcUnitErrView<'_>) -> String {
-    let mut out = String::with_capacity(144 + v.provenance.len() + v.detail.len());
+/// Appends native `rustc` unit compilation failure diagnostic directly onto `out` without clearing.
+pub fn append_native_rustc_unit_err_into(out: &mut String, v: &NativeRustcUnitErrView<'_>) {
+    out.reserve(144 + v.provenance.len() + v.detail.len());
     out.push_str("exit_status=");
-    push_i32_dec(&mut out, v.exit_code);
+    push_i32_dec(out, v.exit_code);
     out.push_str(" backend=native unit=");
-    push_usize_dec(&mut out, v.unit_idx);
+    push_usize_dec(out, v.unit_idx);
     out.push_str(" rustc_slices=");
-    push_u64_dec(&mut out, v.rustc_slices);
+    push_u64_dec(out, v.rustc_slices);
     out.push_str(" rustc_peak_mib=");
-    push_usize_dec(&mut out, v.rustc_peak_bytes >> 20);
+    push_usize_dec(out, v.rustc_peak_bytes >> 20);
     out.push_str(" worker_allocated_after=");
-    push_usize_dec(&mut out, v.worker_allocated_after);
+    push_usize_dec(out, v.worker_allocated_after);
     out.push_str(" arena_bytes_after=");
-    push_usize_dec(&mut out, v.arena_bytes_after);
+    push_usize_dec(out, v.arena_bytes_after);
     out.push_str(v.provenance);
     out.push('\n');
     out.push_str(v.detail);
+}
+
+/// Formats native `rustc` unit compilation failure diagnostic into a single `String`.
+pub fn format_native_rustc_unit_err(v: &NativeRustcUnitErrView<'_>) -> String {
+    let mut out = String::with_capacity(144 + v.provenance.len() + v.detail.len());
+    append_native_rustc_unit_err_into(&mut out, v);
     out
 }
 

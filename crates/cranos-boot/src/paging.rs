@@ -10,15 +10,20 @@ const WRITABLE: u64 = 1 << 1;
 const HUGE: u64 = 1 << 7;
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-fn alloc_zero_page(bs: &BootServices) -> Result<u64, &'static str> {
+fn alloc_low_pages(bs: &BootServices, pages: usize) -> Result<u64, &'static str> {
     // Keep PML4 and boot page tables strictly below 4 GiB so the 32-bit
     // protected-mode AP startup trampoline can load CR3 without truncation on
-    // high-RAM machines (e.g. 64 GiB samarch).
+    // high-RAM machines.
     let mut addr = 0xFFFF_F000u64;
-    let st = (bs.allocate_pages)(ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, 1, &mut addr);
+    let st = (bs.allocate_pages)(ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, pages, &mut addr);
     if st != EFI_SUCCESS {
         return Err("failed to allocate page table page below 4 GiB");
     }
+    Ok(addr)
+}
+
+fn alloc_zero_page(bs: &BootServices) -> Result<u64, &'static str> {
+    let addr = alloc_low_pages(bs, 1)?;
     unsafe {
         core::ptr::write_bytes(addr as *mut u8, 0, 4096);
     }
@@ -60,8 +65,8 @@ fn map_contiguous_4k(
         let pt = ensure_table(bs, unsafe { &mut table_mut(pd)[i2] })?;
         let pt_tbl = unsafe { table_mut(pt) };
         let chunk = (pages - page).min((512 - i1_start) as u64) as usize;
-        for step in 0..chunk {
-            pt_tbl[i1_start + step] = ((phys + (step as u64) * 4096) & ADDR_MASK) | flags;
+        for (step, slot) in pt_tbl[i1_start..i1_start + chunk].iter_mut().enumerate() {
+            *slot = ((phys + (step as u64) * 4096) & ADDR_MASK) | flags;
         }
         page += chunk as u64;
     }
@@ -93,28 +98,36 @@ pub fn build_page_tables(
     // Identity-map physical address space: when 1 GiB pages are available, map
     // the full 512 GiB slot 0 (costs just one 4 KiB PDPT page!) so high 64-bit
     // PCIe MMIO BARs (e.g. xHCI at 0x70_0000_0000) are always reachable.
-    let map_gib = ((max_phys_addr.max(64 * 1024 * 1024 * 1024) + (1 << 30) - 1) >> 30).min(512);
-    let id_pdpt = alloc_zero_page(bs)?;
+    let id_pdpt = if has_1gib {
+        alloc_low_pages(bs, 1)?
+    } else {
+        alloc_zero_page(bs)?
+    };
     unsafe {
         table_mut(pml4)[0] = id_pdpt | PRESENT | WRITABLE;
     }
 
     if has_1gib {
         let pdpt_tbl = unsafe { table_mut(id_pdpt) };
-        for g in 0..512usize {
-            pdpt_tbl[g] = ((g as u64) << 30) | PRESENT | WRITABLE | HUGE;
+        for (g, slot) in pdpt_tbl.iter_mut().enumerate() {
+            *slot = ((g as u64) << 30) | PRESENT | WRITABLE | HUGE;
         }
     } else {
-        let map_gib_2m = map_gib.min(128);
-        for g in 0..map_gib_2m as usize {
-            let pd = alloc_zero_page(bs)?;
-            unsafe {
-                table_mut(id_pdpt)[g] = pd | PRESENT | WRITABLE;
-            }
+        let map_gib = (max_phys_addr
+            .max(64 * 1024 * 1024 * 1024)
+            .saturating_add((1 << 30) - 1)
+            >> 30)
+            .min(128);
+        let map_gib_usize = map_gib as usize;
+        let pd_base = alloc_low_pages(bs, map_gib_usize)?;
+        let id_pdpt_tbl = unsafe { table_mut(id_pdpt) };
+        for (g, pdpt_slot) in id_pdpt_tbl[..map_gib_usize].iter_mut().enumerate() {
+            let pd = pd_base + (g as u64) * 4096;
+            *pdpt_slot = pd | PRESENT | WRITABLE;
             let pd_tbl = unsafe { table_mut(pd) };
-            for m in 0..512usize {
-                let phys = ((g as u64) << 30) | ((m as u64) << 21);
-                pd_tbl[m] = phys | PRESENT | WRITABLE | HUGE;
+            let gib_base = (g as u64) << 30;
+            for (m, slot) in pd_tbl.iter_mut().enumerate() {
+                *slot = (gib_base | ((m as u64) << 21)) | PRESENT | WRITABLE | HUGE;
             }
         }
     }

@@ -164,23 +164,34 @@ fn all_differ(words: &[u64]) -> bool {
 /// must differ.
 pub fn mix(processor: Option<[u64; 8]>, firmware: Option<&[u8; 64]>, times: &[u64; 32]) -> Option<([u8; 32], [u8; 32])> {
     let firmware = firmware.map(|bytes| {
-        core::array::from_fn::<u64, 8, _>(|at| u64::from_le_bytes(core::array::from_fn(|byte| bytes[at * 8 + byte])))
+        let words = bytes.as_chunks::<8>().0;
+        core::array::from_fn::<u64, 8, _>(|at| u64::from_le_bytes(words[at]))
     });
     let sources = [processor, firmware];
-    let waits: [u64; 31] = core::array::from_fn(|at| times[at + 1].wrapping_sub(times[at]));
-    let is_good = sources.iter().flatten().any(|words| all_differ(words))
-        && sources.iter().flatten().all(|words| all_differ(words))
-        && waits.iter().any(|wait| *wait != waits[0]);
-    let mut all = [0; 8 * (1 + 8 + 8 + 32)];
-    let words = sources.iter().map(|words| words.unwrap_or_default()).flat_map(|words| words.into_iter());
-    for (place, word) in all[8..].chunks_exact_mut(8).zip(words.chain(times.iter().copied())) {
-        place.copy_from_slice(&word.to_le_bytes());
+    let mut any_source = false;
+    for words in sources.iter().flatten() {
+        any_source = true;
+        if !all_differ(words) {
+            return None;
+        }
     }
-    let mut part = |number| {
-        all[0] = number;
-        sha256(&all)
-    };
-    let parts = (part(1), part(2));
+    if !any_source {
+        return None;
+    }
+    let first_wait = times[1].wrapping_sub(times[0]);
+    let waits_vary = (1..31).any(|at| times[at + 1].wrapping_sub(times[at]) != first_wait);
+    if !waits_vary {
+        return None;
+    }
+    let mut all = [0u8; 8 * (1 + 8 + 8 + 32)];
+    let words = sources.iter().map(|words| words.unwrap_or_default()).flat_map(|words| words.into_iter());
+    for (place, word) in all[8..].as_chunks_mut::<8>().0.iter_mut().zip(words.chain(times.iter().copied())) {
+        *place = word.to_le_bytes();
+    }
+    all[0] = 1;
+    let first = sha256(&all);
+    all[0] = 2;
+    let second = sha256(&all);
     wipe(&mut all);
-    is_good.then_some(parts)
+    Some((first, second))
 }

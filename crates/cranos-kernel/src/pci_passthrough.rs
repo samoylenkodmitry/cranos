@@ -423,6 +423,8 @@ pub struct GpuPassthroughRuntime {
     funcs: Vec<HostFuncMeta>,
     guest_ram_bytes: u64,
     current_plan: NptPlan,
+    next_plan_scratch: NptPlan,
+    diff_scratch: cranos_runtime::npt_plan::NptDiff,
     active_traps: Vec<ActiveMsixTrap>,
     mappings_scratch: Vec<BarMapping>,
     claimed_scratch: Vec<Range<u64>>,
@@ -566,6 +568,11 @@ impl GpuPassthroughRuntime {
             funcs,
             guest_ram_bytes,
             current_plan: NptPlan::default(),
+            next_plan_scratch: NptPlan::default(),
+            diff_scratch: cranos_runtime::npt_plan::NptDiff {
+                unmap_guest_ranges: Vec::new(),
+                map_spans: Vec::new(),
+            },
             active_traps: Vec::new(),
             mappings_scratch: Vec::with_capacity(16),
             claimed_scratch: Vec::with_capacity(16),
@@ -611,7 +618,9 @@ impl GpuPassthroughRuntime {
     /// Returns the currently active prefetchable BAR1 `(guest_gpa_range, host_hpa)` on GPU
     /// function 0 (VRAM host-visible aperture) when enabled by the GPU-service VM.
     pub fn primary_bar1_mapping(&self) -> Option<(Range<u64>, u64)> {
-        self.cached_primary_bar1.clone()
+        self.cached_primary_bar1
+            .as_ref()
+            .map(|(range, host_base)| (range.start..range.end, *host_base))
     }
 
     /// Returns the configured prefetchable BAR1 `(initial_guest_base, host_base, size)` on GPU
@@ -882,10 +891,14 @@ impl GpuPassthroughRuntime {
     pub fn teardown(&mut self, npt: &mut NptTable, flush_tlb: impl FnMut()) {
         self.silence_hardware();
         self.active_traps.clear();
-        let empty = NptPlan::default();
-        let diff = NptPlan::diff(&self.current_plan, &empty);
-        let _ = npt.apply_diff(&diff, flush_tlb);
-        self.current_plan = empty;
+        self.next_plan_scratch.clear();
+        NptPlan::diff_into(
+            &self.current_plan,
+            &self.next_plan_scratch,
+            &mut self.diff_scratch,
+        );
+        let _ = npt.apply_diff(&self.diff_scratch, flush_tlb);
+        self.current_plan.clear();
     }
 
     fn silence_hardware(&mut self) {
@@ -942,10 +955,16 @@ impl GpuPassthroughRuntime {
             VIRTUAL_ECAM_BASE,
             VIRTUAL_ECAM_END,
         );
-        let next_plan = NptPlan::from_bar_mappings(&self.mappings_scratch)?;
-        let diff = NptPlan::diff(&self.current_plan, &next_plan);
-        if !diff.unmap_guest_ranges.is_empty() || !diff.map_spans.is_empty() {
-            npt.apply_diff(&diff, flush_tlb)?;
+        NptPlan::from_bar_mappings_into(&self.mappings_scratch, &mut self.next_plan_scratch)?;
+        NptPlan::diff_into(
+            &self.current_plan,
+            &self.next_plan_scratch,
+            &mut self.diff_scratch,
+        );
+        if !self.diff_scratch.unmap_guest_ranges.is_empty()
+            || !self.diff_scratch.map_spans.is_empty()
+        {
+            npt.apply_diff(&self.diff_scratch, flush_tlb)?;
             self.npt_sync_count = self.npt_sync_count.saturating_add(1);
         }
         rebuild_active_traps_into(
@@ -954,7 +973,7 @@ impl GpuPassthroughRuntime {
             self.backend.as_bare_metal(),
             &self.mappings_scratch,
         );
-        self.current_plan = next_plan;
+        core::mem::swap(&mut self.current_plan, &mut self.next_plan_scratch);
         Ok(())
     }
 

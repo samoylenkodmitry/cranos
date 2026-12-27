@@ -990,35 +990,39 @@ pub fn irq_stats() -> NicIrqStats {
         .map_or_else(NicIrqStats::default, |svc| svc.ctrl.hw().irq_stats())
 }
 
+fn unavailable_status_view(airgap_blocked: bool, last_error: Option<&str>) -> WifiStatusView<'_> {
+    WifiStatusView {
+        available: false,
+        airgap_blocked,
+        state: "unavailable",
+        data_port_open: false,
+        mac: [0; 6],
+        fw_version: "",
+        ssid: None,
+        bssid: None,
+        channel: 0,
+        freq_mhz: 0,
+        rssi_dbm: 0,
+        security: None,
+        link_mode: "legacy",
+        channel_width_mhz: 20,
+        link_speed_mbps: 0,
+        retry_attempts: 0,
+        last_error,
+        tx_packets: 0,
+        rx_packets: 0,
+        tx_errors: 0,
+        rx_ccmp_errors: 0,
+        rx_replays: 0,
+        rx_duplicates: 0,
+        rx_replays_ooo: 0,
+        irq: NicIrqStats::default(),
+    }
+}
+
 pub fn status_json() -> String {
     if WIFI_STOPPED.load(Ordering::Acquire) {
-        let view = WifiStatusView {
-            available: false,
-            airgap_blocked: false,
-            state: "unavailable",
-            data_port_open: false,
-            mac: [0; 6],
-            fw_version: "",
-            ssid: None,
-            bssid: None,
-            channel: 0,
-            freq_mhz: 0,
-            rssi_dbm: 0,
-            security: None,
-            link_mode: "legacy",
-            channel_width_mhz: 20,
-            link_speed_mbps: 0,
-            retry_attempts: 0,
-            last_error: Some("Wi-Fi device stopped"),
-            tx_packets: 0,
-            rx_packets: 0,
-            tx_errors: 0,
-            rx_ccmp_errors: 0,
-            rx_replays: 0,
-            rx_duplicates: 0,
-            rx_replays_ooo: 0,
-            irq: NicIrqStats::default(),
-        };
+        let view = unavailable_status_view(false, Some("Wi-Fi device stopped"));
         let mut out = String::with_capacity(512);
         let _ = write_wifi_status_json_into(
             &mut out,
@@ -1033,33 +1037,7 @@ pub fn status_json() -> String {
     let Some(svc) = guard.as_ref() else {
         let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
         let init_err_guard = WIFI_INIT_ERROR.lock();
-        let view = WifiStatusView {
-            available: false,
-            airgap_blocked: airgap,
-            state: "unavailable",
-            data_port_open: false,
-            mac: [0; 6],
-            fw_version: "",
-            ssid: None,
-            bssid: None,
-            channel: 0,
-            freq_mhz: 0,
-            rssi_dbm: 0,
-            security: None,
-            link_mode: "legacy",
-            channel_width_mhz: 20,
-            link_speed_mbps: 0,
-            retry_attempts: 0,
-            last_error: init_err_guard.as_deref(),
-            tx_packets: 0,
-            rx_packets: 0,
-            tx_errors: 0,
-            rx_ccmp_errors: 0,
-            rx_replays: 0,
-            rx_duplicates: 0,
-            rx_replays_ooo: 0,
-            irq: NicIrqStats::default(),
-        };
+        let view = unavailable_status_view(airgap, init_err_guard.as_deref());
         let mut out = String::with_capacity(512);
         let _ = write_wifi_status_json_into(
             &mut out,

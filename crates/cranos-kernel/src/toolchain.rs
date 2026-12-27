@@ -1,13 +1,13 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::parse_toolchain_scan_request_fast;
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
     NativeSysrootGrantKind, estimate_toolchain_scan_json_len, format_toolchain_target_spec_name,
     plan_native_sysroot_paths,
 };
 use cranos_runtime::kernel_zim_config_hotpath::{
-    ToolchainScanView, VerifiedToolchainCatalog, parse_toolchain_scan_request_into,
-    write_toolchain_scan_status_json,
+    ToolchainScanView, VerifiedToolchainCatalog, write_toolchain_scan_status_json,
 };
 use cranos_runtime::source_store::frozen::{ClosureReport, LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
@@ -106,22 +106,20 @@ fn manifest_id(body: &serde_json::Value) -> Result<Id> {
 impl Selection {
     pub fn parse(body: &serde_json::Value) -> Result<Self> {
         let pin = manifest_id(body)?;
-        let commit = body["commit"]
-            .as_str()
-            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("invalid rustc commit")?
-            .to_owned();
-        let files = body["files"]
+        let commit = String::from(
+            body["commit"]
+                .as_str()
+                .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("invalid rustc commit")?,
+        );
+        let arr = body["files"]
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 1024)
-            .ok_or("invalid toolchain selection")?
-            .iter()
-            .map(|name| {
-                name.as_str()
-                    .map(String::from)
-                    .ok_or("invalid toolchain path")
-            })
-            .collect::<Result<_>>()?;
+            .ok_or("invalid toolchain selection")?;
+        let mut files = Vec::with_capacity(arr.len());
+        for name in arr {
+            files.push(String::from(name.as_str().ok_or("invalid toolchain path")?));
+        }
         Ok(Self { pin, commit, files })
     }
 
@@ -349,11 +347,8 @@ pub fn terminal(args: &str) -> Result<String> {
 }
 
 pub fn start(body: &str) -> Result<String> {
-    let mut sha = String::with_capacity(64);
-    let mut commit_buf = String::new();
-    let has_commit = parse_toolchain_scan_request_into(body, &mut sha, &mut commit_buf)?;
-    let pin = digest(&sha)?;
-    let (_, _, reply) = start_scan(pin, has_commit.then_some(commit_buf))?;
+    let parsed = parse_toolchain_scan_request_fast(body)?;
+    let (_, _, reply) = start_scan(parsed.pin, parsed.commit)?;
     Ok(reply)
 }
 

@@ -21,6 +21,7 @@ use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     collect_removed_snapshot_offsets, find_snapshot_expected_mismatch, snapshot_load_percent_step5,
     snapshot_prefetch_room_bytes, snapshot_store_index_bank_offset,
 };
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::SnapshotCacheNameBuf;
 use cranos_runtime::program_note::{self, ProgramNote};
 use cranos_runtime::storage_vfs_hotpath::{
     translate_extent_slices_into, write_snapshot_store_status_json,
@@ -381,10 +382,11 @@ pub fn step_prefetch() -> Option<String> {
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
             // Linux preparation checks the system itself. Older bases contain app disks.
+            let cache_key = SnapshotCacheNameBuf::from_slot(&slot.app_key);
             if slot.app_key.starts_with("base:")
                 || !wipe::allows(&slot.app_key)
                 || slot.byte_len > room
-                || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
+                || crate::vm_snapshot_host::get_snapshot(cache_key.as_str()).is_some()
             {
                 continue;
             }
@@ -706,6 +708,15 @@ pub fn has_version(app_key: &str, version: u64) -> bool {
 /// See [`SnapshotStoreIndex::can_prepare`].
 pub fn can_prepare(app_key: &str, version: u64) -> bool {
     ensure_store_open(&mut STORE.lock()).is_some_and(|store| store.index.can_prepare(store.capacity, app_key, version))
+}
+
+/// Borrows the current program notes slice under the store lock without cloning.
+pub fn with_notes<R>(f: impl FnOnce(&[ProgramNote]) -> R) -> R {
+    let mut guard = STORE.lock();
+    match ensure_store_open(&mut guard) {
+        Some(store) => f(&store.index.notes),
+        None => f(&[]),
+    }
 }
 
 /// What CranOS knows about the use of the programs.

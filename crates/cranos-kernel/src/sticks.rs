@@ -12,10 +12,11 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use cranos_runtime::kernel_apps_bridge_hotpath::{StickStatusEntry, write_sticks_status_json_into};
+use cranos_runtime::kernel_apps_bridge_hotpath::StickStatusEntry;
 use cranos_runtime::kernel_boot_s3_search_hotpath::{
     StickNotice, SticksApiOp, parse_sticks_api_request, write_stick_notice_into,
 };
+use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::write_sticks_status_json_stream_into;
 use cranos_runtime::stick::{Blocks, Volume, volumes};
 use cranos_runtime::sticks::{End, Row, Step, Sticks};
 use cranos_runtime::storage_service::PartitionDesc;
@@ -94,9 +95,20 @@ fn say(text: String) {
 
 /// Runs in each pass of the main loop. Returns true when the rows changed.
 pub fn poll() -> bool {
-    let mut jobs = core::mem::take(&mut *JOBS.lock());
-    jobs.retain_mut(|job| job.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    JOBS.lock().append(&mut jobs);
+    let jobs = {
+        let mut guard = JOBS.lock();
+        if guard.is_empty() {
+            None
+        } else {
+            Some(core::mem::take(&mut *guard))
+        }
+    };
+    if let Some(mut jobs) = jobs {
+        jobs.retain_mut(|job| job.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        if !jobs.is_empty() {
+            JOBS.lock().append(&mut jobs);
+        }
+    }
     look();
     let mut work = WORK.lock();
     let Work {
@@ -224,7 +236,24 @@ pub fn rows() -> Vec<Row> {
 
 /// The names of the volumes that a guest has open.
 pub fn open_volumes() -> Vec<String> {
-    rows().into_iter().filter(|row| row.open && bridge::active_service_vol(&row.vol).is_some()).map(|row| row.vol).collect()
+    let mut vols = {
+        let mut work = WORK.lock();
+        let Work {
+            sticks,
+            scratch_rows,
+            ..
+        } = &mut *work;
+        sticks.write_rows_into(scratch_rows);
+        let mut out = Vec::new();
+        for row in scratch_rows.iter() {
+            if row.open {
+                out.push(row.vol.clone());
+            }
+        }
+        out
+    };
+    vols.retain(|vol| bridge::active_service_vol(vol).is_some());
+    vols
 }
 
 /// Reason why nobody can change files on this volume of a stick.
@@ -371,23 +400,24 @@ pub fn status_json() -> String {
             }
         }
     }
-    let mut entries: Vec<StickStatusEntry<'_>> = Vec::with_capacity(all_rows.len());
-    for (idx, row) in all_rows.iter().enumerate() {
-        let part = parts.iter().find(|part| part.vol == row.vol);
-        let (ready, rw, ref why) = meta[idx];
-        entries.push(StickStatusEntry {
-            vol: &row.vol,
-            title: &row.title,
-            fs: part.map(|part| part.fs.as_str()),
-            mib: part.map(|part| part.mib),
-            open: row.open,
-            ends: row.ends,
-            ready,
-            rw,
-            why: why.as_deref(),
-        });
-    }
-    let mut out = String::with_capacity(16 + entries.len() * 192);
-    write_sticks_status_json_into(&mut out, &entries);
+    let mut out = String::with_capacity(16 + all_rows.len() * 192);
+    write_sticks_status_json_stream_into(
+        &mut out,
+        all_rows.iter().enumerate().map(|(idx, row)| {
+            let part = parts.iter().find(|part| part.vol == row.vol);
+            let (ready, rw, ref why) = meta[idx];
+            StickStatusEntry {
+                vol: &row.vol,
+                title: &row.title,
+                fs: part.map(|part| part.fs.as_str()),
+                mib: part.map(|part| part.mib),
+                open: row.open,
+                ends: row.ends,
+                ready,
+                rw,
+                why: why.as_deref(),
+            }
+        }),
+    );
     out
 }

@@ -15,7 +15,6 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -44,6 +43,14 @@ use cranos_runtime::kernel_net_process_hotpath::{
     write_json_ok_error_squote_into, write_model_row_json_into, write_nic_info_block_into,
     write_serde_error_json_into, write_sniff_frame_desc_into, write_vr_game_entry_json_into,
     write_wol_status_into,
+};
+use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
+    NetRoutableSummary, write_net_arp_resolve_err_into, write_net_boot_disk_err_json_into,
+    write_net_clipboard_approve_json_into, write_net_clipboard_gen_json_into,
+    write_net_clipboard_policy_json_into, write_net_http_get_fallback_into,
+    write_net_ping_summary_into, write_net_summary_routable_into,
+    write_net_summary_unroutable_into, write_net_tcp_refused_err_into,
+    write_net_tcp_scan_summary_into, write_net_tcp_timeout_err_into,
 };
 use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 use cranos_runtime::net_irq::{
@@ -201,8 +208,6 @@ struct E1000TxDesc {
     special: u16,
 }
 
-/// Generic Layer-2 Ethernet-frame device contract implemented by wired Ethernet drivers
-/// (RTL8168, Intel e1000) and wireless L2 drivers (Intel AX200 Wi-Fi).
 pub(crate) trait NetDevice: Send {
     fn driver_name(&self) -> &'static str;
     fn link_kind(&self) -> LinkKind;
@@ -216,11 +221,9 @@ pub(crate) trait NetDevice: Send {
     }
     fn set_promisc(&self, enable: bool);
     fn send_frame(&mut self, frame: &[u8]) -> bool;
-    /// Enqueues a frame for batched DMA submission; caller finishes with [`Self::flush_tx`].
     fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
         self.send_frame(frame)
     }
-    /// Rings the hardware TX doorbell for any frames queued via [`Self::send_frame_queued`].
     fn flush_tx(&mut self) {}
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize>;
     fn counters(&self) -> (u64, u64);
@@ -1551,9 +1554,6 @@ pub use client::{
 
 const DEFERRED_HOST_RX_CAP: usize = 64;
 
-/// Fixed-capacity ring buffering non-guest Ethernet frames popped from a NIC by an SMP AP core
-/// during `HC_NET_RECV` so BSP's `net::poll()` processes host ARP/ICMP/HTTP/VNC without drops or
-/// hot-path heap allocations.
 struct DeferredHostRx {
     frames: Box<[[u8; BUF_SIZE]]>,
     lens: [u16; DEFERRED_HOST_RX_CAP],
@@ -1633,9 +1633,7 @@ struct NetStack {
     inference: Option<crate::llm_session::InferenceInfo>,
     api_requests_served: u64,
     receive: listener::ReceiveStats,
-    /// A forced end of the session and its time. The answer leaves the computer first.
     pending_end: Option<(u64, Goal)>,
-    /// A scheduled ACPI S3 sleep timestamp so the HTTP 200 response drains over TCP before suspend.
     pending_sleep: Option<u64>,
     deferred_host_rx: DeferredHostRx,
     client: client::ClientPool,
@@ -2001,8 +1999,6 @@ impl NetStack {
         self.send_tcp_frame_on(tuple, seq, ack, flags, opts, data, false)
     }
 
-    /// Assembles Ethernet + IPv4 + TCP + payload in one contiguous frame buffer (avoiding three
-    /// intermediate L4/L3/L2 copies) and submits directly to the target NIC.
     #[allow(clippy::too_many_arguments)]
     fn send_tcp_frame_on(
         &mut self,
@@ -2233,7 +2229,6 @@ impl NetStack {
         self.finish_api_scratch(conn_idx, status, "application/json", scratch);
     }
 
-    /// The desktop knows the programs, so it writes the answer.
     fn end_session(&mut self, conn_idx: usize, request: RemoteEnd) {
         self.api_conns[conn_idx].keep_alive = false;
         self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
@@ -2373,14 +2368,13 @@ impl NetStack {
             if let Err(why) = result {
                 c.tx_buf.clear();
                 c.changes_before = number;
-                let (status, body) = match c.without_disk.take() {
-                    Some(body) => ("200 OK", body),
-                    None => {
-                        let error = format!("the boot disk did not take the change ({why})");
-                        ("400 Bad Request", format!("{{\"ok\":false,\"error\":\"{error}\"}}\n"))
-                    }
-                };
-                self.send_api_http_response(conn_idx, status, "application/json", &body);
+                if let Some(body) = c.without_disk.take() {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                } else {
+                    let mut body = core::mem::take(&mut self.api_body_scratch);
+                    write_net_boot_disk_err_json_into(why, &mut body);
+                    self.finish_api_scratch(conn_idx, "400 Bad Request", "application/json", body);
+                }
                 return;
             }
         }
@@ -3774,13 +3768,15 @@ impl NetStack {
             let body = crate::clipboard::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/clipboard" {
-            let body_res: Result<String, String> = (|| {
+            let mut body = core::mem::take(&mut self.api_body_scratch);
+            let body_res: Result<(), String> = (|| {
                 let val: serde_json::Value =
                     serde_json::from_str(body_part).map_err(|_| String::from("invalid JSON"))?;
                 if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
                     let g = crate::clipboard::set_host_text("API", text)
                         .map_err(String::from)?;
-                    return Ok(format!("{{\"ok\":true,\"generation\":{g}}}\n"));
+                    write_net_clipboard_gen_json_into(g, &mut body);
+                    return Ok(());
                 }
                 match val.get("action").and_then(|v| v.as_str()) {
                     Some("approve") => {
@@ -3789,10 +3785,8 @@ impl NetStack {
                         let shown = val.get("generation").and_then(|v| v.as_u64());
                         let (g, label) = crate::clipboard::approve_container(binding, shown)
                             .map_err(String::from)?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"generation\":{g},\"container\":\"{}\"}}\n",
-                            crate::tools::json_escape(&label)
-                        ))
+                        write_net_clipboard_approve_json_into(g, &label, &mut body);
+                        Ok(())
                     }
                     Some("policy") => {
                         let mode = val
@@ -3804,22 +3798,26 @@ impl NetStack {
                             .ok_or_else(|| String::from("no active container"))?;
                         let label = crate::clipboard::set_container_policy(binding, mode)
                             .ok_or_else(|| String::from("container not registered"))?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"policy\":\"{}\",\"container\":\"{}\"}}\n",
-                            mode.as_str(),
-                            crate::tools::json_escape(&label)
-                        ))
+                        write_net_clipboard_policy_json_into(mode.as_str(), &label, &mut body);
+                        Ok(())
                     }
                     Some("clear") => {
                         crate::clipboard::clear_history();
-                        Ok(String::from("{\"ok\":true,\"cleared\":true}\n"))
+                        body.clear();
+                        body.push_str("{\"ok\":true,\"cleared\":true}\n");
+                        Ok(())
                     }
                     _ => Err(String::from("expected text or action (approve|policy|clear)")),
                 }
             })();
             match body_res {
-                Ok(b) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &b),
-                Err(e) => self.send_api_json_ok_err(conn_idx, "400 Bad Request", &e),
+                Ok(()) => self.finish_api_scratch(conn_idx, "200 OK", "application/json", body),
+                Err(e) => {
+                    if body.capacity() <= 65_536 {
+                        self.api_body_scratch = body;
+                    }
+                    self.send_api_json_ok_err(conn_idx, "400 Bad Request", &e);
+                }
             }
         } else if method == "GET" && path_base == "/displays" {
             let outputs = crate::gpu_bridge::display_outputs_snapshot()
@@ -6217,8 +6215,6 @@ impl NetStack {
         }
     }
 
-    /// Drains RX frames across all registered interfaces on an SMP AP core, delivering matching
-    /// guest IPv4 traffic straight into `guest::incoming` and queueing host frames for BSP `poll()`.
     fn pump_guest_rx_ap(&mut self, budget: usize) {
         let mut buf = [0u8; BUF_SIZE];
         let mut woke_bsp = false;
@@ -6285,7 +6281,6 @@ impl NetStack {
         }
     }
 
-    /// Processes background ARP, ICMP Echo, TCP listeners, and generic UDP subscriptions on `iface`.
     fn handle_background_frame(&mut self, iface: IfaceId, frame: &[u8]) {
         if self
             .iface_by_id(iface)
@@ -6784,10 +6779,6 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
     is_ready()
 }
 
-/// Registers an L2 network device (wired Ethernet, bare-metal Wi-Fi, or future userspace driver)
-/// into the network stack. Succeeds even when it is the first interface on a machine with no
-/// wired Ethernet NIC, transitioning `is_ready()` from `false` to `true`, and fails closed in
-/// air-gap mode.
 pub(crate) fn register_device(dev: Box<dyn NetDevice>) -> Option<IfaceId> {
     if is_airgap() {
         return None;
@@ -6935,7 +6926,10 @@ pub fn set_active_model(session: Option<&crate::llm_session::LlmSession>) {
         return;
     }
     if let Some(st) = NET_STATE.lock().as_mut() {
-        st.active_model_name = session.map(|s| s.model_name().to_owned()).unwrap_or_default();
+        st.active_model_name.clear();
+        if let Some(s) = session {
+            st.active_model_name.push_str(s.model_name());
+        }
         st.inference = session.map(|s| s.inference());
     }
 }
@@ -6973,37 +6967,23 @@ pub fn summary_line() -> String {
             .filter(|i| i.id != iface.id && i.is_routable())
             .count();
         if iface.is_routable() {
-            let mut ip_buf = [0u8; 15];
-            let n = format_ipv4_buf(iface.ip(), &mut ip_buf);
-            let ip_s = core::str::from_utf8(&ip_buf[..n]).unwrap_or("0.0.0.0");
             let mut s = String::with_capacity(96);
-            let _ = write!(
-                s,
-                "{} {}Mbps | {}:{} KVM/API | :{} VNC",
-                drv,
-                iface.speed_mbps,
-                ip_s,
-                API_PORT,
-                st.vnc_port()
+            write_net_summary_routable_into(
+                &NetRoutableSummary {
+                    drv,
+                    speed_mbps: iface.speed_mbps,
+                    ip: iface.ip(),
+                    api_port: API_PORT,
+                    vnc_port: st.vnc_port(),
+                    extra_ifaces: extra,
+                },
+                &mut s,
             );
-            if extra > 0 {
-                let _ = write!(s, " (+{extra} iface)");
-            }
             s
         } else {
-            let mut mac_buf = [0u8; 17];
-            format_mac_buf(iface.mac, &mut mac_buf);
-            let mac_s = core::str::from_utf8(&mac_buf).unwrap_or("00:00:00:00:00:00");
-            format!(
-                "{} ({}) | MAC {}",
-                drv,
-                if iface.link_up {
-                    "link UP, no DHCP"
-                } else {
-                    "link DOWN"
-                },
-                mac_s
-            )
+            let mut s = String::with_capacity(drv.len() + 48);
+            write_net_summary_unroutable_into(drv, iface.link_up, iface.mac, &mut s);
+            s
         }
     } else {
         String::from("offline")
@@ -7936,7 +7916,8 @@ pub fn ping(target: &str, count: usize) -> Result<String, &'static str> {
             .resolve_route_and_mac(None, dst_ip, 800)
             .ok_or("ARP resolution failed for target/gateway")?;
         let ident = 0x434Fu16; // "CO"
-        let mut rtts_us: Vec<u64> = Vec::with_capacity(n_pings);
+        let mut rtts_us = [0u64; 8];
+        let mut rtt_count = 0usize;
         let mut buf = [0u8; BUF_SIZE];
 
         for seq in 1..=(n_pings as u16) {
@@ -7963,7 +7944,10 @@ pub fn ping(target: &str, count: usize) -> Result<String, &'static str> {
                         && r.ident == ident
                         && r.seq == seq
                     {
-                        rtts_us.push(cpu::now_nanos().saturating_sub(t0) / 1_000);
+                        if rtt_count < rtts_us.len() {
+                            rtts_us[rtt_count] = cpu::now_nanos().saturating_sub(t0) / 1_000;
+                            rtt_count += 1;
+                        }
                         break;
                     }
                     st.handle_background_frame(rx_iface, f);
@@ -7973,24 +7957,9 @@ pub fn ping(target: &str, count: usize) -> Result<String, &'static str> {
             fb::pump_live_without_net();
         }
 
-        let mut ip_buf = [0u8; 15];
-        let ip_n = format_ipv4_buf(dst_ip, &mut ip_buf);
-        let ip_s = core::str::from_utf8(&ip_buf[..ip_n]).unwrap_or("0.0.0.0");
-        if rtts_us.is_empty() {
-            return Ok(format!(
-                "ping {target} ({ip_s}): 0/{n_pings} replies (100% loss)"
-            ));
-        }
-        let min = *rtts_us.iter().min().unwrap_or(&0);
-        let max = *rtts_us.iter().max().unwrap_or(&0);
-        let avg = rtts_us.iter().sum::<u64>() / (rtts_us.len() as u64);
-        Ok(format!(
-            "ping {target} ({ip_s}): {}/{} replies | rtt min={min}us avg={avg}us max={max}us ({}.{:02}ms avg)",
-            rtts_us.len(),
-            n_pings,
-            avg / 1000,
-            (avg % 1000) / 10
-        ))
+        let mut out = String::with_capacity(target.len() + 96);
+        write_net_ping_summary_into(target, dst_ip, n_pings, &rtts_us[..rtt_count], &mut out);
+        Ok(out)
     }
 }
 
@@ -8086,7 +8055,8 @@ pub fn tcp_port_scan(target: &str, ports: &[u16]) -> Result<String, &'static str
         let (route, dst_mac) = st
             .resolve_route_and_mac(None, dst_ip, 800)
             .ok_or("ARP resolution failed")?;
-        let mut open = Vec::with_capacity(list.len().min(24));
+        let mut open = [0u16; 24];
+        let mut open_count = 0usize;
         let mut closed = 0usize;
         let mut filtered = 0usize;
         let mut buf = [0u8; BUF_SIZE];
@@ -8129,18 +8099,20 @@ pub fn tcp_port_scan(target: &str, ports: &[u16]) -> Result<String, &'static str
                 core::hint::spin_loop();
             }
             match state {
-                1 => open.push(port),
+                1 => {
+                    if open_count < open.len() {
+                        open[open_count] = port;
+                        open_count += 1;
+                    }
+                }
                 2 => closed += 1,
                 _ => filtered += 1,
             }
             fb::pump_live_without_net();
         }
-        let mut ip_buf = [0u8; 15];
-        let ip_n = format_ipv4_buf(dst_ip, &mut ip_buf);
-        let ip_s = core::str::from_utf8(&ip_buf[..ip_n]).unwrap_or("0.0.0.0");
-        Ok(format!(
-            "TCP SYN scan {target} ({ip_s}): open={open:?} | closed={closed} filtered={filtered}"
-        ))
+        let mut out = String::with_capacity(target.len() + 72 + open_count * 7);
+        write_net_tcp_scan_summary_into(target, dst_ip, &open[..open_count], closed, filtered, &mut out);
+        Ok(out)
     }
 }
 
@@ -8256,16 +8228,15 @@ pub fn http_get(url_or_host: &str) -> Result<String, &'static str> {
             st.send_tcp_on(tuple, our_seq, peer_seq, TCP_ACK | TCP_PSH, &req_buf[..len]);
             len
         } else {
-            let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: CranOS/0.9\r\nConnection: close\r\n\r\n"
-            );
+            let mut req = String::with_capacity(path.len() + host.len() + 72);
+            write_net_http_get_fallback_into(path, host, &mut req);
             st.send_tcp_on(tuple, our_seq, peer_seq, TCP_ACK | TCP_PSH, req.as_bytes());
             req.len()
         };
         our_seq = our_seq.wrapping_add(req_len as u32);
 
         // 3. Receive response chunks up to 2.5 KiB
-        let mut resp = Vec::new();
+        let mut resp = Vec::with_capacity(2600);
         let dl2 = cpu::now_nanos() + 2_000_000_000;
         while cpu::now_nanos() < dl2 && resp.len() < 2600 {
             if let Some((rx_iface, n)) = st.recv_frame_any(&mut buf) {
@@ -8334,10 +8305,9 @@ impl NetTcpStream {
             let (route, dst_mac) = st
                 .resolve_route_and_mac(None, dst_ip, 1200)
                 .ok_or_else(|| {
-                    let mut ip_buf = [0u8; 15];
-                    let n = format_ipv4_buf(dst_ip, &mut ip_buf);
-                    let ip_s = core::str::from_utf8(&ip_buf[..n]).unwrap_or("0.0.0.0");
-                    format!("ARP resolve failed for {ip_s}")
+                    let mut msg = String::with_capacity(40);
+                    write_net_arp_resolve_err_into(dst_ip, &mut msg);
+                    msg
                 })?;
             let sport = st.ephemeral_port;
             st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
@@ -8389,20 +8359,18 @@ impl NetTcpStream {
                                 closed: false,
                             });
                         } else if (seg.flags & TCP_RST) != 0 {
-                            let mut ip_buf = [0u8; 15];
-                            let n = format_ipv4_buf(dst_ip, &mut ip_buf);
-                            let ip_s = core::str::from_utf8(&ip_buf[..n]).unwrap_or("0.0.0.0");
-                            return Err(format!("TCP connection refused by {ip_s}:{dport}"));
+                            let mut msg = String::with_capacity(48);
+                            write_net_tcp_refused_err_into(dst_ip, dport, &mut msg);
+                            return Err(msg);
                         }
                     }
                     st.handle_background_frame(rx_iface, f);
                 }
                 core::hint::spin_loop();
             }
-            let mut ip_buf = [0u8; 15];
-            let n = format_ipv4_buf(dst_ip, &mut ip_buf);
-            let ip_s = core::str::from_utf8(&ip_buf[..n]).unwrap_or("0.0.0.0");
-            Err(format!("TCP connect timeout to {ip_s}:{dport}"))
+            let mut msg = String::with_capacity(48);
+            write_net_tcp_timeout_err_into(dst_ip, dport, &mut msg);
+            Err(msg)
         }
     }
 

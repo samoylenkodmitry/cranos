@@ -6,7 +6,6 @@ mod model_fence;
 use model_fence::ModelFence;
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,6 +22,19 @@ use crate::nvgpu::{
 use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 use crate::sync::SpinMutex;
+use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
+    NvexecBenchSummary, NvexecDebugVaSummary, NvexecInitNote, NvexecProbe3dJson, NvexecTimeoutDiag,
+    NvexecVramLayoutErrArgs, write_nvexec_bench_summary_into, write_nvexec_compute_timeout_err_into,
+    write_nvexec_debug_va_summary_into, write_nvexec_dma_mismatch_err_into,
+    write_nvexec_f32_mismatch_err_into, write_nvexec_fence_busy_err_into,
+    write_nvexec_fixed_range_err_into, write_nvexec_gsp_events_err_into,
+    write_nvexec_init_note_into, write_nvexec_packet_exceeds_err_into,
+    write_nvexec_prefixed_display_err_into, write_nvexec_probe_3d_json_into,
+    write_nvexec_promote_fail_err_into, write_nvexec_promote_missing_err_into,
+    write_nvexec_sysmem_alloc_err_into, write_nvexec_timeout_diag_into,
+    write_nvexec_turing_3d_dual_err_into, write_nvexec_turing_3d_retry_err_into,
+    write_nvexec_vram_exhausted_err_into, write_nvexec_vram_layout_err_into,
+};
 use cranos_runtime::nvgpu_host_hotpath::{
     PteDiagKind, push_fifo_engine_entry_into, write_pte_diag_into,
 };
@@ -36,8 +48,6 @@ use cranos_runtime::vram_layout::{
     encode_turing_pte_run, push_c5b5_copy_cmd, push_c5b5_sem_release, responsive_ui_vram_budget,
 };
 
-/// Computes one non-overlapping physical VRAM layout from live UEFI GOP geometry and
-/// [`responsive_ui_vram_budget`] BEFORE GPU page tables or the GDDR6 compute/LLM arena are placed.
 fn compute_live_vram_layout() -> Result<VramLayout, String> {
     let (fb_off, pitch_bytes, scanout_rows, scanout_w, scanout_h) =
         match (fb::live_fb_info(), nvgpu::gpu_bar1_phys()) {
@@ -70,7 +80,15 @@ fn compute_live_vram_layout() -> Result<VramLayout, String> {
         swap_slots: budget.buffers_per_display,
         swap_include_block_linear: true,
     })
-    .map_err(|e| format!("VramLayout::compute failed ({e:?}) for off={fb_off:#x} pitch={pitch_bytes} rows={scanout_rows}"))
+    .map_err(|e| {
+        let mut msg = String::with_capacity(96);
+        write_nvexec_vram_layout_err_into(
+            &e,
+            NvexecVramLayoutErrArgs { fb_off, pitch_bytes, scanout_rows },
+            &mut msg,
+        );
+        msg
+    })
 }
 
 // All GPU VAs stay inside [64 GiB .. 512 GiB) (< 1 TiB = 1 << 40) so addr >> 8 fits in 32 bits
@@ -183,7 +201,6 @@ pub fn nvm_hdr(subc: u32, mthd: u32, count: u32) -> u32 {
     (2u32 << 28) | (count << 16) | (subc << 13) | (mthd >> 2)
 }
 
-/// Shadow node for our sparse 5-level Turing MMU VER2 page table tree (stored in VRAM).
 struct PtNode {
     vram_paddr: u64,
     children: Vec<(u16, Box<PtNode>)>,
@@ -258,11 +275,13 @@ impl GpuMmu {
         let pa = align_up(self.vram_cur, a);
         let end = pa.checked_add(s).ok_or_else(|| String::from("VRAM overflow"))?;
         if end > self.layout.vram_alloc_limit {
-            return Err(format!(
-                "VRAM exhausted: need {} MiB, only {} MiB left",
+            let mut msg = String::with_capacity(64);
+            write_nvexec_vram_exhausted_err_into(
                 s >> 20,
-                self.layout.vram_alloc_limit.saturating_sub(pa) >> 20
-            ));
+                self.layout.vram_alloc_limit.saturating_sub(pa) >> 20,
+                &mut msg,
+            );
+            return Err(msg);
         }
         self.vram_cur = end;
         Ok(pa)
@@ -301,7 +320,6 @@ impl GpuMmu {
         pramin_write(bar0, pa, &buf);
     }
 
-    /// Ensures PDE3 -> PDE2 -> PDE1 exist for `va` and returns their 3 VRAM physical addresses.
     fn ensure_top3(&mut self, va: u64) -> Result<[u64; 3], String> {
         let i0 = ((va >> 47) & 0x3) as u16;
         let i1 = ((va >> 38) & 0x1FF) as u16;
@@ -497,7 +515,6 @@ impl GpuMmu {
         Ok(())
     }
 
-    /// Maps a physically contiguous range (VRAM or coherent sysmem) using pitch PTE kind `0`.
     fn map_range(
         &mut self,
         va_start: u64,
@@ -548,8 +565,11 @@ impl GpuMmu {
     fn valloc_sysmem(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
         let a = align.max(0x1000);
         let sz = align_up(size.max(1), 0x1000);
-        let pa = mem::alloc_dma_zeroed(sz as usize, a as usize)
-            .ok_or_else(|| format!("alloc {} KiB coherent sysmem failed", sz >> 10))?;
+        let pa = mem::alloc_dma_zeroed(sz as usize, a as usize).ok_or_else(|| {
+            let mut msg = String::with_capacity(48);
+            write_nvexec_sysmem_alloc_err_into(sz >> 10, &mut msg);
+            msg
+        })?;
         let va = self.alloc_va(sz, a);
         self.map_range(va, pa, sz, true, true, false, false)?;
         Ok((va, pa))
@@ -709,10 +729,6 @@ impl QmdV203 {
         self.set_bits(138, 138, 0);
         self.set_bits(369, 368, 3); // CWD_MEMBAR_TYPE = L1_MEMBAR for interior chained QMD
     }
-
-    pub fn set_grid_x(&mut self, grid_x: u32) {
-        self.set_bits(415, 384, grid_x as u64); // CTA_RASTER_WIDTH
-    }
 }
 
 /// Initializes standard `sm_75` driver header words in `cbuf0[0..0x160]`.
@@ -822,41 +838,44 @@ impl GpChannel {
                 let sm_wesr = rd32_pub(bar0, 0x419E48);
                 let sm_wpc = rd32_pub(bar0, 0x419E50);
                 let tex_esr = rd32_pub(bar0, 0x419A04);
-                return Err(format!(
-                    "{} timeout: sem={} want={} GPGet={} GPPut={} chid={} tok={:#x} ccsr=({:#x},{:#x}) r_userd={:#x}(want={:#x}) r_gp={:#x} r_gpos={:#x} r_cid={} intr=({:#x},{:#x}) pgr=(intr={:#x},exc={:#x},cls={:#x},st={:#x},mthd={:#x},ta={:#x},td={:#x},sm={:#x}/{:#x}@{:#x},tex={:#x}) fault=({:#x},{:#x},st={:#x},{}) errs={:?}",
-                    label,
-                    cur,
-                    target,
-                    u32::from_le_bytes(gp_get_b),
-                    u32::from_le_bytes(gp_put_b),
-                    self.chid,
-                    self.token,
-                    ccsr0,
-                    ccsr1,
-                    u64::from_le_bytes(r_userd),
-                    self.userd_vram_pa,
-                    u64::from_le_bytes(r_gp),
-                    u64::from_le_bytes(r_gpstate),
-                    u32::from_le_bytes(r_chid),
-                    pfifo_intr,
-                    pbdma0_intr,
-                    pgr_intr,
-                    pgr_exc,
-                    pgr_clserr,
-                    pgr_stat,
-                    pgr_taddr & 0x3FFC,
-                    pgr_taddr,
-                    pgr_tdata,
-                    sm_gesr,
-                    sm_wesr,
-                    sm_wpc,
-                    tex_esr,
-                    rd32_pub(bar0, 0x0010_0E4C),
-                    rd32_pub(bar0, 0x0010_0E50),
-                    rd32_pub(bar0, 0x0010_0E60),
-                    fb_dump,
-                    errs
-                ));
+                let mut msg = String::with_capacity(384 + fb_dump.len() + errs.len() * 32);
+                write_nvexec_timeout_diag_into(
+                    &NvexecTimeoutDiag {
+                        label,
+                        cur,
+                        target,
+                        gp_get: u32::from_le_bytes(gp_get_b),
+                        gp_put: u32::from_le_bytes(gp_put_b),
+                        chid: self.chid,
+                        token: self.token,
+                        ccsr0,
+                        ccsr1,
+                        r_userd: u64::from_le_bytes(r_userd),
+                        want_userd: self.userd_vram_pa,
+                        r_gp: u64::from_le_bytes(r_gp),
+                        r_gpos: u64::from_le_bytes(r_gpstate),
+                        r_cid: u32::from_le_bytes(r_chid),
+                        pfifo_intr,
+                        pbdma0_intr,
+                        pgr_intr,
+                        pgr_exc,
+                        pgr_clserr,
+                        pgr_stat,
+                        pgr_taddr,
+                        pgr_tdata,
+                        sm_gesr,
+                        sm_wesr,
+                        sm_wpc,
+                        tex_esr,
+                        fault0: rd32_pub(bar0, 0x0010_0E4C),
+                        fault1: rd32_pub(bar0, 0x0010_0E50),
+                        fault_st: rd32_pub(bar0, 0x0010_0E60),
+                        fb_dump: &fb_dump,
+                    },
+                    &errs,
+                    &mut msg,
+                );
+                return Err(msg);
             }
             core::hint::spin_loop();
         }
@@ -1053,7 +1072,6 @@ pub fn is_shared_compute_ready() -> bool {
     }
 }
 
-/// The registers of the card while the GPU service works with it.
 pub(crate) fn shared_bar0() -> Option<u64> {
     match unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref() } {
         Some(ComputeState { backend: ComputeBackend::Shared(card), .. }) if !card.is_lost() => Some(card.bar0()),
@@ -1438,10 +1456,15 @@ impl ComputeState {
         let n = self.native_mut()?;
         let sz = align_up(size.max(1), 0x1000);
         if !n.mmu.layout.covers_fixed_ui_range(phys, sz) {
-            return Err(format!(
-                "map_vram_fixed_kind out of UI reserve: phys={:#x} sz={:#x} limit={:#x}",
-                phys, sz, n.mmu.layout.pt_vram_base
-            ));
+            let mut msg = String::with_capacity(96);
+            write_nvexec_fixed_range_err_into(
+                "map_vram_fixed_kind",
+                phys,
+                sz,
+                n.mmu.layout.pt_vram_base,
+                &mut msg,
+            );
+            return Err(msg);
         }
         let va = n.mmu.alloc_va(sz, 0x1000);
         n.mmu.map_range_kind(va, phys, sz, false, false, false, false, kind)?;
@@ -1454,10 +1477,15 @@ impl ComputeState {
         let n = self.native_mut()?;
         let sz = align_up(size.max(1), 0x1000);
         if !n.mmu.layout.covers_fixed_ui_range(phys, sz) {
-            return Err(format!(
-                "map_vram_fixed out of UI reserve: phys={:#x} sz={:#x} limit={:#x}",
-                phys, sz, n.mmu.layout.pt_vram_base
-            ));
+            let mut msg = String::with_capacity(96);
+            write_nvexec_fixed_range_err_into(
+                "map_vram_fixed",
+                phys,
+                sz,
+                n.mmu.layout.pt_vram_base,
+                &mut msg,
+            );
+            return Err(msg);
         }
         let align = if (phys & ((2 << 20) - 1)) == 0 && sz >= (2 << 20) {
             2 << 20
@@ -2270,7 +2298,9 @@ impl ComputeState {
         match &mut self.backend {
             ComputeBackend::Native(n) => {
                 if !n.model_fence.arm(target, deadline) {
-                    return Err(format!("{label}: model fence busy or out of sequence"));
+                    let mut msg = String::with_capacity(label.len() + 40);
+                    write_nvexec_fence_busy_err_into(label, &mut msg);
+                    return Err(msg);
                 }
                 self.submit_qmd_chain_async(first_qmd_va)
             }
@@ -2292,7 +2322,9 @@ impl ComputeState {
                 if cpu::now_nanos() < deadline {
                     return Ok(false);
                 }
-                Err(format!("{label}: native model compute timeout (target={target})"))
+                let mut msg = String::with_capacity(label.len() + 48);
+                write_nvexec_compute_timeout_err_into(label, target, &mut msg);
+                Err(msg)
             }
             ComputeBackend::Shared(s) => s.poll_compute_sem(target, deadline, label),
         }
@@ -2330,14 +2362,18 @@ impl ComputeState {
         match &self.backend {
             ComputeBackend::Native(n) => {
                 let s = with_vas_manager(|mgr| mgr.summary());
-                format!(
-                    "native(pdb={:#x},vas_id={:?},active_vases={},mappings={},pending_tlb={})",
-                    n.mmu.root.vram_paddr,
-                    n.vas_id.map(GpuVasId::raw),
-                    s.active_vases,
-                    s.total_active_mappings,
-                    s.pending_tlb_tickets
-                )
+                let mut out = String::with_capacity(112);
+                write_nvexec_debug_va_summary_into(
+                    NvexecDebugVaSummary {
+                        root_pdb: n.mmu.root.vram_paddr,
+                        vas_id_raw: n.vas_id.map(GpuVasId::raw),
+                        active_vases: s.active_vases,
+                        total_active_mappings: s.total_active_mappings,
+                        pending_tlb_tickets: s.pending_tlb_tickets,
+                    },
+                    &mut out,
+                );
+                out
             }
             ComputeBackend::Shared(s) => s.debug_va_summary(),
         }
@@ -2435,7 +2471,11 @@ fn promote_ctx(
         } else {
             let prev = golden_bufs
                 .and_then(|s| s.iter().find(|e| e.0 == d.id))
-                .ok_or_else(|| format!("promote_ctx({}): missing golden buf {}", label, d.id))?;
+                .ok_or_else(|| {
+                    let mut msg = String::with_capacity(label.len() + 40);
+                    write_nvexec_promote_missing_err_into(label, d.id, &mut msg);
+                    msg
+                })?;
             (prev.1, prev.2)
         };
         let off = 48 + (count as usize) * 32;
@@ -2451,8 +2491,11 @@ fn promote_ctx(
     }
     wr32_le(&mut params, 40, count);
     mmu.flush_tlb();
-    nvgpu::rpc_rm_control(client, subdev, CMD_GPU_PROMOTE_CTX, &params)
-        .map_err(|e| format!("promote_ctx({}, n={}): {}", label, count, e))?;
+    nvgpu::rpc_rm_control(client, subdev, CMD_GPU_PROMOTE_CTX, &params).map_err(|e| {
+        let mut msg = String::with_capacity(label.len() + e.len() + 32);
+        write_nvexec_promote_fail_err_into(label, count, &e, &mut msg);
+        msg
+    })?;
     Ok(out)
 }
 
@@ -2522,7 +2565,9 @@ pub fn init_compute() -> Result<String, String> {
             if errs.is_empty() {
                 Err(e)
             } else {
-                Err(format!("{} | gsp_events={:?}", e, errs))
+                let mut msg = String::with_capacity(e.len() + 20 + errs.len() * 32);
+                write_nvexec_gsp_events_err_into(&e, &errs, &mut msg);
+                Err(msg)
             }
         }
     }
@@ -2711,8 +2756,11 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         let (sem_va, sem_sys_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
 
         // Pre-populate instance block PDB (gp100_vmm_join + gv100_vmm_join).
-        let (pdb_lo, pdb_hi) = encode_instance_block_pdb(mmu.root.vram_paddr)
-            .map_err(|e| format!("invalid root PDB: {e}"))?;
+        let (pdb_lo, pdb_hi) = encode_instance_block_pdb(mmu.root.vram_paddr).map_err(|e| {
+            let mut msg = String::with_capacity(64);
+            write_nvexec_prefixed_display_err_into("invalid root PDB: ", &e, &mut msg);
+            msg
+        })?;
         let mut pdb_hdr = [0u8; 8];
         wr32_le(&mut pdb_hdr, 0, pdb_lo);
         wr32_le(&mut pdb_hdr, 4, pdb_hi);
@@ -2957,14 +3005,17 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         .vram_alloc_limit
         .saturating_sub(mmu.vram_cur)
         >> 20;
-    let note = format!(
-        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x} free_vram={}MiB kernels=12",
-        compute_ch.token,
-        compute_ch.gp_get(bar0),
-        copy_ch.token,
-        copy_ch.gp_get(bar0),
-        pstate_init,
-        free_mib,
+    let mut note = String::with_capacity(128);
+    write_nvexec_init_note_into(
+        NvexecInitNote {
+            compute_token: compute_ch.token,
+            compute_gp_get: compute_ch.gp_get(bar0),
+            copy_token: copy_ch.token,
+            copy_gp_get: copy_ch.gp_get(bar0),
+            pstate_init,
+            free_mib,
+        },
+        &mut note,
     );
     kprintln!("[nvgpu] {}", note);
 
@@ -3083,12 +3134,19 @@ impl ComputeState {
                     let h_priv = gen_h(&mut n.next_rm_handle);
                     nvgpu::rpc_rm_alloc(PRIV_ROOT, n.priv_gr_ch, h_priv, TURING_A, &[])
                         .map_err(|pe| {
-                            format!("user 0xC597 failed ({first_err}); golden 0xC597 failed ({pe})")
+                            let mut msg =
+                                String::with_capacity(first_err.len() + pe.len() + 56);
+                            write_nvexec_turing_3d_dual_err_into(&first_err, &pe, &mut msg);
+                            msg
                         })?;
                     golden_primed = true;
                     let h_retry = gen_h(&mut n.next_rm_handle);
                     nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_retry, TURING_A, &[])
-                        .map_err(|ue| format!("golden 0xC597 ok, user retry failed ({ue})"))?;
+                        .map_err(|ue| {
+                            let mut msg = String::with_capacity(ue.len() + 44);
+                            write_nvexec_turing_3d_retry_err_into(&ue, &mut msg);
+                            msg
+                        })?;
                     h_retry
                 }
             };
@@ -3100,7 +3158,6 @@ impl ComputeState {
         Ok((obj, golden_primed))
     }
 
-    /// Submits raw pushbuffer words on the GR channel followed by a 64-bit WFI semaphore release.
     fn release_gr_sem(&mut self) -> Result<u32, String> {
         let n = self.native_mut()?;
         n.compute_ch.sem_seq = n.compute_ch.sem_seq.wrapping_add(1);
@@ -3140,9 +3197,9 @@ impl ComputeState {
                 let next = (end + step).min(methods.len());
                 if next - off > PUSHBUF_DWORDS {
                     if end == off {
-                        return Err(format!(
-                            "{label}: single NVM packet ({step} dwords) exceeds {PUSHBUF_DWORDS}"
-                        ));
+                        let mut msg = String::with_capacity(label.len() + 56);
+                        write_nvexec_packet_exceeds_err_into(label, step, PUSHBUF_DWORDS, &mut msg);
+                        return Err(msg);
                     }
                     break;
                 }
@@ -3185,13 +3242,12 @@ pub fn probe_turing_3d() -> Result<String, String> {
             golden_primed,
             seq
         );
-        Ok(format!(
-            "{{\"ok\":true,\"class\":\"0xC597\",\"subchannel\":0,\"obj\":\"{:#x}\",\"golden_primed\":{},\"sem\":{},\"gp_get\":{}}}\n",
-            obj,
-            golden_primed,
-            seq,
-            gp_get
-        ))
+        let mut body = String::with_capacity(128);
+        write_nvexec_probe_3d_json_into(
+            NvexecProbe3dJson { obj, golden_primed, sem: seq, gp_get },
+            &mut body,
+        );
+        Ok(body)
     })
 }
 
@@ -3248,10 +3304,9 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     dma_sys.read_bytes(0, back_bytes)?;
     for i in (0..back.len()).step_by(257) {
         if back[i] != pattern[i] {
-            return Err(format!(
-                "DMA verify mismatch at {}: got {:#x} want {:#x}",
-                i, back[i], pattern[i]
-            ));
+            let mut msg = String::with_capacity(72);
+            write_nvexec_dma_mismatch_err_into(i, back[i], pattern[i], &mut msg);
+            return Err(msg);
         }
     }
 
@@ -3290,10 +3345,9 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     for i in (0..n).step_by(17) {
         let want = host_a[i] + host_b[i];
         if (host_c[i] - want).abs() > 1e-5 {
-            return Err(format!(
-                "vec_add mismatch at {}: got {} want {}",
-                i, host_c[i], want
-            ));
+            let mut msg = String::with_capacity(72);
+            write_nvexec_f32_mismatch_err_into("vec_add", i, host_c[i], want, &mut msg);
+            return Err(msg);
         }
     }
 
@@ -3334,10 +3388,9 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     for i in (0..n).step_by(31) {
         let want = host_a[i] + 2.0 * host_b[i];
         if (host_c[i] - want).abs() > 1e-4 {
-            return Err(format!(
-                "qmd_chain mismatch at {}: got {} want {}",
-                i, host_c[i], want
-            ));
+            let mut msg = String::with_capacity(72);
+            write_nvexec_f32_mismatch_err_into("qmd_chain", i, host_c[i], want, &mut msg);
+            return Err(msg);
         }
     }
 
@@ -3436,21 +3489,19 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     let pstate_now = st.query_pstate();
     let mode = if st.is_shared_card() { "shared" } else { "native" };
 
-    let summary = format!(
-        "mode={} dma_h2d={}.{}GB/s dma_d2h={}.{}GB/s vec_add=ok(262144) qmd_chain=ok bw_read={}.{}GB/s matvec_dp4a={}.{}GB/s matvec_chain16={}.{}GB/s pstate={:#x} temp={}C",
-        mode,
-        h2d_gbs_x10 / 10,
-        h2d_gbs_x10 % 10,
-        d2h_gbs_x10 / 10,
-        d2h_gbs_x10 % 10,
-        gddr_gbs_x10 / 10,
-        gddr_gbs_x10 % 10,
-        mv_gbs_x10 / 10,
-        mv_gbs_x10 % 10,
-        mc_gbs_x10 / 10,
-        mc_gbs_x10 % 10,
-        pstate_now,
-        nvgpu::gpu_temp_c(),
+    let mut summary = String::with_capacity(192);
+    write_nvexec_bench_summary_into(
+        &NvexecBenchSummary {
+            mode,
+            h2d_gbs_x10,
+            d2h_gbs_x10,
+            gddr_gbs_x10,
+            mv_gbs_x10,
+            mc_gbs_x10,
+            pstate_now,
+            temp_c: nvgpu::gpu_temp_c(),
+        },
+        &mut summary,
     );
     kprintln!("[nvgpu-bench] {}", summary);
     Ok(summary)

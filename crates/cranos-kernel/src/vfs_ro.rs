@@ -1393,13 +1393,29 @@ pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRe
 }
 
 fn ambient_root_entries() -> Vec<VfsDirEntry> {
-    let mut out = Vec::with_capacity(16);
+    use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::vfs_ambient_root_capacity;
+    let ext4_count = crate::ext4::volume_count();
+    let ntfs_count = crate::ntfs::volume_count();
+    let exfat_count = crate::exfat::volume_count();
+    let iso_count = crate::iso9660::volume_count();
+    let sticks = crate::sticks::open_volumes();
+    let has_esp = crate::fat32::esp_count() > 0;
+    let has_data = crate::fat32::data_count() > 0;
+    let mut out = Vec::with_capacity(vfs_ambient_root_capacity(
+        ext4_count,
+        ntfs_count,
+        exfat_count,
+        iso_count,
+        sticks.len(),
+        has_esp,
+        has_data,
+    ));
     let mut name_buf = [0u8; 24];
     for (prefix, count) in [
-        ("vol", crate::ext4::volume_count()),
-        ("ntfs", crate::ntfs::volume_count()),
-        ("exfat", crate::exfat::volume_count()),
-        ("iso", crate::iso9660::volume_count()),
+        ("vol", ext4_count),
+        ("ntfs", ntfs_count),
+        ("exfat", exfat_count),
+        ("iso", iso_count),
     ] {
         for idx in 0..count {
             if let Some(name) = format_vol_name_stack(prefix, idx, &mut name_buf) {
@@ -1426,15 +1442,15 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
             }
         }
     }
-    out.extend(crate::sticks::open_volumes().into_iter().map(|name| VfsDirEntry { name, is_dir: true, size: 0 }));
-    if crate::fat32::list_dir("/").is_ok() {
+    out.extend(sticks.into_iter().map(|name| VfsDirEntry { name, is_dir: true, size: 0 }));
+    if has_esp {
         out.push(VfsDirEntry {
             name: String::from("esp0"),
             is_dir: true,
             size: 0,
         });
     }
-    if crate::fat32::list_dir("/data").is_ok() {
+    if has_data {
         out.push(VfsDirEntry {
             name: String::from("data"),
             is_dir: true,
@@ -1450,28 +1466,37 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
 }
 
 fn list_scoped(snap: &SessionSnapshot, acc: &ScopedAccess) -> Result<Vec<VfsDirEntry>, i16> {
+    use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
+        vfs_scoped_root_extra_len, vfs_u64_dec_len,
+    };
     match acc.target {
         ScopedVfsTarget::ScopedRoot => {
+            let has_home = snap.dir_home.is_some();
+            let has_grants = snap.allow_grants || !snap.grants.is_empty();
+            let has_mounts = !snap.mounts.is_empty();
+            let extra = vfs_scoped_root_extra_len(has_home, has_grants, has_mounts);
             let mut out = if snap.full_ro {
-                ambient_root_entries()
+                let mut entries = ambient_root_entries();
+                entries.reserve(extra);
+                entries
             } else {
-                Vec::new()
+                Vec::with_capacity(extra)
             };
-            if snap.dir_home.is_some() {
+            if has_home {
                 out.push(VfsDirEntry {
                     name: String::from("home"),
                     is_dir: true,
                     size: 0,
                 });
             }
-            if snap.allow_grants || !snap.grants.is_empty() {
+            if has_grants {
                 out.push(VfsDirEntry {
                     name: String::from("grants"),
                     is_dir: true,
                     size: 0,
                 });
             }
-            if !snap.mounts.is_empty() {
+            if has_mounts {
                 out.push(VfsDirEntry {
                     name: String::from("mounts"),
                     is_dir: true,
@@ -1480,19 +1505,19 @@ fn list_scoped(snap: &SessionSnapshot, acc: &ScopedAccess) -> Result<Vec<VfsDirE
             }
             Ok(out)
         }
-        ScopedVfsTarget::GrantsRoot => Ok(snap
-            .grants
-            .iter()
-            .map(|g| {
-                let mut name = String::new();
+        ScopedVfsTarget::GrantsRoot => {
+            let mut out = Vec::with_capacity(snap.grants.len());
+            for g in &snap.grants {
+                let mut name = String::with_capacity(vfs_u64_dec_len(g.id));
                 write_u64_string_into(g.id, &mut name);
-                VfsDirEntry {
+                out.push(VfsDirEntry {
                     name,
                     is_dir: true,
                     size: 0,
-                }
-            })
-            .collect()),
+                });
+            }
+            Ok(out)
+        }
         ScopedVfsTarget::GrantIdDir { id } => {
             let g = snap
                 .grants
@@ -1506,15 +1531,17 @@ fn list_scoped(snap: &SessionSnapshot, acc: &ScopedAccess) -> Result<Vec<VfsDirE
                 size,
             }])
         }
-        ScopedVfsTarget::MountsRoot => Ok(snap
-            .mounts
-            .iter()
-            .map(|m| VfsDirEntry {
-                name: m.alias.clone(),
-                is_dir: true,
-                size: 0,
-            })
-            .collect()),
+        ScopedVfsTarget::MountsRoot => {
+            let mut out = Vec::with_capacity(snap.mounts.len());
+            for m in &snap.mounts {
+                out.push(VfsDirEntry {
+                    name: m.alias.clone(),
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+            Ok(out)
+        }
         ScopedVfsTarget::Host(ref target) => {
             check_direct_read(acc)?;
             list_host_target(target)
@@ -1587,25 +1614,29 @@ fn list_host_target(target: &HostVfsTarget) -> Result<Vec<VfsDirEntry>, i16> {
         HostVfsTarget::Usb { .. } => Err(STATUS_EIO),
         HostVfsTarget::Esp { rel, .. } | HostVfsTarget::Data { rel, .. } => {
             let list = crate::fat32::list_dir(rel).map_err(|_| STATUS_ENOENT)?;
-            Ok(list
-                .into_iter()
-                .filter(|(name, _, _)| !crate::wifi::is_restricted_secret_path(name))
-                .map(|(name, is_dir, size)| VfsDirEntry {
-                    name,
-                    is_dir,
-                    size: size as u64,
-                })
-                .collect())
+            let mut out = Vec::with_capacity(list.len());
+            for (name, is_dir, size) in list {
+                if !crate::wifi::is_restricted_secret_path(&name) {
+                    out.push(VfsDirEntry {
+                        name,
+                        is_dir,
+                        size: size as u64,
+                    });
+                }
+            }
+            Ok(out)
         }
         HostVfsTarget::Ram { is_root: true, .. } => {
-            let mut out: Vec<VfsDirEntry> = crate::cranscript::ram_list()
-                .into_iter()
-                .map(|(name, sz)| VfsDirEntry {
-                    name: String::from(name.trim_start_matches("/ram/")),
+            use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::vfs_ram_entry_name;
+            let raw = crate::cranscript::ram_list();
+            let mut out = Vec::with_capacity(raw.len());
+            for (name, sz) in raw {
+                out.push(VfsDirEntry {
+                    name: String::from(vfs_ram_entry_name(&name)),
                     is_dir: false,
                     size: sz as u64,
-                })
-                .collect();
+                });
+            }
             out.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(out)
         }

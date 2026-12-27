@@ -232,8 +232,9 @@ impl Fat32Volume {
     }
 
     async fn free_bytes(&self, io: &mut Io) -> Result<u64> {
+        use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::fat32_scan_buf_len;
         let mut free = 0u64;
-        let mut page = vec![0; SCAN];
+        let mut page = vec![0; fat32_scan_buf_len(self.total_clusters, SCAN)];
         let max = self.total_clusters + 2;
         for base in (0..max).step_by(SCAN / 4) {
             let off = self.fat_byte_start + base as u64 * 4;
@@ -254,7 +255,7 @@ impl Fat32Volume {
 
     async fn existing_short_names(&self, io: &mut Io, dir_cluster: u32) -> Result<Vec<[u8; 11]>> {
         let chain = self.cluster_chain(io, dir_cluster, MAX_FOLDER_CLUSTERS).await?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(16);
         let mut cbuf = ClusterBuf::new(self.cluster_bytes);
         for &cl in &chain {
             let base = self.cluster_disk_byte(cl)?;
@@ -277,11 +278,12 @@ impl Fat32Volume {
     // The single ESP writer gathers all free clusters before touching the
     // FAT. An out-of-space failure leaves the old chain and free list intact.
     async fn free_clusters(&self, io: &mut Io, count: usize) -> Result<Vec<u32>> {
+        use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::fat32_scan_buf_len;
         if count == 0 {
             return Ok(Vec::new());
         }
         let mut chain = Vec::with_capacity(count);
-        let mut page = vec![0; SCAN];
+        let mut page = vec![0; fat32_scan_buf_len(self.total_clusters, SCAN)];
         let max = self.total_clusters + 2;
         for base in (0..max).step_by(SCAN / 4) {
             let off = self.fat_byte_start + base as u64 * 4;
@@ -340,8 +342,14 @@ impl Fat32Volume {
         Ok(u32::from_le_bytes(raw) & FAT32_MASK)
     }
 
-    async fn cluster_chain(&self, io: &mut Io, start: u32, max_clusters: usize) -> Result<Vec<u32>> {
-        let mut chain = Vec::new();
+    async fn cluster_chain(
+        &self,
+        io: &mut Io,
+        start: u32,
+        max_clusters: usize,
+    ) -> Result<cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::Fat32ClusterChainBuf<64>> {
+        let mut chain =
+            cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::Fat32ClusterChainBuf::<64>::new();
         let mut cur = start;
         let mut page = [0u8; 4096];
         let mut cached = None;
@@ -402,7 +410,7 @@ impl Fat32Volume {
 
     async fn list_dir_cluster(&self, io: &mut Io, dir_cluster: u32) -> Result<Vec<FatDirEntry>> {
         let chain = self.cluster_chain(io, dir_cluster, MAX_FOLDER_CLUSTERS).await?;
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(16);
         let mut lfn = Fat32LfnAccum::new();
         let mut cbuf = ClusterBuf::new(self.cluster_bytes);
 

@@ -231,6 +231,7 @@ pub mod kernel_session_docs_hotpath;
 pub mod kernel_storage_nvme_zim_elf_hotpath;
 pub mod kernel_sysui_fs_intents_hotpath;
 pub mod kernel_tools_cranscript_snaphost_hotpath;
+pub mod kernel_nvexec_net_fat32_vfs_hotpath;
 pub mod kernel_tools_devloop_zim_hotpath;
 pub mod kernel_wifi_pci_naga_tls_hotpath;
 pub mod kernel_policy_sdk_arbiter_hotpath;

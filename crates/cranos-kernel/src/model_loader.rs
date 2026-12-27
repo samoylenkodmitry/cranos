@@ -430,10 +430,35 @@ struct LoadTask {
     stage: LoadStage,
 }
 
+static MODELS_SCANNING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MODELS_SCANNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MODELS_OFF_UI_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records that GGUF model discovery completed during boot startup.
+pub fn note_models_scanned_at_boot() {
+    MODELS_SCANNED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` once GGUF model discovery has populated the catalog.
+pub fn is_models_scanned() -> bool {
+    MODELS_SCANNED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns `true` while an off-UI-thread GGUF discovery scan is running.
+pub fn is_models_scanning() -> bool {
+    MODELS_SCANNING.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns the total number of completed off-UI-thread GGUF discovery scans.
+pub fn models_off_ui_scan_count() -> u64 {
+    MODELS_OFF_UI_SCANS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Main-loop orchestrator for non-blocking model loads and model-list rescans.
 pub struct ActiveModelLoad {
     task: Option<LoadTask>,
     rescan: Option<Look<Vec<DiscoveredModel>>>,
+    http_list_waiters: Vec<HttpClient>,
 }
 
 impl ActiveModelLoad {
@@ -441,11 +466,21 @@ impl ActiveModelLoad {
         Self {
             task: None,
             rescan: None,
+            http_list_waiters: Vec::new(),
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.task.is_some()
+    }
+
+    /// Returns `true` while an off-UI-thread GGUF discovery scan is currently in flight.
+    pub fn is_scanning_models(&self) -> bool {
+        self.rescan.is_some()
+            || matches!(
+                self.task.as_ref().map(|t| &t.stage),
+                Some(LoadStage::Discovering { .. })
+            )
     }
 
     /// True when the active stage can make immediate progress on Core 0 without sleeping for an AP.
@@ -466,9 +501,30 @@ impl ActiveModelLoad {
         if self.rescan.is_some() {
             return;
         }
+        MODELS_SCANNING.store(true, core::sync::atomic::Ordering::Release);
         let mut look = Look::new();
         look.start(ext4::discover_models_later());
         self.rescan = Some(look);
+    }
+
+    /// Answers `GET /models` off the UI thread, reusing cached results when `!rescan` and already
+    /// scanned or coalescing onto one asynchronous `ext4::discover_models_later()` background task.
+    pub fn start_http_list(
+        &mut self,
+        conn_idx: usize,
+        rescan: bool,
+        shared: &Rc<RefCell<UiShared>>,
+    ) {
+        let Some(client) = HttpClient::new(conn_idx) else {
+            return;
+        };
+        if !rescan && shared.borrow().models_scanned {
+            let body = net::format_models_list_json(&shared.borrow().discovered_models);
+            client.answer(&body);
+            return;
+        }
+        self.http_list_waiters.push(client);
+        self.start_rescan();
     }
 
     /// Starts a non-blocking model load triggered from the desktop UI.
@@ -520,6 +576,7 @@ impl ActiveModelLoad {
                 });
                 s.notify();
             }
+            MODELS_SCANNING.store(true, core::sync::atomic::Ordering::Release);
             let mut look = Look::new();
             look.start(ext4::discover_models_later());
             self.task = Some(LoadTask {
@@ -647,11 +704,28 @@ impl ActiveModelLoad {
             && let Some(models) = look.poll()
         {
             self.rescan = None;
-            let mut s = shared.borrow_mut();
-            s.discovered_models = models;
-            s.models_scanned = true;
-            s.load_error = None;
-            s.notify();
+            MODELS_SCANNING.store(
+                matches!(
+                    self.task.as_ref().map(|t| &t.stage),
+                    Some(LoadStage::Discovering { .. })
+                ),
+                core::sync::atomic::Ordering::Release,
+            );
+            MODELS_SCANNED.store(true, core::sync::atomic::Ordering::Release);
+            MODELS_OFF_UI_SCANS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            {
+                let mut s = shared.borrow_mut();
+                s.discovered_models = models;
+                s.models_scanned = true;
+                s.load_error = None;
+                s.notify();
+            }
+            if !self.http_list_waiters.is_empty() {
+                let body = net::format_models_list_json(&shared.borrow().discovered_models);
+                for client in self.http_list_waiters.drain(..) {
+                    client.answer(&body);
+                }
+            }
             redraw = true;
         }
 
@@ -670,12 +744,22 @@ impl ActiveModelLoad {
             LoadStage::Empty => {}
             LoadStage::Discovering { mut look, selector } => {
                 if let Some(models) = look.poll() {
+                    MODELS_SCANNING
+                        .store(self.rescan.is_some(), core::sync::atomic::Ordering::Release);
+                    MODELS_SCANNED.store(true, core::sync::atomic::Ordering::Release);
+                    MODELS_OFF_UI_SCANS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                     let resolved = resolve_model_selector(&models, &selector);
                     {
                         let mut s = shared.borrow_mut();
                         s.discovered_models = models;
                         s.models_scanned = true;
                         s.notify();
+                    }
+                    if !self.http_list_waiters.is_empty() {
+                        let body = net::format_models_list_json(&shared.borrow().discovered_models);
+                        for client in self.http_list_waiters.drain(..) {
+                            client.answer(&body);
+                        }
                     }
                     redraw = true;
                     match resolved {

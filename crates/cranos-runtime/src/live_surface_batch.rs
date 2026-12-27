@@ -343,13 +343,16 @@ pub fn merge_damage_rect(
     Some([x0, y0, x1 - x0, y1 - y0])
 }
 
+#[inline]
+fn push_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
 /// Streams `Some(n)` as decimal digits or `None` as `null` directly into `out`.
 #[inline]
 pub fn write_opt_u32(out: &mut String, v: Option<u32>) {
     match v {
-        Some(n) => {
-            let _ = write!(out, "{n}");
-        }
+        Some(n) => crate::notices::push_u64_dec(out, u64::from(n)),
         None => out.push_str("null"),
     }
 }
@@ -463,27 +466,36 @@ pub struct V2WindowJsonRow<'a> {
 /// Streams one `/vm/window` `v2_windows` JSON object with exact alphabetical keys matching
 /// `serde_json::json!`, avoiding `serde_json::Map` and per-field heap allocations.
 pub fn write_v2_window_json(out: &mut String, row: &V2WindowJsonRow<'_>) {
+    use crate::notices::push_u64_dec;
     out.push_str(r#"{"app_id":""#);
     write_json_escaped_rfc8259(out, row.app_id);
-    let _ = write!(
-        out,
-        r#"","commit_seq":{},"focused":{},"fullscreen":{},"h":"#,
-        row.commit_seq, row.focused, row.fullscreen
-    );
+    out.push_str(r#"","commit_seq":"#);
+    push_u64_dec(out, row.commit_seq);
+    out.push_str(r#","focused":"#);
+    push_bool(out, row.focused);
+    out.push_str(r#","fullscreen":"#);
+    push_bool(out, row.fullscreen);
+    out.push_str(r#","h":"#);
     write_json_f32(out, row.h);
-    let _ = write!(
-        out,
-        r#","has_frame":{},"host_id":{},"launch_id":{},"local_win_id":{},"maximized":{},"minimized":{},"picture_h":{},"picture_w":{},"scene_seq":{},"title":""#,
-        row.has_frame,
-        row.host_id,
-        row.launch_id,
-        row.local_win_id,
-        row.maximized,
-        row.minimized,
-        row.picture_h,
-        row.picture_w,
-        row.scene_seq,
-    );
+    out.push_str(r#","has_frame":"#);
+    push_bool(out, row.has_frame);
+    out.push_str(r#","host_id":"#);
+    push_u64_dec(out, row.host_id);
+    out.push_str(r#","launch_id":"#);
+    push_u64_dec(out, u64::from(row.launch_id));
+    out.push_str(r#","local_win_id":"#);
+    push_u64_dec(out, u64::from(row.local_win_id));
+    out.push_str(r#","maximized":"#);
+    push_bool(out, row.maximized);
+    out.push_str(r#","minimized":"#);
+    push_bool(out, row.minimized);
+    out.push_str(r#","picture_h":"#);
+    push_u64_dec(out, u64::from(row.picture_h));
+    out.push_str(r#","picture_w":"#);
+    push_u64_dec(out, u64::from(row.picture_w));
+    out.push_str(r#","scene_seq":"#);
+    push_u64_dec(out, row.scene_seq);
+    out.push_str(r#","title":""#);
     write_json_escaped_rfc8259(out, row.title);
     out.push_str(r#"","w":"#);
     write_json_f32(out, row.w);
@@ -507,11 +519,20 @@ pub struct LiveSessionJsonRow {
 
 /// Streams one `/vm/window` `"sessions"` entry directly into `out`.
 pub fn write_live_session_json(out: &mut String, row: &LiveSessionJsonRow) {
-    let _ = write!(
-        out,
-        r#"{{"surface_id":{},"instance":{},"saved":{},"frames":{},"consumed":{},"focused":{}}}"#,
-        row.surface_id, row.instance, row.saved, row.frames, row.consumed, row.focused,
-    );
+    use crate::notices::push_u64_dec;
+    out.push_str(r#"{"surface_id":"#);
+    push_u64_dec(out, row.surface_id);
+    out.push_str(r#","instance":"#);
+    push_u64_dec(out, row.instance);
+    out.push_str(r#","saved":"#);
+    push_bool(out, row.saved);
+    out.push_str(r#","frames":"#);
+    push_u64_dec(out, row.frames);
+    out.push_str(r#","consumed":"#);
+    push_u64_dec(out, row.consumed);
+    out.push_str(r#","focused":"#);
+    push_bool(out, row.focused);
+    out.push('}');
 }
 
 /// Snapshot of guest renderer counters serialized inside `/vm/window` `"render"`.
@@ -526,14 +547,21 @@ pub struct LiveRenderJson {
 
 /// Streams `"render"` (`null` or object) directly into `out`.
 pub fn write_live_render_json(out: &mut String, render: Option<LiveRenderJson>) {
+    use crate::notices::push_u64_dec;
     match render {
         None => out.push_str("null"),
         Some(r) => {
-            let _ = write!(
-                out,
-                r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,
-                r.backend, r.clears, r.readbacks, r.fences, r.errors,
-            );
+            out.push_str(r#"{"backend":""#);
+            out.push_str(r.backend);
+            out.push_str(r#"","clears":"#);
+            push_u64_dec(out, r.clears);
+            out.push_str(r#","readbacks":"#);
+            push_u64_dec(out, r.readbacks);
+            out.push_str(r#","fences":"#);
+            push_u64_dec(out, r.fences);
+            out.push_str(r#","errors":"#);
+            push_u64_dec(out, r.errors);
+            out.push('}');
         }
     }
 }
@@ -552,25 +580,30 @@ pub struct LiveTimingJson<'a> {
 
 /// Streams `"frame_timing"` (`null` or object) directly into `out`.
 pub fn write_live_timing_json(out: &mut String, timing: Option<LiveTimingJson<'_>>) {
+    use crate::notices::push_u64_dec;
     match timing {
         None => out.push_str("null"),
         Some(t) => {
-            let _ = write!(
-                out,
-                r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":["#,
-                t.event, t.frame, t.delivered_us,
-            );
+            out.push_str(r#"{"event":"#);
+            push_u64_dec(out, t.event);
+            out.push_str(r#","frame":"#);
+            push_u64_dec(out, t.frame);
+            out.push_str(r#","delivered_us":"#);
+            push_u64_dec(out, t.delivered_us);
+            out.push_str(r#","guest_us":["#);
             for (i, &us) in t.guest_us.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                let _ = write!(out, "{us}");
+                push_u64_dec(out, u64::from(us));
             }
-            let _ = write!(
-                out,
-                r#"],"marked_us":{},"published_us":{},"presented_us":{}}}"#,
-                t.marked_us, t.published_us, t.presented_us,
-            );
+            out.push_str(r#"],"marked_us":"#);
+            push_u64_dec(out, t.marked_us);
+            out.push_str(r#","published_us":"#);
+            push_u64_dec(out, t.published_us);
+            out.push_str(r#","presented_us":"#);
+            push_u64_dec(out, t.presented_us);
+            out.push('}');
         }
     }
 }
@@ -589,18 +622,27 @@ pub struct GpuTelemetryJsonRow {
 
 /// Streams `"gpu_telemetry"` (`null` or object) directly into `out` with zero temporary strings.
 pub fn write_gpu_telemetry_json(out: &mut String, row: Option<&GpuTelemetryJsonRow>) {
+    use crate::notices::push_u64_dec;
     let Some(t) = row else {
         out.push_str("null");
         return;
     };
-    let _ = write!(out, r#"{{"age_ms":{},"pstate":"#, t.age_ms);
+    out.push_str(r#"{"age_ms":"#);
+    push_u64_dec(out, t.age_ms);
+    out.push_str(r#","pstate":"#);
     write_opt_u32(out, t.pstate);
     out.push_str(r#","power_mw":"#);
     write_opt_u32(out, t.power_mw);
     out.push_str(r#","gpu_w":"#);
     match t.power_mw {
         Some(mw) => {
-            let _ = write!(out, "{}.{:02}", mw / 1000, (mw % 1000) / 10);
+            push_u64_dec(out, u64::from(mw / 1000));
+            out.push('.');
+            let hundredths = ((mw % 1000) / 10) as u8;
+            let buf = [b'0' + (hundredths / 10), b'0' + (hundredths % 10)];
+            if let Ok(s) = core::str::from_utf8(&buf) {
+                out.push_str(s);
+            }
         }
         None => out.push_str("null"),
     }
@@ -612,10 +654,13 @@ pub fn write_gpu_telemetry_json(out: &mut String, row: Option<&GpuTelemetryJsonR
     write_opt_u32(out, t.mem_util_pct);
     match t.vram_mib {
         Some((used, free, total)) => {
-            let _ = write!(
-                out,
-                r#","vram_used_mib":{used},"vram_free_mib":{free},"vram_total_mib":{total}}}"#
-            );
+            out.push_str(r#","vram_used_mib":"#);
+            push_u64_dec(out, used);
+            out.push_str(r#","vram_free_mib":"#);
+            push_u64_dec(out, free);
+            out.push_str(r#","vram_total_mib":"#);
+            push_u64_dec(out, total);
+            out.push('}');
         }
         None => {
             out.push_str(r#","vram_used_mib":null,"vram_free_mib":null,"vram_total_mib":null}"#);
@@ -639,11 +684,17 @@ pub struct Bar1ConsoleJsonFields<'a> {
 
 /// Streams the trailing BAR1 diagnostic fields directly into `out`.
 pub fn write_bar1_fields_json(out: &mut String, f: &Bar1ConsoleJsonFields<'_>) {
-    let _ = write!(
-        out,
-        r#","dedicated_ap":{},"direct_gpu":{},"last_renderer_drain":"{}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":"#,
-        f.dedicated_ap, f.direct_gpu, f.last_renderer_drain, f.writes_allowed, f.shift_bytes,
-    );
+    out.push_str(r#","dedicated_ap":"#);
+    push_bool(out, f.dedicated_ap);
+    out.push_str(r#","direct_gpu":"#);
+    push_bool(out, f.direct_gpu);
+    out.push_str(r#","last_renderer_drain":""#);
+    out.push_str(f.last_renderer_drain);
+    out.push_str(r#"","bar1_writes_allowed":"#);
+    push_bool(out, f.writes_allowed);
+    out.push_str(r#","bar1_shift_bytes":"#);
+    crate::notices::push_u64_dec(out, f.shift_bytes);
+    out.push_str(r#","bar1_top_shadow":"#);
     write_opt_u32(out, f.top_shadow);
     out.push_str(r#","bar1_top_pixel":"#);
     write_opt_u32(out, f.top_pixel);
@@ -664,11 +715,16 @@ pub struct DisplayClientJsonRow {
 
 /// Streams one `"display_clients"` entry directly into `out`.
 pub fn write_display_client_json(out: &mut String, row: &DisplayClientJsonRow) {
-    let _ = write!(
-        out,
-        r#"{{"instance":{},"surface_id":{},"generation":{},"copies":{}}}"#,
-        row.instance, row.surface_id, row.generation, row.copies,
-    );
+    use crate::notices::push_u64_dec;
+    out.push_str(r#"{"instance":"#);
+    push_u64_dec(out, row.instance);
+    out.push_str(r#","surface_id":"#);
+    push_u64_dec(out, row.surface_id);
+    out.push_str(r#","generation":"#);
+    push_u64_dec(out, row.generation);
+    out.push_str(r#","copies":"#);
+    push_u64_dec(out, row.copies);
+    out.push('}');
 }
 
 /// Snapshot of one Venus client's fence counters serialized inside `"fence_clients"`.
@@ -692,28 +748,36 @@ pub struct FenceClientJsonRow {
 
 /// Streams one `"fence_clients"` entry directly into `out`.
 pub fn write_fence_client_json(out: &mut String, f: &FenceClientJsonRow) {
-    let _ = write!(
-        out,
-        concat!(
-            r#"{{"generation":{},"fused":{},"split":{},"empty":{},"polls":{},"notifications":{},"#,
-            r#""acks":{},"ack_ns":{},"retired":{},"retire_ns":{},"max_retire_ns":{},"#,
-            r#""dequeued":{},"dequeue_ns":{},"max_dequeue_ns":{}}}"#
-        ),
-        f.generation,
-        f.fused,
-        f.split,
-        f.empty,
-        f.polls,
-        f.notifications,
-        f.acks,
-        f.ack_ns,
-        f.retired,
-        f.retire_ns,
-        f.max_retire_ns,
-        f.dequeued,
-        f.dequeue_ns,
-        f.max_dequeue_ns,
-    );
+    use crate::notices::push_u64_dec;
+    out.push_str(r#"{"generation":"#);
+    push_u64_dec(out, f.generation);
+    out.push_str(r#","fused":"#);
+    push_u64_dec(out, f.fused);
+    out.push_str(r#","split":"#);
+    push_u64_dec(out, f.split);
+    out.push_str(r#","empty":"#);
+    push_u64_dec(out, f.empty);
+    out.push_str(r#","polls":"#);
+    push_u64_dec(out, f.polls);
+    out.push_str(r#","notifications":"#);
+    push_u64_dec(out, f.notifications);
+    out.push_str(r#","acks":"#);
+    push_u64_dec(out, f.acks);
+    out.push_str(r#","ack_ns":"#);
+    push_u64_dec(out, f.ack_ns);
+    out.push_str(r#","retired":"#);
+    push_u64_dec(out, f.retired);
+    out.push_str(r#","retire_ns":"#);
+    push_u64_dec(out, f.retire_ns);
+    out.push_str(r#","max_retire_ns":"#);
+    push_u64_dec(out, f.max_retire_ns);
+    out.push_str(r#","dequeued":"#);
+    push_u64_dec(out, f.dequeued);
+    out.push_str(r#","dequeue_ns":"#);
+    push_u64_dec(out, f.dequeue_ns);
+    out.push_str(r#","max_dequeue_ns":"#);
+    push_u64_dec(out, f.max_dequeue_ns);
+    out.push('}');
 }
 
 /// Snapshot of one parked renderer worker serialized inside `/gpu/service/status` `"kept"`.
@@ -726,13 +790,14 @@ pub struct ParkedCardJsonRow<'a> {
 
 /// Streams one `"kept"` entry directly into `out`.
 pub fn write_parked_card_json(out: &mut String, row: &ParkedCardJsonRow<'_>) {
+    use crate::notices::push_u64_dec;
     out.push_str(r#"{"program":""#);
     write_json_escaped_printable(out, row.program);
-    let _ = write!(
-        out,
-        r#"","seconds":{},"blob_bytes":{}}}"#,
-        row.seconds, row.blob_bytes
-    );
+    out.push_str(r#"","seconds":"#);
+    push_u64_dec(out, row.seconds);
+    out.push_str(r#","blob_bytes":"#);
+    push_u64_dec(out, row.blob_bytes);
+    out.push('}');
 }
 
 /// Decodes an even-length ASCII hex string into `out` (cleared first), failing closed on invalid

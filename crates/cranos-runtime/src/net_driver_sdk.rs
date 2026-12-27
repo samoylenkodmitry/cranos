@@ -1580,7 +1580,10 @@ impl MediatedNicHost {
     /// Runs up to `budget <= MAX_NAPI_POLL_BUDGET (64)` packets of mediated TX retirement and RX
     /// delivery, streaming each RX packet to `on_rx(desc_index, status_flags, frame_bytes)` and
     /// recycling wire buffers for zero steady-state heap allocations.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public NAPI poll callback API preserves explicit capability and ring lease handles"
+    )]
     pub fn poll_napi_with<F>(
         &mut self,
         driver_id: u64,
@@ -1631,7 +1634,10 @@ impl MediatedNicHost {
     /// Buffer-reusing variant of [`Self::poll_napi`] writing RX packets into `out` and recycling
     /// prior `out.rx_packets` buffers back into the wire RX pool for zero steady-state heap
     /// allocations.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public NAPI poll API preserves explicit capability and ring lease handles"
+    )]
     pub fn poll_napi_into(
         &mut self,
         driver_id: u64,

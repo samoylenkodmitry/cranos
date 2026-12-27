@@ -188,15 +188,15 @@ impl LocalTcpServer {
                 if self.last_advertised_win < low_threshold
                     && new_win >= low_threshold.saturating_mul(2)
                 {
-                    let ack_pkt = self.build_segment(
-                        self.peer_ip,
-                        self.peer_port,
-                        self.snd_nxt,
-                        self.rcv_nxt,
-                        TCP_ACK,
-                        &[],
-                        false,
-                    );
+                    let ack_pkt = self.build_segment(TcpSegmentSpec {
+                        dst_ip: self.peer_ip,
+                        dst_port: self.peer_port,
+                        seq: self.snd_nxt,
+                        ack: self.rcv_nxt,
+                        flags: TCP_ACK,
+                        payload: &[],
+                        syn_options: false,
+                    });
                     self.enqueue_out(ack_pkt);
                 }
             }
@@ -329,15 +329,15 @@ impl LocalTcpServer {
     /// Used when an inbound client fails preamble validation (e.g. HTTP probe) or framing limits.
     pub fn force_reset(&mut self) {
         if self.state != LocalTcpState::Listen {
-            let pkt = self.build_segment(
-                self.peer_ip,
-                self.peer_port,
-                self.snd_nxt,
-                self.rcv_nxt,
-                TCP_RST | TCP_ACK,
-                &[],
-                false,
-            );
+            let pkt = self.build_segment(TcpSegmentSpec {
+                dst_ip: self.peer_ip,
+                dst_port: self.peer_port,
+                seq: self.snd_nxt,
+                ack: self.rcv_nxt,
+                flags: TCP_RST | TCP_ACK,
+                payload: &[],
+                syn_options: false,
+            });
             self.enqueue_out(pkt);
             self.stats.forced_resets = self.stats.forced_resets.saturating_add(1);
         }
@@ -397,15 +397,15 @@ impl LocalTcpServer {
                 }
                 self.rto_retries += 1;
                 self.stats.retransmits = self.stats.retransmits.saturating_add(1);
-                let pkt = self.build_segment(
-                    self.peer_ip,
-                    self.peer_port,
-                    self.snd_una,
-                    self.rcv_nxt,
-                    TCP_SYN | TCP_ACK,
-                    &[],
-                    true,
-                );
+                let pkt = self.build_segment(TcpSegmentSpec {
+                    dst_ip: self.peer_ip,
+                    dst_port: self.peer_port,
+                    seq: self.snd_una,
+                    ack: self.rcv_nxt,
+                    flags: TCP_SYN | TCP_ACK,
+                    payload: &[],
+                    syn_options: true,
+                });
                 self.enqueue_out(pkt);
                 self.rto_deadline_ns = now_ns.saturating_add(RTO_NS << self.rto_retries.min(4));
                 false
@@ -432,13 +432,15 @@ impl LocalTcpServer {
                     &mut self.ip_ident,
                     self.use_wscale,
                     win,
-                    self.peer_ip,
-                    self.peer_port,
-                    self.snd_una,
-                    self.rcv_nxt,
-                    TCP_ACK | TCP_PSH,
-                    &self.tx_buf[self.tx_acked..end],
-                    false,
+                    TcpSegmentSpec {
+                        dst_ip: self.peer_ip,
+                        dst_port: self.peer_port,
+                        seq: self.snd_una,
+                        ack: self.rcv_nxt,
+                        flags: TCP_ACK | TCP_PSH,
+                        payload: &self.tx_buf[self.tx_acked..end],
+                        syn_options: false,
+                    },
                     &mut pkt,
                 );
                 self.enqueue_out(pkt);
@@ -497,15 +499,15 @@ impl LocalTcpServer {
             {
                 self.stats.concurrent_syn_resets =
                     self.stats.concurrent_syn_resets.saturating_add(1);
-                let rst = self.build_segment(
-                    src_ip,
-                    src_port,
-                    0,
-                    seq.wrapping_add(1),
-                    TCP_RST | TCP_ACK,
-                    &[],
-                    false,
-                );
+                let rst = self.build_segment(TcpSegmentSpec {
+                    dst_ip: src_ip,
+                    dst_port: src_port,
+                    seq: 0,
+                    ack: seq.wrapping_add(1),
+                    flags: TCP_RST | TCP_ACK,
+                    payload: &[],
+                    syn_options: false,
+                });
                 self.enqueue_out(rst);
                 return TcpEvent::None;
             }
@@ -524,15 +526,15 @@ impl LocalTcpServer {
             self.state = LocalTcpState::SynReceived;
             self.rto_retries = 0;
             self.rto_deadline_ns = now_ns.saturating_add(RTO_NS);
-            let syn_ack = self.build_segment(
-                src_ip,
-                src_port,
-                self.snd_iss,
-                self.rcv_nxt,
-                TCP_SYN | TCP_ACK,
-                &[],
-                true,
-            );
+            let syn_ack = self.build_segment(TcpSegmentSpec {
+                dst_ip: src_ip,
+                dst_port: src_port,
+                seq: self.snd_iss,
+                ack: self.rcv_nxt,
+                flags: TCP_SYN | TCP_ACK,
+                payload: &[],
+                syn_options: true,
+            });
             self.enqueue_out(syn_ack);
             return TcpEvent::None;
         }
@@ -544,15 +546,15 @@ impl LocalTcpServer {
             if (flags & TCP_RST) == 0 {
                 let rst_seq = if (flags & TCP_ACK) != 0 { ack } else { 0 };
                 let rst_ack = seq.wrapping_add(payload.len() as u32);
-                let rst = self.build_segment(
-                    src_ip,
-                    src_port,
-                    rst_seq,
-                    rst_ack,
-                    TCP_RST | TCP_ACK,
-                    &[],
-                    false,
-                );
+                let rst = self.build_segment(TcpSegmentSpec {
+                    dst_ip: src_ip,
+                    dst_port: src_port,
+                    seq: rst_seq,
+                    ack: rst_ack,
+                    flags: TCP_RST | TCP_ACK,
+                    payload: &[],
+                    syn_options: false,
+                });
                 self.enqueue_out(rst);
             }
             return TcpEvent::None;
@@ -644,15 +646,15 @@ impl LocalTcpServer {
 
         if (flags & TCP_FIN) != 0 && seq.wrapping_add(payload.len() as u32) == self.rcv_nxt {
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-            let fin_ack = self.build_segment(
-                self.peer_ip,
-                self.peer_port,
-                self.snd_nxt,
-                self.rcv_nxt,
-                TCP_FIN | TCP_ACK,
-                &[],
-                false,
-            );
+            let fin_ack = self.build_segment(TcpSegmentSpec {
+                dst_ip: self.peer_ip,
+                dst_port: self.peer_port,
+                seq: self.snd_nxt,
+                ack: self.rcv_nxt,
+                flags: TCP_FIN | TCP_ACK,
+                payload: &[],
+                syn_options: false,
+            });
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
             self.enqueue_out(fin_ack);
             self.state = LocalTcpState::FinWait;
@@ -666,15 +668,15 @@ impl LocalTcpServer {
         let before_out = self.out_ipv4.len();
         self.flush_tx(now_ns);
         if need_ack && self.out_ipv4.len() == before_out {
-            let ack_pkt = self.build_segment(
-                self.peer_ip,
-                self.peer_port,
-                self.snd_nxt,
-                self.rcv_nxt,
-                TCP_ACK,
-                &[],
-                false,
-            );
+            let ack_pkt = self.build_segment(TcpSegmentSpec {
+                dst_ip: self.peer_ip,
+                dst_port: self.peer_port,
+                seq: self.snd_nxt,
+                ack: self.rcv_nxt,
+                flags: TCP_ACK,
+                payload: &[],
+                syn_options: false,
+            });
             self.enqueue_out(ack_pkt);
         }
         ev
@@ -756,13 +758,15 @@ impl LocalTcpServer {
                 &mut self.ip_ident,
                 self.use_wscale,
                 win,
-                self.peer_ip,
-                self.peer_port,
-                seq,
-                self.rcv_nxt,
-                flags,
-                &self.tx_buf[start..end],
-                false,
+                TcpSegmentSpec {
+                    dst_ip: self.peer_ip,
+                    dst_port: self.peer_port,
+                    seq,
+                    ack: self.rcv_nxt,
+                    flags,
+                    payload: &self.tx_buf[start..end],
+                    syn_options: false,
+                },
                 &mut pkt,
             );
             self.enqueue_out(pkt);
@@ -814,18 +818,8 @@ impl LocalTcpServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_segment(
-        &mut self,
-        dst_ip: [u8; 4],
-        dst_port: u16,
-        seq: u32,
-        ack: u32,
-        flags: u8,
-        payload: &[u8],
-        syn_options: bool,
-    ) -> Vec<u8> {
-        let win = if syn_options {
+    fn build_segment(&mut self, spec: TcpSegmentSpec<'_>) -> Vec<u8> {
+        let win = if spec.syn_options {
             65535u16
         } else {
             self.advertised_window()
@@ -838,35 +832,42 @@ impl LocalTcpServer {
             &mut self.ip_ident,
             self.use_wscale,
             win,
-            dst_ip,
-            dst_port,
-            seq,
-            ack,
-            flags,
-            payload,
-            syn_options,
+            spec,
             &mut pkt,
         );
         pkt
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct TcpSegmentSpec<'a> {
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &'a [u8],
+    syn_options: bool,
+}
+
 fn build_segment_into(
     local_ip: [u8; 4],
     local_port: u16,
     ip_ident: &mut u16,
     use_wscale: bool,
     win: u16,
-    dst_ip: [u8; 4],
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    payload: &[u8],
-    syn_options: bool,
+    spec: TcpSegmentSpec<'_>,
     pkt: &mut Vec<u8>,
 ) {
+    let TcpSegmentSpec {
+        dst_ip,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        payload,
+        syn_options,
+    } = spec;
     let opts_len = if syn_options {
         if use_wscale { 8 } else { 4 }
     } else {

@@ -206,7 +206,10 @@ impl StorageRpcBroker {
 
     /// Enqueues a `VFS2` request from borrowed header fields and payload slice using pooled
     /// internal storage for zero steady-state allocations.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public VFS2 RPC enqueue API exposes flat wire header fields"
+    )]
     pub fn enqueue_slice(
         &mut self,
         generation: u64,

@@ -8,7 +8,9 @@ use alloc::vec::Vec;
 
 use crate::ioapic::IoapicDelivery;
 use crate::virtual_pci::MsiDelivery;
-use crate::vlapic::{APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, IpiDest, VirtualLapic, pci_msi_ipi_dest};
+use crate::vlapic::{
+    APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, IpiDest, VirtualLapic, pci_msi_ipi_dest,
+};
 
 const APIC_PAGE: u64 = 0xFEE0_0000;
 const APIC_BASE_FIRST: u64 = 1 << 8;
@@ -47,7 +49,6 @@ impl Apic {
 pub struct Apics {
     all: Vec<Apic>,
     tsc_hz: u64,
-    /// The processor that holds the lock.
     me: usize,
     wakes: u32,
 }
@@ -75,7 +76,17 @@ impl Apics {
             base: APIC_PAGE | APIC_BASE_EN | if id == 0 { APIC_BASE_FIRST } else { 0 },
             start: if id == 0 { Start::Runs } else { Start::Waits },
         };
-        Self { all: (0..count.max(1)).map(one).collect(), tsc_hz, me: 0, wakes: 0 }
+        let n = count.max(1);
+        let mut all = Vec::with_capacity(n);
+        for id in 0..n {
+            all.push(one(id));
+        }
+        Self {
+            all,
+            tsc_hz,
+            me: 0,
+            wakes: 0,
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -119,11 +130,11 @@ impl Apics {
         found
     }
 
-    /// Any one of the wanted processors can take this interrupt. The one that holds the lock is awake, so it
-    /// goes first.
     fn raise_one(&mut self, vector: u8, wants: impl Fn(&VirtualLapic) -> bool) -> bool {
         let all = 0..self.all.len();
-        let one = core::iter::once(self.me).chain(all).find(|&id| wants(&self.all[id].lapic));
+        let one = core::iter::once(self.me)
+            .chain(all)
+            .find(|&id| wants(&self.all[id].lapic));
         one.is_some_and(|id| {
             self.raise(id, vector);
             true
@@ -153,7 +164,13 @@ impl Apics {
                 others(dest, &mut |apic| {
                     let mut lapic = VirtualLapic::for_pc_firmware(apic.lapic.apic_id(), tsc_hz);
                     lapic.set_x2apic(apic.base & APIC_BASE_EXTD != 0);
-                    *apic = Apic { lapic, irr: [0; 4], nmi: false, base: apic.base, start: Start::Waits };
+                    *apic = Apic {
+                        lapic,
+                        irr: [0; 4],
+                        nmi: false,
+                        base: apic.base,
+                        start: Start::Waits,
+                    };
                 });
             }
             // A second start message finds a processor that runs already.
@@ -208,11 +225,19 @@ pub fn topology(leaf: u32, sub: u32, id: usize, count: usize, host: [u32; 4]) ->
         // The numbers of processors that share a cache and that lie in the package.
         4 | 0x8000_001D => a &= 0x3FFF,
         0xB | 0x1F if one => (b, d) = ((sub == 0) as u32, 0),
-        0xB | 0x1F => (a, b, c, d) = crate::vlapic::cpuid_x2apic_topology_leaf(sub, id as u8, count as u8),
+        0xB | 0x1F => {
+            (a, b, c, d) = crate::vlapic::cpuid_x2apic_topology_leaf(sub, id as u8, count as u8)
+        }
         // Bit 1 tells that the processors of the package are cores and no threads.
         0x8000_0001 if !one => c |= 1 << 1,
         0x8000_0001 => c &= !(1 << 1),
-        0x8000_0008 => c = if one { 0 } else { (count - 1) | count.next_power_of_two().ilog2() << 12 },
+        0x8000_0008 => {
+            c = if one {
+                0
+            } else {
+                (count - 1) | count.next_power_of_two().ilog2() << 12
+            }
+        }
         0x8000_001E => [a, b, c, d] = [0; 4],
         _ => {}
     }

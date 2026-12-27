@@ -123,8 +123,7 @@ pub const fn evaluate_workload(
     last_gpu_busy_ns: u64,
 ) -> WorkloadState {
     let gpu_active = vr_active || is_within_hold(now_ns, last_gpu_busy_ns, ACTIVE_HOLD_NS);
-    let cpu_active =
-        llm_busy || gpu_active || is_within_hold(now_ns, last_busy_ns, ACTIVE_HOLD_NS);
+    let cpu_active = llm_busy || gpu_active || is_within_hold(now_ns, last_busy_ns, ACTIVE_HOLD_NS);
     WorkloadState {
         llm_busy,
         cpu_active,
@@ -179,11 +178,8 @@ pub const fn advance_thermal_tier_for_workload(
     tier
 }
 
-/// Up to this power of the whole processor only few cores work.
 const LIGHT_W: u32 = 55;
-/// Light work ends at this power. The distance keeps the speed steady.
 const HEAVY_W: u32 = 75;
-/// From this temperature on the fans get loud, so the tiers count for light work too.
 const LIGHT_LIMIT_C: u8 = 95;
 
 /// Returns `true` while only few cores work. Without a power meter all work counts as heavy.
@@ -200,11 +196,13 @@ pub const fn is_light_work(was_light: bool, cpu_w: Option<u32>) -> bool {
 /// for ever, because they need 88 C to go down. A few cores at the base speed heat the processor little, so
 /// light work gets it (tier 1) below [`LIGHT_LIMIT_C`].
 pub const fn speed_tier(tier: u8, eff_cpu_c: u8, light: bool) -> u8 {
-    if light && eff_cpu_c < LIGHT_LIMIT_C && tier > 1 { 1 } else { tier }
+    if light && eff_cpu_c < LIGHT_LIMIT_C && tier > 1 {
+        1
+    } else {
+        tier
+    }
 }
 
-/// Work that stood still because of the heat goes on below this temperature. A computer rests at up to 93 C, so
-/// a lower limit could stop this work for ever.
 const EXTRA_WORK_C: u8 = 94;
 
 /// Returns `true` while the processor is too warm for work that nobody waits for, for example the
@@ -327,7 +325,6 @@ pub fn gpu_cooling(was_cooling: bool, card_c: Option<f32>) -> bool {
 pub struct ModelPace {
     began_ns: u64,
     rests_until_ns: u64,
-    /// The share of the time in which the model may use the card.
     share: f32,
     warmth: usize,
     stepped_ns: u64,
@@ -336,16 +333,20 @@ pub struct ModelPace {
 
 impl Default for ModelPace {
     fn default() -> Self {
-        Self { began_ns: 0, rests_until_ns: 0, share: 1.0, warmth: 0, stepped_ns: 0, rested_ns: 0 }
+        Self {
+            began_ns: 0,
+            rests_until_ns: 0,
+            share: 1.0,
+            warmth: 0,
+            stepped_ns: 0,
+            rested_ns: 0,
+        }
     }
 }
 
 impl ModelPace {
-    /// More time than this between two calls is a pause of the model and no work.
     const LONGEST_WORK_NS: u64 = 1_000_000_000;
-    /// The controller of a laptop gives a new value each 5 s.
     const STEP_NS: u64 = 5_000_000_000;
-    /// The change of the share below 88 C, at 88 C, at 89 C and from 90 C on.
     const STEPS: [f32; 4] = [0.05, 0.0, -0.15, -0.3];
 
     /// True when the next piece of work may begin. The caller asks only while the card has no work of the model.
@@ -369,7 +370,10 @@ impl ModelPace {
     /// value. A warmer card counts at once. Otherwise one value counts once.
     pub fn look(&mut self, now_ns: u64, card_c: Option<f32>) {
         let Some(card_c) = card_c else { return };
-        let warmth = [88.0, 89.0, 90.0].iter().filter(|&&from| card_c >= from).count();
+        let warmth = [88.0, 89.0, 90.0]
+            .iter()
+            .filter(|&&from| card_c >= from)
+            .count();
         if warmth > self.warmth || now_ns.saturating_sub(self.stepped_ns) >= Self::STEP_NS {
             (self.warmth, self.stepped_ns) = (warmth, now_ns);
             self.share = (self.share + Self::STEPS[warmth]).clamp(0.2, 1.0);

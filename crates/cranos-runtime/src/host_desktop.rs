@@ -20,7 +20,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::focus_contract::HostWindowId;
 use crate::surface::Binding;
@@ -272,7 +271,10 @@ impl CatalogItem {
     /// `out` without allocating when `out` has capacity.
     pub fn write_binding_subject_into(binding: Binding, out: &mut String) {
         out.clear();
-        let _ = write!(out, "binding:{}:{}", binding.instance, binding.surface);
+        out.push_str("binding:");
+        crate::notices::push_u64_dec(out, binding.instance);
+        out.push(':');
+        crate::notices::push_u64_dec(out, binding.surface);
     }
 
     /// Formats a generation-checked binding subject (`binding:<instance>:<surface>`).
@@ -918,16 +920,23 @@ impl HostDesktopPolicy {
     /// heap allocation when `out` has capacity.
     pub fn write_status_json_into(&self, out: &mut String) {
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"granted\":{},\"grant_id\":{},\"layout_gen\":{},\"windows\":{},\"held_buttons\":{},\"held_modifiers\":{}}}",
-            self.active_grant_id.is_some(),
-            self.active_grant_id.unwrap_or(0),
-            self.layout_gen,
-            self.windows.len(),
-            self.held_buttons,
-            self.held_modifiers,
-        );
+        out.push_str("{\"granted\":");
+        out.push_str(if self.active_grant_id.is_some() {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"grant_id\":");
+        crate::notices::push_u64_dec(out, self.active_grant_id.unwrap_or(0));
+        out.push_str(",\"layout_gen\":");
+        crate::notices::push_u64_dec(out, self.layout_gen);
+        out.push_str(",\"windows\":");
+        crate::notices::push_u64_dec(out, self.windows.len() as u64);
+        out.push_str(",\"held_buttons\":");
+        crate::notices::push_u64_dec(out, u64::from(self.held_buttons));
+        out.push_str(",\"held_modifiers\":");
+        crate::notices::push_u64_dec(out, u64::from(self.held_modifiers));
+        out.push('}');
     }
 
     fn release_mouse_buttons_into(&mut self, out: &mut Vec<HostInputAction>) {

@@ -11,8 +11,6 @@ pub struct Talk {
 }
 
 impl Talk {
-    /// An answer after a longer time can wait for the next turn of the desktop. This wait is short against the
-    /// time that the answer needed.
     const LONGEST_PAUSE_NS: u64 = 250_000_000;
     const LOOK_NS: u64 = 1_000_000;
 
@@ -22,7 +20,9 @@ impl Talk {
     }
 
     pub fn next_look_ns(&self, now_ns: u64) -> Option<u64> {
-        let goes_on = self.last_ns.is_some_and(|last| now_ns.saturating_sub(last) < Self::LONGEST_PAUSE_NS);
+        let goes_on = self
+            .last_ns
+            .is_some_and(|last| now_ns.saturating_sub(last) < Self::LONGEST_PAUSE_NS);
         goes_on.then(|| now_ns + Self::LOOK_NS)
     }
 }

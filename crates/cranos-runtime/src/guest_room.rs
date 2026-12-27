@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 /// All places for the windows of guests are taken.
 pub const TOO_MANY: &str = "too many programs are open. Close one and try again.";
 /// A build that a person can use and the picture of another computer take the common window alone.
-pub const TAKES_ALL: &str = "the window of a build or of another computer takes no other guest beside it";
+pub const TAKES_ALL: &str =
+    "the window of a build or of another computer takes no other guest beside it";
 
 /// Decides if one more guest gets a window. `open` guests have one or wait for it. `alone`: one of them
 /// takes no other guest beside it, or the new one does. A guest without a window runs for nobody, so the
@@ -22,16 +23,6 @@ pub fn window_place(open: usize, places: usize, alone: bool) -> Result<(), &'sta
     }
 }
 
-/// Nine of ten Linux programs never take more than this from their start until their end. The common
-/// Linux and the copy of a closed program are not part of it, because the guests share them.
-///
-/// These numbers come from the lines `[guest-ram]` of four runs of `scripts/test_work_day_boot.py --case day`
-/// in the emulator on 25 December 2026. 42 guests showed a picture:
-///
-/// | MiB | median | nine of ten below | largest |
-/// | --- | --- | --- | --- |
-/// | until the end | 324 | 1122 | 1154 |
-/// | growth after the first picture | 76 | 336 | 578 |
 const LINUX_MOST: u64 = 1152 << 20;
 
 /// Nine of ten Linux programs take less than this after their first picture.
@@ -50,7 +41,10 @@ pub struct Need {
 }
 
 impl Need {
-    pub const LINUX: Self = Self { start: LINUX_START, growth: LINUX_GROWTH };
+    pub const LINUX: Self = Self {
+        start: LINUX_START,
+        growth: LINUX_GROWTH,
+    };
 
     pub fn total(self) -> u64 {
         self.start + self.growth
@@ -72,10 +66,8 @@ pub struct Memory {
 struct Guest {
     id: u64,
     need: Need,
-    /// The guest still takes the memory for its start.
     starts: bool,
     programs: u64,
-    /// The guest took this much of its growth already.
     grown: u64,
 }
 
@@ -111,7 +103,13 @@ impl Reserves {
     pub fn claim(&mut self, id: u64, need: Need, memory: Memory) -> Result<(), u64> {
         match self.missing(need, memory) {
             0 => {
-                self.0.push(Guest { id, need, starts: true, programs: 1, grown: 0 });
+                self.0.push(Guest {
+                    id,
+                    need,
+                    starts: true,
+                    programs: 1,
+                    grown: 0,
+                });
                 Ok(())
             }
             missing => Err(missing),
@@ -130,7 +128,8 @@ impl Reserves {
 
     /// So many programs run in the guest.
     pub fn set_programs(&mut self, id: u64, programs: usize) {
-        self.of(id).for_each(|guest| guest.programs = programs.max(1) as u64);
+        self.of(id)
+            .for_each(|guest| guest.programs = programs.max(1) as u64);
     }
 
     pub fn release(&mut self, id: u64) {

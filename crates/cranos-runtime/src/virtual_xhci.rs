@@ -425,7 +425,6 @@ impl TrbRing {
         Some(Trb::from_bytes(&raw))
     }
 
-    /// Consumes the next non-Link TRB matching `self.ccs`, returning `(trb_gpa, trb)`.
     fn pop<M: NvmeGuestMem>(&mut self, mem: &M) -> Option<(u64, Trb)> {
         for _ in 0..MAX_TRBS_PER_RING_STEP {
             let gpa = self.ptr;

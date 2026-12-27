@@ -8,7 +8,6 @@
 use alloc::{string::String, vec::Vec};
 
 const TABLE: &str = include_str!("time_zones.txt");
-/// First bytes of the zone in the memory page of a guest.
 const GUEST_BLOCK_MARK: &[u8] = b"CRNZONE1";
 
 const fn bytes_starts_with(haystack: &[u8], offset: usize, needle: &[u8]) -> bool {
@@ -109,7 +108,6 @@ fn find_token_line(haystack: &'static str, name: &str) -> Option<(&'static str, 
     None
 }
 
-/// End and text of the rule that a zone had before its present rule.
 fn until(name: &str) -> Option<(i64, &'static str)> {
     for line in until_section().lines() {
         let Some(rest) = line.strip_prefix("until ") else {
@@ -177,7 +175,11 @@ impl AllZones {
                 return Some((end, rule));
             }
         }
-        if self.until_overflow { until(name) } else { None }
+        if self.until_overflow {
+            until(name)
+        } else {
+            None
+        }
     }
 }
 
@@ -197,7 +199,8 @@ impl Iterator for AllZones {
             }
             loop {
                 let line = self.rule_lines.next()?;
-                if line.starts_with('#') || line.starts_with("until ") || line.starts_with("link ") {
+                if line.starts_with('#') || line.starts_with("until ") || line.starts_with("link ")
+                {
                     continue;
                 }
                 if let Some((rule, names)) = line.split_once(' ') {
@@ -219,7 +222,11 @@ pub struct Zone {
 }
 
 impl Zone {
-    pub const UTC: Self = Self { name: "UTC", rule: "UTC0", until: None };
+    pub const UTC: Self = Self {
+        name: "UTC",
+        rule: "UTC0",
+        until: None,
+    };
 
     pub fn all() -> impl Iterator<Item = Self> {
         AllZones::new()
@@ -237,7 +244,11 @@ impl Zone {
             return None;
         }
         let canonical = names.split(' ').find(|z| *z == name)?;
-        Some(Self { name: canonical, rule, until: until(canonical) })
+        Some(Self {
+            name: canonical,
+            rule,
+            until: until(canonical),
+        })
     }
 
     /// Zone of a Linux system from the target of its link `/etc/localtime`. The name can be old.
@@ -289,7 +300,10 @@ impl Zone {
 
     /// Seconds east of UTC at a Unix time.
     pub fn offset(self, unix: i64) -> i32 {
-        let rule = self.until.filter(|(end, _)| unix < *end).map_or(self.rule, |(_, rule)| rule);
+        let rule = self
+            .until
+            .filter(|(end, _)| unix < *end)
+            .map_or(self.rule, |(_, rule)| rule);
         Rule::parse(rule).map_or(0, |rule| rule.offset(unix))
     }
 
@@ -297,7 +311,8 @@ impl Zone {
     fn encode_tzif(self, mut emit_chunk: impl FnMut(&[u8])) {
         let mut changes = [(0i64, 0u8); 32];
         let mut change_len = 1usize;
-        let (base_kinds, mut kind_len) = time_kinds_array(self.until.map_or(self.rule, |(_, rule)| rule));
+        let (base_kinds, mut kind_len) =
+            time_kinds_array(self.until.map_or(self.rule, |(_, rule)| rule));
         let mut kinds = [base_kinds[0], base_kinds[1], (0, "", false), (0, "", false)];
         if let Some((end, rule)) = self.until {
             let last = DateTime::from_unix(end).year;
@@ -354,7 +369,14 @@ impl Zone {
         for ch_slice in [&[][..], active_changes] {
             emit_chunk(b"TZif3");
             emit_chunk(&[0; 15]);
-            for count in [0, 0, 0, ch_slice.len(), active_kinds.len(), names_slice.len()] {
+            for count in [
+                0,
+                0,
+                0,
+                ch_slice.len(),
+                active_kinds.len(),
+                names_slice.len(),
+            ] {
                 emit_chunk(&(count as u32).to_be_bytes());
             }
             for &(at, _) in ch_slice {
@@ -429,7 +451,11 @@ impl Zone {
     pub fn from_guest_block(block: &[u8]) -> Option<Self> {
         let name = block.strip_prefix(GUEST_BLOCK_MARK)?.get(..64)?;
         let name = core::str::from_utf8(name.split(|byte| *byte == 0).next()?).ok()?;
-        if name.is_empty() { Some(Self::UTC) } else { Self::find(name) }
+        if name.is_empty() {
+            Some(Self::UTC)
+        } else {
+            Self::find(name)
+        }
     }
 
     /// Writes the Linux guest start script with this zone into `out` with zero heap allocations
@@ -496,14 +522,11 @@ impl Zone {
     }
 }
 
-/// Moment of the year at which the clock changes, in local time before the change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Change {
     month: u8,
-    /// Number of the weekday in the month. The number 5 means the last one.
     week: u8,
     weekday: u8,
-    /// Seconds after midnight. The value can be negative or longer than a day.
     time: i32,
 }
 
@@ -523,7 +546,10 @@ impl Rule {
         let (west, rest) = time(rest)?;
         let standard = -west;
         if rest.is_empty() {
-            return Some(Self { standard, summer: None });
+            return Some(Self {
+                standard,
+                summer: None,
+            });
         }
         let rest = after_name(rest)?;
         let (offset, rest) = if rest.starts_with(',') {
@@ -534,7 +560,10 @@ impl Rule {
         };
         let (start, rest) = change(rest)?;
         let (end, rest) = change(rest)?;
-        rest.is_empty().then_some(Self { standard, summer: Some((offset, start, end)) })
+        rest.is_empty().then_some(Self {
+            standard,
+            summer: Some((offset, start, end)),
+        })
     }
 
     /// Seconds east of UTC at a Unix time.
@@ -551,10 +580,12 @@ impl Rule {
         if in_summer { summer } else { self.standard }
     }
 
-    /// Start and end of the summer time in a year, as Unix times.
     fn changes(&self, year: i32) -> Option<(i64, i64)> {
         let (summer, start, end) = self.summer?;
-        Some((start.local(year) - i64::from(self.standard), end.local(year) - i64::from(summer)))
+        Some((
+            start.local(year) - i64::from(self.standard),
+            end.local(year) - i64::from(summer),
+        ))
     }
 }
 
@@ -562,11 +593,17 @@ impl Rule {
 fn time_kinds_array(rule: &'static str) -> ([(i32, &'static str, bool); 2], usize) {
     let name = |text: &'static str| {
         let rest = after_name(text)?;
-        Some((text[..text.len() - rest.len()].trim_matches(['<', '>']), rest))
+        Some((
+            text[..text.len() - rest.len()].trim_matches(['<', '>']),
+            rest,
+        ))
     };
     let parsed = Rule::parse(rule);
     let (first, rest) = name(rule).unwrap_or(("UTC", ""));
-    let mut kinds = [(parsed.map_or(0, |rule| rule.standard), first, false), (0, "", false)];
+    let mut kinds = [
+        (parsed.map_or(0, |rule| rule.standard), first, false),
+        (0, "", false),
+    ];
     let mut len = 1;
     let second = time(rest).and_then(|(_, rest)| name(rest));
     if let (Some((summer, ..)), Some((second, _))) = (parsed.and_then(|rule| rule.summer), second) {
@@ -627,25 +664,27 @@ impl Change {
     }
 }
 
-/// Text after the short name of a zone: letters, or any characters in angle brackets.
 fn after_name(text: &str) -> Option<&str> {
     match text.strip_prefix('<') {
         Some(quoted) => quoted.split_once('>').map(|(_, rest)| rest),
         None => {
-            let end = text.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(text.len());
+            let end = text
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(text.len());
             (end >= 3).then(|| &text[end..])
         }
     }
 }
 
-/// Time in the form `[+-]hh[:mm[:ss]]`, in seconds.
 fn time(text: &str) -> Option<(i32, &str)> {
     let (sign, digits) = match text.as_bytes().first()? {
         b'-' => (-1, &text[1..]),
         b'+' => (1, &text[1..]),
         _ => (1, text),
     };
-    let end = digits.find(|c: char| !c.is_ascii_digit() && c != ':').unwrap_or(digits.len());
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit() && c != ':')
+        .unwrap_or(digits.len());
     let (value, rest) = digits.split_at(end);
     let mut seconds = 0;
     let mut unit = 3600;
@@ -656,24 +695,34 @@ fn time(text: &str) -> Option<(i32, &str)> {
     Some((sign * seconds, rest))
 }
 
-/// Change in the form `,Mm.w.d[/time]`. The usual time is two o'clock.
 fn change(text: &str) -> Option<(Change, &str)> {
     let text = text.strip_prefix(",M")?;
     let end = text.find([',', '/']).unwrap_or(text.len());
     let (date, rest) = text.split_at(end);
     let mut parts = date.split('.').map(|part| part.parse::<u8>().ok());
     let (month, week, weekday) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=5).contains(&week) || weekday > 6 {
+    if parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=5).contains(&week)
+        || weekday > 6
+    {
         return None;
     }
     let (time, rest) = match rest.strip_prefix('/') {
         Some(rest) => time(rest)?,
         None => (7200, rest),
     };
-    Some((Change { month, week, weekday, time }, rest))
+    Some((
+        Change {
+            month,
+            week,
+            weekday,
+            time,
+        },
+        rest,
+    ))
 }
 
-/// Days from 1970-01-01 to a date.
 fn days(year: i32, month: u8, day: u8) -> i64 {
     // The year starts in March, so the leap day is its last day.
     let year = i64::from(year) - i64::from(month < 3);
@@ -683,7 +732,6 @@ fn days(year: i32, month: u8, day: u8) -> i64 {
     era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
-/// Weekday of a day since 1970-01-01. Sunday is 0.
 fn weekday(days: i64) -> u8 {
     (days + 4).rem_euclid(7) as u8
 }
@@ -697,10 +745,28 @@ pub fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
-const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
-    "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 /// Date and time without a zone.
@@ -742,7 +808,8 @@ impl DateTime {
 
     /// Unix time of a date in UTC.
     pub fn to_unix(&self) -> i64 {
-        let time = i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        let time =
+            i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
         days(self.year, self.month, self.day) * DAY + time
     }
 
@@ -796,7 +863,10 @@ impl DateTime {
     }
 
     pub fn month(&self) -> Month {
-        Month { year: self.year, month: self.month }
+        Month {
+            year: self.year,
+            month: self.month,
+        }
     }
 }
 
@@ -838,11 +908,31 @@ pub struct Month {
 
 impl Month {
     pub fn next(self) -> Self {
-        if self.month == 12 { Self { year: self.year + 1, month: 1 } } else { Self { month: self.month + 1, ..self } }
+        if self.month == 12 {
+            Self {
+                year: self.year + 1,
+                month: 1,
+            }
+        } else {
+            Self {
+                month: self.month + 1,
+                ..self
+            }
+        }
     }
 
     pub fn previous(self) -> Self {
-        if self.month == 1 { Self { year: self.year - 1, month: 12 } } else { Self { month: self.month - 1, ..self } }
+        if self.month == 1 {
+            Self {
+                year: self.year - 1,
+                month: 12,
+            }
+        } else {
+            Self {
+                month: self.month - 1,
+                ..self
+            }
+        }
     }
 
     /// Writes the page title (`December 2026`) into `out` with zero heap allocations once `out` has
@@ -888,7 +978,9 @@ impl ClockStyle {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Hours24, Self::Hours12].into_iter().find(|style| style.as_str() == text)
+        [Self::Hours24, Self::Hours12]
+            .into_iter()
+            .find(|style| style.as_str() == text)
     }
 
     /// Writes hours and minutes into `out` with zero heap allocations once `out` has capacity.
@@ -905,7 +997,11 @@ impl ClockStyle {
                 push_u8_2d(out, at.minute);
             }
             Self::Hours12 => {
-                let hour = if at.hour.is_multiple_of(12) { 12 } else { at.hour % 12 };
+                let hour = if at.hour.is_multiple_of(12) {
+                    12
+                } else {
+                    at.hour % 12
+                };
                 push_u32_dec(out, u32::from(hour));
                 out.push(':');
                 push_u8_2d(out, at.minute);
@@ -940,7 +1036,11 @@ impl Default for TimeConfig {
 
 impl TimeConfig {
     pub const fn new() -> Self {
-        Self { zone: None, clock: ClockStyle::Hours24, network: true }
+        Self {
+            zone: None,
+            clock: ClockStyle::Hours24,
+            network: true,
+        }
     }
 }
 

@@ -3,10 +3,8 @@
 //! guest and its processors rest between two requests. A program that never says it asks by itself.
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-/// The program has not used the bell since its start.
 const UNUSED: u8 = 0;
 const AWAKE: u8 = 1;
-/// The program sleeps, or it does so in a moment.
 const ASLEEP: u8 = 2;
 
 /// The sender makes its work visible before it looks at the bell. The program does the opposite. So one of
@@ -42,7 +40,12 @@ impl GuestBell {
     /// Rings for work with `write`, which puts a byte into the console. It returns false when the console
     /// takes none yet. The next look then rings again. A sleep that begins after the byte needs its own.
     pub fn ring(&self, has_work: bool, write: impl FnOnce() -> bool) -> bool {
-        if !has_work || self.0.compare_exchange(ASLEEP, AWAKE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if !has_work
+            || self
+                .0
+                .compare_exchange(ASLEEP, AWAKE, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
             return false;
         }
         let rang = write();

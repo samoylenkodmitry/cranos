@@ -202,17 +202,28 @@ fn dec_rep<const LONG_ADDR: bool>(rcx: &mut u64, addr_width: u8) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_rep_movs<B: UefiMmioBus, const IS_WRITE: bool, const LONG_ADDR: bool>(
-    bus: &mut B,
-    ctx: &UefiMmioContext,
-    regs: &mut [u64; 16],
+#[derive(Clone, Copy)]
+struct RepMovsOp {
     rep: bool,
     addr_width: u8,
     step: u8,
     seg_override: Option<u8>,
     op_len: usize,
+}
+
+fn run_rep_movs<B: UefiMmioBus, const IS_WRITE: bool, const LONG_ADDR: bool>(
+    bus: &mut B,
+    ctx: &UefiMmioContext,
+    regs: &mut [u64; 16],
+    op: RepMovsOp,
 ) -> Option<u64> {
+    let RepMovsOp {
+        rep,
+        addr_width,
+        step,
+        seg_override,
+        op_len,
+    } = op;
     let total = if rep {
         if LONG_ADDR {
             regs[1]
@@ -504,47 +515,18 @@ pub fn emulate_uefi_mmio<B: UefiMmioBus>(
             // MOVSB / MOVSW / MOVSD / MOVSQ (used by Windows WDK READ_REGISTER_BUFFER_* and
             // WRITE_REGISTER_BUFFER_*, e.g. `USBXHCI.SYS` `F3 A5` `REP MOVSD` on xHCI BAR0).
             let step = if op == 0xA4 { 1u8 } else { op_bytes };
+            let movs_op = RepMovsOp {
+                rep,
+                addr_width,
+                step,
+                seg_override,
+                op_len: pos,
+            };
             return match (ctx.is_write, addr_width == 8) {
-                (false, true) => run_rep_movs::<B, false, true>(
-                    bus,
-                    ctx,
-                    regs,
-                    rep,
-                    addr_width,
-                    step,
-                    seg_override,
-                    pos,
-                ),
-                (false, false) => run_rep_movs::<B, false, false>(
-                    bus,
-                    ctx,
-                    regs,
-                    rep,
-                    addr_width,
-                    step,
-                    seg_override,
-                    pos,
-                ),
-                (true, true) => run_rep_movs::<B, true, true>(
-                    bus,
-                    ctx,
-                    regs,
-                    rep,
-                    addr_width,
-                    step,
-                    seg_override,
-                    pos,
-                ),
-                (true, false) => run_rep_movs::<B, true, false>(
-                    bus,
-                    ctx,
-                    regs,
-                    rep,
-                    addr_width,
-                    step,
-                    seg_override,
-                    pos,
-                ),
+                (false, true) => run_rep_movs::<B, false, true>(bus, ctx, regs, movs_op),
+                (false, false) => run_rep_movs::<B, false, false>(bus, ctx, regs, movs_op),
+                (true, true) => run_rep_movs::<B, true, true>(bus, ctx, regs, movs_op),
+                (true, false) => run_rep_movs::<B, true, false>(bus, ctx, regs, movs_op),
             };
         }
         0xAA | 0xAB => {

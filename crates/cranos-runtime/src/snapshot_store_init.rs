@@ -8,7 +8,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::vm_snapshot::SnapshotStoreIndex;
 
@@ -59,7 +58,10 @@ pub const LINUX_O_TRUNC: u32 = 0o1000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreInitError {
     /// Free disk space after preserving the safety reserve is below [`MIN_STORE_BYTES`].
-    InsufficientSpace { free_bytes: u64, needed_free_bytes: u64 },
+    InsufficientSpace {
+        free_bytes: u64,
+        needed_free_bytes: u64,
+    },
     /// Disk ran out of space while writing the temporary store file.
     DiskFull,
     /// Target volume is read-only (including when a hibernated Linux system owns the disk).
@@ -116,7 +118,11 @@ pub enum StoreInitPhase {
     /// Not yet needed on this boot; created automatically on the first saved program.
     Idle,
     /// Actively writing real zero blocks into the staging file in non-blocking chunks.
-    Creating { done_bytes: u64, total_bytes: u64, paused: bool },
+    Creating {
+        done_bytes: u64,
+        total_bytes: u64,
+        paused: bool,
+    },
     /// Store file is present and ready to be opened or already mounted.
     Ready { capacity_bytes: u64 },
     /// Creation or validation could not proceed; holds a plain-language explanation.
@@ -127,10 +133,18 @@ impl StoreInitPhase {
     /// Whole-percent completion `[0, 100]` while creating.
     pub fn percent(&self) -> Option<u64> {
         match *self {
-            Self::Creating { done_bytes, total_bytes, .. } => Some(if total_bytes == 0 {
+            Self::Creating {
+                done_bytes,
+                total_bytes,
+                ..
+            } => Some(if total_bytes == 0 {
                 0
             } else {
-                done_bytes.saturating_mul(100).checked_div(total_bytes).unwrap_or(0).min(100)
+                done_bytes
+                    .saturating_mul(100)
+                    .checked_div(total_bytes)
+                    .unwrap_or(0)
+                    .min(100)
             }),
             _ => None,
         }
@@ -141,9 +155,17 @@ impl StoreInitPhase {
         out.clear();
         match self {
             Self::Idle => out.push_str("Created automatically when you close a program"),
-            Self::Creating { done_bytes, total_bytes, paused } => {
+            Self::Creating {
+                done_bytes,
+                total_bytes,
+                paused,
+            } => {
                 let pct = self.percent().unwrap_or(0);
-                let verb = if *paused { "Paused while a program starts" } else { "Preparing file" };
+                let verb = if *paused {
+                    "Paused while a program starts"
+                } else {
+                    "Preparing file"
+                };
                 out.reserve(64);
                 out.push_str(verb);
                 out.push_str(" (");
@@ -154,7 +176,9 @@ impl StoreInitPhase {
                 }
                 out.push_str(" of ");
                 append_size_human(*total_bytes, out);
-                let _ = write!(out, ", {pct}%)");
+                out.push_str(", ");
+                crate::notices::push_u64_dec(out, pct);
+                out.push_str("%)");
             }
             Self::Ready { capacity_bytes } => {
                 out.reserve(24);
@@ -244,11 +268,17 @@ impl CreatePacer {
     /// in steady `ProgramRunning` mode rather than triggering a fresh startup deferral.
     pub fn with_initial_guests(initial: &[GuestSample], now_ns: u64) -> Self {
         let settled = now_ns.saturating_sub(STARTUP_QUIET_NS);
-        let guests = initial
-            .iter()
-            .map(|g| TrackedGuest { id: g.id, first_open_ns: g.open.then_some(settled) })
-            .collect();
-        Self { guests, last_io_ns: None }
+        let mut guests = Vec::with_capacity(initial.len());
+        for g in initial {
+            guests.push(TrackedGuest {
+                id: g.id,
+                first_open_ns: g.open.then_some(settled),
+            });
+        }
+        Self {
+            guests,
+            last_io_ns: None,
+        }
     }
 
     /// Classifies current foreground activity from running guests and shutdown/transfer flags.
@@ -273,12 +303,18 @@ impl CreatePacer {
                 if g.open && tracked.first_open_ns.is_none() {
                     tracked.first_open_ns = Some(now_ns);
                 }
-                if tracked.first_open_ns.is_none_or(|t0| now_ns.saturating_sub(t0) < STARTUP_QUIET_NS) {
+                if tracked
+                    .first_open_ns
+                    .is_none_or(|t0| now_ns.saturating_sub(t0) < STARTUP_QUIET_NS)
+                {
                     any_starting = true;
                 }
             } else {
                 let first_open_ns = g.open.then_some(now_ns);
-                self.guests.push(TrackedGuest { id: g.id, first_open_ns });
+                self.guests.push(TrackedGuest {
+                    id: g.id,
+                    first_open_ns,
+                });
                 any_starting = true;
             }
         }
@@ -313,32 +349,43 @@ impl CreatePacer {
                 return CreateStep::Done;
             }
             if activity == CreateActivity::ProgramStarting {
-                return CreateStep::Pause { wait_ns: START_PAUSE_NS };
+                return CreateStep::Pause {
+                    wait_ns: START_PAUSE_NS,
+                };
             }
             if activity == CreateActivity::ProgramRunning
                 && let Some(last) = self.last_io_ns
             {
                 let elapsed = now_ns.saturating_sub(last);
                 if elapsed < PACED_STEP_PAUSE_NS {
-                    return CreateStep::Pause { wait_ns: PACED_STEP_PAUSE_NS - elapsed };
+                    return CreateStep::Pause {
+                        wait_ns: PACED_STEP_PAUSE_NS - elapsed,
+                    };
                 }
             }
             return CreateStep::Sync;
         }
         match activity {
-            CreateActivity::ProgramStarting => CreateStep::Pause { wait_ns: START_PAUSE_NS },
+            CreateActivity::ProgramStarting => CreateStep::Pause {
+                wait_ns: START_PAUSE_NS,
+            },
             CreateActivity::ProgramRunning => {
                 if let Some(last) = self.last_io_ns {
                     let elapsed = now_ns.saturating_sub(last);
                     if elapsed < PACED_STEP_PAUSE_NS {
-                        return CreateStep::Pause { wait_ns: PACED_STEP_PAUSE_NS - elapsed };
+                        return CreateStep::Pause {
+                            wait_ns: PACED_STEP_PAUSE_NS - elapsed,
+                        };
                     }
                 }
                 if since_sync >= PACED_SYNC_INTERVAL_BYTES {
                     CreateStep::Sync
                 } else {
                     let len = (total - written).min(PACED_WRITE_CHUNK_BYTES as u64) as usize;
-                    CreateStep::Write { offset: written, len }
+                    CreateStep::Write {
+                        offset: written,
+                        len,
+                    }
                 }
             }
             CreateActivity::IdleOrEnding => match next_chunk_step(written, total, since_sync) {
@@ -351,20 +398,23 @@ impl CreatePacer {
 }
 
 fn append_size_human(bytes: u64, out: &mut String) {
+    use crate::notices::push_u64_dec;
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if bytes >= GIB {
         let tenths = bytes.saturating_mul(10).div_ceil(GIB);
         let whole = tenths / 10;
         let frac = tenths % 10;
-        if frac == 0 {
-            let _ = write!(out, "{whole} GB");
-        } else {
-            let _ = write!(out, "{whole}.{frac} GB");
+        push_u64_dec(out, whole);
+        if frac != 0 {
+            out.push('.');
+            push_u64_dec(out, frac);
         }
+        out.push_str(" GB");
     } else {
         let mib = bytes.div_ceil(MIB).max(1);
-        let _ = write!(out, "{mib} MB");
+        push_u64_dec(out, mib);
+        out.push_str(" MB");
     }
 }
 
@@ -430,9 +480,19 @@ pub const MIN_GROWTH_BYTES: u64 = 512 << 20;
 /// An older CranOS or a full disk can leave a small file. A stored Windows needs more than half of 4 GiB,
 /// so a few closed programs then push it out. The file gets the size of a new one, but it takes at most
 /// half of the usable free space.
-pub fn plan_growth(size_bytes: u64, free_bytes: u64, total_bytes: u64, host_ram_bytes: u64) -> Option<u64> {
+pub fn plan_growth(
+    size_bytes: u64,
+    free_bytes: u64,
+    total_bytes: u64,
+    host_ram_bytes: u64,
+) -> Option<u64> {
     let usable = free_bytes.saturating_sub(free_space_reserve(total_bytes));
-    let wanted = plan_store_size(free_bytes.saturating_add(size_bytes), total_bytes, host_ram_bytes).ok()?;
+    let wanted = plan_store_size(
+        free_bytes.saturating_add(size_bytes),
+        total_bytes,
+        host_ram_bytes,
+    )
+    .ok()?;
     let target = wanted.min(size_bytes.saturating_add(usable / 2)) & !(SLOT_ALIGN - 1);
     (target >= size_bytes.saturating_add(MIN_GROWTH_BYTES)).then_some(target)
 }
@@ -477,6 +537,9 @@ pub fn next_chunk_step(written: u64, total: u64, since_sync: u64) -> ChunkStep {
     } else {
         let rem = total - written;
         let len = rem.min(WRITE_CHUNK_BYTES as u64) as usize;
-        ChunkStep::Write { offset: written, len }
+        ChunkStep::Write {
+            offset: written,
+            len,
+        }
     }
 }

@@ -14,13 +14,10 @@ pub const NO_SOURCE: &str = "This computer has no source of random numbers.";
 
 pub struct Pool {
     state: [u8; 32],
-    /// The last number of the processor.
     last: Option<u64>,
-    /// The firmware gave good bytes at the start.
     firmware: bool,
 }
 
-/// Two equal numbers of 64 bits come by chance once in many billion years.
 fn all_differ(words: impl Iterator<Item = u64> + Clone) -> bool {
     let mut rest = words.clone();
     words.into_iter().all(|word| {

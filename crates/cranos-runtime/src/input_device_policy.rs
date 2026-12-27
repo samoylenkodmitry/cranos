@@ -4,10 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::block_volume::{crc32_ieee, crc32_ieee_update};
 
@@ -2068,29 +2066,44 @@ impl InputPolicyEngine {
     /// Serializes a compact status summary JSON directly into caller-owned `out` (`out.clear()` first)
     /// without allocating when `out` has sufficient capacity.
     pub fn status_json_into(&self, out: &mut String) {
+        use crate::notices::push_u64_dec;
         out.clear();
         let active_layout = self.keymap.active_layout_for(self.active_focus);
-        let _ = write!(
-            out,
-            "{{\"connected_count\":{},\"total_held\":{},\"active_focus\":{},\"active_layout\":\"{}\",\"layout_scope\":\"{}\",\"caps_lock_mode\":\"{}\",\"swap_alt_super\":{},\"auto_disable_touchpad_on_mouse\":{},\"touchpad\":{{\"tap_to_click\":{},\"natural_scroll\":{},\"two_finger_right_click\":{},\"three_finger_swipe\":{},\"edge_palm_margin_pct\":{},\"dwt_enabled\":{},\"dwt_window_ms\":{}}},\"palm_state\":{{\"suppressed_events\":{},\"edge_suppressed_events\":{}}},\"layouts\":[",
-            self.connected_count(),
-            self.total_held_count(),
-            self.active_focus.0,
-            active_layout.as_str(),
-            self.keymap.layout_scope.as_str(),
-            self.keymap.caps_lock_mode.as_str(),
-            self.keymap.swap_alt_super,
-            self.auto_disable_touchpad_on_mouse,
-            self.touchpad.tap_to_click,
-            self.touchpad.natural_scroll,
-            self.touchpad.two_finger_right_click,
-            self.touchpad.three_finger_swipe,
-            self.touchpad.edge_palm_margin_pct,
-            self.touchpad.dwt_enabled,
-            self.touchpad.dwt_window_ms,
-            self.palm.suppressed_events,
-            self.palm.edge_suppressed_events,
-        );
+        out.push_str("{\"connected_count\":");
+        push_u64_dec(out, self.connected_count() as u64);
+        out.push_str(",\"total_held\":");
+        push_u64_dec(out, self.total_held_count() as u64);
+        out.push_str(",\"active_focus\":");
+        push_u64_dec(out, self.active_focus.0);
+        out.push_str(",\"active_layout\":\"");
+        out.push_str(active_layout.as_str());
+        out.push_str("\",\"layout_scope\":\"");
+        out.push_str(self.keymap.layout_scope.as_str());
+        out.push_str("\",\"caps_lock_mode\":\"");
+        out.push_str(self.keymap.caps_lock_mode.as_str());
+        out.push_str("\",\"swap_alt_super\":");
+        push_json_bool(out, self.keymap.swap_alt_super);
+        out.push_str(",\"auto_disable_touchpad_on_mouse\":");
+        push_json_bool(out, self.auto_disable_touchpad_on_mouse);
+        out.push_str(",\"touchpad\":{\"tap_to_click\":");
+        push_json_bool(out, self.touchpad.tap_to_click);
+        out.push_str(",\"natural_scroll\":");
+        push_json_bool(out, self.touchpad.natural_scroll);
+        out.push_str(",\"two_finger_right_click\":");
+        push_json_bool(out, self.touchpad.two_finger_right_click);
+        out.push_str(",\"three_finger_swipe\":");
+        push_json_bool(out, self.touchpad.three_finger_swipe);
+        out.push_str(",\"edge_palm_margin_pct\":");
+        push_u64_dec(out, u64::from(self.touchpad.edge_palm_margin_pct));
+        out.push_str(",\"dwt_enabled\":");
+        push_json_bool(out, self.touchpad.dwt_enabled);
+        out.push_str(",\"dwt_window_ms\":");
+        push_u64_dec(out, u64::from(self.touchpad.dwt_window_ms));
+        out.push_str("},\"palm_state\":{\"suppressed_events\":");
+        push_u64_dec(out, self.palm.suppressed_events);
+        out.push_str(",\"edge_suppressed_events\":");
+        push_u64_dec(out, self.palm.edge_suppressed_events);
+        out.push_str("},\"layouts\":[");
         for (i, code) in self.keymap.layouts().iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -2110,22 +2123,23 @@ impl InputPolicyEngine {
             }
             first = false;
             let dev = &self.slots[idx].device;
-            let _ = write!(
-                out,
-                "{{\"id\":{},\"bus\":\"{}\",\"class\":\"{}\",\"label\":",
-                dev.id.0,
-                dev.bus.as_str(),
-                dev.class.as_str()
-            );
+            out.push_str("{\"id\":");
+            push_u64_dec(out, u64::from(dev.id.0));
+            out.push_str(",\"bus\":\"");
+            out.push_str(dev.bus.as_str());
+            out.push_str("\",\"class\":\"");
+            out.push_str(dev.class.as_str());
+            out.push_str("\",\"label\":");
             push_json_str(out, dev.label.as_str());
-            let _ = write!(
-                out,
-                ",\"status\":\"{}\",\"accel\":\"{}\",\"sensitivity_pct\":{},\"left_handed\":{}}}",
-                dev.status.as_str(),
-                dev.pointer_profile.accel_profile.as_str(),
-                dev.pointer_profile.sensitivity_pct,
-                dev.pointer_profile.left_handed
-            );
+            out.push_str(",\"status\":\"");
+            out.push_str(dev.status.as_str());
+            out.push_str("\",\"accel\":\"");
+            out.push_str(dev.pointer_profile.accel_profile.as_str());
+            out.push_str("\",\"sensitivity_pct\":");
+            push_u64_dec(out, u64::from(dev.pointer_profile.sensitivity_pct));
+            out.push_str(",\"left_handed\":");
+            push_json_bool(out, dev.pointer_profile.left_handed);
+            out.push('}');
         }
         out.push_str("]}\n");
     }
@@ -2355,18 +2369,36 @@ pub fn run_selftest() -> (bool, String) {
     }
     let reject_ok = InputPolicyConfig::decode(&tampered).is_err();
 
-    let passed = tp_dwt.status == PointerEventStatus::SuppressedDwt
-        && ms_ok.status == PointerEventStatus::Forwarded
+    let dwt_suppressed = tp_dwt.status == PointerEventStatus::SuppressedDwt;
+    let mouse_forwarded = ms_ok.status == PointerEventStatus::Forwarded;
+    let passed = dwt_suppressed
+        && mouse_forwarded
         && stuck_released == 1
         && eng.total_held_count() == 0
         && crc_ok
         && reject_ok;
-    let json = format!(
-        "{{\"ok\":{passed},\"passed\":{passed},\"dwt_suppressed\":{},\"mouse_forwarded\":{},\"released_stuck\":{stuck_released},\"crninp01_ok\":{crc_ok},\"corrupt_rejected\":{reject_ok}}}\n",
-        tp_dwt.status == PointerEventStatus::SuppressedDwt,
-        ms_ok.status == PointerEventStatus::Forwarded,
-    );
+    let mut json = String::with_capacity(160);
+    json.push_str("{\"ok\":");
+    push_json_bool(&mut json, passed);
+    json.push_str(",\"passed\":");
+    push_json_bool(&mut json, passed);
+    json.push_str(",\"dwt_suppressed\":");
+    push_json_bool(&mut json, dwt_suppressed);
+    json.push_str(",\"mouse_forwarded\":");
+    push_json_bool(&mut json, mouse_forwarded);
+    json.push_str(",\"released_stuck\":");
+    crate::notices::push_u64_dec(&mut json, stuck_released as u64);
+    json.push_str(",\"crninp01_ok\":");
+    push_json_bool(&mut json, crc_ok);
+    json.push_str(",\"corrupt_rejected\":");
+    push_json_bool(&mut json, reject_ok);
+    json.push_str("}\n");
     (passed, json)
+}
+
+#[inline]
+fn push_json_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
 }
 
 #[inline]

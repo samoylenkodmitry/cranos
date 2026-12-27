@@ -1,15 +1,14 @@
 //! `CRANWIN1` Windows/UEFI base-snapshot manifest, provenance, compatibility checks, and clock
 //! rebasing.
 
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use sha2::{Digest, Sha256};
 
-use crate::vlapic::VlapicState;
 use super::bin::{BinReader, BinWriter};
+use crate::vlapic::VlapicState;
 
 /// Magic identifying a `CRANWIN1` Windows/UEFI base-snapshot manifest.
 pub const WIN_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANWIN1";
@@ -78,21 +77,47 @@ impl fmt::Display for WinSnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Codec(msg) => write!(f, "Windows snapshot codec error: {msg}"),
-            Self::FirmwareMismatch => write!(f, "Windows snapshot firmware hash does not match OVMF.fd"),
-            Self::DiskRevisionMismatch => write!(f, "Windows snapshot disk revision does not match source image"),
-            Self::DiskSizeMismatch => write!(f, "Windows snapshot sector count does not match source image"),
-            Self::MemorySizeMismatch => write!(f, "Windows snapshot RAM size does not match requested VM"),
-            Self::LayoutVersionMismatch => write!(f, "Windows snapshot virtual hardware layout version mismatch"),
-            Self::OriginPolicyRejected => write!(f, "Windows snapshot provenance does not match requested origin"),
+            Self::FirmwareMismatch => {
+                write!(f, "Windows snapshot firmware hash does not match OVMF.fd")
+            }
+            Self::DiskRevisionMismatch => write!(
+                f,
+                "Windows snapshot disk revision does not match source image"
+            ),
+            Self::DiskSizeMismatch => write!(
+                f,
+                "Windows snapshot sector count does not match source image"
+            ),
+            Self::MemorySizeMismatch => {
+                write!(f, "Windows snapshot RAM size does not match requested VM")
+            }
+            Self::LayoutVersionMismatch => write!(
+                f,
+                "Windows snapshot virtual hardware layout version mismatch"
+            ),
+            Self::OriginPolicyRejected => write!(
+                f,
+                "Windows snapshot provenance does not match requested origin"
+            ),
             Self::NotShareableTemplate => {
-                write!(f, "personal Windows session snapshot cannot be used as a shared public template")
+                write!(
+                    f,
+                    "personal Windows session snapshot cannot be used as a shared public template"
+                )
             }
             Self::EncryptionRequired => {
-                write!(f, "personal Windows snapshot requires an encrypted store at rest")
+                write!(
+                    f,
+                    "personal Windows snapshot requires an encrypted store at rest"
+                )
             }
-            Self::ChecksumMismatch(part) => write!(f, "Windows snapshot SHA-256 mismatch in {part}"),
+            Self::ChecksumMismatch(part) => {
+                write!(f, "Windows snapshot SHA-256 mismatch in {part}")
+            }
             Self::NoValidSnapshot => write!(f, "no valid Windows base snapshot found in store"),
-            Self::InsufficientStoreSpace => write!(f, "Windows snapshot store lacks space for staging"),
+            Self::InsufficientStoreSpace => {
+                write!(f, "Windows snapshot store lacks space for staging")
+            }
             Self::BlockIo(msg) => write!(f, "Windows snapshot store I/O error: {msg}"),
             Self::Cancelled => write!(f, "Windows snapshot write cancelled"),
         }
@@ -208,9 +233,17 @@ impl Default for WinCloneAllocator {
 impl WinCloneAllocator {
     pub const fn new(first_session_id: u64, first_overlay_id: u64) -> Self {
         Self {
-            next_session_id: Some(if first_session_id == 0 { 1 } else { first_session_id }),
+            next_session_id: Some(if first_session_id == 0 {
+                1
+            } else {
+                first_session_id
+            }),
             next_clone_seq: Some(1),
-            next_overlay_id: Some(if first_overlay_id == 0 { 1 } else { first_overlay_id }),
+            next_overlay_id: Some(if first_overlay_id == 0 {
+                1
+            } else {
+                first_overlay_id
+            }),
         }
     }
 
@@ -225,8 +258,20 @@ impl WinCloneAllocator {
         self.next_overlay_id = overlay_id.checked_add(1);
         let mac_tail = (session_id as u32).to_be_bytes();
         // Locally administered unicast MAC (`52:54:...`), distinct over any 2^32 sequential IDs.
-        let guest_mac = [0x52, 0x54, mac_tail[0], mac_tail[1], mac_tail[2], mac_tail[3]];
-        Some(WinCloneIdentity { session_id, clone_seq, overlay_id, guest_mac })
+        let guest_mac = [
+            0x52,
+            0x54,
+            mac_tail[0],
+            mac_tail[1],
+            mac_tail[2],
+            mac_tail[3],
+        ];
+        Some(WinCloneIdentity {
+            session_id,
+            clone_seq,
+            overlay_id,
+            guest_mac,
+        })
     }
 
     /// Allocates the next unique identity whose `guest_mac` is not currently held by any live
@@ -246,7 +291,8 @@ impl WinCloneAllocator {
 
     /// Convenience wrapper over [`Self::try_allocate`] for non-saturated allocators.
     pub fn allocate(&mut self) -> WinCloneIdentity {
-        self.try_allocate().expect("WinCloneAllocator counter exhausted")
+        self.try_allocate()
+            .expect("WinCloneAllocator counter exhausted")
     }
 }
 
@@ -400,10 +446,7 @@ fn put_chunk(w: &mut BinWriter, c: WinChunkDesc) {
 }
 
 fn validate_chunk_desc(c: &WinChunkDesc) -> Result<u64, &'static str> {
-    if c.byte_len == 0
-        || c.byte_len > WIN_CHUNK_MAX_BYTES
-        || !c.byte_len.is_multiple_of(4096)
-    {
+    if c.byte_len == 0 || c.byte_len > WIN_CHUNK_MAX_BYTES || !c.byte_len.is_multiple_of(4096) {
         return Err("invalid Windows chunk byte_len (must be 4 KiB-aligned and <= 2 MiB)");
     }
     c.gpa
@@ -412,31 +455,78 @@ fn validate_chunk_desc(c: &WinChunkDesc) -> Result<u64, &'static str> {
 }
 
 fn validate_chunk_table(chunks: &[WinChunkDesc]) -> Result<(), &'static str> {
-    let mut seen_idx = BTreeSet::new();
-    let mut spans = Vec::with_capacity(chunks.len());
+    let mut prev_idx: Option<u32> = None;
+    let mut idx_strictly_asc = true;
+    let mut prev_end: Option<u64> = None;
+    let mut spans_non_overlapping_asc = true;
     for c in chunks {
         let end = validate_chunk_desc(c)?;
-        if !seen_idx.insert(c.chunk_idx) {
+        if let Some(pi) = prev_idx {
+            if c.chunk_idx == pi {
+                return Err("duplicate chunk_idx in Windows snapshot manifest");
+            }
+            if c.chunk_idx < pi {
+                idx_strictly_asc = false;
+            }
+        }
+        prev_idx = Some(c.chunk_idx);
+        if let Some(pe) = prev_end
+            && c.gpa < pe
+        {
+            spans_non_overlapping_asc = false;
+        }
+        prev_end = Some(end);
+    }
+    if !idx_strictly_asc {
+        let mut idxs = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            idxs.push(c.chunk_idx);
+        }
+        idxs.sort_unstable();
+        if idxs.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("duplicate chunk_idx in Windows snapshot manifest");
         }
-        spans.push((c.gpa, end));
     }
-    spans.sort_unstable_by_key(|&(start, _)| start);
-    for pair in spans.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err("overlapping GPA range in Windows snapshot manifest");
+    if !spans_non_overlapping_asc {
+        let mut spans = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            spans.push((c.gpa, c.gpa + u64::from(c.byte_len)));
+        }
+        spans.sort_unstable_by_key(|&(start, _)| start);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err("overlapping GPA range in Windows snapshot manifest");
+            }
         }
     }
     Ok(())
 }
 
 fn validate_cow_table(pages: &[WinCowPageDesc]) -> Result<(), &'static str> {
-    let mut seen = BTreeSet::new();
+    let mut prev: Option<(u32, u64)> = None;
+    let mut strictly_asc = true;
     for p in pages {
         if p.nsid == 0 {
             return Err("invalid NVMe NSID 0 in CoW page");
         }
-        if !seen.insert((p.nsid, p.page_idx)) {
+        let key = (p.nsid, p.page_idx);
+        if let Some(pk) = prev {
+            if key == pk {
+                return Err("duplicate (nsid, page_idx) in Windows CoW layer");
+            }
+            if key < pk {
+                strictly_asc = false;
+            }
+        }
+        prev = Some(key);
+    }
+    if !strictly_asc {
+        let mut keys = Vec::with_capacity(pages.len());
+        for p in pages {
+            keys.push((p.nsid, p.page_idx));
+        }
+        keys.sort_unstable();
+        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("duplicate (nsid, page_idx) in Windows CoW layer");
         }
     }
@@ -496,13 +586,17 @@ pub(super) fn put_lapic(w: &mut BinWriter, l: &VlapicState) {
 /// Encodes a [`WinSnapshotManifest`] into `CRANWIN1` binary bytes.
 pub fn encode_manifest(m: &WinSnapshotManifest) -> Result<Vec<u8>, WinSnapshotError> {
     if m.source.mem_mib == 0 || m.source.total_sectors == 0 {
-        return Err(WinSnapshotError::Codec("invalid zero mem_mib or total_sectors"));
+        return Err(WinSnapshotError::Codec(
+            "invalid zero mem_mib or total_sectors",
+        ));
     }
     if m.ram_chunks.len() > MAX_WIN_RAM_CHUNKS {
         return Err(WinSnapshotError::Codec("too many Windows RAM chunks"));
     }
     if m.fb_chunks.len() > WIN_FB_CHUNK_COUNT {
-        return Err(WinSnapshotError::Codec("too many Windows framebuffer chunks"));
+        return Err(WinSnapshotError::Codec(
+            "too many Windows framebuffer chunks",
+        ));
     }
     if m.cow_pages.len() > MAX_WIN_COW_PAGES {
         return Err(WinSnapshotError::Codec("too many frozen Windows CoW pages"));
@@ -514,7 +608,9 @@ pub fn encode_manifest(m: &WinSnapshotManifest) -> Result<Vec<u8>, WinSnapshotEr
         return Err(WinSnapshotError::Codec("OVMF varstore exceeds limit"));
     }
     if m.vcpu.vmcb_save.len() != WIN_VMCB_SAVE_BYTES {
-        return Err(WinSnapshotError::Codec("VMCB save area must be exactly 0xC00 bytes"));
+        return Err(WinSnapshotError::Codec(
+            "VMCB save area must be exactly 0xC00 bytes",
+        ));
     }
     if m.vcpu.xsave.len() > MAX_WIN_XSAVE_BYTES {
         return Err(WinSnapshotError::Codec("XSAVE area exceeds limit"));
@@ -631,12 +727,7 @@ pub(super) fn take_vcpu(r: &mut BinReader<'_>) -> Result<WinVcpuState, &'static 
         tsc_aux: r.take_u64()?,
         spec_ctrl: r.take_u64()?,
         apic_base_msr: r.take_u64()?,
-        lapic_irr: [
-            r.take_u64()?,
-            r.take_u64()?,
-            r.take_u64()?,
-            r.take_u64()?,
-        ],
+        lapic_irr: [r.take_u64()?, r.take_u64()?, r.take_u64()?, r.take_u64()?],
         halted: r.take_bool()?,
     })
 }
@@ -662,12 +753,7 @@ pub(super) fn take_lapic(r: &mut BinReader<'_>) -> Result<VlapicState, &'static 
         timer_dcr: r.take_u32()?,
         timer_remaining_tsc: r.take_u64()?,
         timer_period_tsc: r.take_u64()?,
-        isr: [
-            r.take_u64()?,
-            r.take_u64()?,
-            r.take_u64()?,
-            r.take_u64()?,
-        ],
+        isr: [r.take_u64()?, r.take_u64()?, r.take_u64()?, r.take_u64()?],
     })
 }
 
@@ -685,7 +771,9 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<WinSnapshotManifest, WinSnapshotE
 
     let source = WinSourceFingerprint {
         firmware_sha256: r.take_array::<32>().map_err(WinSnapshotError::Codec)?,
-        disk_rev_tag: r.take_str(MAX_REV_TAG_BYTES).map_err(WinSnapshotError::Codec)?,
+        disk_rev_tag: r
+            .take_str(MAX_REV_TAG_BYTES)
+            .map_err(WinSnapshotError::Codec)?,
         total_sectors: r.take_u64().map_err(WinSnapshotError::Codec)?,
         mem_mib: r.take_u32().map_err(WinSnapshotError::Codec)?,
         guest_layout_version: r.take_u32().map_err(WinSnapshotError::Codec)?,
@@ -693,7 +781,9 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<WinSnapshotManifest, WinSnapshotE
             .map_err(WinSnapshotError::Codec)?,
     };
     if source.mem_mib == 0 || source.total_sectors == 0 {
-        return Err(WinSnapshotError::Codec("invalid zero mem_mib or total_sectors"));
+        return Err(WinSnapshotError::Codec(
+            "invalid zero mem_mib or total_sectors",
+        ));
     }
 
     let clock = WinClockAnchor {
@@ -706,21 +796,51 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<WinSnapshotManifest, WinSnapshotE
     let lapic = take_lapic(&mut r).map_err(WinSnapshotError::Codec)?;
 
     let bochs_fb_gpa = r.take_u64().map_err(WinSnapshotError::Codec)?;
-    let fw_varstore = r.take_bytes(MAX_WIN_FW_VARSTORE_BYTES).map_err(WinSnapshotError::Codec)?;
-    let pci_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let vbe_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let nvme_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let xhci_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let e1000_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let eth_bridge_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let ioapic_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let hpet_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let acpi_pm_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let cmos_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let hyperv_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let ps2_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let fw_cfg_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
-    let legacy_misc_blob = r.take_bytes(MAX_DEVICE_BLOB_BYTES).map_err(WinSnapshotError::Codec)?;
+    let fw_varstore = r
+        .take_bytes(MAX_WIN_FW_VARSTORE_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let pci_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let vbe_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let nvme_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let xhci_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let e1000_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let eth_bridge_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let ioapic_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let hpet_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let acpi_pm_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let cmos_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let hyperv_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let ps2_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let fw_cfg_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
+    let legacy_misc_blob = r
+        .take_bytes(MAX_DEVICE_BLOB_BYTES)
+        .map_err(WinSnapshotError::Codec)?;
 
     let ram_count = r.take_u32().map_err(WinSnapshotError::Codec)? as usize;
     if ram_count > MAX_WIN_RAM_CHUNKS {

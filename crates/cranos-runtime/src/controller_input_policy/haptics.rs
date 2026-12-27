@@ -127,7 +127,10 @@ impl HapticsSafetyState {
 
     /// Processes a requested pulse at `now_ms`, unconditionally emitting [`HapticsCommand::StopAllHaptics`]
     /// on disconnect, lock screen, VR pause, app exit, or exhausted duty cycle.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public haptics policy gate preserves flat safety and pulse inputs"
+    )]
     pub fn evaluate_pulse(
         &mut self,
         now_ms: u64,

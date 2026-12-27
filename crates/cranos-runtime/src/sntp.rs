@@ -7,7 +7,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 /// Standard UDP port for SNTP / NTP servers.
 pub const DEFAULT_PORT: u16 = 123;
@@ -157,14 +156,14 @@ pub fn write_source_text_into(on: bool, servers: bool, answer: Option<&str>, out
     out.clear();
     match (on && servers, answer) {
         (true, Some(at)) => {
-            let _ = write!(out, "Time from the network, last at {at}");
+            out.push_str("Time from the network, last at ");
+            out.push_str(at);
         }
         (true, None) => out.push_str("Time from the clock of the computer, no answer yet"),
         (false, Some(at)) => {
-            let _ = write!(
-                out,
-                "CranOS asks no time server. The last answer came at {at}."
-            );
+            out.push_str("CranOS asks no time server. The last answer came at ");
+            out.push_str(at);
+            out.push('.');
         }
         (false, None) if on => out.push_str(
             "Time from the clock of the computer. The file NET.CFG turns the time servers off.",
@@ -463,7 +462,13 @@ pub fn parse_net_cfg_ntp(cfg_text: &str) -> Option<Result<Vec<NtpTarget>, &'stat
     match parse_net_cfg_ntp_refs_into(cfg_text, &mut refs) {
         None => None,
         Some(Err(why)) => Some(Err(why)),
-        Some(Ok(())) => Some(Ok(refs.into_iter().map(NtpTargetRef::to_owned).collect())),
+        Some(Ok(())) => {
+            let mut owned = Vec::with_capacity(refs.len());
+            for target in refs {
+                owned.push(target.to_owned());
+            }
+            Some(Ok(owned))
+        }
     }
 }
 
@@ -509,22 +514,30 @@ impl NetworkClock {
 
     /// Formats clock sync state as compact JSON directly into `out`.
     pub fn write_status_json_into(&self, out: &mut String) {
+        use crate::notices::push_u64_dec;
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"synced\":{},\"syncs\":{},\"server\":\"{}\"",
-            self.sample.is_some(),
-            self.syncs,
-            self.server.as_str()
-        );
+        out.push_str("{\"synced\":");
+        out.push_str(if self.sample.is_some() {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"syncs\":");
+        push_u64_dec(out, u64::from(self.syncs));
+        out.push_str(",\"server\":\"");
+        out.push_str(self.server.as_str());
+        out.push('"');
         if let Some(s) = self.sample {
-            let _ = write!(
-                out,
-                ",\"stratum\":{},\"delay_ns\":{},\"unix_secs\":{}",
-                s.stratum,
-                s.delay_ns,
-                s.unix_secs()
-            );
+            out.push_str(",\"stratum\":");
+            push_u64_dec(out, u64::from(s.stratum));
+            out.push_str(",\"delay_ns\":");
+            push_u64_dec(out, s.delay_ns);
+            out.push_str(",\"unix_secs\":");
+            let secs = s.unix_secs();
+            if secs < 0 {
+                out.push('-');
+            }
+            push_u64_dec(out, secs.unsigned_abs());
         }
         out.push('}');
     }
@@ -639,10 +652,14 @@ impl SntpSchedule {
     /// Formats schedule state as compact JSON directly into `out`.
     pub fn write_status_json_into(&self, out: &mut String) {
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"in_flight\":{},\"synced_once\":{},\"online\":{},\"failures\":{}}}",
-            self.in_flight, self.synced_once, self.was_online, self.consecutive_failures
-        );
+        out.push_str("{\"in_flight\":");
+        out.push_str(if self.in_flight { "true" } else { "false" });
+        out.push_str(",\"synced_once\":");
+        out.push_str(if self.synced_once { "true" } else { "false" });
+        out.push_str(",\"online\":");
+        out.push_str(if self.was_online { "true" } else { "false" });
+        out.push_str(",\"failures\":");
+        crate::notices::push_u64_dec(out, u64::from(self.consecutive_failures));
+        out.push('}');
     }
 }

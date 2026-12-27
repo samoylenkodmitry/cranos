@@ -276,10 +276,10 @@ impl Mixer {
     }
 
     pub fn active_sources(&self) -> alloc::vec::Vec<ActiveSource> {
-        self.streams
-            .iter()
-            .flatten()
-            .map(|q| ActiveSource {
+        let count = self.streams.iter().filter(|slot| slot.is_some()).count();
+        let mut out = alloc::vec::Vec::with_capacity(count);
+        for q in self.streams.iter().flatten() {
+            out.push(ActiveSource {
                 owner: q.owner,
                 gain_pct: q.gain_pct,
                 muted: q.muted,
@@ -287,8 +287,9 @@ impl Mixer {
                 underruns: q.underruns,
                 causes: q.causes,
                 dropped_frames: q.dropped,
-            })
-            .collect()
+            });
+        }
+        out
     }
 
     pub fn close(&mut self, owner: Source) -> bool {

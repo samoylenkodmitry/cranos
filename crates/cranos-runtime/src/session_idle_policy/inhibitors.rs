@@ -143,7 +143,10 @@ impl InhibitorRegistry {
 
     /// Acquires a bounded expiring lease. Untrusted domains attempting `KeepVrAndDisplayAwake`
     /// fail closed with [`IdleError::PrivilegedInhibitorScopeDenied`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public inhibitor lease API preserves flat authorization and TTL arguments"
+    )]
     pub fn acquire(
         &mut self,
         caller: InhibitorHolder,

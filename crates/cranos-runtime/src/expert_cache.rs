@@ -330,17 +330,17 @@ impl ExpertCacheDirectory {
             }
             return true;
         }
-        let classes: Vec<PartClass> = buckets
-            .iter()
-            .map(|b| PartClass {
+        let mut classes = Vec::with_capacity(buckets.len());
+        for b in buckets {
+            classes.push(PartClass {
                 parts: if use_max_slots {
                     b.max_slots
                 } else {
                     b.slots.len()
                 },
                 part_bytes: b.stride,
-            })
-            .collect();
+            });
+        }
         match limit {
             CacheLimit::All => {
                 heap_out.clear();

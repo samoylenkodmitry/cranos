@@ -3740,14 +3740,14 @@ pub fn execute_venus_session_into<B: VenusBackend>(
                         Some((sc, binding)) => {
                             let resolved_target = match binding {
                                 Some(bind) => match session.surface_slots.resolve(bind) {
-                                    Some(live) => Ok(Some(live.clone())),
+                                    Some(live) => Ok(Some(live)),
                                     None => Err(VkResult::ErrorSurfaceLostKhr),
                                 },
                                 None => Ok(None),
                             };
                             match resolved_target {
                                 Err(e) => e,
-                                Ok(target) => {
+                                Ok(target_ref) => {
                                     let img = state
                                         .swapchains
                                         .get(&sc)
@@ -3757,7 +3757,7 @@ pub fn execute_venus_session_into<B: VenusBackend>(
                                         Err(e) => e,
                                         Ok(img) => match state.image_gpu_va(img) {
                                             Some((src_va, desc)) => {
-                                                let plan = match &target {
+                                                let plan = match target_ref {
                                                     Some(live) => {
                                                         plan_surface_present(src_va, desc, live)
                                                     }
@@ -3768,6 +3768,7 @@ pub fn execute_venus_session_into<B: VenusBackend>(
                                                     Ok(plan) => {
                                                         let pitch_pixels =
                                                             desc.pitch_pixels().unwrap_or(0);
+                                                        let target = target_ref.cloned();
                                                         match backend.on_present(VenusPresentOp {
                                                             swapchain_id,
                                                             binding,

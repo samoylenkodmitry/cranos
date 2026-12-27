@@ -15,11 +15,8 @@ pub enum Attempt {
 }
 
 pub struct Retry {
-    /// The time of the next attempt. None means that the output works.
     next: Option<u64>,
-    /// The pause before the attempt after the next loss or failure.
     pause: u64,
-    /// The playback since the last restoration.
     played: u64,
     played_at: Option<u64>,
 }

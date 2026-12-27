@@ -1711,13 +1711,13 @@ pub fn decode_ledger_into(
             let mut slot = CaptureReceipt {
                 id: 0,
                 kind: CaptureArtifactKind::ScreenshotPng,
-                source_summary: String::new(),
-                canonical_path: String::new(),
+                source_summary: String::with_capacity(32),
+                canonical_path: String::with_capacity(64),
                 width: 0,
                 height: 0,
                 duration_ms: 0,
                 bytes: 0,
-                sha256_hex: String::new(),
+                sha256_hex: String::with_capacity(64),
                 redacted_regions: 0,
                 audio_mix: None,
                 stop_reason: None,
@@ -1751,7 +1751,7 @@ pub fn decode_ledger_into(
 pub fn decode_ledger(raw: &str) -> Result<CaptureLedgerSnapshot, CapturePipelineError> {
     let mut snap = CaptureLedgerSnapshot {
         next_receipt_id: 1,
-        receipts: Vec::new(),
+        receipts: Vec::with_capacity((raw.len() / 160).min(MAX_LEDGER_ENTRIES)),
     };
     decode_ledger_into(raw, &mut snap)?;
     Ok(snap)

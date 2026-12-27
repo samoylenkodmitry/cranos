@@ -1,8 +1,3 @@
-//! Host-side integration tests for `cranos-kernel`'s dynamic 4-level AMD NPT allocator (`npt.rs`):
-//! verifies 32,768-run fragmented Venus blobs, BAR1 cache-attribute enforcement, 131,072 aggregate
-//! span limits, sparse over-budget rejection before mutation, and atomic upfront pre-allocation on
-//! mixed unmap+map replacement diffs that prune empty table paths in Phase 1.
-
 extern crate alloc;
 
 #[allow(dead_code)]
@@ -31,9 +26,7 @@ static ALLOC_LOCK: Mutex<()> = Mutex::new(());
 
 // The tests run at the same time, so both belong to one thread.
 thread_local! {
-    /// No page for a table of this thread.
     static FAIL_4K_ZEROED: Cell<bool> = const { Cell::new(false) };
-    /// Pages of a table that this thread gave back.
     static FREED_4K: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -48,10 +41,7 @@ unsafe impl GlobalAlloc for PageFaultInjector {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.align() == 4096
-            && layout.size() == 4096
-            && FAIL_4K_ZEROED.get()
-        {
+        if layout.align() == 4096 && layout.size() == 4096 && FAIL_4K_ZEROED.get() {
             return std::ptr::null_mut();
         }
         unsafe { System.alloc_zeroed(layout) }
@@ -105,6 +95,10 @@ fn leaf_4k(guest_gpa: u64, host_hpa: u64) -> NptSpan {
     }
 }
 
+fn one_range(range: core::ops::Range<u64>) -> Vec<core::ops::Range<u64>> {
+    std::iter::once(range).collect()
+}
+
 #[test]
 fn fragmented_32768_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
     let _guard = ALLOC_LOCK.lock().unwrap();
@@ -139,12 +133,15 @@ fn fragmented_32768_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
         .unwrap();
         assert_eq!(flushes, 1);
         // 1 PD page (SHM at 16 GiB shares PML4[0]) + ceil(n / 512) 4 KiB PT pages.
-        assert_eq!(npt.table_page_count() - before, 1 + (n as usize).div_ceil(512));
+        assert_eq!(
+            npt.table_page_count() - before,
+            1 + (n as usize).div_ceil(512)
+        );
 
         npt.apply_diff(
             &NptDiff {
                 map_spans: Vec::new(),
-                unmap_guest_ranges: vec![GUEST_SHM..(GUEST_SHM + resp.mapped_size)],
+                unmap_guest_ranges: one_range(GUEST_SHM..(GUEST_SHM + resp.mapped_size)),
             },
             || flushes += 1,
         )
@@ -212,10 +209,18 @@ fn aggregate_131072_span_limit_and_revocation_ack_accounting() {
         assert_eq!(grant(&mut table, id, 32768).unwrap().len(), 32768);
     }
     assert_eq!(table.active_span_count(), 131072);
-    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (131072)"));
+    assert!(
+        grant(&mut table, 5, 1)
+            .unwrap_err()
+            .contains("limit (131072)")
+    );
     assert_eq!(table.begin_unmap(CLIENT, 1, 1, RevocationId(1)), 32768);
     assert_eq!(table.confirm_unmap_ack(RevocationId(2)), 0);
-    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (131072)"));
+    assert!(
+        grant(&mut table, 5, 1)
+            .unwrap_err()
+            .contains("limit (131072)")
+    );
     assert_eq!(table.confirm_unmap_ack(RevocationId(1)), 32768);
     assert_eq!(grant(&mut table, 5, 32768).unwrap().len(), 32768);
 }
@@ -238,7 +243,7 @@ fn mixed_unmap_and_remap_preallocates_pruned_paths_before_first_flush() {
     let res = npt.apply_diff(
         &NptDiff {
             map_spans: vec![leaf_4k(gpa, SVC_RAM_HPA + PAGE_4K)],
-            unmap_guest_ranges: vec![gpa..(gpa + PAGE_4K)],
+            unmap_guest_ranges: one_range(gpa..(gpa + PAGE_4K)),
         },
         || {
             flushes += 1;
@@ -256,19 +261,29 @@ fn a_page_of_the_table_stays_until_each_processor_left_it() {
     let _guard = ALLOC_LOCK.lock().unwrap();
     let mut npt = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
     let gpa = 1u64 << 39;
-    let whole = NptSpan { page_size: NptPageSize::Page2M, ..leaf_4k(gpa, SVC_RAM_HPA) };
+    let whole = NptSpan {
+        page_size: NptPageSize::Page2M,
+        ..leaf_4k(gpa, SVC_RAM_HPA)
+    };
     let mut change = |map_spans: Vec<NptSpan>, unmap_guest_ranges, freed_after| {
         let before = FREED_4K.get();
-        npt.apply_diff(&NptDiff { map_spans, unmap_guest_ranges }, || assert_eq!(FREED_4K.get(), before)).unwrap();
+        npt.apply_diff(
+            &NptDiff {
+                map_spans,
+                unmap_guest_ranges,
+            },
+            || assert_eq!(FREED_4K.get(), before),
+        )
+        .unwrap();
         assert_eq!(FREED_4K.get() - before, freed_after);
     };
     change(vec![leaf_4k(gpa, SVC_RAM_HPA)], vec![], 0);
     // The last entry of three tables leaves with this range.
-    change(vec![], vec![gpa..gpa + PAGE_4K], 3);
+    change(vec![], one_range(gpa..gpa + PAGE_4K), 3);
     change(vec![leaf_4k(gpa, SVC_RAM_HPA)], vec![], 0);
-    change(vec![], vec![gpa..gpa + PAGE_2M], 3);
+    change(vec![], one_range(gpa..gpa + PAGE_2M), 3);
     change(vec![whole], vec![], 0);
-    change(vec![], vec![gpa..gpa + PAGE_2M], 2);
+    change(vec![], one_range(gpa..gpa + PAGE_2M), 2);
 }
 
 #[test]
@@ -302,19 +317,35 @@ fn dynamic_translation_only_sees_installed_leaves() {
         ..leaf_4k(GUEST_SHM, SVC_RAM_HPA)
     };
     let small = leaf_4k(GUEST_SHM + PAGE_2M, SVC_RAM_HPA + 2 * PAGE_2M);
-    table.apply_diff(&NptDiff {
-        map_spans: vec![huge, small],
-        unmap_guest_ranges: vec![],
-    }, || {}).unwrap();
+    table
+        .apply_diff(
+            &NptDiff {
+                map_spans: vec![huge, small],
+                unmap_guest_ranges: vec![],
+            },
+            || {},
+        )
+        .unwrap();
     assert_eq!(table.dynamic_hpa(4096), None);
     assert_eq!(table.dynamic_hpa(GUEST_SHM | (1 << 48)), None);
-    assert_eq!(table.dynamic_hpa(GUEST_SHM + PAGE_2M - 1), Some(SVC_RAM_HPA + PAGE_2M - 1));
-    assert_eq!(table.dynamic_hpa(small.guest_gpa + 7), Some(small.host_hpa + 7));
+    assert_eq!(
+        table.dynamic_hpa(GUEST_SHM + PAGE_2M - 1),
+        Some(SVC_RAM_HPA + PAGE_2M - 1)
+    );
+    assert_eq!(
+        table.dynamic_hpa(small.guest_gpa + 7),
+        Some(small.host_hpa + 7)
+    );
     assert_eq!(table.dynamic_hpa(small.guest_gpa + PAGE_4K), None);
-    table.apply_diff(&NptDiff {
-        map_spans: vec![],
-        unmap_guest_ranges: vec![GUEST_SHM..small.guest_gpa + PAGE_4K],
-    }, || {}).unwrap();
+    table
+        .apply_diff(
+            &NptDiff {
+                map_spans: vec![],
+                unmap_guest_ranges: one_range(GUEST_SHM..small.guest_gpa + PAGE_4K),
+            },
+            || {},
+        )
+        .unwrap();
     assert_eq!(table.dynamic_hpa(small.guest_gpa), None);
     assert_eq!(table.dynamic_hpa(GUEST_SHM), None);
 }
@@ -360,7 +391,10 @@ fn split_high_ram_maps_above_4gib_and_rejects_overlap() {
 
     // Low RAM top page maps 1:1 to backing low RAM.
     let low_last = LOW_RAM_MAX_BYTES - PAGE_4K;
-    assert_eq!(walk_npt_gpa(npt.root_pa(), low_last), Some(guest_hpa + low_last));
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), low_last),
+        Some(guest_hpa + low_last)
+    );
     // 32-bit MMIO hole [3 GiB, 4 GiB) is unmapped.
     assert_eq!(walk_npt_gpa(npt.root_pa(), LOW_RAM_MAX_BYTES), None);
     assert_eq!(walk_npt_gpa(npt.root_pa(), 0xD000_0000), None);
@@ -450,7 +484,9 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
 
     // Lazy fault in chunk 4 must perform zero heap allocations, zero ONLY chunk 4, and map it.
     FAIL_4K_ZEROED.set(true);
-    let faulted = npt.fault_demand_ram_with(4 * PAGE_2M + 0x1234, || None).unwrap();
+    let faulted = npt
+        .fault_demand_ram_with(4 * PAGE_2M + 0x1234, || None)
+        .unwrap();
     FAIL_4K_ZEROED.set(false);
     assert!(faulted);
     assert!(bitmap.is_chunk_mapped(4));
@@ -467,7 +503,10 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
 
     // Re-faulting an already-mapped chunk is idempotent and must NOT clobber guest data.
     mem[c4_start + 77] = 0x5A;
-    assert!(npt.fault_demand_ram_with(4 * PAGE_2M + 77, || None).unwrap());
+    assert!(
+        npt.fault_demand_ram_with(4 * PAGE_2M + 77, || None)
+            .unwrap()
+    );
     assert_eq!(mem[c4_start + 77], 0x5A);
     assert_eq!(npt.demand_fault_count(), 1);
 
@@ -481,7 +520,11 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     assert!(bitmap.is_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize));
     assert_eq!(npt.demand_fault_count(), 3);
     assert_eq!(mem[c4_start + 77], 0x5A);
-    assert!(mem[(2 * PAGE_2M as usize)..c4_start].iter().all(|&b| b == 0));
+    assert!(
+        mem[(2 * PAGE_2M as usize)..c4_start]
+            .iter()
+            .all(|&b| b == 0)
+    );
     assert!(mem[c4_end..].iter().all(|&b| b == 0xA5));
     assert!(!bitmap.is_chunk_mapped(5));
 
@@ -498,7 +541,7 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     npt.apply_diff(
         &NptDiff {
             map_spans: Vec::new(),
-            unmap_guest_ranges: vec![dyn_gpa..(dyn_gpa + PAGE_4K)],
+            unmap_guest_ranges: one_range(dyn_gpa..(dyn_gpa + PAGE_4K)),
         },
         || {},
     )
@@ -525,7 +568,10 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     assert_eq!(flushes, 1);
     // Next guest fault re-zeroes and remaps chunk 4 cleanly with zero heap allocs.
     FAIL_4K_ZEROED.set(true);
-    assert!(npt.fault_demand_ram_with(4 * PAGE_2M + 99, || None).unwrap());
+    assert!(
+        npt.fault_demand_ram_with(4 * PAGE_2M + 99, || None)
+            .unwrap()
+    );
     FAIL_4K_ZEROED.set(false);
     assert!(bitmap.is_chunk_mapped(4));
     assert_eq!(mem[c4_start + 99], 0);
@@ -573,7 +619,10 @@ fn sparse_npt_allocates_non_contiguous_frames_lazily_and_returns_reclaimed_hpa()
     assert!(faulted);
     assert_eq!(pool.sparse_bytes(), 3 * FRAME_2M);
     let hpa10 = mem.chunk_hpa(10).expect("chunk 10 must be backed");
-    assert_eq!(walk_npt_gpa(npt.root_pa(), 10 * PAGE_2M + 128), Some(hpa10 + 128));
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), 10 * PAGE_2M + 128),
+        Some(hpa10 + 128)
+    );
     assert_eq!(unsafe { mem.read_u64(10 * PAGE_2M + 128) }, Some(0));
     assert!(unsafe { mem.write_u64(10 * PAGE_2M + 128, 0xCAFE_BABE_1234_5678) });
 
@@ -667,14 +716,15 @@ fn cow_snapshot_host_dma_write_privatizes_chunk_without_mutating_shared_frame() 
     assert_eq!(pool.sparse_bytes(), 0);
 }
 
-/// The entry of the last table for `gpa`, and the place of its byte.
 fn leaf_of(root_pa: u64, gpa: u64) -> (u64, u64) {
     let (entry, size) = leaf_entry(root_pa, gpa);
     let entry = unsafe { *entry };
-    (entry, (entry & 0x000F_FFFF_FFFF_F000 & !(size - 1)) + gpa % size)
+    (
+        entry,
+        (entry & 0x000F_FFFF_FFFF_F000 & !(size - 1)) + gpa % size,
+    )
 }
 
-/// The place of the entry of the last table for `gpa`, and the bytes of its page.
 fn leaf_entry(root_pa: u64, gpa: u64) -> (*mut u64, u64) {
     let mut table = root_pa;
     for shift in [39, 30, 21, 12] {
@@ -702,7 +752,9 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     assert!(!raw.is_null());
     let mut pool = FramePool::new(raw as u64, bytes);
     let (stored_vm, container) = (SparseVmId(200), SparseVmId(201));
-    let stored: Vec<_> = (0..PIECES).map(|piece| (piece, pool.alloc_sparse_frame(stored_vm, 0).unwrap())).collect();
+    let stored: Vec<_> = (0..PIECES)
+        .map(|piece| (piece, pool.alloc_sparse_frame(stored_vm, 0).unwrap()))
+        .collect();
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut random = move |below: usize| {
         seed ^= seed << 13;
@@ -720,7 +772,9 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     }
     let before = model.clone();
 
-    let mut npt = npt::NptTable::new_guest_ram_cow_snapshot(PIECES * FRAME_2M, &stored).unwrap().with_small_copies();
+    let mut npt = npt::NptTable::new_guest_ram_cow_snapshot(PIECES * FRAME_2M, &stored)
+        .unwrap()
+        .with_small_copies();
     let mem = npt.mem_table();
     let mut flushes = 0;
     for round in 0..3000 {
@@ -731,8 +785,13 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
         let new: Vec<u8> = (0..len).map(|_| random(256) as u8).collect();
         if round % 2 == 0 {
             // CranOS writes, for example the data of a disk.
-            npt.ensure_ram_range_writable_with(at as u64, len, || pool.alloc_sparse_frame(container, 0), || flushes += 1)
-                .unwrap();
+            npt.ensure_ram_range_writable_with(
+                at as u64,
+                len,
+                || pool.alloc_sparse_frame(container, 0),
+                || flushes += 1,
+            )
+            .unwrap();
             assert!(unsafe { mem.write_bytes(at as u64, &new) });
         } else {
             // The processor of the guest writes. It stops at each page without the right to write.
@@ -741,7 +800,11 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
                 let (mut entry, mut place) = leaf_of(npt.root_pa(), gpa);
                 if entry & 2 == 0 {
                     assert!(npt.is_cow_gpa(gpa));
-                    let done = npt.fault_cow_write_with(gpa, || pool.alloc_sparse_frame(container, 0), || flushes += 1);
+                    let done = npt.fault_cow_write_with(
+                        gpa,
+                        || pool.alloc_sparse_frame(container, 0),
+                        || flushes += 1,
+                    );
                     assert_eq!(done, Ok(true));
                     (entry, place) = leaf_of(npt.root_pa(), gpa);
                 }
@@ -758,12 +821,22 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     assert!(seen == model);
     for page in 0..model.len() / PAGE {
         let (_, place) = leaf_of(npt.root_pa(), (page * PAGE) as u64);
-        assert_eq!(mem.page_hpa(page / 512, page % 512), Some(place), "page {page}");
-        assert!(unsafe { std::slice::from_raw_parts(place as *const u8, PAGE) } == &model[page * PAGE..][..PAGE]);
+        assert_eq!(
+            mem.page_hpa(page / 512, page % 512),
+            Some(place),
+            "page {page}"
+        );
+        assert!(
+            unsafe { std::slice::from_raw_parts(place as *const u8, PAGE) }
+                == &model[page * PAGE..][..PAGE]
+        );
     }
     for &(piece, place) in &stored {
         let now = unsafe { std::slice::from_raw_parts(place as *const u8, FRAME_2M) };
-        assert!(now == &before[piece * FRAME_2M..][..FRAME_2M], "piece {piece}");
+        assert!(
+            now == &before[piece * FRAME_2M..][..FRAME_2M],
+            "piece {piece}"
+        );
     }
     // Piece 0 is whole again, 1 and 2 share most of their pages, 3 is the piece of the stored guest.
     assert!(!mem.is_split(0) && !npt.is_cow_gpa(0));
@@ -778,7 +851,10 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     for page in (0..100).map(|group| 3 * PAGE_2M + (group * PageCopies::GROUP) as u64 * PAGE_4K) {
         let copies = npt.cow_fault_count();
         if free(&mut npt, page).is_err() {
-            assert_eq!((npt.cow_fault_count(), leaf_of(npt.root_pa(), page).0 & 2), (copies, 0));
+            assert_eq!(
+                (npt.cow_fault_count(), leaf_of(npt.root_pa(), page).0 & 2),
+                (copies, 0)
+            );
             failed = Some(page);
             break;
         }
@@ -786,7 +862,10 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     let failed = failed.expect("the memory never ended");
     assert!(npt.is_cow_gpa(failed));
     assert!(unsafe { mem.read_bytes(0, &mut seen) } && seen == model);
-    assert_eq!(npt.fault_cow_write_with(failed, || pool.alloc_sparse_frame(container, 0), || {}), Ok(true));
+    assert_eq!(
+        npt.fault_cow_write_with(failed, || pool.alloc_sparse_frame(container, 0), || {}),
+        Ok(true)
+    );
     assert!(unsafe { mem.read_bytes(0, &mut seen) } && seen == model);
 
     drop(npt);
@@ -794,7 +873,6 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     unsafe { std::alloc::dealloc(raw, layout) };
 }
 
-/// A program that fills its memory stops ten times for three quarters of a piece. Pages that lie alone take little memory.
 #[test]
 fn a_copy_grows_only_behind_private_pages() {
     use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
@@ -819,10 +897,24 @@ fn a_copy_grows_only_behind_private_pages() {
             step => steps.push(step),
         }
     }
-    let wanted = [0..4, 4..8, 8..16, 16..32, 32..64, 64..128, 128..192, 192..256, 256..320, 320..384];
+    let wanted = [
+        0..4,
+        4..8,
+        8..16,
+        16..32,
+        32..64,
+        64..128,
+        128..192,
+        192..256,
+        256..320,
+        320..384,
+    ];
     assert_eq!(steps, wanted.map(Step::Copy));
     // Pages with a place between them, the last page of a piece, and a private page in the way.
-    assert_eq!([40, 81, 511].map(|page| write(1, page)), [40..44, 80..84, 508..512].map(Step::Copy));
+    assert_eq!(
+        [40, 81, 511].map(|page| write(1, page)),
+        [40..44, 80..84, 508..512].map(Step::Copy)
+    );
     assert_eq!(write(1, 72), Step::Copy(72..76));
     assert_eq!(write(1, 76), Step::Copy(76..80));
     assert_eq!(write(1, 64), Step::Copy(64..68));
@@ -835,16 +927,25 @@ fn each_copy_has_the_written_page_and_no_private_one() {
     use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
 
     // Each mix of private pages in three groups, in the middle and at the end of a piece.
-    for (start, mix) in [8, PAGES - 12].into_iter().flat_map(|start| (0..1u32 << 12).map(move |mix| (start, mix))) {
-        let private = |page: usize| page >= start && page < start + 12 && mix >> (page - start) & 1 != 0;
+    for (start, mix) in [8, PAGES - 12]
+        .into_iter()
+        .flat_map(|start| (0..1u32 << 12).map(move |mix| (start, mix)))
+    {
+        let private =
+            |page: usize| page >= start && page < start + 12 && mix >> (page - start) & 1 != 0;
         let mut copies = PageCopies::default();
         assert!(copies.reserve(12, || Some(0)));
-        (start..start + 12).filter(|&page| private(page)).for_each(|page| _ = copies.take(3, page));
+        (start..start + 12)
+            .filter(|&page| private(page))
+            .for_each(|page| _ = copies.take(3, page));
         for page in start..start + 12 {
             match copies.step(3, page) {
                 Step::Nothing => assert!(private(page)),
                 Step::Copy(pages) => {
-                    assert!(pages.contains(&page) && pages.end <= PAGES, "{mix:#b} {page} {pages:?}");
+                    assert!(
+                        pages.contains(&page) && pages.end <= PAGES,
+                        "{mix:#b} {page} {pages:?}"
+                    );
                     assert!(!pages.clone().any(private), "{mix:#b} {page} {pages:?}");
                 }
                 Step::Join => panic!("{mix:#b} {page}"),
@@ -859,7 +960,9 @@ fn a_container_copies_the_pages_of_the_last_two_containers() {
 
     let set = |pages: &[(usize, usize)]| {
         let mut set = PageSet::default();
-        pages.iter().for_each(|&(piece, page)| set.insert(piece, page));
+        pages
+            .iter()
+            .for_each(|&(piece, page)| set.insert(piece, page));
         set
     };
     let mut start = StartPages::default();
@@ -938,38 +1041,77 @@ fn copies_before_the_start_leave_no_stop_for_these_pages() {
     let raw = unsafe { std::alloc::alloc(layout) };
     assert!(!raw.is_null());
     let mut pool = FramePool::new(raw as u64, bytes);
-    let (stored_vm, first, second, third) = (SparseVmId(1), SparseVmId(2), SparseVmId(3), SparseVmId(4));
+    let (stored_vm, first, second, third) =
+        (SparseVmId(1), SparseVmId(2), SparseVmId(3), SparseVmId(4));
     // The last piece had no memory in the stored guest.
-    let stored: Vec<_> = (0..PIECES - 1).map(|piece| (piece, pool.alloc_sparse_frame(stored_vm, 0).unwrap())).collect();
+    let stored: Vec<_> = (0..PIECES - 1)
+        .map(|piece| (piece, pool.alloc_sparse_frame(stored_vm, 0).unwrap()))
+        .collect();
     let fill = |piece: usize, at: usize| (piece * 31 + at / 7 + at % 251) as u8;
     for &(piece, place) in &stored {
         let bytes = unsafe { std::slice::from_raw_parts_mut(place as *mut u8, FRAME_2M) };
-        bytes.iter_mut().enumerate().for_each(|(at, byte)| *byte = fill(piece, at));
+        bytes
+            .iter_mut()
+            .enumerate()
+            .for_each(|(at, byte)| *byte = fill(piece, at));
     }
-    let container = || npt::NptTable::new_guest_ram_cow_snapshot(PIECES * FRAME_2M, &stored).unwrap().with_small_copies();
+    let container = || {
+        npt::NptTable::new_guest_ram_cow_snapshot(PIECES * FRAME_2M, &stored)
+            .unwrap()
+            .with_small_copies()
+    };
     let gpa = |piece: usize, page: usize| (piece * PAGES + page) as u64 * PAGE_4K;
     // The processor writes one byte and marks the page in the table.
-    let write = |npt: &mut npt::NptTable, pool: &mut FramePool, vm: SparseVmId, piece: usize, page: usize| {
+    let write = |npt: &mut npt::NptTable,
+                 pool: &mut FramePool,
+                 vm: SparseVmId,
+                 piece: usize,
+                 page: usize| {
         let mut stops = 0;
         if leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2 == 0 {
             stops = 1;
-            assert_eq!(npt.fault_cow_write_with(gpa(piece, page), || pool.alloc_sparse_frame(vm, 0), || {}), Ok(true));
-            assert_eq!(leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2, 2, "piece {piece}: page {page} is not private");
+            assert_eq!(
+                npt.fault_cow_write_with(
+                    gpa(piece, page),
+                    || pool.alloc_sparse_frame(vm, 0),
+                    || {}
+                ),
+                Ok(true)
+            );
+            assert_eq!(
+                leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2,
+                2,
+                "piece {piece}: page {page} is not private"
+            );
         }
         unsafe { *leaf_entry(npt.root_pa(), gpa(piece, page)).0 |= DIRTY };
         unsafe { *(leaf_of(npt.root_pa(), gpa(piece, page)).1 as *mut u8) = 0xEE };
         stops
     };
-    let writes: Vec<(usize, usize)> = [(0, 5), (0, 9), (1, 511)].into_iter().chain((0..450).map(|page| (2, page))).collect();
+    let writes: Vec<(usize, usize)> = [(0, 5), (0, 9), (1, 511)]
+        .into_iter()
+        .chain((0..450).map(|page| (2, page)))
+        .collect();
 
     let mut npt = container();
-    let stops: usize = writes.iter().map(|&(piece, page)| write(&mut npt, &mut pool, first, piece, page)).sum();
+    let stops: usize = writes
+        .iter()
+        .map(|&(piece, page)| write(&mut npt, &mut pool, first, piece, page))
+        .sum();
     assert!(stops > 10);
     // CranOS writes data of a disk here. The guest does not stop at such a page.
-    npt.ensure_ram_range_writable_with(gpa(3, 8), 4096, || pool.alloc_sparse_frame(first, 0), || {}).unwrap();
+    npt.ensure_ram_range_writable_with(
+        gpa(3, 8),
+        4096,
+        || pool.alloc_sparse_frame(first, 0),
+        || {},
+    )
+    .unwrap();
     // The pages beside a changed page are private too, but nobody changed them.
     let mut wanted = PageSet::default();
-    [(0, 5), (0, 9), (1, 511)].iter().for_each(|&(piece, page)| wanted.insert(piece, page));
+    [(0, 5), (0, 9), (1, 511)]
+        .iter()
+        .for_each(|&(piece, page)| wanted.insert(piece, page));
     wanted.insert_piece(2);
     let mut changed = npt.changed_pages();
     assert_eq!(changed, wanted);
@@ -983,23 +1125,47 @@ fn copies_before_the_start_leave_no_stop_for_these_pages() {
     let mem = npt.mem_table();
     for &(piece, page) in &writes {
         let (entry, place) = leaf_of(npt.root_pa(), gpa(piece, page));
-        assert_eq!((entry & 2, entry & DIRTY, mem.page_hpa(piece, page)), (2, 0, Some(place)));
+        assert_eq!(
+            (entry & 2, entry & DIRTY, mem.page_hpa(piece, page)),
+            (2, 0, Some(place))
+        );
         assert_ne!(place, stored[piece].1 + page as u64 * PAGE_4K);
         let bytes = unsafe { std::slice::from_raw_parts(place as *const u8, PAGE_4K as usize) };
-        assert!(bytes.iter().enumerate().all(|(at, &byte)| byte == fill(piece, page * PAGE_4K as usize + at)));
+        assert!(
+            bytes
+                .iter()
+                .enumerate()
+                .all(|(at, &byte)| byte == fill(piece, page * PAGE_4K as usize + at))
+        );
     }
-    assert_eq!([(0, 6), (1, 510), (3, 8)].map(|(piece, page)| leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2), [0; 3]);
+    assert_eq!(
+        [(0, 6), (1, 510), (3, 8)]
+            .map(|(piece, page)| leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2),
+        [0; 3]
+    );
     assert_eq!(npt.copied_bytes(), 2 * PAGE_2M);
     assert_eq!(npt.changed_pages().count(), 0);
-    let stops: usize = writes.iter().map(|&(piece, page)| write(&mut npt, &mut pool, second, piece, page)).sum();
+    let stops: usize = writes
+        .iter()
+        .map(|&(piece, page)| write(&mut npt, &mut pool, second, piece, page))
+        .sum();
     assert_eq!(stops, 0);
     assert_eq!(npt.changed_pages(), wanted);
     // The known pages are single ones. A write beside them, of the guest or of CranOS, still gets a copy.
     for (piece, page) in [(0, 7), (0, 4), (0, 10), (1, 509)] {
         assert_eq!(write(&mut npt, &mut pool, second, piece, page), 1);
     }
-    npt.ensure_ram_range_writable_with(gpa(0, 11), 8192, || pool.alloc_sparse_frame(second, 0), || {}).unwrap();
-    assert_eq!([11, 12].map(|page| leaf_of(npt.root_pa(), gpa(0, page)).0 & 2), [2, 2]);
+    npt.ensure_ram_range_writable_with(
+        gpa(0, 11),
+        8192,
+        || pool.alloc_sparse_frame(second, 0),
+        || {},
+    )
+    .unwrap();
+    assert_eq!(
+        [11, 12].map(|page| leaf_of(npt.root_pa(), gpa(0, page)).0 & 2),
+        [2, 2]
+    );
     drop((npt, mem));
     pool.release_all_sparse(second);
 
@@ -1010,12 +1176,25 @@ fn copies_before_the_start_leave_no_stop_for_these_pages() {
         left = usize::checked_sub(left, 1)?;
         pool.alloc_sparse_frame(third, 0)
     });
-    assert_eq!([(0, 5), (1, 511), (2, 0)].map(|(piece, page)| leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2), [2, 2, 0]);
-    let stops: usize = writes.iter().map(|&(piece, page)| write(&mut npt, &mut pool, third, piece, page)).sum();
+    assert_eq!(
+        [(0, 5), (1, 511), (2, 0)]
+            .map(|(piece, page)| leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2),
+        [2, 2, 0]
+    );
+    let stops: usize = writes
+        .iter()
+        .map(|&(piece, page)| write(&mut npt, &mut pool, third, piece, page))
+        .sum();
     assert!(stops > 5 && stops < PageCopies::MANY);
     for &(piece, place) in &stored {
         let bytes = unsafe { std::slice::from_raw_parts(place as *const u8, FRAME_2M) };
-        assert!(bytes.iter().enumerate().all(|(at, &byte)| byte == fill(piece, at)), "piece {piece}");
+        assert!(
+            bytes
+                .iter()
+                .enumerate()
+                .all(|(at, &byte)| byte == fill(piece, at)),
+            "piece {piece}"
+        );
     }
     drop(npt);
     unsafe { std::alloc::dealloc(raw, layout) };

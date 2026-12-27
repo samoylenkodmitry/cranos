@@ -6,16 +6,22 @@ use cranos_runtime::win_platform::HyperVState;
 const TRUE_HZ: u64 = 3_493_300_000;
 const MS: u64 = 1_000_000;
 
-/// A reading at `ns` after the start. The timer had `offset` ticks at the start.
 fn reading(ns: u64, offset: u32, width: u64) -> Reading {
     let tsc = 1_000_000_000 + (ns as u128 * TRUE_HZ as u128 / 1_000_000_000) as u64;
     let ticks = (ns as u128 * 3_579_545 / 1_000_000_000) as u32;
-    Reading { before: tsc - width / 2, timer: offset.wrapping_add(ticks) & 0xFF_FFFF, after: tsc + width / 2 }
+    Reading {
+        before: tsc - width / 2,
+        timer: offset.wrapping_add(ticks) & 0xFF_FFFF,
+        after: tsc + width / 2,
+    }
 }
 
-/// Reads the timer each 50 ms until the check ends. Returns its results without the early ones and the
-/// time of the last one. `change` makes a reading false.
-fn run(first_hz: u64, offset: u32, width: u64, change: impl Fn(u64, Reading) -> Reading) -> (Vec<Rate>, u64) {
+fn run(
+    first_hz: u64,
+    offset: u32,
+    width: u64,
+    change: impl Fn(u64, Reading) -> Reading,
+) -> (Vec<Rate>, u64) {
     let read = |ms: u64| change(ms, reading(ms * MS, offset, width));
     let mut check = Check::new(first_hz, read(0));
     let mut results = Vec::new();
@@ -33,7 +39,9 @@ fn run(first_hz: u64, offset: u32, width: u64, change: impl Fn(u64, Reading) -> 
 }
 
 fn assert_close(rate: Rate, ppm: u64) {
-    let Rate::Found(hz) = rate else { panic!("{rate:?}") };
+    let Rate::Found(hz) = rate else {
+        panic!("{rate:?}")
+    };
     assert!(hz.abs_diff(TRUE_HZ) * 1_000_000 < TRUE_HZ * ppm, "{hz}");
 }
 
@@ -44,16 +52,55 @@ fn two_short_measurements_agree_on_the_first_rate() {
         First::find(|| values.next())
     };
     let good = TRUE_HZ + 2_000_000;
-    assert_eq!(find(&[good, TRUE_HZ]), Some(First { hz: TRUE_HZ, agree: true }));
+    assert_eq!(
+        find(&[good, TRUE_HZ]),
+        Some(First {
+            hz: TRUE_HZ,
+            agree: true
+        })
+    );
     // A pause in the first measurement, in the second one, and two that are longer than the measurement.
-    assert_eq!(find(&[4_724_000_000, TRUE_HZ, good]), Some(First { hz: TRUE_HZ, agree: true }));
-    assert_eq!(find(&[TRUE_HZ, 4_724_000_000, good]), Some(First { hz: TRUE_HZ, agree: true }));
-    assert_eq!(find(&[350_000_000_000, TRUE_HZ, 350_000_000_000, TRUE_HZ]), Some(First { hz: TRUE_HZ, agree: true }));
+    assert_eq!(
+        find(&[4_724_000_000, TRUE_HZ, good]),
+        Some(First {
+            hz: TRUE_HZ,
+            agree: true
+        })
+    );
+    assert_eq!(
+        find(&[TRUE_HZ, 4_724_000_000, good]),
+        Some(First {
+            hz: TRUE_HZ,
+            agree: true
+        })
+    );
+    assert_eq!(
+        find(&[350_000_000_000, TRUE_HZ, 350_000_000_000, TRUE_HZ]),
+        Some(First {
+            hz: TRUE_HZ,
+            agree: true
+        })
+    );
     // Regular pauses give equal false results.
-    assert_eq!(find(&[7_578_000_000, TRUE_HZ, 7_579_000_000, good]), Some(First { hz: TRUE_HZ, agree: true }));
+    assert_eq!(
+        find(&[7_578_000_000, TRUE_HZ, 7_579_000_000, good]),
+        Some(First {
+            hz: TRUE_HZ,
+            agree: true
+        })
+    );
     // Every measurement has a pause of another length. The lowest rate is the nearest one.
-    let paused: Vec<u64> = [9, 7, 5, 3, 1, 2, 4, 6].iter().map(|part| TRUE_HZ / 100 * (100 + part * 5)).collect();
-    assert_eq!(find(&paused), Some(First { hz: TRUE_HZ / 100 * 105, agree: false }));
+    let paused: Vec<u64> = [9, 7, 5, 3, 1, 2, 4, 6]
+        .iter()
+        .map(|part| TRUE_HZ / 100 * (100 + part * 5))
+        .collect();
+    assert_eq!(
+        find(&paused),
+        Some(First {
+            hz: TRUE_HZ / 100 * 105,
+            agree: false
+        })
+    );
     // A computer without this timer.
     assert_eq!(First::find(|| None), None);
 }
@@ -79,7 +126,10 @@ fn a_far_result_counts_when_a_longer_measurement_agrees() {
     for first in [4_724_000_000, 9_900_000_000, 2_300_000_000, 1_200_000_000] {
         for offset in [0, 0xFF_0000] {
             let (results, ms) = run(first, offset, 3_000, |_, reading| reading);
-            assert!(matches!(results[..], [Rate::Far(_), Rate::Found(_)]), "{first}: {results:?}");
+            assert!(
+                matches!(results[..], [Rate::Far(_), Rate::Found(_)]),
+                "{first}: {results:?}"
+            );
             assert_close(results[1], 25);
             assert!((300..2_000).contains(&ms), "{first}: {ms}");
         }
@@ -89,7 +139,16 @@ fn a_far_result_counts_when_a_longer_measurement_agrees() {
 #[test]
 fn one_false_reading_of_the_timer_does_not_count() {
     let false_at = |at: u64, error: u32| {
-        move |ms: u64, reading: Reading| if ms == at { Reading { timer: reading.timer ^ error, ..reading } } else { reading }
+        move |ms: u64, reading: Reading| {
+            if ms == at {
+                Reading {
+                    timer: reading.timer ^ error,
+                    ..reading
+                }
+            } else {
+                reading
+            }
+        }
     };
     for first in [3_500_000_000, 4_724_000_000] {
         for at in [0, 50, 100, 150, 300] {
@@ -107,7 +166,8 @@ fn a_pause_between_two_readings_changes_nothing() {
     // The TSC and the timer go on while the processor stands still for 200 ms or for 3 s.
     for first in [3_500_000_000, 4_724_000_000] {
         for pause in [200, 3_000] {
-            let later = |ms: u64, _| reading((if ms > 50 { ms + pause } else { ms }) * MS, 0, 3_000);
+            let later =
+                |ms: u64, _| reading((if ms > 50 { ms + pause } else { ms }) * MS, 0, 3_000);
             assert_close(*run(first, 0, 3_000, later).0.last().unwrap(), 25);
         }
     }
@@ -120,34 +180,64 @@ fn a_wrong_rate_does_not_confirm_itself_after_a_long_time_without_a_reading() {
         let mut check = Check::new(first, reading(0, 0, 3_000));
         assert_eq!(check.add(reading(11_000 * MS, 0, 3_000)), Rate::Early);
         let next = (1..100).map(|n| check.add(reading((11_000 + n * 50) * MS, 0, 3_000)));
-        let result = next.into_iter().find(|rate| !matches!(rate, Rate::Early | Rate::Far(_))).unwrap();
-        assert!(!matches!(result, Rate::Found(hz) if hz.abs_diff(TRUE_HZ) > TRUE_HZ / 1_000), "{first}: {result:?}");
+        let result = next
+            .into_iter()
+            .find(|rate| !matches!(rate, Rate::Early | Rate::Far(_)))
+            .unwrap();
+        assert!(
+            !matches!(result, Rate::Found(hz) if hz.abs_diff(TRUE_HZ) > TRUE_HZ / 1_000),
+            "{first}: {result:?}"
+        );
     }
 }
 
 #[test]
 fn a_timer_without_sense_keeps_the_first_rate() {
-    let still = |_, reading: Reading| Reading { timer: 7, ..reading };
+    let still = |_, reading: Reading| Reading {
+        timer: 7,
+        ..reading
+    };
     assert_eq!(run(3_500_000_000, 0, 3_000, still).0, [Rate::Unusable(0)]);
     // Each measurement gives another rate.
-    let wild = |ms: u64, reading: Reading| Reading { timer: (ms * ms * 97) as u32 & 0xFF_FFFF, ..reading };
+    let wild = |ms: u64, reading: Reading| Reading {
+        timer: (ms * ms * 97) as u32 & 0xFF_FFFF,
+        ..reading
+    };
     let (results, ms) = run(3_500_000_000, 0, 3_000, wild);
-    assert!(matches!(results.last(), Some(Rate::Unusable(_))), "{results:?}");
+    assert!(
+        matches!(results.last(), Some(Rate::Unusable(_))),
+        "{results:?}"
+    );
     assert!((11_000..14_000).contains(&ms), "{ms}");
     // Slow readings give no result at all.
     let (results, ms) = run(3_500_000_000, 0, 100_000_000, |_, reading| reading);
-    assert!(matches!(results[..], [Rate::Unusable(0)]) && ms < 13_000, "{results:?} {ms}");
+    assert!(
+        matches!(results[..], [Rate::Unusable(0)]) && ms < 13_000,
+        "{results:?} {ms}"
+    );
 }
 
 #[test]
 fn a_person_reads_both_rates() {
-    let first = First { hz: 4_724_100_000, agree: true };
+    let first = First {
+        hz: 4_724_100_000,
+        agree: true,
+    };
     assert_eq!(
         text("pit", first, TRUE_HZ, TRUE_HZ, false),
         "3493.3 MHz, from the ACPI timer. At the start the PIT timer gave 4724.1 MHz."
     );
     assert_eq!(
-        text("amd_p0", First { hz: 3_500_000_000, agree: true }, 0, 3_500_000_000, false),
+        text(
+            "amd_p0",
+            First {
+                hz: 3_500_000_000,
+                agree: true
+            },
+            0,
+            3_500_000_000,
+            false
+        ),
         "3500.0 MHz, from the processor (P-state). No second timer checked it."
     );
     assert_eq!(
@@ -155,7 +245,16 @@ fn a_person_reads_both_rates() {
         "4724.1 MHz, from the PIT timer. The check with a second timer runs."
     );
     assert_eq!(
-        text("pit", First { agree: false, ..first }, TRUE_HZ, first.hz, false),
+        text(
+            "pit",
+            First {
+                agree: false,
+                ..first
+            },
+            TRUE_HZ,
+            first.hz,
+            false
+        ),
         "4724.1 MHz, from the PIT timer. The ACPI timer gave 3493.3 MHz and did not repeat it. The first measurements did not agree."
     );
 }
@@ -169,7 +268,11 @@ fn the_shortest_reading_counts() {
 
 #[test]
 fn a_correction_neither_jumps_nor_goes_back() {
-    let old = Clock { tsc: 5_000, ns: 0, hz: 3_547_861_167 };
+    let old = Clock {
+        tsc: 5_000,
+        ns: 0,
+        hz: 3_547_861_167,
+    };
     let at = 5_000 + TRUE_HZ;
     let new = old.with_rate(at, TRUE_HZ);
     assert_eq!(new.now(at), old.now(at));
@@ -191,7 +294,10 @@ fn a_guest_from_a_boot_with_another_rate_sees_its_own_rate() {
         let ratio = guest_ratio(guest_hz, TRUE_HZ);
         let day = 86_400;
         let seen = scale(day * TRUE_HZ, ratio);
-        assert!(seen.abs_diff(day * guest_hz) < day * 2, "{guest_hz}: {seen}");
+        assert!(
+            seen.abs_diff(day * guest_hz) < day * 2,
+            "{guest_hz}: {seen}"
+        );
     }
     // The clock of this guest is right without a scale.
     assert_eq!(guest_ratio(TRUE_HZ + 100_000, TRUE_HZ), ONE);
@@ -220,8 +326,6 @@ fn the_table_names_the_port_of_the_timer() {
     assert_eq!(timer_port(&old[..40]), None);
 }
 
-/// Windows computes its time from the counter of the processor and a page. CranOS answers the same question from its own
-/// clock. The guest of this test is stored and starts again, also in another boot of CranOS.
 #[test]
 fn a_guest_from_a_copy_has_the_same_time_on_both_clocks() {
     const HOUR: u64 = 3600 * 1_000_000_000;
@@ -233,7 +337,11 @@ fn a_guest_from_a_copy_has_the_same_time_on_both_clocks() {
                 tsc
             }
         };
-        let clock = Clock { tsc: 1_000, ns: 0, hz: TRUE_HZ };
+        let clock = Clock {
+            tsc: 1_000,
+            ns: 0,
+            hz: TRUE_HZ,
+        };
         let first = HyperVState::new(0, TRUE_HZ);
         // The counter of a new guest is the one of the processor.
         let page = first.reference_tsc_page(clock.now(TRUE_HZ), TRUE_HZ);
@@ -245,7 +353,11 @@ fn a_guest_from_a_copy_has_the_same_time_on_both_clocks() {
         let end = clock.moment(counter(TRUE_HZ * 50, 1));
         let (copy, saved_tsc) = (first.encode_snapshot(end.ns), end.tsc);
 
-        let clock = Clock { tsc: 0, ns: 0, hz: next_hz };
+        let clock = Clock {
+            tsc: 0,
+            ns: 0,
+            hz: next_hz,
+        };
         let start = clock.moment(counter(next_tsc, 400));
         let guest = HyperVState::decode_snapshot(&copy, start.ns, TRUE_HZ).unwrap();
         let ratio = guest_ratio(TRUE_HZ, next_hz);
@@ -254,7 +366,10 @@ fn a_guest_from_a_copy_has_the_same_time_on_both_clocks() {
             let guest_tsc = saved_tsc + scale(tsc, ratio) - scale(start.tsc, ratio);
             let difference = by_page(guest_tsc).abs_diff(guest.elapsed_ns(clock.now(tsc)) / 100);
             // In steps of 100 ns. The scale of the processor has 32 bits after the point.
-            assert!(difference <= 10 + (later / 100 >> 31), "{later} ns after the start: {difference}");
+            assert!(
+                difference <= 10 + ((later / 100) >> 31),
+                "{later} ns after the start: {difference}"
+            );
         }
     }
 }

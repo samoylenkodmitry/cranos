@@ -27,11 +27,20 @@ fn reads_the_forms_of_the_package() {
     // Package (0x04) { Zero, Zero, Zero, Zero }. Type 0 is a value and no error.
     assert_eq!(s5(b"\x08_S5_\x12\x06\x04\x00\x00\x00\x00"), Ok(types(0, 0)));
     // Package (0x04) { 0x05, Zero, Zero, Zero }
-    assert_eq!(s5(b"\x08_S5_\x12\x07\x04\x0A\x05\x00\x00\x00"), Ok(types(5, 0)));
+    assert_eq!(
+        s5(b"\x08_S5_\x12\x07\x04\x0A\x05\x00\x00\x00"),
+        Ok(types(5, 0))
+    );
     // Two byte numbers and a name that starts at the root.
-    assert_eq!(s5(b"\x08\\_S5_\x12\x08\x04\x0A\x07\x0A\x07\x00\x00"), Ok(types(7, 7)));
+    assert_eq!(
+        s5(b"\x08\\_S5_\x12\x08\x04\x0A\x07\x0A\x07\x00\x00"),
+        Ok(types(7, 7))
+    );
     // A word, the number one and a length of two bytes.
-    assert_eq!(s5(b"\x08_S5_\x12\x48\x00\x04\x0B\x06\x00\x01\x00"), Ok(types(6, 1)));
+    assert_eq!(
+        s5(b"\x08_S5_\x12\x48\x00\x04\x0B\x06\x00\x01\x00"),
+        Ok(types(6, 1))
+    );
     // The old form with both types in one number.
     assert_eq!(s5(b"\x08_S5_\x12\x05\x01\x0B\x05\x02"), Ok(types(5, 2)));
 }
@@ -41,7 +50,10 @@ fn finds_the_package_between_other_code_and_in_a_later_table() {
     let mut code = b"\x5B\x82\x10_S5_\x08_S3_\x12\x06\x04\x01\x01\x00\x00".to_vec();
     code.extend_from_slice(b"\x08_S5_\x12\x07\x04\x0A\x05\x00\x00\x00\x70\x00");
     assert_eq!(s5(&code), Ok(types(5, 0)));
-    assert_eq!(find_s5([&table(b"\x70")[..], &table(&code)[..]]), Ok(types(5, 0)));
+    assert_eq!(
+        find_s5([&table(b"\x70")[..], &table(&code)[..]]),
+        Ok(types(5, 0))
+    );
 }
 
 #[test]
@@ -49,11 +61,20 @@ fn refuses_what_it_cannot_know() {
     assert_eq!(s5(b""), Err(SleepError::Missing));
     assert_eq!(find_s5([&b"DSDT"[..]]), Err(SleepError::Missing));
     // A method that returns the package needs byte code.
-    assert_eq!(s5(b"\x14\x10_S5_\x00\xA4\x12\x06\x04\x00\x00\x00\x00"), Err(SleepError::Missing));
+    assert_eq!(
+        s5(b"\x14\x10_S5_\x00\xA4\x12\x06\x04\x00\x00\x00\x00"),
+        Err(SleepError::Missing)
+    );
     // An element is a name.
-    assert_eq!(s5(b"\x08_S5_\x12\x09\x04SS5_\x00\x00\x00"), Err(SleepError::Missing));
+    assert_eq!(
+        s5(b"\x08_S5_\x12\x09\x04SS5_\x00\x00\x00"),
+        Err(SleepError::Missing)
+    );
     // The register has three bits.
-    assert_eq!(s5(b"\x08_S5_\x12\x07\x04\x0A\x08\x00\x00\x00"), Err(SleepError::Missing));
+    assert_eq!(
+        s5(b"\x08_S5_\x12\x07\x04\x0A\x08\x00\x00\x00"),
+        Err(SleepError::Missing)
+    );
     assert_eq!(s5(b"\x08_S5_\x12\x02\x00"), Err(SleepError::Missing));
     // The byte code selects one of two packages.
     let two = b"\x08_S5_\x12\x06\x04\x00\x00\x00\x00\x08_S5_\x12\x07\x04\x0A\x05\x00\x00\x00";
@@ -70,7 +91,9 @@ fn a_cut_table_never_reads_past_its_end() {
         assert_eq!(s5(&whole[..len]), Err(SleepError::Missing), "{len} bytes");
     }
     for first in 0..=255 {
-        let _ = s5(&[0x08, b'_', b'S', b'5', b'_', 0x12, first, 0xFF, 0xFF, 0xFF, 0x0E, 1]);
+        let _ = s5(&[
+            0x08, b'_', b'S', b'5', b'_', 0x12, first, 0xFF, 0xFF, 0xFF, 0x0E, 1,
+        ]);
     }
 }
 
@@ -139,13 +162,19 @@ fn reads_the_tables_of_our_guests() {
     let ram = cranos_runtime::guest_memory::GuestRamLayout::new(4 << 30);
     let tables = build_guest_acpi(&GuestAcpiConfig::new(2, ram)).tables;
     let find = |name: &[u8; 4]| {
-        let at = tables.windows(4).position(|part| part == name).expect("table");
+        let at = tables
+            .windows(4)
+            .position(|part| part == name)
+            .expect("table");
         let len = u32::from_le_bytes(tables[at + 4..at + 8].try_into().unwrap()) as usize;
         &tables[at..at + len]
     };
     assert_eq!(find_s5([find(b"DSDT")]), Ok(types(5, 0)));
     let ports = power_ports(find(b"FACP")).unwrap();
-    assert_eq!((ports.control_a, ports.status_a), (ACPI_PM1A_CNT_PORT, Some(ACPI_PM1A_EVT_PORT)));
+    assert_eq!(
+        (ports.control_a, ports.status_a),
+        (ACPI_PM1A_CNT_PORT, Some(ACPI_PM1A_EVT_PORT))
+    );
 }
 
 #[test]
@@ -153,9 +182,15 @@ fn reads_valid_ambiguous_and_missing_s3_packages() {
     // QEMU Q35 / ICH9 style: Name (_S3_, Package (0x04) { One, One, Zero, Zero })
     assert_eq!(s3(b"\x08_S3_\x12\x06\x04\x01\x01\x00\x00"), Ok(types(1, 1)));
     // Bare-metal AM4 / desktop style: Name (\_S3_, Package (0x04) { 0x03, 0x03, 0, 0 })
-    assert_eq!(s3(b"\x08\\_S3_\x12\x08\x04\x0A\x03\x0A\x03\x00\x00"), Ok(types(3, 3)));
+    assert_eq!(
+        s3(b"\x08\\_S3_\x12\x08\x04\x0A\x03\x0A\x03\x00\x00"),
+        Ok(types(3, 3))
+    );
     // Asymmetric PM1a/PM1b with WordPrefix and two-byte PkgLength.
-    assert_eq!(s3(b"\x08_S3_\x12\x48\x00\x04\x0B\x05\x00\x0A\x02\x00"), Ok(types(5, 2)));
+    assert_eq!(
+        s3(b"\x08_S3_\x12\x48\x00\x04\x0B\x05\x00\x0A\x02\x00"),
+        Ok(types(5, 2))
+    );
     // Legacy packed single-element package.
     assert_eq!(s3(b"\x08_S3_\x12\x05\x01\x0B\x03\x01"), Ok(types(3, 1)));
     // Coexists with _S5_ in the same DSDT or across an SSDT without crosstalk.
@@ -163,13 +198,28 @@ fn reads_valid_ambiguous_and_missing_s3_packages() {
     mixed.extend_from_slice(b"\x08_S3_\x12\x07\x04\x0A\x03\x00\x00\x00");
     assert_eq!(s3(&mixed), Ok(types(3, 0)));
     assert_eq!(s5(&mixed), Ok(types(5, 0)));
-    assert_eq!(find_s3([&table(b"\x08_S5_\x12\x06\x04\x00\x00\x00\x00")[..], &table(&mixed)[..]]), Ok(types(3, 0)));
+    assert_eq!(
+        find_s3([
+            &table(b"\x08_S5_\x12\x06\x04\x00\x00\x00\x00")[..],
+            &table(&mixed)[..]
+        ]),
+        Ok(types(3, 0))
+    );
 
     // Missing / dynamic / out-of-range / truncated packages are refused.
     assert_eq!(s3(b""), Err(SleepError::Missing));
-    assert_eq!(s3(b"\x08_S5_\x12\x07\x04\x0A\x05\x00\x00\x00"), Err(SleepError::Missing));
-    assert_eq!(s3(b"\x14\x10_S3_\x00\xA4\x12\x06\x04\x01\x01\x00\x00"), Err(SleepError::Missing));
-    assert_eq!(s3(b"\x08_S3_\x12\x07\x04\x0A\x08\x00\x00\x00"), Err(SleepError::Missing));
+    assert_eq!(
+        s3(b"\x08_S5_\x12\x07\x04\x0A\x05\x00\x00\x00"),
+        Err(SleepError::Missing)
+    );
+    assert_eq!(
+        s3(b"\x14\x10_S3_\x00\xA4\x12\x06\x04\x01\x01\x00\x00"),
+        Err(SleepError::Missing)
+    );
+    assert_eq!(
+        s3(b"\x08_S3_\x12\x07\x04\x0A\x08\x00\x00\x00"),
+        Err(SleepError::Missing)
+    );
     assert_eq!(s3(b"\x08_S3_\x12\x02\x00"), Err(SleepError::Missing));
     // Ambiguous conflicting _S3_ packages fail closed; identical duplicates succeed.
     let conflict = b"\x08_S3_\x12\x06\x04\x01\x01\x00\x00\x08_S3_\x12\x07\x04\x0A\x03\x00\x00\x00";
@@ -240,9 +290,18 @@ fn validates_facs_header_waking_vector_and_checksum() {
     assert_eq!(validate_waking_vector(0x9004), None);
     assert_eq!(validate_waking_vector(u64::from(REAL_MODE_LIMIT)), None);
     assert_eq!(validate_waking_vector(0x9000), Some(0x9000));
-    assert_eq!(set_facs_waking_vector(&mut facs, 0x0010_0000), Err(FacsError::InvalidWakingVector));
-    assert_eq!(set_facs_waking_vector(&mut facs, 0x9008), Err(FacsError::InvalidWakingVector));
-    assert_eq!(set_facs_waking_vector(&mut facs, 0x0500), Err(FacsError::InvalidWakingVector));
+    assert_eq!(
+        set_facs_waking_vector(&mut facs, 0x0010_0000),
+        Err(FacsError::InvalidWakingVector)
+    );
+    assert_eq!(
+        set_facs_waking_vector(&mut facs, 0x9008),
+        Err(FacsError::InvalidWakingVector)
+    );
+    assert_eq!(
+        set_facs_waking_vector(&mut facs, 0x0500),
+        Err(FacsError::InvalidWakingVector)
+    );
 
     // Malformed FACS buffers fail cleanly.
     assert_eq!(parse_facs(&facs[..63]), Err(FacsError::TooShort));
@@ -335,14 +394,26 @@ fn relocates_s3_waking_trampoline_and_selects_low_memory_page() {
 
     // Standard UEFI low memory: prefers 0x9000 while skipping 0x7000/0x8000.
     let regions = [(0x0000, 0x9F000, true)];
-    assert_eq!(select_trampoline_page(&regions, &[0x7000, 0x8000]), Some(0x9000));
+    assert_eq!(
+        select_trampoline_page(&regions, &[0x7000, 0x8000]),
+        Some(0x9000)
+    );
     // If 0x9000 is reserved (e.g. FACS or firmware), falls back to 0x1000.
-    assert_eq!(select_trampoline_page(&regions, &[0x7000, 0x8000, 0x9000]), Some(0x1000));
+    assert_eq!(
+        select_trampoline_page(&regions, &[0x7000, 0x8000, 0x9000]),
+        Some(0x1000)
+    );
     // Falls back to BootReclaimable when no Usable low page exists.
     let reclaim = [(0x20000, 0x4000, false)];
-    assert_eq!(select_trampoline_page(&reclaim, &[0x7000, 0x8000]), Some(0x20000));
+    assert_eq!(
+        select_trampoline_page(&reclaim, &[0x7000, 0x8000]),
+        Some(0x20000)
+    );
     // No memory below 1 MiB -> None.
-    assert_eq!(select_trampoline_page(&[(0x10_0000, 0x1000_0000, true)], &[0x7000, 0x8000]), None);
+    assert_eq!(
+        select_trampoline_page(&[(0x10_0000, 0x1000_0000, true)], &[0x7000, 0x8000]),
+        None
+    );
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -433,7 +504,12 @@ __s3_gdt_desc:
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(asm.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(asm.as_bytes())
+        .unwrap();
     assert!(child.wait().unwrap().success());
     assert!(
         Command::new("objcopy")

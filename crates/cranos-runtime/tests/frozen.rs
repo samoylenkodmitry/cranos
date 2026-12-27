@@ -88,7 +88,9 @@ fn source_grants_and_intermediate_artifacts_are_immutable() {
     assert_eq!(ws.get("plan"), None);
     assert_eq!(ws.get("vendor/dep/src/lib.rs"), ws.get("cranos/lib.rs"));
     assert_eq!(ws.insert("cranos/lib.rs", vec![1]), Err(EACCES));
-    let steps = plan.invocations(NativeLayout::Standalone).collect::<Vec<_>>();
+    let steps = plan
+        .invocations(NativeLayout::Standalone)
+        .collect::<Vec<_>>();
     assert_eq!(steps.len(), 3);
     assert!(steps[0].args.contains(&"--cfg=feature=\"alloc\"".into()));
     assert!(
@@ -215,7 +217,6 @@ fn frozen_commands_require_explicit_pins_and_execution() {
     }
 }
 
-/// The offline-sources job supplies a real volume from the Python exporter.
 #[test]
 #[ignore = "requires an exported source volume"]
 fn published_cargo_projection() {
@@ -335,8 +336,16 @@ fn resolves_deterministic_cargo_manifest_dir_from_verified_ancestors() {
         "v1",
         GRAPH,
         &[
-            ("vendor/dep/Cargo.toml", "644", b"[package]\nname = \"dep\"\n"),
-            ("vendor/dep/out/private.rs", "644", b"pub const GEN: u32 = 1;\n"),
+            (
+                "vendor/dep/Cargo.toml",
+                "644",
+                b"[package]\nname = \"dep\"\n",
+            ),
+            (
+                "vendor/dep/out/private.rs",
+                "644",
+                b"pub const GEN: u32 = 1;\n",
+            ),
             ("cranos/Cargo.toml", "644", b"[package]\nname = \"app\"\n"),
         ],
     );
@@ -523,12 +532,18 @@ fn rejects_invalid_v3_macro_records_and_unreferenced_workers() {
         (
             "v2",
             format!("{GRAPH}macro:macros/a.elf cranos/r.req gen/out.rs\n"),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
             format!("macro:macros/a.elf cranos/r.req gen/out.rs\n{GRAPH}"),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
@@ -538,31 +553,46 @@ fn rejects_invalid_v3_macro_records_and_unreferenced_workers() {
         (
             "v3",
             format!("{GRAPH}macro:macros/a.elf cranos/big.req gen/out.rs\n"),
-            vec![("cranos/big.req", "644", &big_req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/big.req", "644", &big_req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
             format!("{GRAPH}macro:macros/a.elf cranos/r.req cranos/escape.rs\n"),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
             format!("{GRAPH}macro:macros/a.elf cranos/r.req gen/../escape.rs\n"),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
             format!(
                 "{GRAPH}macro:macros/a.elf cranos/r.req gen/dup.rs\nmacro:macros/a.elf cranos/r.req gen/dup.rs\n"
             ),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
             format!(
                 "{GRAPH}macro:macros/a.elf cranos/r.req gen/a.rs\nmacro:macros/a.elf cranos/r.req gen/a.rs/b.rs\n"
             ),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
         (
             "v3",
@@ -572,13 +602,19 @@ fn rejects_invalid_v3_macro_records_and_unreferenced_workers() {
                     .map(|i| format!("macro:macros/a.elf cranos/r.req gen/m{i}.rs\n"))
                     .collect::<String>()
             ),
-            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+            vec![
+                ("cranos/r.req", "644", req),
+                ("macros/a.elf", "755", worker_elf),
+            ],
         ),
     ];
     for (version, graph, extra) in bad_cases {
         let (mut disk, pin) = versioned_with_files(version, &graph, &extra);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{version} {graph}");
+        assert!(
+            run(vol.load(&mut disk, [0xaa; 32])).is_err(),
+            "{version} {graph}"
+        );
     }
 }
 
@@ -591,7 +627,10 @@ fn decodes_and_validates_crnmac1_replies() {
     );
     let max_body = "a".repeat(MAX_MACRO_REPLY_BYTES);
     let max_frame = format!("CRNMAC1\n{}\n{max_body}", max_body.len());
-    assert_eq!(decode_macro_reply(max_frame.as_bytes()), Ok(max_body.as_str()));
+    assert_eq!(
+        decode_macro_reply(max_frame.as_bytes()),
+        Ok(max_body.as_str())
+    );
 
     let over_frame = format!("CRNMAC1\n{}\n{}a", max_body.len() + 1, max_body);
     for bad in [
@@ -634,11 +673,17 @@ fn loads_v4_inline_proc_macro_plan_and_propagates_transitive_macro_search_path()
     assert_eq!(loaded.workspace.get("macros/dep_macros.elf"), None);
     assert_eq!(loaded.workspace.get("macros/prepass.elf"), None);
     assert_eq!(
-        loaded.macro_workers.get("macros/dep_macros.elf").map(Vec::as_slice),
+        loaded
+            .macro_workers
+            .get("macros/dep_macros.elf")
+            .map(Vec::as_slice),
         Some(worker_elf.as_slice())
     );
     assert_eq!(
-        loaded.macro_workers.get("macros/prepass.elf").map(Vec::as_slice),
+        loaded
+            .macro_workers
+            .get("macros/prepass.elf")
+            .map(Vec::as_slice),
         Some(prepass_elf.as_slice())
     );
     let inline: Vec<_> = loaded.plan.inline_macro_workers().into_iter().collect();
@@ -647,10 +692,20 @@ fn loads_v4_inline_proc_macro_plan_and_propagates_transitive_macro_search_path()
     let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
     assert_eq!(steps.len(), 2);
     // Direct proc-macro consumer receives both --extern and -Ldependency=/macros.
-    assert!(steps[0].args.iter().any(|a| a == "--extern=dep_macros=/macros/dep_macros.elf"));
+    assert!(
+        steps[0]
+            .args
+            .iter()
+            .any(|a| a == "--extern=dep_macros=/macros/dep_macros.elf")
+    );
     assert!(steps[0].args.iter().any(|a| a == "-Ldependency=/macros"));
     // Downstream crate depending transitively on dep also receives -Ldependency=/macros for re-exported macros.
-    assert!(!steps[1].args.iter().any(|a| a.starts_with("--extern=dep_macros=")));
+    assert!(
+        !steps[1]
+            .args
+            .iter()
+            .any(|a| a.starts_with("--extern=dep_macros="))
+    );
     assert!(steps[1].args.iter().any(|a| a == "-Ldependency=/macros"));
 }
 
@@ -714,7 +769,10 @@ fn rejects_invalid_v4_inline_proc_macro_plans() {
     for (version, graph, extra) in bad_cases {
         let (mut disk, pin) = versioned_with_files(version, &graph, &extra);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{version} {graph}");
+        assert!(
+            run(vol.load(&mut disk, [0xaa; 32])).is_err(),
+            "{version} {graph}"
+        );
     }
 }
 
@@ -935,10 +993,12 @@ app 2024 cranos/main.rs core=0 compiler_builtins=1
     let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Kernel).collect();
     assert_eq!(steps.len(), 3);
     for step in &steps {
-        assert!(!step
-            .args
-            .iter()
-            .any(|a| a.starts_with("-Lall=/lib/rustlib/")));
+        assert!(
+            !step
+                .args
+                .iter()
+                .any(|a| a.starts_with("-Lall=/lib/rustlib/"))
+        );
     }
 
     let hosted_graph = "\
@@ -979,7 +1039,10 @@ app 2024 cranos/main.rs cranos_hosted=1
     ] {
         let (mut disk, pin) = versioned_with_files("v4", bad, &[]);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "accepted: {bad}");
+        assert!(
+            run(vol.load(&mut disk, [0xaa; 32])).is_err(),
+            "accepted: {bad}"
+        );
     }
 }
 
@@ -1005,26 +1068,81 @@ app 2024 cranos/main.rs core=0 std=3 cranos_hosted=5
     let mut loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
     let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
     assert_eq!(steps.len(), 7);
-    assert!(steps[0].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+    assert!(
+        steps[0]
+            .args
+            .contains(&"-Zforce-unstable-if-unmarked".into())
+    );
     assert!(steps[0].args.contains(&"--cap-lints=allow".into()));
     // std-internal cfg_if (+rustc-dep-of-std) gets -Zforce-unstable-if-unmarked; crates.io cfg_if does not.
-    assert!(steps[2].args.contains(&"-Zforce-unstable-if-unmarked".into()));
-    assert!(!steps[4].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+    assert!(
+        steps[2]
+            .args
+            .contains(&"-Zforce-unstable-if-unmarked".into())
+    );
+    assert!(
+        !steps[4]
+            .args
+            .contains(&"-Zforce-unstable-if-unmarked".into())
+    );
     assert!(steps[4].args.contains(&"--cap-lints=allow".into()));
-    assert!(steps[3].args.contains(&"--extern=priv:compiler_builtins=/tmp/libcompiler_builtins-1.rlib".into()));
-    assert!(steps[3].env.contains(&("STD_ENV_ARCH".into(), "x86_64".into())));
-    assert!(steps[5].args.contains(&"--extern=noprelude:core=/tmp/libcore-0.rlib".into()));
-    assert!(steps[5].args.contains(&"--cfg=getrandom_backend=\"custom\"".into()));
-    assert!(steps[5].args.contains(&"--check-cfg=cfg(getrandom_backend, values(none(), \"custom\"))".into()));
-    assert!(steps[5].env.contains(&("CARGO_PKG_VERSION".into(), "0.4.4".into())));
-    assert!(steps[5].env.contains(&("ISLE_DIR".into(), "/vendor/dep/out".into())));
-    assert!(!steps[5].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+    assert!(
+        steps[3]
+            .args
+            .contains(&"--extern=priv:compiler_builtins=/tmp/libcompiler_builtins-1.rlib".into())
+    );
+    assert!(
+        steps[3]
+            .env
+            .contains(&("STD_ENV_ARCH".into(), "x86_64".into()))
+    );
+    assert!(
+        steps[5]
+            .args
+            .contains(&"--extern=noprelude:core=/tmp/libcore-0.rlib".into())
+    );
+    assert!(
+        steps[5]
+            .args
+            .contains(&"--cfg=getrandom_backend=\"custom\"".into())
+    );
+    assert!(
+        steps[5]
+            .args
+            .contains(&"--check-cfg=cfg(getrandom_backend, values(none(), \"custom\"))".into())
+    );
+    assert!(
+        steps[5]
+            .env
+            .contains(&("CARGO_PKG_VERSION".into(), "0.4.4".into()))
+    );
+    assert!(
+        steps[5]
+            .env
+            .contains(&("ISLE_DIR".into(), "/vendor/dep/out".into()))
+    );
+    assert!(
+        !steps[5]
+            .args
+            .contains(&"-Zforce-unstable-if-unmarked".into())
+    );
 
     // Link-time pruning reclaims intermediate rlibs/sysroot files while keeping link inputs & user files.
-    loaded.workspace.insert("tmp/libstd-2.rlib", vec![9; 1024]).unwrap();
-    loaded.workspace.insert("tmp/libapp.a", vec![7; 512]).unwrap();
-    loaded.workspace.insert("tmp/libcore-0.rlib", vec![3; 256]).unwrap();
-    loaded.workspace.prune_for_link(&["tmp/libapp.a", "tmp/libcore-0.rlib"]);
+    loaded
+        .workspace
+        .insert("tmp/libstd-2.rlib", vec![9; 1024])
+        .unwrap();
+    loaded
+        .workspace
+        .insert("tmp/libapp.a", vec![7; 512])
+        .unwrap();
+    loaded
+        .workspace
+        .insert("tmp/libcore-0.rlib", vec![3; 256])
+        .unwrap();
+    loaded
+        .workspace
+        .prune_for_link(&["tmp/libapp.a", "tmp/libcore-0.rlib"]);
     assert!(loaded.workspace.get("tmp/libstd-2.rlib").is_none());
     assert!(loaded.workspace.get("tmp/libapp.a").is_some());
     assert!(loaded.workspace.get("tmp/libcore-0.rlib").is_some());
@@ -1045,7 +1163,10 @@ app 2024 cranos/main.rs core=0 std=3 cranos_hosted=5
         let bad = format!("{GRAPH}cargo:{bad_setting}\n");
         let (mut disk, pin) = versioned_with_files("v2", &bad, &[]);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "accepted: {bad_setting}");
+        assert!(
+            run(vol.load(&mut disk, [0xaa; 32])).is_err(),
+            "accepted: {bad_setting}"
+        );
     }
 }
 
@@ -1163,12 +1284,23 @@ fn generated_inputs_verify_out_dir_isle_dir_and_explicit_digests_fail_closed() {
     let report = run(vol.verify_closure(&mut disk, &loaded.plan)).unwrap();
     assert_eq!(report.units, 3);
     assert_eq!(report.generated_files, 3);
-    assert_eq!(report.generated_bytes, tables.len() + consts.len() + isle.len());
+    assert_eq!(
+        report.generated_bytes,
+        tables.len() + consts.len() + isle.len()
+    );
 
     // Granting unit 0 and unit 1 exposes verified read-only generated inputs and exact env vars.
     let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
-    assert!(steps[0].env.contains(&("OUT_DIR".into(), "/vendor/dep/out".into())));
-    assert!(steps[1].env.contains(&("ISLE_DIR".into(), "/vendor/codegen/isle".into())));
+    assert!(
+        steps[0]
+            .env
+            .contains(&("OUT_DIR".into(), "/vendor/dep/out".into()))
+    );
+    assert!(
+        steps[1]
+            .env
+            .contains(&("ISLE_DIR".into(), "/vendor/codegen/isle".into()))
+    );
     let mut ws = run(vol.grant_unit(&mut disk, &loaded.plan, 0, loaded.workspace)).unwrap();
     assert_eq!(ws.get("vendor/dep/out/tables.rs"), Some(tables.as_slice()));
     assert_eq!(ws.get("vendor/dep/out/consts.rs"), Some(consts.as_slice()));
@@ -1266,7 +1398,9 @@ fn generated_inputs_verify_out_dir_isle_dir_and_explicit_digests_fail_closed() {
         ),
         (
             "v3",
-            format!("dep 2024 vendor/dep/src/lib.rs\ngenerated:vendor/dep/out/tables.rs {tables_hex}\napp 2024 cranos/main.rs dep=0\n"),
+            format!(
+                "dep 2024 vendor/dep/src/lib.rs\ngenerated:vendor/dep/out/tables.rs {tables_hex}\napp 2024 cranos/main.rs dep=0\n"
+            ),
             &[
                 ("vendor/dep/Cargo.toml", "644", b"[package]\n".as_slice()),
                 ("vendor/dep/out/tables.rs", "644", tables),
@@ -1275,7 +1409,10 @@ fn generated_inputs_verify_out_dir_isle_dir_and_explicit_digests_fail_closed() {
     ] {
         let (mut disk, pin) = versioned_with_files(ver, &bad_graph, files);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{ver}: {bad_graph}");
+        assert!(
+            run(vol.load(&mut disk, [0xaa; 32])).is_err(),
+            "{ver}: {bad_graph}"
+        );
     }
 }
 
@@ -1341,7 +1478,11 @@ fn ten_macro_crates_across_142_unit_graph_stay_within_32mib_live_budget_with_sta
     }
 
     let mut extra: Vec<(&str, &str, &[u8])> = vec![
-        ("vendor/dep/Cargo.toml", "644", b"[package]\nname = \"dep\"\n"),
+        (
+            "vendor/dep/Cargo.toml",
+            "644",
+            b"[package]\nname = \"dep\"\n",
+        ),
         ("vendor/dep/out/gen.rs", "644", gen_payload),
     ];
     for i in 0..UNITS {
@@ -1377,10 +1518,16 @@ fn ten_macro_crates_across_142_unit_graph_stay_within_32mib_live_budget_with_sta
     // stage-by-stage macro reclamation, and final link pruning.
     let mut sysroot = Workspace::default();
     sysroot
-        .insert_input("lib/rustlib/x86_64-unknown-cranos/lib/libcore-01.rlib", vec![1; 16 * 1024])
+        .insert_input(
+            "lib/rustlib/x86_64-unknown-cranos/lib/libcore-01.rlib",
+            vec![1; 16 * 1024],
+        )
         .unwrap();
     sysroot
-        .insert_input("lib/rustlib/x86_64-unknown-cranos/lib/libstd-01.rmeta", vec![2; 32 * 1024])
+        .insert_input(
+            "lib/rustlib/x86_64-unknown-cranos/lib/libstd-01.rmeta",
+            vec![2; 32 * 1024],
+        )
         .unwrap();
     let mut ws = loaded.workspace;
     ws.raise_limits(2048, 256 << 20);
@@ -1487,7 +1634,9 @@ fn stage_budget_tracker_enforces_archive_macro_and_link_caps_fail_closed() {
 
     // Archive budget overflow on finish_stage fails closed.
     let mut archive_ws = Workspace::new(32, 64 * 1024);
-    archive_ws.insert("tmp/libbig-0.rlib", vec![9; 20 * 1024]).unwrap();
+    archive_ws
+        .insert("tmp/libbig-0.rlib", vec![9; 20 * 1024])
+        .unwrap();
     archive_ws = archive_ws.seal_output("tmp/libbig-0.rlib").unwrap();
     let mut tight_archive = StageBudgetTracker::new(true, 32 * 1024, 16 * 1024, 32 * 1024);
     assert_eq!(

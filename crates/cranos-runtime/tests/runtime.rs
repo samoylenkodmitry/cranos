@@ -2,8 +2,9 @@ use cranos_runtime::{
     builder::{
         BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, MAX_PINNED_BYTES, NativeBuildSpec,
         NativeLayout, NativeToolRole, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES,
-        application_failure, classify_output, decode_application, decode_output, format_backends_report, preflight_ram_writes,
-        prepare_build_outputs, select_named_output, select_workspace_inputs,
+        application_failure, classify_output, decode_application, decode_output,
+        format_backends_report, preflight_ram_writes, prepare_build_outputs, select_named_output,
+        select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
 };
@@ -24,8 +25,14 @@ fn dense_kv_fits_after_weights_and_below_guest() {
         Some(start..start + bytes)
     );
     assert_eq!(dense_kv_range(weights, elements, cap - 1, guest), None);
-    assert_eq!(dense_kv_range(2 << 20, 4096, 16 << 20, 0), Some((2 << 20)..(2 << 20) + 8192));
-    assert_eq!(dense_kv_range(1, 4096, 16 << 20, 0), Some((2 << 20)..(2 << 20) + 8192));
+    assert_eq!(
+        dense_kv_range(2 << 20, 4096, 16 << 20, 0),
+        Some((2 << 20)..(2 << 20) + 8192)
+    );
+    assert_eq!(
+        dense_kv_range(1, 4096, 16 << 20, 0),
+        Some((2 << 20)..(2 << 20) + 8192)
+    );
     assert_eq!(dense_kv_range(0, elements, bytes, 0), Some(0..bytes));
     assert_eq!(dense_kv_range(0, 1, 100, 101), None);
     assert_eq!(dense_kv_range(0, usize::MAX, usize::MAX, 0), None);
@@ -157,7 +164,11 @@ fn pinned_known_good_build_survives_failures_without_becoming_implicit_default()
         .publish(id_ctrl, decode_output(&elf_log, Some(0)).unwrap(), None)
         .unwrap();
     assert!(builds.select(None, None, false).is_err());
-    assert!(builds.select(Some(id_ctrl), Some(".vm_log.txt"), false).is_err());
+    assert!(
+        builds
+            .select(Some(id_ctrl), Some(".vm_log.txt"), false)
+            .is_err()
+    );
     assert!(builds.pin(id_ctrl).is_err());
     assert!(
         builds
@@ -177,7 +188,11 @@ fn pinned_known_good_build_survives_failures_without_becoming_implicit_default()
         ("kernel.elf", b"\x7fELF-k1"),
     ]);
     builds
-        .publish(id1, decode_output(&v1, Some(0)).unwrap(), Some("kernel.elf".into()))
+        .publish(
+            id1,
+            decode_output(&v1, Some(0)).unwrap(),
+            Some("kernel.elf".into()),
+        )
         .unwrap();
     assert_eq!(builds.pin(id1), Ok(2));
     assert_eq!(builds.pin(id1), Ok(2)); // idempotent
@@ -200,7 +215,10 @@ fn pinned_known_good_build_survives_failures_without_becoming_implicit_default()
         b"\x7fELF-v1"
     );
     assert_eq!(
-        builds.select(Some(id1), Some("kernel.elf"), true).unwrap().1,
+        builds
+            .select(Some(id1), Some("kernel.elf"), true)
+            .unwrap()
+            .1,
         b"\x7fELF-k1"
     );
     assert!(builds.select(Some(id1), Some("kernel.elf"), false).is_err());
@@ -271,7 +289,11 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
     ];
 
     // Interactive shell default imports no /ram files.
-    assert!(select_workspace_inputs(&snap, None, true, &[]).unwrap().is_empty());
+    assert!(
+        select_workspace_inputs(&snap, None, true, &[])
+            .unwrap()
+            .is_empty()
+    );
 
     // Non-interactive default excludes apps/, out/, and .cmd.sh.
     let def = select_workspace_inputs(&snap, None, false, &[]).unwrap();
@@ -279,10 +301,16 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
     assert_eq!(def_names, vec!["src/main.rs", "helper.rs"]);
 
     // Explicit empty string imports nothing.
-    assert!(select_workspace_inputs(&snap, Some(""), false, &[]).unwrap().is_empty());
+    assert!(
+        select_workspace_inputs(&snap, Some(""), false, &[])
+            .unwrap()
+            .is_empty()
+    );
 
     // Explicit declared list scopes strictly to declared files and normalizes /ram/ prefix.
-    let scoped = select_workspace_inputs(&snap, Some("/ram/src/main.rs\nsrc/main.rs\n"), false, &[]).unwrap();
+    let scoped =
+        select_workspace_inputs(&snap, Some("/ram/src/main.rs\nsrc/main.rs\n"), false, &[])
+            .unwrap();
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].0, "src/main.rs");
 
@@ -330,7 +358,10 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
     // Oversized text file (> 256 KiB) rejects the entire batch atomically.
     let big_batch = vec![
         ("/ram/out/small.txt".into(), "ok".into()),
-        ("/ram/out/huge.txt".into(), "x".repeat(RAM_MAX_FILE_BYTES + 1)),
+        (
+            "/ram/out/huge.txt".into(),
+            "x".repeat(RAM_MAX_FILE_BYTES + 1),
+        ),
     ];
     assert!(preflight_ram_writes(&[], &big_batch).is_err());
 
@@ -347,7 +378,10 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
         classify_output("app.elf", b"\x7fELF", Some("kernel.elf")),
         OutputKind::Elf
     );
-    assert_eq!(classify_output("notes.txt", b"hello", None), OutputKind::Text);
+    assert_eq!(
+        classify_output("notes.txt", b"hello", None),
+        OutputKind::Text
+    );
     assert_eq!(
         classify_output("stage.crnv", b"\x00\x01\x02\x03", None),
         OutputKind::Binary
@@ -357,7 +391,10 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
         Some(0),
     )
     .unwrap();
-    assert_eq!(select_named_output(&out, "stage.crnv"), Ok(&b"CRNV1234"[..]));
+    assert_eq!(
+        select_named_output(&out, "stage.crnv"),
+        Ok(&b"CRNV1234"[..])
+    );
     assert!(select_named_output(&out, ".vm_status.txt").is_err());
     assert!(select_named_output(&out, "missing.crnv").is_err());
 }
@@ -390,7 +427,11 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert!(BuildBackend::LinuxGuest.validate_mode(true).is_ok());
     assert!(BuildBackend::NativeProcess.validate_mode(false).is_ok());
     assert!(BuildBackend::NativeProcess.validate_mode(true).is_err());
-    assert!(BuildBackend::NativeProcess.unavailable_error().contains("not installed"));
+    assert!(
+        BuildBackend::NativeProcess
+            .unavailable_error()
+            .contains("not installed")
+    );
     assert_eq!(
         format_backends_report(
             BuildBackend::LinuxGuest,
@@ -509,7 +550,10 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             .resolve_kernel_output(Some(String::from("kernel.elf")))
             .is_err()
     );
-    assert_eq!(NativeBuildSpec::default().resolve_kernel_output(None), Ok(None));
+    assert_eq!(
+        NativeBuildSpec::default().resolve_kernel_output(None),
+        Ok(None)
+    );
     for invalid in [
         "",
         "echo --exec",
@@ -535,7 +579,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     }
 
     // Self-hosting compiler & linker selection accept only deliberately pinned native app.elf artifacts.
-    assert!(MAX_PINNED_BYTES >= 256 * 1024 * 1024);
+    const { assert!(MAX_PINNED_BYTES >= 256 * 1024 * 1024) };
     let mut ld_reg = Builds::new();
     let g_linux = ld_reg.begin();
     ld_reg
@@ -682,14 +726,29 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             Some("kernel.elf".into()),
         )
         .unwrap();
-    assert_eq!(builds.backend_of(native_id), Some(BuildBackend::NativeProcess));
     assert_eq!(
-        builds.select(Some(native_id), Some("app.elf"), false).unwrap().1,
-        builds.select(Some(linux_id), Some("app.elf"), false).unwrap().1
+        builds.backend_of(native_id),
+        Some(BuildBackend::NativeProcess)
     );
     assert_eq!(
-        builds.select(Some(native_id), Some("kernel.elf"), true).unwrap().1,
-        builds.select(Some(linux_id), Some("kernel.elf"), true).unwrap().1
+        builds
+            .select(Some(native_id), Some("app.elf"), false)
+            .unwrap()
+            .1,
+        builds
+            .select(Some(linux_id), Some("app.elf"), false)
+            .unwrap()
+            .1
+    );
+    assert_eq!(
+        builds
+            .select(Some(native_id), Some("kernel.elf"), true)
+            .unwrap()
+            .1,
+        builds
+            .select(Some(linux_id), Some("kernel.elf"), true)
+            .unwrap()
+            .1
     );
 
     let failed_native = builds.begin();
@@ -697,7 +756,10 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert!(builds.select(None, None, false).is_err());
     assert_eq!(builds.backend_of(linux_id), Some(BuildBackend::LinuxGuest));
     assert_eq!(
-        builds.select(Some(linux_id), Some("app.elf"), false).unwrap().1,
+        builds
+            .select(Some(linux_id), Some("app.elf"), false)
+            .unwrap()
+            .1,
         b"\x7fELF-app"
     );
 }

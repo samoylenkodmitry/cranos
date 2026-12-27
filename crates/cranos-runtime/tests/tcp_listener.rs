@@ -1,5 +1,3 @@
-//! Feed an in-memory connection through the kernel listener. No NIC, hardware
-//! timer or guest instance is needed to reproduce retransmission orderings.
 extern crate alloc;
 use std::sync::atomic::AtomicU64;
 
@@ -575,7 +573,10 @@ fn multiple_losses_in_one_burst_recover_on_partial_ack_without_rto() {
         n.packet(TCP_ACK, 101, second, &[]);
     }
     assert_eq!(n.replies.len(), 1);
-    assert_eq!((n.replies[0].seq, &n.replies[0].data[..]), (second, &[2; SEGMENT][..]));
+    assert_eq!(
+        (n.replies[0].seq, &n.replies[0].data[..]),
+        (second, &[2; SEGMENT][..])
+    );
     n.replies.clear();
 
     // Receiver gets segment 2 and sends a PARTIAL ACK covering segments 2 and 3, stopping at
@@ -584,7 +585,10 @@ fn multiple_losses_in_one_burst_recover_on_partial_ack_without_rto() {
     let fourth = third.wrapping_add(SEGMENT as u32);
     n.packet(TCP_ACK, 101, fourth, &[]);
     assert_eq!(n.replies.len(), 1);
-    assert_eq!((n.replies[0].seq, &n.replies[0].data[..]), (fourth, &[4; SEGMENT][..]));
+    assert_eq!(
+        (n.replies[0].seq, &n.replies[0].data[..]),
+        (fourth, &[4; SEGMENT][..])
+    );
     assert!(n.api_conns[0].last_tx_ns - start < 150_000_000);
     n.replies.clear();
 
@@ -674,7 +678,12 @@ fn http_keep_alive_handles_sequential_and_pipelined_requests_and_respects_close(
     assert_eq!(n.requests.len(), 1); // still waiting for resp1 to drain
 
     // ACK resp1 -> drains tx_buf and immediately dispatches req2!
-    n.packet(TCP_ACK, 101 + (req1.len() + pipe.len()) as u32, after_resp1, &[]);
+    n.packet(
+        TCP_ACK,
+        101 + (req1.len() + pipe.len()) as u32,
+        after_resp1,
+        &[],
+    );
     assert_eq!(n.requests.len(), 2);
     assert_eq!(n.requests[1], req2);
     assert!(!n.api_conns[0].close_after_tx);
@@ -683,7 +692,12 @@ fn http_keep_alive_handles_sequential_and_pipelined_requests_and_respects_close(
     n.api_conns[0].tx_buf = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
     n.pump_tx(0);
     let after_resp2 = n.api_conns[0].our_nxt();
-    n.packet(TCP_ACK, 101 + (req1.len() + pipe.len()) as u32, after_resp2, &[]);
+    n.packet(
+        TCP_ACK,
+        101 + (req1.len() + pipe.len()) as u32,
+        after_resp2,
+        &[],
+    );
     assert_eq!(n.requests.len(), 3);
     assert_eq!(n.requests[2], req3);
     assert!(n.api_conns[0].close_after_tx);
@@ -716,7 +730,12 @@ fn stale_keep_alive_data_after_server_reset_receives_immediate_rst() {
     let mut n = NetStack::new(API_PORT);
     // Simulate a client sending an HTTP request on a pooled socket whose server state was reset
     // (e.g. after link DOWN/UP or idle expiry): server replies with RST(seq = ack_num).
-    n.packet(TCP_ACK | TCP_PSH, 500, 9999, b"GET /health HTTP/1.1\r\n\r\n");
+    n.packet(
+        TCP_ACK | TCP_PSH,
+        500,
+        9999,
+        b"GET /health HTTP/1.1\r\n\r\n",
+    );
     assert_eq!(n.replies.len(), 1);
     assert_eq!((n.replies[0].flags, n.replies[0].seq), (TCP_RST, 9999));
 }
@@ -727,7 +746,11 @@ fn silent_half_open_syn_flood_cannot_hold_all_slots() {
     // Silent client fills all slots with bare SYNs and never sends ACK.
     n.packet_from(52001, TCP_SYN, 100, 0, &[]);
     n.packet_from(52002, TCP_SYN, 200, 0, &[]);
-    assert!(n.api_conns.iter().all(|c| c.state == ApiConnState::SynRecvd));
+    assert!(
+        n.api_conns
+            .iter()
+            .all(|c| c.state == ApiConnState::SynRecvd)
+    );
     n.replies.clear();
 
     // Real client arrives: oldest SynRecvd (52001) is reclaimed silently (no FIN) and request works.

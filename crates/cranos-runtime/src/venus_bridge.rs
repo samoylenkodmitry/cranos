@@ -25,8 +25,10 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use core::ops::Range;
 
+use crate::container_shaders::{self, ShaderLink};
 use crate::gpu_protocol::displays::{self, DisplayInventory};
 use crate::gpu_protocol::{
     AllocHostSlotResp, CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_FENCE_READY,
@@ -528,6 +530,17 @@ struct ClientState {
     pending_count: usize,
     queued_cmds: VecDeque<QueuedGuestCmd>,
     ready: VecDeque<(ReadyEntry, Option<u64>)>,
+    /// The service keeps the compiled shaders of this container.
+    container: Option<NonZeroU64>,
+}
+
+/// The container of a new worker, for its compiled shaders.
+#[derive(Clone, Copy, Debug)]
+pub struct Container<'a> {
+    /// A temporary start has no number.
+    pub number: NonZeroU64,
+    /// The stored files. The service takes them only for the first worker of the container.
+    pub shaders: Option<&'a [u8]>,
 }
 
 impl ClientState {
@@ -675,6 +688,7 @@ pub struct VenusBridge {
     waiting_fences: Vec<WaitingFenceCompletion>,
     pending_unmaps: Vec<PendingUnmapNotify>,
     invalidated_resources: Vec<(ClientGrant, u32)>,
+    shaders: ShaderLink,
     tx_queue: TxStream,
     rx_decoder: FrameDecoder,
     last_error: Option<String>,
@@ -717,6 +731,7 @@ impl VenusBridge {
             waiting_fences: Vec::new(),
             pending_unmaps: Vec::new(),
             invalidated_resources: Vec::new(),
+            shaders: ShaderLink::default(),
             tx_queue: TxStream::new(),
             rx_decoder: FrameDecoder::new(),
             last_error: None,
@@ -1154,7 +1169,8 @@ impl VenusBridge {
         };
         // close_client retains outstanding MAPs. A late successful reply
         // appends a CONFIRM_REVOCATION that must precede the final request.
-        if !self.inflight_ops.is_empty() {
+        // The service also hands out the compiled shaders before its end.
+        if !self.inflight_ops.is_empty() || self.shaders.is_moving() {
             return;
         }
         let seq = self.alloc_seq();
@@ -1218,6 +1234,43 @@ impl VenusBridge {
         scanout_w: u32,
         scanout_h: u32,
     ) -> Result<ClientGrant, String> {
+        self.register_container(shm, quota_bytes, scanout_w, scanout_h, None)
+    }
+
+    /// Asks for the compiled shaders of the next container whose worker ended.
+    fn take_shaders(&mut self) -> Result<(), String> {
+        let seq = self.alloc_seq();
+        match self.shaders.next_request(seq) {
+            Some(request) => self.tx_queue.write_request(Opcode::ShadersTake, 0, seq, &[&request]),
+            None => Ok(()),
+        }
+    }
+
+    /// The service has the files of this container from an earlier worker.
+    pub fn knows_container(&self, container: NonZeroU64) -> bool {
+        self.shaders.knows(container)
+    }
+
+    /// The compiled shaders of a container after the end of its worker.
+    pub fn take_ready_shaders(&mut self) -> Option<(NonZeroU64, Vec<u8>)> {
+        self.shaders.take_ready()
+    }
+
+    /// The compiled shaders of a container can still arrive.
+    pub fn waits_for_shaders(&self) -> bool {
+        self.shaders.is_busy() || self.clients.iter().any(|client| client.container.is_some())
+    }
+
+    /// The same for a guest of a known container. The service keeps the compiled shaders of a container for its
+    /// next start. `None` stands for a start that must leave nothing.
+    pub fn register_container(
+        &mut self,
+        shm: ShmWindow,
+        quota_bytes: u64,
+        scanout_w: u32,
+        scanout_h: u32,
+        container: Option<Container<'_>>,
+    ) -> Result<ClientGrant, String> {
         if !matches!(
             self.renderer_drain,
             RendererDrain::Legacy | RendererDrain::Available
@@ -1251,11 +1304,22 @@ impl VenusBridge {
             service_generation: self.service_generation,
             client_generation: client_gen as u64,
         };
-        let seq = self.alloc_seq();
         let open_flags =
             CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
+        if let Some(Container { number, shaders }) = container
+            && self.shaders.opens(number)
+            && let Some(shaders) = shaders
+        {
+            for (place, bytes) in container_shaders::parts(number, shaders) {
+                let seq = self.alloc_seq();
+                self.tx_queue.write_request(Opcode::ShadersGive, 0, seq, &[&place, bytes])?;
+            }
+        }
+        let seq = self.alloc_seq();
+        let number = container.map(|container| container.number.get().to_le_bytes());
+        let request = number.as_ref().map_or(&[][..], |bytes| &bytes[..]);
         self.tx_queue
-            .write_frame(Opcode::ClientOpen, open_flags, client_gen, seq, &[])?;
+            .write_frame(Opcode::ClientOpen, open_flags, client_gen, seq, &[request])?;
         self.clients.push(ClientState {
             grant,
             shm,
@@ -1281,6 +1345,7 @@ impl VenusBridge {
             ready: VecDeque::new(),
             cancel_probe: CancelProbe::Off,
             display_copies: 0,
+            container: container.map(|container| container.number),
         });
         Ok(grant)
     }
@@ -2438,6 +2503,10 @@ impl VenusBridge {
         validate_user_client_gen(cgen)?;
         self.tx_queue
             .write_request(Opcode::ClientClose, cgen, seq, &[])?;
+        if let Some(container) = client.container {
+            self.shaders.closed(container);
+            self.take_shaders()?;
+        }
         Ok(())
     }
 
@@ -2691,6 +2760,17 @@ impl VenusBridge {
                 }
                 return Ok(None);
             }
+            Opcode::ShadersTake => {
+                let next_seq = self.alloc_seq();
+                let payload = (status == WireStatus::Ok).then_some(frame.payload);
+                if let Some(rest) = self.shaders.answer(frame.header.seq, payload, next_seq) {
+                    self.tx_queue.write_request(Opcode::ShadersTake, 0, next_seq, &[&rest])?;
+                }
+                self.take_shaders()?;
+                return Ok(None);
+            }
+            // Without the stored files the driver compiles again.
+            Opcode::ShadersGive => return Ok(None),
             Opcode::ClientOpen => {
                 if let Some(c) = self
                     .clients
@@ -3570,5 +3650,7 @@ const fn opcode_name(op: Opcode) -> &'static str {
         Opcode::CardClose => "CardClose",
         Opcode::CardLost => "CardLost",
         Opcode::GpuTelemetry => "GpuTelemetry",
+        Opcode::ShadersGive => "ShadersGive",
+        Opcode::ShadersTake => "ShadersTake",
     }
 }

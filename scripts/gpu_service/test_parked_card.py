@@ -50,11 +50,11 @@ def create(command, owner, structure, handle):
 
 
 class Service:
-    def __init__(self, exe, env):
+    def __init__(self, exe, env, *options):
         self.sock, daemon = socket.socketpair()
         self.sock.settimeout(20)
         with daemon:
-            self.proc = subprocess.Popen([exe, "--fd", str(daemon.fileno())],
+            self.proc = subprocess.Popen([exe, "--fd", str(daemon.fileno()), *options],
                                          pass_fds=(daemon.fileno(),), env=env)
         self.seq = self.pin = 0
         self.ask(OP_HELLO, 0)
@@ -76,11 +76,11 @@ class Service:
 class Program:
     """A guest: its worker in the service, and the pages that it sees now."""
 
-    def __init__(self, service, number):
+    def __init__(self, service, number, request=b""):
         self.service, self.number = service, number
         self.pages, self.pins = {}, {}
         self.tail = self.fence = 0
-        self.worker = struct.unpack("<IIII", service.ask(OP_CLIENT_OPEN, number))[0]
+        self.worker = struct.unpack("<IIII", service.ask(OP_CLIENT_OPEN, number, request))[0]
         self.ask(OP_CTX_CREATE, u32(1, CAPSET_VENUS, 5, 0) + b"probe")
         self.blob(SHARED, 0, SHARED_SIZE)
 

@@ -1,7 +1,7 @@
 use cranos_runtime::virtual_nvme::{
     COW_BYTES_PER_PAGE, COW_HOST_RESERVE_BYTES, COW_INDEX_BYTES_PER_PAGE, COW_MAX_BUDGET_BYTES,
-    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason, LayeredCowOverlay, NVME_SECTOR_BYTES,
-    NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VirtualNvme,
+    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason, LayeredCowOverlay,
+    NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::VirtualPciBus;
 use cranos_runtime::vlapic::{VcpuEntryAction, VcpuHltController, VirtualLapic};
@@ -300,7 +300,10 @@ fn cow_overlay_coalesces_unaligned_clean_dirty_clean_and_isolates_namespaces() {
         rmw_reads += 1;
         true
     }));
-    assert_eq!(rmw_reads, 0, "full 4 KiB aligned CoW write should skip backing RMW");
+    assert_eq!(
+        rmw_reads, 0,
+        "full 4 KiB aligned CoW write should skip backing RMW"
+    );
     assert_eq!(ns1_cow.page_count(), 1);
 
     // Unaligned request spanning clean prefix (512..8192 across pages 0 & 1),
@@ -348,13 +351,17 @@ fn bochs_fb_skips_identical_frames_but_catches_far_pixel_and_mode_change() {
 
     // First frame always publishes.
     let (w, h, changed) = fb
-        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .update(&vbe, |off, dst| {
+            dst.copy_from_slice(&vram[off..off + dst.len()])
+        })
         .unwrap();
     assert_eq!((w, h, changed), (640, 480, true));
 
     // Identical guest bytes on second frame must skip publish.
     let (w, h, changed) = fb
-        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .update(&vbe, |off, dst| {
+            dst.copy_from_slice(&vram[off..off + dst.len()])
+        })
         .unwrap();
     assert_eq!((w, h, changed), (640, 480, false));
 
@@ -365,7 +372,9 @@ fn bochs_fb_skips_identical_frames_but_catches_far_pixel_and_mode_change() {
     vram[far_off + 2] = 0xCC; // R
     vram[far_off + 3] = 0x00; // X
     let (w, h, changed) = fb
-        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .update(&vbe, |off, dst| {
+            dst.copy_from_slice(&vram[off..off + dst.len()])
+        })
         .unwrap();
     assert_eq!((w, h, changed), (640, 480, true));
     assert_eq!(&fb.rgba()[far_off..far_off + 4], &[0xCC, 0xBB, 0xAA, 0xFF]);
@@ -376,20 +385,26 @@ fn bochs_fb_skips_identical_frames_but_catches_far_pixel_and_mode_change() {
     vbe.yres = 640;
     vbe.virt_width = 480;
     let (w, h, changed) = fb
-        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .update(&vbe, |off, dst| {
+            dst.copy_from_slice(&vram[off..off + dst.len()])
+        })
         .unwrap();
     assert_eq!((w, h, changed), (480, 640, true));
 
     // Following identical frame in the new mode skips again.
     let (w, h, changed) = fb
-        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .update(&vbe, |off, dst| {
+            dst.copy_from_slice(&vram[off..off + dst.len()])
+        })
         .unwrap();
     assert_eq!((w, h, changed), (480, 640, false));
 
     // If the host window rejects a publish, invalidate() guarantees the next tick retries it.
     fb.invalidate();
     let (w, h, changed) = fb
-        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .update(&vbe, |off, dst| {
+            dst.copy_from_slice(&vram[off..off + dst.len()])
+        })
         .unwrap();
     assert_eq!((w, h, changed), (480, 640, true));
 }
@@ -419,12 +434,23 @@ fn cow_overlay_writes_are_atomic_on_capacity_or_edge_backing_failure() {
         backing_calls.push(off);
         false
     }));
-    assert_eq!(backing_calls, vec![8192], "only clean partial page 2 should read backing");
-    assert_eq!(ov.page_count(), 1, "failed write must not install page 1 or page 2");
+    assert_eq!(
+        backing_calls,
+        vec![8192],
+        "only clean partial page 2 should read backing"
+    );
+    assert_eq!(
+        ov.page_count(),
+        1,
+        "failed write must not install page 1 or page 2"
+    );
 
     let mut page0 = [0u8; 4096];
     assert!(ov.read_range(0, &mut page0, |_, _| panic!("page 0 should still be dirty")));
-    assert_eq!(page0, [0xAAu8; 4096], "page 0 must be completely unchanged on failed write");
+    assert_eq!(
+        page0, [0xAAu8; 4096],
+        "page 0 must be completely unchanged on failed write"
+    );
 
     // 3. When page 2 backing read succeeds, full interior page 1 still skips backing read.
     let mut ok_calls = Vec::new();
@@ -436,7 +462,9 @@ fn cow_overlay_writes_are_atomic_on_capacity_or_edge_backing_failure() {
     assert_eq!(ok_calls, vec![8192]);
     assert_eq!(ov.page_count(), 3);
     let mut verify = [0u8; 3 * 4096];
-    assert!(ov.read_range(0, &mut verify, |_, _| panic!("all 3 pages are now in overlay")));
+    assert!(ov.read_range(0, &mut verify, |_, _| panic!(
+        "all 3 pages are now in overlay"
+    )));
     assert_eq!(&verify[..3584], &[0xAAu8; 3584]);
     assert_eq!(&verify[3584..8704], &[0x33u8; 5120]);
     assert_eq!(&verify[8704..], &[0x77u8; 3584]);
@@ -448,7 +476,10 @@ fn cow_budget_scales_with_post_vm_host_heap_and_keeps_reserve() {
     let big = CowBudget::for_host_heap(11_500usize << 20);
     assert_eq!(big.host_reserve_bytes(), COW_HOST_RESERVE_BYTES);
     assert_eq!(big.max_pages(), COW_MAX_BUDGET_BYTES / COW_BYTES_PER_PAGE);
-    assert!(big.max_pages() > 1_000_000, "bare-metal cap must far exceed old 16,384-page wall");
+    assert!(
+        big.max_pages() > 1_000_000,
+        "bare-metal cap must far exceed old 16,384-page wall"
+    );
 
     // 8 GiB QEMU (~3.5 GiB free heap) -> 512 MiB reserve, ~1.5 GiB budget.
     let med = CowBudget::for_host_heap(3_584usize << 20);
@@ -477,7 +508,13 @@ fn cow_overlay_multi_slab_write_is_atomic_on_second_slab_host_memory_low() {
 
     // Populate slab 0 (pages 0, 1) and slab 1 (page 4) with distinct initial patterns.
     assert_eq!(
-        ov.write_range_budgeted(0, &[0xAAu8; 4096], &mut budget, || reserve + (1 << 20), |_, _| true),
+        ov.write_range_budgeted(
+            0,
+            &[0xAAu8; 4096],
+            &mut budget,
+            || reserve + (1 << 20),
+            |_, _| true
+        ),
         Ok(())
     );
     assert_eq!(
@@ -527,7 +564,11 @@ fn cow_overlay_multi_slab_write_is_atomic_on_second_slab_host_memory_low() {
     assert_eq!(res, Err(CowRejectReason::HostMemoryLow));
     assert_eq!(probes, 2, "must fail specifically on the second new slab");
     assert_eq!(ov.page_count(), 3);
-    assert_eq!(ov.slab_count(), 2, "first staged slab must be discarded atomically");
+    assert_eq!(
+        ov.slab_count(),
+        2,
+        "first staged slab must be discarded atomically"
+    );
     assert_eq!(ov.slab_bytes(), snap_slab_bytes);
     assert_eq!(budget.used_pages(), 3);
     assert_eq!(budget.slab_bytes(), snap_budget_slab);
@@ -587,9 +628,13 @@ fn cow_overlay_shared_budget_across_namespaces_and_overwrite_at_cap() {
 
     // Overwriting an existing dirty page at the cap succeeds even with host_free_bytes == 0.
     assert_eq!(
-        ns1.write_range_budgeted(512, &[0x99u8; 1024], &mut budget, || 0, |_, _| {
-            panic!("dirty overwrite must not read backing")
-        }),
+        ns1.write_range_budgeted(
+            512,
+            &[0x99u8; 1024],
+            &mut budget,
+            || 0,
+            |_, _| { panic!("dirty overwrite must not read backing") }
+        ),
         Ok(())
     );
     assert_eq!(budget.used_pages(), 5);
@@ -603,7 +648,13 @@ fn cow_overlay_shared_budget_across_namespaces_and_overwrite_at_cap() {
     let mut big_budget = CowBudget::new(10, 0);
     let mut ns3 = CowOverlay::with_slab_pages(usize::MAX, 2);
     assert_eq!(
-        ns3.write_range_budgeted(0, &[0x44u8; 2 * 4096], &mut big_budget, || 1 << 20, |_, _| true),
+        ns3.write_range_budgeted(
+            0,
+            &[0x44u8; 2 * 4096],
+            &mut big_budget,
+            || 1 << 20,
+            |_, _| true
+        ),
         Ok(())
     );
     assert_eq!(ns3.slab_count(), 1);
@@ -618,7 +669,11 @@ fn cow_overlay_shared_budget_across_namespaces_and_overwrite_at_cap() {
         },
     );
     assert_eq!(res, Err(CowRejectReason::BackingReadFailed));
-    assert_eq!(ns3.slab_count(), 1, "failed backing read must not allocate a new slab");
+    assert_eq!(
+        ns3.slab_count(),
+        1,
+        "failed backing read must not allocate a new slab"
+    );
     assert_eq!(big_budget.used_pages(), 2);
     let mut p1 = [0u8; 4096];
     assert!(ns3.read_range(4096, &mut p1, |_, _| panic!("page 1 is dirty")));
@@ -701,7 +756,9 @@ fn bochs_fb_validates_full_rectangle_and_invalidates_on_oob_or_disable() {
     // y_offset = 3617 overflows 16 MiB on the bottom row: must return None without reading or mutating cached rows.
     vbe.y_offset = 3617;
     assert_eq!(
-        fb.update(&vbe, |_, _| panic!("out-of-bounds y_offset must reject before reading VRAM")),
+        fb.update(&vbe, |_, _| panic!(
+            "out-of-bounds y_offset must reject before reading VRAM"
+        )),
         None
     );
     assert_eq!(fb.rgba(), snap_valid.as_slice());
@@ -715,7 +772,9 @@ fn bochs_fb_validates_full_rectangle_and_invalidates_on_oob_or_disable() {
     vbe.virt_width = 1032;
     vbe.x_offset = 9;
     assert_eq!(
-        fb.update(&vbe, |_, _| panic!("row-wrapping x_offset must reject before reading VRAM")),
+        fb.update(&vbe, |_, _| panic!(
+            "row-wrapping x_offset must reject before reading VRAM"
+        )),
         None
     );
 
@@ -757,7 +816,12 @@ fn default_guest_ws(cur: FixedGuestRect, top_chrome: f32) -> FixedGuestWorkspace
 
 #[test]
 fn a_guest_in_a_used_window_leaves_it_at_its_place() {
-    let used = FixedGuestRect { x: 20.0, y: 20.0, w: 1120.0, h: 735.0 };
+    let used = FixedGuestRect {
+        x: 20.0,
+        y: 20.0,
+        w: 1120.0,
+        h: 735.0,
+    };
     let with_strip = default_guest_ws(used, 63.0);
     let fit = FixedGuestFit::in_place().on_frame(1120, 700, with_strip);
     assert_eq!(fit, Some(FixedGuestRect { h: 763.0, ..used }));
@@ -906,7 +970,10 @@ fn fixed_guest_fit_handles_tiled_first_frame_then_floating_and_clipped_recovery(
             h: 835.0,
         }
     );
-    assert_eq!(fit_tiled.on_frame(1280, 800, default_guest_ws(fitted, 35.0)), None);
+    assert_eq!(
+        fit_tiled.on_frame(1280, 800, default_guest_ws(fitted, 35.0)),
+        None
+    );
 
     // 2. Manual size made before maximize + guest mode change stays preserved after restore.
     let mut fit_manual = FixedGuestFit::new();
@@ -919,7 +986,10 @@ fn fixed_guest_fit_handles_tiled_first_frame_then_floating_and_clipped_recovery(
         w: 900.0,
         h: 620.0,
     };
-    assert_eq!(fit_manual.on_frame(1280, 800, default_guest_ws(manual, 35.0)), None);
+    assert_eq!(
+        fit_manual.on_frame(1280, 800, default_guest_ws(manual, 35.0)),
+        None
+    );
     let mut max_ws = default_guest_ws(initial, 35.0);
     max_ws.floating_unmaximized = false;
     assert_eq!(fit_manual.on_frame(1024, 768, max_ws), None);
@@ -941,7 +1011,10 @@ fn fixed_guest_fit_handles_tiled_first_frame_then_floating_and_clipped_recovery(
         w: r1.w,
         h: r1.h,
     };
-    assert_eq!(fit_clip.on_frame(1024, 768, default_guest_ws(clipped, 35.0)), None);
+    assert_eq!(
+        fit_clip.on_frame(1024, 768, default_guest_ws(clipped, 35.0)),
+        None
+    );
     let dragged_in = FixedGuestRect {
         x: 200.0,
         y: 70.0,
@@ -984,9 +1057,18 @@ fn fixed_guest_fit_preserves_manual_resizes_and_refuses_tiled_oversized_or_clipp
         w: 1000.0,
         h: 650.0,
     };
-    assert_eq!(fit.on_frame(1280, 800, default_guest_ws(manual, 35.0)), None);
-    assert_eq!(fit.on_frame(1024, 768, default_guest_ws(manual, 35.0)), None);
-    assert_eq!(fit.on_frame(1024, 768, default_guest_ws(manual, 63.0)), None);
+    assert_eq!(
+        fit.on_frame(1280, 800, default_guest_ws(manual, 35.0)),
+        None
+    );
+    assert_eq!(
+        fit.on_frame(1024, 768, default_guest_ws(manual, 35.0)),
+        None
+    );
+    assert_eq!(
+        fit.on_frame(1024, 768, default_guest_ws(manual, 63.0)),
+        None
+    );
 
     // 2. Manual user resize after an oversized first frame also persists when guest later shrinks.
     let mut fit_oversized = FixedGuestFit::new();
@@ -1062,14 +1144,15 @@ impl NvmeBackend for CowMemBackend {
 
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
         let base = &self.base;
-        self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, out| {
-            let s = off as usize;
-            if s.checked_add(out.len()).is_none_or(|e| e > base.len()) {
-                return false;
-            }
-            out.copy_from_slice(&base[s..s + out.len()]);
-            true
-        })
+        self.cow
+            .read_range(lba * NVME_SECTOR_BYTES, dst, |off, out| {
+                let s = off as usize;
+                if s.checked_add(out.len()).is_none_or(|e| e > base.len()) {
+                    return false;
+                }
+                out.copy_from_slice(&base[s..s + out.len()]);
+                true
+            })
     }
 
     fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
@@ -1199,15 +1282,25 @@ fn warm_reset_preserves_cow_writes_while_resetting_nvme_controller_and_queues() 
         write_sqe(&mut ram, 0x4000, 0, wr);
         nvme.write32(0x1008, 1, &mut ram, &mut backend);
         assert_eq!(read_cqe_status(&ram, 0x3000, 0), (10, 0));
-        assert!(nvme.irq_asserted(), "unacked IO CQE leaves IRQ asserted before reset");
+        assert!(
+            nvme.irq_asserted(),
+            "unacked IO CQE leaves IRQ asserted before reset"
+        );
         assert!(backend.cow.page_count() >= 1);
     }
 
     // Boot #2 after in-place warm reset: fresh RAM + fresh VirtualNvme, same CoW backend.
     let mut ram2 = FlatGuestRam(vec![0u8; 0x10000]);
     let mut nvme2 = VirtualNvme::new_namespace_specs(specs);
-    assert_eq!(nvme2.read32(0x1C), 0, "fresh NVMe controller must start disabled (CSTS=0)");
-    assert!(!nvme2.irq_asserted(), "warm reset must clear pre-reset NVMe IRQ");
+    assert_eq!(
+        nvme2.read32(0x1C),
+        0,
+        "fresh NVMe controller must start disabled (CSTS=0)"
+    );
+    assert!(
+        !nvme2.irq_asserted(),
+        "warm reset must clear pre-reset NVMe IRQ"
+    );
 
     init_nvme_io_queues(&mut nvme2, &mut ram2, &mut backend);
     let read_buf = 0x7000u64;
@@ -1260,11 +1353,13 @@ fn warm_reset_restores_remapped_bochs_fb_bar_and_forces_fresh_vbe_present() {
     vbe.write_data(0x41);
     let pixels = vec![0x33u8; 320 * 200 * 4];
     assert_eq!(
-        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        fb_buf.update(&vbe, |off, dst| dst
+            .copy_from_slice(&pixels[off..off + dst.len()])),
         Some((320, 200, true))
     );
     assert_eq!(
-        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        fb_buf.update(&vbe, |off, dst| dst
+            .copy_from_slice(&pixels[off..off + dst.len()])),
         Some((320, 200, false))
     );
 
@@ -1272,10 +1367,19 @@ fn warm_reset_restores_remapped_bochs_fb_bar_and_forces_fresh_vbe_present() {
     pci = VirtualPciBus::new();
     vbe = BochsVbe::new();
     fb_buf = BochsFbBuffer::new();
-    assert_eq!(pci.bochs_fb_bar(), BOCHS_FB_GPA, "warm reset must restore default Bochs FB BAR0");
-    assert_eq!(vbe.enable & 1, 0, "warm reset must disable Bochs VBE until firmware re-enables it");
     assert_eq!(
-        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        pci.bochs_fb_bar(),
+        BOCHS_FB_GPA,
+        "warm reset must restore default Bochs FB BAR0"
+    );
+    assert_eq!(
+        vbe.enable & 1,
+        0,
+        "warm reset must disable Bochs VBE until firmware re-enables it"
+    );
+    assert_eq!(
+        fb_buf.update(&vbe, |off, dst| dst
+            .copy_from_slice(&pixels[off..off + dst.len()])),
         None
     );
 
@@ -1291,7 +1395,8 @@ fn warm_reset_restores_remapped_bochs_fb_bar_and_forces_fresh_vbe_present() {
     vbe.write_index(4);
     vbe.write_data(0x41);
     assert_eq!(
-        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        fb_buf.update(&vbe, |off, dst| dst
+            .copy_from_slice(&pixels[off..off + dst.len()])),
         Some((320, 200, true)),
         "first frame after warm reset must force a desktop present even for identical pixels"
     );
@@ -1384,7 +1489,7 @@ fn ovmf_varstore_len_parses_valid_fvh_prefix_and_rejects_malformed_headers() {
         buf[0x28..0x2C].copy_from_slice(b"_FVH");
         buf[0x30..0x32].copy_from_slice(&header_len.to_le_bytes());
         let mut sum = 0u16;
-        for chunk in buf[..usize::from(header_len)].chunks_exact(2) {
+        for chunk in buf[..usize::from(header_len)].as_chunks::<2>().0 {
             sum = sum.wrapping_add(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         buf[0x32..0x34].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
@@ -1455,7 +1560,10 @@ fn a_window_that_settled_keeps_its_place_and_follows_only_the_frame() {
         ..settled
     };
     for _ in 0..2 {
-        assert_eq!(fit.on_frame(1120, 700, default_guest_ws(larger, 65.0)), None);
+        assert_eq!(
+            fit.on_frame(1120, 700, default_guest_ws(larger, 65.0)),
+            None
+        );
     }
 
     // A guest that follows this size settles again, and a new mode of it counts again.
@@ -1463,7 +1571,10 @@ fn a_window_that_settled_keeps_its_place_and_follows_only_the_frame() {
     let mode = fit
         .on_frame(800, 600, default_guest_ws(larger, 65.0))
         .expect("the guest has another mode");
-    assert_eq!((mode.x, mode.y, mode.w, mode.h), (400.0, 120.0, 800.0, 665.0));
+    assert_eq!(
+        (mode.x, mode.y, mode.w, mode.h),
+        (400.0, 120.0, 800.0, 665.0)
+    );
 
     // A maximized window does not count as settled.
     let mut fit = FixedGuestFit::new();
@@ -1492,29 +1603,51 @@ fn a_dropped_page_gives_its_memory_back_and_reads_as_zeros() {
         ov.write_range_budgeted(at, bytes, budget, || usize::MAX, below)
     };
     for n in 0..4 {
-        assert_eq!(write(&mut ov, &mut budget, n * size, &page(0xA0 + n as u8)), Ok(()));
+        assert_eq!(
+            write(&mut ov, &mut budget, n * size, &page(0xA0 + n as u8)),
+            Ok(())
+        );
     }
     let slabs = ov.slab_bytes();
-    assert_eq!(write(&mut ov, &mut budget, 9 * size, &page(1)), Err(CowRejectReason::BudgetExceeded));
+    assert_eq!(
+        write(&mut ov, &mut budget, 9 * size, &page(1)),
+        Err(CowRejectReason::BudgetExceeded)
+    );
 
     // Only the pages 1 and 2 are whole in this range. Page 7 has no change, so it keeps the bytes below.
     ov.drop_range(size / 2, 3 * size, &mut budget);
     ov.drop_range(7 * size, size, &mut budget);
     ov.drop_range(size, size, &mut budget);
     assert_eq!((ov.page_count(), budget.used_pages()), (2, 2));
-    assert_eq!([0, 1, 2, 3, 7].map(|at| read(&ov, at)), [0xA0, 0, 0, 0xA3, 0x11].map(page));
+    assert_eq!(
+        [0, 1, 2, 3, 7].map(|at| read(&ov, at)),
+        [0xA0, 0, 0, 0xA3, 0x11].map(page)
+    );
 
     // A small write into a dropped page keeps zeros around it and never the old bytes.
-    assert_eq!(write(&mut ov, &mut budget, 2 * size + 10, &[0x55; 20]), Ok(()));
+    assert_eq!(
+        write(&mut ov, &mut budget, 2 * size + 10, &[0x55; 20]),
+        Ok(())
+    );
     let mut partly = page(0);
     partly[10..30].fill(0x55);
     assert_eq!(read(&ov, 2), partly);
-    assert_eq!(write(&mut ov, &mut budget, 9 * size + 10, &[0x66; 20]), Ok(()));
+    assert_eq!(
+        write(&mut ov, &mut budget, 9 * size + 10, &[0x66; 20]),
+        Ok(())
+    );
     let mut partly = page(0x11);
     partly[10..30].fill(0x66);
     assert_eq!(read(&ov, 9), partly);
-    assert_eq!((ov.page_count(), budget.used_pages(), ov.slab_bytes()), (4, 4, slabs), "the memory is used again");
-    assert_eq!(write(&mut ov, &mut budget, 20 * size, &page(1)), Err(CowRejectReason::BudgetExceeded));
+    assert_eq!(
+        (ov.page_count(), budget.used_pages(), ov.slab_bytes()),
+        (4, 4, slabs),
+        "the memory is used again"
+    );
+    assert_eq!(
+        write(&mut ov, &mut budget, 20 * size, &page(1)),
+        Err(CowRejectReason::BudgetExceeded)
+    );
 
     // The stored layer knows the dropped page too, and a container above it can drop a page of the copy.
     let base = std::sync::Arc::new(ov.into_frozen());
@@ -1526,8 +1659,14 @@ fn a_dropped_page_gives_its_memory_back_and_reads_as_zeros() {
         assert!(above.read_range(at * size, &mut bytes, below));
         bytes
     };
-    assert_eq!([0, 1, 7].map(|at| seen(&above, at)), [0xA0, 0, 0x11].map(page));
-    assert_eq!(above.write_range_budgeted(0, &page(0xB0), &mut budget, || usize::MAX, below), Ok(()));
+    assert_eq!(
+        [0, 1, 7].map(|at| seen(&above, at)),
+        [0xA0, 0, 0x11].map(page)
+    );
+    assert_eq!(
+        above.write_range_budgeted(0, &page(0xB0), &mut budget, || usize::MAX, below),
+        Ok(())
+    );
     above.drop_range(0, 4 * size, &mut budget);
     assert_eq!([0, 3].map(|at| seen(&above, at)), [0, 0xA3].map(page));
     assert_eq!((above.private_page_count(), budget.used_pages()), (0, 0));

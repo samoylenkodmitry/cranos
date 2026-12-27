@@ -434,7 +434,8 @@ fn prepare_card_hw_exhaustion_and_alive_init_timeouts_invoke_on_failed() {
 
 #[test]
 fn mid_init_errors_propagate_and_invoke_cleanup_once() {
-    let cases: [(&str, fn(&mut MockWifi)); 4] = [
+    type MockWifiCase = (&'static str, fn(&mut MockWifi));
+    let cases: [MockWifiCase; 4] = [
         ("sw_reset", |m| m.sw_reset_err = Some("persist_err")),
         ("fw_load", |m| m.fw_load_err = Some("rfkill_err")),
         ("init_cmds", |m| m.init_cmds_err = Some("nvm_err")),

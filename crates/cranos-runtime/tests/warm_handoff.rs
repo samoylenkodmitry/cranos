@@ -1,5 +1,3 @@
-//! Integration tests for the pure, safe warm kernel handoff (`kexec`) planner.
-
 use cranos_boot_info::bad_memory;
 use cranos_boot_info::{KERNEL_VIRT_BASE, MemoryKind, MemoryRegion};
 use cranos_runtime::warm_handoff::{
@@ -260,7 +258,10 @@ fn sha256_mismatch_is_rejected_fail_closed() {
         0x0100_0000,
     );
     let err = plan_warm_handoff(&elf, wrong_digest, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::DigestMismatch { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::DigestMismatch { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -295,9 +296,16 @@ fn overlapping_virtual_and_physical_segments_are_rejected() {
         PhysRange::new(0x0020_1000, PAGE_SIZE),
         0x0100_0000,
     );
-    let err = plan_warm_handoff(&elf_voverlap, compute_sha256(&elf_voverlap), &constraints).unwrap_err();
+    let err =
+        plan_warm_handoff(&elf_voverlap, compute_sha256(&elf_voverlap), &constraints).unwrap_err();
     assert!(
-        matches!(err, WarmHandoffError::OverlappingVirtualSegments { first: 0, second: 1 }),
+        matches!(
+            err,
+            WarmHandoffError::OverlappingVirtualSegments {
+                first: 0,
+                second: 1
+            }
+        ),
         "{err:?}"
     );
 
@@ -324,9 +332,16 @@ fn overlapping_virtual_and_physical_segments_are_rejected() {
             },
         ],
     );
-    let err = plan_warm_handoff(&elf_poverlap, compute_sha256(&elf_poverlap), &constraints).unwrap_err();
+    let err =
+        plan_warm_handoff(&elf_poverlap, compute_sha256(&elf_poverlap), &constraints).unwrap_err();
     assert!(
-        matches!(err, WarmHandoffError::OverlappingPhysicalSegments { first: 0, second: 1 }),
+        matches!(
+            err,
+            WarmHandoffError::OverlappingPhysicalSegments {
+                first: 0,
+                second: 1
+            }
+        ),
         "{err:?}"
     );
 }
@@ -373,37 +388,58 @@ fn trampoline_boot_info_framebuffer_acpi_and_bad_memory_collisions_are_rejected(
     // 1. Trampoline collision
     let (elf, sha) = make_fixed(0x002F_F000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::CollidesWithTrampoline { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::CollidesWithTrampoline { .. }),
+        "{err:?}"
+    );
 
     // 2. BootInfo collision
     let (elf, sha) = make_fixed(0x0031_0000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::CollidesWithBootInfo { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::CollidesWithBootInfo { .. }),
+        "{err:?}"
+    );
 
     // 3. Framebuffer collision
     let (elf, sha) = make_fixed(0x8000_0000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::CollidesWithFramebuffer { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::CollidesWithFramebuffer { .. }),
+        "{err:?}"
+    );
 
     // 4. ACPI collision
     let (elf, sha) = make_fixed(0x0420_0000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::CollidesWithAcpi { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::CollidesWithAcpi { .. }),
+        "{err:?}"
+    );
 
     // 5. Reserved handoff range collision
     let (elf, sha) = make_fixed(0x0032_1000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::CollidesWithReserved { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::CollidesWithReserved { .. }),
+        "{err:?}"
+    );
 
     // 6. Outside usable RAM (lands in Boot 1 Kernel region 0x0430_0000)
     let (elf, sha) = make_fixed(0x0430_0000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::OutsideUsableRam { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::OutsideUsableRam { .. }),
+        "{err:?}"
+    );
 
     // 7. Below minimum physical base (< 2 MiB)
     let (elf, sha) = make_fixed(0x0001_0000);
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::DestinationBelowMinPhys { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::DestinationBelowMinPhys { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -587,7 +623,10 @@ fn relocation_cycle_is_rejected_fail_closed() {
         base,
     );
     let err = plan_warm_handoff(&elf, sha, &constraints).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::RelocationCycle { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::RelocationCycle { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -626,17 +665,20 @@ fn reserve_regions_splits_usable_memory_preserving_non_usable_and_bad_pages() {
     );
 
     // Reject reserving over bad memory / ACPI
-    let err = reserve_regions_in_memory_map(
-        &base_map,
-        &[PhysRange::new(0x0120_0000, PAGE_SIZE)],
-        64,
-    )
-    .unwrap_err();
-    assert!(matches!(err, WarmHandoffError::OutsideUsableRam { .. }), "{err:?}");
+    let err =
+        reserve_regions_in_memory_map(&base_map, &[PhysRange::new(0x0120_0000, PAGE_SIZE)], 64)
+            .unwrap_err();
+    assert!(
+        matches!(err, WarmHandoffError::OutsideUsableRam { .. }),
+        "{err:?}"
+    );
 
     // Reject memory map overflow
     let err = reserve_regions_in_memory_map(&base_map, &claimed, 4).unwrap_err();
-    assert!(matches!(err, WarmHandoffError::MemoryMapOverflow { .. }), "{err:?}");
+    assert!(
+        matches!(err, WarmHandoffError::MemoryMapOverflow { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -698,7 +740,8 @@ fn non_load_program_headers_and_board_key_transfer_work_cleanly() {
         PhysRange::new(0x0020_1000, PAGE_SIZE),
         0x0100_0000,
     );
-    let plan = plan_warm_handoff(&elf, sha, &constraints).expect("4-LOAD + PT_TLS ELF plans cleanly");
+    let plan =
+        plan_warm_handoff(&elf, sha, &constraints).expect("4-LOAD + PT_TLS ELF plans cleanly");
     assert_eq!(plan.segments.len(), 4);
     assert_eq!(plan.copy_ops.len(), 3);
     assert_eq!(plan.zero_ops.len(), 1);
@@ -722,4 +765,3 @@ fn non_load_program_headers_and_board_key_transfer_work_cleanly() {
     assert_eq!(taken_secret, [0xA5u8; 32]);
     assert!(board_key.take().is_none());
 }
-

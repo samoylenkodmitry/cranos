@@ -18,9 +18,13 @@ def check(volume, pin, output, toolchain):
     output = output.absolute()
     with tempfile.TemporaryDirectory(dir=output.parent) as folder:
         root = Path(folder) / "sysroot"
+        # Build the one-shot unpacker without opt-level/debuginfo overhead; sha2 keeps its Cargo.toml override.
+        unpack_env = dict(os.environ)
+        unpack_env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "0")
+        unpack_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
         subprocess.run(["cargo", f"+{toolchain}", "run", "--offline", "-p", "cranos-runtime",
                         "--example", "unpack_toolchain", "--", volume.absolute(), pin,
-                        info["commit-hash"], root], cwd=ROOT, check=True)
+                        info["commit-hash"], root], cwd=ROOT, env=unpack_env, check=True)
         worker = Path(folder) / "worker.elf"
         subprocess.run([*rustc, "--edition", "2024", "--target", root / f"{TARGET}.json",
                         "-Zunstable-options", "--sysroot", root, "-Cpanic=abort", "-Copt-level=2",

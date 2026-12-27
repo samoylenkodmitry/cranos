@@ -1,6 +1,6 @@
 use cranos_runtime::vcpu_sched::{
-    CoreWaits, InitialVcpuState, MAX_APP_SLOTS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, UEFI_SLOT, VcpuKey,
-    YieldOutcome,
+    CoreWaits, InitialVcpuState, MAX_APP_SLOTS, MAX_POOL_SLOTS, PickDecision, PoolScheduler,
+    UEFI_SLOT, VcpuKey, YieldOutcome,
 };
 
 #[test]
@@ -43,8 +43,14 @@ fn oversubscribed_vms_round_robin_preempt_with_distinct_asids() {
 
     // Preempt both -> secondary vCPUs run next with their own distinct per-vCPU ASIDs
     // and NO extra TLB flush on the same ASID epoch!
-    assert_eq!(sched.yield_vcpu(ap0, VcpuKey::new(0, 0), YieldOutcome::Preempted), None);
-    assert_eq!(sched.yield_vcpu(ap1, VcpuKey::new(1, 0), YieldOutcome::Preempted), None);
+    assert_eq!(
+        sched.yield_vcpu(ap0, VcpuKey::new(0, 0), YieldOutcome::Preempted),
+        None
+    );
+    assert_eq!(
+        sched.yield_vcpu(ap1, VcpuKey::new(1, 0), YieldOutcome::Preempted),
+        None
+    );
     let p2 = sched.pick_next(ap0, 2000);
     let p3 = sched.pick_next(ap1, 2000);
     assert_eq!(
@@ -74,18 +80,24 @@ fn halted_vcpu_wakes_on_ipi_or_timer_and_prevents_lost_wakeups() {
     sched.deliver_sipi(0, 1);
 
     // Run vCPU 0, then halt with deadline 5000.
-    assert!(matches!(sched.pick_next(ap0, 1000), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0)));
+    assert!(
+        matches!(sched.pick_next(ap0, 1000), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0))
+    );
     assert_eq!(
         sched.yield_vcpu(
             ap0,
             VcpuKey::new(0, 0),
-            YieldOutcome::Halted { deadline_tsc: Some(5000) },
+            YieldOutcome::Halted {
+                deadline_tsc: Some(5000)
+            },
         ),
         None
     );
 
     // Run vCPU 1; while running, an IPI arrives for vCPU 1 BEFORE it yields to Halted.
-    assert!(matches!(sched.pick_next(ap0, 1100), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 1)));
+    assert!(
+        matches!(sched.pick_next(ap0, 1100), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 1))
+    );
     assert_eq!(sched.wake_vcpu(0, 1), Some(20)); // Targets running AP 20 directly.
     // Concurrent yield to Halted must notice wake_pending and stay Runnable!
     assert_eq!(
@@ -97,7 +109,9 @@ fn halted_vcpu_wakes_on_ipi_or_timer_and_prevents_lost_wakeups() {
         None
     );
     assert_eq!(sched.runnable_count(), 1);
-    assert!(matches!(sched.pick_next(ap0, 1200), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 1)));
+    assert!(
+        matches!(sched.pick_next(ap0, 1200), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 1))
+    );
     // Now halt cleanly without concurrent wake -> AP goes to Sleep with vCPU 0's deadline 5000.
     assert_eq!(
         sched.yield_vcpu(
@@ -146,7 +160,10 @@ fn dynamic_worker_drain_and_vm_stop_quiesce_cleanly() {
     assert_eq!(sched.active_worker_count(), 1);
 
     // Preempted vCPU on ap1 returns to runq, and ap1 exits on next pick_next.
-    assert_eq!(sched.yield_vcpu(ap1, VcpuKey::new(2, 1), YieldOutcome::Preempted), None);
+    assert_eq!(
+        sched.yield_vcpu(ap1, VcpuKey::new(2, 1), YieldOutcome::Preempted),
+        None
+    );
     assert_eq!(sched.pick_next(ap1, 100), PickDecision::ExitWorker);
     sched.remove_worker(ap1);
     assert_eq!(sched.total_worker_count(), 1);
@@ -157,7 +174,10 @@ fn dynamic_worker_drain_and_vm_stop_quiesce_cleanly() {
     assert!(!sched.is_vm_quiesced(2));
     assert!(!sched.unregister_vm(2));
 
-    assert_eq!(sched.yield_vcpu(ap0, VcpuKey::new(2, 0), YieldOutcome::Exited), None);
+    assert_eq!(
+        sched.yield_vcpu(ap0, VcpuKey::new(2, 0), YieldOutcome::Exited),
+        None
+    );
     assert!(sched.is_vm_quiesced(2));
     assert!(sched.unregister_vm(2));
     assert_eq!(sched.active_vm_count(), 0);
@@ -185,7 +205,6 @@ fn a_warm_cache_passes_over_the_queue_head_once() {
     assert_eq!(turns, [busy, other, busy, other, busy, other]);
 }
 
-/// The storage guest slept with an overdue timer while other guests held each worker.
 #[test]
 fn a_busy_worker_learns_about_a_due_timer() {
     let mut sched = PoolScheduler::new(1024);
@@ -195,11 +214,16 @@ fn a_busy_worker_learns_about_a_due_timer() {
     let (sleeper, busy) = (VcpuKey::new(0, 0), VcpuKey::new(1, 0));
     assert!(matches!(sched.pick_next(ap, 0), PickDecision::Run { key, .. } if key == sleeper));
     assert_eq!(sched.next_deadline(), None);
-    let halted = YieldOutcome::Halted { deadline_tsc: Some(5000) };
+    let halted = YieldOutcome::Halted {
+        deadline_tsc: Some(5000),
+    };
     sched.yield_vcpu(ap, sleeper, halted);
     assert_eq!(sched.next_deadline(), Some(5000));
     assert!(matches!(sched.pick_next(ap, 100), PickDecision::Run { key, .. } if key == busy));
-    assert_eq!((sched.runnable_count(), sched.next_deadline()), (0, Some(5000)));
+    assert_eq!(
+        (sched.runnable_count(), sched.next_deadline()),
+        (0, Some(5000))
+    );
 
     // The worker returns at the deadline, and the queue takes the sleeper.
     sched.yield_vcpu(ap, busy, YieldOutcome::Preempted);
@@ -213,7 +237,9 @@ fn a_resumed_guest_keeps_its_timers() {
     let ap = sched.add_worker(10).unwrap();
     sched.register_vm(0, 1).unwrap();
     sched.pick_next(ap, 0);
-    let halted = YieldOutcome::Halted { deadline_tsc: Some(5000) };
+    let halted = YieldOutcome::Halted {
+        deadline_tsc: Some(5000),
+    };
     sched.yield_vcpu(ap, VcpuKey::new(0, 0), halted);
     sched.set_vm_frozen(0, true);
     // The only worker takes another guest while the first one is frozen.
@@ -232,7 +258,9 @@ fn an_idle_worker_serves_the_timers_alone() {
     sched.register_vm(1, 1).unwrap();
     sched.pick_next(first, 0);
     sched.pick_next(second, 0);
-    let halted = YieldOutcome::Halted { deadline_tsc: Some(5000) };
+    let halted = YieldOutcome::Halted {
+        deadline_tsc: Some(5000),
+    };
     sched.yield_vcpu(second, VcpuKey::new(1, 0), halted);
     // The second worker sleeps until the deadline, so the first one keeps its guest.
     let alarm = PickDecision::Sleep { alarm: Some(5000) };
@@ -243,14 +271,11 @@ fn an_idle_worker_serves_the_timers_alone() {
     assert_eq!(sched.next_deadline(), Some(5000));
 }
 
-/// A model of the workers with their alarms and interrupts. One unit of time is one microsecond.
 struct Pool {
     sched: PoolScheduler,
     now: u64,
-    /// The time at which each worker acts next: the alarm, an interrupt or the end of a turn.
     next: Vec<u64>,
     runs: Vec<Option<VcpuKey>>,
-    /// The timer of each vCPU with its period. A period of 0 stands for a vCPU that never sleeps.
     timers: Vec<(VcpuKey, u64, u64)>,
     turns: u64,
     latest: u64,
@@ -286,13 +311,19 @@ impl Pool {
     }
 
     fn random(&mut self, below: u64) -> u64 {
-        self.random = self.random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.random = self
+            .random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (self.random >> 33) % below
     }
 
     fn interrupt(&mut self, apic: Option<u32>) {
         if let Some(worker) = apic {
-            assert!(self.runs[worker as usize].is_none(), "only an idle worker wakes up");
+            assert!(
+                self.runs[worker as usize].is_none(),
+                "only an idle worker wakes up"
+            );
             let next = &mut self.next[worker as usize];
             *next = (*next).min(self.now + WAKE);
         }
@@ -307,13 +338,16 @@ impl Pool {
             self.now = self.next[worker];
             if let Some(key) = self.runs[worker].take() {
                 let timer = self.timers.iter_mut().find(|t| t.0 == key).unwrap();
-                let outcome = if timer.1 == 0 {
-                    YieldOutcome::Preempted
-                } else {
-                    // The timers of the guests do not run in step.
-                    let shift = u64::from(key.slot) * 137 + u64::from(key.vcpu_id) * 61;
-                    timer.2 = (self.now.saturating_sub(shift) / timer.1 + 1) * timer.1 + shift;
-                    YieldOutcome::Halted { deadline_tsc: Some(timer.2) }
+                let shift = u64::from(key.slot) * 137 + u64::from(key.vcpu_id) * 61;
+                let outcome = match self.now.saturating_sub(shift).checked_div(timer.1) {
+                    None => YieldOutcome::Preempted,
+                    Some(step) => {
+                        // The timers of the guests do not run in step.
+                        timer.2 = (step + 1) * timer.1 + shift;
+                        YieldOutcome::Halted {
+                            deadline_tsc: Some(timer.2),
+                        }
+                    }
                 };
                 let wake = self.sched.yield_vcpu(worker, key, outcome);
                 self.interrupt(wake);
@@ -328,7 +362,12 @@ impl Pool {
                     if period != 0 {
                         self.latest = self.latest.max(self.now - due.min(self.now));
                     }
-                    self.now + if period == 0 { 2_000 } else { 10 + self.random(40) }
+                    self.now
+                        + if period == 0 {
+                            2_000
+                        } else {
+                            10 + self.random(40)
+                        }
                 }
                 PickDecision::ExitWorker => panic!("no worker leaves"),
             };
@@ -352,10 +391,16 @@ fn one_worker_wakes_up_for_one_timer() {
     let (after, turns) = (pool.sched.stats(), pool.turns - turns);
     // Each second has 1,000 + 250 + 250 + 137 timers for each guest.
     assert!((8_100..8_300).contains(&turns), "{turns} turns");
-    let (sleeps, migrations) = (after.sleeps - before.sleeps, after.migrations - before.migrations);
+    let (sleeps, migrations) = (
+        after.sleeps - before.sleeps,
+        after.migrations - before.migrations,
+    );
     // A worker with a turn can have the next timer too. Then a second worker wakes up and takes the alarm.
     assert!(sleeps <= turns * 3 / 2, "{sleeps} sleeps for {turns} turns");
-    assert!(migrations <= turns / 10, "{migrations} migrations for {turns} turns");
+    assert!(
+        migrations <= turns / 10,
+        "{migrations} migrations for {turns} turns"
+    );
     assert!(pool.latest <= 2 * WAKE, "a timer waited {} us", pool.latest);
 }
 
@@ -370,23 +415,41 @@ fn no_timer_waits_while_a_worker_is_idle() {
         pool.latest = 0;
         pool.run(3_000_000);
         assert!(pool.turns > 20_000);
-        assert!(pool.latest <= latest, "a timer waited {} us with {workers} workers", pool.latest);
+        assert!(
+            pool.latest <= latest,
+            "a timer waited {} us with {workers} workers",
+            pool.latest
+        );
     }
 }
 
 #[test]
 fn another_worker_takes_the_alarm_of_a_busy_or_leaving_one() {
-    let halted = YieldOutcome::Halted { deadline_tsc: Some(5_000) };
+    let halted = YieldOutcome::Halted {
+        deadline_tsc: Some(5_000),
+    };
     for leaves in [false, true] {
         let mut sched = PoolScheduler::new(1024);
         let (first, second) = (sched.add_worker(10).unwrap(), sched.add_worker(11).unwrap());
         sched.register_vm(0, 1).unwrap();
-        assert!(matches!(sched.pick_next(first, 0), PickDecision::Run { .. }));
-        assert_eq!(sched.pick_next(second, 0), PickDecision::Sleep { alarm: None });
+        assert!(matches!(
+            sched.pick_next(first, 0),
+            PickDecision::Run { .. }
+        ));
+        assert_eq!(
+            sched.pick_next(second, 0),
+            PickDecision::Sleep { alarm: None }
+        );
         sched.yield_vcpu(first, VcpuKey::new(0, 0), halted);
-        assert_eq!(sched.pick_next(first, 100), PickDecision::Sleep { alarm: Some(5_000) });
+        assert_eq!(
+            sched.pick_next(first, 100),
+            PickDecision::Sleep { alarm: Some(5_000) }
+        );
         // The second worker needs no alarm of its own.
-        assert_eq!(sched.pick_next(second, 100), PickDecision::Sleep { alarm: None });
+        assert_eq!(
+            sched.pick_next(second, 100),
+            PickDecision::Sleep { alarm: None }
+        );
         assert_eq!(sched.worker_to_wake(), None);
         if leaves {
             assert_eq!(sched.request_drain_workers(2).len(), 2);
@@ -394,12 +457,21 @@ fn another_worker_takes_the_alarm_of_a_busy_or_leaving_one() {
             sched.pick_next(third, 100);
             assert_eq!(sched.pick_next(first, 200), PickDecision::ExitWorker);
             sched.remove_worker(first);
-            assert_eq!(sched.pick_next(third, 200), PickDecision::Sleep { alarm: Some(5_000) });
+            assert_eq!(
+                sched.pick_next(third, 200),
+                PickDecision::Sleep { alarm: Some(5_000) }
+            );
         } else {
             sched.register_vm(1, 1).unwrap();
-            assert!(matches!(sched.pick_next(first, 200), PickDecision::Run { .. }));
+            assert!(matches!(
+                sched.pick_next(first, 200),
+                PickDecision::Run { .. }
+            ));
             assert_eq!(sched.worker_to_wake(), Some(11));
-            assert_eq!(sched.pick_next(second, 203), PickDecision::Sleep { alarm: Some(5_000) });
+            assert_eq!(
+                sched.pick_next(second, 203),
+                PickDecision::Sleep { alarm: Some(5_000) }
+            );
         }
         assert_eq!(sched.worker_to_wake(), None);
     }
@@ -411,11 +483,23 @@ fn a_resumed_guest_wakes_a_worker_for_its_timers() {
     let ap = sched.add_worker(10).unwrap();
     sched.register_vm(0, 1).unwrap();
     sched.pick_next(ap, 0);
-    sched.yield_vcpu(ap, VcpuKey::new(0, 0), YieldOutcome::Halted { deadline_tsc: Some(5_000) });
+    sched.yield_vcpu(
+        ap,
+        VcpuKey::new(0, 0),
+        YieldOutcome::Halted {
+            deadline_tsc: Some(5_000),
+        },
+    );
     sched.set_vm_frozen(0, true);
-    assert_eq!(sched.pick_next(ap, 100), PickDecision::Sleep { alarm: None });
+    assert_eq!(
+        sched.pick_next(ap, 100),
+        PickDecision::Sleep { alarm: None }
+    );
     assert_eq!(sched.set_vm_frozen(0, false), [10]);
-    assert_eq!(sched.pick_next(ap, 200), PickDecision::Sleep { alarm: Some(5_000) });
+    assert_eq!(
+        sched.pick_next(ap, 200),
+        PickDecision::Sleep { alarm: Some(5_000) }
+    );
 }
 
 #[test]
@@ -427,21 +511,35 @@ fn a_guest_that_nobody_waits_for_runs_last() {
     pool.set_vm_background(0, true);
     // Both guests always have work. The other one gets each turn.
     for now in 0..20 {
-        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else { panic!("no work") };
+        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else {
+            panic!("no work")
+        };
         assert_eq!(key.slot, 1);
         pool.yield_vcpu(0, key, YieldOutcome::Preempted);
     }
     // It sleeps, so the background guest runs.
-    let PickDecision::Run { key, .. } = pool.pick_next(0, 20) else { panic!("no work") };
-    pool.yield_vcpu(0, key, YieldOutcome::Halted { deadline_tsc: Some(1000) });
-    let PickDecision::Run { key, .. } = pool.pick_next(0, 21) else { panic!("no work") };
+    let PickDecision::Run { key, .. } = pool.pick_next(0, 20) else {
+        panic!("no work")
+    };
+    pool.yield_vcpu(
+        0,
+        key,
+        YieldOutcome::Halted {
+            deadline_tsc: Some(1000),
+        },
+    );
+    let PickDecision::Run { key, .. } = pool.pick_next(0, 21) else {
+        panic!("no work")
+    };
     assert_eq!(key.slot, 0);
     pool.yield_vcpu(0, key, YieldOutcome::Preempted);
     // A person opens it.
     pool.set_vm_background(0, false);
     let mut turns = [0; 2];
     for now in 1000..1020 {
-        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else { panic!("no work") };
+        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else {
+            panic!("no work")
+        };
         turns[key.slot as usize] += 1;
         pool.yield_vcpu(0, key, YieldOutcome::Preempted);
     }
@@ -507,7 +605,13 @@ fn waking_audio_vcpu_jumps_ahead_of_four_cpu_bound_vcpus() {
     };
     assert_eq!(picked, audio);
     now += 80;
-    sched.yield_vcpu(ap, audio, YieldOutcome::Halted { deadline_tsc: Some(now + 5_000) });
+    sched.yield_vcpu(
+        ap,
+        audio,
+        YieldOutcome::Halted {
+            deadline_tsc: Some(now + 5_000),
+        },
+    );
 
     // Exercise periodic 5 ms audio timer wakeups over 250 ms alongside 4 CPU-bound guests:
     // worst-case wakeup latency stays bounded by 1 single 2 ms slice (<= 2_000 us),
@@ -666,15 +770,39 @@ fn waking_vcpu_prefers_warm_idle_ap_and_avoids_redundant_migration() {
     sched.register_vm(0, 1).unwrap(); // busy on ap0
     sched.register_vm(1, 1).unwrap(); // warm on ap1
     sched.register_vm(2, 1).unwrap(); // warm on ap2
-    assert!(matches!(sched.pick_next(ap0, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0)));
-    assert!(matches!(sched.pick_next(ap1, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(1, 0)));
-    assert!(matches!(sched.pick_next(ap2, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(2, 0)));
+    assert!(
+        matches!(sched.pick_next(ap0, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0))
+    );
+    assert!(
+        matches!(sched.pick_next(ap1, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(1, 0))
+    );
+    assert!(
+        matches!(sched.pick_next(ap2, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(2, 0))
+    );
 
     // Put vCPUs 1 and 2 to sleep; ap1 holds a timer alarm while ap2 has no alarm.
-    sched.yield_vcpu(ap1, VcpuKey::new(1, 0), YieldOutcome::Halted { deadline_tsc: Some(10_000) });
-    sched.yield_vcpu(ap2, VcpuKey::new(2, 0), YieldOutcome::Halted { deadline_tsc: None });
-    assert_eq!(sched.pick_next(ap1, 100), PickDecision::Sleep { alarm: Some(10_000) });
-    assert_eq!(sched.pick_next(ap2, 100), PickDecision::Sleep { alarm: None });
+    sched.yield_vcpu(
+        ap1,
+        VcpuKey::new(1, 0),
+        YieldOutcome::Halted {
+            deadline_tsc: Some(10_000),
+        },
+    );
+    sched.yield_vcpu(
+        ap2,
+        VcpuKey::new(2, 0),
+        YieldOutcome::Halted { deadline_tsc: None },
+    );
+    assert_eq!(
+        sched.pick_next(ap1, 100),
+        PickDecision::Sleep {
+            alarm: Some(10_000)
+        }
+    );
+    assert_eq!(
+        sched.pick_next(ap2, 100),
+        PickDecision::Sleep { alarm: None }
+    );
 
     // Back-to-back wakeups target each vCPU's own warm idle AP without colliding on one AP.
     assert_eq!(sched.wake_vcpu(1, 0), Some(11));
@@ -683,18 +811,42 @@ fn waking_vcpu_prefers_warm_idle_ap_and_avoids_redundant_migration() {
     // When both boosted vCPUs are runnable and ap1 is still idle, ap2 picks its warm vCPU (2, 0)
     // and worker_to_wake() wakes ap1 for (1, 0) with zero migrations.
     let before_migrations = sched.stats().migrations;
-    assert!(matches!(sched.pick_next(ap2, 150), PickDecision::Run { key, .. } if key == VcpuKey::new(2, 0)));
+    assert!(
+        matches!(sched.pick_next(ap2, 150), PickDecision::Run { key, .. } if key == VcpuKey::new(2, 0))
+    );
     assert_eq!(sched.worker_to_wake(), Some(11));
-    assert!(matches!(sched.pick_next(ap1, 155), PickDecision::Run { key, .. } if key == VcpuKey::new(1, 0)));
+    assert!(
+        matches!(sched.pick_next(ap1, 155), PickDecision::Run { key, .. } if key == VcpuKey::new(1, 0))
+    );
     assert_eq!(sched.stats().migrations, before_migrations);
 
     // If a vCPU whose warm AP is busy wakes while one idle AP holds an alarm and another has none,
     // prefer the idle AP without an alarm first.
-    sched.register_vm_with_states(3, &[InitialVcpuState::Halted]).unwrap();
-    sched.yield_vcpu(ap1, VcpuKey::new(1, 0), YieldOutcome::Halted { deadline_tsc: Some(20_000) });
-    sched.yield_vcpu(ap2, VcpuKey::new(2, 0), YieldOutcome::Halted { deadline_tsc: None });
-    assert_eq!(sched.pick_next(ap1, 200), PickDecision::Sleep { alarm: Some(20_000) });
-    assert_eq!(sched.pick_next(ap2, 200), PickDecision::Sleep { alarm: None });
+    sched
+        .register_vm_with_states(3, &[InitialVcpuState::Halted])
+        .unwrap();
+    sched.yield_vcpu(
+        ap1,
+        VcpuKey::new(1, 0),
+        YieldOutcome::Halted {
+            deadline_tsc: Some(20_000),
+        },
+    );
+    sched.yield_vcpu(
+        ap2,
+        VcpuKey::new(2, 0),
+        YieldOutcome::Halted { deadline_tsc: None },
+    );
+    assert_eq!(
+        sched.pick_next(ap1, 200),
+        PickDecision::Sleep {
+            alarm: Some(20_000)
+        }
+    );
+    assert_eq!(
+        sched.pick_next(ap2, 200),
+        PickDecision::Sleep { alarm: None }
+    );
     assert_eq!(sched.wake_vcpu(3, 0), Some(12));
 }
 
@@ -787,8 +939,14 @@ fn background_guest_waking_from_halt_never_preempts_foreground_guest() {
     let ap = sched.add_worker(1).unwrap();
     sched.register_vm(0, 1).unwrap();
     sched.set_vm_background(0, true);
-    assert!(matches!(sched.pick_next(ap, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0)));
-    sched.yield_vcpu(ap, VcpuKey::new(0, 0), YieldOutcome::Halted { deadline_tsc: None });
+    assert!(
+        matches!(sched.pick_next(ap, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0))
+    );
+    sched.yield_vcpu(
+        ap,
+        VcpuKey::new(0, 0),
+        YieldOutcome::Halted { deadline_tsc: None },
+    );
 
     sched.register_vm(1, 1).unwrap();
     assert_eq!(sched.wake_vcpu(0, 0), None);
@@ -809,24 +967,52 @@ fn the_way_to_a_core_counts_from_the_event_or_the_timer() {
         assert!(matches!(sched.pick_next(ap, now), PickDecision::Run { key: k, .. } if k == key));
     };
     runs(&mut sched, sleeper, 100);
-    sched.yield_vcpu(ap, sleeper, YieldOutcome::Halted { deadline_tsc: Some(1_000) });
+    sched.yield_vcpu(
+        ap,
+        sleeper,
+        YieldOutcome::Halted {
+            deadline_tsc: Some(1_000),
+        },
+    );
     runs(&mut sched, other, 200);
-    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits::default(), "the first run follows no event");
+    assert_eq!(
+        sched.core_waits(UEFI_SLOT),
+        CoreWaits::default(),
+        "the first run follows no event"
+    );
 
     // The only worker is busy until 1300. The timer was due at 1000.
     sched.yield_vcpu(ap, other, YieldOutcome::Halted { deadline_tsc: None });
     runs(&mut sched, sleeper, 1_300);
-    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits { count: 1, sum_tsc: 300, longest_tsc: 300 });
+    assert_eq!(
+        sched.core_waits(UEFI_SLOT),
+        CoreWaits {
+            count: 1,
+            sum_tsc: 300,
+            longest_tsc: 300
+        }
+    );
 
     // An event for a processor that runs is no wait. An event for a sleeping one is.
     sched.wake_vcpu_at(UEFI_SLOT, 0, 1_400);
     sched.yield_vcpu(ap, sleeper, YieldOutcome::Preempted);
     runs(&mut sched, sleeper, 1_500);
     sched.yield_vcpu(ap, sleeper, YieldOutcome::Halted { deadline_tsc: None });
-    assert_eq!(sched.wake_vcpu_at(UEFI_SLOT, 0, 2_000), None, "no worker sleeps");
+    assert_eq!(
+        sched.wake_vcpu_at(UEFI_SLOT, 0, 2_000),
+        None,
+        "no worker sleeps"
+    );
     sched.wake_vcpu_at(UEFI_SLOT, 0, 2_050);
     runs(&mut sched, sleeper, 2_100);
-    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits { count: 2, sum_tsc: 400, longest_tsc: 300 });
+    assert_eq!(
+        sched.core_waits(UEFI_SLOT),
+        CoreWaits {
+            count: 2,
+            sum_tsc: 400,
+            longest_tsc: 300
+        }
+    );
     assert_eq!(sched.core_waits(1), CoreWaits::default());
 
     // The next guest in the same place begins a new count.
@@ -853,14 +1039,21 @@ fn an_event_never_gets_lost_between_the_last_look_and_the_sleep() {
     let ap = sched.add_worker(10).unwrap();
     let guest = VcpuKey::new(UEFI_SLOT, 0);
     sched.register_vm(UEFI_SLOT, 1).unwrap();
-    let runs = |sched: &mut PoolScheduler, now| {
-        matches!(sched.pick_next(ap, now), PickDecision::Run { key, .. } if key == guest)
+    let runs = |sched: &mut PoolScheduler, now| matches!(sched.pick_next(ap, now), PickDecision::Run { key, .. } if key == guest);
+    let far = YieldOutcome::Halted {
+        deadline_tsc: Some(1_000_000),
     };
-    let far = YieldOutcome::Halted { deadline_tsc: Some(1_000_000) };
     assert!(runs(&mut sched, 100));
-    assert_eq!(sched.wake_sleeper(UEFI_SLOT, 0, 150), None, "a running processor needs no interrupt");
+    assert_eq!(
+        sched.wake_sleeper(UEFI_SLOT, 0, 150),
+        None,
+        "a running processor needs no interrupt"
+    );
     sched.yield_vcpu(ap, guest, far);
-    assert!(runs(&mut sched, 200), "the processor sleeps, and the event waits");
+    assert!(
+        runs(&mut sched, 200),
+        "the processor sleeps, and the event waits"
+    );
     sched.yield_vcpu(ap, guest, far);
     assert!(!runs(&mut sched, 300));
     assert_eq!(sched.wake_sleeper(UEFI_SLOT, 0, 400), Some(10));

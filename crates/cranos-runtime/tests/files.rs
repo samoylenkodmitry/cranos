@@ -205,8 +205,6 @@ fn valid_checksum_does_not_authorize_a_newer_format() {
     assert_eq!(d.writes, 2);
 }
 
-/// Stop before every transfer. A cancelled operation cannot update the caller
-/// after a replacement starts on the same disk.
 struct Slow(Disk);
 
 async fn suspend() {

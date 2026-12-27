@@ -314,7 +314,7 @@ impl LegacyBlkRequest {
         };
         let total = data.iter().try_fold(0usize, |total, part| {
             let fits = part.writable == is_read
-                && (part.len as u64) % 512 == 0
+                && (part.len as u64).is_multiple_of(512)
                 && exists(part.addr, part.len as usize);
             total.checked_add(part.len as usize).filter(|_| fits)
         });

@@ -48,7 +48,6 @@ fn a_new_start_does_not_know_the_sleep_of_the_last_one() {
     assert!(!bell.must_ring(true) && !bell.ring(true, || panic!("the new program is not ready")));
 }
 
-/// The program and CranOS run at the same time. No request may wait for a program that sleeps.
 #[test]
 fn no_request_is_lost_between_the_question_and_the_sleep() {
     const REQUESTS: u32 = 100_000;
@@ -62,11 +61,13 @@ fn no_request_is_lost_between_the_question_and_the_sleep() {
             while done.load(Ordering::SeqCst) < REQUESTS {
                 if has_work() {
                     done.fetch_add(1, Ordering::SeqCst);
-                } else if bell.sleep(has_work) {
-                    match bytes.recv_timeout(Duration::from_secs(10)) {
-                        Err(RecvTimeoutError::Timeout) => panic!("the program sleeps with a request"),
-                        _ => {}
-                    }
+                } else if bell.sleep(has_work)
+                    && matches!(
+                        bytes.recv_timeout(Duration::from_secs(10)),
+                        Err(RecvTimeoutError::Timeout)
+                    )
+                {
+                    panic!("the program sleeps with a request");
                 }
             }
         });
@@ -87,12 +88,18 @@ fn no_request_is_lost_between_the_question_and_the_sleep() {
 #[test]
 fn only_the_first_questions_after_a_reply_wait() {
     let next = NextRequest::new();
-    assert!(!next.waits(), "a program that has replied to nothing goes to rest");
+    assert!(
+        !next.waits(),
+        "a program that has replied to nothing goes to rest"
+    );
     for _ in 0..2 {
         next.replied();
         let waits = (0..1000).filter(|_| next.waits()).count();
         assert_eq!(waits, NextRequest::QUESTIONS as usize);
-        assert!(!next.waits(), "a program at rest never waits again without a reply");
+        assert!(
+            !next.waits(),
+            "a program at rest never waits again without a reply"
+        );
     }
 }
 

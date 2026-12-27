@@ -1,7 +1,3 @@
-//! Integration parity, fail-closed adversarial probes, steady-state `(0, 0, 0)` allocation
-//! canary, and paired `--release` ABAB benchmarks for
-//! `cranos_runtime::kernel_client_tasks_tray_hotpath`.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;

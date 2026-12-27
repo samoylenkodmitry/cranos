@@ -15,6 +15,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use core::ops::{Deref, DerefMut, Range};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -51,7 +52,7 @@ use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::service_log::ServiceSerialRing;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::venus_bridge::{
-    CancelHit, CardToken, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS,
+    CancelHit, CardToken, Container, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS,
     RendererDrain, VenusBridge,
 };
 use cranos_runtime::vr_bus::{
@@ -1106,11 +1107,51 @@ fn has_all_clients() -> bool {
         if svc.bridge.as_ref().is_some_and(|b| b.active_client_count() >= MAX_VENUS_CLIENTS))
 }
 
+/// The names of the containers that had a card since the power-on. The place of a name is its number in the
+/// graphics service, so the service never sees a name and no name can stand for another container. A container that
+/// is gone leaves an empty name, and a new one with this name gets another number.
+static CONTAINERS: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+/// The sets that arrived. The service can end before CranOS stores them.
+static READY_SHADERS: SpinMutex<Vec<(NonZeroU64, Vec<u8>)>> = SpinMutex::new(Vec::new());
+
+fn container_number(name: &str) -> Option<NonZeroU64> {
+    let mut names = CONTAINERS.lock();
+    let place = names.iter().position(|known| known == name).unwrap_or_else(|| {
+        names.push(String::from(name));
+        names.len() - 1
+    });
+    NonZeroU64::new(place as u64 + 1)
+}
+
+/// Forgets the numbers of all other containers.
+pub fn retain_containers(keeps: impl Fn(&str) -> bool) {
+    CONTAINERS.lock().iter_mut().filter(|name| !keeps(name)).for_each(String::clear);
+}
+
+/// The compiled shaders that a container left in the service.
+pub fn take_ready_shaders() -> Option<(String, Vec<u8>)> {
+    let (number, set) = READY_SHADERS.lock().pop()?;
+    let names = CONTAINERS.lock();
+    let name = usize::try_from(number.get() - 1).ok().and_then(|place| names.get(place));
+    // A container that is gone has an empty name.
+    Some((name.cloned().unwrap_or_default(), set))
+}
+
+/// A container runs or its compiled shaders are on their way. A service that ends sends them first.
+pub fn waits_for_shaders() -> bool {
+    let comes = matches!(&*lock_state_ro(), ServiceState::Active(svc)
+        if svc.service_vm_alive && svc.failed.is_none()
+            && svc.bridge.as_ref().is_some_and(VenusBridge::waits_for_shaders));
+    comes || !READY_SHADERS.lock().is_empty()
+}
+
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
 /// it is not already running. When `nvenc` is `true`, also registers the guest on `0xD000_5000`;
 /// when `vrbus` is `true`, also registers it on the `0xD000_6000` `"CVRB"` VR session bus.
+/// The service keeps compiled shaders for the next start of `container`. A temporary start has no name here.
 pub async fn acquire_venus_client(
     binding: Binding,
+    container: Option<&str>,
     scanout_w: u32,
     scanout_h: u32,
     nvenc: bool,
@@ -1191,6 +1232,10 @@ pub async fn acquire_venus_client(
         cranos_runtime::checkpoint().await;
     }
     crate::kept_cards::make_place(has_all_clients).await;
+    let (number, shaders) = match container {
+        Some(name) => (container_number(name), crate::compiled_shaders::of(name).await),
+        None => (None, None),
+    };
 
     // Register isolated client worker (OP_CLIENT_OPEN) and opt-in NVENC side channel.
     let grant = {
@@ -1201,8 +1246,18 @@ pub async fn acquire_venus_client(
                     .bridge
                     .as_mut()
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
-                let grant =
-                    bridge.register_client(shm, VENUS_CLIENT_QUOTA_BYTES, scanout_w, scanout_h)?;
+                if let (Some(name), Some(number), Some(set)) = (container, number, &shaders)
+                    && !bridge.knows_container(number)
+                {
+                    crate::kprintln!("[shaders] '{name}' gets back {} KiB of compiled shaders", set.len() >> 10);
+                }
+                let grant = bridge.register_container(
+                    shm,
+                    VENUS_CLIENT_QUOTA_BYTES,
+                    scanout_w,
+                    scanout_h,
+                    number.map(|number| Container { number, shaders: shaders.as_deref() }),
+                )?;
                 if nvenc && let Err(err) = svc.nvenc.register_client(grant) {
                     let _ = bridge.close_client(grant);
                     return Err(err);
@@ -2339,6 +2394,11 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
             }
             let is_hello = frame.header.opcode == Opcode::Hello;
             let is_drain = frame.header.opcode == Opcode::RendererDrain;
+            let is_shaders = frame.header.opcode == Opcode::ShadersTake;
+            if is_shaders {
+                // The service waits for the request for the next part.
+                wake_service_after_rx = true;
+            }
             if let Some(bridge) = svc.bridge.as_mut() {
                 let was_ready = bridge.is_service_ready();
                 let had_display_query = is_hello && bridge.has_pending_display_query();
@@ -2349,6 +2409,9 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
                     && first_err.is_none()
                 {
                     first_err = Some(err);
+                }
+                if is_shaders && let Some(set) = bridge.take_ready_shaders() {
+                    READY_SHADERS.lock().push(set);
                 }
                 if had_display_query
                     && !bridge.has_pending_display_query()

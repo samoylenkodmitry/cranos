@@ -1,6 +1,3 @@
-//! Parity, adversarial corruption, zero-allocation, and benchmark suite for
-//! `cranos_runtime::zim_core` and `cranos_runtime::document`.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::cmp::Ordering;

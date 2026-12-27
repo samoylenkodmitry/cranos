@@ -6,8 +6,8 @@ use cranos_runtime::power_policy::{
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, PowerProfile, WorkloadState,
     advance_thermal_tier, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
     evaluate_cpu_temp_sample, evaluate_workload, is_light_work, is_too_warm_for_extra_work,
-    is_within_hold, select_fan_curves, select_fan_duty_step, select_pstate,
-    should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
+    is_within_hold, select_fan_curves, select_fan_duty_step, select_pstate, should_poll_gpu_temp,
+    should_reconcile_pstate, speed_tier,
 };
 
 #[path = "../../cranos-kernel/src/forensics/thermal.rs"]
@@ -22,7 +22,10 @@ fn diagnostics_follows_the_limit_until_the_processor_cools() {
         "[WARN] CPU thermal: 91 C @ 2200 MHz, thermal tier 3/3, fan setting 31%"
     );
     let cooler = advance_thermal_tier(cooling, 88);
-    assert_eq!(thermal::cpu_line(88, cooler, 0, None, None), "[OK] CPU thermal: 88 C, thermal tier 2/3");
+    assert_eq!(
+        thermal::cpu_line(88, cooler, 0, None, None),
+        "[OK] CPU thermal: 88 C, thermal tier 2/3"
+    );
 }
 
 #[test]
@@ -32,7 +35,10 @@ fn diagnostics_keeps_the_temperature_warning_with_a_lower_limit() {
         thermal::cpu_line(95, tier, 3500, Some(142), Some(255)),
         "[WARN] CPU thermal: 95 C @ 3500 MHz, 142 W, thermal tier 2/3, fan setting 100%"
     );
-    assert_eq!(thermal::cpu_line(68, 0, 3500, None, None), "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3");
+    assert_eq!(
+        thermal::cpu_line(68, 0, 3500, None, None),
+        "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3"
+    );
 }
 
 #[test]
@@ -123,8 +129,14 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
         gpu_active: true,
         vr_active: false,
     };
-    assert_eq!(select_pstate(PowerProfile::Quiet, active_gpu, 0, 2), (1, false));
-    assert_eq!(select_pstate(PowerProfile::Quiet, active_gpu, 3, 2), (2, false));
+    assert_eq!(
+        select_pstate(PowerProfile::Quiet, active_gpu, 0, 2),
+        (1, false)
+    );
+    assert_eq!(
+        select_pstate(PowerProfile::Quiet, active_gpu, 3, 2),
+        (2, false)
+    );
     assert_eq!(
         select_fan_curves(PowerProfile::Quiet, active_gpu),
         (FanCurve::Quiet, FanCurve::Quiet)
@@ -136,7 +148,10 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
         gpu_active: false,
         vr_active: false,
     };
-    assert_eq!(select_pstate(PowerProfile::Turbo, active_gpu, 3, 2), (1, false));
+    assert_eq!(
+        select_pstate(PowerProfile::Turbo, active_gpu, 3, 2),
+        (1, false)
+    );
     assert_eq!(
         select_fan_curves(PowerProfile::Turbo, idle),
         (FanCurve::Turbo, FanCurve::Turbo)
@@ -167,7 +182,6 @@ fn thermal_tier_gates_cpb_boost_at_84c_and_steps_down_quietly_with_hysteresis() 
     assert_eq!(advance_thermal_tier(tier, 88), 2);
 }
 
-/// The quiet fans hold a resting computer at 93 C, and 88 C never comes.
 #[test]
 fn a_program_starts_at_the_base_speed_on_a_warm_computer() {
     let t0 = 10_000_000_000u64;
@@ -182,7 +196,11 @@ fn a_program_starts_at_the_base_speed_on_a_warm_computer() {
     assert!(light);
     assert_eq!(speed(work, 93, light), (0, false));
     assert_eq!(speed(rest, 93, light), (2, false), "no work, no speed");
-    assert_eq!(speed(work, 95, light), (2, false), "the fans would get loud");
+    assert_eq!(
+        speed(work, 95, light),
+        (2, false),
+        "the fans would get loud"
+    );
 
     // More cores work. A short peak changes nothing, long work gets the old limits.
     let light = is_light_work(light, Some(70));
@@ -193,15 +211,24 @@ fn a_program_starts_at_the_base_speed_on_a_warm_computer() {
     assert_eq!((light, speed(work, 93, light)), (false, (2, false)));
     assert!(is_light_work(light, Some(55)));
 
-    assert!(!is_light_work(true, None), "a computer without a power meter keeps the tiers");
-    assert_eq!(speed_tier(0, 70, true), 0, "a cool computer keeps the boost");
+    assert!(
+        !is_light_work(true, None),
+        "a computer without a power meter keeps the tiers"
+    );
+    assert_eq!(
+        speed_tier(0, 70, true),
+        0,
+        "a cool computer keeps the boost"
+    );
 }
 
-/// Extra work must find its time on a computer that rests at 93 C with quiet fans.
 #[test]
 fn extra_work_waits_only_for_loud_fans() {
     for temp in [0, 45, 80, 88, 93, 94] {
-        assert!(!is_too_warm_for_extra_work(false, temp), "{temp} C is a resting computer");
+        assert!(
+            !is_too_warm_for_extra_work(false, temp),
+            "{temp} C is a resting computer"
+        );
     }
     assert!(is_too_warm_for_extra_work(false, 95));
     // It goes on after a real pause, so the fans do not follow each program.
@@ -210,17 +237,25 @@ fn extra_work_waits_only_for_loud_fans() {
     assert!(!is_too_warm_for_extra_work(true, 93));
 }
 
-/// A start gets the base speed on a computer that rests at 93 C, and the fans stay quiet.
 #[test]
 fn a_start_has_the_base_speed_with_quiet_fans() {
     let click = 5_000_000_000;
     let start = evaluate_workload(click + 1_000_000, false, false, click, 0);
     for profile in [PowerProfile::Auto, PowerProfile::Quiet] {
-        assert_eq!(select_fan_curves(profile, start), (FanCurve::Quiet, FanCurve::Quiet));
+        assert_eq!(
+            select_fan_curves(profile, start),
+            (FanCurve::Quiet, FanCurve::Quiet)
+        );
     }
-    assert_eq!(select_pstate(PowerProfile::Auto, start, speed_tier(3, 93, true), 2), (0, false));
+    assert_eq!(
+        select_pstate(PowerProfile::Auto, start, speed_tier(3, 93, true), 2),
+        (0, false)
+    );
     let rest = evaluate_workload(click + 1_000_000, false, false, 0, 0);
-    assert_eq!(select_pstate(PowerProfile::Auto, rest, speed_tier(3, 93, true), 2), (2, false));
+    assert_eq!(
+        select_pstate(PowerProfile::Auto, rest, speed_tier(3, 93, true), 2),
+        (2, false)
+    );
 }
 
 #[test]
@@ -282,14 +317,18 @@ fn gpu_inference_waits_for_a_real_cool_sample() {
         (None, Some(74.0), false),
     ] {
         cooling = gpu_cooling(cooling, card_temperature(controller, sensor));
-        assert_eq!(cooling, expected, "controller {controller:?} sensor {sensor:?}");
+        assert_eq!(
+            cooling, expected,
+            "controller {controller:?} sensor {sensor:?}"
+        );
     }
 }
 
-/// Full work makes the card of a laptop 7 C warmer within a second. The metal around it gets `slow_c` warmer in some
-/// multiples of `slow_s`. The controller gives a new value each 5 s. Returns the share of work, the stops, the longest
-/// time without work in ms and the highest temperature.
-fn answer_on_a_warm_card(full_c: f32, (slow_c, slow_s): (f32, f32), paced: bool) -> (f32, u32, u64, f32) {
+fn answer_on_a_warm_card(
+    full_c: f32,
+    (slow_c, slow_s): (f32, f32),
+    paced: bool,
+) -> (f32, u32, u64, f32) {
     use cranos_runtime::power_policy::{ModelPace, gpu_cooling};
 
     const PIECE_MS: u64 = 12;
@@ -336,15 +375,27 @@ fn a_warm_card_gets_short_rests_and_no_stop() {
     for metal in METAL {
         for full_c in [80.0, 88.0] {
             let (work, stops, ..) = answer_on_a_warm_card(full_c, metal, true);
-            assert!(work > 0.97 && stops == 0, "{full_c} C, {metal:?}: works {work} of the time, {stops} stops");
+            assert!(
+                work > 0.97 && stops == 0,
+                "{full_c} C, {metal:?}: works {work} of the time, {stops} stops"
+            );
         }
         let (work, stops, gap, peak) = answer_on_a_warm_card(90.0, metal, true);
-        assert!(work > 0.75 && stops == 0 && gap < 100 && peak < 90.0, "{metal:?}: {work}, {stops}, {gap} ms, {peak} C");
+        assert!(
+            work > 0.75 && stops == 0 && gap < 100 && peak < 90.0,
+            "{metal:?}: {work}, {stops}, {gap} ms, {peak} C"
+        );
         // A warmer room. The first rise can stop the card once, and then the rests take over.
         let (work, stops, _, peak) = answer_on_a_warm_card(92.0, metal, true);
         let (without, many, gap, _) = answer_on_a_warm_card(92.0, metal, false);
-        assert!(work > 0.55 && stops <= 1 && peak < 91.0, "{metal:?}: works {work}, {stops} stops, {peak} C");
-        assert!(many > stops + 5 && gap > 4000, "{metal:?} without rests: works {without}, {many} stops, {gap} ms");
+        assert!(
+            work > 0.55 && stops <= 1 && peak < 91.0,
+            "{metal:?}: works {work}, {stops} stops, {peak} C"
+        );
+        assert!(
+            many > stops + 5 && gap > 4000,
+            "{metal:?} without rests: works {without}, {many} stops, {gap} ms"
+        );
     }
 }
 
@@ -381,7 +432,10 @@ fn a_rest_has_the_length_of_its_work_at_half_the_share() {
 
     const MS: u64 = 1_000_000;
     let mut pace = ModelPace::default();
-    assert!(pace.may_begin(5000 * MS, || None), "the first piece has no rest");
+    assert!(
+        pace.may_begin(5000 * MS, || None),
+        "the first piece has no rest"
+    );
     for step in 0..2 {
         pace.look((10_000 + 5000 * step) * MS, Some(90.0));
     }
@@ -422,8 +476,16 @@ fn initial_gpu_poll_fires_under_two_seconds_and_first_tick_forces_pstate_reconci
     // At 120 ms uptime, last_poll_ns == 0 must trigger the first EC GPU read immediately.
     assert!(should_poll_gpu_temp(120_000_000, 0, 2_000_000_000));
     // Subsequent polls respect the 2 s idle interval.
-    assert!(!should_poll_gpu_temp(500_000_000, 120_000_000, 2_000_000_000));
-    assert!(should_poll_gpu_temp(2_120_000_000, 120_000_000, 2_000_000_000));
+    assert!(!should_poll_gpu_temp(
+        500_000_000,
+        120_000_000,
+        2_000_000_000
+    ));
+    assert!(should_poll_gpu_temp(
+        2_120_000_000,
+        120_000_000,
+        2_000_000_000
+    ));
 
     // Forced first-tick reconciliation pushes P-state/CPB even if target matches boot P0+boost.
     assert!(should_reconcile_pstate(0, true, 0, true, true));
@@ -469,7 +531,12 @@ fn partial_fan_write_after_channel_one_still_restores_automatic_control() {
     let manual_mask = AtomicU8::new(0);
     // Channel 1 writes 1..=3 succeed, then write 4 (FDAT for channel 2) fails.
     let mut write_io = FakeClevoEc::new(Some(4));
-    assert!(!clevo_write_fan_duties_with(&manual_mask, 48, 42, &mut write_io));
+    assert!(!clevo_write_fan_duties_with(
+        &manual_mask,
+        48,
+        42,
+        &mut write_io
+    ));
     assert_eq!(manual_mask.load(Ordering::Acquire), 0b0001);
     assert_eq!(
         write_io.writes,
@@ -500,7 +567,12 @@ fn partial_fan_write_after_channel_one_still_restores_automatic_control() {
 
     // Ambiguous failure on FCMD itself (write 3 of channel 1) also arms restoration.
     let mut fcmd_fail_io = FakeClevoEc::new(Some(3));
-    assert!(!clevo_write_fan_duties_with(&manual_mask, 55, 50, &mut fcmd_fail_io));
+    assert!(!clevo_write_fan_duties_with(
+        &manual_mask,
+        55,
+        50,
+        &mut fcmd_fail_io
+    ));
     assert_eq!(manual_mask.load(Ordering::Acquire), 0b0001);
     let mut recover_io = FakeClevoEc::new(None);
     assert!(clevo_restore_auto_fans_with(&manual_mask, &mut recover_io));
@@ -512,18 +584,29 @@ fn partial_fan_write_after_channel_one_still_restores_automatic_control() {
 fn incomplete_auto_fan_restore_retries_until_all_channels_succeed() {
     let manual_mask = AtomicU8::new(0);
     let mut write_io = FakeClevoEc::new(None);
-    assert!(clevo_write_fan_duties_with(&manual_mask, 60, 52, &mut write_io));
+    assert!(clevo_write_fan_duties_with(
+        &manual_mask,
+        60,
+        52,
+        &mut write_io
+    ));
     assert_eq!(manual_mask.load(Ordering::Acquire), CLEVO_ALL_CHANNELS_MASK);
     assert_eq!(write_io.writes.len(), 12);
 
     // First restore attempt fails on write 5 (FBUF for channel 2); channels 1, 3, and 4 succeed.
     let mut first_restore = FakeClevoEc::new(Some(5));
-    assert!(!clevo_restore_auto_fans_with(&manual_mask, &mut first_restore));
+    assert!(!clevo_restore_auto_fans_with(
+        &manual_mask,
+        &mut first_restore
+    ));
     assert_eq!(manual_mask.load(Ordering::Acquire), 0b0010);
 
     // Second restore attempt retries channel 2 and clears the last pending restoration bit.
     let mut retry_restore = FakeClevoEc::new(None);
-    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut retry_restore));
+    assert!(clevo_restore_auto_fans_with(
+        &manual_mask,
+        &mut retry_restore
+    ));
     assert_eq!(manual_mask.load(Ordering::Acquire), 0);
     assert_eq!(
         retry_restore.writes,
@@ -536,7 +619,10 @@ fn incomplete_auto_fan_restore_retries_until_all_channels_succeed() {
 
     // Third call makes zero EC writes now that every channel is back in automatic control.
     let mut done_restore = FakeClevoEc::new(None);
-    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut done_restore));
+    assert!(clevo_restore_auto_fans_with(
+        &manual_mask,
+        &mut done_restore
+    ));
     assert!(done_restore.writes.is_empty());
 }
 

@@ -1,9 +1,12 @@
 use cranos_runtime::text_edit::{EditKey::*, *};
 
-const LINE: Rules = Rules { lines: 1, max: 512, secret: false };
+const LINE: Rules = Rules {
+    lines: 1,
+    max: 512,
+    secret: false,
+};
 const PAGE: Rules = Rules { lines: 5, ..LINE };
 
-/// The text with `|` at the cursor and `[` `]` around the selection.
 fn show(text: &str, edit: TextEdit) -> String {
     let selected = edit.selection();
     let mut out = String::new();
@@ -31,7 +34,11 @@ struct Field {
 
 impl Field {
     fn new(text: &str, rules: Rules) -> Self {
-        Self { text: text.into(), edit: TextEdit::at_end(text), rules }
+        Self {
+            text: text.into(),
+            edit: TextEdit::at_end(text),
+            rules,
+        }
     }
 
     fn press(&mut self, key: EditKey, shift: bool, ctrl: bool) -> Reply {
@@ -103,13 +110,22 @@ fn the_clipboard_gets_and_gives_the_selected_text() {
     assert_eq!(field.text, "one ");
     assert_eq!(field.ctrl('v'), Reply::Paste);
     field.ctrl('a');
-    assert_eq!(field.edit.paste(&mut field.text, "a\tb\r\nc\u{7}\n", LINE), Reply::Changed);
+    assert_eq!(
+        field.edit.paste(&mut field.text, "a\tb\r\nc\u{7}\n", LINE),
+        Reply::Changed
+    );
     assert_eq!(show(&field.text, field.edit), "a b c|");
     assert_eq!(field.edit.paste(&mut field.text, "\n", LINE), Reply::Used);
     // Other shortcuts belong to the window.
     assert_eq!(field.ctrl('l'), Reply::Ignored);
     // Nobody can copy a password, and the shortcut does nothing else.
-    let mut password = Field::new("secret", Rules { secret: true, ..LINE });
+    let mut password = Field::new(
+        "secret",
+        Rules {
+            secret: true,
+            ..LINE
+        },
+    );
     password.ctrl('a');
     assert_eq!(password.ctrl('c'), Reply::Used);
     assert_eq!(password.ctrl('x'), Reply::Used);
@@ -119,16 +135,25 @@ fn the_clipboard_gets_and_gives_the_selected_text() {
 #[test]
 fn a_full_field_takes_the_part_that_has_room() {
     let mut field = Field::new("abcd", Rules { max: 6, ..LINE });
-    assert_eq!(field.edit.paste(&mut field.text, "яя", field.rules), Reply::Full);
+    assert_eq!(
+        field.edit.paste(&mut field.text, "яя", field.rules),
+        Reply::Full
+    );
     assert_eq!(field.text, "abcdя");
     assert_eq!(field.press(Char('x'), false, false), Reply::Full);
     // The selected text makes room.
     field.shift(&[Home]);
-    assert_eq!(field.edit.paste(&mut field.text, "1234567", field.rules), Reply::Full);
+    assert_eq!(
+        field.edit.paste(&mut field.text, "1234567", field.rules),
+        Reply::Full
+    );
     assert_eq!(show(&field.text, field.edit), "123456|");
     // An editor has a largest number of lines too.
     let mut page = Field::new("1\n2", Rules { lines: 3, ..PAGE });
-    assert_eq!(page.edit.paste(&mut page.text, "\n3\n4", page.rules), Reply::Full);
+    assert_eq!(
+        page.edit.paste(&mut page.text, "\n3\n4", page.rules),
+        Reply::Full
+    );
     assert_eq!(show(&page.text, page.edit), "1\n2\n3|");
     assert_eq!(page.press(Enter, false, false), Reply::Full);
     page.shift(&[Up]);
@@ -147,7 +172,10 @@ fn an_editor_has_lines() {
     assert_eq!(page.keys(&[Enter, End, Down]), "first\nab\nthird|");
     assert_eq!(page.shift(&[Up, Home]), "first\n[|ab\nthird]");
     assert_eq!(page.ctrl('x'), Reply::Cut("ab\nthird".into()));
-    assert_eq!(page.edit.paste(&mut page.text, "x\r\ny", PAGE), Reply::Changed);
+    assert_eq!(
+        page.edit.paste(&mut page.text, "x\r\ny", PAGE),
+        Reply::Changed
+    );
     assert_eq!(show(&page.text, page.edit), "first\nx\ny|");
     page.press(Home, false, true);
     assert_eq!(show(&page.text, page.edit), "|first\nx\ny");
@@ -165,7 +193,10 @@ fn a_text_that_changed_elsewhere_keeps_the_cursor_inside() {
     // A longer text from a list, too.
     field = Field::new("a", LINE);
     field.text = "a longer one".into();
-    assert_eq!(show(&field.text, field.edit.within(&field.text)), "a longer one|");
+    assert_eq!(
+        show(&field.text, field.edit.within(&field.text)),
+        "a longer one|"
+    );
     assert_eq!(field.keys(&[Char('!')]), "a longer one!|");
     assert_eq!(TextEdit::at("яя", 3).cursor(), 2);
     field.text.clear();
@@ -174,14 +205,19 @@ fn a_text_that_changed_elsewhere_keeps_the_cursor_inside() {
 
 #[test]
 fn a_password_shows_dots_with_the_same_cursor() {
-    let mut field = Field::new("päss", Rules { secret: true, ..LINE });
+    let mut field = Field::new(
+        "päss",
+        Rules {
+            secret: true,
+            ..LINE
+        },
+    );
     field.keys(&[Left]);
     field.shift(&[Left, Left]);
     let (dots, edit) = field.edit.hidden(&field.text);
     assert_eq!(show(&dots, edit), "\u{2022}[|\u{2022}\u{2022}]\u{2022}");
 }
 
-/// A field with Ctrl+Z.
 struct Undo {
     field: Field,
     history: History,
@@ -189,7 +225,10 @@ struct Undo {
 
 impl Undo {
     fn new(text: &str, rules: Rules) -> Self {
-        Self { field: Field::new(text, rules), history: History::default() }
+        Self {
+            field: Field::new(text, rules),
+            history: History::default(),
+        }
     }
 
     fn press(&mut self, key: EditKey, shift: bool, ctrl: bool) -> Reply {
@@ -285,7 +324,10 @@ fn undo_knows_cut_paste_and_new_lines() {
     assert_eq!(page.undo(), "a|");
     assert_eq!(page.redo(), "aaa\naa|");
     page.press(Char('a'), false, true);
-    assert_eq!(page.press(Char('x'), false, true), Reply::Cut("aaa\naa".into()));
+    assert_eq!(
+        page.press(Char('x'), false, true),
+        Reply::Cut("aaa\naa".into())
+    );
     assert_eq!(page.undo(), "[aaa\naa|]");
     // The same letter on both sides of the cursor.
     let mut same = Undo::new("ll", LINE);
@@ -297,9 +339,15 @@ fn undo_knows_cut_paste_and_new_lines() {
 fn a_field_with_undo_keeps_the_column_over_a_short_line() {
     let mut page = Undo::new("long line\nab\nlong line", PAGE);
     page.press(Home, false, true);
-    assert_eq!(page.keys(&[Right, Right, Right, Right, Down]), "long line\nab|\nlong line");
+    assert_eq!(
+        page.keys(&[Right, Right, Right, Right, Down]),
+        "long line\nab|\nlong line"
+    );
     assert_eq!(page.keys(&[Down]), "long line\nab\nlong| line");
-    assert_eq!(page.keys(&[Char('x'), Char('y')]), "long line\nab\nlongxy| line");
+    assert_eq!(
+        page.keys(&[Char('x'), Char('y')]),
+        "long line\nab\nlongxy| line"
+    );
     assert_eq!(page.undo(), "long line\nab\nlong| line");
 }
 
@@ -311,7 +359,13 @@ fn undo_forgets_a_text_that_somebody_else_wrote() {
     assert_eq!(field.press(Char('z'), false, true), Reply::Used);
     assert_eq!(field.show(), "other file|");
     // A password has no history.
-    let mut secret = Undo::new("", Rules { secret: true, ..LINE });
+    let mut secret = Undo::new(
+        "",
+        Rules {
+            secret: true,
+            ..LINE
+        },
+    );
     secret.text("word");
     assert_eq!(secret.press(Char('z'), false, true), Reply::Used);
     assert_eq!(secret.show(), "word|");
@@ -334,9 +388,15 @@ fn undo_keeps_a_limited_number_of_steps() {
 #[test]
 fn the_mouse_selects_in_both_directions_and_between_dots() {
     let text = "aжz";
-    assert_eq!(show(text, TextEdit::selecting(text, 3..1)), "a[|ж]z");
+    assert_eq!(
+        show(
+            text,
+            TextEdit::selecting(text, std::ops::Range { start: 3, end: 1 })
+        ),
+        "a[|ж]z"
+    );
     let (dots, _) = TextEdit::at_end(text).hidden(text);
-    let hidden = TextEdit::selecting(&dots, 6..3);
+    let hidden = TextEdit::selecting(&dots, std::ops::Range { start: 6, end: 3 });
     assert_eq!(show(text, hidden.revealed(text)), "a[|ж]z");
     assert_eq!(show(text, TextEdit::at_end(&dots).revealed(text)), "aжz|");
     assert_eq!((hidden.mark(), hidden.cursor()), (6, 3));

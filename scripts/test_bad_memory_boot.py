@@ -97,20 +97,21 @@ def list_file(modules, pages):
 def change_list(image, old, new):
     """Give the list in an image of CranOS another content. Both fit into one cluster of the disk."""
     assert len(new) <= 4096, len(new)
-    disk = bytearray(image.read_bytes())
-    entry = disk.find(b"CRANMEM DAT")
-    content = disk.find(old)
-    assert entry % 32 == 0 and content % 512 == 0, (entry, content)
-    places = 0
-    while entry >= 0:
-        disk[entry + 28:entry + 32] = struct.pack("<I", len(new))
-        entry = disk.find(b"CRANMEM DAT", entry + 32)
-    while content >= 0:
-        disk[content:content + len(new)] = new
-        places += 1
-        content = disk.find(old, content + 4096)
+    with image.open("r+b") as file, mmap.mmap(file.fileno(), 0) as disk:
+        entry = disk.find(b"CRANMEM DAT")
+        content = disk.find(old)
+        assert entry % 32 == 0 and content % 512 == 0, (entry, content)
+        places = 0
+        size_bytes = struct.pack("<I", len(new))
+        while entry >= 0:
+            disk[entry + 28:entry + 32] = size_bytes
+            entry = disk.find(b"CRANMEM DAT", entry + 32)
+        while content >= 0:
+            disk[content:content + len(new)] = new
+            places += 1
+            content = disk.find(old, content + 4096)
+        disk.flush()
     print("list changed in", places, "places", flush=True)
-    image.write_bytes(disk)
 
 
 def main():

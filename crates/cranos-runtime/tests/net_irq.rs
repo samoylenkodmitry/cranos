@@ -378,9 +378,7 @@ fn ax200_lifecycle_gating_race_double_check_rfkill_reset_and_s3_recovery() {
         assert!(nic.masked.get());
     }
     assert!(
-        !nic.take_log()
-            .iter()
-            .any(|ev| *ev == OpEvent::UnmaskAndFlush),
+        !nic.take_log().contains(&OpEvent::UnmaskAndFlush),
         "active burst must never unmask AX200 CSR_INT_MASK"
     );
     nic.rx_ready.set(false);

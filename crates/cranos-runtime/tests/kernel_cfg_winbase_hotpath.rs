@@ -128,8 +128,6 @@ fn push_ref_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Reference baseline mirroring the original `serde_json::json!({...}).to_string()` map +
-/// `too_few_cores` + cloned `preparation` allocations.
 fn baseline_processors_json_alloc(view: &UefiProcessorsStatusView<'_>) -> String {
     let too_few = too_few_cores(view.setting, view.guest_aps);
     let next = if too_few.is_some() { 1 } else { view.setting };

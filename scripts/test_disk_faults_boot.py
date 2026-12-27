@@ -17,6 +17,7 @@ saved file must be readable and a new save must work. The test needs KVM. A faul
 look different. This test does not replace a run on hardware.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import json
@@ -164,11 +165,12 @@ class Watch(threading.Thread):
 
 
 class Test:
-    def __init__(self, port, machine, tmp):
+    def __init__(self, port, machine, tmp, emit=None):
         self.client = CranosClient("127.0.0.1", port)
         self.machine = machine
         machine.find_slot()
         self.log = tmp / "serial.log"
+        self.emit = emit or (lambda msg: print(msg, flush=True))
         self.missing = []
         self.items = [item for item in self.app("list") if item["kind"] == "Process"]
         assert len(self.items) == len(APPS)
@@ -203,7 +205,7 @@ class Test:
             assert time.monotonic() - shown < 5, color
             time.sleep(0.02)
         self.app("stop", run)
-        print(f"  {APPS[index]}: {NAMES[color]} after {waited:.1f} s", flush=True)
+        self.emit(f"  {APPS[index]}: {NAMES[color]} after {waited:.1f} s")
         assert color in expected, NAMES[color]
         return waited
 
@@ -215,7 +217,7 @@ class Test:
                 self.missing.append(line)
                 return
             time.sleep(0.05)
-        print("  driver:", line, flush=True)
+        self.emit(f"  driver: {line}")
 
     def hold_next(self, kind):
         self.machine.hold(kind)
@@ -319,7 +321,8 @@ def swap(test, data, other):
     test.wait_for("ready after a reset", 30)
 
 
-def run(case, args, tmp):
+def run(case, args, tmp, emit=None):
+    emit = emit or (lambda msg: print(msg, flush=True))
     data, other, endpoint = tmp / "data.img", tmp / "other.img", tmp / "monitor"
     volume = create(data)
     create(other)
@@ -340,7 +343,7 @@ def run(case, args, tmp):
             sock.settimeout(60)
             sock.connect(str(endpoint))
             with sock.makefile("rb") as stream:
-                test = Test(port, Machine(sock, stream), tmp)
+                test = Test(port, Machine(sock, stream), tmp, emit=emit)
                 test.open(0, NEW)
                 watch = Watch(port)
                 if case in ("read", "write"):
@@ -363,7 +366,7 @@ def run(case, args, tmp):
                 test.open(0, RESTORED)
                 assert not test.missing, f"the driver does not report: {test.missing}"
                 watch.active = False
-                print(f"  the desktop answered within {watch.longest:.2f} s", flush=True)
+                emit(f"  the desktop answered within {watch.longest:.2f} s")
                 assert watch.error is None and watch.longest < 1, (watch.error, watch.longest)
 
     devices = ("-qmp", f"unix:{endpoint},server=on,wait=off",
@@ -375,21 +378,49 @@ def run(case, args, tmp):
     try:
         probe(tmp, tmp / "esp.img", extra_devices=devices, exercise=exercise)
     finally:
-        shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
+        if disk is not None:
+            disk.close()
+        if (tmp / "serial.log").exists():
+            shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
     assert data.read_bytes().count(TEXT) == (3 if case in ("write", "remove") else 2)
 
 
-CASES = ("read", "write", "slow", "flush", "pause", "fatal", "remove", "other")
+CASES = ("flush", "write", "read", "other", "slow", "pause", "remove", "fatal")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--case", choices=CASES, action="append", help="run only this case")
+    parser.add_argument("--jobs", type=int, default=3, help="number of fault cases to run concurrently")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
-    for case in args.case or CASES:
-        print("case", case, flush=True)
-        with tempfile.TemporaryDirectory(prefix="cranos-disk-") as directory:
-            run(case, args, Path(directory))
-        print("PASS", case, flush=True)
+    selected = args.case or CASES
+    jobs = max(1, min(args.jobs, len(selected)))
+    if jobs == 1:
+        for case in selected:
+            print("case", case, flush=True)
+            with tempfile.TemporaryDirectory(prefix="cranos-disk-") as directory:
+                run(case, args, Path(directory))
+            print("PASS", case, flush=True)
+    else:
+        print_lock = threading.Lock()
+
+        def run_case(case):
+            lines = [f"case {case}"]
+            try:
+                with tempfile.TemporaryDirectory(prefix="cranos-disk-") as directory:
+                    run(case, args, Path(directory), emit=lines.append)
+                lines.append(f"PASS {case}")
+            except BaseException:
+                with print_lock:
+                    for line in lines:
+                        print(line, flush=True)
+                raise
+            with print_lock:
+                for line in lines:
+                    print(line, flush=True)
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for fut in [pool.submit(run_case, case) for case in selected]:
+                fut.result()

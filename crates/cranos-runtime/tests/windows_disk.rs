@@ -1,9 +1,7 @@
-//! CranOS writes to no disk that Windows left open.
 use cranos_runtime::file_ops::rules::{Hiberfile, WINDOWS_SLEEPS};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, StorageLeaseTable};
 use cranos_runtime::windows_disk::{CUT_OFF, LOG_BYTES, NOT_CLOSED, UNREADABLE, WindowsDisk};
 
-/// A restart page with this number. `nobody`: the log has no user. `clean`: Windows closed it.
 fn page(number: u64, nobody: bool, clean: bool) -> Vec<u8> {
     let mut page = vec![0; 4096];
     page[..4].copy_from_slice(b"RSTR");
@@ -41,11 +39,24 @@ fn the_newest_page_of_the_log_counts() {
     }
     let mut far = page(1, true, true);
     far[24..26].copy_from_slice(&500u16.to_le_bytes());
-    assert_eq!(state(0, [far.clone(), far]), Unknown, "an area over the end of the sector");
+    assert_eq!(
+        state(0, [far.clone(), far]),
+        Unknown,
+        "an area over the end of the sector"
+    );
     let log = [page(5, true, true), page(4, true, true)].concat();
-    assert_eq!(WindowsDisk::new(None, Some(&log), &Hiberfile::Missing), Unknown);
-    assert_eq!(WindowsDisk::new(Some(0), None, &Hiberfile::Missing), Unknown);
-    assert_eq!(WindowsDisk::new(Some(0), Some(&log[..LOG_BYTES - 1]), &Hiberfile::Missing), Unknown);
+    assert_eq!(
+        WindowsDisk::new(None, Some(&log), &Hiberfile::Missing),
+        Unknown
+    );
+    assert_eq!(
+        WindowsDisk::new(Some(0), None, &Hiberfile::Missing),
+        Unknown
+    );
+    assert_eq!(
+        WindowsDisk::new(Some(0), Some(&log[..LOG_BYTES - 1]), &Hiberfile::Missing),
+        Unknown
+    );
 }
 
 #[test]
@@ -56,14 +67,23 @@ fn a_hibernation_file_comes_first() {
     assert_eq!(with(file(b"hibr")), WindowsDisk::Asleep);
     assert_eq!(with(file(b"wake")), WindowsDisk::Closed);
     assert_eq!(with(Hiberfile::Unknown), WindowsDisk::Unknown);
-    assert_eq!(WindowsDisk::new(Some(1), None, &file(b"HIBR")), WindowsDisk::Asleep);
+    assert_eq!(
+        WindowsDisk::new(Some(1), None, &file(b"HIBR")),
+        WindowsDisk::Asleep
+    );
 }
 
 #[test]
 fn the_service_opens_the_disks_of_windows_for_reading() {
     let mut table = StorageLeaseTable::new();
-    for (number, (name, fs_kind)) in
-        [("vol0", FsKind::Ext4), ("ntfs0", FsKind::Ntfs), ("ntfs1", FsKind::Ntfs), ("exfat0", FsKind::Exfat)].into_iter().enumerate()
+    for (number, (name, fs_kind)) in [
+        ("vol0", FsKind::Ext4),
+        ("ntfs0", FsKind::Ntfs),
+        ("ntfs1", FsKind::Ntfs),
+        ("exfat0", FsKind::Exfat),
+    ]
+    .into_iter()
+    .enumerate()
     {
         assert!(table.register_partition(PartitionDesc {
             vol_name: name.into(),
@@ -80,15 +100,35 @@ fn the_service_opens_the_disks_of_windows_for_reading() {
     }
     use WindowsDisk::{Asleep, Closed, CutOff, NotClosed, Unknown};
     for (states, writable, why) in [
-        ([Closed, Closed], &["vol0", "ntfs0", "ntfs1", "exfat0"][..], None),
+        (
+            [Closed, Closed],
+            &["vol0", "ntfs0", "ntfs1", "exfat0"][..],
+            None,
+        ),
         ([Closed, Asleep], &["vol0"], Some(WINDOWS_SLEEPS)),
-        ([NotClosed, Closed], &["vol0", "ntfs1", "exfat0"], Some(NOT_CLOSED)),
-        ([Unknown, Closed], &["vol0", "ntfs1", "exfat0"], Some(UNREADABLE)),
-        ([CutOff, Closed], &["vol0", "ntfs1", "exfat0"], Some(CUT_OFF)),
+        (
+            [NotClosed, Closed],
+            &["vol0", "ntfs1", "exfat0"],
+            Some(NOT_CLOSED),
+        ),
+        (
+            [Unknown, Closed],
+            &["vol0", "ntfs1", "exfat0"],
+            Some(UNREADABLE),
+        ),
+        (
+            [CutOff, Closed],
+            &["vol0", "ntfs1", "exfat0"],
+            Some(CUT_OFF),
+        ),
     ] {
         table.windows = vec![("ntfs0".into(), states[0]), ("ntfs1".into(), states[1])];
         let (generation, slots) = table.claim_partitions_for_service(|_| true);
-        let open: Vec<_> = slots.iter().filter(|slot| slot.rw).map(|slot| slot.desc.vol_name.as_str()).collect();
+        let open: Vec<_> = slots
+            .iter()
+            .filter(|slot| slot.rw)
+            .map(|slot| slot.desc.vol_name.as_str())
+            .collect();
         assert_eq!(open, writable, "{states:?}");
         assert_eq!(table.closed_by_windows("ntfs0"), why, "{states:?}");
         assert_eq!(table.closed_by_windows("vol0"), None);

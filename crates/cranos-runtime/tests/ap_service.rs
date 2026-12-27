@@ -135,7 +135,9 @@ fn a_look_at_the_devices_takes_the_hint_back() {
 #[test]
 fn a_hint_waits_while_the_cpu_gets_another_interrupt() {
     let hint = AtomicBool::new(true);
-    assert!(!look_at_devices(&hint, false, || panic!("nobody can take an interrupt now")));
+    assert!(!look_at_devices(&hint, false, || panic!(
+        "nobody can take an interrupt now"
+    )));
     assert!(hint.load(Ordering::Relaxed));
     assert!(look_at_devices(&hint, true, || false));
 }
@@ -283,9 +285,9 @@ fn dynamic_slot_reservation_transitions_and_delayed_ap_epoch_skew_never_double_e
     // Non-work epoch bump (e.g. `start_dedicated_aps` / `suspend_aps`): epoch increments with
     // active_workers = 0 and no new slot assignments -> zero pooled APs execute.
     epoch += 1;
-    for s in 1..PHYS {
+    for slot in &assignments[1..PHYS] {
         assert_eq!(
-            resolve_slot_assignment(epoch, assignments[s].load(Ordering::Acquire), 0),
+            resolve_slot_assignment(epoch, slot.load(Ordering::Acquire), 0),
             None
         );
     }

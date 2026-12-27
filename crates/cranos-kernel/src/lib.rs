@@ -35,6 +35,7 @@ mod chunk_reader;
 mod chunk_writer;
 mod clipboard;
 mod color_management_policy;
+mod compiled_shaders;
 mod compiler_differential;
 mod compose_rt;
 mod config_backup_policy;
@@ -3134,6 +3135,10 @@ fn kernel_main(
             if program_icons::step() {
                 shared.borrow_mut().notify();
             }
+        }
+        if deferred.is_none() {
+            // Without the volumes the store seems to have no file until the power-off.
+            compiled_shaders::step();
         }
         // The copies of closed programs go to the disk in short steps.
         let saving = vm_snapshot_host::step();

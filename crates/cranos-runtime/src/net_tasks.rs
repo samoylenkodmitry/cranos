@@ -64,11 +64,17 @@ impl<A: Future, B: Future> Future for Join2<A, B> {
     }
 }
 
+type BoxedTask<T> = Pin<Box<dyn Future<Output = T>>>;
+
+/// Error returned when a [`BoundedTaskQueue`] has reached its fixed capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskQueueFull;
+
 /// Single-slot cooperative task runner where starting a new task immediately cancels and drops
 /// any previous in-flight future (running its `Drop` cleanup).
 pub struct NetTaskSlot<T> {
     next_gen: u64,
-    active: Option<(u64, Pin<Box<dyn Future<Output = T>>>)>,
+    active: Option<(u64, BoxedTask<T>)>,
 }
 
 impl<T> Default for NetTaskSlot<T> {
@@ -124,7 +130,7 @@ impl<T> NetTaskSlot<T> {
 /// Bounded queue of concurrent keyed tasks with explicit liveness pruning (e.g. disconnected
 /// HTTP API connections).
 pub struct BoundedTaskQueue<K, T, const CAP: usize> {
-    tasks: Vec<(K, Pin<Box<dyn Future<Output = T>>>)>,
+    tasks: Vec<(K, BoxedTask<T>)>,
 }
 
 impl<K, T, const CAP: usize> Default for BoundedTaskQueue<K, T, CAP> {
@@ -149,13 +155,13 @@ impl<K, T, const CAP: usize> BoundedTaskQueue<K, T, CAP> {
         self.tasks.is_empty()
     }
 
-    /// Enqueues a task if capacity allows; returns `Err(())` when full.
-    pub fn spawn<F>(&mut self, key: K, fut: F) -> Result<(), ()>
+    /// Enqueues a task if capacity allows; returns `Err(TaskQueueFull)` when full.
+    pub fn spawn<F>(&mut self, key: K, fut: F) -> Result<(), TaskQueueFull>
     where
         F: Future<Output = T> + 'static,
     {
         if self.tasks.len() >= CAP {
-            return Err(());
+            return Err(TaskQueueFull);
         }
         if self.tasks.capacity() == 0 {
             self.tasks.reserve(CAP.min(16));

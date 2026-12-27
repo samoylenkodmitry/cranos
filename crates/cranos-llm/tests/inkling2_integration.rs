@@ -113,8 +113,8 @@ fn quant_iq4nl_mxfp4_iq4xs_f32_simd_matches_scalar() {
     let mut xqs = Vec::new();
     for t in 0..batch {
         let mut x = vec![0.0f32; cols];
-        for i in 0..cols {
-            x[i] = (((i * 37 + t * 19 + 7) % 97) as f32 - 48.0) * 0.03;
+        for (i, item) in x.iter_mut().enumerate().take(cols) {
+            *item = (((i * 37 + t * 19 + 7) % 97) as f32 - 48.0) * 0.03;
         }
         let mut q = QuantInput::with_max_dim(cols);
         q.prepare_q8_0(&x);
@@ -187,8 +187,28 @@ fn quant_iq4nl_mxfp4_iq4xs_f32_simd_matches_scalar() {
         // Single-token matvec parity (SIMD vs scalar)
         let mut out_simd = vec![0.0f32; rows];
         let mut out_scalar = vec![0.0f32; rows];
-        matvec_row_range(ty, &weights, cols, 0, rows, &xs[0], &xqs[0], &mut out_simd, caps_simd);
-        matvec_row_range(ty, &weights, cols, 0, rows, &xs[0], &xqs[0], &mut out_scalar, caps_scalar);
+        matvec_row_range(
+            ty,
+            &weights,
+            cols,
+            0,
+            rows,
+            &xs[0],
+            &xqs[0],
+            &mut out_simd,
+            caps_simd,
+        );
+        matvec_row_range(
+            ty,
+            &weights,
+            cols,
+            0,
+            rows,
+            &xs[0],
+            &xqs[0],
+            &mut out_scalar,
+            caps_scalar,
+        );
         for r in 0..rows {
             let diff = (out_simd[r] - out_scalar[r]).abs();
             assert!(
@@ -260,10 +280,12 @@ fn routecrack2_arbiter_sanitizes_nan_and_proposes_repeated_ngrams() {
         ..Rc2StepFeatures::default()
     };
     let p = predict_accept_prob(&bad, &RC2_DRAFTLESS_ARBITER);
-    assert!(p.is_finite() && p >= 0.0 && p <= 1.0);
+    assert!(p.is_finite() && (0.0..=1.0).contains(&p));
 
     let mut rc = RouteCrackEngine::new(false);
-    let seq = [10u32, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40];
+    let seq = [
+        10u32, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40,
+    ];
     rc.observe_tokens(&seq);
     rc.record_step(&[], 0, &[50]);
     rc.record_step(&[], 0, &[60]);
@@ -281,8 +303,9 @@ fn routecrack2_arbiter_sanitizes_nan_and_proposes_repeated_ngrams() {
 
 #[test]
 fn inkling2_mini_inference_parity_and_bench() {
-    let path = std::env::var("CRANOS_INKLING2_GGUF")
-        .unwrap_or_else(|_| String::from("/media/data/cranos/Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf"));
+    let path = std::env::var("CRANOS_INKLING2_GGUF").unwrap_or_else(|_| {
+        String::from("/media/data/cranos/Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf")
+    });
     if !std::path::Path::new(&path).exists() {
         eprintln!("Skipping {}: file not present", path);
         return;
@@ -296,10 +319,7 @@ fn inkling2_mini_inference_parity_and_bench() {
     let model = Model::load(&bytes, 2048).expect("load inkling2 model");
     let load_ms = t_load.elapsed().as_millis();
 
-    println!(
-        "\n=== {} ({}) ===",
-        model.config.name, model.config.arch
-    );
+    println!("\n=== {} ({}) ===", model.config.name, model.config.arch);
     println!(
         "phys={}L logical={}L dim={} ff_exp={} experts={}/{} heads={}/{} vocab={} read={}ms parse={}ms bytes/tok={}MiB SIMD={:?}",
         model.config.n_layers,
@@ -327,7 +347,11 @@ fn inkling2_mini_inference_parity_and_bench() {
         &[(true, "What is 2+2? Answer in one short sentence.")],
         false,
     );
-    println!("Prompt tokens ({}): {:?}", prompt_tokens.len(), &prompt_tokens);
+    println!(
+        "Prompt tokens ({}): {:?}",
+        prompt_tokens.len(),
+        prompt_tokens
+    );
 
     // 1. Batched prefill (chunks of INKLING2_MAX_BATCH = 8)
     let t_prefill = Instant::now();
@@ -340,7 +364,13 @@ fn inkling2_mini_inference_parity_and_bench() {
             LogitsMode::None
         };
         model
-            .forward_batch(&prompt_tokens[cursor..end], &mut state, &runner, mode, false)
+            .forward_batch(
+                &prompt_tokens[cursor..end],
+                &mut state,
+                &runner,
+                mode,
+                false,
+            )
             .expect("batched prefill");
         cursor = end;
     }
@@ -415,7 +445,9 @@ fn inkling2_mini_inference_parity_and_bench() {
             break;
         }
         ref_toks.push(nt);
-        model.forward_token(nt, &mut state, &runner, true).expect("ref dec");
+        model
+            .forward_token(nt, &mut state, &runner, true)
+            .expect("ref dec");
         nt = sampler.sample(&mut state.logits, &ref_toks);
     }
     let ref_secs = t_ref.elapsed().as_secs_f64();
@@ -474,9 +506,9 @@ fn inkling2_mini_inference_parity_and_bench() {
             let mut accepted = 0usize;
             let mut final_next = 0u32;
             let mut hit_stop = false;
-            for i in 0..draft.len() {
+            for (i, &draft_tok) in draft.iter().enumerate() {
                 let target_tok = sampler.sample(state.batch_logits_mut(i), &rc_toks);
-                if target_tok == draft[i] {
+                if target_tok == draft_tok {
                     accepted += 1;
                     if model.tokenizer.is_stop_token(target_tok) {
                         hit_stop = true;
@@ -545,11 +577,17 @@ fn inkling2_mini_inference_parity_and_bench() {
         }
         lcd_toks.push(lt);
         lcd_text.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(lt)));
-        model.forward_token(lt, &mut state, &runner, true).expect("loopcd dec");
+        model
+            .forward_token(lt, &mut state, &runner, true)
+            .expect("loopcd dec");
         lt = sampler.sample(&mut state.logits, &lcd_toks);
     }
     println!("[LoopCD=Hidden] tokens={:?} text={:?}", lcd_toks, lcd_text);
-    assert!(lcd_text.contains('4'), "expected LoopCD=Hidden answer to contain '4', got {:?}", lcd_text);
+    assert!(
+        lcd_text.contains('4'),
+        "expected LoopCD=Hidden answer to contain '4', got {:?}",
+        lcd_text
+    );
 
     // 5. Verify long-prompt exact greedy parity vs reference llama-cli-modchip on Rust binary search!
     state.reset();
@@ -588,7 +626,9 @@ fn inkling2_mini_inference_parity_and_bench() {
         }
         rust_toks.push(rt);
         rust_text.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(rt)));
-        model.forward_token(rt, &mut state, &runner, true).expect("rust dec");
+        model
+            .forward_token(rt, &mut state, &runner, true)
+            .expect("rust dec");
         rt = sampler.sample(&mut state.logits, &rust_toks);
     }
     let rd_secs = t_rd.elapsed().as_secs_f64();
@@ -628,7 +668,9 @@ fn inkling2_mini_inference_parity_and_bench() {
             break;
         }
         ad_text.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(at)));
-        model.forward_token(at, &mut state, &runner, true).expect("adaptive dec");
+        model
+            .forward_token(at, &mut state, &runner, true)
+            .expect("adaptive dec");
         at = sampler.sample(&mut state.logits, &[]);
     }
     println!("[LoopCD=Adaptive] text={:?}", ad_text);
@@ -669,7 +711,9 @@ fn inkling2_mini_inference_parity_and_bench() {
             break;
         }
         t1_reply.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(t1_tok)));
-        model.forward_token(t1_tok, &mut state, &runner, true).expect("turn1 dec");
+        model
+            .forward_token(t1_tok, &mut state, &runner, true)
+            .expect("turn1 dec");
         kv_history.push(t1_tok);
         t1_tok = sampler.sample(&mut state.logits, &[]);
     }
@@ -703,7 +747,9 @@ fn inkling2_mini_inference_parity_and_bench() {
         }
         inc_toks.push(nt2);
         inc_text.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(nt2)));
-        model.forward_token(nt2, &mut state, &runner, true).expect("turn2 inc dec");
+        model
+            .forward_token(nt2, &mut state, &runner, true)
+            .expect("turn2 inc dec");
         nt2 = sampler.sample(&mut state.logits, &inc_toks);
     }
     // Full recompute from token 0 with exact same token sequence:
@@ -730,7 +776,9 @@ fn inkling2_mini_inference_parity_and_bench() {
             break;
         }
         full_toks.push(ft2);
-        model.forward_token(ft2, &mut state, &runner, true).expect("turn2 full dec");
+        model
+            .forward_token(ft2, &mut state, &runner, true)
+            .expect("turn2 full dec");
         ft2 = sampler.sample(&mut state.logits, &full_toks);
     }
     println!(
@@ -758,7 +806,10 @@ fn inkling2_mini_inference_parity_and_bench() {
     let tool_prompt = model.tokenizer.encode_chat_turns_with_tools(
         "You are CranOS. Use your declared bare-metal tools when asked about hardware telemetry.",
         Some(tools_json),
-        &[(true, "Check the live CPU temperature and fan duty using your tool.")],
+        &[(
+            true,
+            "Check the live CPU temperature and fan duty using your tool.",
+        )],
         false,
     );
     cur = 0;
@@ -788,14 +839,19 @@ fn inkling2_mini_inference_parity_and_bench() {
         }
         raw_pieces.push_str(model.tokenizer.token_str_raw(tt));
         tool_gen.push(tt);
-        model.forward_token(tt, &mut state, &runner, true).expect("tool dec");
+        model
+            .forward_token(tt, &mut state, &runner, true)
+            .expect("tool dec");
         kv_last = Some(tt);
         if saw_invoke && model.tokenizer.inkling2_end_message_id == Some(tt) {
             break;
         }
         tt = sampler.sample(&mut state.logits, &tool_gen);
     }
-    println!("[Inkling-2 Tool Call] saw_invoke={} raw={:?}", saw_invoke, raw_pieces);
+    println!(
+        "[Inkling-2 Tool Call] saw_invoke={} raw={:?}",
+        saw_invoke, raw_pieces
+    );
     assert!(
         saw_invoke && raw_pieces.contains("sys_info") && raw_pieces.contains("<|end_message|>"),
         "expected Inkling-2-Mini to emit complete sys_info tool call, got {:?}",
@@ -830,7 +886,9 @@ fn inkling2_mini_inference_parity_and_bench() {
             break;
         }
         final_ans.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(ft)));
-        model.forward_token(ft, &mut state, &runner, true).expect("tool final dec");
+        model
+            .forward_token(ft, &mut state, &runner, true)
+            .expect("tool final dec");
         ft = sampler.sample(&mut state.logits, &[]);
     }
     println!("[Inkling-2 Tool Answer] {:?}", final_ans);

@@ -371,6 +371,10 @@ impl VolumeBacking {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn disk(&self) -> usize {
         match self {
             Self::Range(r) => r.disk,

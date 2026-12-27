@@ -31,11 +31,20 @@ fn all_differ(words: impl Iterator<Item = u64> + Clone) -> bool {
 
 impl Pool {
     pub const fn new() -> Self {
-        Self { state: [0; 32], last: None, firmware: false }
+        Self {
+            state: [0; 32],
+            last: None,
+            firmware: false,
+        }
     }
 
     fn hash(&self, purpose: u8, bytes: &[u8]) -> [u8; 32] {
-        Sha256::new().chain_update(self.state).chain_update([purpose]).chain_update(bytes).finalize().into()
+        Sha256::new()
+            .chain_update(self.state)
+            .chain_update([purpose])
+            .chain_update(bytes)
+            .finalize()
+            .into()
     }
 
     /// A bad source takes no quality from the pool.
@@ -45,14 +54,23 @@ impl Pool {
 
     /// Takes the bytes that the firmware gave at the start.
     pub fn add_firmware(&mut self, bytes: &[u8]) {
-        let words = bytes.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap()));
+        let words = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&word| u64::from_le_bytes(word));
         self.firmware |= bytes.len() >= 32 && all_differ(words);
         self.mix(bytes);
     }
 
     /// Fills `out`. `words` has new numbers of the processor when it has the instruction. `times` has clocks.
     /// The error means: good enough for a network, but not for a key that stays on a disk.
-    pub fn draw(&mut self, words: Option<&Words>, times: &[u64], out: &mut [u8]) -> Result<(), &'static str> {
+    pub fn draw(
+        &mut self,
+        words: Option<&Words>,
+        times: &[u64],
+        out: &mut [u8],
+    ) -> Result<(), &'static str> {
         let quality = match words {
             Some(words) if all_differ(self.last.into_iter().chain(words.iter().copied())) => Ok(()),
             Some(_) => Err(REPEATS),
@@ -60,7 +78,11 @@ impl Pool {
             None => Err(NO_SOURCE),
         };
         self.last = words.map(|words| words[7]).or(self.last);
-        words.into_iter().flatten().chain(times).for_each(|word| self.mix(&word.to_le_bytes()));
+        words
+            .into_iter()
+            .flatten()
+            .chain(times)
+            .for_each(|word| self.mix(&word.to_le_bytes()));
         for (number, part) in out.chunks_mut(32).enumerate() {
             part.copy_from_slice(&self.hash(1, &(number as u64).to_le_bytes())[..part.len()]);
         }

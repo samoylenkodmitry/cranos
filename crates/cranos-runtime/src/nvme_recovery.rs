@@ -30,6 +30,7 @@ const MAX_LOST: u8 = 3;
 pub struct CommandIds(u16);
 
 impl CommandIds {
+    #[expect(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u16 {
         // The error log uses 0xFFFF for an entry without a command.
         self.0 = if self.0 >= 0xFFFE { 1 } else { self.0 + 1 };
@@ -799,24 +800,42 @@ mod late_disk_tests {
     fn the_start_goes_on_with_the_first_disk_and_gets_the_second_one_later() {
         let clock = Cell::new(0u64);
         let started = [Cell::new(false), Cell::new(false)];
-        let mut disks = [0usize, 1].map(|id| (id, BootPollState::Disabling { deadline: 1_000_000_000 }));
-        let mut poll = |disks: &mut [_], wait: &mut dyn FnMut(&mut [(usize, BootPollState)], u64) -> bool| {
-            poll_boot_controllers(
-                disks,
-                |&id| if started[id].get() && clock.get() >= [2_000_000, 35_000_000][id] { READY } else { 0 },
-                |id| {
-                    assert!(!started[*id].replace(true), "a disk starts once");
-                    Some(1_000_000_000)
+        let mut disks = [0usize, 1].map(|id| {
+            (
+                id,
+                BootPollState::Disabling {
+                    deadline: 1_000_000_000,
                 },
-                || clock.get(),
-                wait,
             )
-        };
+        });
+        let poll =
+            |disks: &mut [_], wait: &mut dyn FnMut(&mut [(usize, BootPollState)], u64) -> bool| {
+                poll_boot_controllers(
+                    disks,
+                    |&id| {
+                        if started[id].get() && clock.get() >= [2_000_000, 35_000_000][id] {
+                            READY
+                        } else {
+                            0
+                        }
+                    },
+                    |id| {
+                        assert!(!started[*id].replace(true), "a disk starts once");
+                        Some(1_000_000_000)
+                    },
+                    || clock.get(),
+                    wait,
+                )
+            };
         poll(&mut disks, &mut |disks, us| {
             clock.set(clock.get() + us * 1_000);
             disks[0].1 != BootPollState::Ready
         });
-        assert!(clock.get() < 3_000_000, "the start waited {} us", clock.get() / 1_000);
+        assert!(
+            clock.get() < 3_000_000,
+            "the start waited {} us",
+            clock.get() / 1_000
+        );
         assert!(matches!(disks[1].1, BootPollState::Enabling { .. }));
 
         // The desktop looks once in each pass.

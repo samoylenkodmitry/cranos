@@ -361,9 +361,9 @@ fn map_bytes_gpt2(s: &str, b2c: &[char; 256]) -> String {
     out
 }
 
-fn build_synthetic_bpe_vocab(
-    target_vocab: usize,
-) -> (Vec<String>, Vec<String>, Vec<i32>, Vec<(String, u32)>) {
+type SyntheticBpeVocab = (Vec<String>, Vec<String>, Vec<i32>, Vec<(String, u32)>);
+
+fn build_synthetic_bpe_vocab(target_vocab: usize) -> SyntheticBpeVocab {
     let b2c = gpt2_byte_to_char();
     let mut tokens = Vec::with_capacity(target_vocab);
     let mut token_types = Vec::with_capacity(target_vocab);
@@ -1248,18 +1248,30 @@ fn fnv1a_u32_slice(xs: &[u32]) -> u64 {
     h
 }
 
-fn naive_gqa_reference(
-    q: &[f32],
-    k_layer: &[u16],
-    v_layer: &[u16],
+struct GqaRefInput<'a> {
+    q: &'a [f32],
+    k_layer: &'a [u16],
+    v_layer: &'a [u16],
     seq_len: usize,
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
     attn_scale: f32,
-    out: &mut [f32],
     caps: SimdCaps,
-) {
+}
+
+fn naive_gqa_reference(input: &GqaRefInput<'_>, out: &mut [f32]) {
+    let GqaRefInput {
+        q,
+        k_layer,
+        v_layer,
+        seq_len,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        attn_scale,
+        caps,
+    } = *input;
     let kv_group = (n_heads / n_kv_heads).max(1);
     let kv_dim = n_kv_heads * head_dim;
     let mut scores = vec![0.0f32; seq_len];
@@ -1613,16 +1625,18 @@ fn f16_group4_and_gqa_attention_parity_across_workers_and_edge_dims() {
 
         let mut expected = vec![0.0f32; n_heads * head_dim];
         naive_gqa_reference(
-            &q,
-            &k,
-            &v,
-            seq_len,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            scale,
+            &GqaRefInput {
+                q: &q,
+                k_layer: &k,
+                v_layer: &v,
+                seq_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                attn_scale: scale,
+                caps: SimdCaps::default(),
+            },
             &mut expected,
-            SimdCaps::default(),
         );
 
         for workers in [1usize, 2, 4, 8] {
@@ -2027,16 +2041,18 @@ fn bench_llm_attn_tok_hotpath() {
         let v_s = &v_max[..seq_len * kv_dim];
         let iters = if seq_len >= 4096 { 4 } else { 8 };
         naive_gqa_reference(
-            &q_vec,
-            k_s,
-            v_s,
-            seq_len,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            attn_scale,
+            &GqaRefInput {
+                q: &q_vec,
+                k_layer: k_s,
+                v_layer: v_s,
+                seq_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                attn_scale,
+                caps,
+            },
             &mut out_ref,
-            caps,
         );
         gqa_attention_f16_grouped(
             &q_vec,
@@ -2054,16 +2070,18 @@ fn bench_llm_attn_tok_hotpath() {
         let t0 = Instant::now();
         for _ in 0..iters {
             naive_gqa_reference(
-                &q_vec,
-                k_s,
-                v_s,
-                seq_len,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                attn_scale,
+                &GqaRefInput {
+                    q: &q_vec,
+                    k_layer: k_s,
+                    v_layer: v_s,
+                    seq_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    attn_scale,
+                    caps,
+                },
                 &mut out_ref,
-                caps,
             );
             std::hint::black_box(&out_ref);
         }

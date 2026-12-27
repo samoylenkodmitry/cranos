@@ -23,7 +23,6 @@ pub const ONLINE_NS: u64 = 5 * SECOND;
 pub const STILL_NS: u64 = 3 * SECOND;
 /// A program without a picture after this time never shows one.
 pub const FIRST_NS: u64 = 120 * SECOND;
-/// The most time that one look adds. A desktop that stands still says nothing about the program.
 const PASS_NS: u64 = SECOND / 4;
 
 /// The state of a program in its preparation.
@@ -57,9 +56,7 @@ pub struct Signs {
 pub struct Pictures {
     seen: u64,
     looked_ns: u64,
-    /// The work time since the start or since the first picture.
     age_ns: u64,
-    /// The time since the last picture, and the part of it with work on a processor.
     rest_ns: u64,
     work_ns: u64,
     still_ns: u64,
@@ -67,7 +64,11 @@ pub struct Pictures {
 
 impl Pictures {
     pub fn look(&mut self, signs: Signs, now_ns: u64) -> Look {
-        let passed = if self.looked_ns == 0 { 0 } else { now_ns.saturating_sub(self.looked_ns) };
+        let passed = if self.looked_ns == 0 {
+            0
+        } else {
+            now_ns.saturating_sub(self.looked_ns)
+        };
         self.looked_ns = now_ns;
         self.still_ns += if signs.still { passed } else { 0 };
         let passed = if signs.still { 0 } else { passed.min(PASS_NS) };
@@ -81,7 +82,8 @@ impl Pictures {
             self.seen = signs.pictures;
             (self.rest_ns, self.work_ns) = (0, 0);
         }
-        let rests = self.rest_ns >= WORK_NS || (self.rest_ns >= REST_NS && self.work_ns <= self.rest_ns / 2);
+        let rests = self.rest_ns >= WORK_NS
+            || (self.rest_ns >= REST_NS && self.work_ns <= self.rest_ns / 2);
         let latest = if signs.online { ONLINE_NS } else { LATEST_NS };
         match self.seen {
             _ if signs.online && self.still_ns >= STILL_NS => Look::Again,
@@ -107,7 +109,6 @@ pub struct Computer {
     pub free_places: usize,
 }
 
-/// A program can need this much while it starts. The person gets the same again.
 const START_BYTES: u64 = 2 << 30;
 pub const START_PLACES: usize = 2;
 
@@ -130,12 +131,24 @@ impl Computer {
 /// the list. Programs that nobody installed or opened are missing. Programs that this `build` of CranOS
 /// cannot keep in this version are missing too.
 pub fn order(programs: &[(String, u64)], notes: &[ProgramNote], build: u32) -> Vec<usize> {
-    let note = |at: usize| notes.iter().find(|note| note.key == programs[at].0);
-    let mut order: Vec<_> =
-        (0..programs.len())
-            .filter(|&at| note(at).is_some_and(|note| note.is_wanted() && !note.refuses(programs[at].1, build)))
-            .collect();
-    order.sort_by_key(|&at| core::cmp::Reverse(note(at).map_or(0, |note| note.used)));
+    let mut order = Vec::with_capacity(programs.len());
+    for (at, (key, version)) in programs.iter().enumerate() {
+        if notes
+            .iter()
+            .find(|note| note.key == *key)
+            .is_some_and(|note| note.is_wanted() && !note.refuses(*version, build))
+        {
+            order.push(at);
+        }
+    }
+    order.sort_by_key(|&at| {
+        core::cmp::Reverse(
+            notes
+                .iter()
+                .find(|note| note.key == programs[at].0)
+                .map_or(0, |note| note.used),
+        )
+    });
     order
 }
 
@@ -145,10 +158,21 @@ mod tests {
 
     const STEP: u64 = SECOND / 10;
 
-    fn run(pictures: &mut Pictures, now: &mut u64, seconds: u64, mut count: impl FnMut(u64) -> u64) -> Option<Look> {
+    fn run(
+        pictures: &mut Pictures,
+        now: &mut u64,
+        seconds: u64,
+        mut count: impl FnMut(u64) -> u64,
+    ) -> Option<Look> {
         for step in 0..seconds * 10 {
             *now += STEP;
-            match pictures.look(Signs { pictures: count(step), ..Signs::default() }, *now) {
+            match pictures.look(
+                Signs {
+                    pictures: count(step),
+                    ..Signs::default()
+                },
+                *now,
+            ) {
                 Look::Works => {}
                 look => return Some(look),
             }
@@ -163,7 +187,10 @@ mod tests {
         // The first window comes empty. The program draws its content for 5 s.
         assert_eq!(run(&mut pictures, &mut now, 5, |step| 1 + step), None);
         let began = now;
-        assert_eq!(run(&mut pictures, &mut now, 5, |_| 50), Some(Look::Complete));
+        assert_eq!(
+            run(&mut pictures, &mut now, 5, |_| 50),
+            Some(Look::Complete)
+        );
         assert!((REST_NS..REST_NS + 2 * STEP).contains(&(now - began)));
     }
 
@@ -173,14 +200,42 @@ mod tests {
         // A picture with its name, then 3 s of work without a picture.
         for _ in 0..30 {
             now += STEP;
-            assert_eq!(pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now), Look::Works);
+            assert_eq!(
+                pictures.look(
+                    Signs {
+                        pictures: 1,
+                        works: true,
+                        ..Signs::default()
+                    },
+                    now
+                ),
+                Look::Works
+            );
         }
-        assert_eq!(pictures.look(Signs { pictures: 2, works: true, ..Signs::default() }, now + STEP), Look::Works);
+        assert_eq!(
+            pictures.look(
+                Signs {
+                    pictures: 2,
+                    works: true,
+                    ..Signs::default()
+                },
+                now + STEP
+            ),
+            Look::Works
+        );
         assert_eq!(run(&mut pictures, &mut now, 1, |_| 2), None);
         assert_eq!(run(&mut pictures, &mut now, 1, |_| 2), Some(Look::Complete));
         // A program can use a processor for ever.
         let (mut pictures, began) = (Pictures::default(), now);
-        while pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now) == Look::Works {
+        while pictures.look(
+            Signs {
+                pictures: 1,
+                works: true,
+                ..Signs::default()
+            },
+            now,
+        ) == Look::Works
+        {
             now += STEP;
         }
         assert!((WORK_NS..WORK_NS + 2 * STEP).contains(&(now - began)));
@@ -188,7 +243,11 @@ mod tests {
 
     #[test]
     fn a_program_that_asks_the_network_is_kept_before_its_error() {
-        let signs = |pictures| Signs { pictures, online: true, ..Signs::default() };
+        let signs = |pictures| Signs {
+            pictures,
+            online: true,
+            ..Signs::default()
+        };
         let (mut pictures, mut now, began) = (Pictures::default(), SECOND, SECOND);
         // A wheel turns in the window until the lookup ends.
         let mut count = 1;
@@ -200,7 +259,10 @@ mod tests {
         // Its lookup fails while the guest stands still.
         let mut pictures = Pictures::default();
         assert_eq!(pictures.look(signs(1), now), Look::Works);
-        let still = Signs { still: true, ..signs(1) };
+        let still = Signs {
+            still: true,
+            ..signs(1)
+        };
         assert_eq!(pictures.look(still, now + STILL_NS / 2), Look::Works);
         assert_eq!(pictures.look(still, now + STILL_NS), Look::Again);
     }
@@ -208,7 +270,10 @@ mod tests {
     #[test]
     fn a_program_that_always_draws_gets_a_limit() {
         let (mut pictures, mut now) = (Pictures::default(), SECOND);
-        assert_eq!(run(&mut pictures, &mut now, 30, |step| 1 + step), Some(Look::Complete));
+        assert_eq!(
+            run(&mut pictures, &mut now, 30, |step| 1 + step),
+            Some(Look::Complete)
+        );
         assert!((LATEST_NS..LATEST_NS + 3 * STEP).contains(&(now - SECOND)));
     }
 
@@ -216,20 +281,54 @@ mod tests {
     fn a_program_without_a_picture_ends() {
         let (mut pictures, mut now) = (Pictures::default(), SECOND);
         assert_eq!(run(&mut pictures, &mut now, 119, |_| 0), None);
-        assert_eq!(run(&mut pictures, &mut now, 3, |_| 0), Some(Look::NoPicture));
+        assert_eq!(
+            run(&mut pictures, &mut now, 3, |_| 0),
+            Some(Look::NoPicture)
+        );
     }
 
     #[test]
     fn time_counts_only_while_the_program_works() {
         let (mut pictures, mut now) = (Pictures::default(), SECOND);
-        assert_eq!(pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now), Look::Works);
+        assert_eq!(
+            pictures.look(
+                Signs {
+                    pictures: 1,
+                    works: true,
+                    ..Signs::default()
+                },
+                now
+            ),
+            Look::Works
+        );
         for _ in 0..1000 {
             now += STEP;
-            assert_eq!(pictures.look(Signs { pictures: 1, works: true, still: true, ..Signs::default() }, now), Look::Works);
+            assert_eq!(
+                pictures.look(
+                    Signs {
+                        pictures: 1,
+                        works: true,
+                        still: true,
+                        ..Signs::default()
+                    },
+                    now
+                ),
+                Look::Works
+            );
         }
         // One long pass of the desktop is not a rest of the program.
         now += 60 * SECOND;
-        assert_eq!(pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now), Look::Works);
+        assert_eq!(
+            pictures.look(
+                Signs {
+                    pictures: 1,
+                    works: true,
+                    ..Signs::default()
+                },
+                now
+            ),
+            Look::Works
+        );
         assert_eq!(run(&mut pictures, &mut now, 2, |_| 1), Some(Look::Complete));
     }
 
@@ -245,22 +344,52 @@ mod tests {
         };
         assert!(rests.has_time());
         for busy in [
-            Computer { quiet_ns: QUIET_NS - 1, ..rests },
-            Computer { full_screen: true, ..rests },
-            Computer { works: true, ..rests },
+            Computer {
+                quiet_ns: QUIET_NS - 1,
+                ..rests
+            },
+            Computer {
+                full_screen: true,
+                ..rests
+            },
+            Computer {
+                works: true,
+                ..rests
+            },
             Computer { hot: true, ..rests },
-            Computer { free_bytes: 3 << 30, ..rests },
-            Computer { free_places: 1, ..rests },
+            Computer {
+                free_bytes: 3 << 30,
+                ..rests
+            },
+            Computer {
+                free_places: 1,
+                ..rests
+            },
         ] {
             assert!(!busy.has_time(), "{busy:?}");
         }
-        assert!(Computer { quiet_ns: 0, free_places: 0, ..rests }.goes_on());
-        assert!(!Computer { full_screen: true, ..rests }.goes_on());
+        assert!(
+            Computer {
+                quiet_ns: 0,
+                free_places: 0,
+                ..rests
+            }
+            .goes_on()
+        );
+        assert!(
+            !Computer {
+                full_screen: true,
+                ..rests
+            }
+            .goes_on()
+        );
     }
 
     #[test]
     fn the_last_used_program_comes_first() {
-        let programs: Vec<_> = ["a", "b", "c", "d"].map(|key| (String::from(key), 7)).into();
+        let programs: Vec<_> = ["a", "b", "c", "d"]
+            .map(|key| (String::from(key), 7))
+            .into();
         let note = |key: &str, used, refused| ProgramNote {
             key: key.into(),
             version: 7,
@@ -269,10 +398,20 @@ mod tests {
             installed: true,
             ..ProgramNote::default()
         };
-        let mut notes = [note("a", 0, 0), note("b", 9, 0), note("c", 5, 0), note("d", 0, 0)];
+        let mut notes = [
+            note("a", 0, 0),
+            note("b", 9, 0),
+            note("c", 5, 0),
+            note("d", 0, 0),
+        ];
         assert_eq!(order(&programs, &notes, 1), [1, 2, 0, 3]);
         // One try for each version. An update of the image is another version.
-        notes = [note("a", 3, 1), note("b", 9, 1), note("c", 0, 0), note("d", 0, 0)];
+        notes = [
+            note("a", 3, 1),
+            note("b", 9, 1),
+            note("c", 0, 0),
+            note("d", 0, 0),
+        ];
         assert_eq!(order(&programs, &notes, 1), [2, 3]);
         // Another build of CranOS tries again.
         assert_eq!(order(&programs, &notes, 2), [1, 0, 2, 3]);
@@ -282,11 +421,22 @@ mod tests {
 
     #[test]
     fn a_program_that_nobody_chose_never_starts() {
-        let programs: Vec<_> = ["found", "opened", "installed"].map(|key| (String::from(key), 7)).into();
+        let programs: Vec<_> = ["found", "opened", "installed"]
+            .map(|key| (String::from(key), 7))
+            .into();
         assert!(order(&programs, &[], 1).is_empty());
-        let note = |key: &str, used, installed| ProgramNote { key: key.into(), used, installed, ..Default::default() };
+        let note = |key: &str, used, installed| ProgramNote {
+            key: key.into(),
+            used,
+            installed,
+            ..Default::default()
+        };
         // CranOS can know the size of a copy or a refusal without a choice of a person.
-        let mut notes = [note("found", 0, false), note("opened", 1, false), note("installed", 0, true)];
+        let mut notes = [
+            note("found", 0, false),
+            note("opened", 1, false),
+            note("installed", 0, true),
+        ];
         notes[0].mib = 400;
         assert_eq!(order(&programs, &notes, 1), [1, 2]);
         notes[0].used = 2;

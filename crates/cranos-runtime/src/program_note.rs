@@ -163,7 +163,10 @@ pub fn encode_into(notes: &[ProgramNote], room: usize, out: &mut Vec<u8>) {
     }
 
     let mut left = room.saturating_sub(MAGIC.len() + 1);
-    let mut kept: Vec<&ProgramNote> = notes.iter().collect();
+    let mut kept: Vec<&ProgramNote> = Vec::with_capacity(notes.len());
+    for note in notes {
+        kept.push(note);
+    }
     kept.sort_by_key(|note| note_sort_key(note));
     kept.truncate(u8::MAX as usize);
     let mut total_bytes = MAGIC.len() + 1;

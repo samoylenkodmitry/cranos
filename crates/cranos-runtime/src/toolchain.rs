@@ -345,7 +345,6 @@ impl Catalog {
     }
 }
 
-/// The source and compiler volumes share a page-aligned, pinned index envelope.
 pub(crate) async fn read_index(
     source: &mut impl Source,
     pin: Id,

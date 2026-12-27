@@ -7,7 +7,7 @@
 //! zero Linux guests, zero network calls), two-bank `DriverRegistry` (`CRNDRV03`), and mediated
 //! peripheral SDKs (`driver_sdk`, `usb_uvc`, `net_driver_sdk`).
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use core::cell::RefCell;
 use core::fmt::{self, Write as _};
 
@@ -413,7 +413,7 @@ fn err_disp(prefix: &str, err: &dyn fmt::Display) -> String {
 #[derive(Clone, Default)]
 struct MemEspInner {
     slots: [Option<Vec<u8>>; 4],
-    extra: BTreeMap<String, Vec<u8>>,
+    extra: Vec<(String, Vec<u8>)>,
 }
 
 impl MemEspInner {
@@ -434,7 +434,11 @@ impl MemEspInner {
     fn read(&self, path: &str, max_bytes: Option<usize>) -> Option<Vec<u8>> {
         let bytes = match Self::bank_slot(path) {
             Some(idx) => self.slots[idx].as_deref()?,
-            None => self.extra.get(path).map(Vec::as_slice)?,
+            None => self
+                .extra
+                .iter()
+                .find(|(k, _)| k == path)
+                .map(|(_, v)| v.as_slice())?,
         };
         let slice = match max_bytes {
             Some(limit) => &bytes[..bytes.len().min(limit)],
@@ -452,11 +456,11 @@ impl MemEspInner {
                 }
                 slot @ None => *slot = Some(data.to_vec()),
             }
-        } else if let Some(buf) = self.extra.get_mut(path) {
+        } else if let Some((_, buf)) = self.extra.iter_mut().find(|(k, _)| k == path) {
             buf.clear();
             buf.extend_from_slice(data);
         } else {
-            self.extra.insert(String::from(path), data.to_vec());
+            self.extra.push((String::from(path), data.to_vec()));
         }
     }
 }

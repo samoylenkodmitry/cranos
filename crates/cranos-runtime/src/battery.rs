@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! The battery and the power supply of a laptop.
 
-use alloc::format;
 use alloc::string::String;
 
 use crate::acpi_fields::{Name, Region, Register, Space, find_block};
@@ -135,7 +134,6 @@ impl Registers {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Watch {
     supply: Option<Supply>,
-    /// The smooth time.
     minutes: Option<u32>,
     warned: Option<u8>,
 }
@@ -183,10 +181,11 @@ impl Watch {
             return None;
         }
         self.warned = Some(level);
-        Some(format!(
-            "The battery has {} % left. Connect the power supply.",
-            battery.percent
-        ))
+        let mut msg = String::with_capacity(64);
+        msg.push_str("The battery has ");
+        push_u32(&mut msg, u32::from(battery.percent));
+        msg.push_str(" % left. Connect the power supply.");
+        Some(msg)
     }
 }
 

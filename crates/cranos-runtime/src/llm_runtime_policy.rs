@@ -6,10 +6,9 @@
 //! alongside active Venus desktop apps and CranVR streaming without thermal runaway, desktop
 //! stalls, stale cross-model KV reuse, or speculative token divergence.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use sha2::{Digest, Sha256};
 
@@ -1042,61 +1041,82 @@ pub struct LlmPolicySelftestReport {
     pub parity_fault_fail_closed_verified: bool,
 }
 
+#[inline]
+fn push_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
 impl ComputeSliceBudget {
     /// Streams JSON budget telemetry into caller-owned `out` with zero temporary allocations.
     pub fn write_json_into(&self, out: &mut String) {
+        use crate::notices::push_u64_dec;
         out.clear();
         out.reserve(256);
-        let _ = write!(
-            out,
-            "{{\"thermal_zone\":\"{}\",\"step_budget_us\":{},\"max_prefill_chunk\":{},\"cooling_pause_ms\":{},\"allow_speculative_draft\":{},\"expert_cache_target_mib\":{},\"preserve_model_weights\":{},\"preserve_venus_windows\":{}}}",
-            self.thermal_zone.as_str(),
-            self.step_budget_us,
-            self.max_prefill_chunk,
-            self.cooling_pause_ms,
-            self.allow_speculative_draft,
-            self.expert_cache_target_mib,
-            self.preserve_model_weights,
-            self.preserve_venus_windows,
-        );
+        out.push_str("{\"thermal_zone\":\"");
+        out.push_str(self.thermal_zone.as_str());
+        out.push_str("\",\"step_budget_us\":");
+        push_u64_dec(out, u64::from(self.step_budget_us));
+        out.push_str(",\"max_prefill_chunk\":");
+        push_u64_dec(out, u64::from(self.max_prefill_chunk));
+        out.push_str(",\"cooling_pause_ms\":");
+        push_u64_dec(out, u64::from(self.cooling_pause_ms));
+        out.push_str(",\"allow_speculative_draft\":");
+        push_bool(out, self.allow_speculative_draft);
+        out.push_str(",\"expert_cache_target_mib\":");
+        push_u64_dec(out, u64::from(self.expert_cache_target_mib));
+        out.push_str(",\"preserve_model_weights\":");
+        push_bool(out, self.preserve_model_weights);
+        out.push_str(",\"preserve_venus_windows\":");
+        push_bool(out, self.preserve_venus_windows);
+        out.push('}');
     }
 }
 
 impl KvReusePlan {
     /// Streams JSON reuse plan telemetry into caller-owned `out` with zero temporary allocations.
     pub fn write_json_into(&self, out: &mut String) {
+        use crate::notices::push_u64_dec;
         out.clear();
         out.reserve(192);
-        let _ = write!(
-            out,
-            "{{\"reused_tokens\":{},\"prefill_tokens\":{},\"evicted_tokens\":{},\"full_reset\":{},\"invalidation_reason\":\"{}\",\"resulting_cached_len\":{}}}",
-            self.reused_tokens,
-            self.prefill_tokens,
-            self.evicted_tokens,
-            self.full_reset,
-            self.invalidation_reason.as_str(),
-            self.resulting_cached_len,
-        );
+        out.push_str("{\"reused_tokens\":");
+        push_u64_dec(out, self.reused_tokens as u64);
+        out.push_str(",\"prefill_tokens\":");
+        push_u64_dec(out, self.prefill_tokens as u64);
+        out.push_str(",\"evicted_tokens\":");
+        push_u64_dec(out, self.evicted_tokens as u64);
+        out.push_str(",\"full_reset\":");
+        push_bool(out, self.full_reset);
+        out.push_str(",\"invalidation_reason\":\"");
+        out.push_str(self.invalidation_reason.as_str());
+        out.push_str("\",\"resulting_cached_len\":");
+        push_u64_dec(out, self.resulting_cached_len as u64);
+        out.push('}');
     }
 }
 
 impl LlmPolicySelftestReport {
     /// Streams JSON selftest report telemetry into caller-owned `out` with zero temporary allocations.
     pub fn write_json_into(&self, out: &mut String) {
+        use crate::notices::push_u64_dec;
         out.clear();
         out.reserve(320);
-        let _ = write!(
-            out,
-            "{{\"pacer_checks_passed\":{},\"max_graphics_step_budget_us\":{},\"thermal_hysteresis_verified\":{},\"kv_queries_verified\":{},\"kv_invalidations_verified\":{},\"speculative_rounds_verified\":{},\"peak_draft_depth_reached\":{},\"parity_fault_fail_closed_verified\":{}}}",
-            self.pacer_checks_passed,
-            self.max_graphics_step_budget_us,
-            self.thermal_hysteresis_verified,
-            self.kv_queries_verified,
-            self.kv_invalidations_verified,
-            self.speculative_rounds_verified,
-            self.peak_draft_depth_reached,
-            self.parity_fault_fail_closed_verified,
-        );
+        out.push_str("{\"pacer_checks_passed\":");
+        push_u64_dec(out, u64::from(self.pacer_checks_passed));
+        out.push_str(",\"max_graphics_step_budget_us\":");
+        push_u64_dec(out, u64::from(self.max_graphics_step_budget_us));
+        out.push_str(",\"thermal_hysteresis_verified\":");
+        push_bool(out, self.thermal_hysteresis_verified);
+        out.push_str(",\"kv_queries_verified\":");
+        push_u64_dec(out, self.kv_queries_verified);
+        out.push_str(",\"kv_invalidations_verified\":");
+        push_u64_dec(out, self.kv_invalidations_verified);
+        out.push_str(",\"speculative_rounds_verified\":");
+        push_u64_dec(out, self.speculative_rounds_verified);
+        out.push_str(",\"peak_draft_depth_reached\":");
+        push_u64_dec(out, u64::from(self.peak_draft_depth_reached));
+        out.push_str(",\"parity_fault_fail_closed_verified\":");
+        push_bool(out, self.parity_fault_fail_closed_verified);
+        out.push('}');
     }
 }
 
@@ -1280,9 +1300,12 @@ pub fn run_selftest() -> Result<LlmPolicySelftestReport, LlmPolicyError> {
         peak_depth = peak_depth.max(sum.next_depth);
     }
     if peak_depth != MAX_DRAFT_DEPTH {
-        return Err(LlmPolicyError::SelftestFailed(format!(
-            "expected speculative depth ramp to {MAX_DRAFT_DEPTH}, reached {peak_depth}"
-        )));
+        let mut msg = String::with_capacity(64);
+        msg.push_str("expected speculative depth ramp to ");
+        crate::notices::push_u64_dec(&mut msg, u64::from(MAX_DRAFT_DEPTH));
+        msg.push_str(", reached ");
+        crate::notices::push_u64_dec(&mut msg, u64::from(peak_depth));
+        return Err(LlmPolicyError::SelftestFailed(msg));
     }
     // Low acceptance drop + cooldown.
     let low = spec.verify_lossless_speculative_round(&[99], &[99], 7, 0, 8, 32)?;

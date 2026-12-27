@@ -433,13 +433,12 @@ impl Namespace {
     }
 
     pub async fn names(&self, disk: &mut impl AsyncVolume) -> Result<Vec<String>> {
-        Ok(self
-            .load(disk)
-            .await?
-            .entries
-            .into_iter()
-            .map(|e| e.name)
-            .collect())
+        let entries = self.load(disk).await?.entries;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            out.push(entry.name);
+        }
+        Ok(out)
     }
 
     /// The desktop can copy in either direction. Refuse replacement of a

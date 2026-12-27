@@ -7,7 +7,7 @@
 //! Pure `no_std + alloc` with zero `unsafe`.
 
 use alloc::{string::String, vec::Vec};
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use sha2::{Digest, Sha256};
 
@@ -1475,34 +1475,64 @@ impl DifferentialAcceptanceReport {
 
     /// Streams the canonical report JSON object into `out` without temporary string allocations.
     pub fn write_json_into(&self, out: &mut String) {
+        use crate::notices::push_u64_dec;
         let crc = self.crc32();
         out.clear();
         out.reserve(640);
-        let _ = write!(
-            out,
-            "{{\"passed\":{},\"codec_magic\":\"CRNDIF01\",\"crc32\":\"{crc:#010x}\",\"programs_tested\":{},\"programs_matched\":{},\"compile_fail_verified\":{},\"clean_builds_verified\":{},\"worst_perf_ratio_permille\":{},\"total_network_calls\":{},\"total_linux_guest_launches\":{},\"cancel_cycles_completed\":{},\"max_revocation_ms\":{},\"leaked_pages\":{},\"leaked_grants\":{},\"leaked_fds\":{},\"leaked_handles\":{},\"latency_samples\":{},\"latency_p50_us\":{},\"latency_p95_us\":{},\"latency_p99_us\":{},\"latency_max_us\":{},\"throttle_events\":{},\"pause_events\":{},\"corpus_digest\":\"",
-            self.passed,
-            self.programs_tested,
-            self.programs_matched,
-            self.compile_fail_verified,
-            self.clean_builds_verified,
-            self.worst_perf_ratio_permille,
-            self.total_network_calls,
-            self.total_linux_guest_launches,
-            self.cancel_cycles_completed,
-            self.max_revocation_ms,
-            self.leaked_pages,
-            self.leaked_grants,
-            self.leaked_fds,
-            self.leaked_handles,
-            self.latency_samples,
-            self.latency_p50_us,
-            self.latency_p95_us,
-            self.latency_p99_us,
-            self.latency_max_us,
-            self.throttle_events,
-            self.pause_events,
-        );
+        out.push_str("{\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"codec_magic\":\"CRNDIF01\",\"crc32\":\"0x");
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let crc_bytes = crc.to_be_bytes();
+        let mut hex_buf = [0u8; 8];
+        for (i, &b) in crc_bytes.iter().enumerate() {
+            hex_buf[i * 2] = HEX[(b >> 4) as usize];
+            hex_buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        if let Ok(s) = core::str::from_utf8(&hex_buf) {
+            out.push_str(s);
+        }
+        out.push_str("\",\"programs_tested\":");
+        push_u64_dec(out, u64::from(self.programs_tested));
+        out.push_str(",\"programs_matched\":");
+        push_u64_dec(out, u64::from(self.programs_matched));
+        out.push_str(",\"compile_fail_verified\":");
+        push_u64_dec(out, u64::from(self.compile_fail_verified));
+        out.push_str(",\"clean_builds_verified\":");
+        push_u64_dec(out, u64::from(self.clean_builds_verified));
+        out.push_str(",\"worst_perf_ratio_permille\":");
+        push_u64_dec(out, u64::from(self.worst_perf_ratio_permille));
+        out.push_str(",\"total_network_calls\":");
+        push_u64_dec(out, u64::from(self.total_network_calls));
+        out.push_str(",\"total_linux_guest_launches\":");
+        push_u64_dec(out, u64::from(self.total_linux_guest_launches));
+        out.push_str(",\"cancel_cycles_completed\":");
+        push_u64_dec(out, u64::from(self.cancel_cycles_completed));
+        out.push_str(",\"max_revocation_ms\":");
+        push_u64_dec(out, self.max_revocation_ms);
+        out.push_str(",\"leaked_pages\":");
+        push_u64_dec(out, self.leaked_pages);
+        out.push_str(",\"leaked_grants\":");
+        push_u64_dec(out, u64::from(self.leaked_grants));
+        out.push_str(",\"leaked_fds\":");
+        push_u64_dec(out, u64::from(self.leaked_fds));
+        out.push_str(",\"leaked_handles\":");
+        push_u64_dec(out, u64::from(self.leaked_handles));
+        out.push_str(",\"latency_samples\":");
+        push_u64_dec(out, u64::from(self.latency_samples));
+        out.push_str(",\"latency_p50_us\":");
+        push_u64_dec(out, self.latency_p50_us);
+        out.push_str(",\"latency_p95_us\":");
+        push_u64_dec(out, self.latency_p95_us);
+        out.push_str(",\"latency_p99_us\":");
+        push_u64_dec(out, self.latency_p99_us);
+        out.push_str(",\"latency_max_us\":");
+        push_u64_dec(out, self.latency_max_us);
+        out.push_str(",\"throttle_events\":");
+        push_u64_dec(out, u64::from(self.throttle_events));
+        out.push_str(",\"pause_events\":");
+        push_u64_dec(out, u64::from(self.pause_events));
+        out.push_str(",\"corpus_digest\":\"");
         push_hex32(out, &self.corpus_digest);
         out.push_str("\",\"artifact_sha256\":\"");
         push_hex32(out, &self.artifact_sha256);

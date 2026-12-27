@@ -216,7 +216,11 @@ impl DriveActionSet {
 
     /// Collects active actions into a `Vec` outside the zero-allocation hot path.
     pub fn to_vec(self) -> Vec<DriveProtectionAction> {
-        self.iter().collect()
+        let mut out = Vec::with_capacity(self.len());
+        for action in self.iter() {
+            out.push(action);
+        }
+        out
     }
 }
 

@@ -59,16 +59,16 @@ impl GuestMemTable {
         let layout = GuestRamLayout::new(size_bytes);
         let chunks = (layout.total_bytes() / PAGE_2M) as usize;
         let mut vec = Vec::with_capacity(chunks);
+        let mut lists = Vec::with_capacity(chunks);
         for _ in 0..chunks {
             vec.push(AtomicU64::new(0));
+            lists.push(AtomicPtr::new(core::ptr::null_mut()));
         }
         Self {
             layout,
             linear_base: 0,
             frames: vec.into_boxed_slice(),
-            lists: (0..chunks)
-                .map(|_| AtomicPtr::new(core::ptr::null_mut()))
-                .collect(),
+            lists: lists.into_boxed_slice(),
         }
     }
 

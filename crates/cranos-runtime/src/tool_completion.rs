@@ -10,7 +10,6 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -346,18 +345,31 @@ pub fn write_compact_receipt_into(
     max_bytes: usize,
     out: &mut String,
 ) {
+    use crate::notices::push_u64_dec;
     out.clear();
     out.reserve(144 + tool_name.len());
+    out.push_str("[result #");
+    push_u64_dec(out, id);
+    out.push_str(" from ");
+    out.push_str(tool_name);
+    out.push_str(" stored (");
+    push_u64_dec(out, stored_chars as u64);
     if truncated {
-        let _ = write!(
-            out,
-            "[result #{id} from {tool_name} stored ({stored_chars}/{original_chars} chars, truncated to {max_bytes}B cap); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect stored prefix without rerunning]"
-        );
+        out.push('/');
+        push_u64_dec(out, original_chars as u64);
+        out.push_str(" chars, truncated to ");
+        push_u64_dec(out, max_bytes as u64);
+        out.push_str("B cap); call tool_result({\"id\":");
+        push_u64_dec(out, id);
+        out.push_str(",\"offset\":0,\"limit\":");
+        push_u64_dec(out, DEFAULT_SLICE_LIMIT as u64);
+        out.push_str("}) to inspect stored prefix without rerunning]");
     } else {
-        let _ = write!(
-            out,
-            "[result #{id} from {tool_name} stored ({stored_chars} chars, complete); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect without rerunning]"
-        );
+        out.push_str(" chars, complete); call tool_result({\"id\":");
+        push_u64_dec(out, id);
+        out.push_str(",\"offset\":0,\"limit\":");
+        push_u64_dec(out, DEFAULT_SLICE_LIMIT as u64);
+        out.push_str("}) to inspect without rerunning]");
     }
 }
 
@@ -521,7 +533,9 @@ impl ToolCompletionHub {
 
     /// Drains all committed UI effect events for the desktop loop to consume once.
     pub fn drain_events(&mut self) -> Vec<ToolCompletionEvent> {
-        self.pending_events.drain(..).collect()
+        let mut out = Vec::with_capacity(self.pending_events.len());
+        self.drain_events_into(&mut out);
+        out
     }
 
     /// Number of undelivered effect events currently queued.

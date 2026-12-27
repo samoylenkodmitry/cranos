@@ -28,20 +28,30 @@ impl Pick {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     names: Vec<String>,
-    /// Start of a range.
     anchor: Option<String>,
-    /// Row of the last click or key.
     lead: Option<String>,
 }
 
 impl Selection {
     pub fn one(name: &str) -> Self {
-        Self { names: [name.into()].into(), anchor: Some(name.into()), lead: Some(name.into()) }
+        Self {
+            names: [name.into()].into(),
+            anchor: Some(name.into()),
+            lead: Some(name.into()),
+        }
     }
 
     pub fn many(names: impl IntoIterator<Item = String>) -> Self {
-        let names: Vec<String> = names.into_iter().collect();
-        Self { anchor: names.first().cloned(), lead: names.last().cloned(), names }
+        let iter = names.into_iter();
+        let mut out = Vec::with_capacity(iter.size_hint().0);
+        for name in iter {
+            out.push(name);
+        }
+        Self {
+            anchor: out.first().cloned(),
+            lead: out.last().cloned(),
+            names: out,
+        }
     }
 
     pub fn names(&self) -> &[String] {
@@ -59,10 +69,17 @@ impl Selection {
     /// Click on the row `name` of the list `rows`.
     pub fn pick(&mut self, rows: &[&str], name: &str, how: Pick) {
         let place = |name: &str| rows.iter().position(|row| *row == name);
-        let range = (how == Pick::Range).then(|| Some((place(self.anchor.as_deref()?)?, place(name)?))).flatten();
+        let range = (how == Pick::Range)
+            .then(|| Some((place(self.anchor.as_deref()?)?, place(name)?)))
+            .flatten();
         match (how, range) {
             (Pick::Range, Some((from, to))) => {
-                self.names = rows[from.min(to)..=from.max(to)].iter().map(|name| String::from(*name)).collect();
+                let slice = &rows[from.min(to)..=from.max(to)];
+                self.names.clear();
+                self.names.reserve(slice.len());
+                for &row in slice {
+                    self.names.push(String::from(row));
+                }
             }
             (Pick::Toggle, _) if self.has(name) => {
                 self.names.retain(|known| known != name);
@@ -83,13 +100,24 @@ impl Selection {
     /// Moves from the last row to its neighbor. Returns the place of the new row.
     pub fn step(&mut self, rows: &[&str], down: bool, how: Pick) -> Option<usize> {
         let last = rows.len().checked_sub(1)?;
-        let next = match self.lead().and_then(|lead| rows.iter().position(|row| *row == lead)) {
+        let next = match self
+            .lead()
+            .and_then(|lead| rows.iter().position(|row| *row == lead))
+        {
             Some(at) if down => (at + 1).min(last),
             Some(at) => at.saturating_sub(1),
             None if down => 0,
             None => last,
         };
-        self.pick(rows, rows[next], if how == Pick::Range { Pick::Range } else { Pick::One });
+        self.pick(
+            rows,
+            rows[next],
+            if how == Pick::Range {
+                Pick::Range
+            } else {
+                Pick::One
+            },
+        );
         Some(next)
     }
 

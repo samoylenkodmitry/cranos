@@ -4,7 +4,6 @@
 //! `Videos/Recordings`).
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -584,10 +583,11 @@ impl CaptureStore {
             return Err(String::from("Capture produced no bytes."));
         }
         if bytes.len() > self.max_single_bytes {
-            return Err(format!(
-                "Capture exceeds {} MiB limit.",
-                self.max_single_bytes / (1024 * 1024)
-            ));
+            let mut msg = String::with_capacity(40);
+            msg.push_str("Capture exceeds ");
+            crate::notices::push_u64_dec(&mut msg, (self.max_single_bytes / (1024 * 1024)) as u64);
+            msg.push_str(" MiB limit.");
+            return Err(msg);
         }
         if !is_safe_capture_filename(&file_name) {
             return Err(String::from("Invalid capture filename."));

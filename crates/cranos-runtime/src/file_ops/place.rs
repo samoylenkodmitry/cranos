@@ -1,6 +1,6 @@
 //! Place of a file on a volume of `storage-service`.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use super::{Fault, rules};
 use crate::vfs_bridge::{MAX_VFS_PATH_BYTES, STATUS_EACCES, map_guest_vfs_path};
@@ -51,9 +51,12 @@ impl Place {
         let (vol, rest) = match shown.split_once(":/") {
             Some((vol, rest)) if !vol.contains('/') => (vol, rest),
             _ => {
-                let path = shown
-                    .strip_prefix('/')
-                    .ok_or_else(|| format!("{shown} is not a path"))?;
+                let path = shown.strip_prefix('/').ok_or_else(|| {
+                    let mut msg = String::with_capacity(shown.len() + 14);
+                    msg.push_str(shown);
+                    msg.push_str(" is not a path");
+                    msg
+                })?;
                 path.split_once('/').unwrap_or((path, ""))
             }
         };

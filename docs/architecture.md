@@ -176,6 +176,8 @@ The [Linux base](../crates/cranos-kernel/src/svm/linux_base.rs) boots the embedd
 
 The fork maps 2 MiB pages read-only. A write gives that container a private page. The clone reseeds Linux before it probes its own devices. CranOS supplies a read-only app image and a private workspace. A compatible running group can accept another program without a new fork.
 
+The first start after a power-on finds no file of the app image in memory. CranOS keeps a [list of the parts](../crates/cranos-runtime/src/start_reads.rs) that a start reads until one second after its first picture. The list of `NAME.img` is the text file `NAME.img.reads` beside the image. The next start [reads these parts ahead](../crates/cranos-kernel/src/start_reads.rs) in pieces of up to 1 MiB, and the guest gets its data from the memory of CranOS. A list is only a hint. The data always comes from the open image, so an old or broken list costs some reads and never gives wrong data. The storage service must own the volume of the image.
+
 #### How CranOS shares Windows
 
 The [Windows base](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) waits for sign-in and a ready agent. The [disk store](../crates/cranos-kernel/src/svm_uefi/stored/disk.rs) saves a quiet copy. CranOS checks the backing disk and virtual hardware before reuse after power-on. Each clone gets private writes. Windows runs one or two virtual processors in the shared pool. The number belongs to the stored Windows and to all its containers. The [Windows guide](windows.md#the-stored-windows) covers early copies and invalidation.

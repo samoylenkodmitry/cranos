@@ -4106,6 +4106,7 @@ fn serve_disks(
     volume: &mut Option<crate::guest_volume::Volume>,
 ) -> bool {
     let image = &SMP_APP_BLK_CHANNELS[slot_idx];
+    let came = file.as_ref().is_some_and(|file| file.step_start(shared.start.picture()));
     let mut ended = file.as_mut().is_some_and(|file| image.service_once(file));
     if ended {
         let [bytes, ns, until_taken] = image.last_reply();
@@ -4120,7 +4121,7 @@ fn serve_disks(
     if ended && !shared.blk_wait.is_taken() {
         shared.complete_blk();
     }
-    ended
+    ended || came
 }
 
 /// Freezes pooled VM `slot_idx` and asynchronously drains any in-flight pooled VFS RPC before

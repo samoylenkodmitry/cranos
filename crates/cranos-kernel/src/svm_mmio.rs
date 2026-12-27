@@ -14,6 +14,7 @@ use crate::ext4::OpenFile;
 use crate::npt::NptTable;
 use crate::nvme::{OpenDisk, Work};
 use crate::read_later::read_later;
+use crate::start_reads::StartReads;
 use crate::storage_bridge::Service;
 use crate::svm::GuestRegs;
 use crate::sync::SpinMutex;
@@ -32,6 +33,7 @@ use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
 };
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
+use cranos_runtime::start_reads::Answer;
 use cranos_runtime::storage_service::{
     LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE,
 };
@@ -100,6 +102,8 @@ pub enum GuestDiskFile {
         vol: alloc::string::String,
         image: OpenImage,
         len: u64,
+        /// The reads of a program that starts.
+        start: Option<Arc<StartReads>>,
     },
 }
 
@@ -141,6 +145,26 @@ async fn read_ext4(file: Arc<SpinMutex<OpenFile>>, offset: u64, len: usize) -> R
         }
     }
     Ok(data)
+}
+
+/// Takes the data from the memory when CranOS has read it before the program.
+async fn read_storage(
+    vol: alloc::string::String,
+    image: alloc::string::String,
+    start: Option<Arc<StartReads>>,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if let Some(start) = start {
+        loop {
+            match start.read(offset, len) {
+                Answer::Data(data) => return Ok(data),
+                Answer::Soon => cranos_runtime::checkpoint().await,
+                Answer::None => break,
+            }
+        }
+    }
+    crate::storage_bridge::read_file_later(vol, image, offset, len).await
 }
 
 /// The right of one install to replace an image. No guest opens the image while this value lives.
@@ -252,6 +276,7 @@ impl GuestDiskFile {
                                 vol: p.vol.clone(),
                                 image: OpenImage::new(svc_path)?,
                                 len: rep.arg0,
+                                start: None,
                             });
                         }
                         Ok(rep)
@@ -414,10 +439,27 @@ impl GuestDiskFile {
     pub fn read_later(&self, offset: u64, len: usize) -> Work<Result<Vec<u8>, &'static str>> {
         match self {
             Self::Ext4(file) => Work::new(read_ext4(Arc::clone(file), offset, len)),
-            Self::Storage { vol, image, .. } => {
-                Work::new(crate::storage_bridge::read_file_later(vol.clone(), image.0.clone(), offset, len))
+            Self::Storage { vol, image, start, .. } => {
+                if let Some(start) = start {
+                    start.note(offset, len);
+                }
+                Work::new(read_storage(vol.clone(), image.0.clone(), start.clone(), offset, len))
             }
         }
+    }
+
+    /// A program starts from this image. CranOS reads the parts of its last start before it needs them.
+    /// `program` tells the programs of one image apart.
+    pub async fn begin_start(&mut self, program: u64) {
+        if let Self::Storage { vol, image, len, start } = self {
+            *start = Some(Arc::new(StartReads::begin(vol, &image.0, *len, program).await));
+        }
+    }
+
+    /// One step of the desktop core for the reads of a start. `picture` is the time of the first picture.
+    /// Returns true after a piece of the image came.
+    pub fn step_start(&self, picture: Option<u64>) -> bool {
+        matches!(self, Self::Storage { start: Some(start), .. } if start.step(picture))
     }
 
     /// The caller waits for the disk.

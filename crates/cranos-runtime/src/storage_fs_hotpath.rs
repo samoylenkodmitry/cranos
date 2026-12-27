@@ -435,6 +435,9 @@ pub struct ContainerRootMarkers {
     pub etc_ino: Option<u32>,
     /// Whether `/cran-open-v1` exists in the container root.
     pub has_cran_open_v1: bool,
+    /// Whether `/prefix` exists in the container root. The builder puts the prepared folder for Windows programs
+    /// there, so an image with this folder can run them.
+    pub has_windows_folder: bool,
 }
 
 /// Scans an ext4 root directory buffer for container image markers in one pass (`0` allocations).
@@ -453,6 +456,7 @@ pub fn scan_ext4_root_markers(data: &[u8], block_size: usize) -> ContainerRootMa
                 }
             }
             b"cran-open-v1" => out.has_cran_open_v1 = true,
+            b"prefix" => out.has_windows_folder = true,
             _ => {}
         }
     }

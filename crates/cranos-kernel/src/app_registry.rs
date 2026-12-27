@@ -361,6 +361,22 @@ fn discover_container_pairs(target: &ContainerTarget) -> Vec<(String, Vec<String
     out
 }
 
+/// Returns the start scripts of each image that can run Windows programs. They come from the last look at the disks.
+fn windows_images(target: &ContainerTarget) -> Vec<(String, Vec<String>)> {
+    if matches!(target, ContainerTarget::Assigned(_)) {
+        return Vec::new();
+    }
+    let known = CACHE.lock().found.as_ref().map(Arc::clone);
+    let found = known.unwrap_or_else(|| Arc::new(find()));
+    found
+        .images
+        .iter()
+        .chain(&found.installed)
+        .filter(|img| img.runs_windows_programs)
+        .map(|img| (img.image.clone(), img.programs.clone()))
+        .collect()
+}
+
 impl Found {
     pub fn all_images(&self) -> Vec<ext4::DiscoveredContainerImage> {
         let mut out = Vec::with_capacity(self.images.len() + self.installed.len());
@@ -497,11 +513,7 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
                     label: friendly_program_label(prog),
                     source: AppSource::Linux,
                     command: prog.clone(),
-                    backend: if prog == "steam" || prog.contains("wine") {
-                        AppBackend::LinuxWine
-                    } else {
-                        AppBackend::LinuxContainer
-                    },
+                    backend: AppBackend::LinuxContainer,
                     container_target: ContainerTarget::Assigned(profiles[prof_idx].id.clone()),
                     steam_app_id: None,
                     library_root: None,
@@ -937,8 +949,8 @@ pub fn launch_app(
                 return vr_games::launch_vr_game(sid, false);
             }
             let catalog = live_window::catalog();
-            let discovered = discover_container_pairs(&app.container_target);
-            let placement = resolve_wine_placement(&app, &profiles, &catalog, &discovered)?;
+            let images = windows_images(&app.container_target);
+            let placement = resolve_wine_placement(&app, &profiles, &images)?;
             let payload = if app.steam_app_id.is_some() {
                 open_file.or_else(|| {
                     app.steam_app_id.as_ref().map(|sid| {

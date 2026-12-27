@@ -1799,6 +1799,8 @@ pub struct DiscoveredContainerImage {
     pub has_vfs_ro: bool,
     pub has_venus_core: bool,
     pub has_vr_audio: bool,
+    /// The image brings the prepared folder for Windows programs.
+    pub runs_windows_programs: bool,
     /// What the packages say about the files of the programs. Empty for an image from an older builder.
     pub program_types: Vec<ProgramTypes>,
 }
@@ -2008,6 +2010,7 @@ fn inspect_container_image(
         has_vfs_ro: etc.has_vfs_ro,
         has_venus_core: etc.has_venus_core,
         has_vr_audio: etc.has_vr_audio,
+        runs_windows_programs: root.has_windows_folder,
         program_types,
     })
 }

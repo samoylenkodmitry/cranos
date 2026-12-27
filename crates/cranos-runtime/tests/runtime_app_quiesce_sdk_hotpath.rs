@@ -787,7 +787,7 @@ fn byte_for_byte_parity_across_all_five_modules() {
     );
     wine_app.library_root = Some(String::from("/ntfs1/Games"));
     assert_eq!(
-        resolve_wine_placement(&wine_app, &[wine_prof.clone()], &entries, &[]).unwrap_err(),
+        resolve_wine_placement(&wine_app, &[wine_prof.clone()], &[]).unwrap_err(),
         "Container profile 'wine_p' mount alias 'winapp' (/vol0/other:ReadOnly) conflicts with required Wine root '/ntfs1/Games'"
     );
     wine_prof.mounts.clear();
@@ -799,7 +799,7 @@ fn byte_for_byte_parity_across_all_five_modules() {
         });
     }
     assert_eq!(
-        resolve_wine_placement(&wine_app, &[wine_prof], &entries, &[]).unwrap_err(),
+        resolve_wine_placement(&wine_app, &[wine_prof], &[]).unwrap_err(),
         "Container profile 'wine_p' mount table is full (8); cannot mount Wine root '/ntfs1/Games'"
     );
     if let ResolvedLinuxPlacement::Synthesized { .. } = resolve_linux_placement(

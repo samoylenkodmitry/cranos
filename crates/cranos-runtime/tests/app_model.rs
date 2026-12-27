@@ -164,6 +164,71 @@ fn placement_isolates_same_image_profiles_and_fails_closed_on_deleted_profile() 
 }
 
 #[test]
+fn only_an_image_that_runs_windows_programs_gets_one() {
+    let profiles = vec![
+        make_profile("twine", "pkg_twinery", true, None, None),
+        make_profile("games", "winebox", false, None, None),
+    ];
+    // The property of an image decides, so the list holds only the images that have it.
+    let old_image = [(String::from("winebox"), vec![String::from("wine")])];
+    let mut app = AppRecord {
+        id: String::from("win_app_editor"),
+        label: String::from("Editor"),
+        source: AppSource::Windows,
+        command: String::from("/ntfs2/Suite/Editor.exe"),
+        backend: AppBackend::LinuxWine,
+        container_target: ContainerTarget::AnyShared,
+        steam_app_id: None,
+        library_root: Some(String::from("/ntfs2/Suite")),
+    };
+    for target in [ContainerTarget::AnyShared, ContainerTarget::Dedicated] {
+        app.container_target = target;
+        let ResolvedLinuxPlacement::Synthesized {
+            entry, profile_id, ..
+        } = resolve_wine_placement(&app, &profiles, &old_image).unwrap()
+        else {
+            panic!("expected a synthesized entry");
+        };
+        assert_eq!((profile_id.as_str(), entry.image()), ("games", "winebox"));
+        let error = resolve_wine_placement(&app, &profiles, &[]).unwrap_err();
+        assert!(error.starts_with("No Linux+Wine container configured"), "{error}");
+    }
+    // A game of a library needs the start script for its number.
+    app.steam_app_id = Some(String::from("10"));
+    assert!(resolve_wine_placement(&app, &profiles, &old_image).is_err());
+    let with_library = [(
+        String::from("winebox"),
+        vec![String::from("steam"), String::from("wine")],
+    )];
+    assert!(resolve_wine_placement(&app, &profiles, &with_library).is_ok());
+}
+
+#[test]
+fn a_program_of_an_image_is_a_linux_program_with_any_name() {
+    let rows = b"pkg_twinery twinery Twinery\nvrsteam wine Wine configuration\nvrsteam steam Store\n";
+    let entries = cranos_runtime::linux_app::parse(rows).unwrap();
+    let (profiles, mut apps) = synthesize_from_linux_entries(&entries);
+    assert_eq!(apps.len(), 3);
+    // An older version saved the other choice for each name with these letters.
+    let saved: Vec<AppRecord> = apps
+        .iter()
+        .cloned()
+        .map(|app| AppRecord {
+            backend: AppBackend::LinuxWine,
+            ..app
+        })
+        .collect();
+    apply_saved_app_overrides(&mut apps, saved);
+    for (index, app) in apps.iter().enumerate() {
+        assert_eq!(app.backend, AppBackend::LinuxContainer, "{}", app.command);
+        assert!(matches!(
+            resolve_linux_placement(app, &profiles, &entries, &[]).unwrap(),
+            ResolvedLinuxPlacement::CatalogEntry { catalog_index, .. } if catalog_index == index
+        ));
+    }
+}
+
+#[test]
 fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_and_warm() {
     let wine_prof = make_profile(
         "wine_shared",
@@ -173,7 +238,6 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
         Some("/ntfs2/cranos/homes/winebox"),
     );
     let profiles = vec![wine_prof];
-    let catalog = Vec::new();
     let discovered = vec![(
         String::from("vrsteam_direct"),
         vec![String::from("wine"), String::from("steam")],
@@ -201,12 +265,12 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
     };
 
     let ResolvedLinuxPlacement::Synthesized { entry: ed_entry, .. } =
-        resolve_wine_placement(&editor_app, &profiles, &catalog, &discovered).unwrap()
+        resolve_wine_placement(&editor_app, &profiles, &discovered).unwrap()
     else {
         panic!("expected synthesized Wine entry for Editor");
     };
     let ResolvedLinuxPlacement::Synthesized { entry: vw_entry, .. } =
-        resolve_wine_placement(&viewer_app, &profiles, &catalog, &discovered).unwrap()
+        resolve_wine_placement(&viewer_app, &profiles, &discovered).unwrap()
     else {
         panic!("expected synthesized Wine entry for Viewer");
     };
@@ -303,14 +367,14 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
     );
 
     // Deleting the assigned Wine profile fails closed.
-    assert!(resolve_wine_placement(&editor_app, &[], &catalog, &discovered).is_err());
+    assert!(resolve_wine_placement(&editor_app, &[], &discovered).is_err());
 
     // An executable outside `library_root` fails closed.
     let escape_app = AppRecord {
         command: String::from("/ntfs2/Windows/System32/cmd.exe"),
         ..editor_app.clone()
     };
-    assert!(resolve_wine_placement(&escape_app, &profiles, &catalog, &discovered).is_err());
+    assert!(resolve_wine_placement(&escape_app, &profiles, &discovered).is_err());
 
     // Conflicting `winapp=/ntfs2/old:cow` mount in profile MUST fail closed (never back `/host/winapp` with old!).
     let mut conflict_prof = profiles[0].clone();
@@ -324,7 +388,7 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
         library_root: Some(String::from("/ntfs2/new")),
         ..editor_app.clone()
     };
-    let conflict_err = resolve_wine_placement(&new_root_app, &[conflict_prof], &catalog, &discovered)
+    let conflict_err = resolve_wine_placement(&new_root_app, &[conflict_prof], &discovered)
         .expect_err("conflicting winapp alias must be rejected");
     assert!(conflict_err.contains("conflicts"), "unexpected error: {conflict_err}");
 
@@ -337,7 +401,7 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
             mode: MountMode::ReadOnly,
         });
     }
-    let full_err = resolve_wine_placement(&new_root_app, &[full_prof], &catalog, &discovered)
+    let full_err = resolve_wine_placement(&new_root_app, &[full_prof], &discovered)
         .expect_err("full mount table missing winapp root must fail closed");
     assert!(full_err.contains("full"), "unexpected error: {full_err}");
 

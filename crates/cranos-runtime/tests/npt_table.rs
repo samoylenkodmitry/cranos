@@ -885,6 +885,46 @@ fn a_container_copies_the_pages_of_the_last_two_containers() {
 }
 
 #[test]
+fn the_pages_of_the_containers_come_back_from_the_disk() {
+    use cranos_runtime::page_copies::{PAGES, PageSet, StartPages};
+
+    let pages = |count: usize| {
+        let mut set = PageSet::default();
+        (0..count).for_each(|at| set.insert(at / 100 * 3, at % 100 * 5));
+        set
+    };
+    let (guest, other) = ([7; 32], [8; 32]);
+    let mut start = StartPages::default();
+    assert_eq!(start.take_for_disk(), None);
+    start.learn(pages(1000));
+    let mut bytes = start.take_for_disk().unwrap().to_bytes(&guest);
+    assert_eq!(start.take_for_disk(), None, "the disk has these pages");
+
+    // The copy on the disk has zeros behind the list.
+    bytes.resize(1 << 21, 0);
+    assert_eq!(PageSet::from_bytes(&bytes, &guest), Some(pages(1000)));
+    assert_eq!(PageSet::from_bytes(&bytes, &other), None);
+    assert_eq!(PageSet::from_bytes(&bytes[..100], &guest), None);
+    assert_eq!(PageSet::from_bytes(&[], &guest), None);
+    let mut damaged = bytes.clone();
+    damaged[48..52].fill(0xFF);
+    assert_eq!(PageSet::from_bytes(&damaged, &guest), None);
+
+    // A few other pages change nothing on the disk.
+    let mut start = StartPages::from_disk(pages(1000));
+    assert_eq!(*start.known(), pages(1000));
+    start.learn(pages(950));
+    assert_eq!((start.known().count(), start.take_for_disk()), (950, None));
+    start.learn(pages(500));
+    assert_eq!(*start.take_for_disk().unwrap(), pages(500));
+
+    // Without a list on the disk the first container counts alone.
+    let mut start = StartPages::from_disk(PageSet::default());
+    start.learn(pages(PAGES));
+    assert_eq!(start.known().count(), PAGES);
+}
+
+#[test]
 fn copies_before_the_start_leave_no_stop_for_these_pages() {
     use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
     use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet};

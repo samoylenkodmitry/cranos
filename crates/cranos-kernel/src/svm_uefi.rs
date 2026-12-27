@@ -58,7 +58,7 @@ use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
     write_uefi_warm_reset_limit_err_into,
 };
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
-use cranos_runtime::page_copies::StartPages;
+use cranos_runtime::start_reads::end_of_start;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::time_zone::Zone;
@@ -3088,7 +3088,7 @@ impl Guest<'_> {
             b.shutdown_reason = String::from("timeout");
             return Ok(Some(Slice::Ended));
         }
-        if b.looks_at_start && now_ns.saturating_sub(boot_start_ns) >= StartPages::LOOK_NS {
+        if b.looks_at_start && now_ns >= end_of_start(boot_start_ns, agent_host.first_picture_ns()) {
             b.looks_at_start = false;
             if let Some(copy) = &b.copy {
                 copy.learn(npt.changed_pages());
@@ -5362,7 +5362,7 @@ impl Guest<'_> {
             self.deadline_ns,
             waits.then(|| now_ns + LOOK_AGAIN_NS),
             (shows_screen && b.draws).then(|| b.last_fb_present_ns + FB_PRESENT_INTERVAL_NS),
-            b.looks_at_start.then(|| b.boot_start_ns + StartPages::LOOK_NS),
+            b.looks_at_start.then(|| end_of_start(b.boot_start_ns, self.agent_host.first_picture_ns())),
             (self.cfg.role == Role::Preparation).then(|| self.preparation.next_look_ns()),
         ];
         times.into_iter().flatten().min().unwrap_or(u64::MAX)
@@ -5499,6 +5499,10 @@ impl Guest<'_> {
             ) == FbBlitOutcome::Presented
         {
             self.frames_presented = self.frames_presented.saturating_add(1);
+        }
+        // A person can close a program soon after its first picture. Such a container teaches the next one too.
+        if let Some(copy) = b.copy.as_ref().filter(|_| b.looks_at_start && self.agent_host.first_picture_ns().is_some()) {
+            copy.learn(b.npt.changed_pages());
         }
         // Unmap only this departing Windows VM binding's v2 windows & labels before dropping
         // the window lease and reporting final telemetry so `cow_overlay_full`, stop, timeout,

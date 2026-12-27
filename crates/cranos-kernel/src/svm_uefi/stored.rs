@@ -30,7 +30,7 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     write_stored_guest_status_json_into,
 };
 use cranos_runtime::npt_plan::PAGE_2M;
-use cranos_runtime::page_copies::PageSet;
+use cranos_runtime::page_copies::{PageSet, StartPages};
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
 use cranos_runtime::win_platform::{AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet};
 use cranos_runtime::win_snapshot::{
@@ -66,6 +66,8 @@ pub(super) struct StoredGuest {
     quiet: bool,
     /// What its containers changed after their start.
     start_pages: SpinMutex<StartPages>,
+    /// The hash of the record of this copy on the disk.
+    record: SpinMutex<Option<[u8; 32]>>,
     /// The copy is on the disk, or its save had its turn.
     saved: AtomicBool,
     starts: AtomicU64,
@@ -306,6 +308,7 @@ pub(super) fn keep(
         agent: guest.agent,
         quiet,
         start_pages: SpinMutex::default(),
+        record: SpinMutex::new(None),
         saved: AtomicBool::new(false),
         starts: AtomicU64::new(0),
     });

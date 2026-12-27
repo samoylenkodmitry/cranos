@@ -197,6 +197,7 @@ pub fn poll() {
         base.next_try_ns = now + FIRST_NS;
     }
     stored::disk::save();
+    stored::disk::save_pages();
     if stored::is_there() {
         base.disk_asked = false;
         // A program can need the memory of the copy. Its start comes before the next load.

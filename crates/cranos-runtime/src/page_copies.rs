@@ -15,6 +15,11 @@ use crate::npt_plan::{PAGE_2M, PAGE_4K};
 /// The pages of one piece.
 pub const PAGES: usize = (PAGE_2M / PAGE_4K) as usize;
 
+const NAME: &[u8; 16] = b"cranos pages 1\0\0";
+const HEAD: usize = NAME.len() + 32 + 4;
+/// The number of a piece and its bits.
+const ROW: usize = 4 + PAGES / 8;
+
 /// Pages of the memory of a guest, with one bit for each page of a piece.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageSet(BTreeMap<usize, [u64; PAGES / 64]>);
@@ -73,6 +78,32 @@ impl PageSet {
     /// The number of the pages.
     pub fn count(&self) -> usize {
         self.0.values().map(count).sum()
+    }
+
+    /// The set in bytes, for the container of the stored guest `of`.
+    pub fn to_bytes(&self, of: &[u8; 32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEAD + self.0.len() * ROW);
+        bytes.extend_from_slice(NAME);
+        bytes.extend_from_slice(of);
+        bytes.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
+        for (&piece, bits) in &self.0 {
+            bytes.extend_from_slice(&(piece as u32).to_le_bytes());
+            bits.iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
+        }
+        bytes
+    }
+
+    /// The set from [`Self::to_bytes`]. `None`: it belongs to another stored guest, or it is damaged.
+    pub fn from_bytes(bytes: &[u8], of: &[u8; 32]) -> Option<Self> {
+        let rows = bytes.strip_prefix(NAME)?.strip_prefix(of)?;
+        let (count, rows) = rows.split_first_chunk::<4>()?;
+        let rows = rows.get(..(u32::from_le_bytes(*count) as usize).checked_mul(ROW)?)?;
+        let row = |row: &[u8]| {
+            let (piece, bits) = row.split_first_chunk::<4>()?;
+            let word = |at: usize| bits[at * 8..].first_chunk::<8>().map_or(0, |word| u64::from_le_bytes(*word));
+            Some((u32::from_le_bytes(*piece) as usize, core::array::from_fn(word)))
+        };
+        rows.chunks_exact(ROW).map(row).collect::<Option<_>>().map(Self)
     }
 
     // The pages that are in both sets.
@@ -137,11 +168,12 @@ fn pages_of(bits: &[u64; PAGES / 64]) -> impl Iterator<Item = usize> + '_ {
 pub struct StartPages {
     last: Option<PageSet>,
     known: Arc<PageSet>,
+    // What the disk has.
+    saved: Arc<PageSet>,
+    is_new: bool,
 }
 
 impl StartPages {
-    /// CranOS looks at a container this long after its start.
-    pub const LOOK_NS: u64 = 30_000_000_000;
     /// A quarter of the memory of a guest with 4 GiB. A copy of it takes less than a quarter of a second.
     pub const MOST: usize = 1 << 18;
 
@@ -154,10 +186,28 @@ impl StartPages {
             .map_or_else(|| changed.clone(), |last| last.both(&changed));
         self.known = Arc::new(known.up_to(Self::MOST));
         self.last = Some(changed);
+        let same = self.known.both(&self.saved).count();
+        let most = self.known.count().max(self.saved.count());
+        self.is_new = most - same > most / 8;
+    }
+
+    /// The pages from the disk. The next container counts alone when there are none.
+    pub fn from_disk(saved: PageSet) -> Self {
+        let known = Arc::new(saved.up_to(Self::MOST));
+        let last = (known.count() > 0).then(|| PageSet::clone(&known));
+        Self { last, saved: known.clone(), known, is_new: false }
     }
 
     pub fn known(&self) -> Arc<PageSet> {
         self.known.clone()
+    }
+
+    /// The pages for the disk, when more than an eighth of them is new or gone.
+    pub fn take_for_disk(&mut self) -> Option<Arc<PageSet>> {
+        core::mem::take(&mut self.is_new).then(|| {
+            self.saved = self.known.clone();
+            self.known()
+        })
     }
 }
 

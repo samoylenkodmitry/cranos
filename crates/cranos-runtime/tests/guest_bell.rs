@@ -1,4 +1,4 @@
-use cranos_runtime::guest_bell::GuestBell;
+use cranos_runtime::guest_bell::{GuestBell, NextRequest};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
@@ -82,4 +82,25 @@ fn no_request_is_lost_between_the_question_and_the_sleep() {
         }
         drop(console);
     });
+}
+
+#[test]
+fn only_the_first_questions_after_a_reply_wait() {
+    let next = NextRequest::new();
+    assert!(!next.waits(), "a program that has replied to nothing goes to rest");
+    for _ in 0..2 {
+        next.replied();
+        let waits = (0..1000).filter(|_| next.waits()).count();
+        assert_eq!(waits, NextRequest::QUESTIONS as usize);
+        assert!(!next.waits(), "a program at rest never waits again without a reply");
+    }
+}
+
+#[test]
+fn a_chain_of_requests_always_waits() {
+    let next = NextRequest::new();
+    for _ in 0..1000 {
+        next.replied();
+        assert!((0..NextRequest::QUESTIONS).all(|_| next.waits()));
+    }
 }

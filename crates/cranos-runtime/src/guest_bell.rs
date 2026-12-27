@@ -1,7 +1,7 @@
 //! The bell of a program in a guest that waits for the desktop. The program says that it goes to sleep and
 //! then reads its console. CranOS rings when there is work: it writes one byte to this console. So the
 //! guest and its processors rest between two requests. A program that never says it asks by itself.
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// The program has not used the bell since its start.
 const UNUSED: u8 = 0;
@@ -56,6 +56,42 @@ impl GuestBell {
     /// its next turn. A program with the bell gets a byte.
     pub fn keeps_awake(&self, has_work: bool) -> bool {
         has_work && self.0.load(Ordering::SeqCst) != AWAKE
+    }
+}
+
+/// A program in a guest asks for its next request. The next one often follows its reply at once, so the first
+/// questions after a reply wait in CranOS for a moment. A question later than that gets its answer without a
+/// wait, and the program goes to rest as before.
+pub struct NextRequest(AtomicU32);
+
+impl NextRequest {
+    /// The storage service takes its first nap after this number of questions.
+    pub const QUESTIONS: u32 = 64;
+
+    /// A program that has replied to nothing yet does not wait.
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(Self::QUESTIONS))
+    }
+
+    pub fn replied(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    /// Call this once for each question. Returns whether this question waits.
+    pub fn waits(&self) -> bool {
+        // Only the processor of the program calls this, so the two steps need no lock.
+        let asked = self.0.load(Ordering::Relaxed);
+        if asked >= Self::QUESTIONS {
+            return false;
+        }
+        self.0.store(asked + 1, Ordering::Relaxed);
+        true
+    }
+}
+
+impl Default for NextRequest {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

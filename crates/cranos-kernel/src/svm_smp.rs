@@ -103,6 +103,9 @@ const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const HALT_POLL_START_US: u64 = 4;
 const HALT_POLL_MAX_US: u64 = 30;
+/// The storage service waits in CranOS for this time at a question without a request, see
+/// `Service::waits_for_next`.
+const SERVICE_WAIT_US: u64 = 16;
 
 /// Reusable DMA pages (`vmcb`, `hsave`, `host_vmcb`) per secondary vCPU slot.
 #[derive(Clone, Copy)]
@@ -3355,6 +3358,34 @@ pub(super) unsafe fn run_vcpu_slice(
                                 HC_STORAGE_SVC_RECV => handle_storage_svc_recv,
                                 _ => handle_storage_svc_send,
                             };
+                            if let Some(service) = shared.storage_service
+                                && hc == HC_STORAGE_SVC_RECV
+                                && regs.rcx != 0
+                                && service.waits_for_next()
+                            {
+                                // The next request often follows at once.
+                                let limit = SERVICE_WAIT_US * (shared.tsc_hz / 1_000_000).max(1);
+                                let began = core::arch::x86_64::_rdtsc();
+                                service.set_polling(true);
+                                loop {
+                                    let at = core::arch::x86_64::_rdtsc();
+                                    if service.has_news()
+                                        || at.wrapping_sub(began) >= limit
+                                        || shared.is_stopping_or_frozen()
+                                        || notify.has_any_irr()
+                                        || vlapic.timer_due(at)
+                                        || shared.vcpu0_dev_irq_hint.load(Ordering::Acquire)
+                                        || shared.has_free_blk_reply()
+                                        || pool_ap_idx.is_some_and(|ap| {
+                                            pool::needs_worker(at) || pool::is_worker_draining_fast(ap)
+                                        })
+                                    {
+                                        break;
+                                    }
+                                    core::hint::spin_loop();
+                                }
+                                service.set_polling(false);
+                            }
                             let result = if let Some(service) = shared.storage_service {
                                 handler(service, &shared.mem, rd_u64(v, SAVE_CR3), regs.rbx, regs.rcx as usize)
                             } else {
@@ -4073,9 +4104,10 @@ fn serve_disks(
     let image = &SMP_APP_BLK_CHANNELS[slot_idx];
     let mut ended = file.as_mut().is_some_and(|file| image.service_once(file));
     if ended {
-        let (bytes, ns) = image.last_reply();
+        let [bytes, ns, until_taken] = image.last_reply();
         shared.start.mark(Step::Read, crate::cpu::now_nanos);
         shared.start.read(bytes, ns);
+        shared.start.part(Part::Taken, || until_taken);
     }
     ended |= volume
         .as_mut()

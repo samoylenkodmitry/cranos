@@ -2070,6 +2070,95 @@ def run_test(
                     flush=True,
                 )
 
+            # 32. Intel VT-x Phase 33: Live 32-Thread Sleep & pstate_ctl Ordering Gate,
+            #     Short-Wait Zero-Copy Storage Reply Gate & Warm Desktop Auto-Prep Isolation
+            #     (CRNVTX33)!
+            p33_code, raw_p33 = client.post_json("/vm/vtx_live_sleep_zerocopy_autoprep_probe", {})
+            p33_resp = json.loads(raw_p33)
+            print(
+                f"POST /vm/vtx_live_sleep_zerocopy_autoprep_probe -> HTTP {p33_code}: {json.dumps(p33_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p33_code == 200, (p33_code, p33_resp)
+                assert p33_resp["supported"] is True, p33_resp
+                assert p33_resp["ok"] is True, p33_resp
+                assert p33_resp["error"] is None, p33_resp
+                assert p33_resp["arena_bytes_mid"] == 0, p33_resp
+                assert p33_resp["all_4_simultaneous"] is True, p33_resp
+                p33_apics = [
+                    p33_resp["live_sleep_host_apic"],
+                    p33_resp["ovmf_storage_host_apic"],
+                    p33_resp["autoprep_host_apic"],
+                    p33_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p33_apics)) == 4, p33_resp
+                assert p33_resp["interactive_vpid"] > 0, p33_resp
+                assert p33_resp["ovmf_vpid"] > 0, p33_resp
+                assert p33_resp["interactive_vpid"] != p33_resp["ovmf_vpid"], p33_resp
+                assert p33_resp["interactive_ok"] is True, p33_resp
+                assert p33_resp["ovmf_ok"] is True, p33_resp
+                assert p33_resp["ovmf_pid"] == 4001, p33_resp
+                assert 0 < p33_resp["interactive_p99_us"] < 8_333, p33_resp
+                assert p33_resp["interactive_budget_violations"] == 0, p33_resp
+                assert p33_resp["ordered_parallel_wakes_ok"] >= 100, p33_resp
+                assert p33_resp["idle_reconciliations_ok"] >= 100, p33_resp
+                assert p33_resp["live_pstate_drifts_now"] == 0, p33_resp
+                assert p33_resp["unordered_wake_rejects"] >= 50, p33_resp
+                assert p33_resp["silent_spin_loops_rejected"] >= 50, p33_resp
+                assert p33_resp["pstate_ctl_drifts_rejected"] >= 50, p33_resp
+                assert p33_resp["stale_pstate_domain_holds_rejected"] >= 50, p33_resp
+                assert p33_resp["zero_copy_replies_ok"] >= 100, p33_resp
+                assert 0 < p33_resp["max_poll_wait_us"] <= 16, p33_resp
+                assert p33_resp["spurious_timer_naps_accepted"] == 0, p33_resp
+                assert p33_resp["spurious_timer_naps_rejected"] >= 50, p33_resp
+                assert p33_resp["wait_budget_overruns_rejected"] >= 50, p33_resp
+                assert p33_resp["partial_truncations_rejected"] >= 50, p33_resp
+                assert p33_resp["extra_copy_bytes_total"] == 0, p33_resp
+                assert p33_resp["autoprep_cycles_ok"] >= 100, p33_resp
+                assert p33_resp["prepared_clicks_ok"] >= 100, p33_resp
+                assert p33_resp["leaked_background_sessions"] == 0, p33_resp
+                assert p33_resp["foreground_collisions"] == 0, p33_resp
+                assert p33_resp["foreground_contentions_blocked"] >= 50, p33_resp
+                assert p33_resp["unowned_leak_attempts_blocked"] >= 50, p33_resp
+                assert p33_resp["click_regressions_rejected"] >= 100, p33_resp
+                assert 0 < p33_resp["max_click_guest_runs"] <= 400, p33_resp
+                assert 0 < p33_resp["max_click_latency_us"] < 25_000, p33_resp
+                assert p33_resp["total_click_disk_reads"] == 0, p33_resp
+                assert p33_resp["leaked_user_sessions"] == 0, p33_resp
+                assert p33_resp["leaked_autoprep_slots"] == 0, p33_resp
+                assert p33_resp["total_invalid_probes_rejected"] >= 1000, p33_resp
+                assert p33_resp["prefix_json_preserved_ok"] is True, p33_resp
+                assert p33_resp["crnvtx33_receipt_ok"] is True, p33_resp
+                assert p33_resp["crnvtx33_tamper_rejected"] is True, p33_resp
+                assert p33_resp["arena_bytes_after"] == 0, p33_resp
+                print(
+                    f"PASS Intel VT-x Phase 33 Live 32-Thread Sleep + Zero-Copy Storage + Warm Auto-Prep (CRNVTX33): "
+                    f"real_linux={p33_resp['real_linux_present']} ovmf={p33_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p33_apics}) p99={p33_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"slp=(wakes:{p33_resp['ordered_parallel_wakes_ok']},idle:{p33_resp['idle_reconciliations_ok']},"
+                    f"drift:0,spin_rej:{p33_resp['silent_spin_loops_rejected']},ctl_rej:{p33_resp['pstate_ctl_drifts_rejected']}) "
+                    f"stor=(zc:{p33_resp['zero_copy_replies_ok']},wait:{p33_resp['max_poll_wait_us']}us<=16,"
+                    f"naps:0/{p33_resp['spurious_timer_naps_rejected']},extra:0B) "
+                    f"ap=(cyc:{p33_resp['autoprep_cycles_ok']},clicks:{p33_resp['prepared_clicks_ok']},"
+                    f"runs:{p33_resp['max_click_guest_runs']}<=400,lat:{p33_resp['max_click_latency_us']}us<25ms,"
+                    f"disk:0,leaks:0/0/0) rej={p33_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p33_resp['arena_bytes_mid']},after:{p33_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p33_code == 501, (p33_code, p33_resp)
+                assert p33_resp["supported"] is False, p33_resp
+                assert p33_resp["ok"] is False, p33_resp
+                assert isinstance(p33_resp["error"], str) and p33_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p33_resp
+                print(
+                    f"PASS Intel VT-x Phase 33 LiveSleep/ZeroCopy/AutoPrep probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p33_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

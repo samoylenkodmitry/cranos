@@ -8,10 +8,11 @@ use crate::math::{
     f32_exp, f32_sqrt, rms_norm_in_place, rms_norm_slice, scale_in_place, sigmoid,
     sigmoid_mul_in_place, silu, silu_mul_in_place, softmax_in_place, softplus, sum_sq_slice,
 };
-use crate::model::ParallelRunner;
+use crate::model::{ParallelRunner, matmul_f32_batch_ptr};
 use crate::quant::{
     QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4, dot_f32_vec,
-    f32_to_f16_slice, matmul_batch_row_range, matvec_row_range, needs_q8_0, needs_q8_k,
+    f32_to_f16_slice, matmul_batch_row_range, matmul_batch_row_range_ptr, matvec_row_range,
+    needs_q8_0, needs_q8_k,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -247,6 +248,7 @@ pub struct Qwen4ExpState {
     idx_k_raw: Vec<f32>,
     idx_q: Vec<f32>,
     idx_scores: Vec<(f32, usize)>,
+    idx_pool_bits: Vec<u64>,
     idx_sel_toks: Vec<usize>,
     router_logits: Vec<f32>,
     shexp_gate: Vec<f32>,
@@ -254,6 +256,8 @@ pub struct Qwen4ExpState {
     shexp_out: Vec<f32>,
     quant_in: QuantInput,
     moe_scratch: Qwen4MoeScratch,
+    mtp_eh_buf: Vec<f32>,
+    mtp_eh_qs: Vec<QuantInput>,
 }
 
 impl Qwen4ExpState {
@@ -419,6 +423,11 @@ impl Qwen4ExpState {
                 Vec::new()
             },
             idx_scores: Vec::with_capacity(if has_idx { max_pools } else { 0 }),
+            idx_pool_bits: if has_idx && max_pools > 0 {
+                vec![0u64; max_pools.div_ceil(64)]
+            } else {
+                Vec::new()
+            },
             idx_sel_toks: Vec::with_capacity(if has_idx && max_pools > 0 {
                 c.idx_top_k + c.idx_kpool
             } else {
@@ -442,6 +451,10 @@ impl Qwen4ExpState {
             },
             quant_in: QuantInput::with_max_dim(max_q_dim),
             moe_scratch: Qwen4MoeScratch::new(c.embed_dim, c.ff_exp, c.n_experts_used),
+            mtp_eh_buf: vec![0.0; c.hc_count * 2 * c.embed_dim],
+            mtp_eh_qs: (0..c.hc_count)
+                .map(|_| QuantInput::with_max_dim(c.embed_dim * 2))
+                .collect(),
         }
     }
 
@@ -818,6 +831,194 @@ fn matvec_par(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn matvec_pair_par(
+    wa: Qwen4Mat<'_>,
+    wb: Qwen4Mat<'_>,
+    x: &[f32],
+    q: &QuantInput,
+    a_out: &mut [f32],
+    b_out: &mut [f32],
+    caps: SimdCaps,
+    runner: &dyn ParallelRunner,
+) {
+    let ra = wa.rows;
+    let rb = wb.rows;
+    let total_rows = ra + rb;
+    if total_rows == 0 {
+        return;
+    }
+    let workers = runner.worker_count().max(1);
+    if workers == 1 || total_rows < 64 {
+        matvec_row_range(wa.ty, wa.data, wa.cols, 0, ra, x, q, &mut a_out[..ra], caps);
+        matvec_row_range(wb.ty, wb.data, wb.cols, 0, rb, x, q, &mut b_out[..rb], caps);
+        return;
+    }
+    let a_addr = a_out.as_mut_ptr() as usize;
+    let b_addr = b_out.as_mut_ptr() as usize;
+    runner.run_parallel(&|wid, total| {
+        let chunk = ((total_rows.div_ceil(total) + 3) & !3).max(4);
+        let s = (wid * chunk).min(total_rows);
+        let e = (s + chunk).min(total_rows);
+        if s >= e {
+            return;
+        }
+        if s < ra {
+            let ea = e.min(ra);
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((a_addr as *mut f32).add(s), ea - s) };
+            matvec_row_range(wa.ty, wa.data, wa.cols, s, ea, x, q, dst, caps);
+        }
+        if e > ra {
+            let sb = s.saturating_sub(ra);
+            let eb = e - ra;
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((b_addr as *mut f32).add(sb), eb - sb) };
+            matvec_row_range(wb.ty, wb.data, wb.cols, sb, eb, x, q, dst, caps);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matvec_qkv_par(
+    wq: Qwen4Mat<'_>,
+    wk: Qwen4Mat<'_>,
+    wv: Qwen4Mat<'_>,
+    x: &[f32],
+    q: &QuantInput,
+    q_out: &mut [f32],
+    k_out: &mut [f32],
+    v_out: &mut [f32],
+    caps: SimdCaps,
+    runner: &dyn ParallelRunner,
+) {
+    let rq = wq.rows;
+    let rk = wk.rows;
+    let rv = wv.rows;
+    let rqk = rq + rk;
+    let total_rows = rqk + rv;
+    if total_rows == 0 {
+        return;
+    }
+    let workers = runner.worker_count().max(1);
+    if workers == 1 || total_rows < 64 {
+        matvec_row_range(wq.ty, wq.data, wq.cols, 0, rq, x, q, &mut q_out[..rq], caps);
+        matvec_row_range(wk.ty, wk.data, wk.cols, 0, rk, x, q, &mut k_out[..rk], caps);
+        matvec_row_range(wv.ty, wv.data, wv.cols, 0, rv, x, q, &mut v_out[..rv], caps);
+        return;
+    }
+    let q_addr = q_out.as_mut_ptr() as usize;
+    let k_addr = k_out.as_mut_ptr() as usize;
+    let v_addr = v_out.as_mut_ptr() as usize;
+    runner.run_parallel(&|wid, total| {
+        let chunk = ((total_rows.div_ceil(total) + 3) & !3).max(4);
+        let s = (wid * chunk).min(total_rows);
+        let e = (s + chunk).min(total_rows);
+        if s >= e {
+            return;
+        }
+        if s < rq {
+            let eq = e.min(rq);
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((q_addr as *mut f32).add(s), eq - s) };
+            matvec_row_range(wq.ty, wq.data, wq.cols, s, eq, x, q, dst, caps);
+        }
+        if e > rq && s < rqk {
+            let ks = s.saturating_sub(rq);
+            let ke = e.min(rqk) - rq;
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((k_addr as *mut f32).add(ks), ke - ks) };
+            matvec_row_range(wk.ty, wk.data, wk.cols, ks, ke, x, q, dst, caps);
+        }
+        if e > rqk {
+            let vs = s.saturating_sub(rqk);
+            let ve = e - rqk;
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((v_addr as *mut f32).add(vs), ve - vs) };
+            matvec_row_range(wv.ty, wv.data, wv.cols, vs, ve, x, q, dst, caps);
+        }
+    });
+}
+
+fn matmul_batch_rows_par(
+    w: Qwen4Mat<'_>,
+    x_buf: &[f32],
+    x_qs: &mut [QuantInput],
+    b: usize,
+    out_buf: &mut [f32],
+    caps: SimdCaps,
+    runner: &dyn ParallelRunner,
+) {
+    let cols = w.cols;
+    let rows = w.rows;
+    if b == 0 || rows == 0 {
+        return;
+    }
+    let want_q8_0 = needs_q8_0(w.ty);
+    let want_q8_k = needs_q8_k(w.ty);
+    if want_q8_0 || want_q8_k {
+        for (t, xq) in x_qs.iter_mut().take(b).enumerate() {
+            let x = &x_buf[t * cols..(t + 1) * cols];
+            if want_q8_0 {
+                xq.prepare_q8_0(x);
+            }
+            if want_q8_k {
+                xq.prepare_q8_k_fast(x, caps);
+            }
+        }
+    }
+    let workers = runner.worker_count().max(1);
+    let f32_aligned = w.ty == GgmlType::F32
+        && (w.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+        && w.data.len() >= rows * cols * 4;
+    let out_addr = out_buf.as_mut_ptr() as usize;
+
+    let run_range = |rs: usize, re: usize| {
+        if f32_aligned {
+            let wf =
+                unsafe { core::slice::from_raw_parts(w.data.as_ptr() as *const f32, rows * cols) };
+            unsafe {
+                matmul_f32_batch_ptr(wf, cols, rs, re, x_buf, cols, b, out_addr as *mut f32, rows);
+            }
+            return;
+        }
+        let mut xf: [&[f32]; 8] = [&[]; 8];
+        let mut xq: [&QuantInput; 8] = [&x_qs[0]; 8];
+        let n_b = b.min(8);
+        for t in 0..n_b {
+            xf[t] = &x_buf[t * cols..(t + 1) * cols];
+            xq[t] = &x_qs[t];
+        }
+        unsafe {
+            matmul_batch_row_range_ptr(
+                w.ty,
+                w.data,
+                cols,
+                rs,
+                re,
+                &xf[..n_b],
+                &xq[..n_b],
+                out_addr as *mut f32,
+                rows,
+                caps,
+            );
+        }
+    };
+
+    if workers == 1 || rows < 64 {
+        run_range(0, rows);
+        return;
+    }
+    runner.run_parallel(&|wid, total| {
+        let chunk = ((rows.div_ceil(total) + 3) & !3).max(4);
+        let s = (wid * chunk).min(rows);
+        let e = (s + chunk).min(rows);
+        if s < e {
+            run_range(s, e);
+        }
+    });
+}
+
 impl<'a> Qwen4ExpModel<'a> {
     pub fn load(
         gguf: &GgufFile<'a>,
@@ -909,13 +1110,25 @@ impl<'a> Qwen4ExpModel<'a> {
             arch_k(&mut key_buf, "attention.indexer.top_k");
             gguf.get_u64(&key_buf).unwrap_or(2048) as usize
         };
-        let compress_ratios = {
-            arch_k(&mut key_buf, "attention.compress_ratios");
-            gguf.get_u32_or_array(&key_buf, block_count)
+        let compress_ratios_slice = gguf.get_arch_u32_slice(&arch, "attention.compress_ratios");
+        let mut cr_scratch = Vec::new();
+        let compress_ratios: &[u32] = if let Some(s) = compress_ratios_slice {
+            s
+        } else if gguf.read_arch_u32_or_array_into(
+            &arch,
+            "attention.compress_ratios",
+            block_count,
+            &mut cr_scratch,
+        ) {
+            &cr_scratch
+        } else {
+            &[]
         };
         let idx_kpool = compress_ratios
-            .as_ref()
-            .and_then(|v| v.iter().take(n_layers).copied().find(|&r| r > 0))
+            .iter()
+            .take(n_layers)
+            .copied()
+            .find(|&r| r > 0)
             .unwrap_or(0) as usize;
 
         let ssm_d_conv = {
@@ -955,11 +1168,16 @@ impl<'a> Qwen4ExpModel<'a> {
         if n_experts_used > 16 {
             return Err("qwen4exp n_experts_used exceeds 16");
         }
+        let mut ff_exp_scratch = Vec::new();
         let ff_exp = {
             arch_k(&mut key_buf, "expert_feed_forward_length");
-            gguf.get_u32_or_array(&key_buf, block_count)
-                .and_then(|v| v.first().copied())
-                .unwrap_or(512) as usize
+            if let Some(s) = gguf.get_u32_slice(&key_buf) {
+                s.first().copied().unwrap_or(512) as usize
+            } else if gguf.read_u32_or_array_into(&key_buf, block_count, &mut ff_exp_scratch) {
+                ff_exp_scratch.first().copied().unwrap_or(512) as usize
+            } else {
+                512
+            }
         };
         let ff_shexp = {
             arch_k(&mut key_buf, "expert_shared_feed_forward_length");
@@ -976,7 +1194,15 @@ impl<'a> Qwen4ExpModel<'a> {
         };
         let is_recr: Vec<bool> = {
             arch_k(&mut key_buf, "attention.recurrent_layers");
-            if let Some(arr) = gguf.get_bool_array(&key_buf) {
+            if let Some(arr) = gguf.get_bool_slice(&key_buf) {
+                (0..n_layers)
+                    .map(|i| {
+                        arr.get(i)
+                            .copied()
+                            .unwrap_or((i + 1) % full_attn_interval != 0)
+                    })
+                    .collect()
+            } else if let Some(arr) = gguf.get_bool_array(&key_buf) {
                 (0..n_layers)
                     .map(|i| {
                         arr.get(i)
@@ -991,15 +1217,18 @@ impl<'a> Qwen4ExpModel<'a> {
             }
         };
 
-        let ple_layers_arr = {
+        let ple_layer = {
             arch_k(&mut key_buf, "ple.layers");
-            gguf.get_u32_or_array(&key_buf, 1)
-        };
-        let ple_layer = ple_layers_arr
-            .as_ref()
-            .and_then(|v| v.first().copied())
+            if let Some(s) = gguf.get_u32_slice(&key_buf) {
+                s.first().copied()
+            } else if gguf.read_u32_or_array_into(&key_buf, 1, &mut ff_exp_scratch) {
+                ff_exp_scratch.first().copied()
+            } else {
+                None
+            }
             .map(|v| v as usize)
-            .filter(|&l| l < n_layers);
+            .filter(|&l| l < n_layers)
+        };
         let (
             ple_ngram_size,
             ple_heads_per_ngram,
@@ -1107,10 +1336,7 @@ impl<'a> Qwen4ExpModel<'a> {
                 n_attn_layers += 1;
                 (0, s)
             };
-            let cr = compress_ratios
-                .as_ref()
-                .and_then(|v| v.get(il).copied())
-                .unwrap_or(0) as usize;
+            let cr = compress_ratios.get(il).copied().unwrap_or(0) as usize;
             let (layer, layer_bytes) = load_layer(
                 gguf,
                 &mut key_buf,
@@ -1131,8 +1357,8 @@ impl<'a> Qwen4ExpModel<'a> {
             blk_key(&mut key_buf, n_layers, "nextn.eh_proj.weight"),
         ) {
             let cr = compress_ratios
-                .as_ref()
-                .and_then(|v| v.get(n_layers).copied())
+                .get(n_layers)
+                .copied()
                 .unwrap_or(idx_kpool as u32) as usize;
             let (layer, _) = load_layer(
                 gguf,
@@ -1359,7 +1585,7 @@ impl<'a> Qwen4ExpModel<'a> {
         let Some(layer) = self.layers.get(layer_idx) else {
             return;
         };
-        self.eval_routed_experts_layer(layer, cur, top_idx, top_w, out, runner, scratch);
+        self.eval_routed_experts_layer(layer, cur, top_idx, top_w, out, runner, scratch, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1372,6 +1598,7 @@ impl<'a> Qwen4ExpModel<'a> {
         out: &mut [f32],
         runner: &dyn ParallelRunner,
         scratch: &mut Qwen4MoeScratch,
+        prepare_cur: bool,
     ) {
         let embed = self.config.embed_dim;
         let ff = self.config.ff_exp;
@@ -1385,12 +1612,14 @@ impl<'a> Qwen4ExpModel<'a> {
         }
         let caps = self.caps;
 
-        prepare_quant_caps(
-            cur,
-            &mut scratch.cur_q,
-            &[l.ffn_gate_exps.ty, l.ffn_up_exps.ty],
-            caps,
-        );
+        if prepare_cur {
+            prepare_quant_caps(
+                cur,
+                &mut scratch.cur_q,
+                &[l.ffn_gate_exps.ty, l.ffn_up_exps.ty],
+                caps,
+            );
+        }
 
         let gate_exps = l.ffn_gate_exps;
         let up_exps = l.ffn_up_exps;
@@ -2054,18 +2283,12 @@ impl<'a> Qwen4ExpModel<'a> {
             &[ple.key.ty, ple.value.ty],
             self.caps,
         );
-        matvec_par(
+        matvec_pair_par(
             ple.key,
-            &state.ple_emb,
-            &state.quant_in,
-            &mut state.ple_key,
-            self.caps,
-            runner,
-        );
-        matvec_par(
             ple.value,
             &state.ple_emb,
             &state.quant_in,
+            &mut state.ple_key,
             &mut state.ple_val,
             self.caps,
             runner,
@@ -2195,18 +2418,12 @@ impl<'a> Qwen4ExpModel<'a> {
             let wqkv = dn.qkv.unwrap();
             let wg = dn.gate.unwrap();
             prepare_quant_caps(&state.cur, &mut state.quant_in, &[wqkv.ty, wg.ty], caps);
-            matvec_par(
+            matvec_pair_par(
                 wqkv,
-                &state.cur,
-                &state.quant_in,
-                &mut state.qkv_buf[..conv_dim],
-                caps,
-                runner,
-            );
-            matvec_par(
                 wg,
                 &state.cur,
                 &state.quant_in,
+                &mut state.qkv_buf[..conv_dim],
                 &mut state.z_buf,
                 caps,
                 runner,
@@ -2404,6 +2621,27 @@ impl<'a> Qwen4ExpModel<'a> {
         let rc = &self.rope_cos[pos * half..(pos + 1) * half];
         let rs = &self.rope_sin[pos * half..(pos + 1) * half];
 
+        // Quantize `state.cur` once across indexer projections and Q/K/V weights.
+        {
+            let mut tys = [
+                qsa.wq.ty,
+                qsa.wk.ty,
+                qsa.wv.ty,
+                GgmlType::F32,
+                GgmlType::F32,
+            ];
+            let mut n_tys = 3usize;
+            if let Some(m) = qsa.idx_k_proj {
+                tys[n_tys] = m.ty;
+                n_tys += 1;
+            }
+            if let Some(m) = qsa.idx_q_proj {
+                tys[n_tys] = m.ty;
+                n_tys += 1;
+            }
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &tys[..n_tys], caps);
+        }
+
         // Update QSA pooled indexer key cache (exact mean-of-4 -> rms_norm -> IMRoPE(first_pos)).
         let use_sparse = if let (Some(ik_proj), Some(iq_proj)) = (qsa.idx_k_proj, qsa.idx_q_proj)
             && qsa.compress_ratio > 1
@@ -2411,7 +2649,6 @@ impl<'a> Qwen4ExpModel<'a> {
             let kpool = qsa.compress_ratio;
             let id = c.idx_head_dim;
             let acc_base = attn_slot * id;
-            prepare_quant_caps(&state.cur, &mut state.quant_in, &[ik_proj.ty], caps);
             matvec_row_range(
                 ik_proj.ty,
                 ik_proj.data,
@@ -2453,7 +2690,6 @@ impl<'a> Qwen4ExpModel<'a> {
             let top_pools = c.idx_top_k / kpool;
             if n_pool > top_pools {
                 let inh = c.idx_n_heads;
-                prepare_quant_caps(&state.cur, &mut state.quant_in, &[iq_proj.ty], caps);
                 matvec_par(
                     iq_proj,
                     &state.cur,
@@ -2494,17 +2730,27 @@ impl<'a> Qwen4ExpModel<'a> {
                 state.idx_scores.select_nth_unstable_by(top_pools, |a, b| {
                     b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
                 });
-                state.idx_sel_toks.clear();
+                let n_words = n_pool.div_ceil(64);
+                state.idx_pool_bits[..n_words].fill(0);
                 for &(_, b) in &state.idx_scores[..top_pools] {
-                    let base_t = b * kpool;
-                    for off in 0..kpool {
-                        state.idx_sel_toks.push(base_t + off);
+                    state.idx_pool_bits[b >> 6] |= 1u64 << (b & 63);
+                }
+                state.idx_sel_toks.clear();
+                for (wi, &word_ro) in state.idx_pool_bits[..n_words].iter().enumerate() {
+                    let mut w = word_ro;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let b = (wi << 6) + bit;
+                        let base_t = b * kpool;
+                        for off in 0..kpool {
+                            state.idx_sel_toks.push(base_t + off);
+                        }
                     }
                 }
                 for t in n_pool * kpool..seq_len {
                     state.idx_sel_toks.push(t);
                 }
-                state.idx_sel_toks.sort_unstable();
                 true
             } else {
                 false
@@ -2513,32 +2759,14 @@ impl<'a> Qwen4ExpModel<'a> {
             false
         };
 
-        prepare_quant_caps(
-            &state.cur,
-            &mut state.quant_in,
-            &[qsa.wq.ty, qsa.wk.ty, qsa.wv.ty],
-            caps,
-        );
-        matvec_par(
+        matvec_qkv_par(
             qsa.wq,
-            &state.cur,
-            &state.quant_in,
-            &mut state.q_full,
-            caps,
-            runner,
-        );
-        matvec_par(
             qsa.wk,
-            &state.cur,
-            &state.quant_in,
-            &mut state.k_buf,
-            caps,
-            runner,
-        );
-        matvec_par(
             qsa.wv,
             &state.cur,
             &state.quant_in,
+            &mut state.q_full,
+            &mut state.k_buf,
             &mut state.v_buf,
             caps,
             runner,
@@ -2733,8 +2961,33 @@ impl<'a> Qwen4ExpModel<'a> {
         let k = c.n_experts_used;
         let caps = self.caps;
 
+        // Quantize `state.cur` once across router, routed experts, and shared expert.
+        {
+            let mut tys = [
+                l.ffn_gate_inp.ty,
+                l.ffn_gate_exps.ty,
+                l.ffn_up_exps.ty,
+                GgmlType::F32,
+                GgmlType::F32,
+            ];
+            let mut n_tys = 3usize;
+            if let Some(m) = l.ffn_gate_shexp {
+                tys[n_tys] = m.ty;
+                n_tys += 1;
+            }
+            if let Some(m) = l.ffn_up_shexp {
+                tys[n_tys] = m.ty;
+                n_tys += 1;
+            }
+            prepare_quant_caps(
+                &state.cur,
+                &mut state.moe_scratch.cur_q,
+                &tys[..n_tys],
+                caps,
+            );
+        }
+
         // Router: softmax over all experts, top-k selection, renormalize.
-        prepare_quant_caps(&state.cur, &mut state.quant_in, &[l.ffn_gate_inp.ty], caps);
         matvec_row_range(
             l.ffn_gate_inp.ty,
             l.ffn_gate_inp.data,
@@ -2742,7 +2995,7 @@ impl<'a> Qwen4ExpModel<'a> {
             0,
             ne,
             &state.cur,
-            &state.quant_in,
+            &state.moe_scratch.cur_q,
             &mut state.router_logits[..ne],
             caps,
         );
@@ -2779,6 +3032,7 @@ impl<'a> Qwen4ExpModel<'a> {
             &mut state.block_out,
             runner,
             &mut state.moe_scratch,
+            false,
         );
 
         // Sigmoid-gated shared expert.
@@ -2789,19 +3043,12 @@ impl<'a> Qwen4ExpModel<'a> {
             l.ffn_gate_inp_shexp.as_deref(),
         ) {
             let sff = c.ff_shexp;
-            prepare_quant_caps(&state.cur, &mut state.quant_in, &[wg.ty, wu.ty], caps);
-            matvec_par(
+            matvec_pair_par(
                 wg,
-                &state.cur,
-                &state.quant_in,
-                &mut state.shexp_gate,
-                caps,
-                runner,
-            );
-            matvec_par(
                 wu,
                 &state.cur,
-                &state.quant_in,
+                &state.moe_scratch.cur_q,
+                &mut state.shexp_gate,
                 &mut state.shexp_up,
                 caps,
                 runner,
@@ -2969,19 +3216,19 @@ impl<'a> Qwen4ExpModel<'a> {
         self.lookup_token_embd(token, &mut state.cur[..dim]);
         rms_norm_in_place(&mut state.cur[..dim], &mtp.enorm, eps, self.caps);
         for s in 0..c.hc_count {
-            let eh_in = &mut state.hc_gate[..2 * dim];
+            let eh_in = &mut state.mtp_eh_buf[s * 2 * dim..(s + 1) * 2 * dim];
             eh_in[..dim].copy_from_slice(&state.cur[..dim]);
             eh_in[dim..2 * dim].copy_from_slice(&state.hc_xn[s * dim..(s + 1) * dim]);
-            prepare_quant_caps(eh_in, &mut state.quant_in, &[mtp.eh_proj.ty], self.caps);
-            matvec_par(
-                mtp.eh_proj,
-                eh_in,
-                &state.quant_in,
-                &mut state.res_hc[s * dim..(s + 1) * dim],
-                self.caps,
-                runner,
-            );
         }
+        matmul_batch_rows_par(
+            mtp.eh_proj,
+            &state.mtp_eh_buf[..c.hc_count * 2 * dim],
+            &mut state.mtp_eh_qs,
+            c.hc_count,
+            &mut state.res_hc[..c.hc_count * dim],
+            self.caps,
+            runner,
+        );
         let mut inject = [0.0f32; 8];
         self.run_hc_mix(
             &mtp.layer.hc_attn,

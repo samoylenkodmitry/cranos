@@ -119,7 +119,8 @@ const EMPTY_U32: u32 = u32::MAX;
 const EMPTY_U64: u64 = u64::MAX;
 const CHAR_TO_BYTE_LEN: usize = 324;
 const CHAR_TO_BYTE_ABSENT: u16 = u16::MAX;
-const BPE_HEAP_THRESHOLD: usize = 32;
+const BPE_STACK_TINY: usize = 32;
+const BPE_HEAP_THRESHOLD: usize = 96;
 
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -736,6 +737,82 @@ impl Tokenizer {
             || self.endoftext_id == Some(id)
     }
 
+    fn bpe_encode_stack<const N: usize>(&self, bytes: &[u8], out: &mut Vec<u32>) {
+        let mut stack_ids = [0u32; N];
+        let mut len = 0usize;
+        for &b in bytes {
+            if let Some(id) = self.byte_to_token[b as usize] {
+                stack_ids[len] = id;
+                len += 1;
+            }
+        }
+        if len >= 2 {
+            let mut pair_ranks = [u32::MAX; N];
+            let mut pair_merged = [EMPTY_U32; N];
+            for i in 0..(len - 1) {
+                if let Some((rank, merged_id)) = self.merges.get(stack_ids[i], stack_ids[i + 1]) {
+                    pair_ranks[i] = rank;
+                    pair_merged[i] = merged_id;
+                }
+            }
+            while len >= 2 {
+                let pairs = len - 1;
+                let mut m0 = u32::MAX;
+                let mut m1 = u32::MAX;
+                let mut m2 = u32::MAX;
+                let mut m3 = u32::MAX;
+                let (chunks, rem) = pair_ranks[..pairs].as_chunks::<4>();
+                for c in chunks {
+                    m0 = m0.min(c[0]);
+                    m1 = m1.min(c[1]);
+                    m2 = m2.min(c[2]);
+                    m3 = m3.min(c[3]);
+                }
+                let mut best_rank = m0.min(m1).min(m2.min(m3));
+                for &r in rem {
+                    best_rank = best_rank.min(r);
+                }
+                if best_rank == u32::MAX {
+                    break;
+                }
+                let Some(best_idx) = pair_ranks[..pairs].iter().position(|&r| r == best_rank)
+                else {
+                    break;
+                };
+                let best_merged = pair_merged[best_idx];
+                if best_merged == EMPTY_U32 {
+                    break;
+                }
+                stack_ids[best_idx] = best_merged;
+                stack_ids.copy_within(best_idx + 2..len, best_idx + 1);
+                if best_idx + 2 < pairs {
+                    pair_ranks.copy_within(best_idx + 2..pairs, best_idx + 1);
+                    pair_merged.copy_within(best_idx + 2..pairs, best_idx + 1);
+                }
+                len -= 1;
+                if best_idx > 0 {
+                    if let Some((r, m)) = self.merges.get(stack_ids[best_idx - 1], best_merged) {
+                        pair_ranks[best_idx - 1] = r;
+                        pair_merged[best_idx - 1] = m;
+                    } else {
+                        pair_ranks[best_idx - 1] = u32::MAX;
+                        pair_merged[best_idx - 1] = EMPTY_U32;
+                    }
+                }
+                if best_idx + 1 < len {
+                    if let Some((r, m)) = self.merges.get(best_merged, stack_ids[best_idx + 1]) {
+                        pair_ranks[best_idx] = r;
+                        pair_merged[best_idx] = m;
+                    } else {
+                        pair_ranks[best_idx] = u32::MAX;
+                        pair_merged[best_idx] = EMPTY_U32;
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&stack_ids[..len]);
+    }
+
     fn bpe_encode_chunk(&self, text: &str, out: &mut Vec<u32>, scratch: &mut BpeScratch) {
         let bytes = text.as_bytes();
         if bytes.is_empty() {
@@ -776,8 +853,8 @@ impl Tokenizer {
                     out.push(id);
                     return;
                 }
-            } else if bytes.len() <= 64 {
-                let mut mapped_buf = [0u8; 128];
+            } else if bytes.len() <= 128 {
+                let mut mapped_buf = [0u8; 256];
                 let mut mlen = 0usize;
                 for &b in bytes {
                     let (utf8, ulen) = self.byte_to_utf8[b as usize];
@@ -813,74 +890,14 @@ impl Tokenizer {
             }
         }
 
-        // Fast stack-only path for short words (< 32 symbols): zero heap allocations and cached
-        // neighbor pair ranks so each merge probes at most 2 pairs instead of rescanning all pairs.
+        // Tiered stack-only BPE merge paths (<= 32B uses a tiny 32-slot stack frame;
+        // 33..95B avoids heap allocation in `encode_into` and scans pair ranks branchlessly).
+        if bytes.len() <= BPE_STACK_TINY {
+            self.bpe_encode_stack::<BPE_STACK_TINY>(bytes, out);
+            return;
+        }
         if bytes.len() < BPE_HEAP_THRESHOLD {
-            let mut stack_ids = [0u32; BPE_HEAP_THRESHOLD];
-            let mut len = 0usize;
-            for &b in bytes {
-                if let Some(id) = self.byte_to_token[b as usize] {
-                    stack_ids[len] = id;
-                    len += 1;
-                }
-            }
-            if len >= 2 {
-                let mut pair_ranks = [u32::MAX; BPE_HEAP_THRESHOLD];
-                let mut pair_merged = [EMPTY_U32; BPE_HEAP_THRESHOLD];
-                for i in 0..(len - 1) {
-                    if let Some((rank, merged_id)) = self.merges.get(stack_ids[i], stack_ids[i + 1])
-                    {
-                        pair_ranks[i] = rank;
-                        pair_merged[i] = merged_id;
-                    }
-                }
-                while len >= 2 {
-                    let pairs = len - 1;
-                    let mut best_rank = u32::MAX;
-                    let mut best_idx = usize::MAX;
-                    for (i, &r) in pair_ranks[..pairs].iter().enumerate() {
-                        if r < best_rank {
-                            best_rank = r;
-                            best_idx = i;
-                        }
-                    }
-                    if best_idx == usize::MAX {
-                        break;
-                    }
-                    let best_merged = pair_merged[best_idx];
-                    if best_merged == EMPTY_U32 {
-                        break;
-                    }
-                    stack_ids[best_idx] = best_merged;
-                    stack_ids.copy_within(best_idx + 2..len, best_idx + 1);
-                    if best_idx + 2 < pairs {
-                        pair_ranks.copy_within(best_idx + 2..pairs, best_idx + 1);
-                        pair_merged.copy_within(best_idx + 2..pairs, best_idx + 1);
-                    }
-                    len -= 1;
-                    if best_idx > 0 {
-                        if let Some((r, m)) = self.merges.get(stack_ids[best_idx - 1], best_merged)
-                        {
-                            pair_ranks[best_idx - 1] = r;
-                            pair_merged[best_idx - 1] = m;
-                        } else {
-                            pair_ranks[best_idx - 1] = u32::MAX;
-                            pair_merged[best_idx - 1] = EMPTY_U32;
-                        }
-                    }
-                    if best_idx + 1 < len {
-                        if let Some((r, m)) = self.merges.get(best_merged, stack_ids[best_idx + 1])
-                        {
-                            pair_ranks[best_idx] = r;
-                            pair_merged[best_idx] = m;
-                        } else {
-                            pair_ranks[best_idx] = u32::MAX;
-                            pair_merged[best_idx] = EMPTY_U32;
-                        }
-                    }
-                }
-            }
-            out.extend_from_slice(&stack_ids[..len]);
+            self.bpe_encode_stack::<BPE_HEAP_THRESHOLD>(bytes, out);
             return;
         }
 
@@ -1006,6 +1023,7 @@ impl Tokenizer {
         let is_letter = |c: char| c.is_alphabetic();
         let is_digit = |c: char| c.is_numeric();
         let is_nl = |c: char| c == '\r' || c == '\n';
+        let is_ascii_ws = |b: u8| b == b' ' || (0x09..=0x0D).contains(&b);
         let next_ch = |pos: usize| -> (char, usize) {
             let b = bytes[pos];
             if b < 0x80 {
@@ -1018,7 +1036,8 @@ impl Tokenizer {
         let mut i = 0usize;
         while i < len {
             let start = i;
-            if bytes[i] == b'\'' && i + 1 < len {
+            let b0 = bytes[i];
+            if b0 == b'\'' && i + 1 < len {
                 let c1 = bytes[i + 1].to_ascii_lowercase();
                 if matches!(c1, b's' | b't' | b'm' | b'd') {
                     i += 2;
@@ -1032,6 +1051,80 @@ impl Tokenizer {
                         || (c1 == b'l' && c2 == b'l')
                     {
                         i += 3;
+                        self.bpe_encode_chunk(&text[start..i], out, scratch);
+                        continue;
+                    }
+                }
+            }
+            if b0 < 0x80 {
+                if b0.is_ascii_alphabetic() {
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    if i < len && bytes[i] >= 0x80 {
+                        while i < len {
+                            let (c, ni) = next_ch(i);
+                            if is_letter(c) {
+                                i = ni;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.bpe_encode_chunk(&text[start..i], out, scratch);
+                    continue;
+                }
+                if b0.is_ascii_digit() {
+                    i += 1;
+                    self.bpe_encode_chunk(&text[start..i], out, scratch);
+                    continue;
+                }
+                if b0 != b'\r' && b0 != b'\n' && i + 1 < len && bytes[i + 1] < 0x80 {
+                    let b1 = bytes[i + 1];
+                    if b1.is_ascii_alphabetic() {
+                        i += 2;
+                        while i < len && bytes[i].is_ascii_alphabetic() {
+                            i += 1;
+                        }
+                        if i < len && bytes[i] >= 0x80 {
+                            while i < len {
+                                let (c, ni) = next_ch(i);
+                                if is_letter(c) {
+                                    i = ni;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        self.bpe_encode_chunk(&text[start..i], out, scratch);
+                        continue;
+                    }
+                    if (!is_ascii_ws(b0) && !b0.is_ascii_alphanumeric())
+                        || (b0 == b' ' && !is_ascii_ws(b1) && !b1.is_ascii_alphanumeric())
+                    {
+                        i += if b0 == b' ' { 2 } else { 1 };
+                        while i < len && bytes[i] < 0x80 {
+                            let bx = bytes[i];
+                            if !is_ascii_ws(bx) && !bx.is_ascii_alphanumeric() {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if i < len && bytes[i] >= 0x80 {
+                            while i < len {
+                                let (c, ni) = next_ch(i);
+                                if !c.is_whitespace() && !is_letter(c) && !is_digit(c) {
+                                    i = ni;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        while i < len && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                            i += 1;
+                        }
                         self.bpe_encode_chunk(&text[start..i], out, scratch);
                         continue;
                     }
@@ -1921,11 +2014,12 @@ impl Tokenizer {
         result_text: &str,
         enable_thinking: bool,
     ) -> Vec<u32> {
+        let est = tool_name.len() + result_text.len() + 144;
         let mut scratch = EncodeScratch {
-            prompt: String::with_capacity(tool_name.len() + result_text.len() + 144),
+            prompt: String::with_capacity(est),
             ..EncodeScratch::default()
         };
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(est / 3 + 16);
         self.encode_tool_result_delta_into(
             last_kv_token,
             tool_name,

@@ -8,10 +8,15 @@
 //! The holder of the lock can call the desktop core, see [`own_core::on_desktop`]. The desktop core never takes
 //! this lock while the pool has the guest.
 
+use core::fmt;
 use core::sync::atomic::AtomicU32;
 
+use cranos_runtime::kernel_cfg_winbase_hotpath::{
+    InlineSmallText, UefiProcessorsStatusView, format_too_few_cores_reason,
+    windows_processor_count_for_cores, write_uefi_processors_status_json_fmt,
+};
 use cranos_runtime::page_change::{Changes, Inside};
-use cranos_runtime::windows_container::{self, MOST_PROCESSORS};
+use cranos_runtime::windows_container::MOST_PROCESSORS;
 
 use super::*;
 
@@ -36,31 +41,75 @@ pub struct Setting {
 
 pub fn setting() -> Setting {
     let wanted = crate::system_config::windows_processors();
-    let too_few = windows_container::too_few_cores(wanted, crate::smp::guest_aps());
-    Setting { wanted, next: if too_few.is_some() { 1 } else { wanted }, stored: stored::processors(), too_few }
+    let aps = crate::smp::guest_aps();
+    let next = windows_processor_count_for_cores(wanted, aps);
+    let too_few = format_too_few_cores_reason(wanted, aps);
+    Setting { wanted, next, stored: stored::processors(), too_few }
+}
+
+/// Lock-free / zero-alloc processor core policy probe for periodic polling ticks.
+#[inline]
+pub(super) fn poll_core_policy() -> (usize, usize, usize) {
+    let wanted = crate::system_config::windows_processors();
+    let aps = crate::smp::guest_aps();
+    (wanted, aps, windows_processor_count_for_cores(wanted, aps))
 }
 
 /// The number of processors for a guest that starts its firmware. A test asks for a number of its own, also on a
 /// computer with too few cores.
 pub(super) fn count_for_firmware(own: Option<usize>) -> usize {
-    own.map_or_else(|| setting().next, |count| count.clamp(1, MOST_PROCESSORS))
+    own.map_or_else(|| poll_core_policy().2, |count| count.clamp(1, MOST_PROCESSORS))
+}
+
+/// Zero-DOM display wrapper streaming `/vm/uefi/status` `processors` JSON with canonical sorted keys.
+pub(super) struct ProcessorsStatusJson {
+    count: Option<usize>,
+    stored: Option<usize>,
+    setting: usize,
+    next: usize,
+    guest_aps: usize,
+    preparation: InlineSmallText<128>,
+    lock_waits: u64,
+    lock_wait_us: u64,
+    longest_lock_wait_us: u64,
+}
+
+impl fmt::Display for ProcessorsStatusJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_uefi_processors_status_json_fmt(
+            f,
+            &UefiProcessorsStatusView {
+                count: self.count,
+                stored: self.stored,
+                setting: self.setting,
+                next: self.next,
+                guest_aps: self.guest_aps,
+                preparation: self.preparation.as_str(),
+                lock_waits: self.lock_waits,
+                lock_wait_us: self.lock_wait_us,
+                longest_lock_wait_us: self.longest_lock_wait_us,
+            },
+        )
+    }
 }
 
 /// `running`: the number of the guest that runs now.
-pub(super) fn status_json(running: Option<usize>) -> serde_json::Value {
+pub(super) fn status_json(running: Option<usize>) -> ProcessorsStatusJson {
     let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / (cpu::tsc_hz() / 1_000_000).max(1);
-    let Setting { wanted, next, stored, too_few } = setting();
-    serde_json::json!({
-        "count": running,
-        "stored": stored,
-        "setting": wanted,
-        "next": next,
-        "too_few_cores": too_few.unwrap_or_default(),
-        "preparation": windows_base::last_end(),
-        "lock_waits": LOCK_WAITS.load(Ordering::Relaxed),
-        "lock_wait_us": us(&LOCK_WAIT_TICKS),
-        "longest_lock_wait_us": us(&LONGEST_LOCK_WAIT_TICKS),
-    })
+    let (setting, guest_aps, next) = poll_core_policy();
+    let stored = stored::processors();
+    let preparation = windows_base::with_last_end(InlineSmallText::from_str_slice);
+    ProcessorsStatusJson {
+        count: running,
+        stored,
+        setting,
+        next,
+        guest_aps,
+        preparation,
+        lock_waits: LOCK_WAITS.load(Ordering::Relaxed),
+        lock_wait_us: us(&LOCK_WAIT_TICKS),
+        longest_lock_wait_us: us(&LONGEST_LOCK_WAIT_TICKS),
+    }
 }
 
 /// The part of a guest that belongs to one processor. Its core uses it, or the holder of the lock while the
@@ -217,8 +266,11 @@ impl Processors {
             more.push(block);
         }
         let blocks = core::iter::once(first_block).chain(more.iter().copied()).take(count);
-        let all: Vec<_> = blocks.enumerate().map(|(id, block)| UnsafeCell::new(Box::new(Processor::new(id, block)))).collect();
-        let places = all.iter().map(|_| (Inside::new(), AtomicU32::new(u32::MAX))).collect();
+        let mut all = Vec::with_capacity(count);
+        for (id, block) in blocks.enumerate() {
+            all.push(UnsafeCell::new(Box::new(Processor::new(id, block))));
+        }
+        let places = (0..all.len()).map(|_| (Inside::new(), AtomicU32::new(u32::MAX))).collect();
         Ok(Self { all, in_guest: Arc::new(InGuest { changes: Changes::new(), places }) })
     }
 

@@ -15,6 +15,10 @@
 
 use super::*;
 use crate::store_key::{self, Kind};
+use cranos_runtime::kernel_cfg_winbase_hotpath::{
+    format_too_few_cores_reason, format_windows_ended_before_ready,
+    write_windows_ended_before_ready_into,
+};
 
 type Load = Pin<Box<dyn Future<Output = Result<(), Missing>> + Send>>;
 
@@ -48,8 +52,8 @@ struct Base {
     prepared_for: usize,
     /// How this preparation ended.
     last_end: String,
-    /// The reason of the log for fewer processors than the person chose.
-    too_few: Option<String>,
+    /// `(wanted, guest_aps)` pair already logged for fewer processors than chosen.
+    too_few_key: Option<(usize, usize)>,
     /// Why Windows programs cannot open.
     problem: String,
 }
@@ -67,7 +71,7 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     empty_since_ns: None,
     prepared_for: 0,
     last_end: String::new(),
-    too_few: None,
+    too_few_key: None,
     problem: String::new(),
 });
 
@@ -111,9 +115,10 @@ pub fn state() -> State {
     }
 }
 
-/// How the last preparation ended.
-pub(super) fn last_end() -> String {
-    BASE.lock().last_end.clone()
+/// Borrows the last preparation end string without allocating when read directly.
+#[inline]
+pub(super) fn with_last_end<R>(f: impl FnOnce(&str) -> R) -> R {
+    f(&BASE.lock().last_end)
 }
 
 /// Names the container for the programs in the queue of the agent. The running container takes them, or
@@ -123,10 +128,12 @@ pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
     let mut base = BASE.lock();
     // The answer of an earlier guest belongs to the programs that waited for it, not to this click.
     base.take_end(cpu::now_nanos());
-    let backing = |cfg: &UefiVmLaunchConfig| cfg.backing_override.clone();
-    match (base.wanted.as_ref().and_then(backing), backing(&container)) {
+    match (
+        base.wanted.as_ref().and_then(|cfg| cfg.backing_override.as_ref()),
+        container.backing_override.as_ref(),
+    ) {
         (Some(waiting), Some(new)) => {
-            cranos_runtime::win_lifecycle::check_running_windows_reuse(Some(&waiting), &new)?;
+            cranos_runtime::win_lifecycle::check_running_windows_reuse(Some(waiting), new)?;
         }
         _ => {
             base.last = Some(container.clone());
@@ -195,12 +202,13 @@ pub fn poll() {
         // A program can need the memory of the copy. Its start comes before the next load.
         base.next_load_ns = now + FIRST_NS;
     }
-    let processors::Setting { next: count, too_few, .. } = processors::setting();
-    if base.too_few != too_few {
-        if let Some(why) = &too_few {
+    let (wanted, guest_aps, count) = processors::poll_core_policy();
+    let next_key = (count != wanted).then_some((wanted, guest_aps));
+    if base.too_few_key != next_key {
+        if let Some(why) = format_too_few_cores_reason(wanted, guest_aps) {
             kprintln!("[windows-base] {why}");
         }
-        base.too_few = too_few;
+        base.too_few_key = next_key;
     }
     if is_running() {
         let role = *UEFI_ROLE.lock();
@@ -249,7 +257,13 @@ pub fn poll() {
         Some(container) if stored::is_there() => container.clone(),
         Some(container) => preparation(container),
         None if stored::is_current(count) || now < base.next_try_ns => return,
-        None => match base.last.clone().filter(|_| stored::is_there()).or_else(crate::app_registry::first_windows_container) {
+        None => match base
+            .last
+            .as_ref()
+            .filter(|_| stored::is_there())
+            .cloned()
+            .or_else(crate::app_registry::first_windows_container)
+        {
             Some(container) => preparation(&container),
             None => {
                 base.next_try_ns = now + FIRST_NS;
@@ -326,7 +340,9 @@ impl Base {
                 kprintln!("[windows-base] the container ended: {why}");
                 // The next container could end in the same way, so CranOS waits for the next click.
                 if crate::win_agent_host::is_waited_for() {
-                    crate::win_agent_host::drop_waiting(&format!("Windows ended before it was ready: {why}"));
+                    let mut msg = String::new();
+                    write_windows_ended_before_ready_into(&mut msg, &why);
+                    crate::win_agent_host::drop_waiting(&msg);
                 } else if !DISK_ERRORS.contains(&why.as_str()) {
                     *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
                 }
@@ -343,8 +359,8 @@ impl Base {
             (Role::Preparation, Ok(())) => {
                 let st = UEFI_STATUS.lock();
                 let words = [&st.stop_error, &st.last_error, &st.shutdown_reason];
-                let why = words.into_iter().find(|why| !why.is_empty()).cloned().unwrap_or_default();
-                format!("Windows ended before it was ready: {why}")
+                let why = words.into_iter().find(|why| !why.is_empty()).map_or("", String::as_str);
+                format_windows_ended_before_ready(why)
             }
             _ => return,
         };

@@ -4,10 +4,8 @@
 //! and bridges container persistence defaults, verified `CRANVOL1` home volumes, and CranVR
 //! streaming/floor settings between the desktop UI, `/config` HTTP API, and `vr_host`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 use cranos_runtime::app_config_bridge_hotpath::{
@@ -25,6 +23,11 @@ use cranos_runtime::home_volume::HomeVolumeCandidate;
 use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
 use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
+use cranos_runtime::kernel_cfg_winbase_hotpath::{
+    format_boot_disk_settings_err, format_home_share_alias, format_indexed_mount_name,
+    format_indexed_mount_path, format_saved_app_dock_err, format_vol_home_mount_path,
+    write_vol_home_dir_into,
+};
 use cranos_runtime::kernel_zim_config_hotpath::{
     ConfigPatchScratch, ContainerActionKind, ContainerUpsertPatch, JsonNullable,
     entry_changed_beyond_label_and_memory, parse_config_patch, parse_container_action_into,
@@ -175,6 +178,16 @@ static KNOWN: AtomicBool = AtomicBool::new(false);
 static GPU_MODE_PREF: AtomicU8 = AtomicU8::new(GpuModePreference::Auto.to_u8());
 /// Lock-free mirror of `CONFIG.vr.floor_offset_mm` for per-frame VR pose hot paths.
 static VR_FLOOR_OFFSET_MM: AtomicI32 = AtomicI32::new(0);
+/// Lock-free mirror of `CONFIG.windows_processors()` for 250 ms polling & `/vm/uefi/status`.
+static WINDOWS_PROCESSORS: AtomicU8 =
+    AtomicU8::new(cranos_runtime::windows_container::DEFAULT_PROCESSORS as u8);
+
+#[inline]
+fn sync_hot_atomics(cfg: &SystemConfig) {
+    GPU_MODE_PREF.store(cfg.gpu_mode.to_u8(), Ordering::Release);
+    VR_FLOOR_OFFSET_MM.store(i32::from(cfg.vr.floor_offset_mm), Ordering::Release);
+    WINDOWS_PROCESSORS.store(cfg.windows_processors() as u8, Ordering::Release);
+}
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
 pub fn restore() {
@@ -202,10 +215,8 @@ pub fn restore() {
             let vr = cfg.vr;
             let audio = cfg.audio;
             let look = cfg.look;
-            let gpu_mode = cfg.gpu_mode;
+            sync_hot_atomics(&cfg);
             *CONFIG.lock() = cfg;
-            GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
-            VR_FLOOR_OFFSET_MM.store(i32::from(vr.floor_offset_mm), Ordering::Release);
             vr_host::sync_from_system_config(&vr);
             crate::audio::sync_from_system_config(audio);
             cranos_shell::theme::set_look(look);
@@ -218,11 +229,8 @@ pub fn restore() {
                 err
             );
             let defaults = SystemConfig::default();
-            let gpu_mode = defaults.gpu_mode;
-            let floor_mm = defaults.vr.floor_offset_mm;
+            sync_hot_atomics(&defaults);
             *CONFIG.lock() = defaults;
-            GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
-            VR_FLOOR_OFFSET_MM.store(i32::from(floor_mm), Ordering::Release);
         }
     }
 }
@@ -249,7 +257,7 @@ pub fn gpu_mode() -> GpuModePreference {
 
 /// The processors that Windows gets on a computer with enough cores.
 pub fn windows_processors() -> usize {
-    CONFIG.lock().windows_processors()
+    usize::from(WINDOWS_PROCESSORS.load(Ordering::Acquire))
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -291,25 +299,17 @@ pub fn apply_vr_floor(raw_y: f32) -> f32 {
 
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
-    fat32::save(STORE_PATH, &bytes)
-        .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
-    let gpu_mode = next.gpu_mode;
-    let floor_mm = next.vr.floor_offset_mm;
+    fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err)?;
+    sync_hot_atomics(&next);
     *CONFIG.lock() = next.clone();
-    GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
-    VR_FLOOR_OFFSET_MM.store(i32::from(floor_mm), Ordering::Release);
     Ok(next)
 }
 
 fn persist_config_in_place(next: SystemConfig) -> Result<(), String> {
     let bytes = next.encode().map_err(String::from)?;
-    fat32::save(STORE_PATH, &bytes)
-        .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
-    let gpu_mode = next.gpu_mode;
-    let floor_mm = next.vr.floor_offset_mm;
+    fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err)?;
+    sync_hot_atomics(&next);
     *CONFIG.lock() = next;
-    GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
-    VR_FLOOR_OFFSET_MM.store(i32::from(floor_mm), Ordering::Release);
     Ok(())
 }
 
@@ -385,15 +385,11 @@ pub fn guess(set: impl FnOnce(&mut SystemConfig)) {
     let encoded = {
         let mut cfg = CONFIG.lock();
         set(&mut cfg);
-        GPU_MODE_PREF.store(cfg.gpu_mode.to_u8(), Ordering::Release);
-        VR_FLOOR_OFFSET_MM.store(i32::from(cfg.vr.floor_offset_mm), Ordering::Release);
+        sync_hot_atomics(&cfg);
         KNOWN.load(Ordering::Relaxed).then(|| cfg.encode().map_err(String::from))
     };
     if let Some(res) = encoded {
-        let saved = res.and_then(|bytes| {
-            fat32::save(STORE_PATH, &bytes)
-                .map_err(|e| format!("the boot disk did not take the settings file ({e})"))
-        });
+        let saved = res.and_then(|bytes| fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err));
         if let Err(error) = saved {
             kprintln!("[config] CranOS cannot keep its first guess: {error}");
         }
@@ -442,8 +438,7 @@ fn share_folders() -> Vec<ContainerMount> {
     let mut homes = 0usize;
     let mut dir_path = String::with_capacity(16);
     for volume in 0..ext4_vols {
-        dir_path.clear();
-        let _ = write!(dir_path, "vol{volume}:/home");
+        write_vol_home_dir_into(&mut dir_path, volume);
         if let Ok(entries) = ext4::list_dir(&dir_path) {
             for entry in entries {
                 if entry.is_dir
@@ -452,15 +447,23 @@ fn share_folders() -> Vec<ContainerMount> {
                     && homes < 4
                 {
                     homes += 1;
-                    let alias = if homes == 1 { String::from("home") } else { format!("home{homes}") };
-                    push_valid(alias, format!("/vol{volume}/home/{}", entry.name));
+                    push_valid(
+                        format_home_share_alias(homes),
+                        format_vol_home_mount_path(volume, &entry.name),
+                    );
                 }
             }
         }
-        push_valid(format!("vol{volume}"), format!("/vol{volume}"));
+        push_valid(
+            format_indexed_mount_name("vol", volume),
+            format_indexed_mount_path("vol", volume),
+        );
     }
     for i in 0..ntfs_vols {
-        push_valid(format!("ntfs{i}"), format!("/ntfs{i}"));
+        push_valid(
+            format_indexed_mount_name("ntfs", i),
+            format_indexed_mount_path("ntfs", i),
+        );
     }
     push_valid(String::from("esp"), String::from("/esp"));
     mounts
@@ -594,9 +597,8 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     if let Some(index) = index {
         let (old, new) = (container_key(&catalog[index]), container_key(&next[index]));
         if old != new {
-            update_and_save(|cfg| cfg.rename_container(&old, &new)).map_err(|e| {
-                format!("The app is saved. Its place in the dock and its startup choice are not: {e}")
-            })?;
+            update_and_save(|cfg| cfg.rename_container(&old, &new))
+                .map_err(|e| format_saved_app_dock_err(&e))?;
         }
     }
     Ok(())

@@ -1565,7 +1565,7 @@ impl VtxGuestRegs {
         }
     }
 
-    fn to_arch_regs(&self) -> VtxArchRegs {
+    fn to_arch_regs(self) -> VtxArchRegs {
         VtxArchRegs {
             rax: self.rax,
             rbx: self.rbx,
@@ -1604,6 +1604,116 @@ impl VtxGuestRegs {
             r15: r.r15,
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct ShadowMsrMap {
+    entries: Vec<(u32, u64)>,
+}
+
+impl ShadowMsrMap {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn from_slice(src: &[(u32, u64)]) -> Self {
+        let mut entries = Vec::with_capacity(src.len());
+        entries.extend_from_slice(src);
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        entries.dedup_by_key(|&mut (k, _)| k);
+        Self { entries }
+    }
+
+    fn get(&self, msr: &u32) -> Option<&u64> {
+        self.entries
+            .binary_search_by_key(msr, |&(k, _)| k)
+            .ok()
+            .map(|idx| &self.entries[idx].1)
+    }
+
+    fn insert(&mut self, msr: u32, val: u64) {
+        match self.entries.binary_search_by_key(&msr, |&(k, _)| k) {
+            Ok(idx) => self.entries[idx].1 = val,
+            Err(idx) => self.entries.insert(idx, (msr, val)),
+        }
+    }
+
+    fn into_vec(self) -> Vec<(u32, u64)> {
+        self.entries
+    }
+}
+
+fn merge_json_object(dst: &mut serde_json::Value, src: serde_json::Value) {
+    if let (Some(dst_map), serde_json::Value::Object(src_map)) = (dst.as_object_mut(), src) {
+        dst_map.extend(src_map);
+    }
+}
+
+fn push_json_escaped_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = core::fmt::write(out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_vtx_probe_err_fields(supported: bool, false_fields: &[&str], error: &str) -> String {
+    let arena = mem::vm_arena_used_bytes();
+    let mut out = String::with_capacity(112 + false_fields.len() * 32 + error.len());
+    let _ = core::fmt::write(
+        &mut out,
+        format_args!("{{\"supported\":{supported},\"ok\":false,"),
+    );
+    for field in false_fields {
+        out.push('"');
+        out.push_str(field);
+        out.push_str("\":false,");
+    }
+    let _ = core::fmt::write(
+        &mut out,
+        format_args!("\"arena_bytes_after\":{arena},\"error\":"),
+    );
+    push_json_escaped_str(&mut out, error);
+    out.push_str("}\n");
+    out
+}
+
+#[derive(Clone, Copy)]
+struct ZygoteStageConfig {
+    stop_vmcall: u64,
+    allow_cow: bool,
+    max_exits: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ContainerStageConfig {
+    stop_vmcall: u64,
+    allow_cow: bool,
+    inject_pre_fork_events_on_net_recv: bool,
+    max_exits: u32,
+}
+
+#[derive(Clone, Copy)]
+struct OvmfCowEptLayout {
+    ram_chunks: usize,
+    fb_start: usize,
+    fb_chunks: usize,
+    bochs_fb_gpa: u64,
+    fw_start: usize,
+    fw_chunks: usize,
+    flash_gpa: u64,
 }
 
 // System V x86-64 trampoline: enters VMX non-root mode (`VMLAUNCH` if `launched == 0`,
@@ -3233,7 +3343,7 @@ impl VtxVcpu {
         let mut vm_error: Option<u32> = None;
         let mut error: Option<String> = None;
         let mut last_exit_reason: Option<u16> = None;
-        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut shadow_msrs = ShadowMsrMap::new();
 
         while exits < max_exits {
             let now = cpu::now_nanos();
@@ -3741,8 +3851,7 @@ pub fn boot_linux_bzimage_vtx(
 
     let initrd = match initrd_path {
         Some("none") => Vec::new(),
-        Some("builtin") | None => build_vtx_linux_probe_initramfs(),
-        Some(p) if p.is_empty() => build_vtx_linux_probe_initramfs(),
+        Some("builtin" | "") | None => build_vtx_linux_probe_initramfs(),
         Some(p) => match read_vtx_boot_file(p, VTX_LINUX_MAX_INITRD_BYTES) {
             Ok(bytes) => bytes,
             Err(err) => return err_reply("422 Unprocessable Entity", err),
@@ -6335,7 +6444,7 @@ impl VtxVcpu {
         &mut self,
         msr_info: MsrExitInfo,
         syscall_msrs: &mut GuestSyscallMsrGuard,
-        shadow_msrs: &mut BTreeMap<u32, u64>,
+        shadow_msrs: &mut ShadowMsrMap,
     ) {
         match msr_info.kind {
             MsrAccessKind::Rdmsr => {
@@ -6410,11 +6519,14 @@ impl VtxVcpu {
         bus: &mut VtxDeviceBus,
         virtio_blk: &mut VtxVirtioBlk,
         syscall_msrs: &mut GuestSyscallMsrGuard,
-        shadow_msrs: &mut BTreeMap<u32, u64>,
-        stop_vmcall: u64,
-        allow_cow: bool,
-        max_exits: u32,
+        shadow_msrs: &mut ShadowMsrMap,
+        cfg: ZygoteStageConfig,
     ) -> ZygoteStageTelemetry {
+        let ZygoteStageConfig {
+            stop_vmcall,
+            allow_cow,
+            max_exits,
+        } = cfg;
         let irq_guard = IrqDisableGuard::acquire();
         let max_intr_exits = max_exits.saturating_mul(8).max(4096);
         let start_ns = cpu::now_nanos();
@@ -6705,16 +6817,18 @@ fn run_zygote_clone(
 
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
     syscall_msrs.import_guest(snap.syscall_msrs);
-    let mut shadow_msrs: BTreeMap<u32, u64> = snap.shadow_msrs.iter().copied().collect();
+    let mut shadow_msrs = ShadowMsrMap::from_slice(&snap.shadow_msrs);
 
     let stage = clone_vcpu.run_linux_zygote_stage(
         &mut bus,
         &mut virtio_blk,
         &mut syscall_msrs,
         &mut shadow_msrs,
-        VTX_ZYGOTE_VMCALL_DONE,
-        true,
-        50_000,
+        ZygoteStageConfig {
+            stop_vmcall: VTX_ZYGOTE_VMCALL_DONE,
+            allow_cow: true,
+            max_exits: 50_000,
+        },
     );
     let resume_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
     let vpid = clone_vcpu.vpid();
@@ -6892,16 +7006,18 @@ pub fn run_vtx_zygote_probe() -> (&'static str, String) {
         build_vtx_virtio_probe_disk(),
     );
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
-    let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut shadow_msrs = ShadowMsrMap::new();
 
     let boot_stage = base_vcpu.run_linux_zygote_stage(
         &mut bus,
         &mut virtio_blk,
         &mut syscall_msrs,
         &mut shadow_msrs,
-        VTX_ZYGOTE_VMCALL_READY,
-        false,
-        200_000,
+        ZygoteStageConfig {
+            stop_vmcall: VTX_ZYGOTE_VMCALL_READY,
+            allow_cow: false,
+            max_exits: 200_000,
+        },
     );
     let boot_to_checkpoint_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
     let boot_serial = String::from_utf8_lossy(bus.serial_bytes()).into_owned();
@@ -6983,7 +7099,7 @@ pub fn run_vtx_zygote_probe() -> (&'static str, String) {
         pic_uart_ext: bus.pic_uart_extended_state(),
         virtio_blk_blob: virtio_blk.capture_snapshot().encode(),
         syscall_msrs: syscall_msrs.export_guest(),
-        shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: shadow_msrs.into_vec(),
         checkpoint_buf_va,
         checkpoint_buf_gpa,
         checkpoint_sentinel,
@@ -7130,19 +7246,16 @@ pub fn run_vtx_zygote_probe() -> (&'static str, String) {
 }
 
 fn format_zygote_probe_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "snapshot_crc_ok": false,
-        "base_sentinel_preserved": false,
-        "clone_b_observed_base_sentinel": false,
-        "clone_a_isolated_from_b": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "snapshot_crc_ok",
+            "base_sentinel_preserved",
+            "clone_b_observed_base_sentinel",
+            "clone_a_isolated_from_b",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -7891,12 +8004,15 @@ impl VtxVcpu {
         &mut self,
         session: &mut VtxContainerSession,
         syscall_msrs: &mut GuestSyscallMsrGuard,
-        shadow_msrs: &mut BTreeMap<u32, u64>,
-        stop_vmcall: u64,
-        allow_cow: bool,
-        inject_pre_fork_events_on_net_recv: bool,
-        max_exits: u32,
+        shadow_msrs: &mut ShadowMsrMap,
+        cfg: ContainerStageConfig,
     ) -> ContainerStageTelemetry {
+        let ContainerStageConfig {
+            stop_vmcall,
+            allow_cow,
+            inject_pre_fork_events_on_net_recv,
+            max_exits,
+        } = cfg;
         let irq_guard = IrqDisableGuard::acquire();
         let max_intr_exits = max_exits.saturating_mul(8).max(4096);
         let start_ns = cpu::now_nanos();
@@ -8444,16 +8560,18 @@ pub fn run_vtx_container_probe() -> (&'static str, String) {
     };
     let mut session = VtxContainerSession::new(cpu::tsc_hz());
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
-    let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut shadow_msrs = ShadowMsrMap::new();
 
     let boot_stage = base_vcpu.run_linux_container_stage(
         &mut session,
         &mut syscall_msrs,
         &mut shadow_msrs,
-        VTX_CTR_VMCALL_CHECKPOINT,
-        false,
-        true,
-        200_000,
+        ContainerStageConfig {
+            stop_vmcall: VTX_CTR_VMCALL_CHECKPOINT,
+            allow_cow: false,
+            inject_pre_fork_events_on_net_recv: true,
+            max_exits: 200_000,
+        },
     );
     let boot_to_checkpoint_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
     let boot_serial = String::from_utf8_lossy(session.bus.serial_bytes()).into_owned();
@@ -8543,7 +8661,7 @@ pub fn run_vtx_container_probe() -> (&'static str, String) {
         pic_uart_ext: session.bus.pic_uart_extended_state(),
         virtio_blk_blob: session.blk.capture_snapshot().encode(),
         syscall_msrs: syscall_msrs.export_guest(),
-        shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: shadow_msrs.into_vec(),
         checkpoint_buf_va: state_va,
         checkpoint_buf_gpa: state_gpa,
         checkpoint_sentinel: VTX_CTR_STATE_SENTINEL,
@@ -8665,17 +8783,18 @@ pub fn run_vtx_container_probe() -> (&'static str, String) {
 
     let mut clone_syscall_msrs = GuestSyscallMsrGuard::capture_host();
     clone_syscall_msrs.import_guest(decoded_zygote.syscall_msrs);
-    let mut clone_shadow_msrs: BTreeMap<u32, u64> =
-        decoded_zygote.shadow_msrs.iter().copied().collect();
+    let mut clone_shadow_msrs = ShadowMsrMap::from_slice(&decoded_zygote.shadow_msrs);
 
     let clone_stage = clone_vcpu.run_linux_container_stage(
         &mut clone_session,
         &mut clone_syscall_msrs,
         &mut clone_shadow_msrs,
-        VTX_CTR_VMCALL_DONE,
-        true,
-        false,
-        50_000,
+        ContainerStageConfig {
+            stop_vmcall: VTX_CTR_VMCALL_DONE,
+            allow_cow: true,
+            inject_pre_fork_events_on_net_recv: false,
+            max_exits: 50_000,
+        },
     );
     let clone_resume_us = cpu::now_nanos().saturating_sub(clone_t0) / 1_000;
     let clone_vpid = clone_vcpu.vpid();
@@ -8910,7 +9029,7 @@ impl VtxVcpu {
         fs: &mut VtxVirtioFs,
         nat: &mut VtxPoolNatRouter,
         syscall_msrs: &mut GuestSyscallMsrGuard,
-        shadow_msrs: &mut BTreeMap<u32, u64>,
+        shadow_msrs: &mut ShadowMsrMap,
         stop_vmcall: u64,
         allow_cow: bool,
         max_exits: u32,
@@ -9468,7 +9587,7 @@ pub fn run_vtx_pool_probe() -> (&'static str, String) {
     let mut base_fs = VtxVirtioFs::new(VTX_FS_MMIO_GPA, VTX_FS_GSI, VTX_FS_DEFAULT_TAG);
     let mut base_nat = VtxPoolNatRouter::new();
     let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
-    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut base_shadow_msrs = ShadowMsrMap::new();
 
     let boot_stage = base_vcpu.run_linux_pool_quantum(
         ContainerSlotId(0),
@@ -9557,7 +9676,7 @@ pub fn run_vtx_pool_probe() -> (&'static str, String) {
         pic_uart_ext: base_session.bus.pic_uart_extended_state(),
         virtio_blk_blob: base_session.blk.capture_snapshot().encode(),
         syscall_msrs: base_syscall_msrs.export_guest(),
-        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: base_shadow_msrs.into_vec(),
         checkpoint_buf_va: state_va,
         checkpoint_buf_gpa: state_gpa,
         checkpoint_sentinel: VTX_POOL_BASE_SENTINEL,
@@ -9726,11 +9845,11 @@ pub fn run_vtx_pool_probe() -> (&'static str, String) {
 
     let mut sys_a = GuestSyscallMsrGuard::capture_host();
     sys_a.import_guest(decoded_zygote.syscall_msrs);
-    let mut sh_a: BTreeMap<u32, u64> = decoded_zygote.shadow_msrs.iter().copied().collect();
+    let mut sh_a = ShadowMsrMap::from_slice(&decoded_zygote.shadow_msrs);
 
     let mut sys_b = GuestSyscallMsrGuard::capture_host();
     sys_b.import_guest(decoded_zygote.syscall_msrs);
-    let mut sh_b: BTreeMap<u32, u64> = decoded_zygote.shadow_msrs.iter().copied().collect();
+    let mut sh_b = ShadowMsrMap::from_slice(&decoded_zygote.shadow_msrs);
 
     let mut opt_vcpu_a = Some(vcpu_a);
     let mut opt_vcpu_b = Some(vcpu_b);
@@ -9998,20 +10117,17 @@ pub fn run_vtx_pool_probe() -> (&'static str, String) {
 }
 
 fn format_pool_probe_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "a_destroyed_while_b_active": false,
-        "b_post_teardown_fs_ok": false,
-        "fs_a_snapshot_crc_ok": false,
-        "fs_b_snapshot_crc_ok": false,
-        "base_sentinel_preserved": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "a_destroyed_while_b_active",
+            "b_post_teardown_fs_ok",
+            "fs_a_snapshot_crc_ok",
+            "fs_b_snapshot_crc_ok",
+            "base_sentinel_preserved",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -10199,7 +10315,7 @@ impl VtxVcpu {
         session: &mut VtxContainerSession,
         snd: &mut VtxVirtioSnd,
         syscall_msrs: &mut GuestSyscallMsrGuard,
-        shadow_msrs: &mut BTreeMap<u32, u64>,
+        shadow_msrs: &mut ShadowMsrMap,
         stop_vmcall: u64,
         allow_cow: bool,
         max_exits: u32,
@@ -10521,11 +10637,11 @@ struct MpParallelWorkerOutcome {
 /// (`POST /vm/vtx_mp_snd_probe`):
 /// - Cold-boots Linux 6.18.65 once on BSP to Ring-3 Zygote checkpoint.
 /// - Dispatches two distinct physical Intel cores simultaneously via `smp::parallel_run` (AP Core 1
-///   + AP Core 2 when `>= 3` unreserved cores are online, or BSP + AP Core 1 on 2-core hosts).
-/// - Both cores independently enter Intel VMX root (`VMXON`), load disjoint VMCSs + EPT CoW roots
-///   + VPIDs, synchronize at an atomic VMX-root rendezvous proving simultaneous dual-core VMX root
-///   (`lapic_id_a != lapic_id_b`), and execute Container A (444 Hz tone) and Container B (889 Hz
-///   tone) in true hardware parallel.
+///   and AP Core 2 when `>= 3` unreserved cores are online, or BSP and AP Core 1 on 2-core hosts).
+/// - Both cores independently enter Intel VMX root (`VMXON`), load disjoint VMCSs, EPT CoW roots,
+///   and VPIDs, synchronize at an atomic VMX-root rendezvous proving simultaneous dual-core VMX
+///   root (`lapic_id_a != lapic_id_b`), and execute Container A (444 Hz tone) and Container B
+///   (889 Hz tone) in true hardware parallel.
 /// - Streams both `VtxVirtioSnd` PCM buffers through CranOS's real-time `Mixer`, verifies distinct
 ///   `CRNVTXA1` snapshots, non-zero mixed stereo peak, zero underruns, untouched base RAM sentinel,
 ///   clean `VMXOFF` on every core, and `arena_bytes_after == 0`.
@@ -10678,7 +10794,7 @@ pub fn run_vtx_mp_snd_probe() -> (&'static str, String) {
     let mut base_session = VtxContainerSession::new(cpu::tsc_hz());
     let mut base_snd = VtxVirtioSnd::new(VTX_SND_MMIO_GPA, VTX_SND_GSI);
     let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
-    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut base_shadow_msrs = ShadowMsrMap::new();
 
     let boot_stage = base_vcpu.run_linux_mp_snd_stage(
         &mut base_session,
@@ -10765,7 +10881,7 @@ pub fn run_vtx_mp_snd_probe() -> (&'static str, String) {
         pic_uart_ext: base_session.bus.pic_uart_extended_state(),
         virtio_blk_blob: base_session.blk.capture_snapshot().encode(),
         syscall_msrs: base_syscall_msrs.export_guest(),
-        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: base_shadow_msrs.into_vec(),
         checkpoint_buf_va: state_va,
         checkpoint_buf_gpa: state_gpa,
         checkpoint_sentinel: VTX_MP_BASE_SENTINEL,
@@ -10903,8 +11019,7 @@ pub fn run_vtx_mp_snd_probe() -> (&'static str, String) {
         }
         let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
         syscall_msrs.import_guest(decoded_zygote.syscall_msrs);
-        let mut shadow_msrs: BTreeMap<u32, u64> =
-            decoded_zygote.shadow_msrs.iter().copied().collect();
+        let mut shadow_msrs = ShadowMsrMap::from_slice(&decoded_zygote.shadow_msrs);
 
         let exec_t0 = cpu::now_nanos();
         let stage = vcpu.run_linux_mp_snd_stage(
@@ -11093,11 +11208,7 @@ pub fn run_vtx_mp_snd_probe() -> (&'static str, String) {
         "arena_bytes_after": arena_bytes_after,
         "error": error,
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -11111,19 +11222,16 @@ pub fn run_vtx_mp_snd_probe() -> (&'static str, String) {
 }
 
 fn format_mp_snd_probe_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "both_in_vmx_simultaneously": false,
-        "snd_a_snapshot_crc_ok": false,
-        "snd_b_snapshot_crc_ok": false,
-        "base_sentinel_preserved": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "both_in_vmx_simultaneously",
+            "snd_a_snapshot_crc_ok",
+            "snd_b_snapshot_crc_ok",
+            "base_sentinel_preserved",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -11213,7 +11321,7 @@ impl VtxVcpu {
         session: &mut VtxContainerSession,
         gpu: &mut VtxVirtioGpu,
         syscall_msrs: &mut GuestSyscallMsrGuard,
-        shadow_msrs: &mut BTreeMap<u32, u64>,
+        shadow_msrs: &mut ShadowMsrMap,
         stop_vmcall: u64,
         allow_cow: bool,
         max_exits: u32,
@@ -11696,7 +11804,7 @@ pub fn run_vtx_gpu_snap_probe() -> (&'static str, String) {
         VTX_FB_PROBE_HEIGHT,
     );
     let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
-    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut base_shadow_msrs = ShadowMsrMap::new();
 
     let boot_stage = base_vcpu.run_linux_gpu_snap_stage(
         &mut base_session,
@@ -11784,7 +11892,7 @@ pub fn run_vtx_gpu_snap_probe() -> (&'static str, String) {
         pic_uart_ext: base_session.bus.pic_uart_extended_state(),
         virtio_blk_blob: base_session.blk.capture_snapshot().encode(),
         syscall_msrs: base_syscall_msrs.export_guest(),
-        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: base_shadow_msrs.into_vec(),
         checkpoint_buf_va: state_va,
         checkpoint_buf_gpa: state_gpa,
         checkpoint_sentinel: VTX_GS_BASE_SENTINEL,
@@ -11964,8 +12072,7 @@ pub fn run_vtx_gpu_snap_probe() -> (&'static str, String) {
     }
     let mut reload_syscall_msrs = GuestSyscallMsrGuard::capture_host();
     reload_syscall_msrs.import_guest(decoded_zygote.syscall_msrs);
-    let mut reload_shadow_msrs: BTreeMap<u32, u64> =
-        decoded_zygote.shadow_msrs.iter().copied().collect();
+    let mut reload_shadow_msrs = ShadowMsrMap::from_slice(&decoded_zygote.shadow_msrs);
     let reload_fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
 
     let exec_t0 = cpu::now_nanos();
@@ -12093,11 +12200,7 @@ pub fn run_vtx_gpu_snap_probe() -> (&'static str, String) {
         "arena_bytes_after": arena_bytes_after,
         "error": error,
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -12838,7 +12941,7 @@ pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
         both_in_vmx.store(true, Ordering::Release);
 
         if vcpu_idx == 0 {
-            if let Err(err) = core_vcpu.load_guest(bsp_guest_state.clone()) {
+            if let Err(err) = core_vcpu.load_guest(bsp_guest_state) {
                 drop(core_vcpu);
                 fail(err);
                 return;
@@ -13059,16 +13162,18 @@ pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
         build_vtx_virtio_probe_disk(),
     );
     let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
-    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut base_shadow_msrs = ShadowMsrMap::new();
 
     let boot_stage = base_vcpu.run_linux_zygote_stage(
         &mut base_bus,
         &mut base_blk,
         &mut base_syscall_msrs,
         &mut base_shadow_msrs,
-        VTX_ZYGOTE_VMCALL_READY,
-        false,
-        200_000,
+        ZygoteStageConfig {
+            stop_vmcall: VTX_ZYGOTE_VMCALL_READY,
+            allow_cow: false,
+            max_exits: 200_000,
+        },
     );
     let boot_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
     if let Some(err) = boot_stage.error {
@@ -13117,7 +13222,7 @@ pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
         pic_uart_ext: base_bus.pic_uart_extended_state(),
         virtio_blk_blob: base_blk.capture_snapshot().encode(),
         syscall_msrs: base_syscall_msrs.export_guest(),
-        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: base_shadow_msrs.into_vec(),
         checkpoint_buf_va: buf_va,
         checkpoint_buf_gpa: buf_gpa,
         checkpoint_sentinel: VTX_ZYGOTE_SENTINEL,
@@ -13165,16 +13270,18 @@ pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
             .map_err(|err| format!("clone blk restore: {err:?}"))?;
         let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
         syscall_msrs.import_guest(zygote_snap.syscall_msrs);
-        let mut shadow_msrs: BTreeMap<u32, u64> = zygote_snap.shadow_msrs.iter().copied().collect();
+        let mut shadow_msrs = ShadowMsrMap::from_slice(&zygote_snap.shadow_msrs);
 
         let stage = vcpu.run_linux_zygote_stage(
             &mut bus,
             &mut blk,
             &mut syscall_msrs,
             &mut shadow_msrs,
-            VTX_ZYGOTE_VMCALL_DONE,
-            true,
-            50_000,
+            ZygoteStageConfig {
+                stop_vmcall: VTX_ZYGOTE_VMCALL_DONE,
+                allow_cow: true,
+                max_exits: 50_000,
+            },
         );
         let elapsed_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
         let stats_after = vcpu
@@ -13321,11 +13428,7 @@ pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
         "arena_bytes_after": arena_bytes_after,
         "error": error,
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -13339,19 +13442,16 @@ pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
 }
 
 fn format_smp_huge_probe_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "both_in_vmx_simultaneously": false,
-        "init_sipi_booted": false,
-        "smp_snapshot_crc_ok": false,
-        "clones_isolated": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "both_in_vmx_simultaneously",
+            "init_sipi_booted",
+            "smp_snapshot_crc_ok",
+            "clones_isolated",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -13712,7 +13812,7 @@ impl ParallelSmpCoreVcpu {
     ) -> Result<(u32, Option<VmcallArgs>, String), String> {
         let irq_guard = IrqDisableGuard::acquire();
         let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
-        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut shadow_msrs = ShadowMsrMap::new();
         let mut pic_injector = VtxIrqInjector::new();
         let start_ns = cpu::now_nanos();
         let mut last_ns = start_ns;
@@ -14529,7 +14629,7 @@ pub fn run_vtx_pci_smp_linux_probe() -> (&'static str, String) {
         both_in_vmx.store(true, Ordering::Release);
 
         if vcpu_idx == 0 {
-            if let Err(err) = core_vcpu.load_guest(bsp_guest_state.clone()) {
+            if let Err(err) = core_vcpu.load_guest(bsp_guest_state) {
                 drop(core_vcpu);
                 fail(err);
                 return;
@@ -14878,8 +14978,8 @@ pub fn run_vtx_pci_smp_linux_probe() -> (&'static str, String) {
             let chunk = (gpa_4k / PAGE_2M) as usize;
             let off = gpa_4k & (PAGE_2M - 1);
             let hpa_opt = sparse_cell.borrow().frames.get(chunk).copied().flatten();
-            if let Some(base_hpa) = hpa_opt {
-                if let Err(err) = shared_ept.map_span(EptSpan {
+            if let Some(base_hpa) = hpa_opt
+                && let Err(err) = shared_ept.map_span(EptSpan {
                     guest_gpa: gpa_4k,
                     host_hpa: base_hpa + off,
                     page_size: EptPageSize::Page4K,
@@ -14887,9 +14987,9 @@ pub fn run_vtx_pci_smp_linux_probe() -> (&'static str, String) {
                     memory_type: EptMemoryType::WriteBack,
                     permissions: EptPermissions::RWX,
                     ignore_pat: false,
-                }) {
-                    ept_remap_err = Some(err);
-                }
+                })
+            {
+                ept_remap_err = Some(err);
             }
         },
         |chunk_idx| {
@@ -15023,11 +15123,7 @@ pub fn run_vtx_pci_smp_linux_probe() -> (&'static str, String) {
         "arena_bytes_after": arena_bytes_after,
         "error": error,
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -15041,22 +15137,19 @@ pub fn run_vtx_pci_smp_linux_probe() -> (&'static str, String) {
 }
 
 fn format_pci_smp_probe_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "both_in_vmx_simultaneously": false,
-        "acpi_verified": false,
-        "ioapic_verified": false,
-        "pcie_ecam_verified": false,
-        "balloon_mmio_probed": false,
-        "balloon_snapshot_crc_ok": false,
-        "deflate_writeback_ok": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "both_in_vmx_simultaneously",
+            "acpi_verified",
+            "ioapic_verified",
+            "pcie_ecam_verified",
+            "balloon_mmio_probed",
+            "balloon_snapshot_crc_ok",
+            "deflate_writeback_ok",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -15881,11 +15974,7 @@ pub fn run_vtx_uefi_ovmf_probe() -> (&'static str, String) {
         "arena_bytes_after": summary.arena_bytes_after,
         "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(String::from("UEFI Phase 16 invariant failed")) },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -15899,25 +15988,22 @@ pub fn run_vtx_uefi_ovmf_probe() -> (&'static str, String) {
 }
 
 fn format_uefi_probe_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "unrestricted_guest": false,
-        "transitioned_16_to_32_to_64": false,
-        "fw_cfg_verified": false,
-        "cmos_rtc_verified": false,
-        "pm_timer_monotonic": false,
-        "pcie_nvme_probed": false,
-        "nvme_msi_delivered": false,
-        "nvme_sector_crc_ok": false,
-        "bochs_gop_enabled": false,
-        "clone_isolated": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "unrestricted_guest",
+            "transitioned_16_to_32_to_64",
+            "fw_cfg_verified",
+            "cmos_rtc_verified",
+            "pm_timer_monotonic",
+            "pcie_nvme_probed",
+            "nvme_msi_delivered",
+            "nvme_sector_crc_ok",
+            "bochs_gop_enabled",
+            "clone_isolated",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -18079,11 +18165,7 @@ pub fn run_vtx_ovmf_platform_probe() -> (&'static str, String) {
         "arena_bytes_after": summary.arena_bytes_after,
         "error": error,
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -18097,21 +18179,18 @@ pub fn run_vtx_ovmf_platform_probe() -> (&'static str, String) {
 }
 
 fn format_ovmf_platform_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "pe32_bootx64_loaded_from_nvme": false,
-        "xhci_tablet_probed": false,
-        "e1000_probed": false,
-        "clone_isolated": false,
-        "ovmf_present": false,
-        "ovmf_bootx64_executed": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "pe32_bootx64_loaded_from_nvme",
+            "xhci_tablet_probed",
+            "e1000_probed",
+            "clone_isolated",
+            "ovmf_present",
+            "ovmf_bootx64_executed",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -19155,14 +19234,17 @@ fn scan_fb_banner_crc_vcpu(vcpu: &VtxVcpu, bochs_fb_gpa: u64, width: u16) -> u32
 fn build_ovmf_cow_ept(
     caps: &VmxCapabilities,
     frames: &SparseVmFramesGuard,
-    ram_chunks: usize,
-    fb_start: usize,
-    fb_chunks: usize,
-    bochs_fb_gpa: u64,
-    fw_start: usize,
-    fw_chunks: usize,
-    flash_gpa: u64,
+    layout: OvmfCowEptLayout,
 ) -> Result<EptTable, String> {
+    let OvmfCowEptLayout {
+        ram_chunks,
+        fb_start,
+        fb_chunks,
+        bochs_fb_gpa,
+        fw_start,
+        fw_chunks,
+        flash_gpa,
+    } = layout;
     let mut ranges = Vec::with_capacity(ram_chunks + fb_chunks + fw_chunks);
     for idx in 0..ram_chunks {
         let hpa = frames.frames[idx].ok_or_else(|| format!("missing CoW RAM frame {idx}"))?;
@@ -19287,13 +19369,15 @@ fn run_zygote_cow_clone(
     let clone_ept = build_ovmf_cow_ept(
         &caps,
         reloaded_frames,
-        ram_chunks,
-        fb_start,
-        fb_chunks,
-        meta.bochs_fb_gpa,
-        fw_start,
-        fw_chunks,
-        flash_gpa,
+        OvmfCowEptLayout {
+            ram_chunks,
+            fb_start,
+            fb_chunks,
+            bochs_fb_gpa: meta.bochs_fb_gpa,
+            fw_start,
+            fw_chunks,
+            flash_gpa,
+        },
     )?;
     let mut clone_regs = VtxGuestRegs::from_arch_regs(decoded_vcpu0.state.regs);
     clone_regs.rax = clone_id;
@@ -20990,10 +21074,8 @@ fn boot_and_persist_ovmf_zygote(
 
             if let Some(next_rip) = custom_next_rip {
                 let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
-            } else if advance_rip {
-                if let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) {
-                    let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
-                }
+            } else if advance_rip && let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) {
+                let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
             }
         }
 
@@ -21461,11 +21543,7 @@ pub fn run_vtx_ovmf_zygote_probe() -> (&'static str, String) {
         "arena_bytes_after": summary.arena_bytes_after,
         "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(String::from("Phase 18 OVMF Zygote invariant failed")) },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -21479,19 +21557,16 @@ pub fn run_vtx_ovmf_zygote_probe() -> (&'static str, String) {
 }
 
 fn format_ovmf_zygote_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "ovmf_present": false,
-        "ovmf_smp_2vcpu_verified": false,
-        "agent_handshake_ok": false,
-        "clones_isolated": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "ovmf_present",
+            "ovmf_smp_2vcpu_verified",
+            "agent_handshake_ok",
+            "clones_isolated",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -21658,7 +21733,7 @@ fn run_phase19_smp4_stage(caps: VmxCapabilities) -> Result<Phase19Smp4Result, St
         all_4_in_vmx.store(true, Ordering::Release);
 
         if worker_id == 0 {
-            if let Err(err) = core_vcpu.load_guest(bsp_guest.clone()) {
+            if let Err(err) = core_vcpu.load_guest(bsp_guest) {
                 drop(core_vcpu);
                 fail(err);
                 return;
@@ -22312,15 +22387,17 @@ fn run_phase19_dual_os_stage(caps: VmxCapabilities) -> Result<Phase19DualOsResul
             build_vtx_virtio_probe_disk(),
         );
         let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
-        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut shadow_msrs = ShadowMsrMap::new();
         let boot_stage = base_vcpu.run_linux_zygote_stage(
             &mut bus,
             &mut virtio_blk,
             &mut syscall_msrs,
             &mut shadow_msrs,
-            VTX_ZYGOTE_VMCALL_READY,
-            false,
-            200_000,
+            ZygoteStageConfig {
+                stop_vmcall: VTX_ZYGOTE_VMCALL_READY,
+                allow_cow: false,
+                max_exits: 200_000,
+            },
         );
         if let Some(err) = boot_stage.error {
             return Err(format!("Stage 3 base:@linux boot failed: {err}"));
@@ -22342,7 +22419,7 @@ fn run_phase19_dual_os_stage(caps: VmxCapabilities) -> Result<Phase19DualOsResul
             pic_uart_ext: bus.pic_uart_extended_state(),
             virtio_blk_blob: virtio_blk.capture_snapshot().encode(),
             syscall_msrs: syscall_msrs.export_guest(),
-            shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+            shadow_msrs: shadow_msrs.into_vec(),
             checkpoint_buf_va: ready.arg0,
             checkpoint_buf_gpa: buf_gpa,
             checkpoint_sentinel: ready.arg1,
@@ -22540,17 +22617,18 @@ fn run_phase19_dual_os_stage(caps: VmxCapabilities) -> Result<Phase19DualOsResul
             }
             let mut sys_msrs = GuestSyscallMsrGuard::capture_host();
             sys_msrs.import_guest(decoded_linux_snap.syscall_msrs);
-            let mut sh_msrs: BTreeMap<u32, u64> =
-                decoded_linux_snap.shadow_msrs.iter().copied().collect();
+            let mut sh_msrs = ShadowMsrMap::from_slice(&decoded_linux_snap.shadow_msrs);
 
             let stage = vcpu.run_linux_zygote_stage(
                 &mut bus,
                 &mut vblk,
                 &mut sys_msrs,
                 &mut sh_msrs,
-                VTX_ZYGOTE_VMCALL_DONE,
-                true,
-                50_000,
+                ZygoteStageConfig {
+                    stop_vmcall: VTX_ZYGOTE_VMCALL_DONE,
+                    allow_cow: true,
+                    max_exits: 50_000,
+                },
             );
             let resume_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
             drop(vcpu);
@@ -22638,13 +22716,15 @@ fn run_phase19_dual_os_stage(caps: VmxCapabilities) -> Result<Phase19DualOsResul
             let win_ept = match build_ovmf_cow_ept(
                 &caps,
                 &win_reloaded_frames,
-                win_ram_chunks,
-                win_fb_start,
-                win_fb_chunks,
-                win_reloaded.meta.bochs_fb_gpa,
-                win_fw_start,
-                win_fw_chunks,
-                win_flash_gpa,
+                OvmfCowEptLayout {
+                    ram_chunks: win_ram_chunks,
+                    fb_start: win_fb_start,
+                    fb_chunks: win_fb_chunks,
+                    bochs_fb_gpa: win_reloaded.meta.bochs_fb_gpa,
+                    fw_start: win_fw_start,
+                    fw_chunks: win_fw_chunks,
+                    flash_gpa: win_flash_gpa,
+                },
             ) {
                 Ok(e) => e,
                 Err(e) => {
@@ -23082,11 +23162,7 @@ pub fn run_vtx_virtio_dual_os_probe() -> (&'static str, String) {
             serde_json::Value::String(String::from("Phase 19 VirtIO-Modern + 4-vCPU + Dual-OS invariant failed"))
         },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -23100,19 +23176,16 @@ pub fn run_vtx_virtio_dual_os_probe() -> (&'static str, String) {
 }
 
 fn format_virtio_dual_os_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "smp4_all_in_vmx_simultaneously": false,
-        "vmod_ecam_discovered": false,
-        "dual_os_simultaneous": false,
-        "dual_os_strictly_isolated": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "smp4_all_in_vmx_simultaneously",
+            "vmod_ecam_discovered",
+            "dual_os_simultaneous",
+            "dual_os_strictly_isolated",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -23189,7 +23262,7 @@ impl ParallelSmpCoreVcpu {
     ) -> Result<(u32, Option<VtxGuestSnapshot>, Option<Phase20BootCheckpoint>), String> {
         let irq_guard = IrqDisableGuard::acquire();
         let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
-        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut shadow_msrs = ShadowMsrMap::new();
         let mut pic_injector = VtxIrqInjector::new();
         let start_ns = cpu::now_nanos();
         let mut last_ns = start_ns;
@@ -23770,10 +23843,7 @@ impl ParallelSmpCoreVcpu {
                                 Some(Phase20BootCheckpoint {
                                     vcpu_snap: snap,
                                     syscall_msrs: syscall_msrs.export_guest(),
-                                    shadow_msrs: shadow_msrs
-                                        .iter()
-                                        .map(|(&k, &v)| (k, v))
-                                        .collect(),
+                                    shadow_msrs: shadow_msrs.into_vec(),
                                     checkpoint_cpl,
                                     buf_va,
                                     buf_gpa,
@@ -24006,7 +24076,7 @@ fn boot_and_persist_linux_zygote(
         }
 
         if vcpu_idx == 0 {
-            if let Err(e) = core_vcpu.load_guest(bsp_guest_state.clone()) {
+            if let Err(e) = core_vcpu.load_guest(bsp_guest_state) {
                 drop(core_vcpu);
                 fail(e);
                 return;
@@ -24410,7 +24480,7 @@ fn run_phase20_clone_on_ap(
     let mut clone_lapic = VtxVirtualLapic::new(0);
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
     syscall_msrs.import_guest(syscall_msrs_from_array(meta.syscall_msrs));
-    let mut shadow_msrs: BTreeMap<u32, u64> = meta.shadow_msrs.iter().copied().collect();
+    let mut shadow_msrs = ShadowMsrMap::from_slice(&meta.shadow_msrs);
 
     let expected_blk_magic = if clone_id == VTX_LZ2_CLONE_A_ID {
         VTX_LZ2_CLONE_A_BLK_MAGIC
@@ -25146,11 +25216,7 @@ pub fn run_vtx_linux_zygote_probe() -> (&'static str, String) {
             serde_json::Value::String(String::from("Phase 20 real Linux CRNVTXL2 Zygote invariant failed"))
         },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -25164,18 +25230,15 @@ pub fn run_vtx_linux_zygote_probe() -> (&'static str, String) {
 }
 
 fn format_linux_zygote_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "real_linux_present": false,
-        "clones_in_vmx_simultaneously": false,
-        "base_preserved": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "real_linux_present",
+            "clones_in_vmx_simultaneously",
+            "base_preserved",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -25827,13 +25890,15 @@ pub fn run_vtx_media_balloon_probe() -> (&'static str, String) {
                 let win_ept = match build_ovmf_cow_ept(
                     &caps,
                     &ovmf_frames,
-                    win_ram_chunks,
-                    win_fb_start,
-                    win_fb_chunks,
-                    ovmf_reloaded.meta.bochs_fb_gpa,
-                    win_fw_start,
-                    win_fw_chunks,
-                    win_flash_gpa,
+                    OvmfCowEptLayout {
+                        ram_chunks: win_ram_chunks,
+                        fb_start: win_fb_start,
+                        fb_chunks: win_fb_chunks,
+                        bochs_fb_gpa: ovmf_reloaded.meta.bochs_fb_gpa,
+                        fw_start: win_fw_start,
+                        fw_chunks: win_fw_chunks,
+                        flash_gpa: win_flash_gpa,
+                    },
                 ) {
                     Ok(e) => e,
                     Err(e) => {
@@ -26300,16 +26365,8 @@ pub fn run_vtx_media_balloon_probe() -> (&'static str, String) {
             serde_json::Value::String(String::from("Phase 21 media+balloon+isolation invariant failed"))
         },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), payload2.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, payload2);
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -26323,18 +26380,15 @@ pub fn run_vtx_media_balloon_probe() -> (&'static str, String) {
 }
 
 fn format_media_balloon_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "ecam_8dev_discovered": false,
-        "dual_reloaded_simultaneous": false,
-        "rogue_triple_fault_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &[
+            "ecam_8dev_discovered",
+            "dual_reloaded_simultaneous",
+            "rogue_triple_fault_trapped",
+        ],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -26385,7 +26439,7 @@ impl ParallelSmpCoreVcpu {
     ) -> Result<(u32, Option<VtxGuestSnapshot>, Option<Phase22Gen0Ckpt>), String> {
         let irq_guard = IrqDisableGuard::acquire();
         let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
-        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut shadow_msrs = ShadowMsrMap::new();
         let mut pic_injector = VtxIrqInjector::new();
         let start_ns = cpu::now_nanos();
         let mut last_ns = start_ns;
@@ -26880,7 +26934,7 @@ impl ParallelSmpCoreVcpu {
                             Some(Phase22Gen0Ckpt {
                                 vcpu_snap: snap,
                                 syscall_msrs: syscall_msrs.export_guest(),
-                                shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+                                shadow_msrs: shadow_msrs.into_vec(),
                                 checkpoint_cpl,
                                 buf_va,
                                 buf_gpa,
@@ -27137,7 +27191,7 @@ fn boot_and_persist_p22_gen0_base(
             }
         }
         if vcpu_idx == 0 {
-            if let Err(e) = core_vcpu.load_guest(bsp_guest_state.clone()) {
+            if let Err(e) = core_vcpu.load_guest(bsp_guest_state) {
                 drop(core_vcpu);
                 fail(e);
                 return;
@@ -27501,7 +27555,7 @@ fn run_p22_child_a_and_persist_gen1(
     let mut lapic = VtxVirtualLapic::new(0);
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
     syscall_msrs.import_guest(syscall_msrs_from_array(meta0.syscall_msrs));
-    let mut shadow_msrs: BTreeMap<u32, u64> = meta0.shadow_msrs.iter().copied().collect();
+    let mut shadow_msrs = ShadowMsrMap::from_slice(&meta0.shadow_msrs);
 
     let total_bytes = gen0_arena.total_bytes();
     let exec_t0 = cpu::now_nanos();
@@ -27831,7 +27885,7 @@ fn run_p22_child_a_and_persist_gen1(
         virtio_blk_mmio_blob: blk_mmio.capture_snapshot().encode(),
         virtio_modern_blob: child_a_p22_blob,
         syscall_msrs: syscall_msrs_to_array(syscall_msrs.export_guest()),
-        shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        shadow_msrs: shadow_msrs.into_vec(),
         checkpoint_buf_va: meta0.checkpoint_buf_va,
         checkpoint_buf_gpa: meta0.checkpoint_buf_gpa,
         checkpoint_sentinel: VTX_P22_GEN1_SENTINEL,
@@ -28056,7 +28110,7 @@ fn run_p22_grandchild_on_ap(
     let mut lapic = VtxVirtualLapic::new(0);
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
     syscall_msrs.import_guest(syscall_msrs_from_array(meta.syscall_msrs));
-    let mut shadow_msrs: BTreeMap<u32, u64> = meta.shadow_msrs.iter().copied().collect();
+    let mut shadow_msrs = ShadowMsrMap::from_slice(&meta.shadow_msrs);
     let total_bytes = child_a_arena.total_bytes();
 
     let exec_t0 = cpu::now_nanos();
@@ -28568,10 +28622,10 @@ pub fn run_vtx_venus_v2_nested_probe() -> (&'static str, String) {
             );
         }
     };
-    if let Some(err) = a1.err.as_ref().or(a2.err.as_ref()) {
+    if let Some(err) = a1.err.or(a2.err) {
         return (
             "500 Internal Server Error",
-            format_venus_v2_nested_err(true, err.clone()),
+            format_venus_v2_nested_err(true, err),
         );
     }
 
@@ -28691,11 +28745,7 @@ pub fn run_vtx_venus_v2_nested_probe() -> (&'static str, String) {
             serde_json::Value::String(String::from("Phase 22 Venus 3D + V2 + Multi-Gen invariant failed"))
         },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), payload2.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, payload2);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -28709,17 +28759,11 @@ pub fn run_vtx_venus_v2_nested_probe() -> (&'static str, String) {
 }
 
 fn format_venus_v2_nested_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "zygote_hello_ok": false,
-        "grandchildren_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["zygote_hello_ok", "grandchildren_simultaneous"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -29019,7 +29063,7 @@ fn run_p23_linux_container_on_ap(
     let mut lapic = VtxVirtualLapic::new(0);
     let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
     syscall_msrs.import_guest(syscall_msrs_from_array(meta.syscall_msrs));
-    let mut shadow_msrs: BTreeMap<u32, u64> = meta.shadow_msrs.iter().copied().collect();
+    let mut shadow_msrs = ShadowMsrMap::from_slice(&meta.shadow_msrs);
 
     // Rendezvous with OVMF Container 2 (Core 2), then stay LIVE in VMX root while Rogue crashes!
     live_ready_barrier.fetch_add(1, Ordering::SeqCst);
@@ -29669,13 +29713,15 @@ pub fn run_vtx_host_services_dualos_probe() -> (&'static str, String) {
                 let win_ept = match build_ovmf_cow_ept(
                     &caps,
                     &ovmf_frames,
-                    win_ram_chunks,
-                    win_fb_start,
-                    win_fb_chunks,
-                    ovmf_reloaded.meta.bochs_fb_gpa,
-                    win_fw_start,
-                    win_fw_chunks,
-                    win_flash_gpa,
+                    OvmfCowEptLayout {
+                        ram_chunks: win_ram_chunks,
+                        fb_start: win_fb_start,
+                        fb_chunks: win_fb_chunks,
+                        bochs_fb_gpa: ovmf_reloaded.meta.bochs_fb_gpa,
+                        fw_start: win_fw_start,
+                        fw_chunks: win_fw_chunks,
+                        flash_gpa: win_flash_gpa,
+                    },
                 ) {
                     Ok(e) => e,
                     Err(e) => {
@@ -30330,16 +30376,8 @@ pub fn run_vtx_host_services_dualos_probe() -> (&'static str, String) {
             serde_json::Value::String(String::from("Phase 23 host-services dual-OS invariant failed"))
         },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), payload2.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, payload2);
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -30353,17 +30391,11 @@ pub fn run_vtx_host_services_dualos_probe() -> (&'static str, String) {
 }
 
 fn format_host_services_dualos_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "dual_os_simultaneous": false,
-        "rogue_triple_fault_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["dual_os_simultaneous", "rogue_triple_fault_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -30505,13 +30537,15 @@ fn run_p24_ovmf_clone_on_ap(
     let win_ept = match build_ovmf_cow_ept(
         &caps,
         ovmf_frames,
-        ovmf_base.ram_chunks,
-        win_fb_start,
-        ovmf_base.fb_chunks,
-        ovmf_meta.bochs_fb_gpa,
-        win_fw_start,
-        ovmf_base.fw_chunks,
-        ovmf_base.flash_gpa,
+        OvmfCowEptLayout {
+            ram_chunks: ovmf_base.ram_chunks,
+            fb_start: win_fb_start,
+            fb_chunks: ovmf_base.fb_chunks,
+            bochs_fb_gpa: ovmf_meta.bochs_fb_gpa,
+            fw_start: win_fw_start,
+            fw_chunks: ovmf_base.fw_chunks,
+            flash_gpa: ovmf_base.flash_gpa,
+        },
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -31324,16 +31358,8 @@ pub fn run_vtx_vtd_pci_lifecycle_probe() -> (&'static str, String) {
             serde_json::Value::String(String::from("Phase 24 VT-d/PCI/Sealed-S3 lifecycle invariant failed"))
         },
     });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), payload2.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
+    merge_json_object(&mut payload, payload2);
+    merge_json_object(&mut payload, extra);
     let mut out = payload.to_string();
     out.push('\n');
     (
@@ -31347,17 +31373,11 @@ pub fn run_vtx_vtd_pci_lifecycle_probe() -> (&'static str, String) {
 }
 
 fn format_vtd_pci_lifecycle_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "s3_refused_with_live_dma": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_4_simultaneous", "s3_refused_with_live_dma"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -31908,17 +31928,11 @@ pub fn run_vtx_ipc_build_budget_probe() -> (&'static str, String) {
 }
 
 fn format_ipc_build_budget_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_3_simultaneous": false,
-        "worker_crash_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_3_simultaneous", "worker_crash_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -31930,10 +31944,10 @@ fn format_ipc_build_budget_err(supported: bool, error: String) -> String {
 /// - Core 0: Real Linux 6.18.65 interactive container (`< 16.6 ms` 60 Hz p99 budget)
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` container (`ovmf_pid == 4001`)
 /// - Core 2: Track-F reproducible `A -> B -> C` bootstrap chain (3 clean builds, `B == C` fixed
-///           point with distinct provenance, drift/tamper rejection, AEAD `CRNVTX26` receipt)
+///   point with distinct provenance, drift/tamper rejection, AEAD `CRNVTX26` receipt)
 /// - Core 3: Fault-injected isolated native peripheral driver sandbox (`UsbHid`, `UsbSerial`,
-///           `NvmeBlock`, `1,000` invalid probes -> `0` breaches, `100` fault-injected
-///           `detach -> device reset -> restart` cycles, live Ring-0 driver crash trap, `0` leaks)
+///   `NvmeBlock`, `1,000` invalid probes -> `0` breaches, `100` fault-injected
+///   `detach -> device reset -> restart` cycles, live Ring-0 driver crash trap, `0` leaks)
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_bootstrap_driver_sandbox_probe() -> (&'static str, String) {
@@ -32564,17 +32578,11 @@ pub fn run_vtx_bootstrap_driver_sandbox_probe() -> (&'static str, String) {
 }
 
 fn format_bootstrap_driver_sandbox_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "driver_crash_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_4_simultaneous", "driver_crash_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -32585,15 +32593,15 @@ fn format_bootstrap_driver_sandbox_err(supported: bool, error: String) -> String
 
 /// Executes Intel VT-x Phase 27 simultaneously across 4 physical Intel cores:
 /// - Core 0: Real Linux 6.18.65 interactive container driving `InteractiveDisplay` frames
-///           under `< 16.6 ms` 60 Hz p99 budget.
+///   under `< 16.6 ms` 60 Hz p99 budget.
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` container driving `VrFrame` + secondary display.
 /// - Core 2: Preemptible `LlmCompute` quantum scheduler + calibrated dual-sensor thermal governor
-///           (`0` pauses `>= 1 s`, calibrated peak `<= 89.0 C`, smooth micro-rest pacing,
-///           `CRNVTX27` AEAD receipt + tamper rejection).
+///   (`0` pauses `>= 1 s`, calibrated peak `<= 89.0 C`, smooth micro-rest pacing,
+///   `CRNVTX27` AEAD receipt + tamper rejection).
 /// - Core 3: Capability-gated capture ring (`DesktopSurface`, `SingleWindow`, `VrEyeBuffer`,
-///           `360` valid captures, `1,000` invalid probes rejected with `0` breaches, `100`
-///           deterministic GPU hang/preempt/VRAM-reclaim recoveries, live Ring-0 crash trap,
-///           `0` leaked VRAM handles or capture grants).
+///   `360` valid captures, `1,000` invalid probes rejected with `0` breaches, `100`
+///   deterministic GPU hang/preempt/VRAM-reclaim recoveries, live Ring-0 crash trap,
+///   `0` leaked VRAM handles or capture grants).
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_gpu_shared_arbiter_capture_probe() -> (&'static str, String) {
@@ -33366,17 +33374,11 @@ pub fn run_vtx_gpu_shared_arbiter_capture_probe() -> (&'static str, String) {
 }
 
 fn format_gpu_arbiter_capture_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "gpu_crash_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_4_simultaneous", "gpu_crash_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -33387,15 +33389,15 @@ fn format_gpu_arbiter_capture_err(supported: bool, error: String) -> String {
 
 /// Executes Intel VT-x Phase 28 simultaneously across 4 physical Intel cores:
 /// - Core 0: Real Linux 6.18.65 interactive container driving multi-window routing (`>= 120`
-///           routed events across independent surfaces, `0` cross-window leaks, `< 16.6 ms` p99).
+///   routed events across independent surfaces, `0` cross-window leaks, `< 16.6 ms` p99).
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` container (`ovmf_pid == 4001`) participating as
-///           secondary Windows container in multi-window + clipboard/intent/audio federation.
+///   secondary Windows container in multi-window + clipboard/intent/audio federation.
 /// - Core 2: Manual-approval clipboard gate + capability file-intent broker (`>= 60` approved
-///           pastes, `>= 120` approved file intents, `1,000` invalid probes rejected with `0`
-///           breaches, `0` leaked mount grants).
+///   pastes, `>= 120` approved file intents, `1,000` invalid probes rejected with `0`
+///   breaches, `0` leaked mount grants).
 /// - Core 3: Multi-container PCM mixer + priority global hotkey hub (`>= 240` mixed frames,
-///           `100` fault-injected drain/reset/restart recoveries, live Ring-0 crash trap, `>= 60`
-///           hotkey hijack/spoof attempts rejected, `0` leaked audio handles) + AEAD `CRNVTX28`.
+///   `100` fault-injected drain/reset/restart recoveries, live Ring-0 crash trap, `>= 60`
+///   hotkey hijack/spoof attempts rejected, `0` leaked audio handles) + AEAD `CRNVTX28`.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_multiwindow_clipboard_intent_audio_probe() -> (&'static str, String) {
@@ -34110,17 +34112,11 @@ pub fn run_vtx_multiwindow_clipboard_intent_audio_probe() -> (&'static str, Stri
 }
 
 fn format_multiwindow_clipboard_audio_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "audio_crash_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_4_simultaneous", "audio_crash_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -34132,15 +34128,15 @@ fn format_multiwindow_clipboard_audio_err(supported: bool, error: String) -> Str
 /// Executes Intel VT-x Phase 29 simultaneously across 4 physical Intel cores:
 /// - Core 0: Real Linux 6.18.65 interactive container under `< 8.33 ms` (120 Hz) p99 budget.
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` container (`ovmf_pid == 4001`) federated as
-///           Windows Zygote CoW guest.
+///   Windows Zygote CoW guest.
 /// - Core 2: Dynamic-quota Linux + Windows Zygote CoW fork/isolation engine (`100` fork/mutate/
-///           teardown cycles returning `100%` of CoW delta pages, `1,000` invalid cross-container
-///           and base-snapshot tamper probes rejected with `0` breaches, `0` leaked CoW pages).
+///   teardown cycles returning `100%` of CoW delta pages, `1,000` invalid cross-container
+///   and base-snapshot tamper probes rejected with `0` breaches, `0` leaked CoW pages).
 /// - Core 3: Dual-transport Wi-Fi + USB 120 Hz XR federation (`120` stereo frames, `0` drops,
-///           `60` true-eye-view stereo captures, flat-desktop capture rejected, `60` independent
-///           single-controller ray/click hits) + Shared-heatsink GPU LLM + 120 Hz XR + CPU-HLT
-///           power arbiter (`120` co-resident steps, `100` fault recoveries, live Ring-0 crash
-///           trap, `0` leaked leases) + AEAD `CRNVTX29` receipt.
+///   `60` true-eye-view stereo captures, flat-desktop capture rejected, `60` independent
+///   single-controller ray/click hits) + Shared-heatsink GPU LLM + 120 Hz XR + CPU-HLT
+///   power arbiter (`120` co-resident steps, `100` fault recoveries, live Ring-0 crash
+///   trap, `0` leaked leases) + AEAD `CRNVTX29` receipt.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_vr_zygote_dual_workload_probe() -> (&'static str, String) {
@@ -34863,17 +34859,11 @@ pub fn run_vtx_vr_zygote_dual_workload_probe() -> (&'static str, String) {
 }
 
 fn format_vr_zygote_dual_workload_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "xr_crash_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_4_simultaneous", "xr_crash_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -34884,18 +34874,18 @@ fn format_vr_zygote_dual_workload_err(supported: bool, error: String) -> String 
 
 /// Executes Intel VT-x Phase 30 simultaneously across 4 physical Intel cores:
 /// - Core 0: Real Linux 6.18.65 interactive container under `< 8.33 ms` (120 Hz) p99 budget +
-///           Native Cranpose & Linux container app discovery, declarative tray invocations, CSD
-///           negotiation, and spoof/escalation rejection on `VtxNativeAppTrayRegistry`.
+///   Native Cranpose & Linux container app discovery, declarative tray invocations, CSD
+///   negotiation, and spoof/escalation rejection on `VtxNativeAppTrayRegistry`.
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` container (`ovmf_pid == 4001`) + Windows
-///           container app discovery, declarative tray invocations, CSD negotiation, and
-///           spoof/escalation rejection on `VtxNativeAppTrayRegistry`.
+///   container app discovery, declarative tray invocations, CSD negotiation, and
+///   spoof/escalation rejection on `VtxNativeAppTrayRegistry`.
 /// - Core 2: Track-F offline `VtxAutonomousLlmDriverLoop` (`10/10` offline USB driver cycles,
-///           `0` Linux builder launches, `network_disabled=true`, `10/10` post-reboot persistence
-///           with LLM unloaded, `1,001` adversarial probes rejected with `0` breaches).
+///   `0` Linux builder launches, `network_disabled=true`, `10/10` post-reboot persistence
+///   with LLM unloaded, `1,001` adversarial probes rejected with `0` breaches).
 /// - Core 3: Track-F `VtxThreeGenKernelUpdateEngine` (`10/10` consecutive promotions with byte-
-///           immutable `Recovery`, `50` torn-write + `50` watchdog rollbacks = `100/100` with
-///           `0` lost `Stable` slots, live Ring-0 candidate crash trap + 2 MiB reclaim) + AEAD
-///           `CRNVTX30` receipt.
+///   immutable `Recovery`, `50` torn-write + `50` watchdog rollbacks = `100/100` with
+///   `0` lost `Stable` slots, live Ring-0 candidate crash trap + 2 MiB reclaim) + AEAD
+///   `CRNVTX30` receipt.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_autonomous_loop_updates_tray_probe() -> (&'static str, String) {
@@ -35719,17 +35709,11 @@ pub fn run_vtx_autonomous_loop_updates_tray_probe() -> (&'static str, String) {
 }
 
 fn format_autonomous_loop_updates_tray_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "update_crash_trapped": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(
+        supported,
+        &["all_4_simultaneous", "update_crash_trapped"],
+        &error,
+    )
 }
 
 // ============================================================================
@@ -35740,18 +35724,18 @@ fn format_autonomous_loop_updates_tray_err(supported: bool, error: String) -> St
 
 /// Executes Intel VT-x Phase 31 simultaneously across 4 physical Intel cores:
 /// - Core 0: Real Linux 6.18.65 interactive container (`p99 < 8.33 ms`, `0` violations) +
-///           independent dual-display eDP `1920x1080@144Hz` + HDMI `3840x2160@60Hz` modeset,
-///           `24 Hz` clone-downgrade rejection, transactional CRTC rollbacks, `100` DP hotplug
-///           cycles (`0` leaked scanout buffers), and prefix-safe `append_status_json_into`.
+///   independent dual-display eDP `1920x1080@144Hz` + HDMI `3840x2160@60Hz` modeset,
+///   `24 Hz` clone-downgrade rejection, transactional CRTC rollbacks, `100` DP hotplug
+///   cycles (`0` leaked scanout buffers), and prefix-safe `append_status_json_into`.
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) federated with Linux on
-///           concurrent NTFS/ext4 direct-bind mounts and byte-range lock coordination.
+///   concurrent NTFS/ext4 direct-bind mounts and byte-range lock coordination.
 /// - Core 2: Multi-FS direct-bind VFS router (`Ext4`, `Ntfs`, `ExFat`, `Fat32`, `Iso9660` RO,
-///           `staging_copy_bytes == 0`, `>= 100` mount cycles, dotfiles + regular entries,
-///           `>= 1,000` fail-closed probes rejected with `0` breaches & `0` leaked handles/locks).
+///   `staging_copy_bytes == 0`, `>= 100` mount cycles, dotfiles + regular entries,
+///   `>= 1,000` fail-closed probes rejected with `0` breaches & `0` leaked handles/locks).
 /// - Core 3: Container single-process rootfs pivot (`<= 4` helpers), quiet-cmdline VM-exit cap
-///           (`cpuid_exits < 1,500`, `serial_io_exits == 0`), and `100` post-fork display-server
-///           secret regenerations (`0` collisions, `>= 100` stale/cross-container cookie replays
-///           rejected, `0` leaked secret slots) + AEAD `CRNVTX31` receipt.
+///   (`cpuid_exits < 1,500`, `serial_io_exits == 0`), and `100` post-fork display-server
+///   secret regenerations (`0` collisions, `>= 100` stale/cross-container cookie replays
+///   rejected, `0` leaked secret slots) + AEAD `CRNVTX31` receipt.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_multidisplay_vfs_bootgate_probe() -> (&'static str, String) {
@@ -36616,16 +36600,7 @@ pub fn run_vtx_multidisplay_vfs_bootgate_probe() -> (&'static str, String) {
 }
 
 fn format_multidisplay_vfs_bootgate_err(supported: bool, error: String) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], &error)
 }
 
 // ============================================================================
@@ -36637,17 +36612,17 @@ fn format_multidisplay_vfs_bootgate_err(supported: bool, error: String) -> Strin
 
 /// Executes Intel VT-x Phase 32 simultaneously across 4 physical Intel cores:
 /// - Core 0: 32-thread dedicated-AP P-state/boost reconciliation & `core_idle` budget gate
-///           (`100` active->idle transitions, `100` dedicated reconciles, `0` stale P0/boost cores,
-///           `0` parked-SMT wake storms, bounded post-workload idle package wattage delta).
+///   (`100` active->idle transitions, `100` dedicated reconciles, `0` stale P0/boost cores,
+///   `0` parked-SMT wake storms, bounded post-workload idle package wattage delta).
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + multi-guest Linux/OVMF
-///           storage read-path & `vmmcall` spin-poll guard (`<= 4` hypercalls/read, `64x/read`
-///           spin-poll storms rejected fail-closed, `0` leaked storage guests).
+///   storage read-path & `vmmcall` spin-poll guard (`<= 4` hypercalls/read, `64x/read`
+///   spin-poll storms rejected fail-closed, `0` leaked storage guests).
 /// - Core 2: Pre-warmed display server fork + backward-compatible legacy self-launched display
-///           server + cryptographic post-fork cookie/PRNG regeneration (`100` forks, `0` collisions,
-///           `>= 100` stale/sibling replays rejected, `0` missing-font frames, `< 25 ms` click SLA
-///           with `0` disk reads, `0` leaked warm slots).
+///   server + cryptographic post-fork cookie/PRNG regeneration (`100` forks, `0` collisions,
+///   `>= 100` stale/sibling replays rejected, `0` missing-font frames, `< 25 ms` click SLA
+///   with `0` disk reads, `0` leaked warm slots).
 /// - Core 3: Real Linux 6.18.65 interactive frame pacing (`p99 < 8.33 ms`, `0` violations) +
-///           160-byte AEAD `CRNVTX32` receipt sealing & prefix-safe `append_json_into` check.
+///   160-byte AEAD `CRNVTX32` receipt sealing & prefix-safe `append_json_into` check.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_idle_power_warm_display_probe() -> (&'static str, String) {
@@ -37459,16 +37434,7 @@ pub fn run_vtx_idle_power_warm_display_probe() -> (&'static str, String) {
 }
 
 fn format_idle_power_warm_display_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -37479,16 +37445,16 @@ fn format_idle_power_warm_display_err(supported: bool, error: &str) -> String {
 
 /// Executes Intel VT-x Phase 33 simultaneously across 4 physical Intel cores:
 /// - Core 0: Live 32-thread `(asleep_now, current_sleep_us, pstate_ctl, pstate_sts, cpb_dis)`
-///           audit gate with dedicated-AP-first `parallel_run` wake ordering and silent AP
-///           spin-loop detection (`100` ordered wakes/idle reconciliations, `0` live drifts).
+///   audit gate with dedicated-AP-first `parallel_run` wake ordering and silent AP
+///   spin-loop detection (`100` ordered wakes/idle reconciliations, `0` live drifts).
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + short-wait (`<= 16 us`)
-///           zero-copy storage reply gate (`0` spurious `>= 100 us` timer naps in first 1 ms,
-///           `0` extra copy bytes, wait overruns & partial truncations rejected fail-closed).
+///   zero-copy storage reply gate (`0` spurious `>= 100 us` timer naps in first 1 ms,
+///   `0` extra copy bytes, wait overruns & partial truncations rejected fail-closed).
 /// - Core 2: Warm desktop auto-prep isolation & prepared-click budget gate (`0` leaked background
-///           sessions, `0` foreground collisions, `0` disk reads, `<= 400` guest runs, `< 25 ms`
-///           click-to-first-picture SLA, click regressions rejected fail-closed).
+///   sessions, `0` foreground collisions, `0` disk reads, `<= 400` guest runs, `< 25 ms`
+///   click-to-first-picture SLA, click regressions rejected fail-closed).
 /// - Core 3: Real Linux 6.18.65 interactive frame pacing (`p99 < 8.33 ms`, `0` violations) +
-///           160-byte AEAD `CRNVTX33` receipt sealing & prefix-safe `append_json_into` check.
+///   160-byte AEAD `CRNVTX33` receipt sealing & prefix-safe `append_json_into` check.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_live_sleep_zerocopy_autoprep_probe() -> (&'static str, String) {
@@ -38208,16 +38174,7 @@ pub fn run_vtx_live_sleep_zerocopy_autoprep_probe() -> (&'static str, String) {
 }
 
 fn format_live_sleep_zerocopy_autoprep_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -38228,15 +38185,15 @@ fn format_live_sleep_zerocopy_autoprep_err(supported: bool, error: &str) -> Stri
 
 /// Executes Intel VT-x Phase 34 simultaneously across 4 physical Intel cores:
 /// - Core 0: Direct vCPU -> storage-service `virtio-blk` bypass (`0` Core 0 wakeups/read,
-///           tracked desktop wait savings) & slow-disk abrupt-eject UI safety (`<= 50 ms` max
-///           desktop stall, blocking multi-second `prepare_sync` hangs, `0` leaked inflight reqs).
+///   tracked desktop wait savings) & slow-disk abrupt-eject UI safety (`<= 50 ms` max
+///   desktop stall, blocking multi-second `prepare_sync` hangs, `0` leaked inflight reqs).
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + GLX pixel-format discovery
-///           trim (`0` KiB shader/LLVM paging on 2D starts, multisample preserved for 3D/VR).
+///   trim (`0` KiB shader/LLVM paging on 2D starts, multisample preserved for 3D/VR).
 /// - Core 2: GPU compute/service teardown into PCIe L1/ASPM + P8 (`0` stray VRAM leases, `0`
-///           lingering compute boosts, `<= 1,500 mW` idle delta at matched temperature, `> 2,000 mW`
-///           post-unload idle creep explicitly blocked).
+///   lingering compute boosts, `<= 1,500 mW` idle delta at matched temperature, `> 2,000 mW`
+///   post-unload idle creep explicitly blocked).
 /// - Core 3: Real Linux 6.18.65 interactive frame pacing (`p99 < 8.33 ms`, `0` violations) +
-///           160-byte AEAD `CRNVTX34` receipt sealing & prefix-safe `append_json_into` check.
+///   160-byte AEAD `CRNVTX34` receipt sealing & prefix-safe `append_json_into` check.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_direct_blk_eject_glx_gpuidle_probe() -> (&'static str, String) {
@@ -38995,16 +38952,7 @@ pub fn run_vtx_direct_blk_eject_glx_gpuidle_probe() -> (&'static str, String) {
 }
 
 fn format_direct_blk_eject_glx_gpuidle_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -39016,16 +38964,16 @@ fn format_direct_blk_eject_glx_gpuidle_err(supported: bool, error: &str) -> Stri
 
 /// Executes Intel VT-x Phase 35 simultaneously across 4 physical Intel cores:
 /// - Core 0: Drained 8-vCPU pool AP reaping while a resident storage-service VM keeps
-///           `pooled_vms >= 1`, enforcing `AP_IN_CC6 = true` (`max_awake_handback_spin_aps == 0`),
-///           Dekker `SeqCst` `begin_release` + IPI wake, post-release `P2` + `cpb_dis = true`
-///           reconciliation before handback ack, and idle delta `<= 1,500 mW`.
+///   `pooled_vms >= 1`, enforcing `AP_IN_CC6 = true` (`max_awake_handback_spin_aps == 0`),
+///   Dekker `SeqCst` `begin_release` + IPI wake, post-release `P2` + `cpb_dis = true`
+///   reconciliation before handback ack, and idle delta `<= 1,500 mW`.
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + warm guest start
-///           wait-budget decomposition (`desktop_core_wait_us <= 12,000 us`,
-///           `unattributed_guest_wait_us <= 220,000 us`, exact `cpu + wait <= wall`).
+///   wait-budget decomposition (`desktop_core_wait_us <= 12,000 us`,
+///   `unattributed_guest_wait_us <= 220,000 us`, exact `cpu + wait <= wall`).
 /// - Core 2: Non-blocking Files-window hibernation probe isolation restricted strictly to
-///           Windows-shared disks (`<= 5,000 us` desktop stall, atomic eject revocation, `0` leaks).
+///   Windows-shared disks (`<= 5,000 us` desktop stall, atomic eject revocation, `0` leaks).
 /// - Core 3: Real Linux 6.18.65 interactive pacing (`p99 < 8.33 ms`, `0` violations) +
-///           160-byte AEAD `CRNVTX35` receipt sealing & prefix-safe `append_json_into` check.
+///   160-byte AEAD `CRNVTX35` receipt sealing & prefix-safe `append_json_into` check.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_ap_handback_wait_hiber_probe() -> (&'static str, String) {
@@ -39890,16 +39838,7 @@ pub fn run_vtx_ap_handback_wait_hiber_probe() -> (&'static str, String) {
 }
 
 fn format_ap_handback_wait_hiber_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -39911,16 +39850,16 @@ fn format_ap_handback_wait_hiber_err(supported: bool, error: &str) -> String {
 
 /// Executes Intel VT-x Phase 36 simultaneously across 4 physical Intel cores:
 /// - Core 0: Coalesced idle-wait classification (`< 500 us` inter-wait coalescing, `<= 15 ms`
-///           expedited RCU mount waits vs `> 30 ms` / `>= 50 ms` unexpedited timer stalls,
-///           `<= 80 ms` total coalesced warm-launch idle wait, `0` leaked open launches).
+///   expedited RCU mount waits vs `> 30 ms` / `>= 50 ms` unexpedited timer stalls,
+///   `<= 80 ms` total coalesced warm-launch idle wait, `0` leaked open launches).
 /// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + pre-built container
-///           fontconfig & icon cache verification (`<= 128` fonts, `<= 15 ms` font scan, rejecting
-///           host `75dpi` bloat `>= 512`, stale caches, and `> 25 ms` scan spikes).
+///   fontconfig & icon cache verification (`<= 128` fonts, `<= 15 ms` font scan, rejecting
+///   host `75dpi` bloat `>= 512`, stale caches, and `> 25 ms` scan spikes).
 /// - Core 2: Resident `gpu-service` & `storage-service` AP tickless idle wakeup budget
-///           (`<= 15 Hz` / `<= 900` wakes per 60 s, `>= 99.0%` CC6 residency, `P2` + `cpb_dis = true`,
-///           `0` unretired timers, rejecting `>= 50 Hz` / `67 Hz` periodic polling storms).
+///   (`<= 15 Hz` / `<= 900` wakes per 60 s, `>= 99.0%` CC6 residency, `P2` + `cpb_dis = true`,
+///   `0` unretired timers, rejecting `>= 50 Hz` / `67 Hz` periodic polling storms).
 /// - Core 3: Real Linux 6.18.65 interactive pacing (`p99 < 8.33 ms`, `0` violations) +
-///           160-byte AEAD `CRNVTX36` receipt sealing & prefix-safe `append_json_into` check.
+///   160-byte AEAD `CRNVTX36` receipt sealing & prefix-safe `append_json_into` check.
 ///
 /// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
 pub fn run_vtx_rcu_wait_cache_wake_probe() -> (&'static str, String) {
@@ -40738,16 +40677,7 @@ pub fn run_vtx_rcu_wait_cache_wake_probe() -> (&'static str, String) {
 }
 
 fn format_rcu_wait_cache_wake_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -41626,16 +41556,7 @@ pub fn run_vtx_vkinit_cmdline_id_multiprotocol_probe() -> (&'static str, String)
 }
 
 fn format_vkinit_cmdline_multiprotocol_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -42496,16 +42417,7 @@ pub fn run_vtx_async_wl_warm_vk_idle_ap_probe() -> (&'static str, String) {
 }
 
 fn format_async_wl_warm_vk_idle_ap_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -43406,16 +43318,7 @@ pub fn run_vtx_readahead_hint_driver_warmup_probe() -> (&'static str, String) {
 }
 
 fn format_readahead_hint_driver_warmup_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================
@@ -44404,16 +44307,7 @@ pub fn run_vtx_halted_sleep_start_pages_probe() -> (&'static str, String) {
 }
 
 fn format_halted_sleep_start_pages_err(supported: bool, error: &str) -> String {
-    let mut out = serde_json::json!({
-        "supported": supported,
-        "ok": false,
-        "all_4_simultaneous": false,
-        "arena_bytes_after": mem::vm_arena_used_bytes(),
-        "error": error,
-    })
-    .to_string();
-    out.push('\n');
-    out
+    format_vtx_probe_err_fields(supported, &["all_4_simultaneous"], error)
 }
 
 // ============================================================================

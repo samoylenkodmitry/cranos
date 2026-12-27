@@ -33,16 +33,15 @@ use cranos_runtime::kernel_net_process_hotpath::{
     ARP_ETH_FRAME_LEN, ArpFrameSpec, DhcpReplySpec, ETH_TYPE_WOL, Ipv4RawFrameSpec, NicInfoBlock,
     PING_ICMP_LEN, TcpEthFrameSpec, WOL_MAGIC_LEN, build_arp_eth_frame_into, build_eth_frame_into,
     build_http_get_request_into, build_icmp_echo_request_into, build_ipv4_raw_eth_frame_into,
-    build_tcp_ipv4_eth_frame_into, build_wol_magic_into, extract_json_uint_ref,
-    parse_arp_packet, parse_boot_hex_u16, parse_dhcp_reply_frame, parse_http_get_url,
-    parse_icmp_ipv4_frame, parse_ipv4_addr, parse_ipv4_packet, parse_mac_addr,
-    parse_tcp_ipv4_frame, parse_tcp_mss_option, write_api_net_prefix_into,
-    write_arp_scan_line_into, write_dhcp_audit_line_into, write_dir_list_entry_into,
-    write_dir_list_header_into, write_disk_raw_headers_into, write_fs_range_headers_into,
-    write_iface_name_into, write_json_error_into, write_json_ok_error_into,
-    write_json_ok_error_squote_into, write_model_row_json_into, write_nic_info_block_into,
-    write_serde_error_json_into, write_sniff_frame_desc_into, write_vr_game_entry_json_into,
-    write_wol_status_into,
+    build_tcp_ipv4_eth_frame_into, build_wol_magic_into, extract_json_uint_ref, parse_arp_packet,
+    parse_boot_hex_u16, parse_dhcp_reply_frame, parse_http_get_url, parse_icmp_ipv4_frame,
+    parse_ipv4_addr, parse_ipv4_packet, parse_mac_addr, parse_tcp_ipv4_frame, parse_tcp_mss_option,
+    write_api_net_prefix_into, write_arp_scan_line_into, write_dhcp_audit_line_into,
+    write_dir_list_entry_into, write_dir_list_header_into, write_disk_raw_headers_into,
+    write_fs_range_headers_into, write_iface_name_into, write_json_error_into,
+    write_json_ok_error_into, write_json_ok_error_squote_into, write_model_row_json_into,
+    write_nic_info_block_into, write_serde_error_json_into, write_sniff_frame_desc_into,
+    write_vr_game_entry_json_into, write_wol_status_into,
 };
 use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
     NetRoutableSummary, write_net_arp_resolve_err_into, write_net_boot_disk_err_json_into,
@@ -58,7 +57,6 @@ use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
     parse_net_vulkan_venus_req, parse_net_zygote_kill_req, parse_net_zygote_spawn_req,
     parse_net_zygote_stop_req, parse_net_zygote_warm_req,
 };
-use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 use cranos_runtime::net_irq::{
     ArmOutcome, E1000_IMS_MASK_RX, E1000_ITR_250US, E1000_REG_ICR, E1000_REG_IMC, E1000_REG_IMS,
     E1000_REG_ITR, E1000_REG_RADV, E1000_REG_RDTR, IrqMode, NicIrqOps, NicIrqState, NicIrqStats,
@@ -66,6 +64,7 @@ use cranos_runtime::net_irq::{
     RTL8168_REG_INTR_MITIGATE, RTL8168_REG_INTR_STATUS, e1000_status_has_rx_irq,
     rtl8168_status_has_rx_irq,
 };
+use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 use cranos_runtime::process::is_device_range;
 use cranos_runtime::session_end::Goal;
 
@@ -107,6 +106,7 @@ const VR_TCP_MAX_TX_BUF: usize = 4 * 1024 * 1024;
 /// Inbound IPv4 TCP control events delivered to CranOS's bare-metal CranVR host (`vr_host.rs`).
 /// UDP discovery and media datagrams are delivered via the generic `subscribe_udp` / `drain_udp`
 /// API instead of hardcoded service hooks in the L2/L3 receive path.
+#[allow(clippy::enum_variant_names)]
 pub enum VrNetEvent {
     TcpAccepted {
         iface: IfaceId,
@@ -466,7 +466,11 @@ impl NicHw {
                     if send_len > frame.len() {
                         core::ptr::write_bytes(buf.add(frame.len()), 0, send_len - frame.len());
                     }
-                    let eor = if self.tx_cur + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
+                    let eor = if self.tx_cur + 1 == RING_SIZE {
+                        1u32 << 30
+                    } else {
+                        0
+                    };
                     core::ptr::write_volatile(&mut (*desc).opts2, 0);
                     core::ptr::write_volatile(&mut (*desc).addr, buf as u64);
                     fence(Ordering::Release);
@@ -552,18 +556,26 @@ impl NicHw {
                     0
                 };
                 if copy_len > 0 {
-                    let buf = (self.rx_bufs as usize + self.rx_cur * self.rx_buf_stride) as *const u8;
+                    let buf =
+                        (self.rx_bufs as usize + self.rx_cur * self.rx_buf_stride) as *const u8;
                     fence(Ordering::SeqCst);
                     unsafe { core::ptr::copy_nonoverlapping(buf, out.as_mut_ptr(), copy_len) };
                     self.rx_packets += 1;
                 }
-                let eor = if self.rx_cur + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
+                let eor = if self.rx_cur + 1 == RING_SIZE {
+                    1u32 << 30
+                } else {
+                    0
+                };
                 let buf_addr = self.rx_bufs + (self.rx_cur * self.rx_buf_stride) as u64;
                 unsafe {
                     core::ptr::write_volatile(&mut (*desc).opts2, 0);
                     core::ptr::write_volatile(&mut (*desc).addr, buf_addr);
                     fence(Ordering::SeqCst);
-                    core::ptr::write_volatile(&mut (*desc).opts1, (1u32 << 31) | eor | RTL_RX_BUF_LIMIT);
+                    core::ptr::write_volatile(
+                        &mut (*desc).opts1,
+                        (1u32 << 31) | eor | RTL_RX_BUF_LIMIT,
+                    );
                 }
                 self.rx_cur = (self.rx_cur + 1) % RING_SIZE;
                 if copy_len > 0 { Some(copy_len) } else { None }
@@ -575,7 +587,7 @@ impl NicHw {
                     return None;
                 }
                 let raw_len = unsafe { core::ptr::read_volatile(&(*desc).length) } as usize;
-                let copy_len = if raw_len >= 14 && raw_len <= BUF_SIZE {
+                let copy_len = if (14..=BUF_SIZE).contains(&raw_len) {
                     raw_len.min(out.len())
                 } else {
                     0
@@ -712,15 +724,38 @@ impl NetDevice for NicHw {
             NicKind::Rtl8168 => {
                 rtl_ensure_pci_d0(bus, dev, func);
                 restore_pci_bars_and_enable(bus, dev, func, &self.pci_bars);
-                cpu::set_identity_range_cache_attr(pml4_phys, self.mmio, 16 * 1024, cpu::PAT_UC_BITS);
-                if !configure_rtl8168_hw(self.mmio, self.rx_ring, self.tx_ring, self.rx_bufs, self.tx_bufs) {
+                cpu::set_identity_range_cache_attr(
+                    pml4_phys,
+                    self.mmio,
+                    16 * 1024,
+                    cpu::PAT_UC_BITS,
+                );
+                if !configure_rtl8168_hw(
+                    self.mmio,
+                    self.rx_ring,
+                    self.tx_ring,
+                    self.rx_bufs,
+                    self.tx_bufs,
+                ) {
                     return false;
                 }
             }
             NicKind::E1000 => {
                 restore_pci_bars_and_enable(bus, dev, func, &self.pci_bars);
-                cpu::set_identity_range_cache_attr(pml4_phys, self.mmio, 128 * 1024, cpu::PAT_UC_BITS);
-                configure_e1000_hw(self.mmio, &self.mac, self.rx_ring, self.tx_ring, self.rx_bufs, self.tx_bufs);
+                cpu::set_identity_range_cache_attr(
+                    pml4_phys,
+                    self.mmio,
+                    128 * 1024,
+                    cpu::PAT_UC_BITS,
+                );
+                configure_e1000_hw(
+                    self.mmio,
+                    &self.mac,
+                    self.rx_ring,
+                    self.tx_ring,
+                    self.rx_bufs,
+                    self.tx_bufs,
+                );
             }
         }
         self.rx_cur = 0;
@@ -763,7 +798,11 @@ fn rtl_phy_read(mmio: u64, reg: u8) -> Option<u16> {
 }
 
 fn rtl_phy_write(mmio: u64, reg: u8, val: u16) {
-    w32(mmio, 0x60, 0x8000_0000 | (((reg as u32) & 0x1F) << 16) | (val as u32));
+    w32(
+        mmio,
+        0x60,
+        0x8000_0000 | (((reg as u32) & 0x1F) << 16) | (val as u32),
+    );
     let dl = cpu::now_nanos() + 5_000_000;
     while cpu::now_nanos() < dl {
         if (r32(mmio, 0x60) & 0x8000_0000) == 0 {
@@ -825,7 +864,11 @@ fn rtl_eri_read(mmio: u64, addr: u32) -> u32 {
 
 fn rtl_eri_write(mmio: u64, addr: u32, byte_mask: u32, val: u32) {
     w32(mmio, 0x70, val);
-    w32(mmio, 0x74, 0x8000_0000 | ((byte_mask & 0xF) << 12) | (addr & 0x0FFF));
+    w32(
+        mmio,
+        0x74,
+        0x8000_0000 | ((byte_mask & 0xF) << 12) | (addr & 0x0FFF),
+    );
     let dl = cpu::now_nanos() + 5_000_000;
     while cpu::now_nanos() < dl {
         if (r32(mmio, 0x74) & 0x8000_0000) == 0 {
@@ -882,7 +925,11 @@ fn rtl_ephy_read(mmio: u64, reg: u8) -> u16 {
 }
 
 fn rtl_ephy_write(mmio: u64, reg: u8, val: u16) {
-    w32(mmio, 0x80, 0x8000_0000 | (((reg as u32) & 0x1F) << 16) | (val as u32));
+    w32(
+        mmio,
+        0x80,
+        0x8000_0000 | (((reg as u32) & 0x1F) << 16) | (val as u32),
+    );
     let dl = cpu::now_nanos() + 5_000_000;
     while cpu::now_nanos() < dl {
         if (r32(mmio, 0x80) & 0x8000_0000) == 0 {
@@ -895,20 +942,17 @@ fn rtl_ephy_write(mmio: u64, reg: u8, val: u16) {
 
 fn rtl8411b_fix_phy_down(mmio: u64) {
     const FIX_DATA: &[u16] = &[
-        0xe008, 0xe00a, 0xe00c, 0xe00e, 0xe027, 0xe04f, 0xe05e, 0xe065,
-        0xc602, 0xbe00, 0x0000, 0xc502, 0xbd00, 0x074c, 0xc302, 0xbb00,
-        0x080a, 0x6420, 0x48c2, 0x8c20, 0xc516, 0x64a4, 0x49c0, 0xf009,
-        0x74a2, 0x8ca5, 0x74a0, 0xc50e, 0x9ca2, 0x1c11, 0x9ca0, 0xe006,
-        0x74f8, 0x48c4, 0x8cf8, 0xc404, 0xbc00, 0xc403, 0xbc00, 0x0bf2,
-        0x0c0a, 0xe434, 0xd3c0, 0x49d9, 0xf01f, 0xc526, 0x64a5, 0x1400,
-        0xf007, 0x0c01, 0x8ca5, 0x1c15, 0xc51b, 0x9ca0, 0xe013, 0xc519,
-        0x74a0, 0x48c4, 0x8ca0, 0xc516, 0x74a4, 0x48c8, 0x48ca, 0x9ca4,
-        0xc512, 0x1b00, 0x9ba0, 0x1b1c, 0x483f, 0x9ba2, 0x1b04, 0xc508,
-        0x9ba0, 0xc505, 0xbd00, 0xc502, 0xbd00, 0x0300, 0x051e, 0xe434,
-        0xe018, 0xe092, 0xde20, 0xd3c0, 0xc50f, 0x76a4, 0x49e3, 0xf007,
-        0x49c0, 0xf103, 0xc607, 0xbe00, 0xc606, 0xbe00, 0xc602, 0xbe00,
-        0x0c4c, 0x0c28, 0x0c2c, 0xdc00, 0xc707, 0x1d00, 0x8de2, 0x48c1,
-        0xc502, 0xbd00, 0x00aa, 0xe0c0, 0xc502, 0xbd00, 0x0132,
+        0xe008, 0xe00a, 0xe00c, 0xe00e, 0xe027, 0xe04f, 0xe05e, 0xe065, 0xc602, 0xbe00, 0x0000,
+        0xc502, 0xbd00, 0x074c, 0xc302, 0xbb00, 0x080a, 0x6420, 0x48c2, 0x8c20, 0xc516, 0x64a4,
+        0x49c0, 0xf009, 0x74a2, 0x8ca5, 0x74a0, 0xc50e, 0x9ca2, 0x1c11, 0x9ca0, 0xe006, 0x74f8,
+        0x48c4, 0x8cf8, 0xc404, 0xbc00, 0xc403, 0xbc00, 0x0bf2, 0x0c0a, 0xe434, 0xd3c0, 0x49d9,
+        0xf01f, 0xc526, 0x64a5, 0x1400, 0xf007, 0x0c01, 0x8ca5, 0x1c15, 0xc51b, 0x9ca0, 0xe013,
+        0xc519, 0x74a0, 0x48c4, 0x8ca0, 0xc516, 0x74a4, 0x48c8, 0x48ca, 0x9ca4, 0xc512, 0x1b00,
+        0x9ba0, 0x1b1c, 0x483f, 0x9ba2, 0x1b04, 0xc508, 0x9ba0, 0xc505, 0xbd00, 0xc502, 0xbd00,
+        0x0300, 0x051e, 0xe434, 0xe018, 0xe092, 0xde20, 0xd3c0, 0xc50f, 0x76a4, 0x49e3, 0xf007,
+        0x49c0, 0xf103, 0xc607, 0xbe00, 0xc606, 0xbe00, 0xc602, 0xbe00, 0x0c4c, 0x0c28, 0x0c2c,
+        0xdc00, 0xc707, 0x1d00, 0x8de2, 0x48c1, 0xc502, 0xbd00, 0x00aa, 0xe0c0, 0xc502, 0xbd00,
+        0x0132,
     ];
     for reg in (0xFC28u32..=0xFC36).step_by(2) {
         rtl_mac_ocp_write(mmio, reg, 0x0000);
@@ -928,13 +972,7 @@ fn rtl8411b_fix_phy_down(mmio: u64) {
     rtl_mac_ocp_write(mmio, 0xFC36, 0x012D);
 }
 
-fn configure_rtl8168_hw(
-    mmio: u64,
-    rx_ring: u64,
-    tx_ring: u64,
-    rx_bufs: u64,
-    tx_bufs: u64,
-) -> bool {
+fn configure_rtl8168_hw(mmio: u64, rx_ring: u64, tx_ring: u64, rx_bufs: u64, tx_bufs: u64) -> bool {
     let xid = (r32(mmio, 0x40) >> 20) & 0xFCF;
     let is_8168g_plus = matches!(xid, 0x4C0 | 0x500 | 0x508 | 0x540 | 0x548 | 0x5C8);
 
@@ -956,10 +994,10 @@ fn configure_rtl8168_hw(
             if let Some(bmcr) = rtl_gphy_ocp_read(mmio, 0xA400) {
                 rtl_gphy_ocp_write(mmio, 0xA400, (bmcr & !(1 << 11)) | (1 << 12) | (1 << 9));
             }
-        } else if let Some(bmcr) = rtl_phy_read(mmio, 0x00) {
-            if (bmcr & (1 << 11)) != 0 || (bmcr & (1 << 12)) == 0 {
-                rtl_phy_write(mmio, 0x00, (bmcr & !(1 << 11)) | (1 << 12) | (1 << 9));
-            }
+        } else if let Some(bmcr) = rtl_phy_read(mmio, 0x00)
+            && ((bmcr & (1 << 11)) != 0 || (bmcr & (1 << 12)) == 0)
+        {
+            rtl_phy_write(mmio, 0x00, (bmcr & !(1 << 11)) | (1 << 12) | (1 << 9));
         }
     }
 
@@ -1033,10 +1071,18 @@ fn configure_rtl8168_hw(
             }
             rtl8411b_fix_phy_down(mmio);
         }
-        w16(mmio, RTL8168_REG_INTR_MITIGATE, RTL8168_INTR_MITIGATE_IMMEDIATE);
+        w16(
+            mmio,
+            RTL8168_REG_INTR_MITIGATE,
+            RTL8168_INTR_MITIGATE_IMMEDIATE,
+        );
         rtl_mac_ocp_modify(mmio, 0xC0AC, 0, 0x1F80);
     } else {
-        w16(mmio, RTL8168_REG_INTR_MITIGATE, RTL8168_INTR_MITIGATE_IMMEDIATE);
+        w16(
+            mmio,
+            RTL8168_REG_INTR_MITIGATE,
+            RTL8168_INTR_MITIGATE_IMMEDIATE,
+        );
         w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19));
     }
 
@@ -1084,11 +1130,18 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     cpu::set_identity_range_cache_attr(pml4_phys, mmio, 16 * 1024, cpu::PAT_UC_BITS);
 
     let xid = (r32(mmio, 0x40) >> 20) & 0xFCF;
-    kprintln!("[net] Probing Realtek RTL8168 {:02x}:{:02x}.{} BAR={:#x} XID={:#x}", d.bus, d.dev, d.func, mmio, xid);
+    kprintln!(
+        "[net] Probing Realtek RTL8168 {:02x}:{:02x}.{} BAR={:#x} XID={:#x}",
+        d.bus,
+        d.dev,
+        d.func,
+        mmio,
+        xid
+    );
 
     let mut mac = [0u8; 6];
-    for i in 0..6 {
-        mac[i] = r8(mmio, i);
+    for (i, byte) in mac.iter_mut().enumerate() {
+        *byte = r8(mmio, i);
     }
 
     let rx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
@@ -1180,8 +1233,16 @@ fn configure_e1000_hw(
     let ctrl2 = r32(mmio, 0x0000);
     w32(mmio, 0x0000, (ctrl2 | (1 << 6) | (1 << 5)) & !(1 << 31));
 
-    w32(mmio, 0x5400, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
-    w32(mmio, 0x5404, (u16::from_le_bytes([mac[4], mac[5]]) as u32) | (1 << 31));
+    w32(
+        mmio,
+        0x5400,
+        u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
+    );
+    w32(
+        mmio,
+        0x5404,
+        (u16::from_le_bytes([mac[4], mac[5]]) as u32) | (1 << 31),
+    );
 
     for i in 0..128 {
         w32(mmio, 0x5200 + i * 4, 0);
@@ -1189,23 +1250,27 @@ fn configure_e1000_hw(
 
     for i in 0..RING_SIZE {
         unsafe {
-            (rx_ring as *mut E1000RxDesc).add(i).write_volatile(E1000RxDesc {
-                addr: rx_bufs + (i * BUF_SIZE) as u64,
-                length: 0,
-                checksum: 0,
-                status: 0,
-                errors: 0,
-                special: 0,
-            });
-            (tx_ring as *mut E1000TxDesc).add(i).write_volatile(E1000TxDesc {
-                addr: tx_bufs + (i * BUF_SIZE) as u64,
-                length: 0,
-                cso: 0,
-                cmd: 0,
-                status: 0x01,
-                css: 0,
-                special: 0,
-            });
+            (rx_ring as *mut E1000RxDesc)
+                .add(i)
+                .write_volatile(E1000RxDesc {
+                    addr: rx_bufs + (i * BUF_SIZE) as u64,
+                    length: 0,
+                    checksum: 0,
+                    status: 0,
+                    errors: 0,
+                    special: 0,
+                });
+            (tx_ring as *mut E1000TxDesc)
+                .add(i)
+                .write_volatile(E1000TxDesc {
+                    addr: tx_bufs + (i * BUF_SIZE) as u64,
+                    length: 0,
+                    cso: 0,
+                    cmd: 0,
+                    status: 0x01,
+                    css: 0,
+                    special: 0,
+                });
         }
     }
     fence(Ordering::SeqCst);
@@ -1224,7 +1289,11 @@ fn configure_e1000_hw(
     w32(mmio, 0x3810, 0);
     w32(mmio, 0x3818, 0);
     // TCTL: EN (1) | PSP (3) | CT=0x10 (4..11) | COLD=0x40 (12..21)
-    w32(mmio, 0x0400, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
+    w32(
+        mmio,
+        0x0400,
+        (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12),
+    );
     w32(mmio, 0x0410, 0x0060_200A); // TIPG
 
     // Zero RX delay timers so the first idle packet wakes immediately; cap burst MSI rate at ~4 kHz.
@@ -1653,6 +1722,7 @@ struct NetStack {
     vr_events: VecDeque<VrNetEvent>,
     api_req_scratch: String,
     api_body_scratch: String,
+    api_json_scratch: String,
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
@@ -1769,7 +1839,10 @@ impl NetStack {
         let mut name = String::with_capacity(prefix.len() + 4);
         write_iface_name_into(&mut name, prefix, ordinal);
         let mac = hw.mac();
-        let id = self.router.try_register_interface(name, kind, mac, None).ok()?;
+        let id = self
+            .router
+            .try_register_interface(name, kind, mac, None)
+            .ok()?;
         let (up, mbps, full) = hw.link_status();
         let epoch = hw.link_epoch();
         self.router.set_link(id, up, mbps, full);
@@ -1866,7 +1939,8 @@ impl NetStack {
         };
         let src_mac = self.ifaces[idx].hw.mac();
         let mut frame = [0u8; MAX_ETH_FRAME];
-        let Some(len) = build_eth_frame_into(dst_mac, src_mac, eth_type, payload, &mut frame) else {
+        let Some(len) = build_eth_frame_into(dst_mac, src_mac, eth_type, payload, &mut frame)
+        else {
             return false;
         };
         self.ifaces[idx].hw.send_frame(&frame[..len])
@@ -1977,14 +2051,7 @@ impl NetStack {
         }
     }
 
-    fn send_tcp_on(
-        &mut self,
-        tuple: TcpTuple,
-        seq: u32,
-        ack: u32,
-        flags: u8,
-        data: &[u8],
-    ) -> bool {
+    fn send_tcp_on(&mut self, tuple: TcpTuple, seq: u32, ack: u32, flags: u8, data: &[u8]) -> bool {
         self.send_tcp_frame_on(tuple, seq, ack, flags, &[], data, false)
     }
 
@@ -2132,13 +2199,12 @@ impl NetStack {
             if idx > 0 {
                 out.push(',');
             }
-            let (driver, tx_packets, rx_packets, irq) = self.iface_by_id(iface.id).map_or(
-                ("none", 0, 0, NicIrqStats::default()),
-                |k| {
-                    let (t, r) = k.hw.counters();
-                    (k.hw.driver_name(), t, r, k.hw.irq_stats())
-                },
-            );
+            let (driver, tx_packets, rx_packets, irq) =
+                self.iface_by_id(iface.id)
+                    .map_or(("none", 0, 0, NicIrqStats::default()), |k| {
+                        let (t, r) = k.hw.counters();
+                        (k.hw.driver_name(), t, r, k.hw.irq_stats())
+                    });
             let lease = iface.ipv4;
             let row = InterfaceJsonRow {
                 id: iface.id.0,
@@ -2174,6 +2240,19 @@ impl NetStack {
         write_api_net_prefix_into(out, &summary);
         self.write_interfaces_json_into(out);
         out.push_str("}\n");
+    }
+
+    fn take_api_json_scratch(&mut self) -> String {
+        let mut s = core::mem::take(&mut self.api_json_scratch);
+        s.clear();
+        s
+    }
+
+    fn return_api_json_scratch(&mut self, mut scratch: String) {
+        if scratch.capacity() <= 65_536 {
+            scratch.clear();
+            self.api_json_scratch = scratch;
+        }
     }
 
     fn finish_api_scratch(
@@ -2228,7 +2307,7 @@ impl NetStack {
         let mut scratch = core::mem::take(&mut self.api_body_scratch);
         scratch.clear();
         scratch.reserve(err.len() + 28);
-        let _ = write!(scratch, "{{\"ok\":false,\"error\":{err:?}}}\n");
+        let _ = writeln!(scratch, "{{\"ok\":false,\"error\":{err:?}}}");
         self.finish_api_scratch(conn_idx, status, "application/json", scratch);
     }
 
@@ -2244,14 +2323,27 @@ impl NetStack {
     fn end_session(&mut self, conn_idx: usize, request: RemoteEnd) {
         self.api_conns[conn_idx].keep_alive = false;
         self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-        self.pending_http_actions.push(PendingHttpAction::EndSession { conn_idx, request });
+        self.pending_http_actions
+            .push(PendingHttpAction::EndSession { conn_idx, request });
     }
 
-    fn send_api_http_response(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &str) {
+    fn send_api_http_response(
+        &mut self,
+        conn_idx: usize,
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) {
         self.send_api_http_bytes_extra(conn_idx, status, content_type, "", body.as_bytes());
     }
 
-    fn send_api_http_bytes(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
+    fn send_api_http_bytes(
+        &mut self,
+        conn_idx: usize,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
         self.send_api_http_bytes_extra(conn_idx, status, content_type, "", body);
     }
 
@@ -2375,7 +2467,9 @@ impl NetStack {
         if let Some(number) = self.api_conns[conn_idx].waits_for_change {
             let c = &mut self.api_conns[conn_idx];
             c.last_ns = now;
-            let Some(result) = crate::fat32::result(number) else { return };
+            let Some(result) = crate::fat32::result(number) else {
+                return;
+            };
             c.waits_for_change = None;
             if let Err(why) = result {
                 c.tx_buf.clear();
@@ -2451,7 +2545,11 @@ impl NetStack {
         let (method, path, path_base) = parse_http_request_line(hdr_part);
         // A question changes nothing. Its answer waits for no disk.
         let is_question = matches!(method, "GET" | "HEAD" | "OPTIONS");
-        self.api_conns[conn_idx].changes_before = if is_question { u64::MAX } else { crate::fat32::number() };
+        self.api_conns[conn_idx].changes_before = if is_question {
+            u64::MAX
+        } else {
+            crate::fat32::number()
+        };
 
         if method == "OPTIONS" {
             self.send_api_http_response(conn_idx, "204 No Content", "text/plain", "");
@@ -2536,7 +2634,10 @@ impl NetStack {
                 let _ = write!(body, ",\"gpu_sensor_c\":{c:.1}");
             }
             let (share, rests_ms) = crate::power::model_pace();
-            let _ = write!(body, ",\"model_share_percent\":{share},\"model_rests_ms\":{rests_ms}");
+            let _ = write!(
+                body,
+                ",\"model_share_percent\":{share},\"model_rests_ms\":{rests_ms}"
+            );
             let _ = write!(
                 body,
                 ",\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":",
@@ -2582,9 +2683,9 @@ impl NetStack {
             let _ = write_json_escaped(&mut body, &exfat_info);
             body.push_str("\",\"ventoy\":\"");
             let _ = write_json_escaped(&mut body, &ventoy_info);
-            let _ = write!(
+            let _ = writeln!(
                 body,
-                "\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                "\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}",
                 crate::sandbox::is_ready(),
                 !self.auth_token.is_empty(),
                 is_airgap(),
@@ -2600,13 +2701,23 @@ impl NetStack {
             );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "GET" && (path_base == "/kvm" || path_base == "/ui") {
-            self.send_api_http_response(conn_idx, "200 OK", "text/html; charset=utf-8", crate::kvm::kvm_html_page());
+            self.send_api_http_response(
+                conn_idx,
+                "200 OK",
+                "text/html; charset=utf-8",
+                crate::kvm::kvm_html_page(),
+            );
         } else if method == "GET" && path_base == "/screen.bmp" {
             let scale = crate::kvm::parse_scale_param(path);
             if let Some(bmp) = fb::encode_screen_bmp(scale) {
                 self.send_api_http_bytes(conn_idx, "200 OK", "image/bmp", &bmp);
             } else {
-                self.send_api_http_response(conn_idx, "503 Service Unavailable", "text/plain", "framebuffer unavailable\n");
+                self.send_api_http_response(
+                    conn_idx,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "framebuffer unavailable\n",
+                );
             }
         } else if method == "GET" && path_base == "/logs" {
             let logs = crate::serial::recent_logs(49152);
@@ -2709,16 +2820,20 @@ impl NetStack {
             });
         } else if method == "GET" && path_base == "/triage" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::Triage { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::Triage { conn_idx });
         } else if method == "GET" && path_base == "/bundle.json" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::Bundle { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::Bundle { conn_idx });
         } else if method == "GET" && path_base == "/diagnostics/flight-recorder/status" {
             let body = crate::flight_recorder::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/diagnostics/flight-recorder/selftest" {
             match crate::flight_recorder::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/diagnostics/profiler/status" {
@@ -2726,7 +2841,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/diagnostics/profiler/selftest" {
             match crate::perf_profiler_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/capture.pcap" {
@@ -2750,8 +2867,12 @@ impl NetStack {
             let persist = query_param_cow(path, "persist")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             match crate::boot_budget::budget_json(profile.as_deref(), persist) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(error) => self.send_api_serde_err(conn_idx, "400 Bad Request", false, &error, false),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(error) => {
+                    self.send_api_serde_err(conn_idx, "400 Bad Request", false, &error, false)
+                }
             }
         } else if method == "POST" && path_base == "/boot/budget/compare" {
             let profile = query_param_cow(path, "profile");
@@ -2763,26 +2884,37 @@ impl NetStack {
                 pct.as_deref(),
                 us.as_deref(),
             ) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(error) => self.send_api_serde_err(conn_idx, "400 Bad Request", false, &error, false),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(error) => {
+                    self.send_api_serde_err(conn_idx, "400 Bad Request", false, &error, false)
+                }
             }
-        } else if matches!((method, path_base),
-            ("POST", "/build/toolchain/verify" | "/build/toolchain/cancel") |
-            ("GET", "/build/toolchain/status"))
-        {
+        } else if matches!(
+            (method, path_base),
+            (
+                "POST",
+                "/build/toolchain/verify" | "/build/toolchain/cancel"
+            ) | ("GET", "/build/toolchain/status")
+        ) {
             let result = if path_base == "/build/toolchain/verify" {
                 crate::toolchain::start(body_part)
             } else {
-                let id = query_param_cow(path, "id").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let id = query_param_cow(path, "id")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
                 crate::toolchain::status(id, method == "POST")
             };
             match result {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(error) => self.send_api_serde_err(
                     conn_idx,
                     "422 Unprocessable Entity",
                     false,
-                    &error,
+                    error,
                     false,
                 ),
             }
@@ -2791,7 +2923,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/build/graph/selftest" {
             match crate::build_graph::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST"
@@ -2801,7 +2935,9 @@ impl NetStack {
             )
         {
             match crate::build_service::run_native_cargo_pipeline_probe_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/build/bootstrap/status" {
@@ -2878,13 +3014,14 @@ impl NetStack {
                 .is_some_and(|v| matches!(v.as_ref(), "1" | "true" | "on"))
                 || crate::tools::extract_json_bool(body_part, "open_chat").unwrap_or(false);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::LoadModel {
-                conn_idx,
-                selector,
-                backend,
-                fallback,
-                open_chat,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::LoadModel {
+                    conn_idx,
+                    selector,
+                    backend,
+                    fallback,
+                    open_chat,
+                });
         } else if method == "POST" && path_base == "/models/cancel" {
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             if loading {
@@ -2892,20 +3029,23 @@ impl NetStack {
             }
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(
+            let _ = writeln!(
                 body,
-                "{{\"ok\":true,\"cancel_requested\":{loading},\"loading\":{loading}}}\n"
+                "{{\"ok\":true,\"cancel_requested\":{loading},\"loading\":{loading}}}"
             );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/models/unload" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::UnloadModel { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::UnloadModel { conn_idx });
         } else if method == "GET" && path_base == "/llm/policy/status" {
             let body = crate::llm_runtime_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/llm/policy/selftest" {
             match crate::llm_runtime_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/llm/sandbox/policy" {
@@ -3009,8 +3149,7 @@ impl NetStack {
                 Err(e) => self.send_api_json_err(conn_idx, "400 Bad Request", e),
             }
         } else if method == "GET" && path_base == "/ntfs/list" {
-            let p = query_param_cow(path, "path")
-                .unwrap_or(Cow::Borrowed("/ntfs"));
+            let p = query_param_cow(path, "path").unwrap_or(Cow::Borrowed("/ntfs"));
             match crate::ntfs::list_dir(&p) {
                 Ok(items) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
@@ -3038,7 +3177,13 @@ impl NetStack {
                         if crate::wifi::is_restricted_secret_path(name) {
                             continue;
                         }
-                        write_dir_list_entry_into(&mut body, emitted, name, *is_dir, u64::from(*size));
+                        write_dir_list_entry_into(
+                            &mut body,
+                            emitted,
+                            name,
+                            *is_dir,
+                            u64::from(*size),
+                        );
                         emitted += 1;
                     }
                     body.push_str("]}\n");
@@ -3140,8 +3285,15 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/bluetooth/policy/selftest" {
             match crate::bluetooth_device_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/wifi/status" {
             let status = crate::wifi::status_json();
@@ -3153,7 +3305,7 @@ impl NetStack {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
                     body.reserve(wifi.len() + 20);
-                    let _ = write!(body, "{{\"ok\":true,\"wifi\":{wifi}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"wifi\":{wifi}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(e) => self.send_api_json_ok_err(conn_idx, "503 Service Unavailable", &e),
@@ -3173,9 +3325,7 @@ impl NetStack {
             {
                 crate::wifi::connect_wpa2(&ssid, &passphrase, save, auto_connect)
             } else {
-                Err(String::from(
-                    "specify passphrase, open:true, or saved:true",
-                ))
+                Err(String::from("specify passphrase, open:true, or saved:true"))
             };
             match op {
                 Ok(()) => {
@@ -3183,7 +3333,7 @@ impl NetStack {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
                     body.reserve(wifi.len() + 20);
-                    let _ = write!(body, "{{\"ok\":true,\"wifi\":{wifi}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"wifi\":{wifi}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(e) => self.send_api_json_ok_err(conn_idx, "400 Bad Request", &e),
@@ -3195,7 +3345,7 @@ impl NetStack {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
                     body.reserve(wifi.len() + 20);
-                    let _ = write!(body, "{{\"ok\":true,\"wifi\":{wifi}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"wifi\":{wifi}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(e) => self.send_api_json_ok_err(conn_idx, "503 Service Unavailable", &e),
@@ -3208,7 +3358,10 @@ impl NetStack {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
                     body.reserve(wifi.len() + 36);
-                    let _ = write!(body, "{{\"ok\":true,\"removed\":{removed},\"wifi\":{wifi}}}\n");
+                    let _ = writeln!(
+                        body,
+                        "{{\"ok\":true,\"removed\":{removed},\"wifi\":{wifi}}}"
+                    );
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(e) => self.send_api_json_ok_err(conn_idx, "400 Bad Request", &e),
@@ -3236,7 +3389,8 @@ impl NetStack {
             );
             let body_start = c.tx_buf.len();
             c.tx_buf.resize(body_start + total, 0);
-            for chunk in c.tx_buf[body_start..].chunks_exact_mut(256) {
+            let (chunks, _) = c.tx_buf[body_start..].as_chunks_mut::<256>();
+            for chunk in chunks {
                 chunk.copy_from_slice(&pattern);
             }
             c.close_after_tx = !keep_alive;
@@ -3269,7 +3423,12 @@ impl NetStack {
                     if want_reboot {
                         self.end_session(conn_idx, RemoteEnd::Begin(Goal::Restart { entry: None }));
                     } else {
-                        self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true}\n");
+                        self.send_api_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            "{\"ok\":true}\n",
+                        );
                     }
                 }
                 Err(msg) => self.send_api_json_ok_err(conn_idx, "400 Bad Request", msg),
@@ -3292,7 +3451,8 @@ impl NetStack {
                 };
                 crate::nvgpu_qwen4::set_config(crate::nvgpu_qwen4::Qwen4ConfigUpdate {
                     dense_q4: parse_b("dense_q4"),
-                    promote_min_freq: parse_u("promote_min_freq").map(|v| v.min(u16::MAX as usize) as u16),
+                    promote_min_freq: parse_u("promote_min_freq")
+                        .map(|v| v.min(u16::MAX as usize) as u16),
                     max_promote_per_layer: parse_u("max_promote"),
                     max_inflight_ce: parse_u("max_inflight"),
                     ctx_override: parse_u("ctx"),
@@ -3369,23 +3529,33 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/shaders/store/verify" {
             match crate::shader_pack_store::verify_self_check_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/gpu/virtio_probe" {
             match crate::virtio_gpu::run_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "POST" && path_base == "/demo/gpu_screenshot" {
             #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
             {
                 let tab = query_param_cow(path, "tab");
-                let w = query_param_cow(path, "w").and_then(|s| s.parse::<u32>().ok()).unwrap_or(640);
-                let h = query_param_cow(path, "h").and_then(|s| s.parse::<u32>().ok()).unwrap_or(360);
+                let w = query_param_cow(path, "w")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(640);
+                let h = query_param_cow(path, "h")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(360);
                 match crate::demo_host::render_wgpu_demo_bmp(tab.as_deref(), w, h) {
                     Ok(bmp) => self.send_api_http_bytes(conn_idx, "200 OK", "image/bmp", &bmp),
-                    Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
+                    Err(err) => {
+                        self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err)
+                    }
                 }
             }
             #[cfg(not(all(feature = "desktop-demo", feature = "wgpu-custom")))]
@@ -3412,7 +3582,9 @@ impl NetStack {
                         body.push_str("}\n");
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                     }
-                    Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+                    Err(err) => {
+                        self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err)
+                    }
                 }
             }
             #[cfg(not(feature = "wgpu-custom"))]
@@ -3490,23 +3662,20 @@ impl NetStack {
                     return;
                 }
                 match crate::wgpu_custom::compile_spirv_from_path(
-                    surface_id,
-                    &spv_path,
-                    wgsl_hash,
-                    &stage,
-                    &entry,
-                    sm,
+                    surface_id, &spv_path, wgsl_hash, &stage, &entry, sm,
                 ) {
                     Ok((pack_id, target_sm, crnv_bytes)) => {
                         let mut body = core::mem::take(&mut self.api_body_scratch);
                         body.clear();
-                        let _ = write!(
+                        let _ = writeln!(
                             body,
-                            "{{\"ok\":true,\"pack_id\":{pack_id},\"surface_id\":{surface_id},\"sm\":{target_sm},\"crnv_bytes\":{crnv_bytes}}}\n"
+                            "{{\"ok\":true,\"pack_id\":{pack_id},\"surface_id\":{surface_id},\"sm\":{target_sm},\"crnv_bytes\":{crnv_bytes}}}"
                         );
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                     }
-                    Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+                    Err(err) => {
+                        self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err)
+                    }
                 }
             }
             #[cfg(not(feature = "wgpu-custom"))]
@@ -3520,7 +3689,9 @@ impl NetStack {
             #[cfg(feature = "wgpu-custom")]
             {
                 match crate::wgpu_custom::compile_wgsl_http_request(path, body_part) {
-                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
                     Err(err) => {
                         let body = err.to_http_422_json();
                         self.send_api_http_response(
@@ -3551,8 +3722,12 @@ impl NetStack {
                     .unwrap_or(8)
                     .clamp(1, 64);
                 match crate::render_bench::run_json(keys, frames) {
-                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                    Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
+                    Err(err) => {
+                        self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err)
+                    }
                 }
             }
             #[cfg(not(feature = "wgpu-custom"))]
@@ -3566,12 +3741,21 @@ impl NetStack {
             #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
             {
                 let tab = query_param_cow(path, "tab");
-                let w = query_param_cow(path, "w").and_then(|s| s.parse::<u32>().ok()).unwrap_or(640);
-                let h = query_param_cow(path, "h").and_then(|s| s.parse::<u32>().ok()).unwrap_or(360);
-                let present = query_param_cow(path, "present").is_some_and(|v| v == "1" || v == "true");
+                let w = query_param_cow(path, "w")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(640);
+                let h = query_param_cow(path, "h")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(360);
+                let present =
+                    query_param_cow(path, "present").is_some_and(|v| v == "1" || v == "true");
                 match crate::demo_host::run_wgpu_demo_probe(tab.as_deref(), w, h, present) {
-                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                    Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
+                    Err(err) => {
+                        self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err)
+                    }
                 }
             }
             #[cfg(not(all(feature = "desktop-demo", feature = "wgpu-custom")))]
@@ -3584,7 +3768,9 @@ impl NetStack {
         } else if method == "POST" && path_base == "/gpu/wgpu_3d_ext_probe" {
             #[cfg(feature = "wgpu-custom")]
             match crate::wgpu_custom::run_ext_3d_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
             }
             #[cfg(not(feature = "wgpu-custom"))]
@@ -3597,7 +3783,9 @@ impl NetStack {
         } else if method == "POST" && path_base == "/gpu/wgpu_3d_probe" {
             #[cfg(feature = "wgpu-custom")]
             match crate::wgpu_custom::run_3d_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
             }
             #[cfg(not(feature = "wgpu-custom"))]
@@ -3627,35 +3815,44 @@ impl NetStack {
                 Ok(body) => {
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                 }
-                Err(err) => self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err),
+                Err(err) => {
+                    self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err)
+                }
             }
         } else if method == "POST" && path_base == "/gpu/3d_clear" {
             match crate::nvgpu_3d::run_clear_and_tex_probe() {
                 Ok(body) => {
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                 }
-                Err(err) => self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err),
+                Err(err) => {
+                    self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err)
+                }
             }
         } else if method == "POST" && path_base == "/gpu/3d_triangle" {
             match crate::nvgpu_3d::run_triangle_probe() {
                 Ok(body) => {
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                 }
-                Err(err) => self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err),
+                Err(err) => {
+                    self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err)
+                }
             }
         } else if method == "POST" && path_base == "/gpu/3d_wgsl" {
             match crate::nvgpu_3d::run_cranpose_wgsl_probe() {
                 Ok(body) => {
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                 }
-                Err(err) => self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err),
+                Err(err) => {
+                    self.send_api_json_ok_err_squote(conn_idx, "500 Internal Server Error", &err)
+                }
             }
         } else if method == "GET" && path_base == "/boot/slots" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::BootSlots {
-                conn_idx,
-                op: crate::boot_slots::HttpOp::Status,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::BootSlots {
+                    conn_idx,
+                    op: crate::boot_slots::HttpOp::Status,
+                });
         } else if method == "GET" && path_base == "/boot/last_crash" {
             let body = crate::crash_log::read_last();
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
@@ -3664,22 +3861,25 @@ impl NetStack {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::BootSlots {
-                conn_idx,
-                op: crate::boot_slots::HttpOp::ArmB { tries },
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::BootSlots {
+                    conn_idx,
+                    op: crate::boot_slots::HttpOp::ArmB { tries },
+                });
         } else if method == "POST" && path_base == "/boot/promote" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::BootSlots {
-                conn_idx,
-                op: crate::boot_slots::HttpOp::Promote,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::BootSlots {
+                    conn_idx,
+                    op: crate::boot_slots::HttpOp::Promote,
+                });
         } else if method == "POST" && path_base == "/boot/clear_b" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::BootSlots {
-                conn_idx,
-                op: crate::boot_slots::HttpOp::ClearB,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::BootSlots {
+                    conn_idx,
+                    op: crate::boot_slots::HttpOp::ClearB,
+                });
         } else if method == "GET" && path_base == "/boot/warm-handoff/status" {
             let body = crate::warm_handoff::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3688,7 +3888,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/boot/warm-handoff/quiesce/selftest" {
             match crate::warm_handoff_quiesce::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(body) => {
                     self.send_api_http_response(
                         conn_idx,
@@ -3733,14 +3935,18 @@ impl NetStack {
 
             let target = match target_str.as_deref() {
                 None | Some("") => match path_param {
-                    Some(p) if !p.trim().is_empty() => crate::boot_slots::WarmTarget::Path { path: p },
+                    Some(p) if !p.trim().is_empty() => {
+                        crate::boot_slots::WarmTarget::Path { path: p }
+                    }
                     _ => crate::boot_slots::WarmTarget::Auto,
                 },
                 Some("auto") => crate::boot_slots::WarmTarget::Auto,
                 Some("slot_b") | Some("b") | Some("B") => crate::boot_slots::WarmTarget::SlotB,
                 Some("stable") | Some("Stable") => crate::boot_slots::WarmTarget::Stable,
                 Some("path") => match path_param {
-                    Some(p) if !p.trim().is_empty() => crate::boot_slots::WarmTarget::Path { path: p },
+                    Some(p) if !p.trim().is_empty() => {
+                        crate::boot_slots::WarmTarget::Path { path: p }
+                    }
                     _ => {
                         self.send_api_http_response(
                             conn_idx,
@@ -3764,27 +3970,27 @@ impl NetStack {
             };
 
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::WarmReboot {
-                conn_idx,
-                req: crate::warm_handoff::WarmRebootRequest {
-                    target,
-                    expected_sha256,
-                    dry_run,
-                    consume_try,
-                },
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::WarmReboot {
+                    conn_idx,
+                    req: crate::warm_handoff::WarmRebootRequest {
+                        target,
+                        expected_sha256,
+                        dry_run,
+                        consume_try,
+                    },
+                });
         } else if method == "GET" && path_base == "/clipboard" {
             let body = crate::clipboard::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/clipboard" {
             let mut body = core::mem::take(&mut self.api_body_scratch);
+            let mut json_scratch = self.take_api_json_scratch();
             let body_res: Result<(), String> = (|| {
-                let mut json_scratch = String::new();
                 let req = parse_net_clipboard_req(body_part, &mut json_scratch)
                     .map_err(|_| String::from("invalid JSON"))?;
                 if let Some(text) = req.text.map(|s| s.resolve(&json_scratch)) {
-                    let g = crate::clipboard::set_host_text("API", text)
-                        .map_err(String::from)?;
+                    let g = crate::clipboard::set_host_text("API", text).map_err(String::from)?;
                     write_net_clipboard_gen_json_into(g, &mut body);
                     return Ok(());
                 }
@@ -3817,9 +4023,12 @@ impl NetStack {
                         body.push_str("{\"ok\":true,\"cleared\":true}\n");
                         Ok(())
                     }
-                    _ => Err(String::from("expected text or action (approve|policy|clear)")),
+                    _ => Err(String::from(
+                        "expected text or action (approve|policy|clear)",
+                    )),
                 }
             })();
+            self.return_api_json_scratch(json_scratch);
             match body_res {
                 Ok(()) => self.finish_api_scratch(conn_idx, "200 OK", "application/json", body),
                 Err(e) => {
@@ -3830,55 +4039,59 @@ impl NetStack {
                 }
             }
         } else if method == "GET" && path_base == "/displays" {
-            let outputs = crate::gpu_bridge::display_outputs_snapshot()
-                .map(|inv| inv.json());
+            let outputs = crate::gpu_bridge::display_outputs_snapshot().map(|inv| inv.json());
             let (gw, gh) = crate::fb::screen_dims();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(
+            let _ = writeln!(
                 body,
-                "{{\"gop\":[{gw},{gh}],\"outputs\":{}}}\n",
+                "{{\"gop\":[{gw},{gh}],\"outputs\":{}}}",
                 outputs.as_deref().unwrap_or("null")
             );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/displays/mode" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::DisplaySetMode {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::DisplaySetMode {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/apps/search" {
             let query = query_param(path, "q").unwrap_or_default();
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::AppSearch {
-                conn_idx,
-                query,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::AppSearch { conn_idx, query });
         } else if method == "GET" && path_base == "/apps/install/status" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/rescan" {
             crate::app_installer::rescan_builder();
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/cancel" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::AppInstallCancel {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "POST" && path_base == "/apps/install" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::AppInstall {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::AppInstall {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/apps/catalog/policy" {
             let body = crate::app_catalog_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/apps/catalog/selftest" {
             match crate::app_catalog_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/apps/url-router/policy" {
@@ -3886,7 +4099,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/apps/url-router/selftest" {
             match crate::url_scheme_router::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/vr/games" {
@@ -3914,10 +4129,11 @@ impl NetStack {
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vr/games/launch" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::VrLaunchGame {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::VrLaunchGame {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/vm/window" {
             let body = crate::live_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3945,7 +4161,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/worker/start" {
             match crate::worker::start_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/worker/cancel" {
@@ -3975,7 +4193,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/security/attestation/selftest" {
             match crate::measured_boot_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/security/loader/policy" {
@@ -4022,20 +4242,26 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/drivers/net/selftest" {
             match crate::net_driver_sdk::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/drivers/gpu/status" {
             let body = crate::gpu_driver_sdk::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
-        } else if method == "POST" && (path_base == "/drivers/gpu/probe" || path_base == "/drivers/gpu/reset") {
+        } else if method == "POST"
+            && (path_base == "/drivers/gpu/probe" || path_base == "/drivers/gpu/reset")
+        {
             let result = if path_base == "/drivers/gpu/probe" {
                 crate::gpu_driver_sdk::probe_json()
             } else {
                 crate::gpu_driver_sdk::reset_json()
             };
             match result {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/drivers/serial/status" {
@@ -4055,7 +4281,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/drivers/policy/evaluate" {
             match crate::boot_driver_guard::evaluate_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/policy/selftest" {
@@ -4069,7 +4297,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/drivers/trial" {
             match crate::driver_host::trial_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/cancel" {
@@ -4078,37 +4308,51 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/drivers/install" {
             match crate::driver_host::install_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/rollback" {
             match crate::driver_host::rollback_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/uninstall" {
             match crate::driver_host::uninstall_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/fault" {
             match crate::driver_host::fault_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/service/start" {
             match crate::driver_service::start_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/service/stop" {
             match crate::driver_service::stop_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/drivers/service/call" {
             match crate::driver_service::call_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/drivers/service/reply" {
@@ -4120,7 +4364,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/drivers/service/cancel_call" {
             match crate::driver_service::cancel_call_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/dev/acceptance/status" {
@@ -4128,7 +4374,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/dev/acceptance/run" {
             match crate::dev_acceptance::run_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/dev/status" {
@@ -4145,13 +4393,21 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/dev/policy" {
             match crate::dev_loop::set_policy_user_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err((code, err)) => self.send_api_json_ok_err(conn_idx, dev_http_status(code), &err),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err((code, err)) => {
+                    self.send_api_json_ok_err(conn_idx, dev_http_status(code), &err)
+                }
             }
         } else if method == "POST" && path_base == "/dev/cancel" {
             match crate::dev_loop::cancel_json(body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err((code, err)) => self.send_api_json_ok_err(conn_idx, dev_http_status(code), &err),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err((code, err)) => {
+                    self.send_api_json_ok_err(conn_idx, dev_http_status(code), &err)
+                }
             }
         } else if method == "POST" && (path_base == "/dev/op" || path_base == "/dev/llm_op") {
             let caller = if path_base == "/dev/llm_op" {
@@ -4161,20 +4417,27 @@ impl NetStack {
             };
             if crate::dev_loop::is_async_kernel_op(body_part) {
                 self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-                self.pending_http_actions.push(PendingHttpAction::DevKernelOp {
-                    conn_idx,
-                    caller,
-                    body: String::from(body_part),
-                });
+                self.pending_http_actions
+                    .push(PendingHttpAction::DevKernelOp {
+                        conn_idx,
+                        caller,
+                        body: String::from(body_part),
+                    });
             } else {
                 match crate::dev_loop::exec_op_json(caller, body_part) {
-                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                    Err((code, err)) => self.send_api_json_ok_err(conn_idx, dev_http_status(code), &err),
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
+                    Err((code, err)) => {
+                        self.send_api_json_ok_err(conn_idx, dev_http_status(code), &err)
+                    }
                 }
             }
         } else if method == "POST" && path_base == "/vm/probe" {
             match crate::svm::run_vmrun_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err_squote(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "POST" && path_base == "/vm/vtx_probe" {
@@ -4252,7 +4515,9 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/vtx_gpu_shared_arbiter_capture_probe" {
             let (status, body) = crate::vtx::run_vtx_gpu_shared_arbiter_capture_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
-        } else if method == "POST" && path_base == "/vm/vtx_multiwindow_clipboard_intent_audio_probe" {
+        } else if method == "POST"
+            && path_base == "/vm/vtx_multiwindow_clipboard_intent_audio_probe"
+        {
             let (status, body) = crate::vtx::run_vtx_multiwindow_clipboard_intent_audio_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_vr_zygote_dual_workload_probe" {
@@ -4312,22 +4577,30 @@ impl NetStack {
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/window_probe" {
             match crate::svm::run_window_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "POST" && path_base == "/vm/virtio_probe" {
             match crate::svm::run_virtio_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "POST" && path_base == "/vm/pci_probe" {
             match crate::svm::run_pci_passthrough_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "POST" && path_base == "/vm/venus_probe" {
             match crate::svm::run_venus_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "GET" && path_base == "/gpu/service/status" {
@@ -4341,7 +4614,7 @@ impl NetStack {
                 Ok(stopping) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    let _ = write!(body, "{{\"ok\":true,\"stopping\":{stopping}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"stopping\":{stopping}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "409 Conflict", &err),
@@ -4354,7 +4627,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/usb/policy/selftest" {
             match crate::usb_device_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/adb/status" {
@@ -4429,7 +4704,7 @@ impl NetStack {
                     Ok(bytes) => {
                         let mut body = core::mem::take(&mut self.api_body_scratch);
                         body.clear();
-                        let _ = write!(body, "{{\"ok\":true,\"bytes\":{bytes}}}\n");
+                        let _ = writeln!(body, "{{\"ok\":true,\"bytes\":{bytes}}}");
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                     }
                     Err(err) => self.send_api_json_ok_err(conn_idx, "502 Bad Gateway", &err),
@@ -4492,15 +4767,22 @@ impl NetStack {
             }
         } else if method == "POST" && path_base == "/remote/connect" {
             let host = query_param(path, "host").unwrap_or_default();
-            let port = query_param(path, "port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(5920);
-            let x = query_param(path, "x").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            let y = query_param(path, "y").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let port = query_param(path, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(5920);
+            let x = query_param(path, "x")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let y = query_param(path, "y")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             if let Some(ip) = parse_ipv4(&host) {
                 self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-                self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
-                    conn_idx,
-                    cmd: crate::remote_window::RemoteWindowCmd::Connect { ip, port, x, y },
-                });
+                self.pending_http_actions
+                    .push(PendingHttpAction::RemoteWindow {
+                        conn_idx,
+                        cmd: crate::remote_window::RemoteWindowCmd::Connect { ip, port, x, y },
+                    });
             } else {
                 self.send_api_http_response(
                     conn_idx,
@@ -4512,21 +4794,30 @@ impl NetStack {
         } else if method == "POST" && path_base == "/remote/pull" {
             let present = query_param(path, "present").as_deref() == Some("1");
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
-                conn_idx,
-                cmd: crate::remote_window::RemoteWindowCmd::Pull { present },
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::RemoteWindow {
+                    conn_idx,
+                    cmd: crate::remote_window::RemoteWindowCmd::Pull { present },
+                });
         } else if method == "POST" && path_base == "/remote/input" {
-            let kind = query_param(path, "kind").and_then(|s| crate::remote_window::parse_input_kind(&s));
-            let flags = query_param(path, "flags").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-            let a = query_param(path, "a").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let b = query_param(path, "b").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let kind =
+                query_param(path, "kind").and_then(|s| crate::remote_window::parse_input_kind(&s));
+            let flags = query_param(path, "flags")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let a = query_param(path, "a")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let b = query_param(path, "b")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
             if let Some(kind) = kind {
                 self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-                self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
-                    conn_idx,
-                    cmd: crate::remote_window::RemoteWindowCmd::Input { kind, flags, a, b },
-                });
+                self.pending_http_actions
+                    .push(PendingHttpAction::RemoteWindow {
+                        conn_idx,
+                        cmd: crate::remote_window::RemoteWindowCmd::Input { kind, flags, a, b },
+                    });
             } else {
                 self.send_api_http_response(
                     conn_idx,
@@ -4537,10 +4828,11 @@ impl NetStack {
             }
         } else if method == "POST" && path_base == "/remote/disconnect" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
-                conn_idx,
-                cmd: crate::remote_window::RemoteWindowCmd::Disconnect,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::RemoteWindow {
+                    conn_idx,
+                    cmd: crate::remote_window::RemoteWindowCmd::Disconnect,
+                });
         } else if method == "POST" && path_base == "/vm/boot_linux" {
             let img_path = query_param(path, "path")
                 .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
@@ -4562,10 +4854,16 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                if gpu_pt {
+                    crate::svm::TestCard::Given
+                } else {
+                    crate::svm::TestCard::None
+                },
                 None,
             ) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => {
                     let status = if err.contains("AMD SVM") || err.contains("AMD-Vi") {
                         "501 Not Implemented"
@@ -4592,7 +4890,8 @@ impl NetStack {
             let number = |name| query_param(path, name).and_then(|s| s.parse::<u64>().ok());
             let seconds = number("seconds").unwrap_or(400).min(900);
             let request = crate::card_test::Request {
-                image: query_param(path, "image").unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
+                image: query_param(path, "image")
+                    .unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
                 seconds,
                 limit: number("limit").unwrap_or(seconds + 120).min(1_200),
             };
@@ -4609,21 +4908,23 @@ impl NetStack {
             let b_raw = query_param(path, "bus");
             let d_raw = query_param(path, "dev");
             let f_raw = query_param(path, "func");
-            let target_res: Result<Option<(u8, u8, u8)>, String> =
-                if b_raw.is_none() && d_raw.is_none() && f_raw.is_none() {
-                    Ok(None)
-                } else {
-                    match (
-                        b_raw.and_then(|s| s.parse::<u8>().ok()),
-                        d_raw.and_then(|s| s.parse::<u8>().ok()).filter(|&d| d < 32),
-                        f_raw.and_then(|s| s.parse::<u8>().ok()).filter(|&f| f < 8),
-                    ) {
-                        (Some(b), Some(d), Some(f)) => Ok(Some((b, d, f))),
-                        _ => Err(String::from(
-                            "expected bus (0..=255), dev (0..=31), and func (0..=7) query parameters",
-                        )),
-                    }
-                };
+            let target_res: Result<Option<(u8, u8, u8)>, String> = if b_raw.is_none()
+                && d_raw.is_none()
+                && f_raw.is_none()
+            {
+                Ok(None)
+            } else {
+                match (
+                    b_raw.and_then(|s| s.parse::<u8>().ok()),
+                    d_raw.and_then(|s| s.parse::<u8>().ok()).filter(|&d| d < 32),
+                    f_raw.and_then(|s| s.parse::<u8>().ok()).filter(|&f| f < 8),
+                ) {
+                    (Some(b), Some(d), Some(f)) => Ok(Some((b, d, f))),
+                    _ => Err(String::from(
+                        "expected bus (0..=255), dev (0..=31), and func (0..=7) query parameters",
+                    )),
+                }
+            };
             match target_res.and_then(crate::iommu::driver_domain_roundtrip_probe) {
                 Ok(body) => {
                     let status = if body.contains("\"ok\":true") {
@@ -4653,7 +4954,9 @@ impl NetStack {
             let reinit = query_param_cow(path, "reinit")
                 .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
             match crate::iommu::handoff_gpu_roundtrip(mem_mib, do_flr, reinit) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => {
                     let status = if err.contains("AMD-Vi unavailable")
                         || err.contains("IOMMU unavailable")
@@ -4667,7 +4970,9 @@ impl NetStack {
             }
         } else if method == "POST" && path_base == "/vm/probe64" {
             match crate::svm::run_long_mode_probe() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err_squote(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "GET" && path_base == "/gpu/vsync" {
@@ -4760,9 +5065,9 @@ impl NetStack {
                 Ok(us) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    let _ = write!(
+                    let _ = writeln!(
                         body,
-                        "{{\"ok\":true,\"rect\":[{x},{y},{w},{h}],\"radius\":{radius},\"us\":{us},\"llm_vram_mib\":0}}\n"
+                        "{{\"ok\":true,\"rect\":[{x},{y},{w},{h}],\"radius\":{radius},\"us\":{us},\"llm_vram_mib\":0}}"
                     );
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
@@ -4829,7 +5134,7 @@ impl NetStack {
             let deleted = crate::cranscript::ram_delete(&file_path);
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(body, "{{\"ok\":true,\"deleted\":{deleted}}}\n");
+            let _ = writeln!(body, "{{\"ok\":true,\"deleted\":{deleted}}}");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "GET" && path_base == "/persist/status" {
             let body = crate::persist::status_json();
@@ -4856,28 +5161,44 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/sandbox/install" {
             let name = query_param_cow(path, "name").unwrap_or_default();
-            let a0 = query_param_cow(path, "a0").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let a1 = query_param_cow(path, "a1").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let expect_rax = query_param_cow(path, "expect_rax").and_then(|v| v.parse::<u64>().ok());
+            let a0 = query_param_cow(path, "a0")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let a1 = query_param_cow(path, "a1")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let expect_rax =
+                query_param_cow(path, "expect_rax").and_then(|v| v.parse::<u64>().ok());
             let hex = crate::tools::extract_json_str(body_part.trim(), "hex").unwrap_or_default();
-            let res = crate::elf_loader::decode_hex(&hex)
-                .and_then(|elf| crate::elf_store::install_verified(&name, &elf, a0, a1, expect_rax));
+            let res = crate::elf_loader::decode_hex(&hex).and_then(|elf| {
+                crate::elf_store::install_verified(&name, &elf, a0, a1, expect_rax)
+            });
             match res {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "POST" && path_base == "/sandbox/run" {
             let name = query_param_cow(path, "name").unwrap_or_default();
-            let a0 = query_param_cow(path, "a0").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let a1 = query_param_cow(path, "a1").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let a0 = query_param_cow(path, "a0")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let a1 = query_param_cow(path, "a1")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
             match crate::elf_store::run_module(&name, a0, a1) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "404 Not Found", &err),
             }
         } else if method == "POST" && path_base == "/sandbox/remove" {
             let name = query_param_cow(path, "name").unwrap_or_default();
             match crate::elf_store::remove_module(&name) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "404 Not Found", &err),
             }
         } else if method == "POST" && path_base == "/elf/exec" {
@@ -4894,9 +5215,9 @@ impl NetStack {
                     Ok(run) => {
                         let mut body = core::mem::take(&mut self.api_body_scratch);
                         body.clear();
-                        let _ = write!(
+                        let _ = writeln!(
                             body,
-                            "{{\"ok\":true,\"rax\":{},\"entry_va\":\"{:#x}\",\"code_bytes\":{},\"elapsed_ns\":{}}}\n",
+                            "{{\"ok\":true,\"rax\":{},\"entry_va\":\"{:#x}\",\"code_bytes\":{},\"elapsed_ns\":{}}}",
                             run.rax, run.code_va, run.code_bytes, run.elapsed_ns
                         );
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
@@ -4914,9 +5235,9 @@ impl NetStack {
                 Ok(sum) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    let _ = write!(
+                    let _ = writeln!(
                         body,
-                        "{{\"ok\":true,\"files\":{},\"tools\":{},\"bytes\":{}}}\n",
+                        "{{\"ok\":true,\"files\":{},\"tools\":{},\"bytes\":{}}}",
                         sum.files, sum.tools, sum.bytes
                     );
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
@@ -4977,7 +5298,9 @@ impl NetStack {
                         body.push_str("\"}\n");
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                     }
-                    Err(msg) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &msg),
+                    Err(msg) => {
+                        self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &msg)
+                    }
                 }
             }
         } else if method == "POST" && path_base == "/gpu/bench" {
@@ -5026,9 +5349,9 @@ impl NetStack {
                     if dry_run {
                         let mut body = core::mem::take(&mut self.api_body_scratch);
                         body.clear();
-                        let _ = write!(
+                        let _ = writeln!(
                             body,
-                            "{{\"ok\":true,\"dry_run\":true,\"entering_s3\":false,\"supported\":true,\"ready\":true,\"pm1a_cnt\":\"{:#x}\",\"facs_addr\":\"{:#x}\",\"trampoline_phys\":\"{:#x}\",\"s3_slp_typ_a\":{},\"s3_slp_typ_b\":{}}}\n",
+                            "{{\"ok\":true,\"dry_run\":true,\"entering_s3\":false,\"supported\":true,\"ready\":true,\"pm1a_cnt\":\"{:#x}\",\"facs_addr\":\"{:#x}\",\"trampoline_phys\":\"{:#x}\",\"s3_slp_typ_a\":{},\"s3_slp_typ_b\":{}}}",
                             pf.plan.ports.control_a,
                             pf.plan.facs_phys,
                             pf.trampoline_phys,
@@ -5037,16 +5360,15 @@ impl NetStack {
                         );
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                     } else {
-                        self.pending_sleep =
-                            Some(cpu::now_nanos().saturating_add(delay_ms.saturating_mul(1_000_000)));
+                        self.pending_sleep = Some(
+                            cpu::now_nanos().saturating_add(delay_ms.saturating_mul(1_000_000)),
+                        );
                         let mut body = core::mem::take(&mut self.api_body_scratch);
                         body.clear();
-                        let _ = write!(
+                        let _ = writeln!(
                             body,
-                            "{{\"ok\":true,\"entering_s3\":true,\"delay_ms\":{delay_ms},\"pm1a_cnt\":\"{:#x}\",\"facs_addr\":\"{:#x}\",\"trampoline_phys\":\"{:#x}\"}}\n",
-                            pf.plan.ports.control_a,
-                            pf.plan.facs_phys,
-                            pf.trampoline_phys
+                            "{{\"ok\":true,\"entering_s3\":true,\"delay_ms\":{delay_ms},\"pm1a_cnt\":\"{:#x}\",\"facs_addr\":\"{:#x}\",\"trampoline_phys\":\"{:#x}\"}}",
+                            pf.plan.ports.control_a, pf.plan.facs_phys, pf.trampoline_phys
                         );
                         self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                     }
@@ -5074,13 +5396,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/power/sleep/policy" {
             let target = query_param_cow(path, "target");
             match crate::s3_device_policy::policy_json(target.as_deref()) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_serde_err(conn_idx, "400 Bad Request", true, &err, false),
             }
         } else if method == "POST" && path_base == "/power/sleep/policy" {
             let target = query_param_cow(path, "target");
             match crate::s3_device_policy::update_policy_json(body_part, target.as_deref()) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_serde_err(conn_idx, "400 Bad Request", true, &err, false),
             }
         } else if method == "POST" && path_base == "/power/sleep/selftest" {
@@ -5096,8 +5422,15 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/power/battery/selftest" {
             match crate::battery_power_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/power/idle/policy" {
             let body = crate::session_idle_policy::policy_json();
@@ -5114,7 +5447,9 @@ impl NetStack {
             } else {
                 let entry = query_param_cow(path, "entry")
                     .or_else(|| crate::tools::extract_json_str(body_part, "entry").map(Cow::Owned));
-                Goal::Restart { entry: entry.as_deref().and_then(parse_boot_hex_u16) }
+                Goal::Restart {
+                    entry: entry.as_deref().and_then(parse_boot_hex_u16),
+                }
             };
             let wants = |key| crate::tools::extract_json_bool(body_part, key) == Some(true);
             if wants("force") {
@@ -5149,9 +5484,9 @@ impl NetStack {
                 let mask_n = format_ipv4_buf(lease.map_or([0; 4], |l| l.mask), &mut mask_b);
                 let gw_n = format_ipv4_buf(lease.map_or([0; 4], |l| l.gw), &mut gw_b);
                 let dns_n = format_ipv4_buf(lease.map_or([0; 4], |l| l.dns), &mut dns_b);
-                let _ = write!(
+                let _ = writeln!(
                     body,
-                    "NIC {}: {} [{}] ({}) link={}({}Mbps) IP={} Mask={} GW={} DNS={} VNC=:{}\n",
+                    "NIC {}: {} [{}] ({}) link={}({}Mbps) IP={} Mask={} GW={} DNS={} VNC=:{}",
                     iface.name,
                     drv,
                     iface.kind.as_str(),
@@ -5165,17 +5500,17 @@ impl NetStack {
                     vnc_port
                 );
             }
-            let _ = write!(body, "ESP: {}\n", crate::fat32::summary_line());
-            let _ = write!(body, "NTFS: {}\n", crate::ntfs::summary_line());
-            let _ = write!(body, "Sandbox: {}\n", crate::sandbox::summary_line());
-            let _ = write!(
+            let _ = writeln!(body, "ESP: {}", crate::fat32::summary_line());
+            let _ = writeln!(body, "NTFS: {}", crate::ntfs::summary_line());
+            let _ = writeln!(body, "Sandbox: {}", crate::sandbox::summary_line());
+            let _ = writeln!(
                 body,
-                "GPU: {} | LLM: {}\n",
+                "GPU: {} | LLM: {}",
                 crate::nvgpu::summary_line(),
                 crate::nvgpu_llm::status_line()
             );
             if let Some(pl) = crate::nvgpu_qwen4::prof_line() {
-                let _ = write!(body, "Qwen4Prof: {pl}\n");
+                let _ = writeln!(body, "Qwen4Prof: {pl}");
             }
             let _ = write!(body, "Model: {}\n\n", self.active_model_name);
             body.push_str(&nvme::smart_and_gpt_report());
@@ -5199,12 +5534,13 @@ impl NetStack {
                 .unwrap_or(5);
             let engine = query_param(path, "engine");
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::WebSearch {
-                conn_idx,
-                query: q,
-                limit,
-                engine,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::WebSearch {
+                    conn_idx,
+                    query: q,
+                    limit,
+                    engine,
+                });
         } else if method == "GET" && path_base == "/search/fetch" {
             let url = query_param(path, "url").unwrap_or_default();
             if url.trim().is_empty() {
@@ -5245,19 +5581,22 @@ impl NetStack {
                 .unwrap_or_else(|| String::from("/"));
             let max_files = query_param(path, "max_files")
                 .and_then(|s| s.parse::<usize>().ok())
-                .or_else(|| crate::tools::extract_json_u64(body_part, "max_files").map(|v| v as usize))
+                .or_else(|| {
+                    crate::tools::extract_json_u64(body_part, "max_files").map(|v| v as usize)
+                })
                 .unwrap_or(8000);
             let max_mb = query_param(path, "max_mb")
                 .and_then(|s| s.parse::<usize>().ok())
                 .or_else(|| crate::tools::extract_json_u64(body_part, "max_mb").map(|v| v as usize))
                 .unwrap_or(128);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::SearchIndex {
-                conn_idx,
-                path: p,
-                max_files,
-                max_mb,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::SearchIndex {
+                    conn_idx,
+                    path: p,
+                    max_files,
+                    max_mb,
+                });
         } else if method == "GET" && path_base == "/search/files" {
             let q = query_param_cow(path, "q").unwrap_or_default();
             let mode = query_param_cow(path, "mode").unwrap_or(Cow::Borrowed("bm25"));
@@ -5310,13 +5649,14 @@ impl NetStack {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(10);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::ZimSearch {
-                conn_idx,
-                query,
-                archive,
-                mode,
-                limit,
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::ZimSearch {
+                    conn_idx,
+                    query,
+                    archive,
+                    mode,
+                    limit,
+                });
         } else if method == "GET" && path_base == "/zim/read" {
             let archive = query_param(path, "archive").unwrap_or_default();
             let art_path = query_param(path, "path").unwrap_or_default();
@@ -5361,7 +5701,8 @@ impl NetStack {
             });
         } else if method == "GET" && path_base == "/desktop/controls" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::DesktopControls { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::DesktopControls { conn_idx });
         } else if method == "GET" && path_base == "/desktop/work_state" {
             let status = crate::work_state::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
@@ -5397,7 +5738,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/desktop/dnd-transfer/selftest" {
             match crate::dnd_transfer_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/desktop/color/policy" {
@@ -5411,16 +5754,30 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/desktop/print/selftest" {
             match crate::print_spool_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/desktop/screen-share/policy" {
             let body = crate::screen_share_portal::policy_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/desktop/screen-share/selftest" {
             match crate::screen_share_portal::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/storage/service" {
             let status = crate::storage_bridge::status_json();
@@ -5432,14 +5789,15 @@ impl NetStack {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
                     body.reserve(svc.len() + 32);
-                    let _ = write!(body, "{{\"ok\":true,\"storage_service\":{svc}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"storage_service\":{svc}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
         } else if method == "POST" && path_base == "/storage/service/stop" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::StopStorageService { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::StopStorageService { conn_idx });
         } else if method == "GET" && path_base == "/storage/sticks" {
             let status = crate::sticks::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
@@ -5448,16 +5806,30 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/volumes/selftest" {
             match crate::volume_health_status::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/storage/snapshots/retention" {
             let body = crate::snapshot_retention_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/snapshots/retention/selftest" {
             match crate::snapshot_retention_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "POST" && path_base == "/storage/sticks" {
             match crate::sticks::api(body_part) {
@@ -5470,7 +5842,7 @@ impl NetStack {
                 Err(why) => self.send_api_serde_err(conn_idx, "200 OK", true, &why, true),
             }
         } else if method == "POST" && path_base == "/storage/vfs" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             match parse_net_storage_vfs_req(body_part, &mut json_scratch) {
                 Ok(v) => {
                     let action = String::from(v.action.map_or("", |x| x.resolve(&json_scratch)));
@@ -5499,12 +5871,15 @@ impl NetStack {
                     "{\"ok\":false,\"error\":\"invalid JSON body\"}\n",
                 ),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "GET" && path_base == "/storage/qos/status" {
             let body = crate::io_qos_scheduler::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/qos/selftest" {
             match crate::io_qos_scheduler::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/cpu/topology/policy" {
@@ -5551,7 +5926,7 @@ impl NetStack {
             let status = crate::zygote_bridge::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
         } else if method == "POST" && path_base == "/zygote/warm" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             match parse_net_zygote_warm_req(body_part, &mut json_scratch) {
                 Ok(v) => {
                     let group = v.group.map_or("desktop", |x| x.resolve(&json_scratch));
@@ -5564,9 +5939,9 @@ impl NetStack {
                             let mut body = core::mem::take(&mut self.api_body_scratch);
                             body.clear();
                             body.reserve(group.len() + z.len() + 48);
-                            let _ = write!(
+                            let _ = writeln!(
                                 body,
-                                "{{\"ok\":true,\"group\":{group:?},\"surface_id\":{surface},\"zygote\":{z}}}\n"
+                                "{{\"ok\":true,\"group\":{group:?},\"surface_id\":{surface},\"zygote\":{z}}}"
                             );
                             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                         }
@@ -5580,8 +5955,9 @@ impl NetStack {
                     "{\"ok\":false,\"error\":\"invalid JSON body\"}\n",
                 ),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "POST" && path_base == "/zygote/spawn" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             match parse_net_zygote_spawn_req(body_part, &mut json_scratch) {
                 Ok(v) => {
                     let group = v.group.map_or("desktop", |x| x.resolve(&json_scratch));
@@ -5609,9 +5985,9 @@ impl NetStack {
                             let _ = crate::live_window::focus_surface(binding.surface);
                             let mut body = core::mem::take(&mut self.api_body_scratch);
                             body.clear();
-                            let _ = write!(
+                            let _ = writeln!(
                                 body,
-                                "{{\"ok\":true,\"group\":{group:?},\"app_id\":{app_id},\"surface_id\":{}}}\n",
+                                "{{\"ok\":true,\"group\":{group:?},\"app_id\":{app_id},\"surface_id\":{}}}",
                                 binding.surface
                             );
                             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
@@ -5626,8 +6002,9 @@ impl NetStack {
                     "{\"ok\":false,\"error\":\"invalid JSON body\"}\n",
                 ),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "POST" && path_base == "/zygote/kill" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             match parse_net_zygote_kill_req(body_part, &mut json_scratch) {
                 Ok(v) => {
                     let group = v.group.map_or("desktop", |x| x.resolve(&json_scratch));
@@ -5649,8 +6026,9 @@ impl NetStack {
                     "{\"ok\":false,\"error\":\"invalid JSON body\"}\n",
                 ),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "POST" && path_base == "/zygote/stop" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             match parse_net_zygote_stop_req(body_part, &mut json_scratch) {
                 Ok(v) => {
                     let group = v.map_or("desktop", |x| x.resolve(&json_scratch));
@@ -5671,6 +6049,7 @@ impl NetStack {
                     "{\"ok\":false,\"error\":\"invalid JSON body\"}\n",
                 ),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "GET" && path_base == "/apps" {
             let (profiles, apps, win11_avail) = crate::app_registry::snapshot();
             let hotkeys = crate::system_config::effective_hotkeys();
@@ -5727,7 +6106,7 @@ impl NetStack {
             body.push_str("]}\n");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/warm_base" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             let image_slot = parse_net_opt_str_field(body_part, "image", &mut json_scratch);
             let image = image_slot.map_or("chrome", |x| x.resolve(&json_scratch));
             match crate::tools::warm_base_container(image) {
@@ -5735,11 +6114,12 @@ impl NetStack {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
                     body.reserve(msg.len() + 32);
-                    let _ = write!(body, "{{\"ok\":true,\"message\":{msg:?}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"message\":{msg:?}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "GET" && path_base == "/desktop/pause" {
             let (longest, disk) = crate::pass_time::take_longest_us();
             let saving = crate::fat32::is_saving()
@@ -5747,9 +6127,9 @@ impl NetStack {
                 || crate::boot_slots::is_busy();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(
+            let _ = writeln!(
                 body,
-                "{{\"longest_us\":{longest},\"disk_us\":{disk},\"saving\":{saving}}}\n"
+                "{{\"longest_us\":{longest},\"disk_us\":{disk},\"saving\":{saving}}}"
             );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "GET" && path_base == "/vm/snapshots" {
@@ -5758,27 +6138,33 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/snapshot/bench" {
             let keep = parse_net_opt_bool_field(body_part, "keep", true);
             match crate::vm_snapshot_host::run_cow_snapshot_hardware_bench(keep) {
-                Ok(json) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &json),
+                Ok(json) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &json)
+                }
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
         } else if method == "POST" && path_base == "/vm/snapshot/capture" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::VmSnapshotCapture {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::VmSnapshotCapture {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "POST" && path_base == "/vm/snapshot/restore" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::VmSnapshotRestore {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::VmSnapshotRestore {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/vm/cow-pool/status" {
             let body = crate::cow_snapshot_pool::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/cow-pool/selftest" {
             match crate::cow_snapshot_pool::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/vm/uefi/status" {
@@ -5788,13 +6174,13 @@ impl NetStack {
             let stopped = crate::svm_uefi::request_stop();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(body, "{{\"ok\":true,\"stopping\":{stopped}}}\n");
+            let _ = writeln!(body, "{{\"ok\":true,\"stopping\":{stopped}}}");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/uefi/store" {
             let storing = crate::svm_uefi::request_store();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(body, "{{\"ok\":true,\"storing\":{storing}}}\n");
+            let _ = writeln!(body, "{{\"ok\":true,\"storing\":{storing}}}");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "GET" && path_base == "/vm/uefi/stored" {
             let body = crate::svm_uefi::stored::status_json(path.contains("hash=1"));
@@ -5803,25 +6189,23 @@ impl NetStack {
             let removed = crate::svm_uefi::stored::forget();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(body, "{{\"ok\":true,\"removed\":{removed}}}\n");
+            let _ = writeln!(body, "{{\"ok\":true,\"removed\":{removed}}}");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/uefi/shutdown" {
             let sent = crate::svm_uefi::request_graceful_shutdown();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(body, "{{\"ok\":true,\"graceful_shutdown\":{sent}}}\n");
+            let _ = writeln!(body, "{{\"ok\":true,\"graceful_shutdown\":{sent}}}");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/uefi/launch_app" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             let mut args: Vec<String> = Vec::new();
             let req = parse_net_uefi_launch_app_req(body_part, &mut json_scratch, &mut args);
             let exe = req.exe.map_or("", |x| x.resolve(&json_scratch));
             let label = req.label.map_or("", |x| x.resolve(&json_scratch));
             let cwd = req.cwd.map_or("", |x| x.resolve(&json_scratch));
             // With a disk the call does the same as a click on a program of this Windows.
-            let disk = req
-                .disk
-                .map(|x| String::from(x.resolve(&json_scratch)));
+            let disk = req.disk.map(|x| String::from(x.resolve(&json_scratch)));
             let opens = disk.is_some();
             let network = req
                 .network
@@ -5843,11 +6227,12 @@ impl NetStack {
                         opens,
                     )
                 });
+            self.return_api_json_scratch(json_scratch);
             match sent {
                 Ok(run_id) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    let _ = write!(body, "{{\"ok\":true,\"run_id\":{run_id}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"run_id\":{run_id}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
@@ -5858,17 +6243,18 @@ impl NetStack {
                 Ok(()) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    let _ = write!(body, "{{\"ok\":true,\"recovery_desktop\":{open}}}\n");
+                    let _ = writeln!(body, "{{\"ok\":true,\"recovery_desktop\":{open}}}");
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
         } else if method == "POST" && path_base == "/vm/uefi/boot" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::VmUefiBoot {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::VmUefiBoot {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "POST" && path_base == "/vm/snapshot/app" {
             let req = parse_net_snapshot_app_req(body_part);
             let exit_after = req.exit;
@@ -5881,9 +6267,9 @@ impl NetStack {
                 Some(sid) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
                     body.clear();
-                    let _ = write!(
+                    let _ = writeln!(
                         body,
-                        "{{\"ok\":true,\"surface_id\":{sid},\"exit\":{exit_after}}}\n"
+                        "{{\"ok\":true,\"surface_id\":{sid},\"exit\":{exit_after}}}"
                     );
                     self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
                 }
@@ -5895,7 +6281,7 @@ impl NetStack {
                 ),
             }
         } else if method == "DELETE" && path_base == "/vm/snapshots" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             let name_slot = parse_net_opt_str_field(body_part, "name", &mut json_scratch);
             let cleared = if let Some(name) = name_slot
                 .map(|x| x.resolve(&json_scratch))
@@ -5914,13 +6300,14 @@ impl NetStack {
                 crate::svm::linux_base::request();
                 crate::vm_snapshot_host::clear_snapshots() + crate::vm_snapshot_store::clear_slots()
             };
+            self.return_api_json_scratch(json_scratch);
             let snapshots = crate::vm_snapshot_host::status_json();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
             body.reserve(snapshots.len() + 48);
-            let _ = write!(
+            let _ = writeln!(
                 body,
-                "{{\"ok\":true,\"removed\":{cleared},\"snapshots\":{snapshots}}}\n"
+                "{{\"ok\":true,\"removed\":{cleared},\"snapshots\":{snapshots}}}"
             );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "GET" && path_base == "/vulkan/status" {
@@ -5929,16 +6316,23 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vulkan/bench" {
             let present = parse_net_opt_bool_field(body_part, "present", true);
             match crate::vulkan_host::run_vulkan_hardware_bench(present) {
-                Ok(json) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &json),
+                Ok(json) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &json)
+                }
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
         } else if method == "POST" && path_base == "/vulkan/venus" {
-            let mut json_scratch = String::new();
+            let mut json_scratch = self.take_api_json_scratch();
             match parse_net_vulkan_venus_req(body_part, &mut json_scratch) {
                 Ok(v) => {
                     let hex = v.map_or("", |x| x.resolve(&json_scratch));
                     match crate::vulkan_host::execute_venus_hex(hex) {
-                        Ok(json) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &json),
+                        Ok(json) => self.send_api_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            &json,
+                        ),
                         Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
                     }
                 }
@@ -5949,6 +6343,7 @@ impl NetStack {
                     "{\"ok\":false,\"error\":\"invalid JSON body\"}\n",
                 ),
             }
+            self.return_api_json_scratch(json_scratch);
         } else if method == "GET" && path_base == "/audio" {
             let status = crate::audio::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
@@ -5962,55 +6357,99 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/audio/router/selftest" {
             match crate::audio_router_status::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/media/sessions/status" {
             let body = crate::media_session_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/media/sessions/selftest" {
             match crate::media_session_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/system/backup/policy" {
             let body = crate::config_backup_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/system/backup/selftest" {
             match crate::config_backup_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/system/maintenance/policy" {
             let body = crate::maintenance_sched_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/system/maintenance/selftest" {
             match crate::maintenance_sched_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/storage/trash/policy" {
             let body = crate::trash_retention_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/trash/selftest" {
             match crate::trash_retention_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/storage/nvme-health/policy" {
             let body = crate::nvme_health_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/nvme-health/selftest" {
             match crate::nvme_health_policy::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(body) => self.send_api_http_response(
+                    conn_idx,
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    &body,
+                ),
             }
         } else if method == "GET" && path_base == "/system/quotas" {
             let body = crate::resource_quota::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/system/quotas/selftest" {
             match crate::resource_quota::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/system/supervisor/status" {
@@ -6024,12 +6463,15 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/capture/pipeline/selftest" {
             match crate::capture_pipeline::selftest_json() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
         } else if method == "GET" && path_base == "/config" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::ConfigStatus { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::ConfigStatus { conn_idx });
         } else if method == "GET" && path_base == "/time" {
             let status = crate::local_time::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
@@ -6046,10 +6488,11 @@ impl NetStack {
             self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "POST" && path_base == "/config" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::SystemConfig {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::SystemConfig {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/containers/mounts" {
             let container = query_param(path, "container");
             let (status, body) = crate::container_mount_policy::status_json(container.as_deref());
@@ -6085,10 +6528,11 @@ impl NetStack {
                 });
         } else if method == "POST" && path_base == "/files/open" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::FilesOpen {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::FilesOpen {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/vr/status" {
             let status = crate::vr_host::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
@@ -6098,19 +6542,21 @@ impl NetStack {
                 .push(PendingHttpAction::VrMenu { conn_idx });
         } else if method == "POST" && path_base == "/vr/menu/request" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::VrMenuRequest {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::VrMenuRequest {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/vr/stream" {
             let cfg = crate::vr_host::stream_config_json();
             self.send_api_json_line(conn_idx, "200 OK", &cfg);
         } else if method == "POST" && path_base == "/vr/stream" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::VrSetStream {
-                conn_idx,
-                payload: String::from(body_part),
-            });
+            self.pending_http_actions
+                .push(PendingHttpAction::VrSetStream {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/vr/stream/policy" {
             let body = crate::vr_stream_policy::policy_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -6123,14 +6569,20 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vr/captures/screenshot" {
             // The answer comes when the disk has the picture.
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            let client = HttpClient { conn_idx, token: self.api_conns[conn_idx].generation };
+            let client = HttpClient {
+                conn_idx,
+                token: self.api_conns[conn_idx].generation,
+            };
             let then = crate::vr_captures::Then::Answer(client);
-            if let Err(err) = crate::vr_captures::capture_desktop_screenshot("cranvr-screenshot", then) {
+            if let Err(err) =
+                crate::vr_captures::capture_desktop_screenshot("cranvr-screenshot", then)
+            {
                 self.send_api_serde_err(conn_idx, "500 Internal Server Error", true, &err, true);
             }
         } else if method == "POST" && path_base == "/vr/captures/sync" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_http_actions.push(PendingHttpAction::SaveCaptures { conn_idx });
+            self.pending_http_actions
+                .push(PendingHttpAction::SaveCaptures { conn_idx });
         } else if method == "GET"
             && let Some(cap_name) = path_base.strip_prefix("/vr/captures/")
         {
@@ -6148,9 +6600,7 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vr/pair/approve" {
             let code = query_param(path, "code")
                 .and_then(|s| s.replace(' ', "").parse::<u32>().ok())
-                .or_else(|| {
-                    crate::tools::extract_json_u64(body_part, "code").map(|v| v as u32)
-                })
+                .or_else(|| crate::tools::extract_json_u64(body_part, "code").map(|v| v as u32))
                 .or_else(|| {
                     crate::tools::extract_json_str(body_part, "code")
                         .and_then(|s| s.replace(' ', "").parse::<u32>().ok())
@@ -6169,7 +6619,7 @@ impl NetStack {
             let grant_id = crate::desktop_bridge::grant_host_desktop();
             let mut body = core::mem::take(&mut self.api_body_scratch);
             body.clear();
-            let _ = write!(body, "{{\"ok\":true,\"grant_id\":{grant_id}}}\n");
+            let _ = writeln!(body, "{{\"ok\":true,\"grant_id\":{grant_id}}}");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vr/desktop/revoke" {
             crate::desktop_bridge::revoke_host_desktop();
@@ -6198,7 +6648,8 @@ impl NetStack {
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/v1/chat/completions" {
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
-            if (self.active_model_name.is_empty() && !loading) || self.pending_api_prompt.is_some() {
+            if (self.active_model_name.is_empty() && !loading) || self.pending_api_prompt.is_some()
+            {
                 self.send_api_http_response(
                     conn_idx,
                     "503 Service Unavailable",
@@ -6277,10 +6728,7 @@ impl NetStack {
                             && self
                                 .router
                                 .wants_udp_broadcast(u16::from_be_bytes([l4[2], l4[3]]));
-                        if wants_bcast
-                            && self.deferred_host_rx.push(iface, frame)
-                            && !woke_bsp
-                        {
+                        if wants_bcast && self.deferred_host_rx.push(iface, frame) && !woke_bsp {
                             woke_bsp = true;
                             crate::smp::wake_bsp();
                         }
@@ -6320,7 +6768,8 @@ impl NetStack {
         if eth_type == ETH_TYPE_ARP
             && let Some(arp) = parse_arp_packet(payload)
         {
-            self.router.record_neighbor(iface, arp.sender_ip, arp.sender_mac);
+            self.router
+                .record_neighbor(iface, arp.sender_ip, arp.sender_mac);
             let local_ip = self
                 .router
                 .interface(iface)
@@ -6399,7 +6848,11 @@ impl NetStack {
     }
 
     fn set_address(&mut self, iface: IfaceId, lease: dhcp::Lease, from_dhcp: bool) {
-        let dns = if lease.dns != [0; 4] { lease.dns } else { lease.gw };
+        let dns = if lease.dns != [0; 4] {
+            lease.dns
+        } else {
+            lease.gw
+        };
         if let Some(idx) = self.iface_idx(iface) {
             self.ifaces[idx].dhcp_ntp = if from_dhcp { lease.ntp } else { [0; 4] };
         }
@@ -6544,7 +6997,8 @@ impl NetStack {
         NET_IFACE_REV.fetch_add(1, Ordering::Release);
         let mut closed = 0usize;
         for ci in 0..MAX_TCP_CONNS {
-            if self.api_conns[ci].state != ApiConnState::Free && self.api_conns[ci].tuple.iface == id
+            if self.api_conns[ci].state != ApiConnState::Free
+                && self.api_conns[ci].tuple.iface == id
             {
                 self.on_vr_close(ci);
                 self.api_conns[ci].reset();
@@ -6591,13 +7045,12 @@ impl NetStack {
                 if self.ifaces[idx].link_deadline != 0 && now >= self.ifaces[idx].link_deadline {
                     self.ifaces[idx].link_deadline = 0;
                 }
-                self.ifaces[idx].next_link_check = now.saturating_add(
-                    if self.ifaces[idx].link_deadline != 0 {
+                self.ifaces[idx].next_link_check =
+                    now.saturating_add(if self.ifaces[idx].link_deadline != 0 {
                         10_000_000
                     } else {
                         200_000_000
-                    },
-                );
+                    });
             }
 
             if self.ifaces[idx].acquiring.is_some() {
@@ -6618,15 +7071,7 @@ impl NetStack {
             if needs_dhcp && now >= self.ifaces[idx].next_probe {
                 let starting = self.ifaces[idx].link_deadline != 0;
                 self.ifaces[idx].link_deadline = 0;
-                self.begin_address(
-                    idx,
-                    now,
-                    if starting {
-                        1_000_000_000
-                    } else {
-                        450_000_000
-                    },
-                );
+                self.begin_address(idx, now, if starting { 1_000_000_000 } else { 450_000_000 });
             }
         }
     }
@@ -6662,9 +7107,9 @@ impl NetStack {
             let _ = write_ipv4(&mut msg, ip);
             let _ = write!(msg, " http={} vnc={} mac=", API_PORT, self.vnc_port());
             let _ = write_mac(&mut msg, mac);
-            let _ = write!(
+            let _ = writeln!(
                 msg,
-                " link={}({}) nic={}\n",
+                " link={}({}) nic={}",
                 if up { "UP" } else { "DOWN" },
                 mbps,
                 drv
@@ -6741,6 +7186,7 @@ pub fn init_stack(boot_info: &cranos_boot_info::BootInfo) -> bool {
             vr_events: VecDeque::new(),
             api_req_scratch: String::new(),
             api_body_scratch: String::new(),
+            api_json_scratch: String::new(),
         });
     }
     let ready = guard.as_ref().is_some_and(|st| st.router.is_ready());
@@ -6757,23 +7203,26 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         return false;
     }
 
-    let devs = pci::devices().iter().filter(|d| d.class == 0x02 && d.subclass == 0x00);
-    let count = devs.clone().count();
-    if count == 0 {
-        kprintln!("[net] No PCIe Ethernet NIC detected (stack initialized; awaiting interface)");
-        return is_ready();
-    }
-
-    // Probe ALL matching Ethernet NICs so multi-NIC machines register every interface
-    // concurrently under independent L2/L3 state (zero early-break on first active link).
+    // Probe ALL matching Ethernet NICs in a single pass so multi-NIC machines register every
+    // interface concurrently under independent L2/L3 state (zero early-break on first active link).
+    let mut count = 0usize;
     let mut matched = 0usize;
-    for d in devs {
+    for d in pci::devices()
+        .iter()
+        .filter(|d| d.class == 0x02 && d.subclass == 0x00)
+    {
+        count += 1;
         let probed = if d.vendor == 0x10EC
-            && matches!(d.device, 0x8168 | 0x8169 | 0x8161 | 0x8162 | 0x8136 | 0x8125 | 0x8126)
-        {
+            && matches!(
+                d.device,
+                0x8168 | 0x8169 | 0x8161 | 0x8162 | 0x8136 | 0x8125 | 0x8126
+            ) {
             init_rtl8168(pml4_phys, d)
         } else if d.vendor == 0x8086
-            && matches!(d.device, 0x100E | 0x100F | 0x1004 | 0x100C | 0x10D3 | 0x10EA)
+            && matches!(
+                d.device,
+                0x100E | 0x100F | 0x1004 | 0x100C | 0x10D3 | 0x10EA
+            )
         {
             init_e1000(pml4_phys, d)
         } else {
@@ -6784,6 +7233,11 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         {
             matched += 1;
         }
+    }
+
+    if count == 0 {
+        kprintln!("[net] No PCIe Ethernet NIC detected (stack initialized; awaiting interface)");
+        return is_ready();
     }
 
     if matched == 0 {
@@ -7185,7 +7639,10 @@ pub fn poll() {
         sleep_due = st.pending_sleep.take_if(|at| now >= *at);
     }
     if let Some((_, goal)) = forced {
-        kprintln!("[net] {} without the programs, for a remote caller", goal.verb());
+        kprintln!(
+            "[net] {} without the programs, for a remote caller",
+            goal.verb()
+        );
         crate::interactive::checkpoint();
         crate::storage_bridge::unmount_before_restart();
         cpu::finish(goal);
@@ -7504,7 +7961,13 @@ impl HttpClient {
 
     /// `status` is a line like `200 OK`. The body is JSON.
     pub fn answer_status(self, status: &str, body: &str) {
-        finish_http_response_for(self.conn_idx, self.token, status, "application/json", body.as_bytes());
+        finish_http_response_for(
+            self.conn_idx,
+            self.token,
+            status,
+            "application/json",
+            body.as_bytes(),
+        );
     }
 }
 
@@ -7537,7 +8000,11 @@ pub fn finish_http_response(conn_idx: usize, status: &str, content_type: &str, b
 
 /// Answers a request that works for this session also without the disk.
 pub fn finish_http_change(conn_idx: usize, saved: &str, not_saved: String) {
-    if let Some(conn) = NET_STATE.lock().as_mut().and_then(|net| net.api_conns.get_mut(conn_idx)) {
+    if let Some(conn) = NET_STATE
+        .lock()
+        .as_mut()
+        .and_then(|net| net.api_conns.get_mut(conn_idx))
+    {
         conn.without_disk = Some(not_saved);
     }
     finish_http_response(conn_idx, "200 OK", "application/json", saved.as_bytes());
@@ -7576,12 +8043,19 @@ pub fn await_build(idx: usize, receipt: crate::tools::BuildReceipt) {
     }
 }
 
-pub fn take_completed_build() -> Option<(usize, crate::tools::PendingInvocation, crate::tools::ToolOutcome)> {
+pub fn take_completed_build() -> Option<(
+    usize,
+    crate::tools::PendingInvocation,
+    crate::tools::ToolOutcome,
+)> {
     let mut guard = NET_STATE.lock();
     let st = guard.as_mut()?;
     for (idx, conn) in st.api_conns.iter_mut().enumerate() {
         if conn.state == ApiConnState::WaitingLlm
-            && conn.build.as_ref().is_some_and(crate::tools::is_build_complete)
+            && conn
+                .build
+                .as_ref()
+                .is_some_and(crate::tools::is_build_complete)
         {
             let receipt = conn.build.take()?;
             if let Some((inv, outcome)) = crate::tools::take_completed_build(receipt) {
@@ -7772,26 +8246,25 @@ pub fn interface_summaries() -> Vec<InterfaceUiSummary> {
     let Some(st) = guard.as_ref() else {
         return Vec::new();
     };
-    st.router
-        .interfaces()
-        .iter()
-        .map(|iface| {
-            let driver = st
-                .iface_by_id(iface.id)
-                .map_or("unknown", |ki| ki.hw.driver_name());
-            let lease = iface.ipv4;
-            InterfaceUiSummary {
-                name: iface.name.clone(),
-                driver: String::from(driver),
-                kind: iface.kind.as_str(),
-                link_up: iface.link_up,
-                speed_mbps: iface.speed_mbps,
-                ip: format_ip(lease.map_or([0; 4], |l| l.ip)),
-                gw: format_ip(lease.map_or([0; 4], |l| l.gw)),
-                mac: format_mac(iface.mac),
-            }
-        })
-        .collect()
+    let ifaces = st.router.interfaces();
+    let mut out = Vec::with_capacity(ifaces.len());
+    for iface in ifaces {
+        let driver = st
+            .iface_by_id(iface.id)
+            .map_or("unknown", |ki| ki.hw.driver_name());
+        let lease = iface.ipv4;
+        out.push(InterfaceUiSummary {
+            name: iface.name.clone(),
+            driver: String::from(driver),
+            kind: iface.kind.as_str(),
+            link_up: iface.link_up,
+            speed_mbps: iface.speed_mbps,
+            ip: format_ip(lease.map_or([0; 4], |l| l.ip)),
+            gw: format_ip(lease.map_or([0; 4], |l| l.gw)),
+            mac: format_mac(iface.mac),
+        });
+    }
+    out
 }
 
 /// Returns PCI `(bus, dev, func)` locations claimed by active kernel network interfaces.
@@ -7816,7 +8289,9 @@ pub fn claimed_pci_bdfs() -> Vec<(u8, u8, u8)> {
 
 pub fn info_report() -> String {
     if is_airgap() {
-        return String::from("AIR-GAP MODE active (\\EFI\\cranos\\airgap): network hardware disabled");
+        return String::from(
+            "AIR-GAP MODE active (\\EFI\\cranos\\airgap): network hardware disabled",
+        );
     }
     if !is_ready() {
         return String::from("no bare-metal network interface initialized");
@@ -7825,10 +8300,7 @@ pub fn info_report() -> String {
     let Some(st) = guard.as_ref() else {
         return String::from("offline");
     };
-    let primary_ip = st
-        .router
-        .primary_interface()
-        .map_or([0; 4], |i| i.ip());
+    let primary_ip = st.router.primary_interface().map_or([0; 4], |i| i.ip());
     let mut out = String::with_capacity(256 + st.router.interfaces().len() * 256);
     for (n, iface) in st.router.interfaces().iter().enumerate() {
         if n > 0 {
@@ -7908,7 +8380,9 @@ pub fn run_dhcp_refresh() -> Result<String, &'static str> {
         if started == 0 && already > 0 {
             return Ok(String::from("DHCP already in progress"));
         }
-        Ok(String::from("DHCP renewal started. Check network status for the address."))
+        Ok(String::from(
+            "DHCP renewal started. Check network status for the address.",
+        ))
     }
 }
 
@@ -8000,7 +8474,7 @@ pub fn arp_scan_lan() -> Result<String, &'static str> {
         };
         let base = [local_ip[0], local_ip[1], local_ip[2]];
         let mut buf = [0u8; BUF_SIZE];
-        let mut found: Vec<([u8; 4], [u8; 6])> = Vec::new();
+        let mut found: Vec<([u8; 4], [u8; 6])> = Vec::with_capacity(8);
 
         // Send probes in 16-host bursts while harvesting replies between bursts
         for host in 1..=254u8 {
@@ -8063,7 +8537,11 @@ pub fn tcp_port_scan(target: &str, ports: &[u16]) -> Result<String, &'static str
         return Err("no Ethernet NIC ready");
     }
     let default_ports: &[u16] = &[22, 53, 80, 443, 445, 3000, 3389, 5432, 8080, 8443, 9090];
-    let list = if ports.is_empty() { default_ports } else { ports };
+    let list = if ports.is_empty() {
+        default_ports
+    } else {
+        ports
+    };
     {
         let mut guard = NET_STATE.lock();
         let Some(st) = guard.as_mut() else {
@@ -8128,7 +8606,14 @@ pub fn tcp_port_scan(target: &str, ports: &[u16]) -> Result<String, &'static str
             fb::pump_live_without_net();
         }
         let mut out = String::with_capacity(target.len() + 72 + open_count * 7);
-        write_net_tcp_scan_summary_into(target, dst_ip, &open[..open_count], closed, filtered, &mut out);
+        write_net_tcp_scan_summary_into(
+            target,
+            dst_ip,
+            &open[..open_count],
+            closed,
+            filtered,
+            &mut out,
+        );
         Ok(out)
     }
 }
@@ -8316,16 +8801,14 @@ impl NetTcpStream {
         }
         {
             let mut guard = NET_STATE.lock();
-            let st = guard
-                .as_mut()
-                .ok_or_else(|| String::from("NIC missing"))?;
-            let (route, dst_mac) = st
-                .resolve_route_and_mac(None, dst_ip, 1200)
-                .ok_or_else(|| {
-                    let mut msg = String::with_capacity(40);
-                    write_net_arp_resolve_err_into(dst_ip, &mut msg);
-                    msg
-                })?;
+            let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
+            let (route, dst_mac) =
+                st.resolve_route_and_mac(None, dst_ip, 1200)
+                    .ok_or_else(|| {
+                        let mut msg = String::with_capacity(40);
+                        write_net_arp_resolve_err_into(dst_ip, &mut msg);
+                        msg
+                    })?;
             let sport = st.ephemeral_port;
             st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
             let isn = 0x3900_0000u32.wrapping_add((cpu::now_nanos() as u32) & 0x00FF_FFFF);
@@ -8481,9 +8964,7 @@ impl NetTcpStream {
         }
         {
             let mut guard = NET_STATE.lock();
-            let st = guard
-                .as_mut()
-                .ok_or_else(|| String::from("NIC missing"))?;
+            let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
             if !st
                 .router
                 .interface(self.tuple.iface)
@@ -8535,7 +9016,9 @@ impl NetTcpStream {
                                             break;
                                         }
                                         if self.peer_closed {
-                                            return Err(String::from("TCP peer reset during write"));
+                                            return Err(String::from(
+                                                "TCP peer reset during write",
+                                            ));
                                         }
                                         continue;
                                     }
@@ -8577,9 +9060,7 @@ impl NetTcpStream {
         }
         {
             let mut guard = NET_STATE.lock();
-            let st = guard
-                .as_mut()
-                .ok_or_else(|| String::from("NIC missing"))?;
+            let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
             if !st
                 .router
                 .interface(self.tuple.iface)
@@ -8663,7 +9144,8 @@ impl Drop for NetTcpStream {
 /// Sends a Wake-on-LAN magic packet (102 bytes: 6x 0xFF + 16x target MAC) via both
 /// raw Layer-2 EtherType `0x0842` broadcast and UDP `255.255.255.255:9` across active links.
 pub fn send_wol(mac_str: &str) -> Result<String, &'static str> {
-    let target_mac = parse_mac(mac_str).ok_or("invalid MAC address (expected aa:bb:cc:dd:ee:ff)")?;
+    let target_mac =
+        parse_mac(mac_str).ok_or("invalid MAC address (expected aa:bb:cc:dd:ee:ff)")?;
     if !is_ready() {
         return Err("no Ethernet NIC ready");
     }
@@ -8713,10 +9195,8 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
         let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
-        let Some((iface_id, local_ip, local_mac)) = st
-            .router
-            .primary_interface()
-            .map(|i| (i.id, i.ip(), i.mac))
+        let Some((iface_id, local_ip, local_mac)) =
+            st.router.primary_interface().map(|i| (i.id, i.ip(), i.mac))
         else {
             return Err("NIC missing");
         };
@@ -8733,8 +9213,14 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
         inform[12..16].copy_from_slice(&local_ip); // ciaddr = our current IP
         inform[28..34].copy_from_slice(&local_mac);
         inform[236..240].copy_from_slice(&[99, 130, 83, 99]);
-        inform[240] = 53; inform[241] = 1; inform[242] = 8; // DHCPINFORM
-        inform[243] = 55; inform[244] = 3; inform[245] = 1; inform[246] = 3; inform[247] = 6;
+        inform[240] = 53;
+        inform[241] = 1;
+        inform[242] = 8; // DHCPINFORM
+        inform[243] = 55;
+        inform[244] = 3;
+        inform[245] = 1;
+        inform[246] = 3;
+        inform[247] = 6;
         inform[248] = 255;
 
         let probe_mac = [0x02, 0x43, 0x52, 0x41, 0x4E, (now_lo & 0xFF) as u8];
@@ -8746,8 +9232,14 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
         disc[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
         disc[28..34].copy_from_slice(&probe_mac);
         disc[236..240].copy_from_slice(&[99, 130, 83, 99]);
-        disc[240] = 53; disc[241] = 1; disc[242] = 1; // DHCPDISCOVER
-        disc[243] = 55; disc[244] = 3; disc[245] = 1; disc[246] = 3; disc[247] = 6;
+        disc[240] = 53;
+        disc[241] = 1;
+        disc[242] = 1; // DHCPDISCOVER
+        disc[243] = 55;
+        disc[244] = 3;
+        disc[245] = 1;
+        disc[246] = 3;
+        disc[247] = 6;
         disc[248] = 255;
 
         if let Some(ki) = st.iface_by_id(iface_id) {
@@ -8758,7 +9250,8 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
         }
         st.send_udp_on(iface_id, [0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
 
-        let mut servers: Vec<([u8; 4], [u8; 6], [u8; 4], [u8; 4], [u8; 4], &'static str)> = Vec::new();
+        type DhcpProbeServer = ([u8; 4], [u8; 6], [u8; 4], [u8; 4], [u8; 4], &'static str);
+        let mut servers: Vec<DhcpProbeServer> = Vec::with_capacity(4);
         let mut buf = [0u8; BUF_SIZE];
         let start_ns = cpu::now_nanos();
         let deadline = start_ns + ms * 1_000_000;

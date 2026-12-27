@@ -2,69 +2,77 @@
 //!
 //! The first start after a power-on finds no file of its image in memory. The program reads about a thousand
 //! small parts, and each one waits for the disk. CranOS keeps a list of these parts beside the image. At the
-//! next start it asks the storage service for large pieces and keeps them until the program reads them. See
-//! [`cranos_runtime::start_reads`] for the list.
+//! next start it asks the disk for large pieces and keeps them until the program reads them. See
+//! [`cranos_runtime::start_reads`] for the list. Only the storage service writes the list.
 //!
-//! A read of the program waits for at most one piece. The data lives as long as the start.
+//! A read of the program waits for a few pieces at most. The data lives as long as the start.
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::start_reads::{Ahead, Answer, Lists, Reads, end_of_start};
+use cranos_runtime::start_reads::{Ahead, Lists, Reads, end_of_start};
+pub use cranos_runtime::start_reads::Answer;
 use cranos_runtime::vfs_bridge::MAX_VFS_BULK_PAYLOAD_BYTES;
 
 use crate::nvme::Work;
-use crate::storage_bridge::{read_file_later, write_in_place};
+use crate::read_later::read_later;
+use crate::storage_bridge::{Direct, active_service_vol, direct_read, read_file_later, write_in_place};
+use crate::svm_mmio::ImageSource;
 use crate::sync::SpinMutex;
 
 const MOST_IMAGES: usize = 32;
 
-static LISTS: SpinMutex<Vec<(String, Lists)>> = SpinMutex::new(Vec::new());
+struct Known {
+    image: String,
+    lists: Lists,
+    /// The disk has no copy of the last change.
+    is_new: bool,
+}
 
-fn keep(image: &str, lists: Lists) {
-    let mut all = LISTS.lock();
-    all.retain(|(name, _)| name != image);
+static LISTS: SpinMutex<Vec<Known>> = SpinMutex::new(Vec::new());
+
+fn keep(all: &mut Vec<Known>, known: Known) {
+    all.retain(|old| old.image != known.image);
     if all.len() >= MOST_IMAGES {
         all.remove(0);
     }
-    all.push((String::from(image), lists));
+    all.push(known);
 }
 
-fn ahead_from_known(image: &str, program: u64, len: u64) -> Option<Ahead> {
-    let all = LISTS.lock();
-    let (_, lists) = all.iter().find(|(name, _)| name == image)?;
-    Some(
-        lists
-            .get(program)
-            .map(|list| Ahead::new(list, len))
-            .unwrap_or_default(),
-    )
+fn ahead(lists: &Lists, program: u64, len: u64) -> Ahead {
+    lists
+        .get(program)
+        .map(|list| Ahead::new(list, len))
+        .unwrap_or_default()
 }
 
-fn update_if_changed(image: &str, program: u64, seen: Reads) -> Option<String> {
+/// Returns the text for the disk when the disk has another one.
+fn update(image: &str, program: u64, seen: Reads) -> Option<String> {
     let mut all = LISTS.lock();
-    if let Some(pos) = all.iter().position(|(name, _)| name == image) {
-        if all[pos]
-            .1
-            .get(program)
-            .is_some_and(|list| !seen.differs(list))
-        {
-            return None;
-        }
-        let mut entry = all.remove(pos);
-        entry.1.put(program, seen);
-        let text = entry.1.text();
-        all.push(entry);
-        Some(text)
-    } else {
-        let mut lists = Lists::default();
-        lists.put(program, seen);
-        let text = lists.text();
-        if all.len() >= MOST_IMAGES {
-            all.remove(0);
-        }
-        all.push((String::from(image), lists));
-        Some(text)
+    let old = all.iter().position(|known| known.image == image);
+    let mut known = old.map_or_else(
+        || Known {
+            image: String::from(image),
+            lists: Lists::default(),
+            is_new: false,
+        },
+        |index| all.remove(index),
+    );
+    if known.lists.get(program).is_none_or(|list| seen.differs(list)) {
+        known.lists.put(program, seen);
+        known.is_new = true;
+    }
+    let text = known.is_new.then(|| known.lists.text());
+    keep(&mut all, known);
+    text
+}
+
+/// The disk has this text now.
+fn is_saved(image: &str, text: &str) {
+    let mut all = LISTS.lock();
+    if let Some(known) = all.iter_mut().find(|known| known.image == image) {
+        known.is_new &= known.lists.text() != text;
     }
 }
 
@@ -75,16 +83,41 @@ fn file_of(image: &str) -> String {
     path
 }
 
+/// `image` begins with the name of its volume, like `/vol0/cranos/images/first.img`.
+fn volume_of(image: &str) -> &str {
+    image.split('/').nth(1).unwrap_or_default()
+}
+
+/// The lists beside the image. `None`: nobody can read them now.
+async fn lists_on_disk(image: &str) -> Option<Lists> {
+    let (vol, file) = (volume_of(image), file_of(image));
+    let text = if active_service_vol(vol).is_some() {
+        read_file_later(String::from(vol), file, 0, MAX_VFS_BULK_PAYLOAD_BYTES)
+            .await
+            .ok()
+    } else if matches!(direct_read(vol), Direct::Now) {
+        let path = file.strip_prefix('/')?.replacen('/', ":/", 1);
+        read_later(|| crate::ext4::read_file_all(&path, MAX_VFS_BULK_PAYLOAD_BYTES))
+            .await
+            .ok()
+    } else {
+        return None;
+    };
+    let lists = text.and_then(|text| Lists::from_text(core::str::from_utf8(&text).ok()?));
+    Some(lists.unwrap_or_default())
+}
+
 struct State {
     ahead: Ahead,
-    piece: Option<Work<Result<Vec<u8>, &'static str>>>,
+    /// The pieces on their way and their places in the image.
+    pieces: VecDeque<(u64, Work<Result<Vec<u8>, &'static str>>)>,
     seen: Option<Reads>,
     save: Option<Work<()>>,
 }
 
 /// The reads of one start.
 pub struct StartReads {
-    vol: String,
+    source: ImageSource,
     image: String,
     program: u64,
     began: u64,
@@ -94,33 +127,33 @@ pub struct StartReads {
 }
 
 impl StartReads {
-    /// `image` is the path of the image in the storage service with `len` bytes. `program` tells the programs
-    /// of one image apart.
-    pub async fn begin(vol: &str, image: &str, len: u64, program: u64) -> Self {
-        let ahead = match ahead_from_known(image, program, len) {
+    /// `image` is the path of the image with its volume, and `len` is its length. `program` tells the programs of
+    /// one image apart. `None`: nobody can read the lists now.
+    pub async fn begin(source: ImageSource, image: &str, len: u64, program: u64) -> Option<Self> {
+        let known = |all: &[Known]| {
+            let known = all.iter().find(|known| known.image == image)?;
+            Some(ahead(&known.lists, program, len))
+        };
+        let in_memory = known(&LISTS.lock());
+        let ahead = match in_memory {
             Some(ahead) => ahead,
             None => {
-                let file = read_file_later(
-                    String::from(vol),
-                    file_of(image),
-                    0,
-                    MAX_VFS_BULK_PAYLOAD_BYTES,
-                )
-                .await;
-                let lists = file
-                    .ok()
-                    .and_then(|file| Lists::from_text(core::str::from_utf8(&file).ok()?))
-                    .unwrap_or_default();
-                let ahead = lists
-                    .get(program)
-                    .map(|list| Ahead::new(list, len))
-                    .unwrap_or_default();
-                keep(image, lists);
+                let lists = lists_on_disk(image).await?;
+                let ahead = ahead(&lists, program, len);
+                let image = String::from(image);
+                keep(
+                    &mut LISTS.lock(),
+                    Known {
+                        image,
+                        lists,
+                        is_new: false,
+                    },
+                );
                 ahead
             }
         };
         let start = Self {
-            vol: String::from(vol),
+            source,
             image: String::from(image),
             program,
             began: crate::cpu::now_nanos(),
@@ -128,31 +161,36 @@ impl StartReads {
             active: AtomicBool::new(true),
             state: SpinMutex::new(State {
                 ahead,
-                piece: None,
+                pieces: VecDeque::new(),
                 seen: Some(Reads::default()),
                 save: None,
             }),
         };
         start.advance(&mut start.state.lock());
-        start
+        Some(start)
     }
 
     fn advance(&self, state: &mut State) -> bool {
         let mut came = false;
         loop {
-            if let Some(piece) = &mut state.piece {
-                let Some(data) = piece.poll() else {
-                    return came;
+            let mut index = 0;
+            while let Some((at, piece)) = state.pieces.get_mut(index) {
+                let (at, Some(data)) = (*at, piece.poll()) else {
+                    index += 1;
+                    continue;
                 };
-                state.piece = None;
-                state.ahead.came(data.ok());
+                state.pieces.remove(index);
+                state.ahead.came(at, data.ok());
                 came = true;
             }
-            let Some((at, len)) = state.ahead.next() else {
+            let on_their_way = state.pieces.len();
+            while let Some((at, len)) = state.ahead.next() {
+                let read = self.source.clone().read(at, len);
+                state.pieces.push_back((at, Work::new(read).without_wait()));
+            }
+            if state.pieces.len() == on_their_way {
                 return came;
-            };
-            let read = read_file_later(self.vol.clone(), self.image.clone(), at, len);
-            state.piece = Some(Work::new(read).without_wait());
+            }
         }
     }
 
@@ -200,7 +238,7 @@ impl StartReads {
         }
         let (reads, bytes) = state.ahead.given();
         state.ahead = Ahead::default();
-        state.piece = None;
+        state.pieces.clear();
         let Some(seen) = state.seen.take() else {
             return false;
         };
@@ -212,14 +250,19 @@ impl StartReads {
             seen.parts().len(),
         );
         if !seen.is_empty()
-            && let Some(text) = update_if_changed(&self.image, self.program, seen)
+            && let Some(text) = update(&self.image, self.program, seen)
         {
-            let (vol, file) = (self.vol.clone(), file_of(&self.image));
+            let image = self.image.clone();
             state.save = Some(
                 Work::new(async move {
-                    // A list that only the memory has still helps until the power-off.
-                    if let Err(why) = write_in_place(&vol, &file, &text).await {
-                        crate::kprintln!("[start] the list of the parts is not on the disk: {why}");
+                    // A list that only the memory has still helps. The next start writes it again.
+                    match write_in_place(volume_of(&image), &file_of(&image), &text).await {
+                        Ok(()) => is_saved(&image, &text),
+                        Err(why) => {
+                            crate::kprintln!(
+                                "[start] the list of the parts is not on the disk: {why}"
+                            );
+                        }
                     }
                 })
                 .without_wait(),

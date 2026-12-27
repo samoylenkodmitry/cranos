@@ -1488,6 +1488,28 @@ impl OpenFile {
         self.inode.size
     }
 
+    /// The disk takes requests while the caller goes on.
+    pub fn has_queue(&self) -> bool {
+        volume(self.vol_idx).is_ok_and(|vol| vol.disk_idx < crate::nvme::disk_count())
+    }
+
+    /// The path in the form of the storage service, like `/vol0/cranos/first.img`. `path` opened this file.
+    pub fn path_with_volume(&self, path: &str) -> String {
+        let path = path.trim();
+        let path = match path.split_once(':') {
+            Some((vol, path)) if vol.starts_with("vol") => path,
+            _ => path,
+        };
+        let mut out = String::with_capacity(path.len() + 8);
+        out.push_str("/vol");
+        cranos_runtime::kernel_svm_smp_uefi_hotpath::push_u64_dec(&mut out, self.vol_idx as u64);
+        if !path.starts_with('/') {
+            out.push('/');
+        }
+        out.push_str(path);
+        out
+    }
+
     /// Names this content of the file: the volume, the number of the file, its size and the times of
     /// its last change, as they were at `open`. Each system that writes to the file changes a time.
     pub fn stamp(&self) -> Result<String, &'static str> {

@@ -17,7 +17,7 @@ fn disk(at: u64, len: usize) -> Vec<u8> {
 fn answer(ahead: &mut Ahead) -> bool {
     let next = ahead.next();
     if let Some((at, len)) = next {
-        ahead.came(Some(disk(at, len)));
+        ahead.came(at, Some(disk(at, len)));
     }
     next.is_some()
 }
@@ -66,12 +66,12 @@ fn a_list_has_limits() {
     }
     assert_eq!(list.parts().len(), 4096);
     let mut list = Reads::default();
-    for n in 0..1000 {
+    for n in 0..2000 {
         list.add(n * 2 * PIECE, PIECE as usize);
     }
-    assert_eq!(list.bytes(), 256 << 20);
+    assert_eq!(list.bytes(), 1 << 30);
     list.add(u64::MAX - 10, 4096);
-    assert_eq!(list.bytes(), 256 << 20);
+    assert_eq!(list.bytes(), 1 << 30);
 }
 
 #[test]
@@ -155,36 +155,48 @@ fn the_program_gets_its_data_from_the_memory() {
 
 #[test]
 fn a_read_waits_for_its_piece() {
-    let list = reads(&[(0, 4096), (2 * PIECE, 4096), (4 * PIECE, 4096)]);
-    let mut ahead = Ahead::new(&list, 8 * PIECE);
-    assert_eq!(ahead.next(), Some((0, 4096)));
+    let list = reads(&(0..8).map(|n| (2 * n * PIECE, 4096)).collect::<Vec<_>>());
+    let piece = |n: u64| 2 * n * PIECE;
+    let mut ahead = Ahead::new(&list, 20 * PIECE);
+    // Four pieces are on their way at one time.
+    for n in 0..4 {
+        assert_eq!(ahead.next(), Some((piece(n), 4096)));
+    }
     assert_eq!(ahead.next(), None);
-    assert_eq!(ahead.read(0, 4096), Answer::Soon);
+    assert_eq!(ahead.read(piece(1), 4096), Answer::Soon);
     // The program needs the last part first.
-    assert_eq!(ahead.read(4 * PIECE, 4096), Answer::Soon);
-    ahead.came(Some(disk(0, 4096)));
-    assert_eq!(ahead.next(), Some((4 * PIECE, 4096)));
-    ahead.came(Some(disk(4 * PIECE, 4096)));
-    assert_eq!(
-        ahead.read(4 * PIECE, 4096),
-        Answer::Data(disk(4 * PIECE, 4096))
-    );
+    assert_eq!(ahead.read(piece(7), 4096), Answer::Soon);
+    // The disk answers in another order.
+    ahead.came(piece(2), Some(disk(piece(2), 4096)));
+    assert_eq!(ahead.read(piece(2), 4096), Answer::Data(disk(piece(2), 4096)));
+    assert_eq!(ahead.next(), Some((piece(7), 4096)));
+    assert_eq!(ahead.next(), None);
+    ahead.came(piece(7), Some(disk(piece(7), 4096)));
+    assert_eq!(ahead.read(piece(7), 4096), Answer::Data(disk(piece(7), 4096)));
+    assert_eq!(ahead.next(), Some((piece(4), 4096)));
     // No part of the list has these bytes.
-    assert_eq!(ahead.read(6 * PIECE, 4096), Answer::None);
+    assert_eq!(ahead.read(PIECE, 4096), Answer::None);
     assert_eq!(ahead.read(0, 8192), Answer::None);
     assert_eq!(ahead.read(u64::MAX, 4096), Answer::None);
 }
 
 #[test]
 fn an_error_ends_the_list() {
-    let list = reads(&[(0, 4096), (2 * PIECE, 4096)]);
+    let list = reads(&(0..6).map(|n| (2 * n * PIECE, 4096)).collect::<Vec<_>>());
     for bad in [None, Some(vec![0; 100])] {
-        let mut ahead = Ahead::new(&list, 8 * PIECE);
-        ahead.next();
-        ahead.came(bad);
-        assert!(ahead.is_done());
+        let mut ahead = Ahead::new(&list, 20 * PIECE);
+        while ahead.next().is_some() {}
+        ahead.came(0, bad);
+        assert_eq!(ahead.next(), None);
         assert_eq!(ahead.read(0, 4096), Answer::None);
-        assert_eq!(ahead.read(2 * PIECE, 4096), Answer::None);
+        assert_eq!(ahead.read(10 * PIECE, 4096), Answer::None);
+        // The other pieces were on their way before the error.
+        assert!(!ahead.is_done());
+        for at in [2 * PIECE, 4 * PIECE, 6 * PIECE] {
+            ahead.came(at, Some(disk(at, 4096)));
+            assert_eq!(ahead.read(at, 4096), Answer::Data(disk(at, 4096)));
+        }
+        assert!(ahead.is_done());
     }
 }
 
@@ -193,7 +205,6 @@ fn a_smaller_image_gets_no_read_past_its_end() {
     let list = reads(&[(0, 4096), (2 * PIECE, 4096)]);
     let mut ahead = Ahead::new(&list, 2 * PIECE);
     assert_eq!(ahead.next(), Some((0, 4096)));
-    ahead.came(Some(disk(0, 4096)));
     assert_eq!(ahead.next(), None);
 }
 
@@ -231,6 +242,10 @@ fn the_memory_has_a_limit() {
         ahead.read(piece(4), 4096),
         Answer::Data(disk(piece(4), 4096))
     );
+
+    // Pieces on their way take their place in the memory too.
+    let mut waiting = Ahead::new(&list, 1000 * PIECE);
+    assert_eq!(core::iter::repeat_with(|| waiting.next()).take(9).flatten().count(), 4);
 
     // The program waits for a later piece. The oldest one in use leaves for it.
     assert_eq!(ahead.read(piece(90), 4096), Answer::Soon);

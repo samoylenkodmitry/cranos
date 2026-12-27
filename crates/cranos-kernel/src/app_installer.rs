@@ -754,7 +754,7 @@ fn probe_target(key: &TargetProbeKey) -> TargetProbeResult {
     let out_vol = preferred_native_home_vol();
     let disk = cranos_runtime::linux_app::image_disk(&key.image);
     match GuestDiskFile::open(&disk) {
-        Ok(GuestDiskFile::Storage { vol, .. }) if vol == out_vol => {
+        Ok(file) if file.service_volume() == Some(&*out_vol) => {
             let has_aur = ext4::read_container_root_file(&disk, PACKAGE_LIST)
                 .ok()
                 .flatten()
@@ -1324,7 +1324,7 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
     let in_use = plan.in_use();
     let disk = cranos_runtime::linux_app::image_disk(image);
     let packages = match GuestDiskFile::open(&disk) {
-        Ok(GuestDiskFile::Storage { vol, .. }) if vol == *out_vol => {
+        Ok(file) if file.service_volume() == Some(&**out_vol) => {
             if in_use {
                 ext4::read_container_root_file(&disk, PACKAGE_LIST)?
             } else {

@@ -5230,6 +5230,44 @@ impl NetStack {
                 },
                 Err(err) => self.send_api_json_ok_err(conn_idx, "400 Bad Request", &err),
             }
+        } else if method == "POST" && path_base == "/compose/leaf/register" {
+            let (ok, body) = crate::compose_rt::leaf_register_json(body_part);
+            let status = if ok {
+                "200 OK"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/compose/leaf/eval" {
+            let (ok, body) = crate::compose_rt::leaf_eval_json(body_part);
+            let status = if ok {
+                "200 OK"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/compose/leaf/promote" {
+            let (ok, body) = crate::compose_rt::leaf_promote_json(body_part);
+            let status = if ok {
+                "200 OK"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/compose/leaf/rollback" {
+            let (ok, body) = crate::compose_rt::leaf_rollback_json(body_part);
+            let status = if ok {
+                "200 OK"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/compose/leaf/status" {
+            let app = query_param_cow(path, "app").unwrap_or_default();
+            let func = query_param_cow(path, "func").unwrap_or_default();
+            let (ok, body) = crate::compose_rt::leaf_status_json(&app, &func);
+            let status = if ok { "200 OK" } else { "404 Not Found" };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/persist/load" {
             match crate::persist::load_ram_state() {
                 Ok(sum) => {

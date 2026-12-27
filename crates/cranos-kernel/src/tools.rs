@@ -2290,6 +2290,51 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let instance = extract_json_u64(json_payload, "instance");
             let surface = extract_json_u64(json_payload, "surface");
             let action_id = extract_json_u64(json_payload, "action_id");
+            if action.as_ref() == "compile_leaf" {
+                let backend = match parse_build_backend(json_payload) {
+                    Ok(b) => b,
+                    Err(e) => return outcome_arg_status_err(resolved, "compose_app", &action, &e),
+                };
+                let arg_count = input
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .unwrap_or(0);
+                let prepared = match crate::compose_rt::prepare_leaf_compile(
+                    name.as_deref().unwrap_or(""),
+                    control.as_deref().unwrap_or(""),
+                    code.as_deref().unwrap_or(""),
+                    arg_count,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return outcome_arg_status_err(resolved, "compose_app", &action, &e),
+                };
+                let mut jobs = guests();
+                let receipt = match jobs.build.start(|| {
+                    let id = crate::build_service::begin_build();
+                    (id, async move {
+                        match crate::compose_rt::compile_and_promote_leaf(id, backend, prepared)
+                            .await
+                        {
+                            Ok(report) => (String::from("[compose_app:compile_leaf ok]"), report),
+                            Err(err) => (String::from("[compose_app:compile_leaf rejected]"), err),
+                        }
+                    })
+                }) {
+                    Ok(r) => r,
+                    Err(e) => return outcome_arg_status_err(resolved, "compose_app", &action, e),
+                };
+                let mut out = ToolOutcome::plain(
+                    String::from("compose_app"),
+                    String::from("[compose_app:compile_leaf compiling]"),
+                    String::new(),
+                );
+                out.wait_for_build = Some(BuildReceipt {
+                    tool: "compose_app",
+                    inner: receipt,
+                    invocation: None,
+                });
+                return out;
+            }
             let (result, open_win) = crate::compose_rt::handle_tool(crate::compose_rt::ToolCall {
                 action: &action,
                 name: name.as_deref(),

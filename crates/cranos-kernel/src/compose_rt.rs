@@ -27,8 +27,12 @@ use cranpose::{
 
 use crate::app_window::{AppWindow, first_place};
 use crate::applications::Entry;
+use crate::build_service;
 use crate::cpu;
 use crate::cranscript;
+use crate::elf_loader;
+use crate::sandbox::SandboxError;
+use cranos_runtime::builder::BuildBackend;
 use cranos_runtime::compose_shell_files_hotpath::{
     ComposeEasingKind, ComposeResizeDir, parse_compose_easing, parse_compose_resize_dir,
     parse_compose_sensor_key, push_compose_action_line, write_compose_cell_key_into,
@@ -47,9 +51,11 @@ use cranos_runtime::cranscript::{
 use cranos_runtime::generated_app::{
     ActionDispatchResult, ActionInvokeEnv, AppActionTarget, AppEvaluator, AppHost, AppId,
     AppRegistry, AppRights, AppStateSnapshot, CandidateSpec, EvaluatedFrame, FakeClock,
-    InstanceControlInvoke, LiveTelemetry, PlacedSemanticNode, PreviewDiagnostic,
-    PreviewInteraction, PreviewServices, RecordedTelemetry, RevisionId, SemanticRect, SemanticRole,
-    StateValue,
+    InstanceControlInvoke, LeafBackendKind, LeafExecError, LeafParityMismatch, LeafParityReceipt,
+    LeafSandboxRunner, LiveTelemetry, MAX_LEAF_ARGS, MAX_LEAF_ELF_BYTES, PlacedSemanticNode,
+    PreviewDiagnostic, PreviewInteraction, PreviewServices, RecordedTelemetry, RevisionId,
+    SemanticRect, SemanticRole, StateValue, parse_leaf_args_json_into, push_sha256_hex_into,
+    validate_pure_cranscript_leaf, wrap_pure_rust_leaf_source,
 };
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     ComposeSlotIndex, compose_eval_easing, compose_hsv_to_rgba, compose_ink_is_dark,
@@ -77,12 +83,14 @@ use cranos_runtime::tasks::{ActionCaller, Sensor};
 use cranos_runtime::ui_frame_hotpath::{
     write_prefixed_u64_into, write_scoped_auto_key_into, write_scoped_key_into,
 };
+use cranos_runtime::wgsl_pipeline::json_escape_into;
 use cranos_shell::controls::{Action as Click, ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::{self, palette, radius, size, space, text};
 use cranpose::rememberWindowStateAt;
 
 const APP_DIR_PREFIX: &str = "/ram/apps/";
 const APP_EXT: &str = ".cp.cs";
+const BUILD_LEAF_SH: &[u8] = include_bytes!("../../../scripts/build_rust_app.sh");
 
 const NS_MODIFIER: u32 = 0xFFFF_0001;
 const NS_COLOR: u32 = 0xFFFF_0002;
@@ -5154,6 +5162,52 @@ impl AppEvaluator for KernelComposeEvaluator<'_> {
         Ok(val_to_state(&ret).unwrap_or(StateValue::Null))
     }
 
+    fn invoke_leaf_function(
+        &mut self,
+        code: &str,
+        function_name: &str,
+        args: &[i64],
+    ) -> Result<i64, PreviewDiagnostic> {
+        let prog = self.resolve_program(code).map_err(format_preview_err)?;
+        self.arena.borrow_mut().reset_for_frame(Size::ZERO);
+        let mut empty_state = AppStateSnapshot::new(0);
+        let mut services = PreviewServices::new(
+            AppRights::default(),
+            FakeClock::new(0),
+            RecordedTelemetry::default(),
+        );
+        let arena = Rc::clone(&self.arena);
+        let event_budget = Rc::new(ResourceBudget::new(self.event_limits));
+        let mut compose_host = ComposeHost {
+            backend: HostBackend::Headless(Box::new(HeadlessSession::new(
+                &mut empty_state,
+                &mut services,
+            ))),
+            arena,
+            budget: Rc::clone(&event_budget),
+            phase: EvalPhase::Event,
+        };
+        let mut call_args = Vec::with_capacity(args.len());
+        for &a in args {
+            call_args.push(Val::Int(a));
+        }
+        let ret = exec_function_hosted(
+            &prog,
+            function_name,
+            call_args,
+            event_budget,
+            &mut compose_host,
+        )
+        .map_err(|e| map_interaction_err(function_name, e))?;
+        services.teardown();
+        ret.as_i64().map_err(|_| {
+            PreviewDiagnostic::interaction(
+                Some(String::from(function_name)),
+                "pure leaf function must return an integer value",
+            )
+        })
+    }
+
     fn query_output(
         &mut self,
         _code: &str,
@@ -5190,6 +5244,465 @@ fn map_interaction_err(control: &str, err: String) -> PreviewDiagnostic {
     } else {
         PreviewDiagnostic::interaction(Some(String::from(control)), err)
     }
+}
+
+struct KernelRing3LeafRunner;
+
+impl LeafSandboxRunner for KernelRing3LeafRunner {
+    fn validate_elf(&self, elf: &[u8]) -> Result<(), LeafExecError> {
+        elf_loader::parse_and_validate(elf)
+            .map(|_| ())
+            .map_err(LeafExecError::ElfRejected)
+    }
+
+    fn run_leaf(&mut self, elf: &[u8], args: [u64; MAX_LEAF_ARGS]) -> Result<u64, LeafExecError> {
+        match elf_loader::exec_elf64(elf, args[0], args[1], args[2], args[3], 250) {
+            Ok(run) => Ok(run.rax),
+            Err(SandboxError::Fault(fault)) => {
+                if fault.fault.vector == 0x40 {
+                    Err(LeafExecError::Timeout)
+                } else {
+                    Err(LeafExecError::Fault {
+                        vector: fault.fault.vector as u8,
+                        message: String::from(fault.fault.vector_name()),
+                    })
+                }
+            }
+            Err(SandboxError::Assemble(msg)) => Err(LeafExecError::ElfRejected(msg)),
+            Err(SandboxError::NotReady(msg)) => Err(LeafExecError::InvalidAbi(String::from(msg))),
+        }
+    }
+}
+
+/// Validated compilation payload prepared before launching the disposable or native Rust builder.
+pub struct PreparedLeafBuild {
+    app_name: String,
+    function_name: String,
+    wrapped_rust_source: String,
+}
+
+/// Validates pure-leaf eligibility, non-empty recorded samples, and safe Rust wrapper generation
+/// before allocating a builder slot.
+pub fn prepare_leaf_compile(
+    app_name: &str,
+    function_name: &str,
+    rust_fn_source: &str,
+    arg_count: u8,
+) -> Result<PreparedLeafBuild, String> {
+    let clean_app = sanitize_name(app_name)?;
+    let clean_fn = function_name.trim();
+    {
+        let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        let app = mgr.registry.app(&clean_app).ok_or_else(|| {
+            let mut msg = String::with_capacity(32 + clean_app.len());
+            write_compose_app_not_found_into(&mut msg, &clean_app);
+            msg
+        })?;
+        validate_pure_cranscript_leaf(&app.current.code, clean_fn).map_err(|m| {
+            let mut s = String::new();
+            let _ = core::fmt::write(&mut s, format_args!("{m}"));
+            s
+        })?;
+        if mgr.registry.leaf_samples(&clean_app, clean_fn).is_empty() {
+            return Err(String::from(
+                "cannot switch backend without at least one recorded baseline sample",
+            ));
+        }
+    }
+    let wrapped = wrap_pure_rust_leaf_source(rust_fn_source, arg_count).map_err(|m| {
+        let mut s = String::new();
+        let _ = core::fmt::write(&mut s, format_args!("{m}"));
+        s
+    })?;
+    Ok(PreparedLeafBuild {
+        app_name: clean_app,
+        function_name: String::from(clean_fn),
+        wrapped_rust_source: wrapped,
+    })
+}
+
+fn push_u64_dec(out: &mut String, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_leaf_receipt_json_into(receipt: &LeafParityReceipt, out: &mut String) {
+    out.push_str("{\"ok\":true,\"switched\":true,\"app\":\"");
+    json_escape_into(&receipt.app_name, out);
+    out.push_str("\",\"func\":\"");
+    json_escape_into(&receipt.function_name, out);
+    out.push_str("\",\"active_backend\":\"");
+    out.push_str(receipt.active_backend.as_str());
+    out.push_str("\",\"build_backend\":\"");
+    out.push_str(receipt.build_backend.as_str());
+    out.push_str("\",\"samples_verified\":");
+    push_u64_dec(out, receipt.samples_verified as u64);
+    out.push_str(",\"elf_bytes\":");
+    push_u64_dec(out, receipt.elf_bytes as u64);
+    out.push_str(",\"parity_passed\":");
+    out.push_str(if receipt.parity_passed {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"sha256\":\"");
+    push_sha256_hex_into(&receipt.artifact_sha256, out);
+    out.push_str("\"}\n");
+}
+
+fn push_leaf_mismatch_json_into(
+    active_backend: LeafBackendKind,
+    mismatch: &LeafParityMismatch,
+    out: &mut String,
+) {
+    let mut reason = String::new();
+    let _ = core::fmt::write(&mut reason, format_args!("{mismatch}"));
+    out.push_str("{\"ok\":false,\"switched\":false,\"active_backend\":\"");
+    out.push_str(active_backend.as_str());
+    out.push_str("\",\"code\":\"");
+    out.push_str(mismatch.code());
+    out.push_str("\",\"reason\":\"");
+    json_escape_into(&reason, out);
+    out.push('"');
+    match mismatch {
+        LeafParityMismatch::OutputMismatch {
+            sample_index,
+            expected,
+            actual,
+            ..
+        } => {
+            out.push_str(",\"sample_index\":");
+            push_u64_dec(out, *sample_index as u64);
+            out.push_str(",\"expected\":");
+            push_i64_dec(out, *expected);
+            out.push_str(",\"actual\":");
+            push_i64_dec(out, *actual);
+        }
+        LeafParityMismatch::SandboxFault {
+            sample_index,
+            error,
+            ..
+        } => {
+            out.push_str(",\"sample_index\":");
+            push_u64_dec(out, *sample_index as u64);
+            if let LeafExecError::Fault { vector, .. } = error {
+                out.push_str(",\"fault_vector\":");
+                push_u64_dec(out, u64::from(*vector));
+            }
+        }
+        _ => {}
+    }
+    out.push_str("}\n");
+}
+
+fn leaf_err_json(msg: &str) -> String {
+    let mut out = String::with_capacity(32 + msg.len());
+    out.push_str("{\"ok\":false,\"error\":\"");
+    json_escape_into(msg, &mut out);
+    out.push_str("\"}\n");
+    out
+}
+
+/// Compiles a prepared pure Rust leaf via the disposable Linux or native builder, verifies
+/// 100% sample parity in hardware Ring-3 `W^X` isolation, and switches backends only on parity.
+pub async fn compile_and_promote_leaf(
+    build_id: u64,
+    backend: BuildBackend,
+    prepared: PreparedLeafBuild,
+) -> Result<String, String> {
+    let linux_files = [
+        (".cmd.sh", BUILD_LEAF_SH),
+        ("app.rs", prepared.wrapped_rust_source.as_bytes()),
+    ];
+    let native_files = [("app.rs", prepared.wrapped_rust_source.as_bytes())];
+    let files: &[(&str, &[u8])] = match backend {
+        BuildBackend::LinuxGuest => &linux_files,
+        BuildBackend::NativeProcess => &native_files,
+    };
+    let exec =
+        build_service::run_workspace(build_service::WorkspaceRequest::sandbox_app(backend, files))
+            .await?;
+    let elf = exec
+        .out_files
+        .into_iter()
+        .find(|(name, _)| name == "app.elf")
+        .map(|(_, bytes)| bytes)
+        .ok_or_else(|| String::from("builder produced no app.elf"))?;
+    if elf.len() > MAX_LEAF_ELF_BYTES {
+        return Err(String::from("leaf ELF exceeds 128 KiB Ring-3 ceiling"));
+    }
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut runner = KernelRing3LeafRunner;
+    match mgr.registry.verify_and_promote_leaf(
+        &prepared.app_name,
+        &prepared.function_name,
+        backend,
+        elf,
+        &mut runner,
+    ) {
+        Ok(receipt) => {
+            crate::kprintln!(
+                "[leaf] build={} promoted {}.{} backend={} samples={} bytes={}",
+                build_id,
+                receipt.app_name,
+                receipt.function_name,
+                receipt.build_backend.as_str(),
+                receipt.samples_verified,
+                receipt.elf_bytes
+            );
+            let mut out = String::with_capacity(256);
+            push_leaf_receipt_json_into(&receipt, &mut out);
+            Ok(out)
+        }
+        Err(mismatch) => {
+            let active = mgr
+                .registry
+                .leaf_backend_status(&prepared.app_name, &prepared.function_name)
+                .map_or(LeafBackendKind::CranScript, |s| s.active_backend);
+            let mut out = String::with_capacity(256);
+            push_leaf_mismatch_json_into(active, &mismatch, &mut out);
+            Err(out)
+        }
+    }
+}
+
+/// Registers and commits a CranScript app for pure-leaf baseline evaluation and parity switching.
+pub fn leaf_register_json(body: &str) -> (bool, String) {
+    let Some(name) = crate::tools::extract_json_str(body, "app")
+        .or_else(|| crate::tools::extract_json_str(body, "name"))
+    else {
+        return (false, leaf_err_json("missing 'app'"));
+    };
+    let Some(code) = crate::tools::extract_json_str(body, "code") else {
+        return (false, leaf_err_json("missing 'code'"));
+    };
+    let title = crate::tools::extract_json_str(body, "title");
+    let clean = match sanitize_name(&name) {
+        Ok(c) => c,
+        Err(e) => return (false, leaf_err_json(&e)),
+    };
+    let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mgr = &mut *mgr_guard;
+    let mut services = PreviewServices::new(
+        AppRights::standard_ui(),
+        FakeClock::new(now_ms()),
+        RecordedTelemetry::default(),
+    );
+    let verified = {
+        let mut evaluator = KernelComposeEvaluator::for_preview(&mut mgr.program_cache);
+        match mgr.registry.stage_candidate(
+            CandidateSpec {
+                name: &clean,
+                title: title.as_deref().unwrap_or(&clean),
+                code: &code,
+                schema_version: 1,
+                rights: AppRights::standard_ui(),
+                interaction: PreviewInteraction::Passive,
+            },
+            &mut evaluator,
+            &mut services,
+        ) {
+            Ok(v) => v,
+            Err(diag) => return (false, leaf_err_json(&preview_diagnostic_string(&diag))),
+        }
+    };
+    match mgr.registry.commit_candidate(verified, persist_to_ram) {
+        Ok(receipt) => {
+            let mut out = String::with_capacity(96 + clean.len());
+            out.push_str("{\"ok\":true,\"app\":\"");
+            json_escape_into(&clean, &mut out);
+            out.push_str("\",\"revision\":");
+            push_u64_dec(&mut out, receipt.revision_id.0);
+            out.push_str("}\n");
+            (true, out)
+        }
+        Err(diag) => (false, leaf_err_json(&preview_diagnostic_string(&diag))),
+    }
+}
+
+/// Evaluates a pure leaf function through the active backend (recording samples on CranScript,
+/// or executing the promoted Ring-3 ELF after parity switch).
+pub fn leaf_eval_json(body: &str) -> (bool, String) {
+    let Some(app_raw) = crate::tools::extract_json_str(body, "app")
+        .or_else(|| crate::tools::extract_json_str(body, "name"))
+    else {
+        return (false, leaf_err_json("missing 'app'"));
+    };
+    let Some(func) = crate::tools::extract_json_str(body, "func") else {
+        return (false, leaf_err_json("missing 'func'"));
+    };
+    let clean = match sanitize_name(&app_raw) {
+        Ok(c) => c,
+        Err(e) => return (false, leaf_err_json(&e)),
+    };
+    let mut args = [0i64; MAX_LEAF_ARGS];
+    let argc = match parse_leaf_args_json_into(body, &mut args) {
+        Ok(n) => n,
+        Err(diag) => return (false, leaf_err_json(&preview_diagnostic_string(&diag))),
+    };
+    let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mgr = &mut *mgr_guard;
+    let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
+    let mut runner = KernelRing3LeafRunner;
+    match mgr
+        .registry
+        .invoke_leaf(&clean, &func, &args[..argc], &mut evaluator, &mut runner)
+    {
+        Ok((value, backend)) => {
+            let status = mgr.registry.leaf_backend_status(&clean, &func);
+            let samples = status.as_ref().map_or(0, |s| s.recorded_samples);
+            let mut out = String::with_capacity(192);
+            out.push_str("{\"ok\":true,\"value\":");
+            push_i64_dec(&mut out, value);
+            out.push_str(",\"backend\":\"");
+            out.push_str(backend.as_str());
+            out.push_str("\",\"samples\":");
+            push_u64_dec(&mut out, samples as u64);
+            if let Some(sha) = status.and_then(|s| s.artifact_sha256) {
+                out.push_str(",\"sha256\":\"");
+                push_sha256_hex_into(&sha, &mut out);
+                out.push('"');
+            }
+            out.push_str("}\n");
+            (true, out)
+        }
+        Err(diag) => (false, leaf_err_json(&preview_diagnostic_string(&diag))),
+    }
+}
+
+/// Verifies a compiled Ring-3 ELF64 leaf across every recorded CranScript baseline sample and
+/// atomically promotes it only on 100% bit-for-bit parity.
+pub fn leaf_promote_json(body: &str) -> (bool, String) {
+    let Some(app_raw) = crate::tools::extract_json_str(body, "app")
+        .or_else(|| crate::tools::extract_json_str(body, "name"))
+    else {
+        return (false, leaf_err_json("missing 'app'"));
+    };
+    let Some(func) = crate::tools::extract_json_str(body, "func") else {
+        return (false, leaf_err_json("missing 'func'"));
+    };
+    let Some(elf_hex) = crate::tools::extract_json_str(body, "elf_hex") else {
+        return (false, leaf_err_json("missing 'elf_hex'"));
+    };
+    let clean = match sanitize_name(&app_raw) {
+        Ok(c) => c,
+        Err(e) => return (false, leaf_err_json(&e)),
+    };
+    let backend_raw = crate::tools::extract_json_str(body, "backend");
+    let build_backend =
+        match BuildBackend::resolve(backend_raw.as_deref(), build_service::default_backend()) {
+            Ok(b) => b,
+            Err(e) => return (false, leaf_err_json(&e)),
+        };
+    let elf = match elf_loader::decode_hex(&elf_hex) {
+        Ok(bytes) => bytes,
+        Err(e) => return (false, leaf_err_json(&e)),
+    };
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut runner = KernelRing3LeafRunner;
+    match mgr
+        .registry
+        .verify_and_promote_leaf(&clean, &func, build_backend, elf, &mut runner)
+    {
+        Ok(receipt) => {
+            let mut out = String::with_capacity(256);
+            push_leaf_receipt_json_into(&receipt, &mut out);
+            (true, out)
+        }
+        Err(mismatch) => {
+            let active = mgr
+                .registry
+                .leaf_backend_status(&clean, &func)
+                .map_or(LeafBackendKind::CranScript, |s| s.active_backend);
+            let mut out = String::with_capacity(256);
+            push_leaf_mismatch_json_into(active, &mismatch, &mut out);
+            (false, out)
+        }
+    }
+}
+
+/// Rolls a pure leaf computation back to the original CranScript backend.
+pub fn leaf_rollback_json(body: &str) -> (bool, String) {
+    let Some(app_raw) = crate::tools::extract_json_str(body, "app")
+        .or_else(|| crate::tools::extract_json_str(body, "name"))
+    else {
+        return (false, leaf_err_json("missing 'app'"));
+    };
+    let Some(func) = crate::tools::extract_json_str(body, "func") else {
+        return (false, leaf_err_json("missing 'func'"));
+    };
+    let clean = match sanitize_name(&app_raw) {
+        Ok(c) => c,
+        Err(e) => return (false, leaf_err_json(&e)),
+    };
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    match mgr.registry.rollback_leaf_backend(&clean, &func) {
+        Ok(active) => {
+            let mut out = String::with_capacity(96);
+            out.push_str("{\"ok\":true,\"active_backend\":\"");
+            out.push_str(active.as_str());
+            out.push_str("\"}\n");
+            (true, out)
+        }
+        Err(diag) => (false, leaf_err_json(&preview_diagnostic_string(&diag))),
+    }
+}
+
+/// Returns the active backend and parity receipt metadata for `(app, func)`.
+pub fn leaf_status_json(app_raw: &str, func: &str) -> (bool, String) {
+    let clean = match sanitize_name(app_raw) {
+        Ok(c) => c,
+        Err(e) => return (false, leaf_err_json(&e)),
+    };
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = mgr.registry.leaf_backend_status(&clean, func.trim()) else {
+        let mut msg = String::with_capacity(32 + clean.len());
+        write_compose_app_not_found_into(&mut msg, &clean);
+        return (false, leaf_err_json(&msg));
+    };
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"ok\":true,\"active_backend\":\"");
+    out.push_str(st.active_backend.as_str());
+    out.push_str("\",\"recorded_samples\":");
+    push_u64_dec(&mut out, st.recorded_samples as u64);
+    out.push_str(",\"samples_verified\":");
+    push_u64_dec(&mut out, st.samples_verified as u64);
+    out.push_str(",\"elf_bytes\":");
+    push_u64_dec(&mut out, st.elf_bytes as u64);
+    out.push_str(",\"rollback_available\":");
+    out.push_str(if st.rollback_available {
+        "true"
+    } else {
+        "false"
+    });
+    if let Some(b) = st.promoted_backend {
+        out.push_str(",\"build_backend\":\"");
+        out.push_str(b.as_str());
+        out.push('"');
+    }
+    if let Some(sha) = st.artifact_sha256 {
+        out.push_str(",\"sha256\":\"");
+        push_sha256_hex_into(&sha, &mut out);
+        out.push('"');
+    }
+    if let Some(ref mismatch) = st.last_mismatch {
+        out.push_str(",\"last_mismatch\":\"");
+        json_escape_into(mismatch, &mut out);
+        out.push('"');
+    }
+    out.push_str("}\n");
+    (true, out)
 }
 
 /// Renders the Cranpose Apps desktop window containing a switcher strip and live script tree.

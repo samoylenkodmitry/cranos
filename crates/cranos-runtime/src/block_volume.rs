@@ -254,10 +254,10 @@ impl ExtentMap {
                 }
             }
         } else {
-            let mut phys_spans: Vec<(u64, u64)> = extents
-                .iter()
-                .map(|e| (e.phys_start, e.phys_start + e.len))
-                .collect();
+            let mut phys_spans = Vec::with_capacity(extents.len());
+            for e in &extents {
+                phys_spans.push((e.phys_start, e.phys_start + e.len));
+            }
             phys_spans.sort_unstable_by_key(|&(start, _)| start);
             for pair in phys_spans.windows(2) {
                 if pair[0].1 > pair[1].0 {

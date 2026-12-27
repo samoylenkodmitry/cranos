@@ -1236,14 +1236,15 @@ impl FrameLeasePool {
                 "invalid camera frame lease pool configuration",
             ));
         }
-        let slots = (0..slot_count)
-            .map(|_| LeaseSlot {
+        let mut slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            slots.push(LeaseSlot {
                 generation: 0,
                 active: false,
                 meta: None,
                 bytes: Vec::new(),
-            })
-            .collect();
+            });
+        }
         Ok(Self {
             slots,
             max_frame_bytes,

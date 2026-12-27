@@ -111,7 +111,7 @@ fn push_sensor_grant_err_into(sensor: Sensor, out: &mut String) {
 }
 
 fn sensor_grant_err(sensor: Sensor) -> PreviewDiagnostic {
-    let mut msg = String::new();
+    let mut msg = String::with_capacity(64);
     push_sensor_grant_err_into(sensor, &mut msg);
     PreviewDiagnostic::rights(msg)
 }
@@ -929,7 +929,7 @@ impl PreviewServices {
     }
 
     pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.timers.len());
         self.active_timer_ids_into(&mut out);
         out
     }
@@ -1282,7 +1282,7 @@ impl RunningAppInstance {
     }
 
     pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.timers.len());
         self.active_timer_ids_into(&mut out);
         out
     }
@@ -1554,7 +1554,7 @@ impl AppRegistry {
     }
 
     pub fn instances_with_title(&self, title: &str) -> Vec<InstanceId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.instances.len().min(8));
         self.instances_with_title_into(title, &mut out);
         out
     }

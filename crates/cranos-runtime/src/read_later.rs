@@ -10,7 +10,6 @@
 //! share a block, and blocks next to each other make one request.
 //!
 //! A reader asks the same questions in each run. It changes nothing outside of its result.
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -55,14 +54,95 @@ pub enum Question {
     Service(Request),
 }
 
+#[derive(Debug)]
+struct DiskSlot {
+    key: (usize, u64),
+    value: Result<Vec<u8>, Error>,
+}
+
+#[derive(Debug, Default)]
+struct FlatDiskCache {
+    len: usize,
+    slots: Vec<Option<DiskSlot>>,
+}
+
+impl FlatDiskCache {
+    #[inline]
+    fn hash_key(key: (usize, u64)) -> usize {
+        let mut h = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ key.1;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        (h ^ (h >> 31)) as usize
+    }
+
+    #[inline]
+    fn get(&self, key: (usize, u64)) -> Option<&Result<Vec<u8>, Error>> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some(slot) if slot.key == key => return Some(&slot.value),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    fn grow(&mut self, min_cap: usize) {
+        let new_cap = min_cap.max(32).next_power_of_two();
+        let mut new_slots: Vec<Option<DiskSlot>> = Vec::with_capacity(new_cap);
+        new_slots.resize_with(new_cap, || None);
+        let mask = new_cap - 1;
+        for slot in self.slots.drain(..).flatten() {
+            let mut idx = Self::hash_key(slot.key) & mask;
+            while new_slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Some(slot);
+        }
+        self.slots = new_slots;
+    }
+
+    fn insert(&mut self, key: (usize, u64), value: Result<Vec<u8>, Error>) {
+        let cap = self.slots.len();
+        if cap == 0 || (self.len + 1) * 2 > cap {
+            self.grow(cap.saturating_mul(2).max(32));
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            match &mut self.slots[idx] {
+                Some(slot) if slot.key == key => {
+                    slot.value = value;
+                    return;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.slots[idx] = Some(DiskSlot { key, value });
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Answers {
-    // The blocks by their disk and number.
-    disk: BTreeMap<(usize, u64), Result<Vec<u8>, Error>>,
-    missing: BTreeSet<(usize, u64)>,
-    // A request for these blocks and others failed. Each one gets its own request.
-    alone: BTreeSet<(usize, u64)>,
-    service: BTreeMap<Request, Result<VfsMessage, i16>>,
+    // The blocks by their disk and number in a dense O(1) open-addressed table.
+    disk: FlatDiskCache,
+    // Sorted unique `(disk, block_num)` pending reads; sequential reads append in O(1).
+    missing: Vec<(usize, u64)>,
+    // Sorted unique blocks whose coalesced read failed and must be fetched individually.
+    alone: Vec<(usize, u64)>,
+    // Sorted cached storage-service answers.
+    service: Vec<(Request, Result<VfsMessage, i16>)>,
     open: Vec<Request>,
     bytes: usize,
 }
@@ -78,7 +158,7 @@ impl Answers {
                 .ok_or("no such place on a disk")?;
             let (number, skip) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
             let len = (BLOCK - skip).min(out.len() - done);
-            match self.disk.get(&(disk, number)) {
+            match self.disk.get((disk, number)) {
                 Some(Ok(data)) => {
                     let data = data
                         .get(skip..skip + len)
@@ -99,16 +179,29 @@ impl Answers {
     }
 
     fn note(&mut self, disk: usize, number: u64) -> bool {
-        if self.bytes + (self.missing.len() + 1) * (BLOCK + EACH) > MAX_BYTES {
-            return self.missing.contains(&(disk, number));
+        let key = (disk, number);
+        if self.missing.last() == Some(&key) {
+            return true;
         }
-        self.missing.insert((disk, number));
+        let append_tail = self.missing.last().is_none_or(|&last| last < key);
+        if self.bytes + (self.missing.len() + 1) * (BLOCK + EACH) > MAX_BYTES {
+            return !append_tail && self.missing.binary_search(&key).is_ok();
+        }
+        if append_tail {
+            self.missing.push(key);
+        } else if let Err(pos) = self.missing.binary_search(&key) {
+            self.missing.insert(pos, key);
+        }
         true
     }
 
     /// Borrows a cached storage-service answer if present without cloning its payload.
     pub fn peek_service(&self, request: &Request) -> Option<Result<&VfsMessage, i16>> {
-        self.service.get(request).map(|reply| match reply {
+        let pos = self
+            .service
+            .binary_search_by(|(k, _)| k.cmp(request))
+            .ok()?;
+        Some(match &self.service[pos].1 {
             Ok(msg) => Ok(msg),
             Err(status) => Err(*status),
         })
@@ -116,23 +209,22 @@ impl Answers {
 
     /// Borrows a cached storage-service answer or queues `request` once without cloning on hits.
     pub fn ask_ref(&mut self, request: &Request) -> Result<&VfsMessage, i16> {
-        if !self.service.contains_key(request) {
+        let Ok(pos) = self.service.binary_search_by(|(k, _)| k.cmp(request)) else {
             if self.bytes <= MAX_BYTES && !self.open.contains(request) {
                 self.open.push(request.clone());
             }
             return Err(STATUS_EIO);
-        }
-        match self.service.get(request) {
-            Some(Ok(reply)) => Ok(reply),
-            Some(Err(status)) => Err(*status),
-            None => Err(STATUS_EIO),
+        };
+        match &self.service[pos].1 {
+            Ok(reply) => Ok(reply),
+            Err(status) => Err(*status),
         }
     }
 
     /// Asks the storage service for the reader. The error is a status.
     pub fn ask(&mut self, request: Request) -> Result<VfsMessage, i16> {
-        if let Some(reply) = self.service.get(&request) {
-            return reply.clone();
+        if let Ok(pos) = self.service.binary_search_by(|(k, _)| k.cmp(&request)) {
+            return self.service[pos].1.clone();
         }
         if self.bytes <= MAX_BYTES && !self.open.contains(&request) {
             self.open.push(request);
@@ -150,7 +242,7 @@ impl Answers {
         let has_alone = !self.alone.is_empty();
         for &block in &self.missing {
             let (disk, at) = (block.0, block.1 * BLOCK as u64);
-            let alone = has_alone && self.alone.contains(&block);
+            let alone = has_alone && self.alone.binary_search(&block).is_ok();
             match out.last_mut() {
                 Some(Question::Disk(last))
                     if joins
@@ -204,8 +296,12 @@ impl Answers {
             }
             // One bad place must not hide the good ones next to it.
             Err(_) if range.len > BLOCK => {
-                self.alone
-                    .extend((0..count).map(|index| (range.disk, first + index as u64)));
+                self.alone.reserve(count);
+                for index in 0..count {
+                    self.alone.push((range.disk, first + index as u64));
+                }
+                self.alone.sort_unstable();
+                self.alone.dedup();
             }
             Err(why) => {
                 for index in 0..count {
@@ -222,7 +318,10 @@ impl Answers {
 
     pub fn put_service(&mut self, request: Request, reply: Result<VfsMessage, i16>) {
         self.bytes += EACH + reply.as_ref().map_or(0, |reply| reply.payload.len());
-        self.service.insert(request, reply);
+        match self.service.binary_search_by(|(k, _)| k.cmp(&request)) {
+            Ok(pos) => self.service[pos].1 = reply,
+            Err(pos) => self.service.insert(pos, (request, reply)),
+        }
     }
 }
 

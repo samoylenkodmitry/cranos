@@ -8,8 +8,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -77,6 +75,64 @@ pub enum DndError {
     TooManyContainerPolicies,
     /// Persisted `CRNDRG01` store failed header, CRC32 checksum, or field checks.
     CorruptLedger(&'static str),
+}
+
+impl DndError {
+    fn to_reason_string(&self) -> String {
+        let mut out = String::with_capacity(64);
+        match self {
+            Self::DndDisabled => out.push_str("cross-container drag-and-drop is disabled"),
+            Self::BlockedLockScreen => {
+                out.push_str("drag-and-drop blocked while lock screen active")
+            }
+            Self::QuotaExceeded(reason) => {
+                out.push_str("drop quota exceeded: ");
+                out.push_str(reason);
+            }
+            Self::UnsafeFilename(reason) => {
+                out.push_str("unsafe drop filename: ");
+                out.push_str(reason);
+            }
+            Self::InvalidMimeType(reason) => {
+                out.push_str("invalid MIME type: ");
+                out.push_str(reason);
+            }
+            Self::MimeMagicMismatch(reason) => {
+                out.push_str("MIME/magic mismatch: ");
+                out.push_str(reason);
+            }
+            Self::DisguisedExecutablePayload(kind) => {
+                out.push_str("disguised executable (");
+                out.push_str(kind);
+                out.push_str(") rejected for non-executable MIME");
+            }
+            Self::DirectionNotPermitted => {
+                out.push_str("DND direction not permitted by container policy")
+            }
+            Self::StaleGeneration => out.push_str("stale or inactive drag generation"),
+            Self::NotHoveredTarget => out.push_str("caller is not the active hovered drop target"),
+            Self::SelfDropRejected => {
+                out.push_str("drag source and drop target cannot be identical")
+            }
+            Self::UnknownGrant => out.push_str("unknown drop grant"),
+            Self::TargetMismatch => out.push_str("drop grant belongs to another target"),
+            Self::OwnerConfirmationRequired => {
+                out.push_str("drop requires explicit owner confirmation")
+            }
+            Self::GrantRevoked => out.push_str("drop grant was revoked"),
+            Self::GrantAlreadyConsumed => out.push_str("single-use drop grant already consumed"),
+            Self::InvalidPolicyConfig(reason) => {
+                out.push_str("invalid DND policy config: ");
+                out.push_str(reason);
+            }
+            Self::TooManyContainerPolicies => out.push_str("too many container DND overrides"),
+            Self::CorruptLedger(reason) => {
+                out.push_str("corrupt CRNDRG01 ledger: ");
+                out.push_str(reason);
+            }
+        }
+        out
+    }
 }
 
 impl fmt::Display for DndError {
@@ -421,7 +477,7 @@ pub struct DndBroker {
     lock_screen_active: bool,
     container_policies: Vec<(u32, DndDirectionPolicy)>,
     active_drag: Option<DragSession>,
-    grants: BTreeMap<u64, DropGrant>,
+    grants: Vec<(u64, DropGrant)>,
     next_drag_gen: u64,
     next_grant_id: u64,
 }
@@ -441,10 +497,18 @@ impl DndBroker {
             lock_screen_active: false,
             container_policies: Vec::new(),
             active_drag: None,
-            grants: BTreeMap::new(),
+            grants: Vec::new(),
             next_drag_gen: 1,
             next_grant_id: 1,
         })
+    }
+
+    #[inline]
+    fn grant_mut(&mut self, grant_id: u64) -> Option<&mut DropGrant> {
+        self.grants
+            .binary_search_by_key(&grant_id, |&(id, _)| id)
+            .ok()
+            .map(|idx| &mut self.grants[idx].1)
     }
 
     /// Returns the active [`DndGlobalPolicy`].
@@ -664,15 +728,19 @@ impl DndBroker {
             consumed: false,
             issued_ms: now_ms,
         };
-        self.grants.insert(grant_id, grant.clone());
-
         match confirm_reason {
-            Some(reason) => Ok(DropOutcome::RequireOwnerConfirm {
-                pending_grant_id: grant_id,
-                drag_gen,
-                reason,
-            }),
-            None => Ok(DropOutcome::Granted(grant)),
+            Some(reason) => {
+                self.grants.push((grant_id, grant));
+                Ok(DropOutcome::RequireOwnerConfirm {
+                    pending_grant_id: grant_id,
+                    drag_gen,
+                    reason,
+                })
+            }
+            None => {
+                self.grants.push((grant_id, grant.clone()));
+                Ok(DropOutcome::Granted(grant))
+            }
         }
     }
 
@@ -685,10 +753,7 @@ impl DndBroker {
         if self.lock_screen_active && self.policy.abort_on_lock_screen {
             return Err(DndError::BlockedLockScreen);
         }
-        let grant = self
-            .grants
-            .get_mut(&grant_id)
-            .ok_or(DndError::UnknownGrant)?;
+        let grant = self.grant_mut(grant_id).ok_or(DndError::UnknownGrant)?;
         if grant.revoked {
             return Err(DndError::GrantRevoked);
         }
@@ -714,10 +779,7 @@ impl DndBroker {
         if self.lock_screen_active && self.policy.abort_on_lock_screen {
             return Err(DndError::BlockedLockScreen);
         }
-        let grant = self
-            .grants
-            .get_mut(&grant_id)
-            .ok_or(DndError::UnknownGrant)?;
+        let grant = self.grant_mut(grant_id).ok_or(DndError::UnknownGrant)?;
         if grant.drag_gen != expected_drag_gen {
             return Err(DndError::StaleGeneration);
         }
@@ -748,7 +810,7 @@ impl DndBroker {
             self.active_drag = None;
             revoked += 1;
         }
-        for grant in self.grants.values_mut() {
+        for (_, grant) in &mut self.grants {
             if grant.drag_gen == drag_gen && !grant.revoked && !grant.consumed {
                 grant.revoked = true;
                 revoked += 1;
@@ -768,7 +830,7 @@ impl DndBroker {
             self.active_drag = None;
             count += 1;
         }
-        for grant in self.grants.values_mut() {
+        for (_, grant) in &mut self.grants {
             if !grant.revoked
                 && !grant.consumed
                 && (grant.source == participant || grant.target == participant)
@@ -791,7 +853,7 @@ impl DndBroker {
         if self.active_drag.take().is_some() {
             count += 1;
         }
-        for grant in self.grants.values_mut() {
+        for (_, grant) in &mut self.grants {
             if !grant.revoked && !grant.consumed {
                 grant.revoked = true;
                 count += 1;
@@ -900,11 +962,10 @@ impl DndBroker {
         if self.grants.len() < MAX_RETAINED_GRANTS {
             return;
         }
-        self.grants.retain(|_, g| !(g.consumed || g.revoked));
-        while self.grants.len() >= MAX_RETAINED_GRANTS {
-            if self.grants.pop_first().is_none() {
-                break;
-            }
+        self.grants.retain(|(_, g)| !(g.consumed || g.revoked));
+        if self.grants.len() >= MAX_RETAINED_GRANTS {
+            let excess = self.grants.len() + 1 - MAX_RETAINED_GRANTS;
+            self.grants.drain(..excess);
         }
     }
 }
@@ -1360,7 +1421,7 @@ pub fn decode_or_default(raw: &str) -> DndRecoveryOutcome {
     match decode_policy(raw) {
         Ok(ok) => DndRecoveryOutcome::Recovered(ok),
         Err(err) => DndRecoveryOutcome::ResetFailClosed {
-            reason: format!("{err}"),
+            reason: err.to_reason_string(),
             fallback: PersistedDndPolicy {
                 global: DndGlobalPolicy::fail_closed(),
                 container_policies: Vec::new(),

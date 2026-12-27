@@ -291,10 +291,9 @@ fn span_code(span: SpanId) -> u8 {
 }
 
 #[inline]
-fn write_usize_buf(mut n: usize, dst: &mut [u8], pos: &mut usize) {
+fn write_usize_buf(n: usize, dst: &mut [u8], pos: &mut usize) {
     let mut tmp = [0u8; 20];
     let digits = format_usize_dec(n, &mut tmp);
-    let _ = &mut n;
     dst[*pos..*pos + digits.len()].copy_from_slice(digits);
     *pos += digits.len();
 }
@@ -353,7 +352,8 @@ fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output<'_>) -> Result
                 rec[pos] = b'\n';
                 pos += 1;
                 out.check_append(pos + sym.len() + 1)?;
-                out.push_str(core::str::from_utf8(&rec[..pos]).map_err(|_| "reply too large")?)?;
+                out.0
+                    .push_str(core::str::from_utf8(&rec[..pos]).map_err(|_| "reply too large")?);
                 out.0.push_str(sym);
                 out.0.push('\n');
             }
@@ -404,7 +404,8 @@ fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output<'_>) -> Result
                 rec[pos] = b'\n';
                 pos += 1;
                 out.check_append(pos + sym.len() + suf.len() + 1)?;
-                out.push_str(core::str::from_utf8(&rec[..pos]).map_err(|_| "reply too large")?)?;
+                out.0
+                    .push_str(core::str::from_utf8(&rec[..pos]).map_err(|_| "reply too large")?);
                 out.0.push_str(sym);
                 out.0.push_str(suf);
                 out.0.push('\n');

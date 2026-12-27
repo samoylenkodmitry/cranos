@@ -1,4 +1,3 @@
-//! Adapter for rustc_codegen_cranelift in the hosted compiler.
 use rustc_session::Session;
 use rustc_target::spec::{Arch, BinaryFormat};
 use std::path::Path;

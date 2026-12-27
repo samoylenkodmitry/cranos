@@ -96,9 +96,9 @@ fn wr64(buf: &mut [u8], off: usize, v: u64) {
 
 #[inline]
 fn wr_tokw_row(buf: &mut [u8], off: usize, weights: &[f32; MOE_MAX_BATCH]) {
-    for (t, &w) in weights.iter().enumerate() {
-        let p = off + t * 4;
-        buf[p..p + 4].copy_from_slice(&w.to_bits().to_le_bytes());
+    let dst = &mut buf[off..off + MOE_MAX_BATCH * 4];
+    for (slot, &w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(weights) {
+        *slot = w.to_bits().to_le_bytes();
     }
 }
 
@@ -199,12 +199,16 @@ impl MoeDispatchScratch {
         let mut n_uniq = 0usize;
         if spec_budget == 0 {
             // Fast lossless path: skip `u_wsum`, `keep`, and `u_hit` staging, fusing lookup + emit.
-            for t in 0..b_clamped {
-                let row = t * MOE_TOP_K;
+            for (t, (row_idx, row_w)) in top_idx[..b_clamped * MOE_TOP_K]
+                .as_chunks::<MOE_TOP_K>()
+                .0
+                .iter()
+                .zip(top_w[..b_clamped * MOE_TOP_K].as_chunks::<MOE_TOP_K>().0)
+                .enumerate()
+            {
                 let bit = 1u32 << t;
-                for s in 0..MOE_TOP_K {
-                    let eid = (top_idx[row + s] as usize).min(MOE_MAX_EXPERTS - 1);
-                    let w = top_w[row + s];
+                for (&raw_eid, &w) in row_idx.iter().zip(row_w) {
+                    let eid = (raw_eid as usize).min(MOE_MAX_EXPERTS - 1);
                     let slot = self.eid_to_u[eid];
                     let u = if slot >= 0 {
                         slot as usize
@@ -255,12 +259,16 @@ impl MoeDispatchScratch {
             return self.finalize_exp_desc(hit_cnt, miss_cnt, has_gpu_cache, merged_gu);
         }
 
-        for t in 0..b_clamped {
-            let row = t * MOE_TOP_K;
+        for (t, (row_idx, row_w)) in top_idx[..b_clamped * MOE_TOP_K]
+            .as_chunks::<MOE_TOP_K>()
+            .0
+            .iter()
+            .zip(top_w[..b_clamped * MOE_TOP_K].as_chunks::<MOE_TOP_K>().0)
+            .enumerate()
+        {
             let bit = 1u32 << t;
-            for s in 0..MOE_TOP_K {
-                let eid = (top_idx[row + s] as usize).min(MOE_MAX_EXPERTS - 1);
-                let w = top_w[row + s];
+            for (&raw_eid, &w) in row_idx.iter().zip(row_w) {
+                let eid = (raw_eid as usize).min(MOE_MAX_EXPERTS - 1);
                 let slot = self.eid_to_u[eid];
                 let u = if slot >= 0 {
                     slot as usize
@@ -406,9 +414,8 @@ impl MoeDispatchScratch {
         // Fast single-token decode path: touches <= 8 entries, skips 64x8 weight matrix & spec_budget.
         let mut n_uniq = 0usize;
         let mut w1 = [0.0f32; MOE_TOP_K];
-        for s in 0..MOE_TOP_K {
-            let eid = (top_idx[s] as usize).min(MOE_MAX_EXPERTS - 1);
-            let w = top_w[s];
+        for (&raw_eid, &w) in top_idx[..MOE_TOP_K].iter().zip(&top_w[..MOE_TOP_K]) {
+            let eid = (raw_eid as usize).min(MOE_MAX_EXPERTS - 1);
             let slot = self.eid_to_u[eid];
             let u = if slot >= 0 {
                 slot as usize
@@ -427,9 +434,7 @@ impl MoeDispatchScratch {
 
         let mut hit_cnt = 0usize;
         let mut miss_cnt = 0usize;
-        for u in 0..n_uniq {
-            let eid = self.u_eid[u];
-            let w = w1[u];
+        for (&eid, &w) in self.u_eid[..n_uniq].iter().zip(&w1[..n_uniq]) {
             if let Some((gva, uva, dva)) = lookup_hit(eid, 1) {
                 wr64(&mut self.exp_desc, hit_cnt * 8, gva);
                 if merged_gu {
@@ -441,8 +446,9 @@ impl MoeDispatchScratch {
                 wr64(&mut self.exp_desc, OFF_D_VA + hit_cnt * 8, dva);
                 wr32(&mut self.exp_desc, OFF_MASK + hit_cnt * 4, 1);
                 let tokw_off = OFF_TOKW + hit_cnt * MOE_MAX_BATCH * 4;
-                wr32(&mut self.exp_desc, tokw_off, w.to_bits());
-                self.exp_desc[tokw_off + 4..tokw_off + MOE_MAX_BATCH * 4].fill(0);
+                let mut row_bytes = [0u8; MOE_MAX_BATCH * 4];
+                row_bytes[..4].copy_from_slice(&w.to_bits().to_le_bytes());
+                self.exp_desc[tokw_off..tokw_off + MOE_MAX_BATCH * 4].copy_from_slice(&row_bytes);
                 hit_cnt += 1;
             } else {
                 self.miss_eids[miss_cnt] = eid;

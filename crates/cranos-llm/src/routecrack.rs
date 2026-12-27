@@ -365,21 +365,19 @@ pub fn predict_accept_prob(f: &Rc2StepFeatures, w: &Rc2L1ArbiterWeights) -> f32 
     }
 
     let mut h = w.b1;
-    for j in 0..10 {
-        let xj = x[j];
+    for (&xj, col) in x.iter().zip(&w.w1_col) {
         if xj != 0.0 {
-            let col = &w.w1_col[j];
-            for i in 0..16 {
-                h[i] += xj * col[i];
+            for (hi, &ci) in h.iter_mut().zip(col) {
+                *hi += xj * ci;
             }
         }
     }
     let mut prod = [0.0f32; 16];
-    for i in 0..16 {
+    for ((dst, &hi), &w2i) in prod.iter_mut().zip(&h).zip(&w.w2) {
         // IEEE maxNum/minNum maps NaN -> 0.0 (unlike `f32::clamp`, which propagates NaN).
         #[expect(clippy::manual_clamp)]
-        let act = h[i].max(0.0).min(1.0);
-        prod[i] = act * w.w2[i];
+        let act = hi.max(0.0).min(1.0);
+        *dst = act * w2i;
     }
     let mut s8 = [0.0f32; 8];
     for i in 0..8 {

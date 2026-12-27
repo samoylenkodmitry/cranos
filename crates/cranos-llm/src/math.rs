@@ -432,11 +432,13 @@ pub fn build_rope_tables_recurrence(
             }
 
             let row0 = pos * half + tile_start;
-            let cos_r0 = &mut cos_out[row0..row0 + tile_len];
-            let sin_r0 = &mut sin_out[row0..row0 + tile_len];
-            for j in 0..tile_len {
-                cos_r0[j] = cur_cos[j] as f32;
-                sin_r0[j] = cur_sin[j] as f32;
+            for ((dst_c, dst_s), (&cc, &cs)) in cos_out[row0..row0 + tile_len]
+                .iter_mut()
+                .zip(&mut sin_out[row0..row0 + tile_len])
+                .zip(cur_cos[..tile_len].iter().zip(&cur_sin[..tile_len]))
+            {
+                *dst_c = cc as f32;
+                *dst_s = cs as f32;
             }
 
             let step_c = &step_cos[..tile_len];
@@ -445,19 +447,22 @@ pub fn build_rope_tables_recurrence(
             let cur_s = &mut cur_sin[..tile_len];
             for p in (pos + 1)..block_end {
                 let row = p * half + tile_start;
-                let cos_r = &mut cos_out[row..row + tile_len];
-                let sin_r = &mut sin_out[row..row + tile_len];
-                for j in 0..tile_len {
-                    let c = cur_c[j];
-                    let s = cur_s[j];
-                    let dc = step_c[j];
-                    let ds = step_s[j];
+                for (((((cc, cs), &dc), &ds), dst_c), dst_s) in cur_c
+                    .iter_mut()
+                    .zip(cur_s.iter_mut())
+                    .zip(step_c)
+                    .zip(step_s)
+                    .zip(&mut cos_out[row..row + tile_len])
+                    .zip(&mut sin_out[row..row + tile_len])
+                {
+                    let c = *cc;
+                    let s = *cs;
                     let nc = c * dc - s * ds;
                     let ns = s * dc + c * ds;
-                    cur_c[j] = nc;
-                    cur_s[j] = ns;
-                    cos_r[j] = nc as f32;
-                    sin_r[j] = ns as f32;
+                    *cc = nc;
+                    *cs = ns;
+                    *dst_c = nc as f32;
+                    *dst_s = ns as f32;
                 }
             }
             pos = block_end;
@@ -564,8 +569,8 @@ mod simd_x86 {
     use core::arch::x86_64::*;
 
     use super::{
-        EXP_LN2_HI, EXP_LN2_LO, EXP_LOG2E, EXP_MAX_FINITE_X, EXP_MIN_NORMAL_X, f32_exp, f32_sqrt,
-        f32_tanh, sigmoid, silu, situ,
+        EXP_LN2_HI, EXP_LN2_LO, EXP_LOG2E, EXP_MAX_FINITE_X, EXP_MIN_NORMAL_X, f32_exp, f32_tanh,
+        sigmoid, silu, situ,
     };
 
     #[inline]
@@ -683,17 +688,14 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn rms_norm_slice_avx2(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-        let len = x.len();
-        if len == 0 {
-            return;
-        }
-        let ss = sum_sq_avx2(x);
-        let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
+    pub unsafe fn scale_weighted_ptr_avx2(
+        xp: *const f32,
+        wp: *const f32,
+        op: *mut f32,
+        len: usize,
+        scale: f32,
+    ) {
         let vs = _mm256_set1_ps(scale);
-        let xp = x.as_ptr();
-        let wp = weight.as_ptr();
-        let op = out.as_mut_ptr();
         let mut i = 0usize;
         while i + 16 <= len {
             let v0 = _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs);
@@ -717,49 +719,8 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn rms_norm_in_place_avx2(x: &mut [f32], weight: &[f32], eps: f32) {
-        let len = x.len();
-        if len == 0 {
-            return;
-        }
-        let ss = sum_sq_avx2(x);
-        let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
+    pub unsafe fn scale_ptr_avx2(xp: *const f32, op: *mut f32, len: usize, scale: f32) {
         let vs = _mm256_set1_ps(scale);
-        let xp = x.as_mut_ptr();
-        let wp = weight.as_ptr();
-        let mut i = 0usize;
-        while i + 16 <= len {
-            let v0 = _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs);
-            let v1 = _mm256_mul_ps(_mm256_loadu_ps(xp.add(i + 8)), vs);
-            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(v0, _mm256_loadu_ps(wp.add(i))));
-            _mm256_storeu_ps(
-                xp.add(i + 8),
-                _mm256_mul_ps(v1, _mm256_loadu_ps(wp.add(i + 8))),
-            );
-            i += 16;
-        }
-        while i + 8 <= len {
-            let v0 = _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs);
-            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(v0, _mm256_loadu_ps(wp.add(i))));
-            i += 8;
-        }
-        while i < len {
-            *xp.add(i) = *xp.add(i) * scale * *wp.add(i);
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn rms_norm_unit_into_avx2(x: &[f32], eps: f32, out: &mut [f32]) {
-        let len = x.len();
-        if len == 0 {
-            return;
-        }
-        let ss = sum_sq_avx2(x);
-        let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
-        let vs = _mm256_set1_ps(scale);
-        let xp = x.as_ptr();
-        let op = out.as_mut_ptr();
         let mut i = 0usize;
         while i + 16 <= len {
             _mm256_storeu_ps(op.add(i), _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs));
@@ -780,25 +741,21 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn scale_in_place_avx2(x: &mut [f32], scale: f32) {
+    pub unsafe fn silu_in_place_avx2(x: &mut [f32]) {
         let len = x.len();
-        let vs = _mm256_set1_ps(scale);
         let xp = x.as_mut_ptr();
+        let one = _mm256_set1_ps(1.0);
+        let neg_zero = _mm256_set1_ps(-0.0);
         let mut i = 0usize;
-        while i + 16 <= len {
-            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs));
-            _mm256_storeu_ps(
-                xp.add(i + 8),
-                _mm256_mul_ps(_mm256_loadu_ps(xp.add(i + 8)), vs),
-            );
-            i += 16;
-        }
         while i + 8 <= len {
-            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs));
+            let v = _mm256_loadu_ps(xp.add(i));
+            let neg_v = _mm256_xor_ps(v, neg_zero);
+            let denom = _mm256_add_ps(one, exp_ps_avx2(neg_v));
+            _mm256_storeu_ps(xp.add(i), _mm256_div_ps(v, denom));
             i += 8;
         }
         while i < len {
-            *xp.add(i) *= scale;
+            *xp.add(i) = silu(*xp.add(i));
             i += 1;
         }
     }
@@ -854,7 +811,8 @@ mod simd_x86 {
         };
         sum += exp_sub_sum_in_place_avx2(scores, max_s);
         let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-        scale_in_place_avx2(scores, inv);
+        let ptr = scores.as_mut_ptr();
+        scale_ptr_avx2(ptr, ptr, len, inv);
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1132,7 +1090,17 @@ pub fn rms_norm_slice(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32], caps
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma {
-        unsafe { simd_x86::rms_norm_slice_avx2(&x[..len], &weight[..len], eps, &mut out[..len]) };
+        unsafe {
+            let ss = simd_x86::sum_sq_avx2(&x[..len]);
+            let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
+            simd_x86::scale_weighted_ptr_avx2(
+                x.as_ptr(),
+                weight.as_ptr(),
+                out.as_mut_ptr(),
+                len,
+                scale,
+            );
+        }
         return;
     }
     let _ = caps;
@@ -1161,7 +1129,12 @@ pub fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32, caps: SimdCaps
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma {
-        unsafe { simd_x86::rms_norm_in_place_avx2(&mut x[..len], &weight[..len], eps) };
+        unsafe {
+            let ss = simd_x86::sum_sq_avx2(&x[..len]);
+            let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
+            let ptr = x.as_mut_ptr();
+            simd_x86::scale_weighted_ptr_avx2(ptr, weight.as_ptr(), ptr, len, scale);
+        }
         return;
     }
     let _ = caps;
@@ -1189,7 +1162,11 @@ pub fn rms_norm_unit_into(x: &[f32], eps: f32, out: &mut [f32], caps: SimdCaps) 
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma {
-        unsafe { simd_x86::rms_norm_unit_into_avx2(&x[..len], eps, &mut out[..len]) };
+        unsafe {
+            let ss = simd_x86::sum_sq_avx2(&x[..len]);
+            let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
+            simd_x86::scale_ptr_avx2(x.as_ptr(), out.as_mut_ptr(), len, scale);
+        }
         return;
     }
     let _ = caps;
@@ -1225,7 +1202,8 @@ pub fn rms_norm_unit_in_place(x: &mut [f32], eps: f32, caps: SimdCaps) {
 pub fn scale_in_place(x: &mut [f32], scale: f32, caps: SimdCaps) {
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma {
-        unsafe { simd_x86::scale_in_place_avx2(x, scale) };
+        let ptr = x.as_mut_ptr();
+        unsafe { simd_x86::scale_ptr_avx2(ptr, ptr, x.len(), scale) };
         return;
     }
     let _ = caps;
@@ -1358,10 +1336,23 @@ pub fn softmax_with_sink_in_place(scores: &mut [f32], sink: Option<f32>, caps: S
     }
 }
 
-/// Computes SiLU `x[i] = x[i] / (1 + exp(-x[i]))` in place using branchless SIMD-friendly arithmetic.
+/// Computes SiLU `x[i] = x[i] / (1 + exp(-x[i]))` in place using AVX2+FMA or 4-wide portable SIMD.
 #[inline]
-pub fn silu_in_place(x: &mut [f32], _caps: SimdCaps) {
-    for v in x.iter_mut() {
+pub fn silu_in_place(x: &mut [f32], caps: SimdCaps) {
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma {
+        unsafe { simd_x86::silu_in_place_avx2(x) };
+        return;
+    }
+    let _ = caps;
+    let (chunks, rem) = x.as_chunks_mut::<4>();
+    for c in chunks {
+        c[0] = silu_branchless_fast(c[0]);
+        c[1] = silu_branchless_fast(c[1]);
+        c[2] = silu_branchless_fast(c[2]);
+        c[3] = silu_branchless_fast(c[3]);
+    }
+    for v in rem {
         *v = silu_branchless_fast(*v);
     }
 }
@@ -1376,7 +1367,15 @@ pub fn silu_mul_in_place(gate: &mut [f32], up: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = gate.len().min(up.len());
-    for (g, &u) in gate[..len].iter_mut().zip(&up[..len]) {
+    let (gc, gr) = gate[..len].as_chunks_mut::<4>();
+    let (uc, ur) = up[..len].as_chunks::<4>();
+    for (g, u) in gc.iter_mut().zip(uc) {
+        g[0] = silu_branchless_fast(g[0]) * u[0];
+        g[1] = silu_branchless_fast(g[1]) * u[1];
+        g[2] = silu_branchless_fast(g[2]) * u[2];
+        g[3] = silu_branchless_fast(g[3]) * u[3];
+    }
+    for (g, &u) in gr.iter_mut().zip(ur) {
         *g = silu_branchless_fast(*g) * u;
     }
 }
@@ -1391,7 +1390,15 @@ pub fn sigmoid_mul_in_place(dst: &mut [f32], gate: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = dst.len().min(gate.len());
-    for (d, &g) in dst[..len].iter_mut().zip(&gate[..len]) {
+    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
+    let (gc, gr) = gate[..len].as_chunks::<4>();
+    for (d, g) in dc.iter_mut().zip(gc) {
+        d[0] *= sigmoid_branchless_fast(g[0]);
+        d[1] *= sigmoid_branchless_fast(g[1]);
+        d[2] *= sigmoid_branchless_fast(g[2]);
+        d[3] *= sigmoid_branchless_fast(g[3]);
+    }
+    for (d, &g) in dr.iter_mut().zip(gr) {
         *d *= sigmoid_branchless_fast(g);
     }
 }

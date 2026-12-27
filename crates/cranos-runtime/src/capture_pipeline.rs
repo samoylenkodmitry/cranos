@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -95,6 +94,74 @@ pub enum CapturePipelineError {
     NonMonotonicTimestamp,
     /// Persisted `CRNCAP01` ledger failed header, CRC32 checksum, or field validation.
     CorruptLedger(&'static str),
+}
+
+impl CapturePipelineError {
+    /// Appends the human-readable error message into `out` without clearing existing content or
+    /// invoking `core::fmt`.
+    pub fn append_display_into(&self, out: &mut String) {
+        match self {
+            Self::InvalidSavePolicy(reason) => {
+                out.push_str("invalid save policy: ");
+                out.push_str(reason);
+            }
+            Self::InvalidCaptureGeometry(reason) => {
+                out.push_str("invalid capture geometry: ");
+                out.push_str(reason);
+            }
+            Self::VrEyeViewUnavailable => {
+                out.push_str("VR eye-view framebuffer unavailable (desktop fallback blocked)");
+            }
+            Self::UnknownDisplay(id) => {
+                out.push_str("unknown desktop display ");
+                push_u64(out, u64::from(*id));
+            }
+            Self::UnknownSurface(id) => {
+                out.push_str("unknown capture surface ");
+                push_u64(out, *id);
+            }
+            Self::UnredactedProtectedFrame { required_regions } => {
+                out.push_str("unredacted protected frame (");
+                push_u64(out, *required_regions as u64);
+                out.push_str(" region(s) exposed)");
+            }
+            Self::InvalidPixelBuffer => out.push_str("pixel buffer length mismatch"),
+            Self::InvalidPayload(reason) => {
+                out.push_str("invalid capture payload: ");
+                out.push_str(reason);
+            }
+            Self::InvalidTimestamp => out.push_str("invalid capture UTC timestamp"),
+            Self::InsufficientDiskSpace {
+                available,
+                required,
+            } => {
+                out.push_str("insufficient disk space: ");
+                push_u64(out, *available);
+                out.push_str(" available < ");
+                push_u64(out, *required);
+                out.push_str(" required");
+            }
+            Self::RecordingAlreadyActive => out.push_str("video recording session already active"),
+            Self::NoMatchingRecording => out.push_str("no matching active video recording session"),
+            Self::InvalidAudioTrack { track, max_tracks } => {
+                out.push_str("audio track ");
+                push_u64(out, u64::from(*track));
+                out.push_str(" exceeds configured mix count ");
+                push_u64(out, u64::from(*max_tracks));
+            }
+            Self::NonMonotonicTimestamp => out.push_str("frame timestamp regressed"),
+            Self::CorruptLedger(reason) => {
+                out.push_str("corrupt capture ledger: ");
+                out.push_str(reason);
+            }
+        }
+    }
+
+    /// Writes the human-readable error message into reusable buffer `out` (clearing `out` first).
+    pub fn write_display_into(&self, out: &mut String) {
+        out.clear();
+        self.append_display_into(out);
+    }
 }
 
 impl fmt::Display for CapturePipelineError {
@@ -276,10 +343,9 @@ pub enum CaptureSource {
 }
 
 impl CaptureSource {
-    /// Writes the compact canonical summary tag (`vr_eye:...`, `display:...`, `surface:...`) into
-    /// caller-owned `out` without allocating a new `String`.
-    pub fn write_summary_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends the compact canonical summary tag (`vr_eye:...`, `display:...`, `surface:...`) into
+    /// caller-owned `out` without clearing existing content or allocating when `out` has capacity.
+    pub fn append_summary_into(&self, out: &mut String) {
         match self {
             Self::VrEyeView { eye, .. } => {
                 out.push_str("vr_eye:");
@@ -297,6 +363,13 @@ impl CaptureSource {
                 push_u64(out, *surface_id);
             }
         }
+    }
+
+    /// Writes the compact canonical summary tag (`vr_eye:...`, `display:...`, `surface:...`) into
+    /// caller-owned `out` without allocating a new `String`.
+    pub fn write_summary_into(&self, out: &mut String) {
+        out.clear();
+        self.append_summary_into(out);
     }
 
     /// Formats a compact canonical summary tag (`vr_eye:...`, `display:...`, `surface:...`).
@@ -1000,7 +1073,8 @@ impl CapturePipeline {
         validate_recording_params(cfg)?;
 
         let capture_rect = resolve_capture_rect(cfg.source, env, true)?;
-        let initial_masks = collect_redaction_masks(cfg.source, capture_rect, env.surfaces);
+        let initial_redacted_regions =
+            count_redaction_masks(cfg.source, capture_rect, env.surfaces);
 
         let startup_needed = self
             .policy
@@ -1043,7 +1117,7 @@ impl CapturePipeline {
             audio_chunks: 0,
             bytes_written: header_bytes,
             started_ms: cfg.started_ms,
-            redacted_regions: initial_masks.len(),
+            redacted_regions: initial_redacted_regions,
         };
         self.state = PipelineState::Recording(summary.clone());
         self.active_recording = Some(RecordingRuntime {
@@ -1253,13 +1327,16 @@ impl CapturePipeline {
             .active_recording
             .take()
             .ok_or(CapturePipelineError::NoMatchingRecording)?;
-        self.state = PipelineState::Finalizing {
-            session_id: rt.summary.session_id,
-            canonical_path: rt.summary.canonical_path.clone(),
-            stop_reason,
+        let Ok(trailer_len) = u64::try_from(trailer_bytes.len()) else {
+            self.state = PipelineState::Finalizing {
+                session_id: rt.summary.session_id,
+                canonical_path: rt.summary.canonical_path,
+                stop_reason,
+            };
+            return Err(CapturePipelineError::InvalidPayload(
+                "trailer size overflow",
+            ));
         };
-        let trailer_len = u64::try_from(trailer_bytes.len())
-            .map_err(|_| CapturePipelineError::InvalidPayload("trailer size overflow"))?;
         rt.hasher.update(trailer_bytes);
         let total_bytes = rt.summary.bytes_written.saturating_add(trailer_len);
         let digest = rt.hasher.finalize();
@@ -1360,6 +1437,34 @@ impl CapturePipeline {
         write_ledger_body(self.next_receipt_id, self.ledger.iter(), body_scratch);
         finalize_ledger_envelope(body_scratch, out);
     }
+}
+
+fn count_redaction_masks(
+    source: CaptureSource,
+    capture_rect: CaptureRect,
+    surfaces: &[VisibleSurfaceDescriptor],
+) -> usize {
+    let mut count = 0usize;
+    for surf in surfaces {
+        if !surf.lock_screen_active && !surf.protected_content {
+            continue;
+        }
+        let visible_in_source = match source {
+            CaptureSource::VrEyeView {
+                include_spatial_panels,
+                ..
+            } => {
+                surf.lock_screen_active
+                    || (surf.on_vr_eye && (include_spatial_panels || surf.protected_content))
+            }
+            CaptureSource::DesktopDisplay { display_id, .. } => surf.display_id == Some(display_id),
+            CaptureSource::SingleSurface { surface_id } => surf.surface_id == surface_id,
+        };
+        if visible_in_source && capture_rect.intersect(surf.bounds).is_some() {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Zero-allocation variant of [`collect_redaction_masks`] clearing and reusing caller's `out` vector.
@@ -1628,16 +1733,18 @@ pub fn recover_ledger_or_reset(primary: &str, backup: Option<&str>) -> LedgerRec
     match decode_ledger(primary) {
         Ok(snap) => LedgerRecoveryOutcome::PrimaryRecovered(snap),
         Err(primary_err) => {
+            let mut primary_msg = String::with_capacity(64);
+            primary_err.write_display_into(&mut primary_msg);
             if let Some(bak) = backup
                 && let Ok(snap) = decode_ledger(bak)
             {
                 return LedgerRecoveryOutcome::BackupRecovered {
                     snapshot: snap,
-                    primary_error: format!("{primary_err}"),
+                    primary_error: primary_msg,
                 };
             }
             LedgerRecoveryOutcome::CorruptResetEmpty {
-                reason: format!("{primary_err}"),
+                reason: primary_msg,
             }
         }
     }
@@ -1957,7 +2064,15 @@ fn hash_recording_header(
     hasher.update(fps_bytes);
     hasher.update(b"fps:");
     hasher.update(mix_b);
-    (18 + kind_b.len() + 1 + w_bytes.len() + 1 + h_bytes.len() + 1 + fps_bytes.len() + 4 + mix_b.len()) as u64
+    (18 + kind_b.len()
+        + 1
+        + w_bytes.len()
+        + 1
+        + h_bytes.len()
+        + 1
+        + fps_bytes.len()
+        + 4
+        + mix_b.len()) as u64
 }
 
 fn format_u64_bytes(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
@@ -2015,9 +2130,7 @@ fn is_already_canonical_capture_path(raw: &str) -> bool {
     if raw == "/" {
         return true;
     }
-    !raw.ends_with('/')
-        && !raw.contains("//")
-        && !raw.contains("/.")
+    !raw.ends_with('/') && !raw.contains("//") && !raw.contains("/.")
 }
 
 fn validate_strict_capture_path_raw(raw: &str) -> Result<(), CapturePipelineError> {
@@ -2061,9 +2174,7 @@ fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipeline
     Ok(out)
 }
 
-fn canonicalize_strict_capture_path_owned(
-    owned: String,
-) -> Result<String, CapturePipelineError> {
+fn canonicalize_strict_capture_path_owned(owned: String) -> Result<String, CapturePipelineError> {
     validate_strict_capture_path_raw(&owned)?;
     if is_already_canonical_capture_path(&owned) {
         return Ok(owned);

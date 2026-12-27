@@ -7,13 +7,15 @@
 //! or reserved handoff regions, and computes an overlap-safe relocation copy + BSS zero
 //! plan (`CopyOp`s strictly before `ZeroOp`s).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use cranos_boot_info::{KERNEL_VIRT_BASE, MemoryKind, MemoryRegion};
 use sha2::{Digest, Sha256};
+
+use crate::gpu_protocol::push_hex_u64_prefixed;
+use crate::notices::push_u64_dec;
 
 pub const PAGE_SIZE: u64 = 4096;
 /// Keep low 2 MiB clear of legacy BIOS memory and the SMP AP SIPI trampoline (`0x7000..0x9000`).
@@ -246,29 +248,39 @@ impl WarmHandoffPlan {
             .fold(0u64, |acc, op| acc.saturating_add(op.len))
     }
 
+    /// Appends the relocation plan summary as compact JSON directly into `out` without clearing
+    /// existing content or invoking `core::fmt` (0 heap allocations when `out` has capacity).
+    pub fn append_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"elf_kind\":\"");
+        out.push_str(self.elf_kind.as_str());
+        out.push_str("\",\"sha256\":\"");
+        write_sha256_hex_into(&self.sha256, out);
+        out.push_str("\",\"entry_virt\":");
+        push_u64_dec(out, self.entry_virt);
+        out.push_str(",\"dest_phys_base\":");
+        push_u64_dec(out, self.dest_phys_base);
+        out.push_str(",\"dest_phys_end\":");
+        push_u64_dec(out, self.dest_phys_end);
+        out.push_str(",\"image_size\":");
+        push_u64_dec(out, self.image_size);
+        out.push_str(",\"segments\":");
+        push_u64_dec(out, self.segments.len() as u64);
+        out.push_str(",\"copy_ops\":");
+        push_u64_dec(out, self.copy_ops.len() as u64);
+        out.push_str(",\"zero_ops\":");
+        push_u64_dec(out, self.zero_ops.len() as u64);
+        out.push_str(",\"copy_bytes\":");
+        push_u64_dec(out, self.total_copy_bytes());
+        out.push_str(",\"bss_bytes\":");
+        push_u64_dec(out, self.total_bss_bytes());
+        out.push('}');
+    }
+
     /// Formats the relocation plan summary as compact JSON directly into `out` with zero heap
     /// allocations when `out` has capacity.
     pub fn write_status_json_into(&self, out: &mut String) {
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"elf_kind\":\"{}\",\"sha256\":\"",
-            self.elf_kind.as_str(),
-        );
-        write_sha256_hex_into(&self.sha256, out);
-        let _ = write!(
-            out,
-            "\",\"entry_virt\":{},\"dest_phys_base\":{},\"dest_phys_end\":{},\"image_size\":{},\"segments\":{},\"copy_ops\":{},\"zero_ops\":{},\"copy_bytes\":{},\"bss_bytes\":{}}}",
-            self.entry_virt,
-            self.dest_phys_base,
-            self.dest_phys_end,
-            self.image_size,
-            self.segments.len(),
-            self.copy_ops.len(),
-            self.zero_ops.len(),
-            self.total_copy_bytes(),
-            self.total_bss_bytes(),
-        );
+        self.append_status_json_into(out);
     }
 }
 
@@ -1886,11 +1898,9 @@ pub fn simulate_relocation(
     let to_idx = |addr: u64, len: u64| -> Result<(usize, usize), String> {
         let end = addr
             .checked_add(len)
-            .ok_or_else(|| format!("simulated range {addr:#x}+{len:#x} overflow"))?;
+            .ok_or_else(|| err_sim_range_overflow(addr, len))?;
         if addr < ram_base || end > ram_end {
-            return Err(format!(
-                "simulated range {addr:#x}..{end:#x} outside RAM {ram_base:#x}..{ram_end:#x}"
-            ));
+            return Err(err_sim_range_outside_ram(addr, end, ram_base, ram_end));
         }
         Ok(((addr - ram_base) as usize, len as usize))
     };
@@ -1918,4 +1928,31 @@ pub fn simulate_relocation(
     }
 
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn err_sim_range_overflow(addr: u64, len: u64) -> String {
+    let mut out = String::with_capacity(64);
+    out.push_str("simulated range ");
+    push_hex_u64_prefixed(&mut out, addr);
+    out.push('+');
+    push_hex_u64_prefixed(&mut out, len);
+    out.push_str(" overflow");
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_sim_range_outside_ram(addr: u64, end: u64, ram_base: u64, ram_end: u64) -> String {
+    let mut out = String::with_capacity(112);
+    out.push_str("simulated range ");
+    push_hex_u64_prefixed(&mut out, addr);
+    out.push_str("..");
+    push_hex_u64_prefixed(&mut out, end);
+    out.push_str(" outside RAM ");
+    push_hex_u64_prefixed(&mut out, ram_base);
+    out.push_str("..");
+    push_hex_u64_prefixed(&mut out, ram_end);
+    out
 }

@@ -20,7 +20,6 @@
 //!    verification before delivering each complete Annex B frame to its selected recipient.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,9 +27,10 @@ use crate::gpu_protocol::{
     BitstreamPool, ByteStream, Frame, FrameRef, InlineWireFrame, MAX_NVENC_SLOTS, MAX_PAYLOAD,
     NvencBindReq, NvencEncodeRespRef, NvencInitReq, Opcode, WireStatus, drain_inline_frames_into,
     pack_nvenc_bind_resource, pack_nvenc_encode_slot, pack_nvenc_init, pack_nvenc_read_chunk,
-    pack_nvenc_shutdown, pack_nvenc_unbind_slot,
+    pack_nvenc_shutdown, pack_nvenc_unbind_slot, push_hex_u64_prefixed,
 };
 use crate::gpu_service::{ClientGrant, HOST_CARD_GEN, is_host_nvenc_generation};
+use crate::notices::push_u64_dec;
 
 /// Wire magic `"CNVG"` (`0x434E_5647`) shared with `cranvr-nvenc-host::cranos_nvenc`.
 pub const GUEST_NVENC_MAGIC: u32 = 0x434E_5647;
@@ -649,12 +649,18 @@ impl NvencBridge {
 
     /// Drains up to `max_bytes` of `"CNVG"` reply bytes into `grant`'s `virtio-console` RX ring.
     pub fn drain_guest_tx(&mut self, grant: ClientGrant, max_bytes: usize) -> Vec<u8> {
-        let Some(client) = self.clients.iter().find(|c| c.grant == grant) else {
+        if max_bytes == 0 {
+            return Vec::new();
+        }
+        let Some(client) = self.clients.iter_mut().find(|c| c.grant == grant) else {
             return Vec::new();
         };
         let n = client.tx_buf.len().min(max_bytes);
+        if n == 0 {
+            return Vec::new();
+        }
         let mut out = alloc::vec![0u8; n];
-        let written = self.drain_guest_tx_into(grant, &mut out);
+        let written = client.tx_buf.drain_into(&mut out);
         out.truncate(written);
         out
     }
@@ -812,14 +818,10 @@ impl NvencBridge {
         let payload_len = read_u32(buf, 12) as usize;
         let seq = read_u64(buf, 16);
         if magic != GUEST_NVENC_MAGIC || version != GUEST_NVENC_VERSION {
-            return Err(format!(
-                "invalid guest NVENC header magic={magic:#x} ver={version}"
-            ));
+            return Err(err_invalid_guest_header(magic, version));
         }
         if flags != 0 || payload_len > MAX_GUEST_REQ_PAYLOAD {
-            return Err(format!(
-                "invalid guest NVENC flags={flags:#x} payload_len={payload_len}"
-            ));
+            return Err(err_invalid_guest_flags(flags, payload_len));
         }
         Ok((opcode, payload_len, seq))
     }
@@ -894,9 +896,9 @@ impl NvencBridge {
         lookup_resource: impl Fn(ClientGrant, u32) -> Option<LiveResourceInfo>,
     ) -> Result<(), String> {
         if !Self::is_nvenc_service_frame(frame.header.opcode, frame.header.seq) {
-            return Err(format!(
-                "non-NVENC service frame {:?} seq={:#x} routed to NvencBridge",
-                frame.header.opcode, frame.header.seq
+            return Err(err_non_nvenc_service_frame(
+                frame.header.opcode,
+                frame.header.seq,
             ));
         }
         let Some(idx) = self
@@ -925,9 +927,11 @@ impl NvencBridge {
                     &[],
                 );
             }
-            return Err(format!(
-                "NVENC service reply mismatch: got {:?} seq={:#x}, expected {:?} seq={:#x}",
-                frame.header.opcode, frame.header.seq, expected_op, expected_seq
+            return Err(err_service_reply_mismatch(
+                frame.header.opcode,
+                frame.header.seq,
+                expected_op,
+                expected_seq,
             ));
         }
         let status = WireStatus::from_u32(frame.header.status_or_flags);
@@ -2154,4 +2158,61 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
         b[off + 6],
         b[off + 7],
     ])
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_guest_header(magic: u32, version: u16) -> String {
+    let mut out = String::with_capacity(64);
+    out.push_str("invalid guest NVENC header magic=");
+    push_hex_u64_prefixed(&mut out, u64::from(magic));
+    out.push_str(" ver=");
+    push_u64_dec(&mut out, u64::from(version));
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_guest_flags(flags: u32, payload_len: usize) -> String {
+    let mut out = String::with_capacity(68);
+    out.push_str("invalid guest NVENC flags=");
+    push_hex_u64_prefixed(&mut out, u64::from(flags));
+    out.push_str(" payload_len=");
+    push_u64_dec(&mut out, payload_len as u64);
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_non_nvenc_service_frame(opcode: Opcode, seq: u64) -> String {
+    let op = opcode.debug_name();
+    let mut out = String::with_capacity(68 + op.len());
+    out.push_str("non-NVENC service frame ");
+    out.push_str(op);
+    out.push_str(" seq=");
+    push_hex_u64_prefixed(&mut out, seq);
+    out.push_str(" routed to NvencBridge");
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_service_reply_mismatch(
+    got_op: Opcode,
+    got_seq: u64,
+    expected_op: Opcode,
+    expected_seq: u64,
+) -> String {
+    let got = got_op.debug_name();
+    let expected = expected_op.debug_name();
+    let mut out = String::with_capacity(96 + got.len() + expected.len());
+    out.push_str("NVENC service reply mismatch: got ");
+    out.push_str(got);
+    out.push_str(" seq=");
+    push_hex_u64_prefixed(&mut out, got_seq);
+    out.push_str(", expected ");
+    out.push_str(expected);
+    out.push_str(" seq=");
+    push_hex_u64_prefixed(&mut out, expected_seq);
+    out
 }

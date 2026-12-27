@@ -8,13 +8,13 @@
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
-    string::{String, ToString},
+    string::String,
     vec::Vec,
 };
-use core::fmt::Write as _;
 use core::ops::Bound;
 
 use crate::elf;
+use crate::notices::push_u64_dec;
 use crate::process::BASE;
 
 #[path = "spawn_client.rs"]
@@ -502,24 +502,37 @@ impl Workspace {
         usage
     }
 
+    /// Appends the workspace usage breakdown as compact JSON directly into `out` without clearing
+    /// existing content or invoking `core::fmt` (0 heap allocations when `out` has capacity).
+    pub fn append_usage_json_into(&self, out: &mut String) {
+        let u = self.usage();
+        out.push_str("{\"total_files\":");
+        push_u64_dec(out, u.total_files as u64);
+        out.push_str(",\"total_bytes\":");
+        push_u64_dec(out, u.total_bytes as u64);
+        out.push_str(",\"source_files\":");
+        push_u64_dec(out, u.source_files as u64);
+        out.push_str(",\"source_bytes\":");
+        push_u64_dec(out, u.source_bytes as u64);
+        out.push_str(",\"macro_worker_files\":");
+        push_u64_dec(out, u.macro_worker_files as u64);
+        out.push_str(",\"macro_worker_bytes\":");
+        push_u64_dec(out, u.macro_worker_bytes as u64);
+        out.push_str(",\"archive_files\":");
+        push_u64_dec(out, u.archive_files as u64);
+        out.push_str(",\"archive_bytes\":");
+        push_u64_dec(out, u.archive_bytes as u64);
+        out.push_str(",\"sysroot_files\":");
+        push_u64_dec(out, u.sysroot_files as u64);
+        out.push_str(",\"sysroot_bytes\":");
+        push_u64_dec(out, u.sysroot_bytes as u64);
+        out.push('}');
+    }
+
     /// Formats the workspace usage breakdown as compact JSON directly into `out`.
     pub fn write_usage_json_into(&self, out: &mut String) {
-        let u = self.usage();
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"total_files\":{},\"total_bytes\":{},\"source_files\":{},\"source_bytes\":{},\"macro_worker_files\":{},\"macro_worker_bytes\":{},\"archive_files\":{},\"archive_bytes\":{},\"sysroot_files\":{},\"sysroot_bytes\":{}}}",
-            u.total_files,
-            u.total_bytes,
-            u.source_files,
-            u.source_bytes,
-            u.macro_worker_files,
-            u.macro_worker_bytes,
-            u.archive_files,
-            u.archive_bytes,
-            u.sysroot_files,
-            u.sysroot_bytes,
-        );
+        self.append_usage_json_into(out);
     }
 
     /// Raises workspace file and writable byte budgets monotonically for large self-hosted builds.
@@ -596,7 +609,7 @@ impl Workspace {
             return Err(EEXIST);
         }
         self.insert(path, data)?;
-        self.inputs.insert(path.to_string());
+        self.inputs.insert(String::from(path));
         Ok(())
     }
 
@@ -619,7 +632,7 @@ impl Workspace {
         for name in self.step_inputs.drain(..) {
             self.inputs.remove(&name);
         }
-        self.inputs.insert(path.to_string());
+        self.inputs.insert(String::from(path));
         self.files.retain(|name, _| self.inputs.contains(name));
         self.dirs.clear();
         self.total_bytes = self.files.values().map(Vec::len).sum();
@@ -716,7 +729,7 @@ impl Workspace {
         if let Some(slot) = self.files.get_mut(path) {
             *slot = data;
         } else {
-            self.files.insert(path.to_string(), data);
+            self.files.insert(String::from(path), data);
         }
         Ok(())
     }
@@ -792,7 +805,7 @@ impl Workspace {
         if self.dirs.len() >= self.max_files {
             return Err(ENOSPC);
         }
-        self.dirs.insert(path.to_string());
+        self.dirs.insert(String::from(path));
         Ok(())
     }
 
@@ -843,9 +856,12 @@ impl Workspace {
             return Err(EEXIST);
         }
         let data = self.files.remove(from).expect("checked present");
-        let existing_to_len = self.files.get(to).map_or(0, Vec::len);
-        self.total_bytes = self.total_bytes.saturating_sub(existing_to_len);
-        self.files.insert(to.to_string(), data);
+        if let Some(slot) = self.files.get_mut(to) {
+            self.total_bytes = self.total_bytes.saturating_sub(slot.len());
+            *slot = data;
+        } else {
+            self.files.insert(String::from(to), data);
+        }
         Ok(())
     }
 
@@ -1302,14 +1318,14 @@ impl<'a> SpawnRequestRef<'a> {
     pub fn to_owned(&self) -> SpawnRequest {
         let mut args = Vec::with_capacity(self.args_count);
         for arg in self.iter_args() {
-            args.push(arg.to_string());
+            args.push(String::from(arg));
         }
         let mut envs = Vec::with_capacity(self.envs_count);
         for (k, v) in self.iter_envs() {
-            envs.push((k.to_string(), v.to_string()));
+            envs.push((String::from(k), String::from(v)));
         }
         SpawnRequest {
-            elf_path: self.elf_path.to_string(),
+            elf_path: String::from(self.elf_path),
             args,
             envs,
         }

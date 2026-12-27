@@ -15,12 +15,13 @@
 //!   every operation and zero-leak reclamation on container teardown.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use sha2::{Digest, Sha256};
+
+use crate::notices::push_u64_dec;
 
 /// Protocol and telemetry version of the Copy-on-Write snapshot page pool.
 pub const COW_POOL_VERSION: u32 = 1;
@@ -450,10 +451,12 @@ impl SnapshotBackingStore for DeterministicNvmeStore {
 #[cold]
 #[inline(never)]
 fn cold_backing_err(base_id: SnapshotBaseId, gfn: Gfn) -> CowPoolError {
-    CowPoolError::BackingStoreError(format!(
-        "simulated NVMe read error on base={} gfn={}",
-        base_id.0, gfn.0
-    ))
+    let mut msg = String::with_capacity(64);
+    msg.push_str("simulated NVMe read error on base=");
+    push_u64_dec(&mut msg, base_id.0);
+    msg.push_str(" gfn=");
+    push_u64_dec(&mut msg, gfn.0);
+    CowPoolError::BackingStoreError(msg)
 }
 
 #[cold]
@@ -464,8 +467,69 @@ fn cold_conservation_str(msg: &'static str) -> CowPoolError {
 
 #[cold]
 #[inline(never)]
-fn cold_conservation_fmt(args: fmt::Arguments<'_>) -> CowPoolError {
-    CowPoolError::ConservationViolation(format!("{args}"))
+fn cold_conservation_u64(prefix: &'static str, v0: u64, suffix: &'static str) -> CowPoolError {
+    let mut msg = String::with_capacity(prefix.len() + suffix.len() + 20);
+    msg.push_str(prefix);
+    push_u64_dec(&mut msg, v0);
+    msg.push_str(suffix);
+    CowPoolError::ConservationViolation(msg)
+}
+
+#[cold]
+#[inline(never)]
+fn cold_conservation_pair(p0: &'static str, v0: u64, p1: &'static str, v1: u64) -> CowPoolError {
+    let mut msg = String::with_capacity(p0.len() + p1.len() + 40);
+    msg.push_str(p0);
+    push_u64_dec(&mut msg, v0);
+    msg.push_str(p1);
+    push_u64_dec(&mut msg, v1);
+    CowPoolError::ConservationViolation(msg)
+}
+
+#[cold]
+#[inline(never)]
+fn cold_conservation_triple(
+    p0: &'static str,
+    v0: u64,
+    p1: &'static str,
+    v1: u64,
+    p2: &'static str,
+    v2: u64,
+    suffix: &'static str,
+) -> CowPoolError {
+    let mut msg = String::with_capacity(p0.len() + p1.len() + p2.len() + suffix.len() + 60);
+    msg.push_str(p0);
+    push_u64_dec(&mut msg, v0);
+    msg.push_str(p1);
+    push_u64_dec(&mut msg, v1);
+    msg.push_str(p2);
+    push_u64_dec(&mut msg, v2);
+    msg.push_str(suffix);
+    CowPoolError::ConservationViolation(msg)
+}
+
+#[cold]
+#[inline(never)]
+fn cold_conservation_capacity(
+    shared: usize,
+    private: usize,
+    free: usize,
+    total: usize,
+    capacity: usize,
+) -> CowPoolError {
+    let mut msg = String::with_capacity(96);
+    msg.push_str("shared(");
+    push_u64_dec(&mut msg, shared as u64);
+    msg.push_str(") + private(");
+    push_u64_dec(&mut msg, private as u64);
+    msg.push_str(") + free(");
+    push_u64_dec(&mut msg, free as u64);
+    msg.push_str(") = ");
+    push_u64_dec(&mut msg, total as u64);
+    msg.push_str(" != capacity(");
+    push_u64_dec(&mut msg, capacity as u64);
+    msg.push(')');
+    CowPoolError::ConservationViolation(msg)
 }
 
 /// Outcome of resolving a read or write access for one `(fork_id, gfn)`.
@@ -1423,14 +1487,13 @@ impl CowSnapshotPool {
         let free = self.free_frames_count();
         let total = self.shared_resident_frames + self.private_cow_frames + free;
         if total != self.capacity_frames || self.slots.len() > self.capacity_frames {
-            return Err(cold_conservation_fmt(format_args!(
-                "shared({}) + private({}) + free({}) = {} != capacity({})",
+            return Err(cold_conservation_capacity(
                 self.shared_resident_frames,
                 self.private_cow_frames,
                 free,
                 total,
-                self.capacity_frames
-            )));
+                self.capacity_frames,
+            ));
         }
 
         let slab_pages: usize = self.frame_slabs.iter().map(Vec::len).sum();
@@ -1469,33 +1532,41 @@ impl CowSnapshotPool {
         while cur_free != NONE_U32 {
             let idx = cur_free as usize;
             if idx >= self.slots.len() {
-                return Err(cold_conservation_fmt(format_args!(
-                    "free list contains out-of-range slot {}",
-                    idx
-                )));
+                return Err(cold_conservation_u64(
+                    "free list contains out-of-range slot ",
+                    idx as u64,
+                    "",
+                ));
             }
             if get_seen(seen_words, idx) != 0 {
-                return Err(cold_conservation_fmt(format_args!(
-                    "duplicate free slot {}",
-                    idx
-                )));
+                return Err(cold_conservation_u64(
+                    "duplicate free slot ",
+                    idx as u64,
+                    "",
+                ));
             }
             set_seen(seen_words, idx, 1);
             let SlotState::Free { next_free } = self.slots[idx].state else {
-                return Err(cold_conservation_fmt(format_args!(
-                    "slot {} on free list has active state",
-                    idx
-                )));
+                return Err(cold_conservation_u64(
+                    "slot ",
+                    idx as u64,
+                    " on free list has active state",
+                ));
             };
             free_chain_count += 1;
             cur_free = next_free;
         }
         let unallocated = self.capacity_frames - self.slots.len();
         if free_chain_count + unallocated != free {
-            return Err(cold_conservation_fmt(format_args!(
-                "free chain({}) + unallocated({}) != free({})",
-                free_chain_count, unallocated, free
-            )));
+            return Err(cold_conservation_triple(
+                "free chain(",
+                free_chain_count as u64,
+                ") + unallocated(",
+                unallocated as u64,
+                ") != free(",
+                free as u64,
+                ")",
+            ));
         }
 
         let mut counted_shared = 0usize;
@@ -1504,10 +1575,7 @@ impl CowSnapshotPool {
             match slot.state {
                 SlotState::Free { .. } => {
                     if get_seen(seen_words, idx) != 1 {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "orphaned free slot {}",
-                            idx
-                        )));
+                        return Err(cold_conservation_u64("orphaned free slot ", idx as u64, ""));
                     }
                 }
                 SlotState::SharedBase {
@@ -1517,34 +1585,41 @@ impl CowSnapshotPool {
                     ..
                 } => {
                     if get_seen(seen_words, idx) != 0 {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "slot {} appears in both free list and active shared state",
-                            idx
-                        )));
+                        return Err(cold_conservation_u64(
+                            "slot ",
+                            idx as u64,
+                            " appears in both free list and active shared state",
+                        ));
                     }
                     set_seen(seen_words, idx, 2);
                     counted_shared += 1;
                     if self.lookup_shared_slot(base_id, gfn) != Some(idx as u32) {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "shared_index mismatch for base={} gfn={}",
-                            base_id.0, gfn.0
-                        )));
+                        return Err(cold_conservation_pair(
+                            "shared_index mismatch for base=",
+                            base_id.0,
+                            " gfn=",
+                            gfn.0,
+                        ));
                     }
                     let Some(base) = self.bases.get(base_slot as usize).and_then(Option::as_ref)
                     else {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "shared frame {} references unregistered base slot {}",
-                            idx + 1,
-                            base_slot
-                        )));
+                        return Err(cold_conservation_pair(
+                            "shared frame ",
+                            (idx + 1) as u64,
+                            " references unregistered base slot ",
+                            u64::from(base_slot),
+                        ));
                     };
                     if base.descriptor.base_id != base_id {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "shared frame {} base_id {} mismatches slot base_id {}",
-                            idx + 1,
+                        return Err(cold_conservation_triple(
+                            "shared frame ",
+                            (idx + 1) as u64,
+                            " base_id ",
                             base_id.0,
-                            base.descriptor.base_id.0
-                        )));
+                            " mismatches slot base_id ",
+                            base.descriptor.base_id.0,
+                            "",
+                        ));
                     }
                 }
                 SlotState::PrivateCow {
@@ -1553,29 +1628,34 @@ impl CowSnapshotPool {
                     gfn,
                 } => {
                     if get_seen(seen_words, idx) != 0 {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "slot {} appears in both free list and active private state",
-                            idx
-                        )));
+                        return Err(cold_conservation_u64(
+                            "slot ",
+                            idx as u64,
+                            " appears in both free list and active private state",
+                        ));
                     }
                     set_seen(seen_words, idx, 3);
                     counted_private += 1;
                     let Some(fork_slot) = self.fork_slot_of(fork_id) else {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "private frame {} owned by missing fork {}",
-                            idx + 1,
-                            fork_id.0
-                        )));
+                        return Err(cold_conservation_pair(
+                            "private frame ",
+                            (idx + 1) as u64,
+                            " owned by missing fork ",
+                            fork_id.0,
+                        ));
                     };
                     let fork = &self.fork_slots[fork_slot];
                     if fork.base_id != base_id || fork.private_pages.get(gfn.0) != Some(idx as u32)
                     {
-                        return Err(cold_conservation_fmt(format_args!(
-                            "private frame {} ownership mismatch for fork {} gfn {}",
-                            idx + 1,
+                        return Err(cold_conservation_triple(
+                            "private frame ",
+                            (idx + 1) as u64,
+                            " ownership mismatch for fork ",
                             fork_id.0,
-                            gfn.0
-                        )));
+                            " gfn ",
+                            gfn.0,
+                            "",
+                        ));
                     }
                 }
             }
@@ -1616,22 +1696,26 @@ impl CowSnapshotPool {
         for &fork_slot in &self.active_forks {
             let fork = &self.fork_slots[fork_slot as usize];
             if !fork.active {
-                return Err(cold_conservation_fmt(format_args!(
-                    "inactive fork {} present in active_forks",
-                    fork.fork_id.0
-                )));
+                return Err(cold_conservation_u64(
+                    "inactive fork ",
+                    fork.fork_id.0,
+                    " present in active_forks",
+                ));
             }
             let Some(base) = self.bases.get(fork.base_slot).and_then(Option::as_ref) else {
-                return Err(cold_conservation_fmt(format_args!(
-                    "fork {} references missing base slot {}",
-                    fork.fork_id.0, fork.base_slot
-                )));
+                return Err(cold_conservation_pair(
+                    "fork ",
+                    fork.fork_id.0,
+                    " references missing base slot ",
+                    fork.base_slot as u64,
+                ));
             };
             if base.descriptor.base_id != fork.base_id {
-                return Err(cold_conservation_fmt(format_args!(
-                    "fork {} base mismatch",
-                    fork.fork_id.0
-                )));
+                return Err(cold_conservation_u64(
+                    "fork ",
+                    fork.fork_id.0,
+                    " base mismatch",
+                ));
             }
             fork_counts_per_base[fork.base_slot] += 1;
         }
@@ -1641,12 +1725,15 @@ impl CowSnapshotPool {
                 continue;
             };
             if base.active_fork_count != fork_counts_per_base[base_slot] {
-                return Err(cold_conservation_fmt(format_args!(
-                    "base {} active_fork_count {} != actual {}",
+                return Err(cold_conservation_triple(
+                    "base ",
                     base.descriptor.base_id.0,
-                    base.active_fork_count,
-                    fork_counts_per_base[base_slot]
-                )));
+                    " active_fork_count ",
+                    base.active_fork_count as u64,
+                    " != actual ",
+                    fork_counts_per_base[base_slot] as u64,
+                    "",
+                ));
             }
             let mut cur = base.shared_head;
             let mut prev = NONE_U32;
@@ -1675,10 +1762,15 @@ impl CowSnapshotPool {
                 cur = base_next;
             }
             if count != base.shared_resident_count {
-                return Err(cold_conservation_fmt(format_args!(
-                    "base {} shared_resident_count {} != walked {}",
-                    base.descriptor.base_id.0, base.shared_resident_count, count
-                )));
+                return Err(cold_conservation_triple(
+                    "base ",
+                    base.descriptor.base_id.0,
+                    " shared_resident_count ",
+                    base.shared_resident_count as u64,
+                    " != walked ",
+                    count as u64,
+                    "",
+                ));
             }
             base_shared_sum += count;
         }

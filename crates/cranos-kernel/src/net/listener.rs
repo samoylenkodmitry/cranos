@@ -7,6 +7,10 @@ use super::{
 };
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use cranos_runtime::kernel_bridge_winagent_net_hotpath::{
+    NewRenoRecoveryState, TcpAckEvalInput, TcpAckStep, evaluate_established_tcp_ack,
+    parse_tcp_segment_header, select_best_eviction_candidate,
+};
 use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     API_CONN_RETAIN_CAP, clear_with_bounded_retention,
     http_request_wants_keep_alive as parse_http_keep_alive, parse_complete_http_request_len,
@@ -50,6 +54,26 @@ pub(super) enum Recovery {
     Counting(u8),
     Pending { recover_seq: u32 },
     Sent { recover_seq: u32 },
+}
+
+impl Recovery {
+    #[inline]
+    const fn to_runtime(self) -> NewRenoRecoveryState {
+        match self {
+            Self::Counting(c) => NewRenoRecoveryState::Counting(c),
+            Self::Pending { recover_seq } => NewRenoRecoveryState::Pending { recover_seq },
+            Self::Sent { recover_seq } => NewRenoRecoveryState::Sent { recover_seq },
+        }
+    }
+
+    #[inline]
+    const fn from_runtime(state: NewRenoRecoveryState) -> Self {
+        match state {
+            NewRenoRecoveryState::Counting(c) => Self::Counting(c),
+            NewRenoRecoveryState::Pending { recover_seq } => Self::Pending { recover_seq },
+            NewRenoRecoveryState::Sent { recover_seq } => Self::Sent { recover_seq },
+        }
+    }
 }
 
 pub(super) struct ApiConn {
@@ -303,29 +327,27 @@ impl NetStack {
         src_ip: [u8; 4],
         tcp: &[u8],
     ) {
-        if tcp.len() < 20 {
+        let Some(hdr) = parse_tcp_segment_header(tcp) else {
             return;
-        }
-        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        };
         if !self.listeners_enabled() {
             return;
         }
+        let (src_port, dst_port, seq, ack_num, flags, peer_wnd, payload) = (
+            hdr.src_port,
+            hdr.dst_port,
+            hdr.seq,
+            hdr.ack_num,
+            hdr.flags,
+            hdr.peer_wnd,
+            hdr.payload,
+        );
         if dst_port != API_PORT
             && dst_port != CRANVR_PORT
             && (dst_port == 0 || dst_port != self.vnc_port())
         {
             return;
         }
-        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-        let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-        let data_off = ((tcp[12] >> 4) as usize) * 4;
-        if data_off < 20 || data_off > tcp.len() {
-            return;
-        }
-        let flags = tcp[13];
-        let peer_wnd = u16::from_be_bytes([tcp[14], tcp[15]]) as u32;
-        let payload = &tcp[data_off..];
         let now = cpu::now_nanos();
         LAST_REMOTE_ACTIVITY_NS.store(now, Ordering::Release);
         let tuple = TcpTuple {
@@ -384,13 +406,12 @@ impl NetStack {
                     None => {
                         // Reclaim the lowest-value half-open or idle HTTP slot so silent clients
                         // or persistent pools can never starve new incoming connections.
-                        let victim = self
-                            .api_conns
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, c)| c.eviction_priority().map(|prio| (i, prio)))
-                            .min_by_key(|&(_, prio)| prio)
-                            .map(|(i, _)| i);
+                        let victim = select_best_eviction_candidate(
+                            self.api_conns
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| (i, c.eviction_priority())),
+                        );
                         let Some(i) = victim else {
                             self.receive.full += 1;
                             return;
@@ -407,11 +428,7 @@ impl NetStack {
                 },
             };
             // Parse TCP SYN options (MSS kind=2, RFC 7323 Window Scale kind=3)
-            let syn_opts = if data_off > 20 {
-                parse_tcp_syn_options(&tcp[20..data_off], TCP_MSS)
-            } else {
-                parse_tcp_syn_options(&[], TCP_MSS)
-            };
+            let syn_opts = parse_tcp_syn_options(hdr.options, TCP_MSS);
             let isn = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
             let peer_seq = seq.wrapping_add(1);
             let kind = if dst_port == VNC_PORT {
@@ -482,7 +499,6 @@ impl NetStack {
             }
         } else if (flags & TCP_ACK) != 0 {
             let c = &mut self.api_conns[idx];
-            let delta = ack_num.wrapping_sub(c.our_una) as usize;
             if c.state == ApiConnState::FinWait {
                 if ack_num == c.our_una || (flags & TCP_FIN) != 0 {
                     if (flags & TCP_FIN) != 0 {
@@ -496,54 +512,71 @@ impl NetStack {
                     return;
                 }
             } else {
-                let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
+                let can_pipeline_http = c.kind == ConnKind::Http
+                    && c.state == ApiConnState::Established
+                    && !c.close_after_tx
+                    && c.waits_for_change.is_none()
+                    && !c.rx_buf.is_empty();
+                let step = evaluate_established_tcp_ack(TcpAckEvalInput {
+                    our_una: c.our_una,
+                    ack_num,
+                    tx_acked: c.tx_acked,
+                    tx_sent: c.tx_sent,
+                    tx_buf_len: c.tx_buf.len(),
+                    recovery: c.recovery.to_runtime(),
+                    payload_empty: payload.is_empty(),
+                    flags,
+                    tcp_syn: TCP_SYN,
+                    tcp_fin: TCP_FIN,
+                    peer_wnd: c.peer_wnd,
+                    previous_window,
+                    seq,
+                    peer_seq: c.peer_seq,
+                    our_nxt: c.our_nxt(),
+                    can_pipeline_http,
+                });
                 let mut dispatch_pipelined = false;
-                if delta > 0 && delta <= in_flight {
-                    c.tx_acked += delta;
-                    c.our_una = ack_num;
-                    c.last_tx_ns = now;
-                    // RFC 6582 NewReno: a partial ACK within an active recovery window immediately
-                    // schedules the next missing segment instead of waiting for 3 more dupacks/RTO.
-                    c.recovery = match c.recovery {
-                        Recovery::Pending { recover_seq } | Recovery::Sent { recover_seq }
-                            if (ack_num.wrapping_sub(recover_seq) as i32) < 0
-                                && c.tx_acked < c.tx_sent =>
-                        {
-                            Recovery::Pending { recover_seq }
-                        }
-                        _ => Recovery::Counting(0),
-                    };
-                    // O(1) compaction: clear immediately when drained, or amortize once >256 KiB acked
-                    if c.tx_acked == c.tx_buf.len() {
-                        c.tx_buf.clear();
+                match step {
+                    TcpAckStep::AdvanceClear {
+                        new_una,
+                        recovery,
+                        pipeline,
+                    } => {
+                        c.our_una = new_una;
+                        c.last_tx_ns = now;
+                        c.recovery = Recovery::from_runtime(recovery);
+                        clear_with_bounded_retention(&mut c.tx_buf, API_CONN_RETAIN_CAP);
                         c.tx_acked = 0;
                         c.tx_sent = 0;
-                        dispatch_pipelined = c.kind == ConnKind::Http
-                            && c.state == ApiConnState::Established
-                            && !c.close_after_tx
-                            && c.waits_for_change.is_none()
-                            && !c.rx_buf.is_empty();
-                    } else if c.tx_acked >= 262_144 && c.tx_acked * 2 >= c.tx_buf.len() {
-                        c.tx_buf.drain(..c.tx_acked);
-                        c.tx_sent -= c.tx_acked;
+                        dispatch_pipelined = pipeline;
+                    }
+                    TcpAckStep::AdvanceDrain {
+                        new_una,
+                        drain_len,
+                        new_tx_sent,
+                        recovery,
+                    } => {
+                        c.our_una = new_una;
+                        c.last_tx_ns = now;
+                        c.recovery = Recovery::from_runtime(recovery);
+                        c.tx_buf.drain(..drain_len);
+                        c.tx_sent = new_tx_sent;
                         c.tx_acked = 0;
                     }
-                } else if delta == 0
-                    && in_flight > 0
-                    && payload.is_empty()
-                    && flags & (TCP_SYN | TCP_FIN) == 0
-                    && c.peer_wnd != 0
-                    && c.peer_wnd == previous_window
-                    && seq == c.peer_seq
-                    && let Recovery::Counting(count) = c.recovery
-                {
-                    // RFC 5681 sections 2 and 3.2. Window updates do not report loss.
-                    let recover_seq = c.our_nxt();
-                    c.recovery = if count == 2 {
-                        Recovery::Pending { recover_seq }
-                    } else {
-                        Recovery::Counting(count + 1)
-                    };
+                    TcpAckStep::AdvanceKeep {
+                        new_una,
+                        new_tx_acked,
+                        recovery,
+                    } => {
+                        c.our_una = new_una;
+                        c.last_tx_ns = now;
+                        c.tx_acked = new_tx_acked;
+                        c.recovery = Recovery::from_runtime(recovery);
+                    }
+                    TcpAckStep::UpdateRecovery(recovery) => {
+                        c.recovery = Recovery::from_runtime(recovery);
+                    }
+                    TcpAckStep::Ignored => {}
                 }
                 if dispatch_pipelined {
                     self.dispatch_received(idx);

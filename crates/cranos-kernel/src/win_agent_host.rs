@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::guest_eth::GuestEthBridge;
 use cranos_runtime::guest_tcp::{LocalTcpServer, TcpEvent, WIN_AGENT_TCP_PORT};
+use cranos_runtime::kernel_bridge_winagent_net_hotpath::with_reconnect_proofs_and_receipts;
 use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     build_unmap_meta_v2, clear_with_bounded_retention, derive_win_app_label,
     encode_heartbeat_ack_frame, encode_heartbeat_frame, encode_hello_ack_frame,
@@ -30,7 +31,7 @@ use cranos_runtime::win_agent_proto::{
 };
 use cranos_runtime::win_lifecycle::{
     AgentGen, EnvId, EnvPhase, InputOwner, InputRouteResult, RequestId, RunId, SessionGen,
-    WindowContinuityProof, WindowsEnvController, WindowsLaunchInbox,
+    WindowsEnvController, WindowsLaunchInbox,
 };
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, MetaResultV2, PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentV2, REQUEST_SHIFT,
@@ -239,7 +240,7 @@ pub fn app_labels_for_binding(binding: Binding, active_launch_ids: &[u32]) -> Ve
     if q.active_binding != Some(binding) {
         return Vec::new();
     }
-    let mut labels = Vec::new();
+    let mut labels = Vec::with_capacity(active_launch_ids.len());
     for &launch_id in active_launch_ids {
         if launch_id != 0
             && let Some(lbl) = q.launches.label_for_window(launch_id)
@@ -558,7 +559,7 @@ impl WinAgentHost {
                 let releases = self.ctrl.leave_recovery_desktop();
                 for code in releases
                     .into_iter()
-                    .chain(core::mem::take(&mut self.held_raw_desktop_keys))
+                    .chain(self.held_raw_desktop_keys.drain(..))
                 {
                     if !self.pending_desktop_key_releases.contains(&code) {
                         self.pending_desktop_key_releases.push(code);
@@ -750,7 +751,7 @@ impl WinAgentHost {
         // 5. If input just transitioned into MultiWindowAgent (from sign-in or RecoveryDesktop),
         //    queue exact PS/2 key-up releases for any keys still held on the direct GOP desktop.
         if !was_agent_owner && matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_)) {
-            for code in core::mem::take(&mut self.held_raw_desktop_keys) {
+            for code in self.held_raw_desktop_keys.drain(..) {
                 if !self.pending_desktop_key_releases.contains(&code) {
                     self.pending_desktop_key_releases.push(code);
                 }
@@ -826,7 +827,7 @@ impl WinAgentHost {
             self.local_to_host.clear();
             return;
         };
-        for link in core::mem::take(&mut self.local_to_host) {
+        for link in self.local_to_host.drain(..) {
             let unmap = build_unmap_meta_v2(link.local_win_id, link.host_token);
             let _ = live_window::handle_meta_v2_result(b, &unmap);
             self.ctrl.unmap_window(link.host_id);
@@ -874,15 +875,14 @@ impl WinAgentHost {
                 self.active_negotiated_caps = negotiated_caps;
 
                 if self.ever_connected {
-                    let proofs: Vec<(RunId, WindowContinuityProof)> = live_windows
-                        .iter()
-                        .map(|&(rid, p)| (RunId(rid), p))
-                        .collect();
-                    let receipts: Vec<RequestId> =
-                        completed_receipts.iter().copied().map(RequestId).collect();
-                    let summary = self
-                        .ctrl
-                        .on_agent_reconnected(sgen, agen, &proofs, &receipts);
+                    let summary = with_reconnect_proofs_and_receipts(
+                        live_windows,
+                        completed_receipts,
+                        |proofs, receipts| {
+                            self.ctrl
+                                .on_agent_reconnected(sgen, agen, proofs, receipts)
+                        },
+                    );
                     if let Some(b) = binding {
                         for retired in &summary.retired_host_ids {
                             if let Some(pos) =

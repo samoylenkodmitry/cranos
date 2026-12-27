@@ -75,13 +75,13 @@ impl HomeSource {
     }
 
     pub fn display_location(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(32);
         format_home_display_location_into(self.location_view(), &mut out);
         out
     }
 
     pub fn short_name(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(32);
         format_home_short_name_into(self.location_view(), &mut out);
         out
     }
@@ -102,8 +102,8 @@ type FileHome = (Id, VolumeBacking, HomeSource);
 fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
     let mut found = Vec::new();
     let mut failed = None;
-    let mut dir = String::new();
-    let mut full_path = String::new();
+    let mut dir = String::with_capacity(32);
+    let mut full_path = String::with_capacity(80);
     let mut skip = |error| {
         if !matches!(error, "path not found" | "not a directory" | "not a regular file") {
             failed = Some(error);
@@ -199,7 +199,9 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
         })
         .collect();
 
-    for (id, backing, source) in scan_file_backed_homes().0 {
+    let file_homes = scan_file_backed_homes().0;
+    out.reserve(file_homes.len());
+    for (id, backing, source) in file_homes {
         out.push(DiscoveredHome {
             id,
             source,
@@ -337,7 +339,7 @@ pub async fn ready(id: Id) -> Result<Volume, String> {
         if error == file_claim::NEEDS_SERVICE {
             let started = crate::storage_bridge::ensure_service_ready().await;
             started.map_err(|reason| {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(error.len() + reason.len() + 2);
                 format_space_joined_into(error, &reason, &mut msg);
                 msg
             })?;

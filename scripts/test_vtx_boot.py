@@ -2600,6 +2600,103 @@ def run_test(
                     flush=True,
                 )
 
+            # 38. Intel VT-x Phase 39: First-Start Coalesced Read-Ahead Hint, One-Shot GPU Driver
+            #     Warm-Up, 64 MiB Memory-Return & Multi-Boot Hint Resilience Gate + Real Intel
+            #     Block-Hint Coalescing Parity (CRNVTX39)!
+            p39_code, raw_p39 = client.post_json("/vm/vtx_readahead_hint_driver_warmup_probe", {})
+            p39_resp = json.loads(raw_p39)
+            print(
+                f"POST /vm/vtx_readahead_hint_driver_warmup_probe -> HTTP {p39_code}: {json.dumps(p39_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p39_code == 200, (p39_code, p39_resp)
+                assert p39_resp["supported"] is True, p39_resp
+                assert p39_resp["ok"] is True, p39_resp
+                assert p39_resp["error"] is None, p39_resp
+                assert p39_resp["vtx_readahead_parity_ok"] is True, p39_resp
+                assert p39_resp["arena_bytes_mid"] == 0, p39_resp
+                assert p39_resp["all_4_simultaneous"] is True, p39_resp
+                p39_apics = [
+                    p39_resp["readahead_hint_host_apic"],
+                    p39_resp["ovmf_driver_warmup_host_apic"],
+                    p39_resp["second_boot_recapture_host_apic"],
+                    p39_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p39_apics)) == 4, p39_resp
+                assert p39_resp["interactive_vpid"] > 0, p39_resp
+                assert p39_resp["ovmf_vpid"] > 0, p39_resp
+                assert p39_resp["interactive_vpid"] != p39_resp["ovmf_vpid"], p39_resp
+                assert p39_resp["interactive_ok"] is True, p39_resp
+                assert p39_resp["ovmf_ok"] is True, p39_resp
+                assert p39_resp["ovmf_pid"] == 4001, p39_resp
+                assert 0 < p39_resp["interactive_p99_us"] < 8_330, p39_resp
+                assert p39_resp["interactive_budget_violations"] == 0, p39_resp
+                assert p39_resp["pieces_staged_ok"] >= 120, p39_resp
+                assert p39_resp["backpressure_pauses_ok"] >= 40, p39_resp
+                assert p39_resp["readahead_hit_reads"] >= 120, p39_resp
+                assert p39_resp["readahead_miss_reads"] >= 60, p39_resp
+                assert p39_resp["ram_returns_ok"] >= 40, p39_resp
+                assert 0 < p39_resp["max_piece_bytes"] <= 1_048_576, p39_resp
+                assert 0 < p39_resp["peak_prefetch_bytes"] <= 67_108_864, p39_resp
+                assert p39_resp["unreturned_prefetch_bytes"] == 0, p39_resp
+                assert p39_resp["unread_eviction_rejects"] >= 80, p39_resp
+                assert p39_resp["stale_hint_byte_rejects"] >= 80, p39_resp
+                assert p39_resp["miss_starvation_rejects"] >= 80, p39_resp
+                assert p39_resp["cap_overrun_rejects"] >= 160, p39_resp
+                assert p39_resp["warmups_verified_ok"] >= 120, p39_resp
+                assert 0 < p39_resp["max_first_gpu_after_warmup_us"] <= 165_000, p39_resp
+                assert p39_resp["min_cold_gpu_baseline_us"] >= 280_000, p39_resp
+                assert (
+                    p39_resp["max_first_gpu_after_warmup_us"]
+                    < p39_resp["min_cold_gpu_baseline_us"]
+                ), p39_resp
+                assert p39_resp["standby_procs_at_rest"] == 0, p39_resp
+                assert p39_resp["leaked_warmup_proc_rejects"] >= 160, p39_resp
+                assert p39_resp["card_awake_rejects"] >= 80, p39_resp
+                assert p39_resp["cold_regression_rejects"] >= 160, p39_resp
+                assert p39_resp["second_boot_hits_ok"] >= 60, p39_resp
+                assert p39_resp["image_replacement_fallbacks_ok"] >= 60, p39_resp
+                assert p39_resp["early_exit_reclaims_ok"] >= 60, p39_resp
+                assert p39_resp["corrupt_list_recoveries_ok"] >= 60, p39_resp
+                assert p39_resp["leaked_prefetch_ram_bytes"] == 0, p39_resp
+                assert p39_resp["cross_image_poison_rejects"] >= 160, p39_resp
+                assert p39_resp["early_exit_leak_rejects"] >= 80, p39_resp
+                assert p39_resp["corrupt_list_fail_rejects"] >= 160, p39_resp
+                assert p39_resp["total_invalid_probes_rejected"] >= 1280, p39_resp
+                assert p39_resp["prefix_json_preserved_ok"] is True, p39_resp
+                assert p39_resp["crnvtx39_receipt_ok"] is True, p39_resp
+                assert p39_resp["crnvtx39_tamper_rejected"] is True, p39_resp
+                assert p39_resp["arena_bytes_after"] == 0, p39_resp
+                print(
+                    f"PASS Intel VT-x Phase 39 Read-Ahead Hint + One-Shot Warmup + 64 MiB Return Gate (CRNVTX39): "
+                    f"real_linux={p39_resp['real_linux_present']} ovmf={p39_resp['ovmf_present']} "
+                    f"rh_parity={p39_resp['vtx_readahead_parity_ok']} "
+                    f"4x_sim=(apics:{p39_apics}) p99={p39_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"hint=(staged:{p39_resp['pieces_staged_ok']},pause:{p39_resp['backpressure_pauses_ok']},"
+                    f"hits:{p39_resp['readahead_hit_reads']},miss:{p39_resp['readahead_miss_reads']},"
+                    f"piece:{p39_resp['max_piece_bytes']}B<=1MiB,peak:{p39_resp['peak_prefetch_bytes']}B<=64MiB,unret:0) "
+                    f"wu=(ok:{p39_resp['warmups_verified_ok']},{p39_resp['max_first_gpu_after_warmup_us']}us<=165ms,"
+                    f"cold>={p39_resp['min_cold_gpu_baseline_us']}us,standby:0) "
+                    f"res=(b2:{p39_resp['second_boot_hits_ok']},repl:{p39_resp['image_replacement_fallbacks_ok']},"
+                    f"early:{p39_resp['early_exit_reclaims_ok']},corrupt:{p39_resp['corrupt_list_recoveries_ok']},leak:0) "
+                    f"rej={p39_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p39_resp['arena_bytes_mid']},after:{p39_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p39_code == 501, (p39_code, p39_resp)
+                assert p39_resp["supported"] is False, p39_resp
+                assert p39_resp["ok"] is False, p39_resp
+                assert isinstance(p39_resp["error"], str) and p39_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p39_resp
+                print(
+                    f"PASS Intel VT-x Phase 39 ReadAhead/Warmup/Resilience probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p39_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

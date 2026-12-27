@@ -18,8 +18,8 @@ use cranos_runtime::venus_bridge::{
     CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, VenusBridge, VirtioGpuConfig,
 };
 
-use crate::npt::NptTable;
 use super::{SplitQueue, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev};
+use crate::npt::NptTable;
 
 const VIRTIO_DEV_GPU: u32 = 16;
 const MAX_VENUS_REQ_BYTES: usize = 1024 * 1024;
@@ -49,7 +49,7 @@ impl VenusDevice {
             shm,
             shm_sel: 0,
             config: VirtioGpuConfig::for_venus_client(local_only, cfg!(feature = "venus-output")),
-            pending: Vec::new(),
+            pending: Vec::with_capacity(8),
             req_scratch: Vec::new(),
             reply_scratch: Vec::new(),
             local_only,
@@ -111,9 +111,9 @@ impl VenusDevice {
             let Some(head) = (unsafe { self.dev.queues[0].pop_avail(mem) }) else {
                 break;
             };
-            let Some((resp_descs, resp_cap)) =
-                (unsafe { read_venus_chain(&self.dev.queues[0], head, mem, &mut self.req_scratch) })
-            else {
+            let Some((resp_descs, resp_cap)) = (unsafe {
+                read_venus_chain(&self.dev.queues[0], head, mem, &mut self.req_scratch)
+            }) else {
                 crate::kprintln!("[venus-gpu] rejected descriptor chain head={head}");
                 if unsafe { self.dev.queues[0].push_used(mem, head, 0) } {
                     self.dev.irq_status |= 1;
@@ -145,8 +145,6 @@ impl VenusDevice {
         self.local_only
     }
 
-    /// Drains ready completions for this guest, applies every [`GuestNptAction`] on `npt` with
-    /// `flush_tlb` before pushing the VirtIO used descriptor, and raises IRQ 7 when progress occurs.
     pub(super) unsafe fn pump_completions(
         &mut self,
         npt: &mut NptTable,
@@ -226,12 +224,8 @@ impl VenusDevice {
             }
             let desc_slice = pending.descs.as_slice();
             for &(addr, len) in desc_slice {
-                let _ = npt.ensure_ram_range_writable_with(
-                    addr,
-                    len,
-                    &mut alloc_frame,
-                    &mut flush_tlb,
-                );
+                let _ =
+                    npt.ensure_ram_range_writable_with(addr, len, &mut alloc_frame, &mut flush_tlb);
             }
             if self.dev.queues[0].ready && self.dev.queues[0].num > 0 {
                 let used_bytes = venus_used_ring_bytes(self.dev.queues[0].num);

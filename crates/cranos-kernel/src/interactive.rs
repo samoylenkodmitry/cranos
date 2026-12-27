@@ -472,14 +472,13 @@ pub async fn install(
         cranos_runtime::builder::BuildBackend::LinuxGuest => &linux_files,
         cranos_runtime::builder::BuildBackend::NativeProcess => &native_files,
     };
-    let mut result = build_service::run_workspace(build_service::WorkspaceRequest::sandbox_app(
-        backend, files,
-    ))
-    .await?;
+    let mut result =
+        build_service::run_workspace(build_service::WorkspaceRequest::sandbox_app(backend, files))
+            .await?;
     // The SVM runner has verified this guest's lease. Other applications
     // may still hold independent arena reservations.
-    let bytes = take_named_output_bytes(&mut result.out_files, "app.elf")
-        .map_err(|_| "missing app.elf")?;
+    let bytes =
+        take_named_output_bytes(&mut result.out_files, "app.elf").map_err(|_| "missing app.elf")?;
     if bytes.len() > ELF_MAX {
         return Err("app ELF exceeds 128 KiB".into());
     }
@@ -815,7 +814,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                             state.add_listener(move |value| draft_changed(surface, &value.text));
                             state
                         })
-                        .with(|v| v.clone());
+                        .with(|v| *v);
                         (Some(field), None)
                     }
                     Content::Display(text) => (None, Some(Rc::new(text))),
@@ -840,16 +839,28 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                     Modifier::empty(),
                     move || {
                         if undo {
-                            PushButton(String::new(), "Undo".into(), ButtonKind::Normal, true, move || {
-                                click(surface, Control::Undo);
-                            });
+                            PushButton(
+                                String::new(),
+                                "Undo".into(),
+                                ButtonKind::Normal,
+                                true,
+                                move || {
+                                    click(surface, Control::Undo);
+                                },
+                            );
                         }
-                        PushButton(String::new(), save_label.into(), ButtonKind::Normal, true, move || {
-                            click(surface, Control::Save);
-                        });
+                        PushButton(
+                            String::new(),
+                            save_label.into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || {
+                                click(surface, Control::Save);
+                            },
+                        );
                     },
                     move || {
-                        let (editor, display) = (editor.clone(), display.clone());
+                        let display = display.clone();
                         let (count, labels) = (Rc::clone(&count), Arc::clone(&labels));
                         Column(
                             Modifier::empty().fill_max_size().padding(space::L),
@@ -857,9 +868,9 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                 .vertical_arrangement(LinearArrangement::spaced_by(space::M)),
                             move || {
                                 let p = palette();
-                                if let Some(editor) = &editor {
+                                if let Some(editor) = editor {
                                     BasicTextField(
-                                        editor.clone(),
+                                        editor,
                                         Modifier::empty()
                                             .test_tag("app:input")
                                             .fill_max_width()
@@ -875,7 +886,11 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                         text(p.label, 18.0),
                                     );
                                 } else if let Some(display) = &display {
-                                    Text((**display).clone(), Modifier::empty(), text(p.label, 44.0));
+                                    Text(
+                                        (**display).clone(),
+                                        Modifier::empty(),
+                                        text(p.label, 44.0),
+                                    );
                                 }
                                 let count = Rc::clone(&count);
                                 Row(
@@ -899,7 +914,6 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                     },
                                 );
                                 let labels = Arc::clone(&labels);
-                                let editor = editor.clone();
                                 Row(
                                     Modifier::empty().fill_max_width(),
                                     RowSpec::default()
@@ -911,14 +925,13 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                             } else {
                                                 ButtonKind::Normal
                                             };
-                                            let input = editor.clone();
                                             PushButton(
                                                 String::new(),
                                                 label.clone(),
                                                 kind,
                                                 true,
                                                 move || {
-                                                    click(surface, Control::Button(i, input.clone()));
+                                                    click(surface, Control::Button(i, editor));
                                                 },
                                             );
                                         }

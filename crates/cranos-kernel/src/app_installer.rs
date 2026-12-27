@@ -9,28 +9,19 @@
 //! A package can run foreign code in the builder. The builder reaches the internet and one empty
 //! folder. The kernel checks the result, moves the image into place and registers it.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::app_config_bridge_hotpath::{
     ActiveInstallView, InstallerHitView, InstallerJobView, InstallerSnapshotView,
     starts_with_ascii_ignore_case, write_installer_job_json, write_installer_snapshot_json,
     write_json_err_message_line, write_json_ok_message_line, write_percent_encoded_into,
     write_target_note_into,
-};
-use cranos_runtime::ui_apps_drvhost_hotpath::{
-    InstallerCatalogRowSpec, write_api_http_err_into, write_image_path_into, write_images_dir_into,
-    write_install_complete_notice_into, write_install_folder_path_into,
-    write_installer_catalog_row_into, write_installer_found_status_into, write_joined2_into,
-    write_joined_slice_into, write_prefixed_str_into, write_suffixed_str_into,
-    write_wrapped_str_into,
-};
-use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
-    TopAurSlots, write_installing_status_for_target_into,
 };
 use cranos_runtime::app_model::{ContainerProfile, ContainerTarget, add_app_to_container};
 use cranos_runtime::home_volume::{HomeVolumePlan, plan_home_volumes};
@@ -51,11 +42,20 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_installer_not_in_container_err_into, write_installer_starting_storage_status_into,
     write_installer_stopping_err_into,
 };
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
+    TopAurSlots, write_installing_status_for_target_into,
+};
 use cranos_runtime::linux_app::{
-    ImageUse, InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
-    plan_install, register_install,
+    ImageUse, InstalledEntry, format_catalog, install_folder, is_install_folder, package_app,
+    package_image, plan_install, register_install,
 };
 use cranos_runtime::net_tasks::DesktopSearchState;
+use cranos_runtime::ui_apps_drvhost_hotpath::{
+    InstallerCatalogRowSpec, write_api_http_err_into, write_image_path_into, write_images_dir_into,
+    write_install_complete_notice_into, write_install_folder_path_into,
+    write_installer_catalog_row_into, write_installer_found_status_into, write_joined_slice_into,
+    write_joined2_into, write_prefixed_str_into, write_suffixed_str_into, write_wrapped_str_into,
+};
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 
 use crate::net::HttpClient;
@@ -66,16 +66,10 @@ use crate::sync::SpinMutex;
 use crate::ui::UiShared;
 use crate::{ext4, live_window, system_config, web};
 
-/// `build_pkgbuilder.py` adds this file with a `pkgbuilder.sh` that obeys the names in a job.
 const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
-/// A builder with this file takes the package list of the installed image from the job. An older one
-/// looks for the image in its output folder and finds none there.
 const BUILDER_LIST_MARKER: &str = "cran-install-list-v1";
-/// A builder with this file can build packages from the AUR.
 const BUILDER_AUR_MARKER: &str = "cran-install-aur-v1";
-/// `arch_pkg.py` adds this file with the packages of an image.
 const PACKAGE_LIST: &str = "cran-packages-v1";
-/// The most files that the kernel removes from the folder of an install in one step.
 const MAX_LEFT_FILES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +204,6 @@ struct TargetProbeResult {
     missing_target_disk: bool,
 }
 
-/// Images that the page of the installer has to know.
 #[derive(Default)]
 struct Wanted {
     builder: Option<BuilderProbeKey>,
@@ -222,7 +215,6 @@ struct Probed {
     target: Option<(TargetProbeKey, TargetProbeResult)>,
 }
 
-/// The page shows the last look at the images until this one ends.
 static LOOK: SpinMutex<Look<Probed>> = SpinMutex::new(Look::new());
 
 struct InstallerState {
@@ -234,11 +226,8 @@ struct InstallerState {
     persistent_home: bool,
     auto_clipboard: bool,
     lifecycle: InstallLifecycle<Arc<ActiveInstall>>,
-    /// An install that starts as soon as the storage service is ready.
     storage_wait: Option<StorageWait<InstallOptions>>,
-    /// An install that reads its images. [`WORK`] does it.
     reads: Option<Reads>,
-    /// These clients get the state after the look at the images.
     status_clients: Vec<(HttpClient, Option<Found>)>,
     probe_epoch: u64,
     builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
@@ -248,7 +237,6 @@ struct InstallerState {
 }
 
 impl InstallerState {
-    /// The choice of the container belongs to one package.
     fn package_selected(&mut self) {
         let aur = matches!(self.search.selected, Some((_, PackageSource::Aur)));
         self.target.package_selected(aur);
@@ -259,11 +247,9 @@ struct Reads {
     job_id: u64,
     package: String,
     started_ns: u64,
-    /// This client gets the message of the start.
     client: Option<HttpClient>,
 }
 
-/// The use of the image before an install. It can change while the desktop reads the images.
 #[derive(Clone, PartialEq, Eq)]
 struct Plan {
     out_vol: String,
@@ -280,62 +266,78 @@ impl Plan {
             Some(wanted) => Some(crate::app_registry::install_target_profile(wanted)?),
             None => None,
         };
-        let added = target.as_ref().map(|t| t.added_entry("app", "App")).transpose()?;
-        let image = target.as_ref().map_or_else(|| package_image(&opts.package), |t| t.image.clone());
+        let added = target
+            .as_ref()
+            .map(|t| t.added_entry("app", "App"))
+            .transpose()?;
+        let image = target
+            .as_ref()
+            .map_or_else(|| package_image(&opts.package), |t| t.image.clone());
         let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
         let home_plan = home_volume_plan();
         let out_vol = home_plan.preferred_vol_or("vol0");
-        let needs_storage_service = home_plan.preferred.as_ref().is_some_and(|v| v.ntfs_unchecked);
-        let home_error = home_plan.preferred.is_none().then(|| home_plan.unavailable_reason());
-        Ok(Self { out_vol, home_error, needs_storage_service, image, target, used })
+        let needs_storage_service = home_plan
+            .preferred
+            .as_ref()
+            .is_some_and(|v| v.ntfs_unchecked);
+        let home_error = home_plan
+            .preferred
+            .is_none()
+            .then(|| home_plan.unavailable_reason());
+        Ok(Self {
+            out_vol,
+            home_error,
+            needs_storage_service,
+            image,
+            target,
+            used,
+        })
     }
 
-    /// A new build keeps the packages of an image that a container uses.
     fn in_use(&self) -> bool {
         self.target.is_some() || !self.used.programs.is_empty()
     }
 }
 
-/// What the images say about an install.
 struct Images {
     builder: cranos_runtime::linux_app::Entry,
-    /// The packages in the image.
     packages: Option<String>,
     aur: bool,
-    /// The person wanted the GPU, but the builder has no driver for a new image.
     without_gpu: bool,
 }
 
-/// The disk work of an install, before and after its builder.
+struct ReadOutcome {
+    opts: InstallOptions,
+    plan: Plan,
+    images: Result<Images, String>,
+}
+
 enum Done {
-    Read { opts: InstallOptions, plan: Plan, images: Result<Images, String> },
-    /// The number of the install, its message and the error for the page.
-    Ended { job_id: u64, message: String, error: Option<String> },
+    Read(Box<ReadOutcome>),
+    Ended {
+        job_id: u64,
+        message: String,
+        error: Option<String>,
+    },
 }
 
 static WORK: SpinMutex<Look<Done>> = SpinMutex::new(Look::new());
+static INSTALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static INSTALL_POLL_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// An install from the start of the builder guest to the entry in the catalog.
 struct ActiveInstall {
     opts: InstallOptions,
     out_vol: String,
     image: String,
     target: Option<ContainerProfile>,
-    /// No guest opens the image before the catalog has its entry.
     replaces: ImageReplacement,
-    /// The user wanted the GPU, but the builder has no driver for a new image.
     without_gpu: bool,
-    /// App session ID allocated by `tools::start_entry`, used by Cancel to stop the builder.
     session_id: u64,
 }
 
-/// The job of the builder guest, or 0. A job number is random and never 0.
 static BUILDER_JOB: AtomicU64 = AtomicU64::new(0);
-/// The app session ID (`tools::start_entry` instance ID) of the running builder guest, or 0.
 static BUILDER_SESSION: AtomicU64 = AtomicU64::new(0);
-/// Packed `(InstallStage, item_count)` updated lock-free from the builder guest's COM1 output.
 static BUILDER_PROGRESS: AtomicU32 = AtomicU32::new(0);
-/// Set if `BuilderRun` drops without `mark_exited()` (cancelled or builder window closed).
 static BUILDER_ABORTED_JOB: AtomicU64 = AtomicU64::new(0);
 
 /// The builder guest holds this value while it runs.
@@ -417,7 +419,10 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     probe_epoch: 1,
     builder_cache: None,
     target_cache: None,
-    wanted: Wanted { builder: None, target: None },
+    wanted: Wanted {
+        builder: None,
+        target: None,
+    },
     last_ui_tick: (0, 0, 0, 0),
 });
 
@@ -636,7 +641,10 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
             return WORK.lock().is_running();
         }
         look.start(async move {
-            let mut probed = Probed { builder: None, target: None };
+            let mut probed = Probed {
+                builder: None,
+                target: None,
+            };
             if let Some(key) = builder {
                 let caps = read_later(|| probe_builder(&key)).await;
                 probed.builder = Some((key, caps));
@@ -657,8 +665,20 @@ pub fn answer_status(client: HttpClient) {
 }
 
 /// Gives a remote client the packages for its search, together with the state.
-pub fn answer_search(client: HttpClient, query: String, hits: Vec<PackageSearchHit>, errors: Vec<String>) {
-    STATE.lock().status_clients.push((client, Some(Found { query, hits, errors })));
+pub fn answer_search(
+    client: HttpClient,
+    query: String,
+    hits: Vec<PackageSearchHit>,
+    errors: Vec<String>,
+) {
+    STATE.lock().status_clients.push((
+        client,
+        Some(Found {
+            query,
+            hits,
+            errors,
+        }),
+    ));
 }
 
 fn answer_status_clients() {
@@ -693,14 +713,12 @@ fn answer_status_clients() {
     }
 }
 
-/// The packages for the search of a remote client. The page keeps its own search.
 struct Found {
     query: String,
     hits: Vec<PackageSearchHit>,
     errors: Vec<String>,
 }
 
-/// `None`: the look at this image did not end yet.
 fn cached_target_probe(
     image: &str,
     in_use: bool,
@@ -741,9 +759,15 @@ fn probe_target(key: &TargetProbeKey) -> TargetProbeResult {
                 .ok()
                 .flatten()
                 .is_some_and(|list| package_list_has_aur(&list));
-            TargetProbeResult { has_aur, ..TargetProbeResult::default() }
+            TargetProbeResult {
+                has_aur,
+                ..TargetProbeResult::default()
+            }
         }
-        Ok(_) => TargetProbeResult { not_installer_built: true, ..TargetProbeResult::default() },
+        Ok(_) => TargetProbeResult {
+            not_installer_built: true,
+            ..TargetProbeResult::default()
+        },
         // Installer-built images live under storage-service (`/cranos/images/`); before the
         // storage service starts we cannot distinguish absent from unmounted yet.
         Err(_) => TargetProbeResult {
@@ -780,7 +804,8 @@ fn compute_install_block_reason(
         .map_or_else(|| package_image(pkg), |t| t.image.clone());
     let in_use = target.is_some()
         || plan_install(catalog, &image, None).is_ok_and(|used| !used.programs.is_empty());
-    let Some(probe) = cached_target_probe(&image, in_use, target.is_some(), catalog, probe_epoch) else {
+    let Some(probe) = cached_target_probe(&image, in_use, target.is_some(), catalog, probe_epoch)
+    else {
         let mut msg = String::with_capacity(18 + image.len());
         write_wrapped_str_into(&mut msg, "CranOS reads ", &image, ".img.");
         return Some(msg);
@@ -819,10 +844,17 @@ fn compute_install_block_reason(
     None
 }
 
+fn sync_install_flags(st: &InstallerState) {
+    let active = st.lifecycle.active().is_some() || st.storage_wait.is_some() || st.reads.is_some();
+    INSTALL_ACTIVE.store(active, Ordering::Release);
+    if active || st.last_ui_tick != (0, 0, 0, 0) {
+        INSTALL_POLL_PENDING.store(true, Ordering::Release);
+    }
+}
+
 /// Cheap enough for each pass of the desktop. [`snapshot`] looks for the image of the package builder.
 pub fn is_installing() -> bool {
-    let st = STATE.lock();
-    st.lifecycle.active().is_some() || st.storage_wait.is_some() || st.reads.is_some()
+    INSTALL_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Returns an allocation-free empty [`InstallerSnapshot`] for non-Installer Settings tabs.
@@ -896,9 +928,37 @@ pub fn snapshot() -> InstallerSnapshot {
     let active_install = st
         .lifecycle
         .active()
-        .map(|job| shown(job.job_id, &job.package, job.stage, job.item_count, job.started_ns))
-        .or_else(|| waits.map(|w| shown(w.job_id, &w.package, InstallStage::StartingStorage, 0, w.started_ns)))
-        .or_else(|| st.reads.as_ref().map(|r| shown(r.job_id, &r.package, InstallStage::Starting, 0, r.started_ns)));
+        .map(|job| {
+            shown(
+                job.job_id,
+                &job.package,
+                job.stage,
+                job.item_count,
+                job.started_ns,
+            )
+        })
+        .or_else(|| {
+            waits.map(|w| {
+                shown(
+                    w.job_id,
+                    &w.package,
+                    InstallStage::StartingStorage,
+                    0,
+                    w.started_ns,
+                )
+            })
+        })
+        .or_else(|| {
+            st.reads.as_ref().map(|r| {
+                shown(
+                    r.job_id,
+                    &r.package,
+                    InstallStage::Starting,
+                    0,
+                    r.started_ns,
+                )
+            })
+        });
     InstallerSnapshot {
         query: st.search.query.clone(),
         searching: st.search.searching,
@@ -940,10 +1000,9 @@ pub fn select_package(name: &str, source: PackageSource) {
             description: String::new(),
             votes: 0,
         }];
-        if st
-            .search
-            .select_ref(name, source, &single, |h, n, s| h.name == n && h.source == s)
-        {
+        if st.search.select_ref(name, source, &single, |h, n, s| {
+            h.name == n && h.source == s
+        }) {
             st.package_selected();
         }
         return;
@@ -1023,7 +1082,11 @@ pub fn install_selected(confirmed: bool) -> Option<String> {
     let Some(opts) = selected_options() else {
         return Some(String::from("Select an Arch or AUR package first."));
     };
-    if !STATE.lock().target.install_pressed(opts.source == PackageSource::Aur, confirmed) {
+    if !STATE
+        .lock()
+        .target
+        .install_pressed(opts.source == PackageSource::Aur, confirmed)
+    {
         return None;
     }
     match start_install(opts, None) {
@@ -1059,8 +1122,8 @@ pub fn begin_search(raw_query: &str) -> Result<Option<(u64, String)>, String> {
 }
 
 /// Queries live Arch Official JSON API and AUR RPC v5 concurrently over non-blocking TLS 1.3.
-pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<String>) {
-    let encoded = percent_encode(&query);
+pub async fn fetch_packages_async(query: &str) -> (Vec<PackageSearchHit>, Vec<String>) {
+    let encoded = percent_encode(query);
     let mut official_url = String::with_capacity(48 + encoded.len());
     write_prefixed_str_into(
         &mut official_url,
@@ -1145,8 +1208,8 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
 
     // Prioritize exact package name match first.
     hits.sort_by_key(|h| {
-        let exact = h.name.eq_ignore_ascii_case(&query);
-        let prefix = starts_with_ascii_ignore_case(&h.name, &query);
+        let exact = h.name.eq_ignore_ascii_case(query);
+        let prefix = starts_with_ascii_ignore_case(&h.name, query);
         let official = h.source == PackageSource::Official;
         (!exact, !prefix, !official)
     });
@@ -1162,7 +1225,9 @@ pub fn finish_search(
     errors: Vec<String>,
 ) -> Option<Result<Vec<PackageSearchHit>, String>> {
     let mut st = STATE.lock();
-    let found = st.search.finish(search_gen, query, hits, errors, |h| (h.name.clone(), h.source))?;
+    let found = st.search.finish(search_gen, query, hits, errors, |h| {
+        (h.name.clone(), h.source)
+    })?;
     st.package_selected();
     Some(found)
 }
@@ -1181,10 +1246,10 @@ fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
     None
 }
 
-/// Starts an install. An install that needs the storage service waits for it, see [`StorageWait`]. Then it
-/// reads its images in the background. In this case there is no message yet: [`poll_install_completion`]
-/// gives it, or the client gets it.
-fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Option<String>, String> {
+fn start_install(
+    opts: InstallOptions,
+    client: Option<HttpClient>,
+) -> Result<Option<String>, String> {
     if !valid_package_name(&opts.package) {
         let mut err = String::with_capacity(32 + opts.package.len());
         write_installer_invalid_pkg_err_into(&mut err, &opts.package);
@@ -1210,7 +1275,9 @@ fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Opt
         }
     }
     let plan = Plan::new(&opts)?;
-    let job_id = getrandom::u64().map_err(|_| "no random number for the install")?.max(1);
+    let job_id = getrandom::u64()
+        .map_err(|_| "no random number for the install")?
+        .max(1);
     let (package, started_ns) = (opts.package.clone(), crate::cpu::now_nanos());
     if (plan.in_use() || opts.source == PackageSource::Aur || plan.needs_storage_service)
         && !crate::storage_bridge::is_service_ready()
@@ -1221,25 +1288,48 @@ fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Opt
         let mut st = STATE.lock();
         st.search.status = status.clone();
         st.search.error = None;
-        st.storage_wait = Some(StorageWait { job_id, package, started_ns, payload: opts });
+        st.storage_wait = Some(StorageWait {
+            job_id,
+            package,
+            started_ns,
+            payload: opts,
+        });
+        sync_install_flags(&st);
         return Ok(Some(status));
     }
-    STATE.lock().reads = Some(Reads { job_id, package, started_ns, client });
+    {
+        let mut st = STATE.lock();
+        st.reads = Some(Reads {
+            job_id,
+            package,
+            started_ns,
+            client,
+        });
+        sync_install_flags(&st);
+    }
     WORK.lock().start(async move {
         let images = read_later(|| read_images(&opts, &plan)).await;
-        Done::Read { opts, plan, images }
+        Done::Read(Box::new(ReadOutcome { opts, plan, images }))
     });
     Ok(None)
 }
 
-/// Checks the image of the install and the builder. It only reads.
 fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
-    let Plan { out_vol, image, target, .. } = plan;
+    let Plan {
+        out_vol,
+        image,
+        target,
+        ..
+    } = plan;
     let in_use = plan.in_use();
     let disk = cranos_runtime::linux_app::image_disk(image);
     let packages = match GuestDiskFile::open(&disk) {
         Ok(GuestDiskFile::Storage { vol, .. }) if vol == *out_vol => {
-            if in_use { ext4::read_container_root_file(&disk, PACKAGE_LIST)? } else { None }
+            if in_use {
+                ext4::read_container_root_file(&disk, PACKAGE_LIST)?
+            } else {
+                None
+            }
         }
         // A guest prefers an image from a host build. The installer writes to one folder only.
         Ok(_) => {
@@ -1257,7 +1347,7 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
     if GuestDiskFile::open(&builder_disk).is_err() {
         let shown = display_disk_path(Some(&builder_disk));
         let mut err = String::with_capacity(56 + shown.len());
-        write_installer_builder_missing_disk_err_into(&mut err, &shown);
+        write_installer_builder_missing_disk_err_into(&mut err, shown);
         return Err(err);
     }
     if (opts.persistent_home || target.is_none())
@@ -1266,10 +1356,13 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
         return Err(home_error.clone());
     }
     // The line of an AUR package has the source `aur` after the name.
-    let aur = opts.source == PackageSource::Aur || packages.as_deref().is_some_and(package_list_has_aur);
+    let aur =
+        opts.source == PackageSource::Aur || packages.as_deref().is_some_and(package_list_has_aur);
     // A build script of the AUR is foreign code. The storage service must keep it in its folder.
     if aur && !crate::storage_bridge::guests_stay_in_folder() {
-        return Err(String::from("STORAGE.CPO is too old for a package from the AUR. Install a new one."));
+        return Err(String::from(
+            "STORAGE.CPO is too old for a package from the AUR. Install a new one.",
+        ));
     }
     // An older builder ignores the names in the job. It could build the image of another package, or
     // an image without the packages that are there.
@@ -1278,15 +1371,25 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
         (!image.starts_with("pkg_"), BUILDER_NAMES_MARKER),
         (aur, BUILDER_AUR_MARKER),
     ];
-    if needed.iter().any(|&(need, file)| need && !ext4::container_image_has_root_file(&builder_disk, file)) {
-        return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
+    if needed
+        .iter()
+        .any(|&(need, file)| need && !ext4::container_image_has_root_file(&builder_disk, file))
+    {
+        return Err(String::from(
+            "pkgbuilder.img is too old for this install. Build a new one.",
+        ));
     }
     // Without a driver in the builder the new image has none, so its entry must not ask for the GPU.
-    let without_gpu = opts.gpu && !in_use && !ext4::container_image_has_root_file(&builder_disk, "venus");
-    Ok(Images { builder, packages, aur, without_gpu })
+    let without_gpu =
+        opts.gpu && !in_use && !ext4::container_image_has_root_file(&builder_disk, "venus");
+    Ok(Images {
+        builder,
+        packages,
+        aur,
+        without_gpu,
+    })
 }
 
-/// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
 fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result<String, String> {
     if Plan::new(&opts)? != plan {
         let mut err = String::with_capacity(72 + opts.package.len());
@@ -1294,8 +1397,19 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
         return Err(err);
     }
     let in_use = plan.in_use();
-    let Plan { out_vol, image, target, used, .. } = plan;
-    let Images { builder, packages, aur, without_gpu } = images;
+    let Plan {
+        out_vol,
+        image,
+        target,
+        used,
+        ..
+    } = plan;
+    let Images {
+        builder,
+        packages,
+        aur,
+        without_gpu,
+    } = images;
     opts.gpu &= !without_gpu;
 
     let replaces = ImageReplacement::new(&image_path(&out_vol, &image)).map_err(|e| {
@@ -1396,6 +1510,7 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
     }
     st.search.status = msg.clone();
     st.search.error = None;
+    sync_install_flags(&st);
     Ok(msg)
 }
 
@@ -1411,12 +1526,14 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
             write_wrapped_str_into(&mut msg, "Cancelled install of '", &package, "'");
             st.target.install_ended();
             st.search.status = msg.clone();
+            sync_install_flags(&st);
             return Ok(msg);
         }
         if let Some(reads) = st.reads.take_if(|reads| reads.job_id == job_id) {
             let mut msg = String::with_capacity(24 + reads.package.len());
             write_wrapped_str_into(&mut msg, "Cancelled install of '", &reads.package, "'");
             st.search.status = msg.clone();
+            sync_install_flags(&st);
             drop(st);
             *WORK.lock() = Look::new();
             if let Some(client) = reads.client {
@@ -1459,7 +1576,12 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
         }
         (CancelDecision::AlreadyCancelling { package, .. }, _) => {
             let mut msg = String::with_capacity(36 + package.len());
-            write_wrapped_str_into(&mut msg, "Already cancelling install of '", &package, "'...");
+            write_wrapped_str_into(
+                &mut msg,
+                "Already cancelling install of '",
+                &package,
+                "'...",
+            );
             Ok(msg)
         }
     }
@@ -1491,8 +1613,11 @@ struct ParsedReceipt {
     label: Option<String>,
 }
 
-/// Reads what the builder left. The error says why there is no usable result.
-async fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<ParsedReceipt, String> {
+async fn read_receipt(
+    folder: &GuestFolder,
+    package: &str,
+    job_id: u64,
+) -> Result<ParsedReceipt, String> {
     let raw = folder.read_text("CRANINST.OK", 4096).await.map_err(|e| {
         let mut err = String::with_capacity(40 + e.len());
         write_installer_no_result_err_into(&mut err, &e);
@@ -1501,7 +1626,14 @@ async fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Resul
     let mut program = String::new();
     let mut label = String::new();
     let mut err_buf = String::new();
-    match parse_builder_receipt_json(&raw, package, job_id, &mut program, &mut label, &mut err_buf) {
+    match parse_builder_receipt_json(
+        &raw,
+        package,
+        job_id,
+        &mut program,
+        &mut label,
+        &mut err_buf,
+    ) {
         BuilderReceiptOutcome::Ok {
             has_program,
             has_label,
@@ -1510,22 +1642,39 @@ async fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Resul
             label: has_label.then_some(label),
         }),
         BuilderReceiptOutcome::BrokenJson => Err(String::from("the builder left a broken result")),
-        BuilderReceiptOutcome::WrongInstall => {
-            Err(String::from("the builder left the result of another install"))
-        }
+        BuilderReceiptOutcome::WrongInstall => Err(String::from(
+            "the builder left the result of another install",
+        )),
         BuilderReceiptOutcome::BuildFailed => Err(err_buf),
     }
 }
 
 /// Returns `true` when an active install's displayed stage, count, or elapsed second changed.
 pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
+    if !INSTALL_POLL_PENDING.load(Ordering::Acquire) {
+        return false;
+    }
     let mut st = STATE.lock();
     let Some(job_id) = st.lifecycle.active().map(|j| j.job_id) else {
-        let waits = st.storage_wait.as_ref().map(|w| (w.job_id, InstallStage::StartingStorage, w.started_ns));
-        let reads = || st.reads.as_ref().map(|r| (r.job_id, InstallStage::Starting, r.started_ns));
-        let tick = waits.or_else(reads).map_or((0, 0, 0, 0), |(job_id, stage, started_ns)| {
-            (job_id, stage as u8, 0, now_ns.saturating_sub(started_ns) / 1_000_000_000)
-        });
+        let waits = st
+            .storage_wait
+            .as_ref()
+            .map(|w| (w.job_id, InstallStage::StartingStorage, w.started_ns));
+        let reads = || {
+            st.reads
+                .as_ref()
+                .map(|r| (r.job_id, InstallStage::Starting, r.started_ns))
+        };
+        let tick = waits
+            .or_else(reads)
+            .map_or((0, 0, 0, 0), |(job_id, stage, started_ns)| {
+                (
+                    job_id,
+                    stage as u8,
+                    0,
+                    now_ns.saturating_sub(started_ns) / 1_000_000_000,
+                )
+            });
         return core::mem::replace(&mut st.last_ui_tick, tick) != tick;
     };
     if BUILDER_JOB.load(Ordering::Acquire) == job_id {
@@ -1545,7 +1694,6 @@ pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
     }
 }
 
-/// Shows the start of an install on the page. A remote client gets its answer.
 fn show_start(started: Result<String, String>, client: Option<HttpClient>) -> Option<String> {
     if let Some(client) = client {
         answer(client, started);
@@ -1563,9 +1711,22 @@ fn show_start(started: Result<String, String>, client: Option<HttpClient>) -> Op
 /// The end either discards a cancelled build, also with a result of the builder, or moves the new image
 /// into place and updates `LINUX.CFG` and the launcher. Returns a message for the person.
 pub fn poll_install_completion() -> Option<String> {
+    if !INSTALL_POLL_PENDING.load(Ordering::Acquire) {
+        return None;
+    }
     let ready = crate::storage_bridge::is_service_ready();
     let running = crate::tools::is_storage_service_running();
-    let step = StorageWait::step(&mut STATE.lock().storage_wait, ready, running, crate::cpu::now_nanos());
+    let step = {
+        let mut st = STATE.lock();
+        let step = StorageWait::step(
+            &mut st.storage_wait,
+            ready,
+            running,
+            crate::cpu::now_nanos(),
+        );
+        sync_install_flags(&st);
+        step
+    };
     let started = match step {
         StorageWaitStep::Wait => None,
         StorageWaitStep::Install(opts) => start_install(opts, None).transpose(),
@@ -1582,17 +1743,31 @@ pub fn poll_install_completion() -> Option<String> {
         let done = work.poll()?;
         drop(work);
         return match done {
-            Done::Read { opts, plan, images } => {
-                let client = STATE.lock().reads.take().and_then(|reads| reads.client);
-                show_start(images.and_then(|images| start_builder(opts, plan, images)), client)
+            Done::Read(read) => {
+                let ReadOutcome { opts, plan, images } = *read;
+                let client = {
+                    let mut st = STATE.lock();
+                    let client = st.reads.take().and_then(|reads| reads.client);
+                    sync_install_flags(&st);
+                    client
+                };
+                show_start(
+                    images.and_then(|images| start_builder(opts, plan, images)),
+                    client,
+                )
             }
-            Done::Ended { job_id, message, error } => {
+            Done::Ended {
+                job_id,
+                message,
+                error,
+            } => {
                 let mut st = STATE.lock();
                 let _ = st.lifecycle.finish_cleanup(job_id);
                 st.target.install_ended();
                 st.target_cache = None;
                 st.search.status = message.clone();
                 st.search.error = error;
+                sync_install_flags(&st);
                 Some(match &st.search.error {
                     Some(error) => {
                         let mut out = String::with_capacity(16 + error.len());
@@ -1606,7 +1781,15 @@ pub fn poll_install_completion() -> Option<String> {
     }
     let decision = {
         let mut st = STATE.lock();
-        let job_id = st.lifecycle.active()?.job_id;
+        let Some(job_id) = st.lifecycle.active().map(|j| j.job_id) else {
+            let idle =
+                st.storage_wait.is_none() && st.reads.is_none() && st.last_ui_tick == (0, 0, 0, 0);
+            if idle {
+                INSTALL_ACTIVE.store(false, Ordering::Release);
+                INSTALL_POLL_PENDING.store(false, Ordering::Release);
+            }
+            return None;
+        };
         let running = BUILDER_JOB.load(Ordering::Acquire) == job_id;
         if running {
             let (stage, count) = unpack_progress(BUILDER_PROGRESS.load(Ordering::Acquire));
@@ -1617,11 +1800,19 @@ pub fn poll_install_completion() -> Option<String> {
     };
     match decision {
         ExitDecision::Wait => {}
-        ExitDecision::CleanUpCancelled { job_id, package, payload } => work.start(async move {
+        ExitDecision::CleanUpCancelled {
+            job_id,
+            package,
+            payload,
+        } => work.start(async move {
             remove_install_folders(&payload.out_vol).await;
             let mut message = String::with_capacity(24 + package.len());
             write_wrapped_str_into(&mut message, "Cancelled install of '", &package, "'");
-            Done::Ended { job_id, message, error: None }
+            Done::Ended {
+                job_id,
+                message,
+                error: None,
+            }
         }),
         ExitDecision::Publish { job_id, payload } => work.start(async move {
             let result = finish_install(&payload).await;
@@ -1630,18 +1821,35 @@ pub fn poll_install_completion() -> Option<String> {
                 Ok(message) => (message, None),
                 Err(error) => {
                     let mut msg = String::with_capacity(24 + payload.opts.package.len());
-                    write_wrapped_str_into(&mut msg, "Install failed for '", &payload.opts.package, "'");
+                    write_wrapped_str_into(
+                        &mut msg,
+                        "Install failed for '",
+                        &payload.opts.package,
+                        "'",
+                    );
                     (msg, Some(error))
                 }
             };
-            Done::Ended { job_id, message, error }
+            Done::Ended {
+                job_id,
+                message,
+                error,
+            }
         }),
     }
     None
 }
 
 async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
-    let ActiveInstall { opts, out_vol, image, target, replaces, without_gpu, session_id: _ } = active;
+    let ActiveInstall {
+        opts,
+        out_vol,
+        image,
+        target,
+        replaces,
+        without_gpu,
+        session_id: _,
+    } = active;
     let folder_name = install_folder(replaces.id());
     let mut path = String::with_capacity(out_vol.len() + folder_name.len() + 18);
     write_install_folder_path_into(&mut path, out_vol, &folder_name);
@@ -1679,7 +1887,7 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
         }
         format_catalog(&next).map_err(|e| {
             let mut err = String::with_capacity(40 + e.len());
-            write_installer_cfg_reject_err_into(&mut err, &e);
+            write_installer_cfg_reject_err_into(&mut err, e);
             err
         })?;
     }
@@ -1687,7 +1895,9 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
     // and after the move, so a power loss needs no repair.
     let mut img_file = String::with_capacity(image.len() + 4);
     write_suffixed_str_into(&mut img_file, image, ".img");
-    folder.publish(&img_file, &image_path(out_vol, image)).await?;
+    folder
+        .publish(&img_file, &image_path(out_vol, image))
+        .await?;
     let Some((program, label, entry)) = app else {
         let mut ok = String::with_capacity(56 + opts.package.len() + image.len());
         write_installer_added_no_app_ok_into(&mut ok, &opts.package, image);
@@ -1735,7 +1945,6 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
     Ok(notice)
 }
 
-/// Returns the entry of a package in a container of its own.
 fn new_entry(
     opts: &InstallOptions,
     out_vol: &str,
@@ -1743,7 +1952,8 @@ fn new_entry(
     program: &str,
     label: &str,
 ) -> Result<cranos_runtime::linux_app::Entry, String> {
-    let mut row = String::with_capacity(image.len() + program.len() + label.len() + out_vol.len() + 64);
+    let mut row =
+        String::with_capacity(image.len() + program.len() + label.len() + out_vol.len() + 64);
     write_installer_catalog_row_into(
         &mut row,
         &InstallerCatalogRowSpec {
@@ -1758,11 +1968,11 @@ fn new_entry(
             persistent_home: opts.persistent_home,
         },
     );
-    cranos_runtime::linux_app::parse(row.as_bytes())?.pop().ok_or_else(|| String::from("empty catalog row"))
+    cranos_runtime::linux_app::parse(row.as_bytes())?
+        .pop()
+        .ok_or_else(|| String::from("empty catalog row"))
 }
 
-/// Removes the folder of the last install, and of an earlier one after a power loss. No builder runs
-/// now.
 async fn remove_install_folders(out_vol: &str) {
     let images = images_dir(out_vol);
     let list = read_later(|| crate::storage_bridge::try_list_dir_live(&images)).await;
@@ -1770,16 +1980,20 @@ async fn remove_install_folders(out_vol: &str) {
         return;
     };
     let mut path = String::with_capacity(images.len() + 32);
-    for entry in entries.iter().filter(|e| e.is_dir && is_install_folder(&e.name)) {
+    for entry in entries
+        .iter()
+        .filter(|e| e.is_dir && is_install_folder(&e.name))
+    {
         write_joined2_into(&mut path, &images, "/", &entry.name);
-        if let Err(error) = GuestFolder::new(out_vol, path.clone()).remove(MAX_LEFT_FILES).await {
+        if let Err(error) = GuestFolder::new(out_vol, path.clone())
+            .remove(MAX_LEFT_FILES)
+            .await
+        {
             crate::kprintln!("[installer] cannot remove {path}: {error}");
         }
     }
 }
 
-/// Assigns the application to its container profile. The catalog names a container after its
-/// image and group, so a container with a custom profile ID needs a saved choice.
 fn join_container_profile(
     profile_id: &str,
     image: &str,

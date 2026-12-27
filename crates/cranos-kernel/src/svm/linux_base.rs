@@ -1,7 +1,8 @@
 //! One system checkpoint for all application disks with the standard Linux guest layout.
 //! An installed app, a home and a workspace first enter the guest after the fork.
 use super::{
-    GUEST_TOOLS, MAX_INITRD_BYTES, OWN_KERNEL_ID, PROGRAM_LINUX_CMDLINE, PROGRAM_LINUX_CMDLINE_ONE_CPU,
+    GUEST_TOOLS, MAX_INITRD_BYTES, OWN_KERNEL_ID, PROGRAM_LINUX_CMDLINE,
+    PROGRAM_LINUX_CMDLINE_ONE_CPU,
 };
 use crate::vm_snapshot_host::{self as snapshots, LiveVmSnapshot};
 use alloc::string::String;
@@ -19,7 +20,6 @@ const INITRD: &str = "/EFI/cranos/CRANOSBL.CPO";
 static PREPARING: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicBool = AtomicBool::new(true);
 
-/// Clearing saved memory also discards Linux. Rebuild it in the desktop loop.
 pub(crate) fn request() {
     REQUESTED.store(true, Ordering::Release);
 }
@@ -33,7 +33,6 @@ pub(crate) fn poll() {
     }
 }
 
-/// Dropping a cancelled job must release launches waiting for it.
 pub(crate) struct Preparation;
 
 impl Drop for Preparation {
@@ -106,16 +105,18 @@ struct CachedIdentity {
 
 static IDENTITY: crate::sync::SpinMutex<Option<CachedIdentity>> = crate::sync::SpinMutex::new(None);
 
-/// Only the parts of CranOS and the start disk participate. A different app image must give the same
-/// answer. The build knows the checksum of the kernel. A stored Linux keeps its command line, so a new one needs a
-/// new start of Linux.
 pub(super) async fn identity(initrd: &Arc<Vec<u8>>) -> SnapshotImage {
     if let Some(hit) = IDENTITY.lock().as_ref()
-        && hit.initrd.ptr_eq(&Arc::downgrade(initrd))
+        && hit.initrd.as_ptr() == Arc::as_ptr(initrd)
     {
         return hit.image;
     }
-    let kernel = [OWN_KERNEL_ID, PROGRAM_LINUX_CMDLINE, PROGRAM_LINUX_CMDLINE_ONE_CPU].join("\n");
+    let kernel = [
+        OWN_KERNEL_ID,
+        PROGRAM_LINUX_CMDLINE,
+        PROGRAM_LINUX_CMDLINE_ONE_CPU,
+    ]
+    .join("\n");
     let image =
         compute_linux_base_identity_async(kernel.as_bytes(), initrd, GUEST_TOOLS.bytes()).await;
     *IDENTITY.lock() = Some(CachedIdentity {

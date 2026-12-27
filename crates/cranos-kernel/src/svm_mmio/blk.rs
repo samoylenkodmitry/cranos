@@ -5,9 +5,7 @@
 use alloc::vec::Vec;
 
 use super::GuestDiskFile;
-use super::device::{
-    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring,
-};
+use super::device::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring};
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::guest_volume::Volume;
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -19,11 +17,7 @@ const VIRTIO_DEV_BLK: u32 = 2;
 const VIRTIO_BLK_F_SEG_MAX: u32 = 1 << 2;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
-/// A request can hold this number of pieces of memory. Linux puts one piece into a request without
-/// this number. A full request also needs a descriptor for the header and one for the status.
 const SEG_MAX: u32 = 62;
-/// The guest can put four full requests into the queue. With one the disk waits after each request
-/// until the guest sends the next one.
 const QUEUE_SIZE: u16 = 256;
 
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
@@ -81,7 +75,6 @@ impl<'a> BlkBacking<'a> {
         }
     }
 
-    /// The way to the desktop core. `None`: this CPU has the disk.
     fn channel(&self) -> Option<&'a ApBlkChannel> {
         match self {
             Self::ApProxy { channel, .. }
@@ -91,7 +84,6 @@ impl<'a> BlkBacking<'a> {
         }
     }
 
-    /// Runs a request on a disk of this CPU. The request lies inside the disk.
     fn run(&mut self, request: Request) -> Reply {
         let read = |offset: u64, len: usize, get: &mut dyn FnMut(u64, &mut [u8]) -> usize| {
             let mut data = alloc::vec![0; len];
@@ -116,7 +108,9 @@ impl<'a> BlkBacking<'a> {
                 true
             }
             (Self::File(file), Request::Read(offset, len)) => {
-                return read(offset, len, &mut |at, dst| file.read_at(at, dst).unwrap_or(0));
+                return read(offset, len, &mut |at, dst| {
+                    file.read_at(at, dst).unwrap_or(0)
+                });
             }
             (Self::Volume(volume), Request::Read(offset, len)) => {
                 return read(offset, len, &mut |at, dst| {
@@ -132,7 +126,6 @@ impl<'a> BlkBacking<'a> {
     }
 }
 
-/// The requests of all block devices of a guest.
 #[derive(Default)]
 pub(super) struct Counters {
     pub reads: u32,
@@ -142,9 +135,7 @@ pub(super) struct Counters {
 
 struct Active {
     request: virtio_blk::Request,
-    /// The desktop core works on the current step.
     sent: bool,
-    /// The guest took the queue away. It gets no answer.
     dropped: bool,
 }
 
@@ -154,7 +145,6 @@ pub(super) struct BlkDevice<'a> {
     id: InlineBlkId,
     active: Option<Active>,
     pace: Pace,
-    /// The queue can hold a request. The guest sends no other notification for it.
     unread: bool,
 }
 
@@ -162,7 +152,11 @@ impl<'a> BlkDevice<'a> {
     pub fn new(backing: BlkBacking<'a>, id: &str) -> Self {
         // Linux sends no flush to a disk without this feature. An fsync would then end before the
         // data leaves the write cache of the drive.
-        let feature = if backing.is_writable() { VIRTIO_BLK_F_FLUSH } else { VIRTIO_BLK_F_RO };
+        let feature = if backing.is_writable() {
+            VIRTIO_BLK_F_FLUSH
+        } else {
+            VIRTIO_BLK_F_RO
+        };
         let mut dev = VirtioMmioDev::new(VIRTIO_DEV_BLK, feature | VIRTIO_BLK_F_SEG_MAX, 1);
         dev.queue_size = QUEUE_SIZE;
         Self {
@@ -242,7 +236,11 @@ impl<'a> BlkDevice<'a> {
                 None => match unsafe { self.next(mem) } {
                     Some(request) => {
                         self.pace.start(crate::cpu::now_nanos());
-                        Active { request, sent: false, dropped: false }
+                        Active {
+                            request,
+                            sent: false,
+                            dropped: false,
+                        }
                     }
                     None => {
                         self.unread = false;
@@ -254,7 +252,8 @@ impl<'a> BlkDevice<'a> {
                 self.active = Some(active);
                 return;
             }
-            self.pace.end(self.backing.channel().map_or(0, ApBlkChannel::replied));
+            self.pace
+                .end(self.backing.channel().map_or(0, ApBlkChannel::replied));
             if !active.dropped {
                 unsafe { self.finish(&active.request, mem, ensure_ram, counters) };
             }
@@ -270,21 +269,36 @@ impl<'a> BlkDevice<'a> {
             let Some((addr, len, flags, next)) = (unsafe { queue.read_desc(mem, index) }) else {
                 break;
             };
-            chain.push(Descriptor { addr, len, writable: flags & VRING_DESC_F_WRITE != 0 });
+            chain.push(Descriptor {
+                addr,
+                len,
+                writable: flags & VRING_DESC_F_WRITE != 0,
+            });
             if flags & VRING_DESC_F_NEXT == 0 {
                 break;
             }
             index = next;
         }
-        let disk = Disk { len: self.backing.len(), writable: self.backing.is_writable() };
+        let disk = Disk {
+            len: self.backing.len(),
+            writable: self.backing.is_writable(),
+        };
         let header = |addr: u64| unsafe {
-            Some(Header { kind: mem.read_u32(addr)?, sector: mem.read_u64(addr.checked_add(8)?)? })
+            Some(Header {
+                kind: mem.read_u32(addr)?,
+                sector: mem.read_u64(addr.checked_add(8)?)?,
+            })
         };
         let exists = |addr, len| mem.layout().gpa_to_offset(addr, len).is_some();
-        Some(virtio_blk::Request::new(head, chain.as_slice(), disk, header, exists))
+        Some(virtio_blk::Request::new(
+            head,
+            chain.as_slice(),
+            disk,
+            header,
+            exists,
+        ))
     }
 
-    /// Returns `false` while the desktop core works on the request.
     unsafe fn advance(
         &mut self,
         active: &mut Active,
@@ -387,7 +401,6 @@ impl<'a> BlkDevice<'a> {
     }
 }
 
-/// Copies the data of the current step into the memory of the guest.
 unsafe fn put(
     request: &virtio_blk::Request,
     mut data: &[u8],

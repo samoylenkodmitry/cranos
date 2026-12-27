@@ -9,6 +9,7 @@
 //! [`cranos_runtime::expert_cache::ExpertCacheDirectory`] so host integration tests verify the
 //! exact production code path.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,9 +23,7 @@ use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
     InlineCopyVec, select_expert_clock_victim,
 };
 use cranos_runtime::nvgpu_host_hotpath::select_top_missed_experts_by_freq;
-use cranos_runtime::vram_layout::{
-    CacheLimit, PartClass, SHARED_CACHE_HEADROOM_MIB, divide_parts,
-};
+use cranos_runtime::vram_layout::{CacheLimit, PartClass, SHARED_CACHE_HEADROOM_MIB, divide_parts};
 
 use crate::cpu;
 use crate::kprintln;
@@ -144,7 +143,7 @@ enum CacheBuildPhase {
 /// Incremental builder for [`ExpertVramCache`]: allocates shared-card slabs one step at a time
 /// and pre-warms cached expert slots with non-blocking async Copy Engine DMA batches.
 pub struct ExpertCacheBuildJob {
-    cache: Option<ExpertVramCache>,
+    cache: Option<Box<ExpertVramCache>>,
     slot_counts: Vec<usize>,
     n_exp: usize,
     init_copies: InlineCopyVec<(u64, u64, usize), 51>,
@@ -152,6 +151,7 @@ pub struct ExpertCacheBuildJob {
 }
 
 impl ExpertCacheBuildJob {
+    #[inline(never)]
     pub fn start(
         st: &mut ComputeState,
         model: &Qwen4ExpModel<'_>,
@@ -159,7 +159,7 @@ impl ExpertCacheBuildJob {
         arena_pa: u64,
         arena_len: u64,
         arena_gpu_va: u64,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let n_layers = model.layers.len().min(MAX_LAYERS);
         let mut layer_bucket = [u8::MAX; MAX_LAYERS];
         let mut buckets: Vec<CacheBucketState> = Vec::with_capacity(4);
@@ -253,13 +253,14 @@ impl ExpertCacheBuildJob {
                 }
                 &stack_classes[..buckets.len()]
             } else {
-                heap_classes = buckets
-                    .iter()
-                    .map(|b| PartClass {
+                let mut built = Vec::with_capacity(buckets.len());
+                for b in &buckets {
+                    built.push(PartClass {
                         parts: b.layers.len() * model.config.n_experts,
                         part_bytes: b.stride,
-                    })
-                    .collect();
+                    });
+                }
+                heap_classes = built;
                 &heap_classes
             };
             let solo_slot_counts = divide_parts(solo_budget_bytes, classes);
@@ -319,7 +320,9 @@ impl ExpertCacheBuildJob {
         let mut ram_down_va = [0u64; MAX_LAYERS];
         let resolve = |slice: &[u8]| -> u64 {
             let p = slice.as_ptr() as u64;
-            if arena_gpu_va != 0 && p >= arena_pa && p + (slice.len() as u64) <= arena_pa + arena_len
+            if arena_gpu_va != 0
+                && p >= arena_pa
+                && p + (slice.len() as u64) <= arena_pa + arena_len
             {
                 arena_gpu_va + (p - arena_pa)
             } else {
@@ -355,28 +358,32 @@ impl ExpertCacheBuildJob {
             last_ce_sem: 0,
         };
 
-        Ok(Self {
-            cache: Some(cache),
+        Ok(Box::new(Self {
+            cache: Some(Box::new(cache)),
             slot_counts,
             n_exp: model.config.n_experts.min(MAX_EXPERTS),
             init_copies: InlineCopyVec::new_with((0, 0, 0)),
             phase,
-        })
+        }))
     }
 
     /// True while awaiting an asynchronous shared-card `CardTake` for a cache slab.
     pub fn is_waiting_card_rpc(&self) -> bool {
-        matches!(self.phase, CacheBuildPhase::AllocShared { waiting: true, .. })
+        matches!(
+            self.phase,
+            CacheBuildPhase::AllocShared { waiting: true, .. }
+        )
     }
 
     /// Advances slab allocation or non-blocking CE pre-warming within `budget_ns`.
     /// Returns `Ok(Some(cache))` once all slots are resident and CE DMA has completed.
+    #[inline(never)]
     pub fn step(
         &mut self,
         st: &mut ComputeState,
         model: &Qwen4ExpModel<'_>,
         budget_ns: u64,
-    ) -> Result<Option<ExpertVramCache>, String> {
+    ) -> Result<Option<Box<ExpertVramCache>>, String> {
         let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
         loop {
             match self.phase {
@@ -491,7 +498,9 @@ impl ExpertCacheBuildJob {
                     if let Some(sem) = pending_sem {
                         if !st.poll_copy_sem(sem) {
                             if st.is_lost() {
-                                return Err(String::from("compute worker lost during q4_cache_warm"));
+                                return Err(String::from(
+                                    "compute worker lost during q4_cache_warm",
+                                ));
                             }
                             return Ok(None);
                         }
@@ -535,8 +544,11 @@ impl ExpertCacheBuildJob {
                         let su = cache.ram_up_va[il];
                         let sd = cache.ram_down_va[il];
                         if sg != 0 && su != 0 && sd != 0 {
-                            self.init_copies
-                                .push((dst, sg + (eid as u64) * (m.g_bytes as u64), m.g_bytes));
+                            self.init_copies.push((
+                                dst,
+                                sg + (eid as u64) * (m.g_bytes as u64),
+                                m.g_bytes,
+                            ));
                             self.init_copies.push((
                                 dst + m.u_off as u64,
                                 su + (eid as u64) * (m.u_bytes as u64),
@@ -608,7 +620,13 @@ impl ExpertCacheBuildJob {
 
     fn log_summary(&self) {
         if let Some(cache) = self.cache.as_ref() {
-            for (bi, (b, m)) in cache.dir.buckets.iter().zip(cache.meta.as_slice()).enumerate() {
+            for (bi, (b, m)) in cache
+                .dir
+                .buckets
+                .iter()
+                .zip(cache.meta.as_slice())
+                .enumerate()
+            {
                 kprintln!(
                     "[q4-cache] bucket[{bi}] {:?}/{:?}/{:?}: {} layers, {} slots ({} MiB, {} KiB/exp)",
                     m.g_ty,

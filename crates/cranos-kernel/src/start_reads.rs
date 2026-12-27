@@ -8,6 +8,7 @@
 //! A read of the program waits for at most one piece. The data lives as long as the start.
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::start_reads::{Ahead, Answer, Lists, Reads, is_over};
 use cranos_runtime::vfs_bridge::MAX_VFS_BULK_PAYLOAD_BYTES;
@@ -16,10 +17,8 @@ use crate::nvme::Work;
 use crate::storage_bridge::{read_file_later, write_in_place};
 use crate::sync::SpinMutex;
 
-/// The lists of so many images stay in memory.
 const MOST_IMAGES: usize = 32;
 
-/// The lists of the images since the power-on. The last used one is the last one.
 static LISTS: SpinMutex<Vec<(String, Lists)>> = SpinMutex::new(Vec::new());
 
 fn keep(image: &str, lists: Lists) {
@@ -31,11 +30,44 @@ fn keep(image: &str, lists: Lists) {
     all.push((String::from(image), lists));
 }
 
-fn known(image: &str) -> Option<Lists> {
-    LISTS.lock().iter().find(|(name, _)| name == image).map(|(_, lists)| lists.clone())
+fn ahead_from_known(image: &str, program: u64, len: u64) -> Option<Ahead> {
+    let all = LISTS.lock();
+    let (_, lists) = all.iter().find(|(name, _)| name == image)?;
+    Some(
+        lists
+            .get(program)
+            .map(|list| Ahead::new(list, len))
+            .unwrap_or_default(),
+    )
 }
 
-/// The file with the lists of an image lies beside it.
+fn update_if_changed(image: &str, program: u64, seen: Reads) -> Option<String> {
+    let mut all = LISTS.lock();
+    if let Some(pos) = all.iter().position(|(name, _)| name == image) {
+        if all[pos]
+            .1
+            .get(program)
+            .is_some_and(|list| !seen.differs(list))
+        {
+            return None;
+        }
+        let mut entry = all.remove(pos);
+        entry.1.put(program, seen);
+        let text = entry.1.text();
+        all.push(entry);
+        Some(text)
+    } else {
+        let mut lists = Lists::default();
+        lists.put(program, seen);
+        let text = lists.text();
+        if all.len() >= MOST_IMAGES {
+            all.remove(0);
+        }
+        all.push((String::from(image), lists));
+        Some(text)
+    }
+}
+
 fn file_of(image: &str) -> String {
     let mut path = String::with_capacity(image.len() + 6);
     path.push_str(image);
@@ -45,9 +77,7 @@ fn file_of(image: &str) -> String {
 
 struct State {
     ahead: Ahead,
-    /// The piece on its way.
     piece: Option<Work<Result<Vec<u8>, &'static str>>>,
-    /// The parts of this start. `None`: the start is over.
     seen: Option<Reads>,
     save: Option<Work<()>>,
 }
@@ -58,6 +88,8 @@ pub struct StartReads {
     image: String,
     program: u64,
     began: u64,
+    recording: AtomicBool,
+    active: AtomicBool,
     state: SpinMutex<State>,
 }
 
@@ -65,39 +97,60 @@ impl StartReads {
     /// `image` is the path of the image in the storage service with `len` bytes. `program` tells the programs
     /// of one image apart.
     pub async fn begin(vol: &str, image: &str, len: u64, program: u64) -> Self {
-        let lists = match known(image) {
-            Some(lists) => lists,
+        let ahead = match ahead_from_known(image, program, len) {
+            Some(ahead) => ahead,
             None => {
-                let file = read_file_later(String::from(vol), file_of(image), 0, MAX_VFS_BULK_PAYLOAD_BYTES).await;
-                let lists = file.ok().and_then(|file| Lists::from_text(core::str::from_utf8(&file).ok()?));
-                let lists = lists.unwrap_or_default();
-                keep(image, lists.clone());
-                lists
+                let file = read_file_later(
+                    String::from(vol),
+                    file_of(image),
+                    0,
+                    MAX_VFS_BULK_PAYLOAD_BYTES,
+                )
+                .await;
+                let lists = file
+                    .ok()
+                    .and_then(|file| Lists::from_text(core::str::from_utf8(&file).ok()?))
+                    .unwrap_or_default();
+                let ahead = lists
+                    .get(program)
+                    .map(|list| Ahead::new(list, len))
+                    .unwrap_or_default();
+                keep(image, lists);
+                ahead
             }
         };
-        let ahead = lists.get(program).map(|list| Ahead::new(list, len)).unwrap_or_default();
         let start = Self {
             vol: String::from(vol),
             image: String::from(image),
             program,
             began: crate::cpu::now_nanos(),
-            state: SpinMutex::new(State { ahead, piece: None, seen: Some(Reads::default()), save: None }),
+            recording: AtomicBool::new(true),
+            active: AtomicBool::new(true),
+            state: SpinMutex::new(State {
+                ahead,
+                piece: None,
+                seen: Some(Reads::default()),
+                save: None,
+            }),
         };
         start.advance(&mut start.state.lock());
         start
     }
 
-    /// Takes the piece that came and asks for the next one. Returns true after a piece.
     fn advance(&self, state: &mut State) -> bool {
         let mut came = false;
         loop {
             if let Some(piece) = &mut state.piece {
-                let Some(data) = piece.poll() else { return came };
+                let Some(data) = piece.poll() else {
+                    return came;
+                };
                 state.piece = None;
                 state.ahead.came(data.ok());
                 came = true;
             }
-            let Some((at, len)) = state.ahead.next() else { return came };
+            let Some((at, len)) = state.ahead.next() else {
+                return came;
+            };
             let read = read_file_later(self.vol.clone(), self.image.clone(), at, len);
             state.piece = Some(Work::new(read).without_wait());
         }
@@ -105,6 +158,9 @@ impl StartReads {
 
     /// The program asks for these bytes for the first time.
     pub fn note(&self, at: u64, len: usize) {
+        if !self.recording.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(seen) = &mut self.state.lock().seen {
             seen.add(at, len);
         }
@@ -112,6 +168,9 @@ impl StartReads {
 
     /// The data for a read of the program.
     pub fn read(&self, at: u64, len: usize) -> Answer {
+        if !self.recording.load(Ordering::Acquire) {
+            return Answer::None;
+        }
         let mut state = self.state.lock();
         self.advance(&mut state);
         state.ahead.read(at, len)
@@ -119,11 +178,21 @@ impl StartReads {
 
     /// One step of the desktop core. `picture` is the time of the first picture. Returns true after a piece.
     pub fn step(&self, picture: Option<u64>) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
         let mut state = self.state.lock();
-        if state.save.as_mut().is_some_and(|save| save.poll().is_some()) {
+        if state
+            .save
+            .as_mut()
+            .is_some_and(|save| save.poll().is_some())
+        {
             state.save = None;
         }
         if state.seen.is_none() {
+            if state.save.is_none() {
+                self.active.store(false, Ordering::Release);
+            }
             return false;
         }
         if !is_over(crate::cpu::now_nanos(), self.began, picture) {
@@ -132,18 +201,19 @@ impl StartReads {
         let (reads, bytes) = state.ahead.given();
         state.ahead = Ahead::default();
         state.piece = None;
-        let Some(seen) = state.seen.take() else { return false };
+        let Some(seen) = state.seen.take() else {
+            return false;
+        };
+        self.recording.store(false, Ordering::Release);
         crate::kprintln!(
             "[start] {reads} reads with {} KiB came from the memory. The start used {} KiB in {} parts of its image.",
             bytes >> 10,
             seen.bytes() >> 10,
             seen.parts().len(),
         );
-        let mut lists = known(&self.image).unwrap_or_default();
-        if !seen.is_empty() && lists.get(self.program).is_none_or(|list| seen.differs(list)) {
-            lists.put(self.program, seen);
-            let text = lists.text();
-            keep(&self.image, lists);
+        if !seen.is_empty()
+            && let Some(text) = update_if_changed(&self.image, self.program, seen)
+        {
             let (vol, file) = (self.vol.clone(), file_of(&self.image));
             state.save = Some(
                 Work::new(async move {
@@ -154,6 +224,8 @@ impl StartReads {
                 })
                 .without_wait(),
             );
+        } else if state.save.is_none() {
+            self.active.store(false, Ordering::Release);
         }
         false
     }

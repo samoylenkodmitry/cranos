@@ -1,4 +1,3 @@
-//! Test crate for scripts/test_macro_worker_boot.py.
 extern crate proc_macro;
 use proc_macro::{Delimiter, Group, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 

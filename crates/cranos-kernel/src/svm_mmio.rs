@@ -80,7 +80,6 @@ const VR_BUS_END: u64 = VR_BUS_BASE + 0x200;
 /// Base GPA of the `virtio-balloon` MMIO v2 free-page reporting & reclaim device (`IRQ 3`).
 pub const BALLOON_BASE: u64 = 0xD000_7000;
 const BALLOON_END: u64 = BALLOON_BASE + 0x200;
-/// Exclusive end GPA of the `storage-service` partition `virtio-blk` windows (`0xD000_8000..0xD001_0000`).
 const STORAGE_PARTS_END: u64 =
     STORAGE_PART_MMIO_BASE + (MAX_STORAGE_PARTITIONS as u64) * STORAGE_PART_MMIO_STRIDE;
 
@@ -125,10 +124,13 @@ impl Drop for OpenImage {
     }
 }
 
-/// The file names the places. The data comes from the drive past the file system.
-async fn read_ext4(file: Arc<SpinMutex<OpenFile>>, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+async fn read_ext4(
+    file: Arc<SpinMutex<OpenFile>>,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, &'static str> {
     let (index, places) = read_later(|| file.lock().places(offset, len)).await?;
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(len);
     if index >= crate::nvme::disk_count() {
         // The drivers of the other disks can only wait.
         data.resize(len, 0);
@@ -137,7 +139,6 @@ async fn read_ext4(file: Arc<SpinMutex<OpenFile>>, offset: u64, len: usize) -> R
         return Ok(data);
     }
     let mut disk = OpenDisk::new(index)?;
-    data.reserve(len);
     for (place, len) in places {
         match place {
             None => data.resize(data.len() + len, 0),
@@ -147,7 +148,6 @@ async fn read_ext4(file: Arc<SpinMutex<OpenFile>>, offset: u64, len: usize) -> R
     Ok(data)
 }
 
-/// Takes the data from the memory when CranOS has read it before the program.
 async fn read_storage(
     vol: alloc::string::String,
     image: alloc::string::String,
@@ -232,8 +232,8 @@ impl GuestDiskFile {
         let snap = crate::storage_bridge::snapshot_status();
         let mut storage_uncertain: Option<alloc::string::String> = None;
         let mut probed_any_storage_partition = false;
-        let mut path_buf = alloc::string::String::new();
-        let mut alt_path = alloc::string::String::new();
+        let mut path_buf = alloc::string::String::with_capacity(64);
+        let mut alt_path = alloc::string::String::with_capacity(64);
 
         for p in &snap.partitions {
             if p.esp {
@@ -293,10 +293,8 @@ impl GuestDiskFile {
                         }
                         Ok(rep) => {
                             if storage_uncertain.is_none() {
-                                storage_uncertain = Some(format_mmio_op_stat_status_err(
-                                    &path_buf,
-                                    rep.status,
-                                ));
+                                storage_uncertain =
+                                    Some(format_mmio_op_stat_status_err(&path_buf, rep.status));
                             }
                         }
                         Err(st) => {
@@ -340,7 +338,8 @@ impl GuestDiskFile {
                                     ));
                                 }
                             }
-                            Err("path not found") | Err("path not found on any mounted ext4 volume") => {}
+                            Err("path not found")
+                            | Err("path not found on any mounted ext4 volume") => {}
                             Err(err) => {
                                 if storage_uncertain.is_none() {
                                     storage_uncertain = Some(format_joined_5(
@@ -382,7 +381,8 @@ impl GuestDiskFile {
     /// storage service holds the volume. A guest needs [`Self::open`], because the service can take
     /// the volume while the guest runs.
     pub fn look(path: &str) -> Result<Self, alloc::string::String> {
-        Self::open(path).or_else(|reason| Self::look_itself(path).ok().map(Self::ext4).ok_or(reason))
+        Self::open(path)
+            .or_else(|reason| Self::look_itself(path).ok().map(Self::ext4).ok_or(reason))
     }
 
     /// Returns `true` when only the storage service can tell if this image is there. A disk without a
@@ -391,12 +391,10 @@ impl GuestDiskFile {
         Self::look_itself(path).is_err_and(|unread| unread)
     }
 
-    /// Reads `cranos/images` without the storage service. The error tells if there is a volume that the
-    /// desktop cannot read itself.
     fn look_itself(path: &str) -> Result<OpenFile, bool> {
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut unread = false;
-        let mut ext4_path = alloc::string::String::new();
+        let mut ext4_path = alloc::string::String::with_capacity(64);
         for p in crate::storage_bridge::snapshot_status().partitions {
             if p.esp || p.fs == "unknown" {
                 continue;
@@ -439,11 +437,19 @@ impl GuestDiskFile {
     pub fn read_later(&self, offset: u64, len: usize) -> Work<Result<Vec<u8>, &'static str>> {
         match self {
             Self::Ext4(file) => Work::new(read_ext4(Arc::clone(file), offset, len)),
-            Self::Storage { vol, image, start, .. } => {
+            Self::Storage {
+                vol, image, start, ..
+            } => {
                 if let Some(start) = start {
                     start.note(offset, len);
                 }
-                Work::new(read_storage(vol.clone(), image.0.clone(), start.clone(), offset, len))
+                Work::new(read_storage(
+                    vol.clone(),
+                    image.0.clone(),
+                    start.clone(),
+                    offset,
+                    len,
+                ))
             }
         }
     }
@@ -451,8 +457,16 @@ impl GuestDiskFile {
     /// A program starts from this image. CranOS reads the parts of its last start before it needs them.
     /// `program` tells the programs of one image apart.
     pub async fn begin_start(&mut self, program: u64) {
-        if let Self::Storage { vol, image, len, start } = self {
-            *start = Some(Arc::new(StartReads::begin(vol, &image.0, *len, program).await));
+        if let Self::Storage {
+            vol,
+            image,
+            len,
+            start,
+        } = self
+        {
+            *start = Some(Arc::new(
+                StartReads::begin(vol, &image.0, *len, program).await,
+            ));
         }
     }
 
@@ -475,13 +489,9 @@ impl GuestDiskFile {
 
 #[derive(Clone, Copy)]
 enum GpuCtrlRole {
-    /// GPU-service micro-VM `0xD000_5000` host<->service `"CGPU"` control stream.
     Service,
-    /// Opt-in VR app-guest `0xD000_5000` guest<->host `"CNVG"` NVENC side channel.
     GuestNvenc(ClientGrant),
-    /// Opt-in VR app-guest `0xD000_6000` guest<->host `"CVRB"` VR session bus.
     GuestVrBus(ClientGrant),
-    /// `0xD000_5000` of a storage guest. A byte wakes its service for a request.
     StorageBell(&'static Service),
 }
 
@@ -517,13 +527,12 @@ pub struct MmioBus<'a> {
 }
 
 impl<'a> MmioBus<'a> {
-    /// Creates an MMIO bus with optional read-only `virtio-blk` backing and console RX input bytes.
-    pub fn new(blk_ro: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
-        Self::new_with_rw(blk_ro, BlkBacking::Slice(&[]), console_rx)
-    }
-
     /// Creates an MMIO bus with read-only (`0xD000_1000`) and optional read-write (`0xD000_2000`) disks.
-    pub fn new_with_rw(blk_ro: BlkBacking<'a>, blk_rw_backing: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
+    pub fn new_with_rw(
+        blk_ro: BlkBacking<'a>,
+        blk_rw_backing: BlkBacking<'a>,
+        console_rx: &'a [u8],
+    ) -> Self {
         Self {
             disks_absent: false,
             lapic_tpr: 0,
@@ -580,7 +589,11 @@ impl<'a> MmioBus<'a> {
         (gpa >= GPU_CTRL_BASE && gpa < GPU_CTRL_END) || (gpa >= VR_BUS_BASE && gpa < VR_BUS_END)
     }
 
-    pub fn enable_render(&mut self, owner: cranos_runtime::surface::Binding, backend: render::Backend) {
+    pub fn enable_render(
+        &mut self,
+        owner: cranos_runtime::surface::Binding,
+        backend: render::Backend,
+    ) {
         self.render = Some(render_queue::Control::new(owner, backend));
     }
 
@@ -658,8 +671,13 @@ impl<'a> MmioBus<'a> {
     }
 
     pub fn render_irq_pending(&self) -> bool {
-        self.render.as_ref().is_some_and(|gpu| gpu.dev.irq_status & 1 != 0)
-            || self.venus.as_ref().is_some_and(|gpu| gpu.dev.irq_status & 1 != 0)
+        self.render
+            .as_ref()
+            .is_some_and(|gpu| gpu.dev.irq_status & 1 != 0)
+            || self
+                .venus
+                .as_ref()
+                .is_some_and(|gpu| gpu.dev.irq_status & 1 != 0)
     }
 
     pub fn gpu_ctrl_irq_pending(&self) -> bool {
@@ -741,28 +759,42 @@ impl<'a> MmioBus<'a> {
         self.volume = Some(BlkDevice::new(backing, "cranos-volume"));
     }
 
-    pub fn attach_storage_partitions(&mut self, service: &'static Service, slots: &[LeasedPartitionSlot]) {
-        self.gpu_ctrl = Some((VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2), GpuCtrlRole::StorageBell(service)));
-        self.storage_parts = slots
-            .iter()
-            .take(MAX_STORAGE_PARTITIONS)
-            .filter_map(|part| {
+    pub fn attach_storage_partitions(
+        &mut self,
+        service: &'static Service,
+        slots: &[LeasedPartitionSlot],
+    ) {
+        self.gpu_ctrl = Some((
+            VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
+            GpuCtrlRole::StorageBell(service),
+        ));
+        let cap = slots.len().min(MAX_STORAGE_PARTITIONS);
+        self.storage_parts.clear();
+        self.storage_parts.reserve(cap);
+        for part in slots.iter().take(MAX_STORAGE_PARTITIONS) {
+            if let Some(channel) = service.disks.part(part.slot) {
                 let backing = BlkBacking::StoragePartProxy {
-                    channel: service.disks.part(part.slot)?,
+                    channel,
                     len: part.desc.byte_len,
                     rw: part.rw,
                 };
-                Some(BlkDevice::new(backing, &part.serial))
-            })
-            .collect();
+                self.storage_parts
+                    .push(BlkDevice::new(backing, &part.serial));
+            }
+        }
     }
 
     pub fn volume_irq_pending(&self) -> bool {
-        self.volume.iter().chain(&self.storage_parts).any(BlkDevice::irq_pending)
+        self.volume
+            .iter()
+            .chain(&self.storage_parts)
+            .any(BlkDevice::irq_pending)
     }
 
     pub fn volume_failed(&self) -> bool {
-        self.volume.as_ref().is_some_and(|device| device.backing.failed())
+        self.volume
+            .as_ref()
+            .is_some_and(|device| device.backing.failed())
     }
 
     /// Puts the finished disk requests into the memory of the guest and starts the next ones.
@@ -776,7 +808,11 @@ impl<'a> MmioBus<'a> {
     ) -> bool {
         let mut idle = true;
         let disks = [&mut self.blk, &mut self.blk_rw];
-        for device in disks.into_iter().chain(&mut self.volume).chain(&mut self.storage_parts) {
+        for device in disks
+            .into_iter()
+            .chain(&mut self.volume)
+            .chain(&mut self.storage_parts)
+        {
             unsafe { device.pump(start, mem, ensure_ram, &mut self.blk_counters) };
             idle &= device.is_idle();
         }
@@ -799,7 +835,11 @@ impl<'a> MmioBus<'a> {
         } else {
             return None;
         };
-        if (gpa - base) as u32 == QUEUE_NOTIFY { device.fast_reply() } else { None }
+        if (gpa - base) as u32 == QUEUE_NOTIFY {
+            device.fast_reply()
+        } else {
+            None
+        }
     }
 
     fn read32(&self, gpa: u64) -> u32 {
@@ -811,7 +851,10 @@ impl<'a> MmioBus<'a> {
             let idx = (rel / STORAGE_PART_MMIO_STRIDE) as usize;
             let off = (rel % STORAGE_PART_MMIO_STRIDE) as u32;
             if off < 0x200 {
-                return self.storage_parts.get(idx).map_or(0, |device| device.read32(off));
+                return self
+                    .storage_parts
+                    .get(idx)
+                    .map_or(0, |device| device.read32(off));
             }
             return 0;
         }
@@ -843,7 +886,10 @@ impl<'a> MmioBus<'a> {
             if let Some(venus) = self.venus.as_ref() {
                 return venus.read32((gpa - RENDER_BASE) as u32);
             }
-            return self.render.as_ref().map_or(0, |gpu| gpu.dev.read32((gpa - RENDER_BASE) as u32, 0));
+            return self
+                .render
+                .as_ref()
+                .map_or(0, |gpu| gpu.dev.read32((gpa - RENDER_BASE) as u32, 0));
         }
         if (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa) {
             return self.console.read32((gpa - VIRTIO_MMIO_BASE) as u32, 0);
@@ -896,7 +942,8 @@ impl<'a> MmioBus<'a> {
                 };
                 let is_write = (flags & VRING_DESC_F_WRITE) != 0;
                 if qidx == 1 && !is_write {
-                    let take = (len as usize).min(MAX_CONSOLE_BYTES.saturating_sub(self.console_out.len()));
+                    let take = (len as usize)
+                        .min(MAX_CONSOLE_BYTES.saturating_sub(self.console_out.len()));
                     if take > 0 && mem.layout().gpa_to_offset(addr, take).is_some() {
                         ensure_ram(addr, take);
                         let start = self.console_out.len();
@@ -911,7 +958,10 @@ impl<'a> MmioBus<'a> {
                     if take > 0 && mem.layout().gpa_to_offset(addr, take).is_some() {
                         ensure_ram(addr, take);
                         if unsafe {
-                            mem.write_bytes(addr, &self.console_rx[self.console_rx_pos..self.console_rx_pos + take])
+                            mem.write_bytes(
+                                addr,
+                                &self.console_rx[self.console_rx_pos..self.console_rx_pos + take],
+                            )
                         } {
                             self.console_rx_pos += take;
                             written = written.saturating_add(take as u32);
@@ -1048,12 +1098,14 @@ impl<'a> MmioBus<'a> {
         }
         if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa) {
             let off = (gpa - VIRTIO_BLK_MMIO_BASE) as u32;
-            self.blk.write32(off, val, mem, ensure_ram, &mut self.blk_counters);
+            self.blk
+                .write32(off, val, mem, ensure_ram, &mut self.blk_counters);
             return;
         }
         if (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
             let off = (gpa - VIRTIO_BLK_RW_MMIO_BASE) as u32;
-            self.blk_rw.write32(off, val, mem, ensure_ram, &mut self.blk_counters);
+            self.blk_rw
+                .write32(off, val, mem, ensure_ram, &mut self.blk_counters);
             return;
         }
         if (LAPIC_BASE..LAPIC_END).contains(&gpa) {
@@ -1065,7 +1117,9 @@ impl<'a> MmioBus<'a> {
                 0x0F0 => self.lapic_svr = val,
                 0x300 => self.lapic_icr_lo = val & !(1 << 12),
                 0x310 => self.lapic_icr_hi = val,
-                0x320..=0x370 if (off & 0xF) == 0 => self.lapic_lvt[((off - 0x320) >> 4) as usize] = val,
+                0x320..=0x370 if (off & 0xF) == 0 => {
+                    self.lapic_lvt[((off - 0x320) >> 4) as usize] = val
+                }
                 0x380 => self.lapic_timer_init = val,
                 0x3E0 => self.lapic_timer_dcr = val,
                 _ => {}
@@ -1179,7 +1233,6 @@ impl<'a> MmioBus<'a> {
     }
 }
 
-/// Puts one byte into the next buffer of a console. The interrupt for it ends a read of the guest.
 unsafe fn write_wake_byte(
     dev: &mut VirtioMmioDev,
     mem: &GuestMemTable,
@@ -1191,8 +1244,7 @@ unsafe fn write_wake_byte(
     let mut idx = head;
     let mut wrote = false;
     for _ in 0..MAX_QUEUE_SIZE {
-        let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) })
-        else {
+        let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) }) else {
             break;
         };
         if (flags & VRING_DESC_F_WRITE) != 0
@@ -1352,7 +1404,8 @@ unsafe fn service_gpu_ctrl_tx(
                                 }
                             }
                             GpuCtrlRole::GuestNvenc(grant) => {
-                                if let Err(err) = crate::gpu_bridge::push_guest_nvenc_rx(grant, slice)
+                                if let Err(err) =
+                                    crate::gpu_bridge::push_guest_nvenc_rx(grant, slice)
                                 {
                                     crate::kprintln!("[nvenc-guest] rx error: {err}");
                                 }
@@ -1422,7 +1475,8 @@ unsafe fn service_balloon_queue(
                         } {
                             break;
                         }
-                        let decoded = decode_le_u32_batch(&byte_buf[..byte_len], &mut pfn_buf[..batch]);
+                        let decoded =
+                            decode_le_u32_batch(&byte_buf[..byte_len], &mut pfn_buf[..batch]);
                         if qidx == BALLOON_VQ_INFLATE {
                             tracker.inflate_pfns(&pfn_buf[..decoded], reclaims);
                         } else {
@@ -1541,7 +1595,6 @@ pub enum MmioOp {
 /// Decodes and emulates a trapped 64-bit guest MMIO instruction at `rip` targeting `gpa` against
 /// a caller-supplied [`MmioOp`] handler (used for virtual PCIe ECAM and MSI-X traps).
 /// Supports 8/16/32-bit transfers and 64-bit `REX.W` loads/stores (split into two 32-bit accesses).
-#[expect(clippy::too_many_arguments)]
 pub unsafe fn emulate_npf_access(
     mem: &GuestMemTable,
     cr3: u64,
@@ -1564,7 +1617,10 @@ pub unsafe fn emulate_npf_access(
         }
         MmioInsnKind::LoadQword { reg } => {
             let lo = u64::from(handler(MmioOp::Read(gpa, AccessWidth::Dword))?);
-            let hi = u64::from(handler(MmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))?);
+            let hi = u64::from(handler(MmioOp::Read(
+                gpa.checked_add(4)?,
+                AccessWidth::Dword,
+            ))?);
             write_gpr(reg, 8, (hi << 32) | lo, rax, regs);
         }
         MmioInsnKind::StoreReg { reg, width } => {

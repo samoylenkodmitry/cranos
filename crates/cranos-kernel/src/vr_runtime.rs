@@ -36,7 +36,6 @@ const MAX_PENDING_AUDIO: usize = 32;
 const MAX_MIC_PACKETS: usize = 16;
 
 const _: () = assert!(PACKET_BYTES <= MAX_AUDIO_BYTES);
-/// Suppresses host HDA beep loopback while a VR game actively streams its own audio.
 const GAME_AUDIO_SUPPRESS_HOST_NS: u64 = 500_000_000;
 
 static VR_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -210,13 +209,16 @@ impl VrRuntimeState {
 
     #[inline]
     fn refresh_bus_state(&mut self) {
-        let base = self.base_stream_params.as_ref().map(|s| VrStreamParamsSummary {
-            eye_w: s.eye_size[0],
-            eye_h: s.eye_size[1],
-            refresh_hz: s.refresh_hz,
-            is_h264: matches!(s.codec, Codec::H264),
-            bitrate_bps: s.bitrate_bps,
-        });
+        let base = self
+            .base_stream_params
+            .as_ref()
+            .map(|s| VrStreamParamsSummary {
+                eye_w: s.eye_size[0],
+                eye_h: s.eye_size[1],
+                refresh_hz: s.refresh_hz,
+                is_h264: matches!(s.codec, Codec::H264),
+                bitrate_bps: s.bitrate_bps,
+            });
         let active_bps = self.active_stream_params.as_ref().map(|s| s.bitrate_bps);
         self.cached_bus_state = compute_vr_bus_session_state(
             self.connected,

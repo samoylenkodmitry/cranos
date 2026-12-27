@@ -25,12 +25,10 @@ pub enum Request {
 
 pub type Reply = Result<Vec<u8>, ()>;
 
-/// A read of the image of the guest.
 struct ImageRead {
     offset: u64,
     len: usize,
     work: Work<Result<Vec<u8>, &'static str>>,
-    /// The recovery of the disk has time until then.
     limit: Option<u64>,
 }
 
@@ -39,13 +37,10 @@ pub struct ApBlkChannel {
     mailbox: ApBlkMailbox,
     request: SpinMutex<Option<Request>>,
     reply: SpinMutex<Vec<u8>>,
-    /// The desktop core holds this lock during each step.
     job: SpinMutex<Option<Job>>,
     image: SpinMutex<Option<ImageRead>>,
     replied: AtomicU64,
     asked: AtomicU64,
-    /// The bytes of the last reply, its time and the time until the desktop core took the request. Only the
-    /// desktop core uses them.
     last: [AtomicU64; 3],
     failed: AtomicBool,
 }
@@ -69,7 +64,9 @@ impl ApBlkChannel {
         *self.job.lock() = None;
         *self.image.lock() = None;
         *self.request.lock() = None;
-        *self.reply.lock() = Vec::new();
+        let mut reply = self.reply.lock();
+        reply.clear();
+        reply.shrink_to_fit();
     }
 
     /// Prepares the channel for a new guest.
@@ -105,7 +102,9 @@ impl ApBlkChannel {
     /// The bytes of the reply that ended last, the time from its request, and the part of this time until
     /// the desktop core took the request. Only for the desktop core.
     pub fn last_reply(&self) -> [u64; 3] {
-        self.last.each_ref().map(|value| value.load(Ordering::Relaxed))
+        self.last
+            .each_ref()
+            .map(|value| value.load(Ordering::Relaxed))
     }
 
     /// The volume lost a write of the guest.
@@ -165,7 +164,10 @@ impl ApBlkChannel {
         let request = self.request.lock().take();
         let asked = self.asked.load(Ordering::Relaxed);
         if request.is_some() {
-            self.last[2].store(crate::cpu::now_nanos().saturating_sub(asked), Ordering::Relaxed);
+            self.last[2].store(
+                crate::cpu::now_nanos().saturating_sub(asked),
+                Ordering::Relaxed,
+            );
         }
         let Some(reply) = work(request, &mut job) else {
             return false;
@@ -190,7 +192,12 @@ impl ApBlkChannel {
                 let Request::Read(offset, len) = request else {
                     return Some(Err(()));
                 };
-                *image = Some(ImageRead { offset, len, work: file.read_later(offset, len), limit: None });
+                *image = Some(ImageRead {
+                    offset,
+                    len,
+                    work: file.read_later(offset, len),
+                    limit: None,
+                });
             }
             let Some(read) = image.as_mut() else {
                 return Some(Err(()));

@@ -1024,7 +1024,9 @@ fn pci_mmio_and_dma_grants_enforce_exact_bdf_alignment_bounds_and_persistence() 
 
     let raw = table.encode_active_grants();
     let entries: Vec<GrantInfoEntry> = raw
-        .chunks_exact(GRANT_INFO_WIRE_LEN)
+        .as_chunks::<GRANT_INFO_WIRE_LEN>()
+        .0
+        .iter()
         .map(|c| GrantInfoEntry::decode(c).unwrap())
         .collect();
     let mmio_h = entries
@@ -1274,7 +1276,9 @@ fn pci_irq_capability_enforces_iommu_single_bdf_handle_isolation_and_persistence
 
     let encoded = grants.encode_active_grants();
     let entries: Vec<_> = encoded
-        .chunks_exact(GRANT_INFO_WIRE_LEN)
+        .as_chunks::<GRANT_INFO_WIRE_LEN>()
+        .0
+        .iter()
         .map(|c| GrantInfoEntry::decode(c).unwrap())
         .collect();
     let mmio_h = entries
@@ -1599,7 +1603,9 @@ fn pci_cfg_read_allows_caps_and_blocks_bar_rom_hpas() {
     let mut grants = GrantTable::from_manifest(&pci_manifest, true).unwrap();
     let encoded = grants.encode_active_grants();
     let infos: Vec<GrantInfoEntry> = encoded
-        .chunks_exact(GRANT_INFO_WIRE_LEN)
+        .as_chunks::<GRANT_INFO_WIRE_LEN>()
+        .0
+        .iter()
         .map(|c| GrantInfoEntry::decode(c).unwrap())
         .collect();
     let mmio_h = infos.iter().find(|e| e.kind == GRANT_KIND_PCI_MMIO).unwrap().handle;

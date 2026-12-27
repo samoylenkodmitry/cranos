@@ -36,7 +36,25 @@ impl GpuStatus {
             Self::Starting => "GPU starting".into(),
             Self::Venus(0) => "Venus ready".into(),
             Self::Venus(1) => "Venus 1 guest".into(),
-            Self::Venus(n) => alloc::format!("Venus {n} guests"),
+            Self::Venus(n) => {
+                let mut digits = [0u8; 20];
+                let mut pos = digits.len();
+                let mut v = n;
+                loop {
+                    pos -= 1;
+                    digits[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                let num = core::str::from_utf8(&digits[pos..]).unwrap_or("0");
+                let mut out = String::with_capacity(13 + num.len());
+                out.push_str("Venus ");
+                out.push_str(num);
+                out.push_str(" guests");
+                out
+            }
             Self::Stopping => "GPU releasing".into(),
             Self::Failed => "GPU service failed".into(),
             Self::Quarantined => "GPU quarantined".into(),

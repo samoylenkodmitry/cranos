@@ -2,7 +2,7 @@
 //! native compiler bootstrap verification (A -> B -> C equivalence + differential reference check)
 //! and 3-generation transactional toolchain rollback (`Recovery` / `Stable` / `Candidate`).
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
@@ -116,7 +116,9 @@ fn bootstrap_err_http(err: &BootstrapError) -> (u16, String) {
         | BootstrapError::DifferentialMismatch { .. } => 422,
         BootstrapError::GenerationOverflow | BootstrapError::CorruptLedger(_) => 500,
     };
-    err_json(code, err.code(), err.to_string())
+    let mut msg = String::with_capacity(96);
+    err.append_display_into(&mut msg);
+    err_json(code, err.code(), msg)
 }
 
 fn commit_staged(

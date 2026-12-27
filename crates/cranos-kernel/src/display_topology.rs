@@ -1,7 +1,7 @@
 //! Live bare-metal multi-head display topology manager backed by
 //! [`cranos_runtime::display_topology`] and read-only `gpu_bridge` display inventories.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -9,6 +9,7 @@ use cranos_runtime::display_topology::{
     ConnectedOutput, ConnectorMode, DisplayProfileStore, DisplayTopology, LayoutArrangement,
     MonitorConfigPatch, TopologyUpdate,
 };
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     clamp_scale_pct_u16, find_monitors_array_body, hz_to_refresh_mhz, next_json_monitor_object,
     write_invalid_arrangement_err_into,
@@ -152,7 +153,7 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
     };
     if let Some(arr_raw) = arr_opt {
         let Some(arr) = LayoutArrangement::parse(arr_raw) else {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(32 + arr_raw.len());
             write_invalid_arrangement_err_into(&mut msg, arr_raw);
             return Err(msg);
         };
@@ -185,7 +186,7 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
     let vram_bytes = vram_arbiter::current_ui_vram_budget().total_vram_bytes;
     let topo =
         DisplayTopology::apply_update(&state.outputs, &mut state.store, &update, Some(vram_bytes))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| display_to_string(&e, 96))?;
     state.topology = Some(topo);
     Ok(format_state_json(state))
 }

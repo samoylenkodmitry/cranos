@@ -1,5 +1,6 @@
-use alloc::format;
 use alloc::string::String;
+
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     MediaCodecStatusView, write_media_codec_selftest_json_into, write_media_codec_status_json_into,
@@ -63,7 +64,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     let runs = {
         let mut guard = MEDIA_CODEC_STATE.lock();
         guard.selftest_runs = guard.selftest_runs.saturating_add(1);

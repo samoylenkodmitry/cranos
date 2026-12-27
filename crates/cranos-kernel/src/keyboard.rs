@@ -1,16 +1,20 @@
 //! Keyboard layouts of the desktop. The input queue uses the active one.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_audio_acpi_native_hotpath::format_ext4_vol_link_stack;
 use cranos_runtime::keyboard::Layout;
 
 use crate::{ext4, input, kprintln, lock_screen, system_config};
 
-/// Files with the keyboard settings of a Linux system.
-const FILES: [&str; 3] = ["etc/X11/xorg.conf.d/00-keyboard.conf", "etc/vconsole.conf", "etc/default/keyboard"];
+// Files with the keyboard settings of a Linux system.
+const FILES: [&str; 3] = [
+    "/etc/X11/xorg.conf.d/00-keyboard.conf",
+    "/etc/vconsole.conf",
+    "/etc/default/keyboard",
+];
 
 /// Looks for the layouts after the disks are ready, but only when the settings have none. The result
 /// goes into the settings, so CranOS reads the files of a Linux system one time.
@@ -19,14 +23,28 @@ pub fn find_layouts() {
         apply();
         return;
     }
+    let mut path_buf = [0u8; 64];
     let found = (0..ext4::volume_count())
         .map(|vol| {
-            let files = FILES.iter().filter_map(|file| {
-                let bytes = ext4::read_file_all(&format!("vol{vol}:/{file}"), 64 * 1024).ok()?;
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            });
-            let files: Vec<String> = files.collect();
-            Layout::guess(&files.iter().map(String::as_str).collect::<Vec<_>>())
+            let mut texts: [Option<String>; 3] = [None, None, None];
+            let mut count = 0usize;
+            for file in FILES {
+                let Some(path) = format_ext4_vol_link_stack(vol, file, &mut path_buf) else {
+                    continue;
+                };
+                let Ok(bytes) = ext4::read_file_all(path, 64 * 1024) else {
+                    continue;
+                };
+                texts[count] = Some(String::from_utf8_lossy(&bytes).into_owned());
+                count += 1;
+            }
+            let mut refs = [""; 3];
+            for (slot, text) in refs.iter_mut().zip(texts[..count].iter()) {
+                if let Some(s) = text.as_deref() {
+                    *slot = s;
+                }
+            }
+            Layout::guess(&refs[..count])
         })
         .find(|layouts| !layouts.is_empty());
     if let Some(layouts) = found {
@@ -49,7 +67,7 @@ pub fn layouts() -> Vec<Layout> {
     if chosen.is_empty() { vec![Layout::us()] } else { chosen }
 }
 
-/// The lock screen always offers the US layout. A person can have set the password with it.
+// The lock screen always offers the US layout. A person can have set the password with it.
 fn with_us() -> Vec<Layout> {
     let mut list = layouts();
     if lock_screen::is_shown() && !list.contains(&Layout::us()) {
@@ -65,5 +83,17 @@ pub fn apply() {
 
 /// Names in xkb, as in `us,de`.
 pub fn ids(layouts: &[Layout]) -> String {
-    layouts.iter().map(|layout| layout.id()).collect::<Vec<_>>().join(",")
+    let total: usize = layouts
+        .iter()
+        .map(|layout| layout.id().len())
+        .sum::<usize>()
+        .saturating_add(layouts.len().saturating_sub(1));
+    let mut out = String::with_capacity(total);
+    for (idx, layout) in layouts.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(layout.id());
+    }
+    out
 }

@@ -2,9 +2,10 @@
 //! frame-jank overlap attribution, steady-frame regression ledger, and paired ABAB verdict engine
 //! (`GET /diagnostics/profiler/status`, `POST /diagnostics/profiler/selftest`, `#274`, `#173`, `#1`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     PerfProfilerStatusView, write_perf_profiler_selftest_json_into,
@@ -69,7 +70,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     let runs = {
         let mut guard = PROFILER_STATE.lock();
         let st = guard.get_or_insert_with(ProfilerKernelState::new);

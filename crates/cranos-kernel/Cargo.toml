@@ -25,7 +25,7 @@ cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = 
 cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806", default-features = false, features = ["pure-crypto"] }
 cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806", default-features = false, features = ["pure-crypto"] }
 cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806", default-features = false }
-crangram-ui = { git = "https://github.com/samoylenkodmitry/crangram.git", rev = "70fddb0f9b2abbaa6fec52168a6d4aeacd085157" }
+crangram-ui = { git = "https://github.com/samoylenkodmitry/crangram.git", rev = "6d97b0bec0b8b33cf46585c24692b1c65d804778" }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "25e433196dbaa5f14fce56633a27d258fc149562", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers", "host-global-shortcuts"] }
 cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "25e433196dbaa5f14fce56633a27d258fc149562", default-features = false }
 cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "25e433196dbaa5f14fce56633a27d258fc149562", default-features = false }

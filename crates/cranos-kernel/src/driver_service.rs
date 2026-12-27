@@ -18,6 +18,7 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
+    sync::Arc,
     vec,
     vec::Vec,
 };
@@ -37,6 +38,9 @@ use cranos_runtime::kernel_driver_build_intents_hotpath::{
     format_driver_service_terminated_reason, format_max_driver_services_err,
     format_path_status_err, format_prefixed_debug, format_usb_iface_claimed_err,
     parse_driver_service_start_request,
+};
+use cranos_runtime::kernel_pass3_build_drv_vr_dock_audio_hotpath::{
+    find_retired_reply_shared, retire_replies_shared,
 };
 use cranos_runtime::kernel_services_hotpath::{
     DriverServiceStatusView, DriverServiceStopView, write_driver_service_call_ok_json,
@@ -206,6 +210,7 @@ impl ManagedService {
         fault_vector: Option<u64>,
         fault_rip: u64,
         abort_reason: &str,
+        scratch: &mut Vec<ServiceReply>,
     ) -> Option<ServiceTeardownSnapshot> {
         let mut run = self.running.take()?;
         let forced_mid_op = run
@@ -216,10 +221,10 @@ impl ManagedService {
             self.total_requests_handled = self
                 .total_requests_handled
                 .saturating_add(ch.requests_handled());
-            let mut scratch = Vec::new();
-            ch.abort_all_into(abort_reason, &mut scratch);
-            ch.drain_completed_into(&mut scratch);
-            for rep in scratch {
+            scratch.clear();
+            ch.abort_all_into(abort_reason, scratch);
+            ch.drain_completed_into(scratch);
+            for rep in scratch.drain(..) {
                 self.push_archived_reply(rep);
             }
         }
@@ -257,7 +262,12 @@ fn validate_can_start(sup: &ServiceSupervisor, name: &str) -> Result<(), String>
     Ok(())
 }
 
-fn handle_iommu_fault_if_detected(svc: &mut ManagedService, name: &str, now_ns: u64) -> bool {
+fn handle_iommu_fault_if_detected(
+    svc: &mut ManagedService,
+    name: &str,
+    now_ns: u64,
+    teardown_scratch: &mut Vec<ServiceReply>,
+) -> bool {
     if !svc
         .running
         .as_ref()
@@ -266,7 +276,7 @@ fn handle_iommu_fault_if_detected(svc: &mut ManagedService, name: &str, now_ns: 
         return false;
     }
     let snap = svc
-        .teardown_running(-1, Some(0xFE), 0, "hardware IOMMU fault")
+        .teardown_running(-1, Some(0xFE), 0, "hardware IOMMU fault", teardown_scratch)
         .unwrap_or_default();
     let _ = svc.policy.on_unexpected_exit(now_ns, true);
     svc.last_error = Some(String::from("hardware IOMMU fault quarantined service"));
@@ -295,9 +305,10 @@ fn handle_iommu_fault_if_detected(svc: &mut ManagedService, name: &str, now_ns: 
 struct ServiceSupervisor {
     services: BTreeMap<String, ManagedService>,
     boot_queue: VecDeque<BootServiceTarget>,
-    retired_replies: VecDeque<(String, ServiceReply)>,
+    retired_replies: VecDeque<(Arc<str>, ServiceReply)>,
     hex_scratch: Vec<u8>,
     due_scratch: Vec<String>,
+    teardown_scratch: Vec<ServiceReply>,
     rr_cursor: usize,
 }
 
@@ -309,24 +320,22 @@ impl ServiceSupervisor {
             retired_replies: VecDeque::new(),
             hex_scratch: Vec::new(),
             due_scratch: Vec::new(),
+            teardown_scratch: Vec::new(),
             rr_cursor: 0,
         }
     }
 
-    fn push_retired_reply(&mut self, name: &str, reply: ServiceReply) {
-        while self.retired_replies.len() >= MAX_RETIRED_REPLIES {
-            let _ = self.retired_replies.pop_front();
-        }
-        self.retired_replies
-            .push_back((String::from(name), reply));
+    fn retire_replies(&mut self, name: &str, replies: impl IntoIterator<Item = ServiceReply>) {
+        retire_replies_shared(
+            &mut self.retired_replies,
+            MAX_RETIRED_REPLIES,
+            name,
+            replies,
+        );
     }
 
     fn find_retired_reply(&self, name: &str, req_id: u64) -> Option<&ServiceReply> {
-        self.retired_replies
-            .iter()
-            .rev()
-            .find(|(n, r)| n == name && r.req_id == req_id)
-            .map(|(_, r)| r)
+        find_retired_reply_shared(&self.retired_replies, name, |r| r.req_id == req_id)
     }
 
     fn prune_inactive_history(&mut self, preserve_name: Option<&str>) {
@@ -347,9 +356,7 @@ impl ServiceSupervisor {
                 break;
             };
             if let Some(old) = self.services.remove(&key) {
-                for rep in old.archived_replies {
-                    self.push_retired_reply(&key, rep);
-                }
+                self.retire_replies(&key, old.archived_replies);
             }
         }
     }
@@ -514,12 +521,13 @@ pub(crate) fn queue_boot_services(targets: Vec<(String, u32, [u8; 32])>) {
 /// Stops and tears down any running or backoff-scheduled service for `name` BEFORE an upgrade,
 /// rollback, or uninstall mutates the persistent registry.
 pub(crate) fn stop_for_lifecycle_change(name: &str, reason: &str) {
-    let mut sup = supervisor();
+    let mut sup_guard = supervisor();
+    let sup = &mut *sup_guard;
     sup.boot_queue.retain(|t| t.name != name);
     let Some(svc) = sup.services.get_mut(name) else {
         return;
     };
-    let snap = svc.teardown_running(0, None, 0, reason);
+    let snap = svc.teardown_running(0, None, 0, reason, &mut sup.teardown_scratch);
     let hw_quarantined = snap
         .as_ref()
         .is_some_and(ServiceTeardownSnapshot::hardware_quarantined);
@@ -536,9 +544,7 @@ pub(crate) fn stop_for_lifecycle_change(name: &str, reason: &str) {
     if svc.policy.state != ServiceRunState::Quarantined
         && let Some(removed) = sup.services.remove(name)
     {
-        for rep in removed.archived_replies {
-            sup.push_retired_reply(name, rep);
-        }
+        sup.retire_replies(name, removed.archived_replies);
     }
 }
 
@@ -560,10 +566,13 @@ pub(crate) fn poll() -> bool {
             && manifest.revision == target.revision
             && manifest.elf_sha256 == target.elf_sha256
         {
-            let args = default_service_args(&manifest.name);
             let launch_res = validate_can_start(&sup, &manifest.name)
                 .and_then(|()| load_verified_service_elf(&manifest))
-                .and_then(|elf| spawn_service_process(&sup, &manifest, &elf, args.clone()));
+                .and_then(|elf| {
+                    let args = default_service_args(&manifest.name);
+                    let run = spawn_service_process(&sup, &manifest, &elf, args.clone())?;
+                    Ok((args, run))
+                });
             sup.prune_inactive_history(Some(&manifest.name));
             let entry = sup
                 .services
@@ -571,9 +580,9 @@ pub(crate) fn poll() -> bool {
                 .or_insert_with(|| ManagedService::new(&manifest, Vec::new()));
             entry.revision = manifest.revision;
             entry.elf_sha256 = manifest.elf_sha256;
-            entry.args = args;
             match launch_res {
-                Ok(run) => {
+                Ok((args, run)) => {
+                    entry.args = args;
                     let inst = run.instance_id;
                     if entry.policy.on_manual_start().is_ok() {
                         entry.last_instance_id = inst;
@@ -694,20 +703,28 @@ pub(crate) fn poll() -> bool {
     let start_idx = sup.rr_cursor % total;
     sup.rr_cursor = sup.rr_cursor.wrapping_add(1);
 
-    for (name, svc) in sup.services.iter_mut().skip(start_idx) {
-        step_one_service(name, svc, now_ns, &mut busy);
+    let sup_inner = &mut *sup;
+    let teardown_scratch = &mut sup_inner.teardown_scratch;
+    for (name, svc) in sup_inner.services.iter_mut().skip(start_idx) {
+        step_one_service(name, svc, now_ns, &mut busy, teardown_scratch);
     }
-    for (name, svc) in sup.services.iter_mut().take(start_idx) {
-        step_one_service(name, svc, now_ns, &mut busy);
+    for (name, svc) in sup_inner.services.iter_mut().take(start_idx) {
+        step_one_service(name, svc, now_ns, &mut busy, teardown_scratch);
     }
 
     busy
 }
 
-fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mut bool) {
+fn step_one_service(
+    name: &str,
+    svc: &mut ManagedService,
+    now_ns: u64,
+    busy: &mut bool,
+    teardown_scratch: &mut Vec<ServiceReply>,
+) {
     // Proactive kernel hardware-IOMMU fault check: kill a hostile persistent PCI driver even
     // if it never voluntarily exits after firing out-of-bounds DMA.
-    if handle_iommu_fault_if_detected(svc, name, now_ns) {
+    if handle_iommu_fault_if_detected(svc, name, now_ns, teardown_scratch) {
         return;
     }
     let Some(run) = svc.running.as_mut() else {
@@ -732,12 +749,12 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
     match step_res {
         Ok(ServiceStepOutcome::IdleYielded) => {
             run.idle_yielded = true;
-            let _ = handle_iommu_fault_if_detected(svc, name, now_ns);
+            let _ = handle_iommu_fault_if_detected(svc, name, now_ns, teardown_scratch);
         }
         Ok(ServiceStepOutcome::Running) => {
             run.idle_yielded = false;
             let keep_busy = has_ipc || has_irq || run.startup_slices < SERVICE_STARTUP_BURST_SLICES;
-            if handle_iommu_fault_if_detected(svc, name, now_ns) {
+            if handle_iommu_fault_if_detected(svc, name, now_ns, teardown_scratch) {
                 return;
             }
             if keep_busy {
@@ -753,7 +770,7 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
             // CRITICAL: teardown_running revokes every grant, tears down PCI/IOMMU/MSI,
             // quiesces USB, and frees all Ring-3 pages BEFORE restart policy runs.
             let snap = svc
-                .teardown_running(exit_code, fault_vector, fault_rip, &reason)
+                .teardown_running(exit_code, fault_vector, fault_rip, &reason, teardown_scratch)
                 .unwrap_or_default();
             let hw_quarantined = snap.hardware_quarantined();
             let dec = svc.policy.on_unexpected_exit(now_ns, hw_quarantined);
@@ -786,7 +803,9 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
             svc.last_error = Some(reason);
         }
         Err(err) => {
-            let snap = svc.teardown_running(-1, None, 0, &err).unwrap_or_default();
+            let snap = svc
+                .teardown_running(-1, None, 0, &err, teardown_scratch)
+                .unwrap_or_default();
             let _ = svc
                 .policy
                 .on_unexpected_exit(now_ns, snap.hardware_quarantined());
@@ -861,7 +880,8 @@ pub fn stop_json(body: &str) -> Result<String, String> {
         "service_stop payload must be a JSON object",
     )?;
 
-    let mut sup = supervisor();
+    let mut sup_guard = supervisor();
+    let sup = &mut *sup_guard;
     let before_q = sup.boot_queue.len();
     sup.boot_queue.retain(|t| t.name != name);
     let cancelled_queued = sup.boot_queue.len() < before_q;
@@ -869,7 +889,7 @@ pub fn stop_json(body: &str) -> Result<String, String> {
         if let Some(svc) = sup.services.get_mut(name) {
             let was_running = svc.running.is_some();
             let snap = svc
-                .teardown_running(0, None, 0, "service stopped")
+                .teardown_running(0, None, 0, "service stopped", &mut sup.teardown_scratch)
                 .unwrap_or_default();
             let hw_quarantined = snap.hardware_quarantined();
             svc.policy.on_manual_stop(hw_quarantined);
@@ -891,7 +911,7 @@ pub fn stop_json(body: &str) -> Result<String, String> {
         } else {
             return Err(join3("driver service '", name, "' is not registered"));
         };
-    drop(sup);
+    drop(sup_guard);
 
     if let Some(manifest) = driver_host::installed_manifest_for_service(name) {
         driver_host::record_service_receipt(
@@ -1058,7 +1078,7 @@ pub(crate) fn running_count_snapshot() -> usize {
 pub(crate) fn status_snapshot_into(items_out: &mut String) -> (usize, usize) {
     let sup = supervisor();
     let autostart_pending = sup.boot_queue.len();
-    let running_count = sup.running_count();
+    let mut running_count = 0usize;
     items_out.reserve(sup.services.len() * 384);
     for (idx, s) in sup.services.values().enumerate() {
         if idx > 0 {
@@ -1076,18 +1096,21 @@ pub(crate) fn status_snapshot_into(items_out: &mut String) -> (usize, usize) {
             iommu_active,
             proc_bytes,
         ) = match s.running.as_ref() {
-            Some(r) => (
-                true,
-                r.instance_id,
-                r.proc.active_grant_count(),
-                r.proc.granted_ops(),
-                r.proc.unauthorized_attempts(),
-                r.proc.cpu_ns(),
-                r.proc.slices(),
-                r.proc.service_ipc().map_or(0, ServiceChannel::pending_len),
-                r.proc.pci_active_iommu(),
-                r.proc.bytes(),
-            ),
+            Some(r) => {
+                running_count += 1;
+                (
+                    true,
+                    r.instance_id,
+                    r.proc.active_grant_count(),
+                    r.proc.granted_ops(),
+                    r.proc.unauthorized_attempts(),
+                    r.proc.cpu_ns(),
+                    r.proc.slices(),
+                    r.proc.service_ipc().map_or(0, ServiceChannel::pending_len),
+                    r.proc.pci_active_iommu(),
+                    r.proc.bytes(),
+                )
+            }
             None => (
                 false,
                 s.last_instance_id,

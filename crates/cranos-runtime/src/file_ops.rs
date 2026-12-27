@@ -24,7 +24,7 @@ mod transfer;
 mod trash;
 
 pub use place::Place;
-pub use rules::{Claim, Survey, Volume};
+pub use rules::{Claim, Hiberfile, Survey, Volume};
 pub use transfer::{Clash, Way, is_unfinished};
 pub use trash::{TRASH, trash_files};
 
@@ -250,6 +250,8 @@ pub trait Storage {
     fn call(&self, request: Request) -> impl Future<Output = Result<VfsMessage, Fault>> + Send;
     /// The volumes that CranOS knows now.
     fn volumes(&self) -> Vec<Volume>;
+    /// Reads the start of the hibernation file of an NTFS volume without a mount. This read can wait for the disk.
+    fn hiberfile(&self, vol: &str) -> impl Future<Output = Hiberfile> + Send;
     /// Files and folders that a setting names or a running program uses now.
     fn claims(&self) -> Vec<Claim>;
     /// The person asked to stop.

@@ -41,12 +41,15 @@ class Fake:
         if "left over" in faults:
             self.rows.append(self.rows[0] | dict(label=c.OWN_ENTRY, has_home=False, render=None, key="tools/calc"))
             self.copy = True
+        # CranOS prepares a program of the person when the check begins.
+        self.busy = time.monotonic() + ("busy" in faults)
         if "owner windows" in faults:
             self.windows = dict(began=0, own=False)
         if "owner model" in faults:
             self.model = "large.gguf"
 
     def start(self):
+        assert time.monotonic() > self.busy, "a start beside a preparation"
         surface, self.next = self.next, self.next + 1
         for program in self.programs.values():
             program["focused"] = False
@@ -115,7 +118,8 @@ class Fake:
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
             "/vm/snapshots": lambda: dict(
                 store=dict(slots=self.stored()), prepare=dict(
-                    now=dict(app_key="tools/calc", step="starts") if self.used and not self.copy else None),
+                    now=dict(app_key="tools/other", step="starts") if time.monotonic() < self.busy else
+                    dict(app_key="tools/calc", step="starts") if self.used and not self.copy else None),
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
@@ -203,6 +207,8 @@ class Fake:
             program["asks"] = True
         elif "stays open" not in self.faults:
             del self.programs[surface]
+            if "person closes" in self.faults:
+                self.open.discard("files")
         return dict(ok=True)
 
     def input(self, body):
@@ -316,7 +322,7 @@ def run(folder, fake, *words):
         left = set(fake.programs) - {OWNER}
         assert not left or "stays open" in fake.faults, f"open programs: {left}"
         assert not fake.windows or not fake.windows["own"], "the own Windows program is open"
-        assert fake.model in (None, "large.gguf") and fake.open == {"files"}, (fake.model, fake.open)
+        assert fake.model in (None, "large.gguf") and fake.open == (set() if "person closes" in fake.faults else {"files"}), (fake.model, fake.open)
         assert [row["label"] for row in fake.rows] == [LINUX], "the launcher has another entry"
         assert fake.bare() or not fake.copy, "a copy without a program"
     WAIT(1.05)  # The folder of a run has the name of its second.
@@ -331,6 +337,7 @@ def states(folder):
 def hurry():
     """The imitation answers at once, so the waits of the script need no real time."""
     time.sleep = lambda seconds: WAIT(min(seconds, 0.06))
+    c.QUIET = 0.1
     c.wait_for = lambda what, ready, seconds=30, pause=0.1: READY(what, ready, min(seconds, 4), pause)
 
 
@@ -412,6 +419,8 @@ def versions():
         for faults in ((), ("home",), ("home", "left over")):
             code, out = run(folder, Fake(*faults, version="f6"), "--prepare", LINUX, "--need", "prepare")
             assert code == 0 and "prepared Linux program, click" in out, (faults, out)
+        code, out = run(folder, Fake("busy", version="c3"), "--linux", LINUX)
+        assert code == 0, out
         code, out = run(folder, Fake("prepared", version="c3"), "--linux", LINUX)
         assert code == 0 and "prepared Linux program, later start" in out, out
     return "good runs, a slow version and a new crash"
@@ -441,6 +450,7 @@ FAULTS = (
     ("stops for Windows", ALL, "a Windows program beside the model", "fail", "the model stopped"),
     ("stands still", ALL, "a program starts beside the model", "fail", "stood still"),
     ("panic", ["--linux", LINUX], "everything ends", "fail", "PANIC"),
+    ("person closes", ["--linux", LINUX], "everything ends", "fail", "files"),
     ("dies", ALL, "a Linux program", "fail", ""),
 )
 
@@ -454,6 +464,9 @@ def finds(fault, words, step, state, reason):
         assert found[0] == state and reason in found[1], (fault, found, out)
         assert code == (0 if state == "not run" else 1), (fault, code, out)
         assert fault != "dies" or "does not answer any more" in out, out
+        if fault == "person closes":
+            text = "something that this script did not open ended: {'open': ['files']}"
+            assert out.index("--- a Linux program") < out.index(text) < out.index("--- the model"), out
         if fault.startswith("kept"):
             assert "/vr/menu/request" not in fake.sent, "a start that continues the program of the person"
         if fault == "nothing stored":

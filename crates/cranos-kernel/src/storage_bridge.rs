@@ -2171,8 +2171,9 @@ pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize)
 }
 
 /// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `mkdir`,
-/// `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`.
-pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<String, String> {
+/// `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`. The desktop goes on.
+pub async fn host_vfs_op(action: String, path: String, path2: Option<String>) -> Result<String, String> {
+    let (action, path) = (action.as_str(), path.as_str());
     let mut svc_path = String::with_capacity(path.len().saturating_add(4));
     let Some((vol_len, rw)) = parse_live_service_target_into(path, &mut svc_path) else {
         return Err(String::from(
@@ -2200,7 +2201,8 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
     };
     match action {
         "stat" => {
-            let rep = execute_vfs2_rpc(vol, false, OP_STAT, 0, 0, 0, 0, svc_path.into_bytes())
+            let rep = execute_vfs2_rpc_async(vol, false, OP_STAT, 0, 0, 0, 0, svc_path.into_bytes())
+                .await
                 .map_err(|st| op_failed("stat failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("stat status ", rep.status));
@@ -2211,7 +2213,8 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             Ok(out)
         }
         "statfs" => {
-            let rep = execute_vfs2_rpc(vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.into_bytes())
+            let rep = execute_vfs2_rpc_async(vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.into_bytes())
+                .await
                 .map_err(|st| op_failed("statfs failed (", st))?;
             if rep.status != STATUS_OK || rep.payload.len() < 48 {
                 return Err(op_status("statfs status ", rep.status));
@@ -2238,7 +2241,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             let mut first = true;
             let mut cursor = 0u64;
             for _ in 0..64 {
-                let rep = execute_vfs2_rpc(
+                let rep = execute_vfs2_rpc_async(
                     vol,
                     false,
                     OP_READDIR,
@@ -2248,6 +2251,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
                     0,
                     svc_path.as_bytes().to_vec(),
                 )
+                .await
                 .map_err(|st| op_failed("storage-service readdir failed (", st))?;
                 if rep.status != STATUS_OK {
                     return Err(op_status("storage-service readdir status ", rep.status));
@@ -2267,14 +2271,16 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             Ok(out)
         }
         "read" => {
-            let txt = try_read_text_live(path, MAX_VFS_BULK_PAYLOAD_BYTES)
+            let txt = crate::read_later::read_later(|| try_read_text_live(path, MAX_VFS_BULK_PAYLOAD_BYTES))
+                .await
                 .ok_or_else(|| String::from("volume not owned by storage-service"))??;
             let mut out = String::with_capacity(64 + txt.len());
             write_host_vfs_read_json(&mut out, vol, &txt);
             Ok(out)
         }
         "mkdir" => {
-            let rep = execute_vfs2_rpc(vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc_async(vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .await
                 .map_err(|st| op_failed("mkdir failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("mkdir status ", rep.status));
@@ -2286,7 +2292,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
         "rename" => {
             let dst = path2.ok_or_else(|| String::from("rename requires 'dst'"))?;
             let mut svc_dst = String::with_capacity(dst.len().saturating_add(4));
-            let Some((vol2_len, _)) = parse_live_service_target_into(dst, &mut svc_dst) else {
+            let Some((vol2_len, _)) = parse_live_service_target_into(&dst, &mut svc_dst) else {
                 return Err(String::from("rename destination is not on storage-service"));
             };
             let (vol2, _) = split_normalized_service_path(&svc_dst, vol2_len)
@@ -2297,7 +2303,8 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             let mut pay = Vec::with_capacity(svc_path.len() + svc_dst.len());
             pay.extend_from_slice(svc_path.as_bytes());
             pay.extend_from_slice(svc_dst.as_bytes());
-            let rep = execute_vfs2_rpc(vol, true, OP_RENAME, 0, 0, svc_path.len() as u32, 0, pay)
+            let rep = execute_vfs2_rpc_async(vol, true, OP_RENAME, 0, 0, svc_path.len() as u32, 0, pay)
+                .await
                 .map_err(|st| op_failed("rename failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("rename status ", rep.status));
@@ -2307,7 +2314,8 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             Ok(out)
         }
         "unlink" => {
-            let rep = execute_vfs2_rpc(vol, true, OP_UNLINK, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc_async(vol, true, OP_UNLINK, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .await
                 .map_err(|st| op_failed("unlink failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("unlink status ", rep.status));
@@ -2317,7 +2325,8 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             Ok(out)
         }
         "rmdir" => {
-            let rep = execute_vfs2_rpc(vol, true, OP_RMDIR, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc_async(vol, true, OP_RMDIR, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .await
                 .map_err(|st| op_failed("rmdir failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("rmdir status ", rep.status));

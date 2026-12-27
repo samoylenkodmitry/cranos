@@ -461,7 +461,11 @@ def eject_beside_desktop(client, disk):
         assert time.monotonic() < deadline, read_back
         time.sleep(0.2)
     assert read_back["text"] == cold_text, read_back
-    print("  vol0 remained mounted and readable after queued eject timed out before receipt", flush=True)
+    # The read waited for the slow write. The desktop must go on meanwhile.
+    read_wait_ms = d.get("/desktop/pause")["disk_us"] / 1000.0
+    assert read_wait_ms < 50.0, read_wait_ms
+    print(f"  vol0 remained mounted and readable after queued eject timed out before receipt, "
+          f"max_disk_wait={read_wait_ms:.1f} ms", flush=True)
 
 
 def main():

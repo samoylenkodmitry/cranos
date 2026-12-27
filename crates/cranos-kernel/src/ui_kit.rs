@@ -5,9 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranos_runtime::kernel_core_loop_hotpath::{
-    write_choice_tag_into, write_counted_label_into, write_suffixed_tag_into,
-};
+use cranos_runtime::kernel_core_loop_hotpath::{write_choice_tag_into, write_suffixed_tag_into};
 use cranos_runtime::user_message::NetFailure;
 use cranos_shell::controls::{Action, ButtonKind, Details, Note, PopUpButton, PushButton};
 use cranos_shell::menu::{Command, MenuItem};
@@ -20,14 +18,6 @@ use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiShared};
 
 pub type Shared = Rc<RefCell<UiShared>>;
-
-/// Number with its noun, like "1 item" or "3 items".
-pub fn counted(number: usize, one: &str, many: &str) -> String {
-    let noun = if number == 1 { one } else { many };
-    let mut out = String::with_capacity(noun.len() + 21);
-    write_counted_label_into(&mut out, number, one, many);
-    out
-}
 
 /// Callback that hands one action to the desktop.
 pub fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {

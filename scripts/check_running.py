@@ -53,6 +53,7 @@ LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 
 PARTS = ("linux", "windows", "model", "prepare")
 OWN_ENTRY = "CranOS check"  # The label in the launcher.
 PREPARE_TIME = 150  # CranOS waits 10 s for a quiet computer, starts the program and stores its memory.
+QUIET = 3  # The check begins after this time without a new program and without a preparation.
 START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms.*)")
 START_STOPS = re.compile(r"\[start\] (work of CranOS for the stops of the guest: .*)")
 START_WAITS = re.compile(r"\[start\] (no processor worked for \d+ ms.*)")
@@ -383,6 +384,25 @@ class Live(Machine):
         self.steps.value(name, longest, "ms")
         assert longest < LONGEST_PAUSE, f"the desktop stood still for {longest:.0f} ms"
 
+    def rest(self):
+        """Wait for the work that CranOS began before this check. After a power-on it brings back programs and prepares
+        some of them. A measurement beside this work shows a wrong number."""
+        seen = [None, 0.0]
+
+        def quiet():
+            now = (sorted(self.sessions()), [w["commit_seq"] > 0 for w in self.windows().values()])
+            if now != seen[0] or self.d.get("/vm/snapshots")["prepare"]["now"]:
+                seen[:] = now, time.monotonic()
+            return time.monotonic() - seen[1] > QUIET
+        wait_for("end of the work from before this check", quiet, 180, 0.5)
+
+    def lost(self):
+        """Return what ended since the last call, although this script did not open it."""
+        now = dict(sessions=self.sessions(), open=self.own_windows())
+        gone = {key: sorted(set(self.others[key]) - set(now[key])) for key in now}
+        self.others = {key: set(self.others[key]) & set(now[key]) for key in now}
+        return {key: names for key, names in gone.items() if names}
+
     def look(self):
         """What must be the same again at the end."""
         return dict(sessions=sorted(self.sessions()), windows=self.uefi()["running"], open=self.own_windows(),
@@ -710,7 +730,9 @@ def earlier(old, version, wanted):
 def check(m, args):
     m.remove_entry()
     m.log_mark = m.steps.log_text()[-300:]
+    m.rest()
     m.before = m.look()
+    m.others = {key: set(m.before[key]) for key in ("sessions", "open")}
     for name, step, wants, needs in STEPS:
         with m.steps(name, needs):
             missing = [want for want in wants if not getattr(args, want)]
@@ -722,6 +744,9 @@ def check(m, args):
             m.steps.rows[-1].update(state="fail", reason="CranOS does not answer any more")
             print("FAIL CranOS does not answer any more", flush=True)
             return
+        # The last step fails for it. This line tells the time.
+        if m.answers() and (gone := m.lost()):
+            print(f"    something that this script did not open ended: {gone}", flush=True)
         if m.steps.state(name) != "pass":
             m.clean()
 

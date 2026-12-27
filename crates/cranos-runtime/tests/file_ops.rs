@@ -72,6 +72,8 @@ struct State {
     /// Number of bytes that the volumes can still take.
     free: Option<u64>,
     progress: Vec<Progress>,
+    /// The volumes with a read of the hibernation file.
+    looks: Vec<String>,
 }
 
 /// Volumes with the rules of `storage_svc.c`.
@@ -79,10 +81,11 @@ struct Fake {
     state: Mutex<State>,
     volumes: Vec<Volume>,
     claims: Vec<Claim>,
+    hiberfile: Hiberfile,
 }
 
 fn volume(name: &str, fs: FsKind) -> Volume {
-    Volume { name: name.into(), fs, access: Access::Write, mounted: true, hiberfile: Hiberfile::Missing }
+    Volume { name: name.into(), fs, access: Access::Write, mounted: true }
 }
 
 impl Fake {
@@ -101,6 +104,7 @@ impl Fake {
                 volume("btrfs0", FsKind::Btrfs),
             ],
             claims: Vec::new(),
+            hiberfile: Hiberfile::Missing,
         }
     }
 
@@ -401,6 +405,11 @@ impl Storage for Fake {
 
     fn volumes(&self) -> Vec<Volume> {
         self.volumes.clone()
+    }
+
+    async fn hiberfile(&self, vol: &str) -> Hiberfile {
+        self.state.lock().unwrap().looks.push(vol.into());
+        self.hiberfile.clone()
     }
 
     fn claims(&self) -> Vec<Claim> {
@@ -1037,9 +1046,15 @@ fn a_disk_of_windows_without_a_mount_counts_too() {
         (Hiberfile::Unknown, Some("CranOS cannot read the disk ntfs1, so it cannot see whether Windows is shut down.")),
     ] {
         let mut fake = Fake::new(&["/ntfs0/x"]);
-        fake.volumes[3] = Volume { mounted: false, access: Access::Closed("no"), hiberfile, ..volume("ntfs1", FsKind::Ntfs) };
+        fake.volumes[3] = Volume { mounted: false, access: Access::Closed("no"), ..volume("ntfs1", FsKind::Ntfs) };
+        fake.hiberfile = hiberfile;
         assert_eq!(fake.run(trash(&fake, &["/ntfs0/x"])).err().as_deref(), error);
         assert_eq!(fake.run(new_folder("/ntfs1", None)).unwrap_err(), "no");
+        let looks = core::mem::take(&mut fake.state.lock().unwrap().looks);
+        assert!(!looks.is_empty() && looks.iter().all(|vol| vol == "ntfs1"), "{looks:?}");
+        // Windows does not read ext4, so a change there does not wait for the disk of Windows.
+        fake.run(new_folder("/vol0", None)).unwrap();
+        assert_eq!(fake.state.lock().unwrap().looks, Vec::<String>::new());
     }
 }
 

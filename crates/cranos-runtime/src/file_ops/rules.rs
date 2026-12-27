@@ -159,8 +159,6 @@ pub struct Volume {
     pub access: Access,
     /// The service has mounted the volume, for reading or for writing.
     pub mounted: bool,
-    /// Only for an NTFS volume without a mount.
-    pub hiberfile: Hiberfile,
 }
 
 /// True when Windows left open state on its disks. `size` is the size of `hiberfil.sys`.
@@ -378,9 +376,9 @@ impl<S: Storage> Disk<'_, S> {
 
     async fn windows_sleeps_on(&self, volume: &Volume) -> Result<bool, Fault> {
         if !volume.mounted {
-            return match &volume.hiberfile {
+            return match self.0.hiberfile(&volume.name).await {
                 Hiberfile::Missing => Ok(false),
-                Hiberfile::Found(size, start) => Ok(windows_sleeps(*size, start)),
+                Hiberfile::Found(size, start) => Ok(windows_sleeps(size, &start)),
                 Hiberfile::Unknown => Err(Fault::Refused(format!(
                     "CranOS cannot read the disk {}, so it cannot see whether Windows is shut down.",
                     volume.name

@@ -46,11 +46,6 @@ fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
     cranvr_host_core::known_vr_app(app_id).map(|k| (k.exe_rel, k.eye_per_pass_recommended))
 }
 
-/// Parses `"key" "value"` pairs from a Valve ACF/VDF manifest file.
-pub fn parse_vdf_value(text: &str, key: &str) -> Option<String> {
-    parse_vdf_value_borrowed(text, key).map(String::from)
-}
-
 const STEAM_NTFS_SUFFIXES: [&str; 5] = [
     "steamwin",
     "SteamLibrary",

@@ -3408,6 +3408,9 @@ fn kernel_main(
                 net::PendingHttpAction::WriteText { conn_idx, path, text } => {
                     net_tasks.spawn_http(conn_idx, storage_bridge::write_text(path, text));
                 }
+                net::PendingHttpAction::Files { conn_idx, action, path, dst } => {
+                    net_tasks.spawn_http(conn_idx, storage_bridge::host_vfs_op(action, path, dst));
+                }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     tools_look::http_zim_list(conn_idx, rescan);
                 }

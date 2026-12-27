@@ -711,7 +711,10 @@ async fn status_json() -> String {
     // A silent disk gives no homes and no images. The desktop goes on during the looks.
     let sizes = fat32::sizes_later().await;
     let images = look_later(ext4::discover_container_images).await;
-    let mut storage = look_later(|| storage_snapshot(Vec::new(), sizes.clone())).await;
+    let mut storage = look_later(|| storage_snapshot(Vec::new(), fat32::Sizes::default())).await;
+    storage.esp_free_mib = sizes.esp_free.map(|b| b >> 20);
+    storage.captures_root = crate::vr_captures::storage_root(&sizes);
+    storage.writable_volumes = sizes.data;
     storage.discovered_images = images;
     let cfg = snapshot();
     let catalog = live_window::catalog();
@@ -795,7 +798,7 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
         }
         ContainerActionKind::Upsert => {
             let index = patch.index;
-            let existing = index.and_then(|i| live_window::catalog().get(i).cloned());
+            let mut existing = index.and_then(|i| live_window::catalog().get(i).cloned());
             let image = patch
                 .image
                 .or_else(|| existing.as_ref().map(|e| String::from(e.image())))
@@ -806,7 +809,7 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
                 .ok_or_else(|| String::from("missing 'program'"))?;
             let label = patch
                 .label
-                .or_else(|| existing.as_ref().map(|e| e.label.clone()))
+                .or_else(|| existing.as_mut().map(|e| core::mem::take(&mut e.label)))
                 .ok_or_else(|| String::from("missing 'label'"))?;
             let web = patch
                 .web
@@ -821,12 +824,14 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
                 .allow_grants
                 .unwrap_or_else(|| existing.as_ref().map_or(true, |e| e.allow_grants));
             let share_group = match patch.share_group {
-                JsonNullable::Absent => existing.as_ref().and_then(|e| e.share_group.clone()),
+                JsonNullable::Absent => existing.as_mut().and_then(|e| e.share_group.take()),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };
             let mounts = match patch.mounts {
-                None => existing.as_ref().map_or_else(Vec::new, |e| e.mounts.clone()),
+                None => existing
+                    .as_mut()
+                    .map_or_else(Vec::new, |e| core::mem::take(&mut e.mounts)),
                 Some(parsed) => parsed,
             };
             let render = match patch.render {
@@ -851,7 +856,7 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
                 JsonNullable::Value(val) => val,
             };
             let home_dir = match patch.home_dir {
-                JsonNullable::Absent => existing.as_ref().and_then(|e| e.home_dir.clone()),
+                JsonNullable::Absent => existing.as_mut().and_then(|e| e.home_dir.take()),
                 JsonNullable::Null => None,
                 JsonNullable::Value(val) => val,
             };

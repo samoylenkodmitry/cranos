@@ -138,6 +138,27 @@ def check_cores(log):
     print("PASS a service with two cores changes no start", flush=True)
 
 
+def check_rest(desktop):
+    """Without a program, the processors of the services sleep for up to 100 ms at a time."""
+    def wakes():
+        cores = [core for core in desktop.get("/vm/status")["core_idle"] if not core["primary"]]
+        return {core["id"]: core["sleep_returns"] for core in cores}
+
+    def rests():
+        before, began = wakes(), time.monotonic()
+        time.sleep(4)
+        after, seconds = wakes(), time.monotonic() - began
+        rates.append(sorted((round((after[core] - before[core]) / seconds) for core in after), reverse=True))
+        return rates[-1][0] <= 30
+
+    rates = []
+    try:
+        wait_for("rest of all processors", rests, 60)
+    finally:
+        print(f"wakes per second and processor at rest: {rates}", flush=True)
+    print("PASS no processor wakes more than 30 times per second at rest", flush=True)
+
+
 def check_running(port, tmp, *words):
     """Run the check of a running CranOS. Return its exit code and its output."""
     done = subprocess.run([sys.executable, Path(__file__).with_name("check_running.py"), "--host", "127.0.0.1",
@@ -208,6 +229,8 @@ def exercise(tmp, args, stored):
         assert code == 0 and "prepared Linux program, click" in text, "the check of a prepared program failed"
         assert desktop.get("/config")["catalog"] == before, "the check changed the launcher"
         assert name not in {f"app:{slot['app_key']}" for slot in desktop.get("/vm/snapshots")["store"]["slots"]}
+        if args.service:
+            check_rest(desktop)
         print("PASS check_running.py, also with a prepared program, beside a kept program and with a program that asks",
               flush=True)
         at = log.stat().st_size

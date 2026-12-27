@@ -1643,6 +1643,10 @@ pub(super) enum ApHostTimer {
     },
 }
 
+/// A halted processor of a guest looks for work after this time, like a worker of the pool without work. The
+/// deadline of a guest timer and each interrupt end the sleep at once.
+const HALTED_SLEEP_MS: u32 = 100;
+
 fn sync_ap_host_timer(
     vlapic: &VirtualLapic,
     now_tsc: u64,
@@ -1656,7 +1660,7 @@ fn sync_ap_host_timer(
     let max_horizon_ms = if need_1ms_poll {
         1
     } else if halted {
-        16
+        HALTED_SLEEP_MS
     } else if pooled_preempt_cap {
         2
     } else {
@@ -1664,7 +1668,9 @@ fn sync_ap_host_timer(
     };
     let cap_ms = if need_1ms_poll {
         1
-    } else if pooled_preempt_cap && !halted {
+    } else if halted {
+        HALTED_SLEEP_MS
+    } else if pooled_preempt_cap {
         2
     } else {
         16

@@ -8,7 +8,7 @@ use crate::lifecycle::{
 use crate::tasks::{
     ActionCaller, ActionLaunch, Program, Registry as TaskRegistry, Result as TaskResult, Sensor,
 };
-use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::fmt;
 
 /// Immutable registration identifier for a generated app definition.
@@ -90,6 +90,71 @@ impl AppRights {
         self.allowed_actions.insert(action);
         self
     }
+}
+
+fn clone_rights_reusing(dst: &mut AppRights, src: &AppRights) {
+    dst.allow_timers = src.allow_timers;
+    dst.allow_task_queries = src.allow_task_queries;
+    dst.allowed_sensors = src.allowed_sensors;
+    if dst.allowed_actions != src.allowed_actions {
+        dst.allowed_actions.clone_from(&src.allowed_actions);
+    }
+}
+
+fn push_sensor_grant_err_into(sensor: Sensor, out: &mut String) {
+    let key = sensor.key();
+    out.clear();
+    out.reserve(50 + key.len());
+    out.push_str("sensor read '");
+    out.push_str(key);
+    out.push_str("' requires explicit ReadSensor grant");
+}
+
+fn sensor_grant_err(sensor: Sensor) -> PreviewDiagnostic {
+    let mut msg = String::new();
+    push_sensor_grant_err_into(sensor, &mut msg);
+    PreviewDiagnostic::rights(msg)
+}
+
+fn action_grant_err(id: ActionId) -> PreviewDiagnostic {
+    let mut msg = String::with_capacity(64);
+    msg.push_str("action ");
+    crate::notices::push_u64_dec(&mut msg, id.0);
+    msg.push_str(" requires explicit InvokeAction grant");
+    PreviewDiagnostic::rights(msg)
+}
+
+fn push_ambient_denied_err_into(name: &str, out: &mut String) {
+    out.clear();
+    out.reserve(72 + name.len());
+    out.push_str("permission denied: '");
+    out.push_str(name);
+    out.push_str("' has no ambient hardware or storage authority");
+}
+
+fn compose_app_not_found_err(name: &str) -> PreviewDiagnostic {
+    let mut msg = String::with_capacity(26 + name.len());
+    msg.push_str("compose app '");
+    msg.push_str(name);
+    msg.push_str("' not found");
+    PreviewDiagnostic::commit(msg)
+}
+
+fn no_previous_revision_err(name: &str) -> PreviewDiagnostic {
+    let mut msg = String::with_capacity(28 + name.len());
+    msg.push_str("no previous revision for '");
+    msg.push_str(name);
+    msg.push('\'');
+    PreviewDiagnostic::commit(msg)
+}
+
+fn incompatible_schema_err(old: u64, new: u64) -> PreviewDiagnostic {
+    let mut msg = String::with_capacity(64);
+    msg.push_str("incompatible state schema ");
+    crate::notices::push_u64_dec(&mut msg, old);
+    msg.push_str(" -> ");
+    crate::notices::push_u64_dec(&mut msg, new);
+    PreviewDiagnostic::commit(msg)
 }
 
 const SENSOR_COUNT: usize = 6;
@@ -192,12 +257,7 @@ impl InstanceGrants {
         life: &Lifecycle,
         sensor: Sensor,
     ) -> Result<Sensor, PreviewDiagnostic> {
-        let grant = self.sensors[sensor_index(sensor)].ok_or_else(|| {
-            PreviewDiagnostic::rights(format!(
-                "sensor read '{}' requires explicit ReadSensor grant",
-                sensor.key()
-            ))
-        })?;
+        let grant = self.sensors[sensor_index(sensor)].ok_or_else(|| sensor_grant_err(sensor))?;
         life.resolve(grant)
             .ok_or_else(|| PreviewDiagnostic::rights("sensor grant revoked"))
     }
@@ -212,12 +272,7 @@ impl InstanceGrants {
             .iter()
             .find(|(a, _)| *a == id)
             .map(|(_, g)| *g)
-            .ok_or_else(|| {
-                PreviewDiagnostic::rights(format!(
-                    "action {} requires explicit InvokeAction grant",
-                    id.0
-                ))
-            })?;
+            .ok_or_else(|| action_grant_err(id))?;
         life.resolve(grant)
             .ok_or_else(|| PreviewDiagnostic::rights("action grant revoked"))
     }
@@ -301,6 +356,28 @@ impl PreviewDiagnostic {
 
     pub fn commit(message: impl Into<String>) -> Self {
         Self::new(DiagnosticPhase::Commit, message)
+    }
+
+    /// Appends the formatted display string directly into `out`, preserving any existing prefix.
+    pub fn append_display_into(&self, out: &mut String) {
+        let phase = self.phase.as_str();
+        let ctrl_extra = self.control.as_ref().map_or(0, |c| 1 + c.len());
+        out.reserve(12 + phase.len() + ctrl_extra + self.message.len());
+        out.push_str("[preview:");
+        out.push_str(phase);
+        if let Some(ctrl) = &self.control {
+            out.push(':');
+            out.push_str(ctrl);
+        }
+        out.push_str("] ");
+        out.push_str(&self.message);
+    }
+
+    /// Writes the formatted display string directly into `out`, clearing `out` first and reusing
+    /// its buffer capacity.
+    pub fn write_display_into(&self, out: &mut String) {
+        out.clear();
+        self.append_display_into(out);
     }
 }
 
@@ -450,39 +527,49 @@ pub fn is_intrinsic_permitted(name: &str, rights: &AppRights) -> bool {
     }
 }
 
-/// Enforce zero ambient hardware or storage authority inside generated apps and previews.
-pub fn authorize_intrinsic(name: &str, rights: &AppRights) -> Result<(), PreviewDiagnostic> {
+/// Zero-allocation intrinsic policy check writing any denial reason directly into `err_out`.
+///
+/// Returns `true` when permitted (with `err_out` cleared) or `false` after writing the denial
+/// message into `err_out`.
+pub fn authorize_intrinsic_into(name: &str, rights: &AppRights, err_out: &mut String) -> bool {
+    err_out.clear();
     if is_ambient_denied_primitive(name) {
-        return Err(PreviewDiagnostic::rights(format!(
-            "permission denied: '{name}' has no ambient hardware or storage authority"
-        )));
+        push_ambient_denied_err_into(name, err_out);
+        return false;
     }
     match name {
         "task_value" => {
             if !rights.allow_task_queries {
-                return Err(PreviewDiagnostic::rights(
-                    "permission denied: 'task_value' requires task read grant",
-                ));
+                err_out.push_str("permission denied: 'task_value' requires task read grant");
+                return false;
             }
         }
-        "temp_cpu" => require_sensor_right(rights, Sensor::Cpu)?,
-        "temp_gpu" => require_sensor_right(rights, Sensor::Gpu)?,
-        "fan_cpu" => require_sensor_right(rights, Sensor::CpuFan)?,
-        "fan_gpu" => require_sensor_right(rights, Sensor::GpuFan)?,
-        "cpu_mhz" => require_sensor_right(rights, Sensor::Clock)?,
+        "temp_cpu" => return require_sensor_right_into(rights, Sensor::Cpu, err_out),
+        "temp_gpu" => return require_sensor_right_into(rights, Sensor::Gpu, err_out),
+        "fan_cpu" => return require_sensor_right_into(rights, Sensor::CpuFan, err_out),
+        "fan_gpu" => return require_sensor_right_into(rights, Sensor::GpuFan, err_out),
+        "cpu_mhz" => return require_sensor_right_into(rights, Sensor::Clock, err_out),
         _ => {}
     }
-    Ok(())
+    true
 }
 
-fn require_sensor_right(rights: &AppRights, sensor: Sensor) -> Result<(), PreviewDiagnostic> {
-    if rights.allowed_sensors.contains(sensor) {
+/// Enforce zero ambient hardware or storage authority inside generated apps and previews.
+pub fn authorize_intrinsic(name: &str, rights: &AppRights) -> Result<(), PreviewDiagnostic> {
+    let mut err = String::new();
+    if authorize_intrinsic_into(name, rights, &mut err) {
         Ok(())
     } else {
-        Err(PreviewDiagnostic::rights(format!(
-            "sensor read '{}' requires explicit ReadSensor grant",
-            sensor.key()
-        )))
+        Err(PreviewDiagnostic::rights(err))
+    }
+}
+
+fn require_sensor_right_into(rights: &AppRights, sensor: Sensor, err_out: &mut String) -> bool {
+    if rights.allowed_sensors.contains(sensor) {
+        true
+    } else {
+        push_sensor_grant_err_into(sensor, err_out);
+        false
     }
 }
 
@@ -615,6 +702,22 @@ impl AppStateSnapshot {
             *existing = value;
         } else {
             self.slots.push((key.into(), value));
+        }
+    }
+
+    /// Updates a string slot in place, reusing the existing `StateValue::Str` heap buffer when
+    /// present so steady-state string updates perform zero heap allocations.
+    pub fn set_slot_str(&mut self, key: &str, value: &str) {
+        if let Some((_, existing)) = self.slots.iter_mut().find(|(k, _)| k == key) {
+            if let StateValue::Str(dst) = existing {
+                dst.clear();
+                dst.push_str(value);
+            } else {
+                *existing = StateValue::Str(String::from(value));
+            }
+        } else {
+            self.slots
+                .push((String::from(key), StateValue::Str(String::from(value))));
         }
     }
 
@@ -800,7 +903,9 @@ impl PreviewServices {
         self.set_rights_ref(&rights);
     }
 
-    fn set_rights_ref(&mut self, rights: &AppRights) {
+    /// Resets preview services and reissues grants from a borrowed [`AppRights`] without cloning
+    /// unchanged action sets or reallocating existing grant/timer buffers.
+    pub fn set_rights_ref(&mut self, rights: &AppRights) {
         self.teardown();
         self.timers.clear();
         self.staged_writes.clear();
@@ -809,7 +914,7 @@ impl PreviewServices {
         self.life.start();
         let ok = self.grants.reissue(&self.life, rights);
         debug_assert!(ok, "started lifecycle issues grants");
-        self.rights.clone_from(rights);
+        clone_rights_reusing(&mut self.rights, rights);
     }
 
     /// Appends `(id, interval_ms)` of all non-cancelled active preview timers into `out`,
@@ -1261,7 +1366,8 @@ pub enum ActionDispatchResult {
     },
 }
 
-fn validate_app_name(raw: &str) -> Result<String, PreviewDiagnostic> {
+/// Validates and normalizes an app name as a borrowed slice with zero heap allocation.
+pub fn validate_app_name_str(raw: &str) -> Result<&str, PreviewDiagnostic> {
     let clean = raw.trim().trim_end_matches(".cp.cs");
     if clean.is_empty() || clean.len() > 40 {
         return Err(PreviewDiagnostic::parse(
@@ -1276,7 +1382,7 @@ fn validate_app_name(raw: &str) -> Result<String, PreviewDiagnostic> {
             "app name allows only ASCII letters, digits, '_' and '-'",
         ));
     }
-    Ok(String::from(clean))
+    Ok(clean)
 }
 
 /// Owns generated app definitions, same-title running instances, action bindings,
@@ -1376,6 +1482,21 @@ impl AppRegistry {
         }
     }
 
+    /// Updates a running instance's state from a borrowed snapshot, reusing existing heap
+    /// capacities inside `inst.state` for zero steady-state allocations.
+    pub fn update_instance_state_reusing(
+        &mut self,
+        id: InstanceId,
+        state: &AppStateSnapshot,
+    ) -> bool {
+        if let Some(inst) = self.instance_mut(id) {
+            inst.state.clone_from_reusing(state);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Route an `applications` lifecycle command (`Open`, `Start`, `Close`, `Stop`) by handle.
     pub fn dispatch_handle(
         &mut self,
@@ -1438,8 +1559,9 @@ impl AppRegistry {
         out
     }
 
-    /// Appends compact registry summary JSON directly into `out` with zero temporary `String` allocs.
-    pub fn write_status_json_into(&self, out: &mut String) {
+    /// Appends compact registry summary JSON directly into `out`, preserving any existing prefix
+    /// with zero temporary `String` allocations.
+    pub fn append_status_json_into(&self, out: &mut String) {
         out.push_str("{\"next_rev\":");
         crate::notices::push_u64_dec(out, self.next_rev);
         out.push_str(",\"apps_count\":");
@@ -1474,10 +1596,17 @@ impl AppRegistry {
         out.push_str("]}");
     }
 
+    /// Writes compact registry summary JSON directly into `out`, clearing `out` first and reusing
+    /// its buffer capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_status_json_into(out);
+    }
+
     /// Serializes compact registry summary JSON.
     pub fn to_status_json(&self) -> String {
         let mut out = String::with_capacity(128 + self.apps.len() * 80);
-        self.write_status_json_into(&mut out);
+        self.append_status_json_into(&mut out);
         out
     }
 
@@ -1498,6 +1627,17 @@ impl AppRegistry {
         }
     }
 
+    /// Updates an app's live state snapshot from a borrowed snapshot, reusing existing heap
+    /// capacities inside `app.live_state` for zero steady-state allocations.
+    pub fn update_live_state_reusing(&mut self, name: &str, state: &AppStateSnapshot) -> bool {
+        if let Some(app) = self.apps.iter_mut().find(|a| a.name == name) {
+            app.live_state.clone_from_reusing(state);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Stage and verify a candidate revision against isolated services and a
     /// cloned state snapshot before promoting it. Live state, active code,
     /// storage, and active timers are untouched on any failure.
@@ -1507,24 +1647,25 @@ impl AppRegistry {
         evaluator: &mut dyn AppEvaluator,
         services: &mut PreviewServices,
     ) -> Result<VerifiedCandidate, PreviewDiagnostic> {
-        let clean_name = validate_app_name(spec.name)?;
+        let clean_name_str = validate_app_name_str(spec.name)?;
+        let working_state = match self.app(clean_name_str) {
+            Some(existing) => {
+                if existing.live_state.schema_version != spec.schema_version {
+                    return Err(incompatible_schema_err(
+                        existing.live_state.schema_version,
+                        spec.schema_version,
+                    ));
+                }
+                existing.live_state.clone()
+            }
+            None => AppStateSnapshot::new(spec.schema_version),
+        };
+        let clean_name = String::from(clean_name_str);
         let trimmed_title = spec.title.trim();
         let title = if trimmed_title.is_empty() {
             clean_name.clone()
         } else {
             String::from(trimmed_title)
-        };
-        let working_state = match self.app(&clean_name) {
-            Some(existing) => {
-                if existing.live_state.schema_version != spec.schema_version {
-                    return Err(PreviewDiagnostic::commit(format!(
-                        "incompatible state schema {} -> {}",
-                        existing.live_state.schema_version, spec.schema_version
-                    )));
-                }
-                existing.live_state.clone()
-            }
-            None => AppStateSnapshot::new(spec.schema_version),
         };
 
         services.set_rights_ref(&spec.rights);
@@ -1688,7 +1829,7 @@ impl AppRegistry {
                 } else {
                     inst.previous_state = Some(inst.state.clone());
                 }
-                inst.rights.clone_from(&existing.rights);
+                clone_rights_reusing(&mut inst.rights, &existing.rights);
                 if inst.life.status().run.is_some() {
                     if let Some(grants) = inst.grants.as_mut() {
                         if !grants.reissue(&inst.life, &inst.rights) {
@@ -1736,13 +1877,11 @@ impl AppRegistry {
             .apps
             .iter_mut()
             .find(|a| a.name == name)
-            .ok_or_else(|| PreviewDiagnostic::commit(format!("compose app '{name}' not found")))?;
+            .ok_or_else(|| compose_app_not_found_err(name))?;
         let (prev_rev, prev_state) = match (app.previous.as_ref(), app.previous_state.as_ref()) {
             (Some(rev), Some(state)) => (rev, state),
             _ => {
-                return Err(PreviewDiagnostic::commit(format!(
-                    "no previous revision for '{name}'"
-                )));
+                return Err(no_previous_revision_err(name));
             }
         };
 
@@ -1816,7 +1955,7 @@ impl AppRegistry {
         let app = apps
             .iter()
             .find(|a| a.name == name)
-            .ok_or_else(|| PreviewDiagnostic::commit(format!("compose app '{name}' not found")))?;
+            .ok_or_else(|| compose_app_not_found_err(name))?;
         let title = match title_override.map(str::trim).filter(|t| !t.is_empty()) {
             Some(override_str) => String::from(override_str),
             None => app.title.clone(),
@@ -2030,9 +2169,7 @@ impl AppRegistry {
                     .apps
                     .iter()
                     .find(|a| a.name == *app_name)
-                    .ok_or_else(|| {
-                        PreviewDiagnostic::commit(format!("compose app '{app_name}' not found"))
-                    })?
+                    .ok_or_else(|| compose_app_not_found_err(app_name))?
                     .id;
                 if *singleton
                     && let Some(idx) = self.instances.iter().position(|i| i.app_id == app_id)
@@ -2079,9 +2216,7 @@ impl AppRegistry {
                         .apps
                         .iter()
                         .find(|a| a.name == *app_name)
-                        .ok_or_else(|| {
-                            PreviewDiagnostic::commit(format!("compose app '{app_name}' not found"))
-                        })?
+                        .ok_or_else(|| compose_app_not_found_err(app_name))?
                         .id;
                     self.instances
                         .iter()

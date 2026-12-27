@@ -6,7 +6,6 @@
 //! Pure `no_std + alloc` with `#![forbid(unsafe_code)]` and zero heap allocation on the
 //! steady-state z-order evaluation hot path (`compute_z_order_into`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -626,6 +625,13 @@ impl AppLayoutStore {
         self.entries.is_empty()
     }
 
+    /// Clears all stored entries and resets generation/sequence while retaining vector capacity.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.generation = 0;
+        self.next_seq = 1;
+    }
+
     /// Looks up the remembered layout for `app_key_hash`.
     pub fn lookup(&self, app_key_hash: AppKeyHash) -> Option<RememberedAppLayout> {
         self.entries
@@ -889,6 +895,106 @@ pub enum WorkspacePolicyError {
     CorruptLayoutStore(&'static str),
 }
 
+impl WorkspacePolicyError {
+    /// Appends the formatted error description directly into `out`, preserving any existing
+    /// prefix with zero heap allocations on reuse.
+    pub fn append_display_into(&self, out: &mut String) {
+        match *self {
+            Self::InvalidIdentifier(field) => {
+                out.push_str("InvalidIdentifier(\"");
+                push_debug_escaped_str(out, field);
+                out.push_str("\")");
+            }
+            Self::InvalidWorkspace(idx) => {
+                out.push_str("InvalidWorkspace(");
+                push_u64_dec(out, u64::from(idx));
+                out.push(')');
+            }
+            Self::InvalidMonitorGeometry(msg) => {
+                out.push_str("InvalidMonitorGeometry(\"");
+                push_debug_escaped_str(out, msg);
+                out.push_str("\")");
+            }
+            Self::UnknownMonitor(id) => {
+                out.push_str("UnknownMonitor(MonitorId(");
+                push_u64_dec(out, u64::from(id.0));
+                out.push_str("))");
+            }
+            Self::MaxMonitorsReached { limit } => {
+                out.push_str("MaxMonitorsReached { limit: ");
+                push_u64_dec(out, limit as u64);
+                out.push_str(" }");
+            }
+            Self::CannotRemoveLastMonitor => out.push_str("CannotRemoveLastMonitor"),
+            Self::UnknownWindow(id) => {
+                out.push_str("UnknownWindow(WindowId(");
+                push_u64_dec(out, id.0);
+                out.push_str("))");
+            }
+            Self::DuplicateWindow(id) => {
+                out.push_str("DuplicateWindow(WindowId(");
+                push_u64_dec(out, id.0);
+                out.push_str("))");
+            }
+            Self::MaxWindowsReached { limit } => {
+                out.push_str("MaxWindowsReached { limit: ");
+                push_u64_dec(out, limit as u64);
+                out.push_str(" }");
+            }
+            Self::BlockedByLockScreen => out.push_str("BlockedByLockScreen"),
+            Self::OutputBufferTooSmall { needed, available } => {
+                out.push_str("OutputBufferTooSmall { needed: ");
+                push_u64_dec(out, needed as u64);
+                out.push_str(", available: ");
+                push_u64_dec(out, available as u64);
+                out.push_str(" }");
+            }
+            Self::CorruptLayoutStore(msg) => {
+                out.push_str("CorruptLayoutStore(\"");
+                push_debug_escaped_str(out, msg);
+                out.push_str("\")");
+            }
+        }
+    }
+
+    /// Writes the formatted error description directly into `out`, clearing `out` first and
+    /// reusing its buffer capacity.
+    pub fn write_display_into(&self, out: &mut String) {
+        out.clear();
+        self.append_display_into(out);
+    }
+
+    fn to_error_string(&self) -> String {
+        let mut out = String::with_capacity(64);
+        self.append_display_into(&mut out);
+        out
+    }
+}
+
+fn push_debug_escaped_str(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b == b'\n' || b == b'\r' || b == b'\t' {
+            if start < i {
+                out.push_str(&input[start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => {}
+            }
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&input[start..]);
+    }
+}
+
 impl fmt::Display for WorkspacePolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
@@ -938,8 +1044,9 @@ pub struct WorkspaceSelftestReport {
 }
 
 impl WorkspaceSelftestReport {
-    /// Writes this report as a compact JSON object without trailing newline directly into `out`.
-    pub fn write_json_object(&self, out: &mut String) {
+    /// Appends this report as a compact JSON object without trailing newline directly into `out`,
+    /// preserving any existing prefix in `out`.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"ok\":");
         push_bool_str(out, self.ok);
         out.push_str(",\"checks_passed\":");
@@ -966,10 +1073,22 @@ impl WorkspaceSelftestReport {
         out.push('}');
     }
 
+    /// Writes this report as a compact JSON object without trailing newline directly into `out`,
+    /// clearing `out` first and reusing its buffer capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
+    /// Appends this report as a compact JSON object without trailing newline directly into `out`.
+    pub fn write_json_object(&self, out: &mut String) {
+        self.append_json_into(out);
+    }
+
     /// Renders this report as a compact JSON object (without trailing newline).
     pub fn to_json_object(&self) -> String {
         let mut out = String::with_capacity(192);
-        self.write_json_object(&mut out);
+        self.append_json_into(&mut out);
         out
     }
 }
@@ -1009,6 +1128,18 @@ impl WorkspaceWindowPolicy {
             total_hotplug_rescues: 0,
             total_hotplug_restores: 0,
         }
+    }
+
+    /// Resets all monitors, windows, layout entries, and counters while retaining existing
+    /// vector capacities for zero-allocation steady-state reuse.
+    pub fn reset(&mut self) {
+        self.monitors.clear();
+        self.windows.clear();
+        self.layout_store.clear();
+        self.lock_screen_active = false;
+        self.next_focus_epoch = 1;
+        self.total_hotplug_rescues = 0;
+        self.total_hotplug_restores = 0;
     }
 
     fn monitor_idx(&self, monitor_id: MonitorId) -> Option<usize> {
@@ -1827,9 +1958,9 @@ impl WorkspaceWindowPolicy {
         }
     }
 
-    /// Zero-allocation steady-state variant of [`Self::status_json`] writing JSON directly into
-    /// caller-owned `out`.
-    pub fn status_json_into(
+    /// Appends the read-only JSON status document directly into `out`, preserving any existing
+    /// prefix in `out` with zero heap allocations on reuse.
+    pub fn append_status_json_into(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&WorkspaceSelftestReport>,
@@ -1840,7 +1971,6 @@ impl WorkspaceWindowPolicy {
             .iter()
             .filter(|&&e| e)
             .count();
-        out.clear();
         out.push_str("{\"ok\":true,\"format_magic\":\"CRNWSP01\",\"format_version\":");
         push_u64_dec(out, u64::from(WORKSPACE_LAYOUT_VERSION));
         out.push_str(",\"monitor_count\":");
@@ -1891,10 +2021,22 @@ impl WorkspaceWindowPolicy {
         }
         out.push_str("],\"last_selftest\":");
         match last_selftest {
-            Some(r) => r.write_json_object(out),
+            Some(r) => r.append_json_into(out),
             None => out.push_str("null"),
         }
         out.push_str("}\n");
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::status_json`] writing JSON directly into
+    /// caller-owned `out` (clearing `out` first).
+    pub fn status_json_into(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&WorkspaceSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        self.append_status_json_into(selftest_runs, last_selftest, out);
     }
 
     /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
@@ -1904,7 +2046,7 @@ impl WorkspaceWindowPolicy {
         last_selftest: Option<&WorkspaceSelftestReport>,
     ) -> String {
         let mut out = String::with_capacity(512);
-        self.status_json_into(selftest_runs, last_selftest, &mut out);
+        self.append_status_json_into(selftest_runs, last_selftest, &mut out);
         out
     }
 
@@ -1995,11 +2137,32 @@ pub fn compute_snap_rect(
     Ok(rect)
 }
 
-/// Runs a deterministic in-memory self-test exercising dual-monitor tiling/insets, z-order
-/// lock-screen dominance, fullscreen direct scanout, hotplug rescue/restore, MRU focus, and
-/// `CRNWSP01` CRC tamper fallback.
-pub fn run_selftest() -> WorkspaceSelftestReport {
-    match run_selftest_inner() {
+/// Reusable scratch buffers for zero-allocation steady-state execution of
+/// [`run_selftest_with_scratch`].
+#[derive(Default)]
+pub struct WorkspaceSelftestScratch {
+    policy: WorkspaceWindowPolicy,
+    blob: Vec<u8>,
+    decoded: AppLayoutStore,
+}
+
+impl WorkspaceSelftestScratch {
+    /// Creates an empty selftest scratch instance.
+    pub const fn new() -> Self {
+        Self {
+            policy: WorkspaceWindowPolicy::new(),
+            blob: Vec::new(),
+            decoded: AppLayoutStore::new(),
+        }
+    }
+}
+
+/// Runs the deterministic workspace selftest reusing `scratch` buffers with zero steady-state
+/// heap allocations.
+pub fn run_selftest_with_scratch(
+    scratch: &mut WorkspaceSelftestScratch,
+) -> WorkspaceSelftestReport {
+    match run_selftest_inner(scratch) {
         Ok(report) => report,
         Err(err) => WorkspaceSelftestReport {
             ok: false,
@@ -2014,8 +2177,19 @@ pub fn run_selftest() -> WorkspaceSelftestReport {
     }
 }
 
-fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
-    let mut policy = WorkspaceWindowPolicy::new();
+/// Runs a deterministic in-memory self-test exercising dual-monitor tiling/insets, z-order
+/// lock-screen dominance, fullscreen direct scanout, hotplug rescue/restore, MRU focus, and
+/// `CRNWSP01` CRC tamper fallback.
+pub fn run_selftest() -> WorkspaceSelftestReport {
+    let mut scratch = WorkspaceSelftestScratch::new();
+    run_selftest_with_scratch(&mut scratch)
+}
+
+fn run_selftest_inner(
+    scratch: &mut WorkspaceSelftestScratch,
+) -> Result<WorkspaceSelftestReport, String> {
+    scratch.policy.reset();
+    let policy = &mut scratch.policy;
     let edp = MonitorWorkArea {
         id: MonitorId(1),
         bounds: LogicalRect::new(0, 0, 1920, 1080),
@@ -2032,13 +2206,13 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
     };
     policy
         .add_or_reconnect_monitor(edp)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     policy
         .add_or_reconnect_monitor(hdmi4k)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
 
     // 1. Tiling respects safe work-area insets (never covers system bar or dock).
-    let edp_safe = edp.safe_work_area().map_err(|e| format!("{e}"))?;
+    let edp_safe = edp.safe_work_area().map_err(|e| e.to_error_string())?;
     let w1 = policy
         .open_window(WindowSpec {
             window_id: WindowId(1),
@@ -2054,7 +2228,7 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
             focusable: true,
             use_remembered_layout: false,
         })
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     if !edp_safe.contains_rect(w1.rect) || w1.rect.y != 32 {
         return Err(String::from("left half tile violated work-area insets"));
     }
@@ -2075,7 +2249,7 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
             focusable: true,
             use_remembered_layout: false,
         })
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     if !matches!(
         policy.direct_scanout_decision(hdmi4k.id),
         Ok(DirectScanoutDecision::Eligible {
@@ -2103,7 +2277,7 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
             focusable: true,
             use_remembered_layout: false,
         })
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     policy.set_lock_screen_active(true);
     if !matches!(
         policy.direct_scanout_decision(hdmi4k.id),
@@ -2116,7 +2290,7 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
     let mut zbuf = [ZOrderEntry::default(); 8];
     let zlen = policy
         .compute_z_order_into(hdmi4k.id, &mut zbuf)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     if zlen < 2 || zbuf[zlen - 1].layer != WindowLayer::LockScreenCover {
         return Err(String::from("lock screen not strictly topmost in z-order"));
     }
@@ -2125,7 +2299,7 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
     // 3. Hotplug unplug rescues w_game onto primary eDP and reconnect restores it to 4K HDMI.
     let mig = policy
         .unplug_monitor(hdmi4k.id)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     if mig.rescued_windows < 1
         || policy.window(w_game.window_id).map(|w| w.monitor_id) != Some(edp.id)
     {
@@ -2135,7 +2309,7 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
     }
     let attach = policy
         .add_or_reconnect_monitor(hdmi4k)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     if attach.restored_windows < 1
         || policy.window(w_game.window_id).map(|w| w.monitor_id) != Some(hdmi4k.id)
     {
@@ -2158,10 +2332,10 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
             focusable: true,
             use_remembered_layout: false,
         })
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     let promoted = policy
         .close_window(w_top.window_id)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
     if promoted != Some(w1.window_id) {
         return Err(String::from(
             "MRU focus did not fall back to previous window",
@@ -2169,15 +2343,17 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
     }
 
     // 5. CRNWSP01 encode/decode + CRC bit-flip fallback.
-    let blob = policy.layout_store().encode().map_err(|e| format!("{e}"))?;
-    let (decoded, ok_valid) = AppLayoutStore::decode_or_default(&blob);
-    if !ok_valid || decoded.is_empty() {
+    policy
+        .layout_store()
+        .encode_into(&mut scratch.blob)
+        .map_err(|e| e.to_error_string())?;
+    let ok_valid = scratch.decoded.decode_or_default_into(&scratch.blob);
+    if !ok_valid || scratch.decoded.is_empty() {
         return Err(String::from("CRNWSP01 valid roundtrip failed"));
     }
-    let mut bad = blob;
-    bad[10] ^= 0xFF;
-    let (fallback, ok_corrupt) = AppLayoutStore::decode_or_default(&bad);
-    if ok_corrupt || !fallback.is_empty() {
+    scratch.blob[10] ^= 0xFF;
+    let ok_corrupt = scratch.decoded.decode_or_default_into(&scratch.blob);
+    if ok_corrupt || !scratch.decoded.is_empty() {
         return Err(String::from(
             "CRNWSP01 corrupt blob did not fall back cleanly",
         ));

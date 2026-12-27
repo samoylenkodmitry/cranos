@@ -32,6 +32,7 @@ IMAGE, LIST = FOLDER + "/first.img", FOLDER + "/first.img.reads"
 # CranOS reads an image in this folder itself. The service still writes the list.
 LARGE, LARGE_LIST, LARGE_MIB = "/cranos/large.img", "/cranos/large.img.reads", 400
 READS = re.compile(r"\[start\] first picture after (\d+) ms: .*?, (\d+) reads with (\d+) KiB took (\d+) ms")
+DIRECT = re.compile(r", (\d+) reads needed no desktop core \d+ ms")
 AHEAD = re.compile(r"\[start\] (\d+) reads with (\d+) KiB came from the memory\. "
                    r"The start used (\d+) KiB in (\d+) parts of its image\.")
 
@@ -127,9 +128,13 @@ class Computer:
         text = lambda: self.log.read_bytes()[offset:].decode(errors="replace")
         ahead = wait_for("record of the reads", lambda: AHEAD.search(text()), 20)
         reads = READS.search(text())
-        for line in (reads[0], ahead[0]):
+        direct = DIRECT.search(text())
+        for line in (reads[0], ahead[0], direct[0]):
             print(f"  {line}", flush=True)
         self.end(surface)
+        # The record ends with the first picture, and the other count goes on for a second.
+        assert int(direct[1]) <= int(ahead[1]), "CranOS counted a read twice"
+        self.direct = int(direct[1]) / int(reads[2])
         return int(reads[2]), int(ahead[1]), int(ahead[3])
 
 
@@ -170,9 +175,11 @@ def main():
         with Computer(tmp, args.capture, "2-list") as computer:
             reads, ahead, _ = computer.start(COLORS[0])
             assert ahead >= reads * 3 // 4, (reads, ahead)
+            assert computer.direct > 0.5, f"too many reads waited for the desktop core: {computer.direct:.2f}"
             print("PASS the first start after a power-on finds its data in the memory", flush=True)
             reads, ahead, used = computer.start(COLORS[1], 1)
             assert ahead >= reads * 3 // 4 and used >= LARGE_MIB << 10, (reads, ahead, used)
+            assert computer.direct > 0.5, f"too many reads waited for the desktop core: {computer.direct:.2f}"
             print("PASS a large program finds its data in the memory, and CranOS reads its image itself", flush=True)
             for _ in range(3):
                 computer.end(start_entry(computer.desktop, 0))

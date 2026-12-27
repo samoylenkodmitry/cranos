@@ -251,7 +251,6 @@ impl<'a> BlkDevice<'a> {
                 None if !start || !self.unread => return,
                 None => match unsafe { self.next(mem) } {
                     Some(request) => {
-                        self.pace.start(crate::cpu::now_nanos());
                         Active {
                             request,
                             sent: false,
@@ -342,6 +341,9 @@ impl<'a> BlkDevice<'a> {
                                 let now = crate::cpu::now_nanos();
                                 record.mark(start_record::Step::Read, || now);
                                 record.read(len as u64, now.saturating_sub(began));
+                                record.part(start_record::Part::Direct, || {
+                                    now.saturating_sub(began)
+                                });
                             }
                             continue;
                         }
@@ -357,6 +359,7 @@ impl<'a> BlkDevice<'a> {
                     (None, _) => Some(Err(())),
                     (Some(request), None) => Some(self.backing.run(request)),
                     (Some(request), Some(channel)) => {
+                        self.pace.start(crate::cpu::now_nanos());
                         channel.submit(request);
                         active.sent = true;
                         None

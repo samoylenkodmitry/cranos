@@ -43,17 +43,20 @@ pub enum Part {
     Wait,
     /// A read of the image waited until the desktop core took it. This time is a part of the time of the read.
     Taken,
+    /// A read got its data from the memory on the core of the guest. This time is a part of the answer to an exit.
+    Direct,
     /// A processor waited until another one gave the devices and the memory of the guest free. This time is a part
     /// of the answer to an exit.
     Lock,
 }
 
-const PARTS: [(Part, &str); 6] = [
+const PARTS: [(Part, &str); 7] = [
     (Part::Inside, "runs of the guest"),
     (Part::Copy, "copies of 2 MiB"),
     (Part::Empty, "empty 2 MiB"),
     (Part::Wait, "short waits"),
     (Part::Taken, "reads waited for the desktop core"),
+    (Part::Direct, "reads needed no desktop core"),
     (Part::Lock, "waits for another processor"),
 ];
 

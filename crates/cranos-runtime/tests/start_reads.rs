@@ -289,3 +289,21 @@ fn a_start_ends_also_without_a_picture() {
     assert_eq!(end_of_start(SECOND, None), 31 * SECOND);
     assert_eq!(end_of_start(SECOND, Some(40 * SECOND)), 31 * SECOND);
 }
+
+#[test]
+fn a_copy_of_the_data_has_only_the_asked_part() {
+    let list = reads(&[(0, 16 << 10)]);
+    let mut ahead = Ahead::new(&list, PIECE);
+    assert!(answer(&mut ahead));
+    let mut part = |at: u64, len: usize| match ahead.read(at, len) {
+        Answer::Data(data) => data,
+        other => panic!("{other:?}"),
+    };
+    // The memory still holds the piece.
+    assert_eq!(part(4096, 4096).into_vec(), disk(4096, 4096));
+    // The last reader owns the piece.
+    let (middle, rest) = (part(8192, 4096), part(0, 8192));
+    assert_eq!(&*middle, disk(8192, 4096));
+    assert_eq!(middle.into_vec(), disk(8192, 4096));
+    assert_eq!(rest.into_vec(), disk(0, 8192));
+}

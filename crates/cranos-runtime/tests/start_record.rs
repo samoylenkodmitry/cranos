@@ -16,7 +16,7 @@ fn a_start_names_its_steps_and_its_waits() {
             all.spawn(|| (0..100).for_each(|_| start.ran(MS, None)));
         }
     });
-    for (part, count, ms) in [(Part::Inside, 300, 1), (Part::Copy, 40, 2), (Part::Wait, 5, 3), (Part::Taken, 2, 1)] {
+    for (part, count, ms) in [(Part::Inside, 300, 1), (Part::Copy, 40, 2), (Part::Wait, 5, 3), (Part::Taken, 2, 1), (Part::Direct, 7, 1)] {
         (0..count).for_each(|_| start.part(part, || ms * MS));
     }
     for (stop, count, ns) in [(Stop::Io, 4182, 2_500), (Stop::Device, 3370, 12_000), (Stop::Hlt, 1, 0)] {
@@ -28,7 +28,7 @@ fn a_start_names_its_steps_and_its_waits() {
     let line = "first picture after 812 ms: guest runs 21, first read 30, window -, \
                 2 reads with 132 KiB took 5 ms, processors worked 400 ms, 300 runs of the guest 300 ms, \
                 40 copies of 2 MiB 80 ms, 0 empty 2 MiB 0 ms, 5 short waits 15 ms, \
-                2 reads waited for the desktop core 2 ms";
+                2 reads waited for the desktop core 2 ms, 7 reads needed no desktop core 7 ms";
     assert_eq!(start.line().as_deref(), Some(line));
     // The work of the open program is no part of its start.
     start.read(4096, MS);

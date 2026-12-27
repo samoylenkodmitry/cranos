@@ -205,7 +205,7 @@ impl StartReads {
     }
 
     /// The data for a read of the program, if it is in the memory now. Any core can call this. It never waits for
-    /// the desktop core or for the disk.
+    /// the desktop core or for the disk. The desktop core wakes for the next pieces.
     pub fn look(&self, at: u64, len: usize) -> Option<Bytes> {
         if !self.recording.load(Ordering::Acquire) {
             return None;
@@ -216,6 +216,9 @@ impl StartReads {
         };
         if let Some(seen) = &mut state.seen {
             seen.add(at, len);
+        }
+        if !state.ahead.is_done() {
+            crate::smp::wake_bsp();
         }
         Some(data)
     }

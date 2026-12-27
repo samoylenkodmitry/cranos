@@ -9,16 +9,41 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
 use crate::notices::push_u64_dec;
-use crate::tool_json_hotpath::write_hex32_lower_into;
-use crate::warm_handoff::{PhysRange, format_sha256_hex};
+use crate::tool_json_hotpath::{push_hex_u8, write_hex32_lower_into};
+use crate::warm_handoff::PhysRange;
 use crate::wgsl_pipeline::json_escape_into;
+
+fn push_bdf_into(out: &mut String, bus: u8, dev: u8, func: u8) {
+    push_hex_u8(out, bus);
+    out.push(':');
+    push_hex_u8(out, dev);
+    out.push('.');
+    push_u64_dec(out, u64::from(func));
+}
+
+fn push_len_range_err(label: &str, val: usize, max: usize) -> String {
+    let mut out = String::with_capacity(label.len() + 48);
+    out.push_str(label);
+    push_u64_dec(&mut out, val as u64);
+    out.push_str(" outside 1..=");
+    push_u64_dec(&mut out, max as u64);
+    out
+}
+
+fn push_label_count_gt(label: &str, val: usize, max: usize) -> String {
+    let mut out = String::with_capacity(label.len() + 48);
+    out.push_str(label);
+    push_u64_dec(&mut out, val as u64);
+    out.push_str(" > ");
+    push_u64_dec(&mut out, max as u64);
+    out
+}
 
 /// Magic bytes identifying a persistent `CRNWRM01` warm-handoff receipt ledger.
 pub const WARM_RECEIPT_MAGIC: &[u8; 8] = b"CRNWRM01";
@@ -339,22 +364,26 @@ impl BareMetalQuiesceSpec {
             )));
         }
         if self.target_slot.is_empty() || self.target_slot.len() > MAX_TARGET_SLOT_LEN {
-            return Err(QuiesceError::InvalidSpec(format!(
-                "target_slot length {} outside 1..={MAX_TARGET_SLOT_LEN}",
-                self.target_slot.len()
+            return Err(QuiesceError::InvalidSpec(push_len_range_err(
+                "target_slot length ",
+                self.target_slot.len(),
+                MAX_TARGET_SLOT_LEN,
             )));
         }
         if self.online_cpus == 0 || self.online_cpus > MAX_ONLINE_CPUS {
-            return Err(QuiesceError::InvalidSpec(format!(
-                "online_cpus {} outside 1..={MAX_ONLINE_CPUS}",
-                self.online_cpus
+            return Err(QuiesceError::InvalidSpec(push_len_range_err(
+                "online_cpus ",
+                self.online_cpus,
+                MAX_ONLINE_CPUS,
             )));
         }
         if self.devices.len() > MAX_QUIESCE_DEVICES {
-            return Err(QuiesceError::InvalidSpec(format!(
-                "device count {} exceeds {MAX_QUIESCE_DEVICES}",
-                self.devices.len()
-            )));
+            let mut msg = String::with_capacity(32);
+            msg.push_str("device count ");
+            push_u64_dec(&mut msg, self.devices.len() as u64);
+            msg.push_str(" exceeds ");
+            push_u64_dec(&mut msg, MAX_QUIESCE_DEVICES as u64);
+            return Err(QuiesceError::InvalidSpec(msg));
         }
         let mut bdf_slots = [0u32; 256];
         const MASK: usize = 255;
@@ -363,10 +392,10 @@ impl BareMetalQuiesceSpec {
             let mut pos = ((key.wrapping_mul(0x9E37_79B1)) >> 16) as usize & MASK;
             while bdf_slots[pos] != 0 {
                 if bdf_slots[pos] == key {
-                    return Err(QuiesceError::InvalidSpec(format!(
-                        "duplicate PCI BDF {:02x}:{:02x}.{}",
-                        dev.bus, dev.dev, dev.func
-                    )));
+                    let mut msg = String::with_capacity(28);
+                    msg.push_str("duplicate PCI BDF ");
+                    push_bdf_into(&mut msg, dev.bus, dev.dev, dev.func);
+                    return Err(QuiesceError::InvalidSpec(msg));
                 }
                 pos = (pos + 1) & MASK;
             }
@@ -540,18 +569,14 @@ pub struct RollbackReport {
 
 impl RollbackReport {
     /// Appends deterministic JSON summary of this rollback report directly into `out`.
-    pub fn write_json_into(&self, out: &mut String) {
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"restored_devices\":[");
         for (idx, &(b, d, f)) in self.restored_devices_bdf_order.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
             out.push('"');
-            crate::tool_json_hotpath::push_hex_u8(out, b);
-            out.push(':');
-            crate::tool_json_hotpath::push_hex_u8(out, d);
-            out.push('.');
-            push_u64_dec(out, u64::from(f));
+            push_bdf_into(out, b, d, f);
             out.push('"');
         }
         out.push_str("],\"resumed_guest_ids\":[");
@@ -571,6 +596,14 @@ impl RollbackReport {
             out.push('"');
         }
         out.push_str("]}");
+    }
+
+    /// Appends deterministic JSON summary of this rollback report directly into `out`.
+    ///
+    /// Note: preserves existing append semantics for callers composing larger JSON objects; pass a
+    /// cleared buffer when starting a standalone JSON payload.
+    pub fn write_json_into(&self, out: &mut String) {
+        self.append_json_into(out);
     }
 
     /// Formats this rollback report as compact JSON.
@@ -598,7 +631,7 @@ pub struct QuiesceCompletionReport {
 
 impl QuiesceCompletionReport {
     /// Appends deterministic JSON summary of this completion report directly into `out`.
-    pub fn write_json_into(&self, out: &mut String) {
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"handoff_id\":");
         push_u64_dec(out, self.handoff_id);
         out.push_str(",\"guests_drained\":");
@@ -627,6 +660,11 @@ impl QuiesceCompletionReport {
             out.push('"');
         }
         out.push_str("]}");
+    }
+
+    /// Appends deterministic JSON summary of this completion report directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        self.append_json_into(out);
     }
 
     /// Formats this completion report as compact JSON.
@@ -696,23 +734,11 @@ pub struct BorrowedWarmReceipt<'a> {
 
 impl WarmHandoffReceipt {
     fn validate(&self) -> Result<(), QuiesceError> {
-        if self.handoff_id == 0 {
-            return Err(QuiesceError::InvalidReceipt(String::from(
-                "handoff_id == 0",
-            )));
-        }
-        if self.target_kernel_sha256 == [0u8; 32] {
-            return Err(QuiesceError::InvalidReceipt(String::from(
-                "target_kernel_sha256 is zero",
-            )));
-        }
-        if self.target_slot.is_empty() || self.target_slot.len() > MAX_TARGET_SLOT_LEN {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "target_slot len {} outside 1..={MAX_TARGET_SLOT_LEN}",
-                self.target_slot.len()
-            )));
-        }
-        Ok(())
+        WarmHandoffLedger::validate_receipt_fields(
+            self.handoff_id,
+            &self.target_kernel_sha256,
+            &self.target_slot,
+        )
     }
 }
 
@@ -785,9 +811,10 @@ impl WarmHandoffLedger {
             )));
         }
         if target_slot.is_empty() || target_slot.len() > MAX_TARGET_SLOT_LEN {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "target_slot len {} outside 1..={MAX_TARGET_SLOT_LEN}",
-                target_slot.len()
+            return Err(QuiesceError::InvalidReceipt(push_len_range_err(
+                "target_slot len ",
+                target_slot.len(),
+                MAX_TARGET_SLOT_LEN,
             )));
         }
         Ok(())
@@ -797,10 +824,12 @@ impl WarmHandoffLedger {
     pub fn commit_pending(&mut self, receipt: WarmHandoffReceipt) -> Result<(), QuiesceError> {
         receipt.validate()?;
         if receipt.outcome != WarmHandoffOutcome::Pending {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "commit_pending requires Pending outcome, got '{}'",
-                receipt.outcome.as_str()
-            )));
+            let outcome = receipt.outcome.as_str();
+            let mut msg = String::with_capacity(42 + outcome.len());
+            msg.push_str("commit_pending requires Pending outcome, got '");
+            msg.push_str(outcome);
+            msg.push('\'');
+            return Err(QuiesceError::InvalidReceipt(msg));
         }
         if let Some(existing) = &self.pending_receipt {
             return Err(QuiesceError::ReceiptAlreadyPending(existing.handoff_id));
@@ -887,6 +916,30 @@ impl WarmHandoffLedger {
         Ok(())
     }
 
+    fn write_reconcile_diag_into(
+        receipt: &WarmHandoffReceipt,
+        running_kernel_sha256: &[u8; 32],
+        cold_reboot_or_watchdog_fired: bool,
+        diag_out: &mut String,
+    ) {
+        if cold_reboot_or_watchdog_fired {
+            diag_out.push_str("warm handoff_id=");
+            push_u64_dec(diag_out, receipt.handoff_id);
+            diag_out.push_str(" interrupted by cold reboot or hardware watchdog rollback (slot='");
+            diag_out.push_str(&receipt.target_slot);
+            diag_out.push_str("', watchdog_armed=");
+            push_bool(diag_out, receipt.watchdog_armed);
+            diag_out.push(')');
+        } else {
+            diag_out.push_str("warm handoff_id=");
+            push_u64_dec(diag_out, receipt.handoff_id);
+            diag_out.push_str(" booted unexpected kernel ");
+            write_hex32_lower_into(diag_out, running_kernel_sha256);
+            diag_out.push_str(" != target ");
+            write_hex32_lower_into(diag_out, &receipt.target_kernel_sha256);
+        }
+    }
+
     /// Reconciles an outstanding `Pending` receipt at kernel boot into the history ring without
     /// cloning the receipt; writes any rollback diagnostic into `diag_out`. Returns `None` when
     /// no receipt was pending.
@@ -906,23 +959,12 @@ impl WarmHandoffLedger {
             self.push_ring(receipt);
             Some(WarmHandoffOutcome::Completed)
         } else {
-            if cold_reboot_or_watchdog_fired {
-                diag_out.push_str("warm handoff_id=");
-                push_u64_dec(diag_out, receipt.handoff_id);
-                diag_out
-                    .push_str(" interrupted by cold reboot or hardware watchdog rollback (slot='");
-                diag_out.push_str(&receipt.target_slot);
-                diag_out.push_str("', watchdog_armed=");
-                push_bool(diag_out, receipt.watchdog_armed);
-                diag_out.push(')');
-            } else {
-                diag_out.push_str("warm handoff_id=");
-                push_u64_dec(diag_out, receipt.handoff_id);
-                diag_out.push_str(" booted unexpected kernel ");
-                write_hex32_lower_into(diag_out, &running_kernel_sha256);
-                diag_out.push_str(" != target ");
-                write_hex32_lower_into(diag_out, &receipt.target_kernel_sha256);
-            }
+            Self::write_reconcile_diag_into(
+                &receipt,
+                &running_kernel_sha256,
+                cold_reboot_or_watchdog_fired,
+                diag_out,
+            );
             receipt.outcome = WarmHandoffOutcome::WatchdogRolledBack;
             receipt.trampoline_to_entry_us = 0;
             self.generation = self.generation.saturating_add(1);
@@ -969,19 +1011,18 @@ impl WarmHandoffLedger {
             self.push_ring(receipt.clone());
             BootReceiptReconciliation::Completed(receipt)
         } else {
-            let reason = if cold_reboot_or_watchdog_fired {
-                format!(
-                    "warm handoff_id={} interrupted by cold reboot or hardware watchdog rollback (slot='{}', watchdog_armed={})",
-                    receipt.handoff_id, receipt.target_slot, receipt.watchdog_armed
-                )
+            let cap = if cold_reboot_or_watchdog_fired {
+                112 + receipt.target_slot.len()
             } else {
-                format!(
-                    "warm handoff_id={} booted unexpected kernel {} != target {}",
-                    receipt.handoff_id,
-                    format_sha256_hex(&running_kernel_sha256),
-                    format_sha256_hex(&receipt.target_kernel_sha256)
-                )
+                192
             };
+            let mut reason = String::with_capacity(cap);
+            Self::write_reconcile_diag_into(
+                &receipt,
+                &running_kernel_sha256,
+                cold_reboot_or_watchdog_fired,
+                &mut reason,
+            );
             receipt.outcome = WarmHandoffOutcome::WatchdogRolledBack;
             receipt.trampoline_to_entry_us = 0;
             self.generation = self.generation.saturating_add(1);
@@ -1004,9 +1045,10 @@ impl WarmHandoffLedger {
     /// Serializes the ledger directly into reusable `out` without reallocating.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), QuiesceError> {
         if self.history.len() > WARM_LEDGER_RING_CAPACITY {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "history length {} > {WARM_LEDGER_RING_CAPACITY}",
-                self.history.len()
+            return Err(QuiesceError::InvalidReceipt(push_label_count_gt(
+                "history length ",
+                self.history.len(),
+                WARM_LEDGER_RING_CAPACITY,
             )));
         }
         out.clear();
@@ -1062,9 +1104,10 @@ impl WarmHandoffLedger {
         }
         let ver = cur.u32()?;
         if ver != WARM_RECEIPT_VERSION {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "unsupported CRNWRM01 version {ver}"
-            )));
+            let mut msg = String::with_capacity(40);
+            msg.push_str("unsupported CRNWRM01 version ");
+            push_u64_dec(&mut msg, u64::from(ver));
+            return Err(QuiesceError::InvalidReceipt(msg));
         }
         let generation = cur.u64()?;
         let next_handoff_id = cur.u64()?;
@@ -1072,9 +1115,10 @@ impl WarmHandoffLedger {
             0 => false,
             1 => true,
             other => {
-                return Err(QuiesceError::InvalidReceipt(format!(
-                    "invalid pending tag {other}"
-                )));
+                let mut msg = String::with_capacity(24);
+                msg.push_str("invalid pending tag ");
+                push_u64_dec(&mut msg, u64::from(other));
+                return Err(QuiesceError::InvalidReceipt(msg));
             }
         };
         let mut staged_pending = if has_pending {
@@ -1086,8 +1130,10 @@ impl WarmHandoffLedger {
         };
         let hist_len = cur.u32()? as usize;
         if hist_len > WARM_LEDGER_RING_CAPACITY {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "history count {hist_len} > {WARM_LEDGER_RING_CAPACITY}"
+            return Err(QuiesceError::InvalidReceipt(push_label_count_gt(
+                "history count ",
+                hist_len,
+                WARM_LEDGER_RING_CAPACITY,
             )));
         }
         if self.history.capacity() < hist_len {
@@ -1122,7 +1168,7 @@ impl WarmHandoffLedger {
     }
 
     /// Appends deterministic JSON status summary into `out` with zero temporary `String` allocs.
-    pub fn write_status_json_into(&self, out: &mut String) {
+    pub fn append_status_json_into(&self, out: &mut String) {
         out.push_str("{\"magic\":\"CRNWRM01\",\"version\":");
         push_u64_dec(out, WARM_RECEIPT_VERSION as u64);
         out.push_str(",\"generation\":");
@@ -1146,6 +1192,11 @@ impl WarmHandoffLedger {
             Some(r) => write_receipt_json_into(r, out),
         }
         out.push('}');
+    }
+
+    /// Appends deterministic JSON status summary into `out` with zero temporary `String` allocs.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        self.append_status_json_into(out);
     }
 
     /// Formats deterministic JSON summary for kernel `/boot/warm-handoff/quiesce` telemetry.
@@ -1288,8 +1339,10 @@ impl<'a> ReceiptCursor<'a> {
     fn string_into(&mut self, max_len: usize, dst: &mut String) -> Result<(), QuiesceError> {
         let len = usize::from(u16::from_le_bytes(self.take(2)?.try_into().unwrap()));
         if len > max_len {
-            return Err(QuiesceError::InvalidReceipt(format!(
-                "string length {len} > {max_len}"
+            return Err(QuiesceError::InvalidReceipt(push_label_count_gt(
+                "string length ",
+                len,
+                max_len,
             )));
         }
         let bytes = self.take(len)?;
@@ -1431,18 +1484,23 @@ impl WarmHandoffQuiescePlan {
             .drain_guests(&self.guests)
             .map_err(QuiesceError::GuestDrainFailed)?;
         if drained.len() != self.guests.len() {
-            return Err(QuiesceError::GuestDrainFailed(format!(
-                "backend returned {} guest states for {} active guests",
-                drained.len(),
-                self.guests.len()
-            )));
+            let mut msg = String::with_capacity(64);
+            msg.push_str("backend returned ");
+            push_u64_dec(&mut msg, drained.len() as u64);
+            msg.push_str(" guest states for ");
+            push_u64_dec(&mut msg, self.guests.len() as u64);
+            msg.push_str(" active guests");
+            return Err(QuiesceError::GuestDrainFailed(msg));
         }
         for g in &drained {
             if !g.is_safely_drained() {
-                return Err(QuiesceError::GuestDrainFailed(format!(
-                    "guest {} ('{}') still has active DMA or dirty writes",
-                    g.guest_id, g.label
-                )));
+                let mut msg = String::with_capacity(64 + g.label.len());
+                msg.push_str("guest ");
+                push_u64_dec(&mut msg, u64::from(g.guest_id));
+                msg.push_str(" ('");
+                msg.push_str(&g.label);
+                msg.push_str("') still has active DMA or dirty writes");
+                return Err(QuiesceError::GuestDrainFailed(msg));
             }
         }
         self.guests = drained;
@@ -1462,13 +1520,17 @@ impl WarmHandoffQuiescePlan {
             .flush_persistent_state()
             .map_err(QuiesceError::UnflushedPersistentState)?;
         if !receipt.is_clean() {
-            return Err(QuiesceError::UnflushedPersistentState(format!(
-                "unclean persistent state (snapshot={}, home={}, esp={}, epoch={})",
-                receipt.snapshot_clean,
-                receipt.home_volume_clean,
-                receipt.esp_metadata_clean,
-                receipt.durable_epoch
-            )));
+            let mut msg = String::with_capacity(96);
+            msg.push_str("unclean persistent state (snapshot=");
+            push_bool(&mut msg, receipt.snapshot_clean);
+            msg.push_str(", home=");
+            push_bool(&mut msg, receipt.home_volume_clean);
+            msg.push_str(", esp=");
+            push_bool(&mut msg, receipt.esp_metadata_clean);
+            msg.push_str(", epoch=");
+            push_u64_dec(&mut msg, receipt.durable_epoch);
+            msg.push(')');
+            return Err(QuiesceError::UnflushedPersistentState(msg));
         }
         self.flush_receipt = Some(receipt);
         self.completed_phases
@@ -1484,23 +1546,24 @@ impl WarmHandoffQuiescePlan {
         self.require_next_phase(QuiescePhase::HaltPciBusMasters)?;
         for idx in 0..self.devices.len() {
             let dev = self.devices[idx];
-            let halted =
-                backend
-                    .halt_pci_device(dev)
-                    .map_err(|reason| QuiesceError::PciHaltFailed {
-                        bdf: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
-                        reason,
-                    })?;
+            let halted = backend.halt_pci_device(dev).map_err(|reason| {
+                let mut bdf = String::with_capacity(8);
+                push_bdf_into(&mut bdf, dev.bus, dev.dev, dev.func);
+                QuiesceError::PciHaltFailed { bdf, reason }
+            })?;
             if halted.bus_master_enabled || !halted.ring_quiesced {
-                return Err(QuiesceError::PciHaltFailed {
-                    bdf: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
-                    reason: format!(
-                        "device '{}' failed to quiesce (ring_quiesced={}, bus_master_enabled={})",
-                        halted.kind.as_str(),
-                        halted.ring_quiesced,
-                        halted.bus_master_enabled
-                    ),
-                });
+                let mut bdf = String::with_capacity(8);
+                push_bdf_into(&mut bdf, dev.bus, dev.dev, dev.func);
+                let kind = halted.kind.as_str();
+                let mut reason = String::with_capacity(72 + kind.len());
+                reason.push_str("device '");
+                reason.push_str(kind);
+                reason.push_str("' failed to quiesce (ring_quiesced=");
+                push_bool(&mut reason, halted.ring_quiesced);
+                reason.push_str(", bus_master_enabled=");
+                push_bool(&mut reason, halted.bus_master_enabled);
+                reason.push(')');
+                return Err(QuiesceError::PciHaltFailed { bdf, reason });
             }
             self.devices[idx] = halted;
             self.halted_device_indices.push(idx);
@@ -1517,27 +1580,35 @@ impl WarmHandoffQuiescePlan {
     ) -> Result<(), QuiesceError> {
         for g in &self.guests {
             if !g.is_safely_drained() {
-                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown {
-                    reason: format!(
-                        "guest {} ('{}') still active (paused={}, dma={}, dirty={})",
-                        g.guest_id, g.label, g.paused, g.dma_in_flight, g.dirty_writes_pending
-                    ),
-                });
+                let mut reason = String::with_capacity(72 + g.label.len());
+                reason.push_str("guest ");
+                push_u64_dec(&mut reason, u64::from(g.guest_id));
+                reason.push_str(" ('");
+                reason.push_str(&g.label);
+                reason.push_str("') still active (paused=");
+                push_bool(&mut reason, g.paused);
+                reason.push_str(", dma=");
+                push_bool(&mut reason, g.dma_in_flight);
+                reason.push_str(", dirty=");
+                push_bool(&mut reason, g.dirty_writes_pending);
+                reason.push(')');
+                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown { reason });
             }
         }
         for dev in &self.devices {
             if !dev.is_dma_quiesced() {
-                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown {
-                    reason: format!(
-                        "PCI {} {:02x}:{:02x}.{} still active (ring_quiesced={}, bus_master_enabled={})",
-                        dev.kind.as_str(),
-                        dev.bus,
-                        dev.dev,
-                        dev.func,
-                        dev.ring_quiesced,
-                        dev.bus_master_enabled
-                    ),
-                });
+                let kind = dev.kind.as_str();
+                let mut reason = String::with_capacity(80 + kind.len());
+                reason.push_str("PCI ");
+                reason.push_str(kind);
+                reason.push(' ');
+                push_bdf_into(&mut reason, dev.bus, dev.dev, dev.func);
+                reason.push_str(" still active (ring_quiesced=");
+                push_bool(&mut reason, dev.ring_quiesced);
+                reason.push_str(", bus_master_enabled=");
+                push_bool(&mut reason, dev.bus_master_enabled);
+                reason.push(')');
+                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown { reason });
             }
         }
         self.require_next_phase(QuiescePhase::TeardownIommu)?;
@@ -1706,12 +1777,11 @@ impl WarmHandoffQuiescePlan {
         self.spec.regions.validate_disjoint()?;
         for dev in &self.devices {
             if !dev.is_dma_quiesced() {
-                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown {
-                    reason: format!(
-                        "PCI {:02x}:{:02x}.{} still active at trampoline gate",
-                        dev.bus, dev.dev, dev.func
-                    ),
-                });
+                let mut reason = String::with_capacity(48);
+                reason.push_str("PCI ");
+                push_bdf_into(&mut reason, dev.bus, dev.dev, dev.func);
+                reason.push_str(" still active at trampoline gate");
+                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown { reason });
             }
         }
         let expected_aps = self.spec.online_cpus.saturating_sub(1);
@@ -1762,10 +1832,12 @@ impl WarmHandoffQuiescePlan {
             while let Some(idx) = self.halted_device_indices.pop() {
                 let dev = self.devices[idx];
                 let restored = backend.restore_pci_device(dev).map_err(|reason| {
-                    QuiesceError::RollbackFailed(format!(
-                        "failed to restore PCI {:02x}:{:02x}.{}: {reason}",
-                        dev.bus, dev.dev, dev.func
-                    ))
+                    let mut msg = String::with_capacity(32 + reason.len());
+                    msg.push_str("failed to restore PCI ");
+                    push_bdf_into(&mut msg, dev.bus, dev.dev, dev.func);
+                    msg.push_str(": ");
+                    msg.push_str(&reason);
+                    QuiesceError::RollbackFailed(msg)
                 })?;
                 self.devices[idx] = restored;
                 out.restored_devices_bdf_order
@@ -1891,7 +1963,7 @@ pub struct WarmQuiesceSelftestReport {
 
 impl WarmQuiesceSelftestReport {
     /// Appends compact selftest report JSON directly into `out`.
-    pub fn write_json_into(&self, out: &mut String) {
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"ok\":");
         push_bool(out, self.passed);
         out.push_str(",\"passed\":");
@@ -1913,6 +1985,11 @@ impl WarmQuiesceSelftestReport {
         out.push_str(",\"detail\":\"");
         json_escape_into(&self.detail, out);
         out.push_str("\"}");
+    }
+
+    /// Appends compact selftest report JSON directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        self.append_json_into(out);
     }
 
     /// Serializes this self-test report into compact JSON.
@@ -2076,6 +2153,9 @@ pub fn run_selftest() -> WarmQuiesceSelftestReport {
     {
         Ok(c) => c,
         Err(err) => {
+            let mut detail = String::with_capacity(64);
+            detail.push_str("execute_quiesce_sequence failed: ");
+            let _ = write!(detail, "{err}");
             return WarmQuiesceSelftestReport {
                 passed: false,
                 phases_verified: 0,
@@ -2085,7 +2165,7 @@ pub fn run_selftest() -> WarmQuiesceSelftestReport {
                 receipt_crc_verified: false,
                 rollback_verified: false,
                 negative_checks_passed: 0,
-                detail: format!("execute_quiesce_sequence failed: {err}"),
+                detail,
             };
         }
     };
@@ -2123,7 +2203,7 @@ pub fn run_selftest() -> WarmQuiesceSelftestReport {
 
     let receipt_crc_verified = match backend.stored_ledger.as_deref() {
         Some(encoded) => {
-            let decoded_ok = WarmHandoffLedger::decode(encoded) == Ok(ledger.clone());
+            let decoded_ok = WarmHandoffLedger::decode(encoded).as_ref() == Ok(&ledger);
             let mut tampered = encoded.to_vec();
             if let Some(last) = tampered.last_mut() {
                 *last ^= 0x01;

@@ -8,17 +8,33 @@
 //!   `Windows11Vm`), and container assignment (`Assigned(profile_id)`, `AnyShared`, or `Dedicated`).
 //! - Combo `"x+y"` entries and dev demos are explicitly filtered out of the user-facing model.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::block_volume;
 use crate::clipboard::ClipboardPolicy;
 use crate::linux_app::{Entry, EntryParts, OpenVrRuntime, WineLaunchSpec};
+use crate::notices::push_u64_dec;
 use crate::render::Backend;
 use crate::system_config::LaunchPersistence;
 use crate::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
+
+fn join_parts(parts: &[&str]) -> String {
+    let total: usize = parts.iter().map(|s| s.len()).sum();
+    let mut out = String::with_capacity(total);
+    for p in parts {
+        out.push_str(p);
+    }
+    out
+}
+
+const fn mount_mode_debug_str(mode: MountMode) -> &'static str {
+    match mode {
+        MountMode::ReadOnly => "ReadOnly",
+        MountMode::CopyOnWrite => "CopyOnWrite",
+        MountMode::ReadWrite => "ReadWrite",
+    }
+}
 
 pub const MAX_CONTAINER_PROFILES: usize = 32;
 pub const MAX_APP_RECORDS: usize = 128;
@@ -323,16 +339,18 @@ impl ContainerProfile {
         let has_volume_home =
             self.persistence == LaunchPersistence::Saved && self.home.is_some() && !has_home_dir;
         if has_volume_home {
-            return Err(format!(
-                "'{}' uses a home volume, which only one application can use. Switch its home to a folder in System Settings first.",
-                self.label
-            ));
+            return Err(join_parts(&[
+                "'",
+                &self.label,
+                "' uses a home volume, which only one application can use. Switch its home to a folder in System Settings first.",
+            ]));
         }
         if !has_home_dir && !self.mounts.is_empty() {
-            return Err(format!(
-                "'{}' has a mounted folder without a folder home. Switch its home to a folder in System Settings first.",
-                self.label
-            ));
+            return Err(join_parts(&[
+                "'",
+                &self.label,
+                "' has a mounted folder without a folder home. Switch its home to a folder in System Settings first.",
+            ]));
         }
         Ok(())
     }
@@ -438,7 +456,8 @@ fn pick_container_share_group(
     let mut candidate = String::with_capacity(8);
     for n in 2..=64u32 {
         candidate.clear();
-        let _ = write!(candidate, "group{n}");
+        candidate.push_str("group");
+        push_u64_dec(&mut candidate, u64::from(n));
         if !share_group_taken(entries, &target.image, members, &candidate) {
             return candidate;
         }
@@ -474,15 +493,20 @@ pub fn add_app_to_container(
     }
     let members = target_member_indices(entries, saved, target);
     let group = pick_container_share_group(entries, target, &members);
-    let mut shared_target = target.clone();
-    shared_target.shared = true;
-    shared_target.share_group = Some(group.clone());
     // The row in the catalog decides, see [`entry_matches_profile_boundary`].
-    shared_target.keep_memory = members
+    let keep_memory = members
         .first()
         .map_or(target.keep_memory, |&index| entries[index].keep_memory);
-    let added = shared_target
-        .app_entry(program, app_label)
+    let added = target
+        .build_launch_entry(LaunchEntrySpec {
+            program,
+            app_label,
+            shared: true,
+            share_group: Some(&group),
+            include_home: target.persistence != LaunchPersistence::Temporary,
+            include_mounts: true,
+            keep_memory,
+        })
         .map_err(String::from)?;
 
     let mut promoted = !target.shared;
@@ -563,11 +587,13 @@ pub fn install_target<'a>(
         || {
             let mut same_image = profiles.iter().filter(|p| p.image == wanted);
             match (same_image.next(), same_image.next()) {
-                (Some(_), Some(_)) => Err(format!(
-                    "More than one container uses {wanted}.img. Choose one of them."
-                )),
+                (Some(_), Some(_)) => Err(join_parts(&[
+                    "More than one container uses ",
+                    wanted,
+                    ".img. Choose one of them.",
+                ])),
                 (Some(only), None) => Ok(only),
-                (None, _) => Err(format!("There is no container '{wanted}'")),
+                (None, _) => Err(join_parts(&["There is no container '", wanted, "'"])),
             }
         },
         Ok,
@@ -1502,26 +1528,52 @@ pub fn is_windows_vm_profile(profile: &ContainerProfile) -> bool {
 
 fn validate_windows_app_command(app: &AppRecord) -> Result<&str, String> {
     if app.backend != AppBackend::Windows11Vm {
-        return Err(format!(
-            "Application '{}' is not configured for the Windows 11 VM backend.",
-            app.label
-        ));
+        return Err(join_parts(&[
+            "Application '",
+            &app.label,
+            "' is not configured for the Windows 11 VM backend.",
+        ]));
     }
     // A saved backend override can pair a discovered host path with a Windows VM.
     // Check the path before selecting an image or reusing a running guest.
     if app.unquoted_command().is_empty() {
-        return Err(format!(
-            "Application '{}' has no Windows executable command configured.",
-            app.label
-        ));
+        return Err(join_parts(&[
+            "Application '",
+            &app.label,
+            "' has no Windows executable command configured.",
+        ]));
     }
     if app.uses_host_path() {
-        return Err(format!(
-            "Use {} for this host app.",
-            AppBackend::LinuxWine.label()
-        ));
+        return Err(join_parts(&[
+            "Use ",
+            AppBackend::LinuxWine.label(),
+            " for this host app.",
+        ]));
     }
     Ok(app.command.trim())
+}
+
+fn validate_assigned_windows_profile<'a>(
+    pid: &str,
+    prof: Option<&'a ContainerProfile>,
+) -> Result<&'a ContainerProfile, String> {
+    let Some(prof) = prof else {
+        return Err(join_parts(&[
+            "Assigned Windows container profile '",
+            pid,
+            "' does not exist.",
+        ]));
+    };
+    if !is_windows_vm_profile(prof) {
+        return Err(join_parts(&[
+            "Assigned profile '",
+            pid,
+            "' ('",
+            &prof.image,
+            "') is not a compatible managed Windows 11 image.",
+        ]));
+    }
+    Ok(prof)
 }
 
 /// Resolves the exact managed Windows 11 VM placement for `app`:
@@ -1536,17 +1588,8 @@ pub fn resolve_windows_placement(
     let exe_path = String::from(validate_windows_app_command(app)?);
     match &app.container_target {
         ContainerTarget::Assigned(pid) => {
-            let Some(prof) = profiles.iter().find(|p| p.id == *pid) else {
-                return Err(format!(
-                    "Assigned Windows container profile '{pid}' does not exist."
-                ));
-            };
-            if !is_windows_vm_profile(prof) {
-                return Err(format!(
-                    "Assigned profile '{pid}' ('{}') is not a compatible managed Windows 11 image.",
-                    prof.image
-                ));
-            }
+            let prof =
+                validate_assigned_windows_profile(pid, profiles.iter().find(|p| p.id == *pid))?;
             let temporary = prof.persistence == LaunchPersistence::Temporary;
             let overlay_id = alloc_overlay_id(&prof.id, temporary);
             Ok(ResolvedWindowsPlacement {
@@ -1852,6 +1895,45 @@ pub fn can_dispatch_to_warm_zygote(
         && host_caps.matches_entry(entry)
 }
 
+fn err_assigned_profile_not_found(kind: &str, pid: &str, app_label: &str) -> String {
+    join_parts(&[
+        "Assigned ",
+        kind,
+        "container profile '",
+        pid,
+        "' not found for ",
+        app_label,
+    ])
+}
+
+fn err_no_shared_linux_profile(app_label: &str) -> String {
+    join_parts(&[
+        "No compatible shared container profile found for ",
+        app_label,
+    ])
+}
+
+fn err_no_linux_profile(app_label: &str) -> String {
+    join_parts(&[
+        "No compatible container image/profile found for ",
+        app_label,
+    ])
+}
+
+fn err_mount_table_full(prof_id: &str, what: &str, path: &str) -> String {
+    let mut out = String::with_capacity(64 + prof_id.len() + what.len() + path.len());
+    out.push_str("Container profile '");
+    out.push_str(prof_id);
+    out.push_str("' mount table is full (");
+    push_u64_dec(&mut out, MAX_CONTAINER_MOUNTS as u64);
+    out.push_str("); cannot mount ");
+    out.push_str(what);
+    out.push_str(" '");
+    out.push_str(path);
+    out.push('\'');
+    out
+}
+
 fn select_linux_profile<'a>(
     app: &AppRecord,
     profiles: &'a [ContainerProfile],
@@ -1859,12 +1941,10 @@ fn select_linux_profile<'a>(
     discovered_image_programs: &[(String, Vec<String>)],
 ) -> Result<&'a ContainerProfile, String> {
     match &app.container_target {
-        ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid).ok_or_else(|| {
-            format!(
-                "Assigned container profile '{pid}' not found for {}",
-                app.label
-            )
-        }),
+        ContainerTarget::Assigned(pid) => profiles
+            .iter()
+            .find(|p| p.id == *pid)
+            .ok_or_else(|| err_assigned_profile_not_found("", pid, &app.label)),
         ContainerTarget::AnyShared => profiles
             .iter()
             .find(|p| {
@@ -1877,23 +1957,13 @@ fn select_linux_profile<'a>(
                     )
             })
             .or_else(|| profiles.iter().find(|p| p.shared))
-            .ok_or_else(|| {
-                format!(
-                    "No compatible shared container profile found for {}",
-                    app.label
-                )
-            }),
+            .ok_or_else(|| err_no_shared_linux_profile(&app.label)),
         ContainerTarget::Dedicated => profiles
             .iter()
             .find(|p| {
                 image_supports_program(&p.image, &app.command, catalog, discovered_image_programs)
             })
-            .ok_or_else(|| {
-                format!(
-                    "No compatible container image/profile found for {}",
-                    app.label
-                )
-            }),
+            .ok_or_else(|| err_no_linux_profile(&app.label)),
     }
 }
 
@@ -1998,9 +2068,10 @@ pub fn resolve_wine_placement(
     discovered_image_programs: &[(String, Vec<String>)],
 ) -> Result<ResolvedLinuxPlacement, String> {
     let prof = match &app.container_target {
-        ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid).ok_or_else(|| {
-            format!("Assigned Wine container profile '{pid}' not found for {}", app.label)
-        })?,
+        ContainerTarget::Assigned(pid) => profiles
+            .iter()
+            .find(|p| p.id == *pid)
+            .ok_or_else(|| err_assigned_profile_not_found("Wine ", pid, &app.label))?,
         ContainerTarget::AnyShared => profiles
             .iter()
             .find(|p| p.shared && image_supports_wine(&p.image, catalog, discovered_image_programs))
@@ -2040,13 +2111,19 @@ pub fn resolve_wine_placement(
                 if existing_alias.host_path.trim_end_matches('/') != req_path
                     || existing_alias.mode != m.mode
                 {
-                    return Err(format!(
-                        "Container profile '{}' mount alias '{}' ({}:{:?}) conflicts with required Wine root '{req_path}'",
-                        prof.id,
-                        existing_alias.alias,
-                        existing_alias.host_path,
-                        existing_alias.mode
-                    ));
+                    return Err(join_parts(&[
+                        "Container profile '",
+                        &prof.id,
+                        "' mount alias '",
+                        &existing_alias.alias,
+                        "' (",
+                        &existing_alias.host_path,
+                        ":",
+                        mount_mode_debug_str(existing_alias.mode),
+                        ") conflicts with required Wine root '",
+                        req_path,
+                        "'",
+                    ]));
                 }
             } else if let Some(existing_path) = expected
                 .mounts
@@ -2066,10 +2143,7 @@ pub fn resolve_wine_placement(
                     resolved.spec.exe = exe;
                 }
             } else if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
-                return Err(format!(
-                    "Container profile '{}' mount table is full ({MAX_CONTAINER_MOUNTS}); cannot mount Wine root '{req_path}'",
-                    prof.id
-                ));
+                return Err(err_mount_table_full(&prof.id, "Wine root", req_path));
             } else {
                 expected.mounts.push(m);
             }
@@ -2089,10 +2163,15 @@ pub fn resolve_wine_placement(
                 if existing_alias.host_path.trim_end_matches('/') != clean
                     || existing_alias.mode != m.mode
                 {
-                    return Err(format!(
-                        "Container profile '{}' mount alias '{}' conflicts with required Windows library root '{clean}'",
-                        prof.id, existing_alias.alias
-                    ));
+                    return Err(join_parts(&[
+                        "Container profile '",
+                        &prof.id,
+                        "' mount alias '",
+                        &existing_alias.alias,
+                        "' conflicts with required Windows library root '",
+                        clean,
+                        "'",
+                    ]));
                 }
             } else if !expected
                 .mounts
@@ -2100,9 +2179,10 @@ pub fn resolve_wine_placement(
                 .any(|e| e.host_path.trim_end_matches('/') == clean && e.mode == m.mode)
             {
                 if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
-                    return Err(format!(
-                        "Container profile '{}' mount table is full ({MAX_CONTAINER_MOUNTS}); cannot mount Windows library root '{clean}'",
-                        prof.id
+                    return Err(err_mount_table_full(
+                        &prof.id,
+                        "Windows library root",
+                        clean,
                     ));
                 }
                 expected.mounts.push(m);
@@ -2535,14 +2615,9 @@ impl CatalogIndex {
         discovered_image_programs: &[(String, Vec<String>)],
     ) -> Result<Option<(usize, &'a ContainerProfile)>, String> {
         let prof = match &app.container_target {
-            ContainerTarget::Assigned(pid) => {
-                self.find_profile(profiles, pid).ok_or_else(|| {
-                    format!(
-                        "Assigned container profile '{pid}' not found for {}",
-                        app.label
-                    )
-                })?
-            }
+            ContainerTarget::Assigned(pid) => self
+                .find_profile(profiles, pid)
+                .ok_or_else(|| err_assigned_profile_not_found("", pid, &app.label))?,
             ContainerTarget::AnyShared => profiles
                 .iter()
                 .find(|p| {
@@ -2555,12 +2630,7 @@ impl CatalogIndex {
                         )
                 })
                 .or_else(|| profiles.iter().find(|p| p.shared))
-                .ok_or_else(|| {
-                    format!(
-                        "No compatible shared container profile found for {}",
-                        app.label
-                    )
-                })?,
+                .ok_or_else(|| err_no_shared_linux_profile(&app.label))?,
             ContainerTarget::Dedicated => profiles
                 .iter()
                 .find(|p| {
@@ -2571,12 +2641,7 @@ impl CatalogIndex {
                         discovered_image_programs,
                     )
                 })
-                .ok_or_else(|| {
-                    format!(
-                        "No compatible container image/profile found for {}",
-                        app.label
-                    )
-                })?,
+                .ok_or_else(|| err_no_linux_profile(&app.label))?,
         };
         let is_dedicated = matches!(app.container_target, ContainerTarget::Dedicated);
         validate_linux_app_scalars(prof, &app.command, &app.label, is_dedicated)
@@ -2673,17 +2738,8 @@ impl CatalogIndex {
         let exe_path = validate_windows_app_command(app)?;
         match &app.container_target {
             ContainerTarget::Assigned(pid) => {
-                let Some(prof) = self.find_profile(profiles, pid) else {
-                    return Err(format!(
-                        "Assigned Windows container profile '{pid}' does not exist."
-                    ));
-                };
-                if !is_windows_vm_profile(prof) {
-                    return Err(format!(
-                        "Assigned profile '{pid}' ('{}') is not a compatible managed Windows 11 image.",
-                        prof.image
-                    ));
-                }
+                let prof =
+                    validate_assigned_windows_profile(pid, self.find_profile(profiles, pid))?;
                 Ok(WindowsTargetRef {
                     exe_path,
                     profile: Some(prof),
@@ -2720,6 +2776,9 @@ impl CatalogIndex {
         }
     }
 }
+
+#[cfg(test)]
+use alloc::format;
 
 #[cfg(test)]
 #[path = "tests/app_model_tests.rs"]

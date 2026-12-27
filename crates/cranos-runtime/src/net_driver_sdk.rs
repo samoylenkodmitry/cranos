@@ -13,7 +13,7 @@
 //! - Deterministic recorded-traffic and fault-injection harness supporting TX hang/watchdog expiry,
 //!   IOMMU fault/quarantine, link loss, detach, and clean restart with zero leaked DMA pages.
 
-use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
 use crate::driver_sdk::{
     DeviceMatch, DriverCapability, DriverLaunchMode, DriverManifest, DriverPolicyError,
@@ -499,10 +499,9 @@ pub struct NicHostTelemetry {
 }
 
 impl NicHostTelemetry {
-    /// Formats telemetry counters as compact JSON into caller-owned `out` with zero heap
-    /// allocations once `out` has capacity.
-    pub fn write_json_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends telemetry counters as compact JSON directly into `out` without clearing existing
+    /// content, enabling zero-allocation embedding inside larger JSON payloads.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"active_grants\":");
         push_u64_dec(out, self.active_grants as u64);
         out.push_str(",\"active_ring_leases\":");
@@ -544,6 +543,20 @@ impl NicHostTelemetry {
         out.push_str(",\"resets\":");
         push_u64_dec(out, self.resets);
         out.push('}');
+    }
+
+    /// Clears `out` and formats telemetry counters as compact JSON with zero heap allocations once
+    /// `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
+    /// Formats telemetry counters as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        self.append_json_into(&mut out);
+        out
     }
 }
 
@@ -2046,11 +2059,18 @@ pub struct NetDriverSelftestSummary {
     pub active_leases_after: usize,
 }
 
+fn fmt_debug_err(prefix: &str, err: &impl core::fmt::Debug) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(prefix.len() + 48);
+    out.push_str(prefix);
+    let _ = write!(out, "{err:?}");
+    out
+}
+
 impl NetDriverSelftestSummary {
-    /// Formats the selftest summary as compact JSON into caller-owned `out` with zero heap
-    /// allocations once `out` has capacity.
-    pub fn write_json_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends the selftest summary as compact JSON directly into `out` without clearing existing
+    /// content, enabling zero-allocation embedding inside larger JSON payloads.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"tx_packets\":");
         push_u64_dec(out, self.tx_packets);
         out.push_str(",\"rx_packets\":");
@@ -2066,6 +2086,20 @@ impl NetDriverSelftestSummary {
         out.push_str(",\"active_leases_after\":");
         push_u64_dec(out, self.active_leases_after as u64);
         out.push('}');
+    }
+
+    /// Clears `out` and formats the selftest summary as compact JSON with zero heap allocations
+    /// once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
+    /// Formats the selftest summary as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(224);
+        self.append_json_into(&mut out);
+        out
     }
 }
 
@@ -2086,7 +2120,7 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
     let manifest = build_net_driver_manifest("net-selftest", 1, target, budget);
 
     let mut host = MediatedNicHost::new(bus, dev, func, vid, did, mac)
-        .map_err(|e| format!("init failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("init failed: ", &e))?;
 
     // 1. Mandatory IOMMU gate MUST deny inactive IOMMU domain.
     let inactive = IommuDomainToken::inactive(DRIVER_PCI_DOMID, bus, dev, func);
@@ -2106,13 +2140,13 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
         DRIVER_DMA_IOVA_BASE,
         budget,
     )
-    .map_err(|e| format!("bind IOMMU failed: {e:?}"))?;
+    .map_err(|e| fmt_debug_err("bind IOMMU failed: ", &e))?;
     let bundle = host
         .attach_driver(1, &manifest, tok, now)
-        .map_err(|e| format!("attach failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("attach failed: ", &e))?;
     let (rx_lease, tx_lease) = host
         .allocate_ring_leases(1, bundle.dma_handle, 16, DEFAULT_MTU)
-        .map_err(|e| format!("ring alloc failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("ring alloc failed: ", &e))?;
     host.configure_link(
         1,
         bundle.mmio_handle,
@@ -2121,7 +2155,7 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
         TX_OFFLOAD_IPV4_CSUM | TX_OFFLOAD_TCP_CSUM,
         true,
     )
-    .map_err(|e| format!("configure link failed: {e:?}"))?;
+    .map_err(|e| fmt_debug_err("configure link failed: ", &e))?;
 
     for i in 0..128usize {
         let rx_slot = i % rx_lease.info().desc_count;
@@ -2139,9 +2173,9 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
                 status_flags: 0,
             },
         )
-        .map_err(|e| format!("post_rx failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("post_rx failed: ", &e))?;
         let pkt = build_test_ethernet_frame(mac, mac, 0x0800, &[i as u8; 46])
-            .map_err(|e| format!("frame build failed: {e:?}"))?;
+            .map_err(|e| fmt_debug_err("frame build failed: ", &e))?;
         host.submit_tx_descriptor(
             1,
             bundle.dma_handle,
@@ -2155,11 +2189,11 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
             &pkt,
             now,
         )
-        .map_err(|e| format!("submit_tx failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("submit_tx failed: ", &e))?;
         now += 1_000;
         let poll = host
             .poll_napi(1, bundle.irq_handle, rx_lease.id(), tx_lease.id(), 64, now)
-            .map_err(|e| format!("poll_napi failed: {e:?}"))?;
+            .map_err(|e| fmt_debug_err("poll_napi failed: ", &e))?;
         if poll.tx_completed != 1 || poll.rx_packets.len() != 1 || poll.rx_packets[0].bytes != pkt {
             return Err(String::from("loopback RX/TX parity mismatch"));
         }
@@ -2167,7 +2201,7 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
 
     // 3. Adversarial boundary checks (forged handle, OOB IOVA, invalid MAC/MTU, swapped rings).
     let pkt = build_test_ethernet_frame(mac, mac, 0x0800, &[0xAA; 46])
-        .map_err(|e| format!("frame build failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("frame build failed: ", &e))?;
     let bad_checks = [
         host.submit_tx_descriptor(
             1,
@@ -2243,7 +2277,13 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
         let _ = supervisor.recover_from_fault(now, false, &mut host);
         let t = host.telemetry();
         if t.active_grants != 0 || t.active_ring_leases != 0 || t.allocated_dma_bytes != 0 {
-            return Err(format!("leaked state after fault cycle {cycle}: {t:?}"));
+            use core::fmt::Write as _;
+            let mut msg = String::with_capacity(256);
+            msg.push_str("leaked state after fault cycle ");
+            push_u64_dec(&mut msg, cycle);
+            msg.push_str(": ");
+            let _ = write!(msg, "{t:?}");
+            return Err(msg);
         }
         now += 1_000_000_000;
         let fresh_tok = IommuDomainToken::bind_active(
@@ -2254,13 +2294,13 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
             DRIVER_DMA_IOVA_BASE,
             budget,
         )
-        .map_err(|e| format!("rebind failed: {e:?}"))?;
+        .map_err(|e| fmt_debug_err("rebind failed: ", &e))?;
         let re_bundle = supervisor
             .restart_driver(now, 10 + cycle, &manifest, fresh_tok, &mut host)
-            .map_err(|e| format!("restart failed: {e:?}"))?;
+            .map_err(|e| fmt_debug_err("restart failed: ", &e))?;
         let _ = host
             .allocate_ring_leases(10 + cycle, re_bundle.dma_handle, 16, DEFAULT_MTU)
-            .map_err(|e| format!("reallocate rings failed: {e:?}"))?;
+            .map_err(|e| fmt_debug_err("reallocate rings failed: ", &e))?;
     }
     let _ = host.detach_and_revoke();
     let end = host.telemetry();

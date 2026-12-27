@@ -6,7 +6,6 @@
 //! detach, IOMMU TLB flush, PCIe FLR reset, and restart fault recovery.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,7 +14,31 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::kernel_svm_smp_uefi_hotpath::{
+    push_hex_prefixed_u64, push_hex_prefixed_u64_18, push_u64_dec, write_json_quoted_str_into,
+};
+use crate::tool_json_hotpath::push_hex_u16;
 use crate::vulkan::FlatHandleMap;
+
+fn bar_window_limit_err(bar_label: &str, end: u64, limit: u64) -> String {
+    let mut out = String::with_capacity(64);
+    out.push_str(bar_label);
+    out.push_str(" window end ");
+    push_hex_prefixed_u64(&mut out, end);
+    out.push_str(" exceeds device ");
+    out.push_str(bar_label);
+    out.push(' ');
+    push_hex_prefixed_u64(&mut out, limit);
+    out
+}
+
+fn manifest_limit_err(prefix: &str, val: usize, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + suffix.len() + 20);
+    out.push_str(prefix);
+    push_u64_dec(&mut out, val as u64);
+    out.push_str(suffix);
+    out
+}
 
 /// SDK protocol version reported in telemetry and HTTP status payloads.
 pub const GPU_DRIVER_SDK_VERSION: u32 = 1;
@@ -230,16 +253,16 @@ impl BarWindow {
             GpuSdkError::InvalidManifest("bar_windows", String::from("window end overflow"))
         })?;
         if end > self.bar.max_size() {
-            return Err(GpuSdkError::InvalidManifest(
-                "bar_windows",
-                format!(
-                    "bar{} window [0x{:x}..0x{:x}) exceeds max size 0x{:x}",
-                    self.bar.as_u8(),
-                    self.offset,
-                    end,
-                    self.bar.max_size()
-                ),
-            ));
+            let mut msg = String::with_capacity(72);
+            msg.push_str("bar");
+            push_u64_dec(&mut msg, u64::from(self.bar.as_u8()));
+            msg.push_str(" window [");
+            push_hex_prefixed_u64(&mut msg, self.offset);
+            msg.push_str("..");
+            push_hex_prefixed_u64(&mut msg, end);
+            msg.push_str(") exceeds max size ");
+            push_hex_prefixed_u64(&mut msg, self.bar.max_size());
+            return Err(GpuSdkError::InvalidManifest("bar_windows", msg));
         }
         if self.bar == GpuBarIndex::Bar0 && overlaps_forbidden_bar0(self.offset, self.len).is_some()
         {
@@ -804,13 +827,12 @@ impl GpuDriverManifest {
             ));
         }
         if self.abi_version != GPU_DRIVER_ABI_VERSION {
-            return Err(GpuSdkError::InvalidManifest(
-                "abi_version",
-                format!(
-                    "expected 0x{GPU_DRIVER_ABI_VERSION:016x}, got 0x{:016x}",
-                    self.abi_version
-                ),
-            ));
+            let mut msg = String::with_capacity(52);
+            msg.push_str("expected ");
+            push_hex_prefixed_u64_18(&mut msg, GPU_DRIVER_ABI_VERSION);
+            msg.push_str(", got ");
+            push_hex_prefixed_u64_18(&mut msg, self.abi_version);
+            return Err(GpuSdkError::InvalidManifest("abi_version", msg));
         }
         if self.source_sha256 == ZERO_HASH {
             return Err(GpuSdkError::InvalidManifest(
@@ -821,21 +843,24 @@ impl GpuDriverManifest {
         if self.bar_windows.is_empty() || self.bar_windows.len() > MAX_BAR_WINDOWS {
             return Err(GpuSdkError::InvalidManifest(
                 "bar_windows",
-                format!("must contain 1..={MAX_BAR_WINDOWS} BAR windows"),
+                manifest_limit_err("must contain 1..=", MAX_BAR_WINDOWS, " BAR windows"),
             ));
         }
         for w in &self.bar_windows {
             w.validate()?;
         }
         for bar in [GpuBarIndex::Bar0, GpuBarIndex::Bar1] {
-            let mut ranges: Vec<(u64, u64)> = self
-                .bar_windows
-                .iter()
-                .filter(|w| w.bar == bar)
-                .map(|w| (w.offset, w.offset + w.len))
-                .collect();
-            ranges.sort_unstable_by_key(|r| r.0);
-            for pair in ranges.windows(2) {
+            let mut ranges = [(0u64, 0u64); MAX_BAR_WINDOWS];
+            let mut count = 0usize;
+            for w in &self.bar_windows {
+                if w.bar == bar {
+                    ranges[count] = (w.offset, w.offset + w.len);
+                    count += 1;
+                }
+            }
+            let slice = &mut ranges[..count];
+            slice.sort_unstable_by_key(|r| r.0);
+            for pair in slice.windows(2) {
                 if pair[0].1 > pair[1].0 {
                     return Err(GpuSdkError::OverlappingBarWindow { bar });
                 }
@@ -863,23 +888,24 @@ impl GpuDriverManifest {
         if ring == 0 || ring > MAX_COMMAND_RING_ENTRIES || !ring.is_power_of_two() {
             return Err(GpuSdkError::InvalidManifest(
                 "max_ring_entries",
-                format!("must be power of two in 1..={MAX_COMMAND_RING_ENTRIES}"),
+                manifest_limit_err("must be power of two in 1..=", MAX_COMMAND_RING_ENTRIES, ""),
             ));
         }
         let inflight = usize::from(self.max_inflight_submissions);
         if inflight == 0 || inflight > MAX_INFLIGHT_SUBMISSIONS || inflight > ring {
             return Err(GpuSdkError::InvalidManifest(
                 "max_inflight_submissions",
-                format!(
-                    "must be in 1..={} and <= max_ring_entries",
-                    MAX_INFLIGHT_SUBMISSIONS
+                manifest_limit_err(
+                    "must be in 1..=",
+                    MAX_INFLIGHT_SUBMISSIONS,
+                    " and <= max_ring_entries",
                 ),
             ));
         }
         if self.allowed_rpc_opcodes.len() > MAX_FIRMWARE_ALLOWED_OPCODES {
             return Err(GpuSdkError::InvalidManifest(
                 "allowed_rpc_opcodes",
-                format!("exceeds limit {MAX_FIRMWARE_ALLOWED_OPCODES}"),
+                manifest_limit_err("exceeds limit ", MAX_FIRMWARE_ALLOWED_OPCODES, ""),
             ));
         }
         let mut seen_ops = [0u16; MAX_FIRMWARE_ALLOWED_OPCODES];
@@ -888,20 +914,21 @@ impl GpuDriverManifest {
                 return Err(GpuSdkError::RpcOpcodeDenied(op));
             }
             if seen_ops[..seen_len].contains(&op) {
-                return Err(GpuSdkError::InvalidManifest(
-                    "allowed_rpc_opcodes",
-                    format!("duplicate opcode 0x{op:04x}"),
-                ));
+                let mut msg = String::with_capacity(24);
+                msg.push_str("duplicate opcode 0x");
+                push_hex_u16(&mut msg, op);
+                return Err(GpuSdkError::InvalidManifest("allowed_rpc_opcodes", msg));
             }
             seen_ops[seen_len] = op;
             let Some(req_cap) = FirmwareCapFlags::required_for_opcode(op) else {
                 return Err(GpuSdkError::RpcOpcodeDenied(op));
             };
             if !self.firmware_caps.contains(req_cap) {
-                return Err(GpuSdkError::InvalidManifest(
-                    "allowed_rpc_opcodes",
-                    format!("opcode 0x{op:04x} requires missing firmware capability"),
-                ));
+                let mut msg = String::with_capacity(52);
+                msg.push_str("opcode 0x");
+                push_hex_u16(&mut msg, op);
+                msg.push_str(" requires missing firmware capability");
+                return Err(GpuSdkError::InvalidManifest("allowed_rpc_opcodes", msg));
             }
         }
         Ok(())
@@ -971,8 +998,10 @@ impl GpuDriverManifest {
         }
         let version = cur.u32()?;
         if version != GPU_MANIFEST_FORMAT_VERSION {
-            return Err(GpuSdkError::CodecError(format!(
-                "unsupported manifest format version {version}"
+            return Err(GpuSdkError::CodecError(manifest_limit_err(
+                "unsupported manifest format version ",
+                version as usize,
+                "",
             )));
         }
         let name_len = usize::from(cur.u16()?);
@@ -1087,8 +1116,13 @@ impl GpuBarPolicy {
         manifest.validate()?;
         let bar0_limit = bar0_size.min(MAX_BAR0_SIZE);
         let bar1_limit = bar1_size.min(MAX_BAR1_SIZE);
-        let mut bar0_windows = Vec::new();
-        let mut bar1_windows = Vec::new();
+        let bar0_cap = manifest
+            .bar_windows
+            .iter()
+            .filter(|w| w.bar == GpuBarIndex::Bar0)
+            .count();
+        let mut bar0_windows = Vec::with_capacity(bar0_cap);
+        let mut bar1_windows = Vec::with_capacity(manifest.bar_windows.len() - bar0_cap);
         for &w in &manifest.bar_windows {
             let end = w.offset + w.len;
             match w.bar {
@@ -1096,9 +1130,7 @@ impl GpuBarPolicy {
                     if end > bar0_limit {
                         return Err(GpuSdkError::InvalidManifest(
                             "bar_windows",
-                            format!(
-                                "BAR0 window end 0x{end:x} exceeds device BAR0 0x{bar0_limit:x}"
-                            ),
+                            bar_window_limit_err("BAR0", end, bar0_limit),
                         ));
                     }
                     bar0_windows.push(w);
@@ -1107,9 +1139,7 @@ impl GpuBarPolicy {
                     if end > bar1_limit {
                         return Err(GpuSdkError::InvalidManifest(
                             "bar_windows",
-                            format!(
-                                "BAR1 window end 0x{end:x} exceeds device BAR1 0x{bar1_limit:x}"
-                            ),
+                            bar_window_limit_err("BAR1", end, bar1_limit),
                         ));
                     }
                     bar1_windows.push(w);
@@ -2215,6 +2245,90 @@ pub struct GpuDriverTelemetry {
     pub active_grants: usize,
 }
 
+impl GpuDriverTelemetry {
+    /// Appends full structured telemetry counters as compact JSON in alphabetical key order
+    /// directly into `out` without clearing existing content.
+    pub fn append_json_into(&self, out: &mut String) {
+        out.push_str("{\"active_allocations\":");
+        push_u64_dec(out, self.active_allocations as u64);
+        out.push_str(",\"active_doorbells\":");
+        push_u64_dec(out, self.active_doorbells as u64);
+        out.push_str(",\"active_grants\":");
+        push_u64_dec(out, self.active_grants as u64);
+        out.push_str(",\"bar_denied\":");
+        push_u64_dec(out, self.bar_denied);
+        out.push_str(",\"bar_reads\":");
+        push_u64_dec(out, self.bar_reads);
+        out.push_str(",\"bar_writes\":");
+        push_u64_dec(out, self.bar_writes);
+        out.push_str(",\"commands_cancelled\":");
+        push_u64_dec(out, self.commands_cancelled);
+        out.push_str(",\"commands_completed\":");
+        push_u64_dec(out, self.commands_completed);
+        out.push_str(",\"commands_denied\":");
+        push_u64_dec(out, self.commands_denied);
+        out.push_str(",\"commands_submitted\":");
+        push_u64_dec(out, self.commands_submitted);
+        out.push_str(",\"current_dma_bytes\":");
+        push_u64_dec(out, self.current_dma_bytes);
+        out.push_str(",\"current_vram_bytes\":");
+        push_u64_dec(out, self.current_vram_bytes);
+        out.push_str(",\"dma_allocs\":");
+        push_u64_dec(out, self.dma_allocs);
+        out.push_str(",\"dma_denied\":");
+        push_u64_dec(out, self.dma_denied);
+        out.push_str(",\"dma_frees\":");
+        push_u64_dec(out, self.dma_frees);
+        out.push_str(",\"dma_reads\":");
+        push_u64_dec(out, self.dma_reads);
+        out.push_str(",\"dma_writes\":");
+        push_u64_dec(out, self.dma_writes);
+        out.push_str(",\"fault_count\":");
+        push_u64_dec(out, self.fault_count);
+        out.push_str(",\"flr_resets\":");
+        push_u64_dec(out, self.flr_resets);
+        out.push_str(",\"inflight_fences\":");
+        push_u64_dec(out, self.inflight_fences as u64);
+        out.push_str(",\"iommu_tlb_flushes\":");
+        push_u64_dec(out, self.iommu_tlb_flushes);
+        out.push_str(",\"iommu_unmapped_bytes\":");
+        push_u64_dec(out, self.iommu_unmapped_bytes);
+        out.push_str(",\"rpc_completed\":");
+        push_u64_dec(out, self.rpc_completed);
+        out.push_str(",\"rpc_denied\":");
+        push_u64_dec(out, self.rpc_denied);
+        out.push_str(",\"rpc_malformed\":");
+        push_u64_dec(out, self.rpc_malformed);
+        out.push_str(",\"rpc_sent\":");
+        push_u64_dec(out, self.rpc_sent);
+        out.push_str(",\"rpc_timed_out\":");
+        push_u64_dec(out, self.rpc_timed_out);
+        out.push_str(",\"successful_recoveries\":");
+        push_u64_dec(out, self.successful_recoveries);
+        out.push_str(",\"total_unauthorized_denied\":");
+        push_u64_dec(out, self.total_unauthorized_denied);
+        out.push_str(",\"vram_allocs\":");
+        push_u64_dec(out, self.vram_allocs);
+        out.push_str(",\"vram_frees\":");
+        push_u64_dec(out, self.vram_frees);
+        out.push('}');
+    }
+
+    /// Clears `out` and formats telemetry counters as compact JSON with zero heap allocations
+    /// once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
+    /// Formats telemetry counters as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(640);
+        self.append_json_into(&mut out);
+        out
+    }
+}
+
 /// Deterministic proof returned by [`GpuDriverHarness::fault_and_recover`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -2367,16 +2481,16 @@ impl GpuDriverHarness {
         if manifest.pci_vendor_id != self.device.pci_vendor_id
             || manifest.pci_device_id != self.device.pci_device_id
         {
-            return Err(GpuSdkError::InvalidManifest(
-                "pci_id",
-                format!(
-                    "manifest {:04x}:{:04x} != device {:04x}:{:04x}",
-                    manifest.pci_vendor_id,
-                    manifest.pci_device_id,
-                    self.device.pci_vendor_id,
-                    self.device.pci_device_id
-                ),
-            ));
+            let mut msg = String::with_capacity(40);
+            msg.push_str("manifest ");
+            push_hex_u16(&mut msg, manifest.pci_vendor_id);
+            msg.push(':');
+            push_hex_u16(&mut msg, manifest.pci_device_id);
+            msg.push_str(" != device ");
+            push_hex_u16(&mut msg, self.device.pci_vendor_id);
+            msg.push(':');
+            push_hex_u16(&mut msg, self.device.pci_device_id);
+            return Err(GpuSdkError::InvalidManifest("pci_id", msg));
         }
         let bar_policy =
             GpuBarPolicy::from_manifest(&manifest, self.device.bar0_size, self.device.bar1_size)?;
@@ -2400,15 +2514,25 @@ impl GpuDriverHarness {
                 ));
             }
         }
-        let name = manifest.name.clone();
         let rev = manifest.rollback_revision;
-        self.manifest = Some(manifest);
+        let epoch = token.epoch();
         self.grant = Some(grant);
         self.lifecycle = GpuDriverLifecycle::Bound;
-        self.push_receipt(
+        Self::push_receipt_parts(
+            &mut self.receipts,
+            &mut self.next_receipt_id,
+            self.lifecycle,
             GpuReceiptAction::Bound,
-            format!("bound driver '{name}' rev={rev} epoch={}", token.epoch()),
+            |detail| {
+                detail.push_str("bound driver '");
+                detail.push_str(&manifest.name);
+                detail.push_str("' rev=");
+                push_u64_dec(detail, u64::from(rev));
+                detail.push_str(" epoch=");
+                push_u64_dec(detail, u64::from(epoch));
+            },
         );
+        self.manifest = Some(manifest);
         Ok(token)
     }
 
@@ -2427,10 +2551,11 @@ impl GpuDriverHarness {
         }
         let resp = self.send_firmware_rpc_inner(RPC_OP_INIT_CONTEXT, &[1, 0, 0, 0], now_ms)?;
         self.lifecycle = GpuDriverLifecycle::FirmwareReady;
-        self.push_receipt(
-            GpuReceiptAction::FirmwareReady,
-            format!("firmware context ready seq={}", resp.seq.0),
-        );
+        let seq = resp.seq.0;
+        self.push_receipt_with(GpuReceiptAction::FirmwareReady, |detail| {
+            detail.push_str("firmware context ready seq=");
+            push_u64_dec(detail, seq);
+        });
         Ok(resp)
     }
 
@@ -2445,10 +2570,11 @@ impl GpuDriverHarness {
         }
         let doorbell = self.grant.as_mut().unwrap().alloc_doorbell()?;
         self.lifecycle = GpuDriverLifecycle::Active;
-        self.push_receipt(
-            GpuReceiptAction::Activated,
-            format!("activated with doorbell {}", doorbell.0),
-        );
+        let db = doorbell.0;
+        self.push_receipt_with(GpuReceiptAction::Activated, |detail| {
+            detail.push_str("activated with doorbell ");
+            push_u64_dec(detail, db);
+        });
         Ok(doorbell)
     }
 
@@ -2848,7 +2974,7 @@ impl GpuDriverHarness {
         reason: GpuFaultReason,
         now_ms: u64,
     ) -> Result<RecoveryReport, GpuSdkError> {
-        let Some(manifest) = self.manifest.clone() else {
+        let Some(manifest) = self.manifest.take() else {
             return Err(GpuSdkError::InvalidLifecycleState {
                 expected: "bound or active",
                 actual: self.lifecycle,
@@ -2898,17 +3024,21 @@ impl GpuDriverHarness {
         self.init_firmware(new_token, now_ms)?;
         let new_doorbell = self.activate(new_token)?;
         self.telemetry.successful_recoveries += 1;
-        self.push_receipt(
-            GpuReceiptAction::FaultRecovered,
-            format!(
-                "recovered from {} flr={} tlb={} cancelled_fences={} new_epoch={}",
-                reason.as_str(),
-                self.device.flr_count(),
-                self.device.iommu_tlb_flushes(),
-                cancelled_fences,
-                new_token.epoch()
-            ),
-        );
+        let flr = self.device.flr_count();
+        let tlb = self.device.iommu_tlb_flushes();
+        let epoch = new_token.epoch();
+        self.push_receipt_with(GpuReceiptAction::FaultRecovered, |detail| {
+            detail.push_str("recovered from ");
+            detail.push_str(reason.as_str());
+            detail.push_str(" flr=");
+            push_u64_dec(detail, flr);
+            detail.push_str(" tlb=");
+            push_u64_dec(detail, tlb);
+            detail.push_str(" cancelled_fences=");
+            push_u64_dec(detail, cancelled_fences as u64);
+            detail.push_str(" new_epoch=");
+            push_u64_dec(detail, u64::from(epoch));
+        });
 
         Ok(RecoveryReport {
             reason,
@@ -2938,10 +3068,9 @@ impl GpuDriverHarness {
         let cancelled = self.command_ring.cancel_all();
         self.telemetry.commands_cancelled += cancelled as u64;
         self.lifecycle = GpuDriverLifecycle::Suspended;
-        self.push_receipt(
-            GpuReceiptAction::Suspended,
-            String::from("driver suspended"),
-        );
+        self.push_receipt_with(GpuReceiptAction::Suspended, |detail| {
+            detail.push_str("driver suspended");
+        });
         Ok(())
     }
 
@@ -2955,7 +3084,9 @@ impl GpuDriverHarness {
             });
         }
         self.lifecycle = GpuDriverLifecycle::Active;
-        self.push_receipt(GpuReceiptAction::Resumed, String::from("driver resumed"));
+        self.push_receipt_with(GpuReceiptAction::Resumed, |detail| {
+            detail.push_str("driver resumed");
+        });
         Ok(())
     }
 
@@ -2977,13 +3108,12 @@ impl GpuDriverHarness {
         self.telemetry.iommu_tlb_flushes += 1;
         self.telemetry.iommu_unmapped_bytes += revoke.unmapped_dma_bytes;
         self.lifecycle = GpuDriverLifecycle::Detached;
-        self.push_receipt(
-            GpuReceiptAction::Detached,
-            format!(
-                "detached reclaimed_vram={} unmapped_dma={}",
-                revoke.reclaimed_vram_bytes, revoke.unmapped_dma_bytes
-            ),
-        );
+        self.push_receipt_with(GpuReceiptAction::Detached, |detail| {
+            detail.push_str("detached reclaimed_vram=");
+            push_u64_dec(detail, revoke.reclaimed_vram_bytes);
+            detail.push_str(" unmapped_dma=");
+            push_u64_dec(detail, revoke.unmapped_dma_bytes);
+        });
         Ok(revoke)
     }
 
@@ -3036,10 +3166,10 @@ impl GpuDriverHarness {
         self.lifecycle = GpuDriverLifecycle::Faulted;
         self.last_fault = Some(reason);
         self.telemetry.fault_count += 1;
-        self.push_receipt(
-            GpuReceiptAction::FaultDetected,
-            format!("fault detected: {}", reason.as_str()),
-        );
+        self.push_receipt_with(GpuReceiptAction::FaultDetected, |detail| {
+            detail.push_str("fault detected: ");
+            detail.push_str(reason.as_str());
+        });
     }
 
     fn send_firmware_rpc_inner(
@@ -3075,18 +3205,96 @@ impl GpuDriverHarness {
         }
     }
 
-    fn push_receipt(&mut self, action: GpuReceiptAction, detail: String) {
-        if self.receipts.len() >= MAX_DRIVER_RECEIPTS {
-            self.receipts.pop_front();
+    fn push_receipt_parts(
+        receipts: &mut VecDeque<GpuDriverReceipt>,
+        next_receipt_id: &mut u64,
+        lifecycle: GpuDriverLifecycle,
+        action: GpuReceiptAction,
+        fill: impl FnOnce(&mut String),
+    ) {
+        let id = *next_receipt_id;
+        *next_receipt_id = next_receipt_id.saturating_add(1);
+        if receipts.len() >= MAX_DRIVER_RECEIPTS {
+            let mut slot = receipts.pop_front().unwrap();
+            slot.id = id;
+            slot.lifecycle = lifecycle;
+            slot.action = action;
+            slot.detail.clear();
+            fill(&mut slot.detail);
+            receipts.push_back(slot);
+        } else {
+            let mut detail = String::with_capacity(96);
+            fill(&mut detail);
+            receipts.push_back(GpuDriverReceipt {
+                id,
+                lifecycle,
+                action,
+                detail,
+            });
         }
-        let id = self.next_receipt_id;
-        self.next_receipt_id = self.next_receipt_id.saturating_add(1);
-        self.receipts.push_back(GpuDriverReceipt {
-            id,
-            lifecycle: self.lifecycle,
+    }
+
+    fn push_receipt_with(&mut self, action: GpuReceiptAction, fill: impl FnOnce(&mut String)) {
+        Self::push_receipt_parts(
+            &mut self.receipts,
+            &mut self.next_receipt_id,
+            self.lifecycle,
             action,
-            detail,
-        });
+            fill,
+        );
+    }
+
+    /// Formats retained receipts as a JSON array into caller-owned `out` without clearing existing
+    /// content.
+    pub fn append_receipts_json_into(&self, out: &mut String) {
+        out.push('[');
+        for (i, r) in self.receipts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            push_u64_dec(out, r.id);
+            out.push_str(",\"lifecycle\":\"");
+            out.push_str(r.lifecycle.as_str());
+            out.push_str("\",\"action\":\"");
+            out.push_str(r.action.as_str());
+            out.push_str("\",\"detail\":");
+            write_json_quoted_str_into(out, &r.detail);
+            out.push('}');
+        }
+        out.push(']');
+    }
+
+    /// Appends harness lifecycle, driver name, telemetry, and receipt summary JSON into `out`
+    /// without clearing existing content.
+    pub fn append_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"driver_id\":");
+        push_u64_dec(out, self.driver_id.0);
+        out.push_str(",\"driver\":");
+        match &self.manifest {
+            Some(m) => write_json_quoted_str_into(out, &m.name),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"lifecycle\":\"");
+        out.push_str(self.lifecycle.as_str());
+        out.push_str("\",\"telemetry\":");
+        self.telemetry().append_json_into(out);
+        out.push_str(",\"receipt_count\":");
+        push_u64_dec(out, self.receipts.len() as u64);
+        out.push('}');
+    }
+
+    /// Clears `out` and writes compact status JSON for this GPU driver harness.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_status_json_into(out);
+    }
+
+    /// Formats compact status JSON for this GPU driver harness.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(768);
+        self.append_status_json_into(&mut out);
+        out
     }
 }
 
@@ -3159,16 +3367,26 @@ impl GpuDriverRegistry {
                 attempted: next_manifest.rollback_revision,
             });
         }
-        let prev = slot.harness.manifest().cloned();
-        slot.harness.detach(current_token)?;
+        let prev = slot.harness.manifest.take();
+        if let Err(err) = slot.harness.detach(current_token) {
+            slot.harness.manifest = prev;
+            return Err(err);
+        }
         let next_rev = next_manifest.rollback_revision;
-        let (token, doorbell) = slot.harness.start(next_manifest, now_ms)?;
+        let (token, doorbell) = match slot.harness.start(next_manifest, now_ms) {
+            Ok(res) => res,
+            Err(err) => {
+                slot.harness.manifest = prev;
+                return Err(err);
+            }
+        };
         slot.previous_manifest = prev;
         slot.active_revision = next_rev;
-        slot.harness.push_receipt(
-            GpuReceiptAction::RevisionChanged,
-            format!("upgraded to revision {next_rev}"),
-        );
+        slot.harness
+            .push_receipt_with(GpuReceiptAction::RevisionChanged, |detail| {
+                detail.push_str("upgraded to revision ");
+                push_u64_dec(detail, u64::from(next_rev));
+            });
         Ok((token, doorbell))
     }
 
@@ -3185,19 +3403,22 @@ impl GpuDriverRegistry {
             .ok_or(GpuSdkError::DriverSlotUnavailable("unknown driver id"))?;
         let prev_manifest =
             slot.previous_manifest
-                .clone()
+                .take()
                 .ok_or(GpuSdkError::DriverSlotUnavailable(
                     "no previous known-good manifest revision",
                 ))?;
         let target_rev = prev_manifest.rollback_revision;
-        slot.harness.detach(current_token)?;
+        if let Err(err) = slot.harness.detach(current_token) {
+            slot.previous_manifest = Some(prev_manifest);
+            return Err(err);
+        }
         let (token, doorbell) = slot.harness.start(prev_manifest, now_ms)?;
-        slot.previous_manifest = None;
         slot.active_revision = target_rev;
-        slot.harness.push_receipt(
-            GpuReceiptAction::RevisionChanged,
-            format!("rolled back to revision {target_rev}"),
-        );
+        slot.harness
+            .push_receipt_with(GpuReceiptAction::RevisionChanged, |detail| {
+                detail.push_str("rolled back to revision ");
+                push_u64_dec(detail, u64::from(target_rev));
+            });
         Ok((token, doorbell, target_rev))
     }
 
@@ -3247,6 +3468,48 @@ pub struct GpuSdkProbeSummary {
     pub leaked_handles: usize,
 }
 
+impl GpuSdkProbeSummary {
+    /// Appends compact probe summary JSON in alphabetical key order directly into `out` without
+    /// clearing existing content.
+    pub fn append_json_into(&self, out: &mut String) {
+        out.push_str("{\"adversarial_probes\":");
+        push_u64_dec(out, self.adversarial_probes);
+        out.push_str(",\"fault_recovery_cycles\":");
+        push_u64_dec(out, self.fault_recovery_cycles);
+        out.push_str(",\"flr_resets\":");
+        push_u64_dec(out, self.flr_resets);
+        out.push_str(",\"iommu_tlb_flushes\":");
+        push_u64_dec(out, self.iommu_tlb_flushes);
+        out.push_str(",\"leaked_dma_bytes\":");
+        push_u64_dec(out, self.leaked_dma_bytes);
+        out.push_str(",\"leaked_handles\":");
+        push_u64_dec(out, self.leaked_handles as u64);
+        out.push_str(",\"leaked_vram_bytes\":");
+        push_u64_dec(out, self.leaked_vram_bytes);
+        out.push_str(",\"post_recovery_commands_completed\":");
+        push_u64_dec(out, self.post_recovery_commands_completed);
+        out.push_str(",\"unauthorized_blocked\":");
+        push_u64_dec(out, self.unauthorized_blocked);
+        out.push_str(",\"unauthorized_succeeded\":");
+        push_u64_dec(out, self.unauthorized_succeeded);
+        out.push('}');
+    }
+
+    /// Clears `out` and writes compact probe summary JSON with zero heap allocations once `out`
+    /// has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+
+    /// Formats the probe summary as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(288);
+        self.append_json_into(&mut out);
+        out
+    }
+}
+
 /// Executes a deterministic adversarial isolation + fault-recovery verification probe suitable
 /// for both host integration tests and live kernel `POST /drivers/gpu/probe` verification.
 pub fn run_adversarial_and_recovery_probe(
@@ -3294,6 +3557,7 @@ pub fn run_adversarial_and_recovery_probe(
         }
     };
 
+    let big_rpc = vec![0x55u8; MAX_FIRMWARE_RPC_PAYLOAD + 1];
     for i in 0..adversarial_iterations {
         let idx = i as usize;
         match i % 10 {
@@ -3359,10 +3623,9 @@ pub fn run_adversarial_and_recovery_probe(
             }
             7 => {
                 // Oversized firmware RPC payload.
-                let big = vec![0x55u8; MAX_FIRMWARE_RPC_PAYLOAD + 1];
                 check_denied(
                     harness
-                        .send_firmware_rpc(token, RPC_OP_QUERY_CAPS, &big, 2_000 + u64::from(i))
+                        .send_firmware_rpc(token, RPC_OP_QUERY_CAPS, &big_rpc, 2_000 + u64::from(i))
                         .is_ok(),
                 );
             }

@@ -6006,7 +6006,7 @@ pub fn GuestView(revision: u64, scroll: ScrollState, shared: Shared) {
     let containers = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| free && !cranos_runtime::app_model::is_demo_or_combo_entry(entry))
+        .filter(|(_, entry)| free && !cranos_runtime::app_model::is_own_tool(entry.program()))
         .map(|(index, entry)| {
             let saved = entry.has_persistent_home();
             let key = container_key(entry);

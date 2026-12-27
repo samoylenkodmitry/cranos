@@ -750,10 +750,10 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
-static int is_excluded_ctl_app(const char *prog) {
+/* The tools of CranOS in an image. `is_own_tool` in cranos-runtime has the same names. */
+static int is_own_tool(const char *prog) {
     return strcmp(prog, "shared") == 0 || strcmp(prog, "venuscheck") == 0 ||
-           strcmp(prog, "nvencprobe") == 0 || strcmp(prog, "calc") == 0 ||
-           strcmp(prog, "wine") == 0 || strcmp(prog, "beatsaber") == 0;
+           strcmp(prog, "nvencprobe") == 0 || strcmp(prog, "pkgbuilder") == 0;
 }
 
 static int append_ctl_app(char ***out_list, size_t *out_len, size_t *out_cap, const char *name, size_t len) {
@@ -820,7 +820,7 @@ static int collect_ctl_apps(const struct cranos_init_cfg *cfg, char ***out_list,
         char base[64];
         memcpy(base, de->d_name, base_len);
         base[base_len] = '\0';
-        if (is_excluded_ctl_app(base)) continue;
+        if (is_own_tool(base)) continue;
         if (append_ctl_app(out_list, out_len, &cap, base, base_len) != 0) {
             closedir(dir);
             free_ctl_apps(*out_list, *out_len);

@@ -401,6 +401,13 @@ impl LiveVmSnapshot {
         self.prepared.store(prepared, Ordering::Release);
     }
 
+    /// CranOS prepared this program with its card. The card does not survive a loss of power, so the copy
+    /// stays in the RAM only.
+    pub fn is_prepared_with_card(&self) -> bool {
+        self.prepared.load(Ordering::Acquire)
+            && self.manifest.card(crate::svm_mmio::RENDER_BASE).is_some()
+    }
+
     fn store_key(&self) -> &str {
         self.name.strip_prefix("app:").unwrap_or(&self.name)
     }
@@ -606,12 +613,12 @@ pub fn spare_bytes(own: &[&str]) -> u64 {
         stack[..count]
             .iter()
             .flatten()
-            .filter(|snap| save::is_saved(snap.store_key()))
+            .filter(|snap| snap.is_prepared_with_card() || save::is_saved(snap.store_key()))
             .map(|snap| mem::kept_alone_bytes(&snap.chunk_frames))
             .sum()
     } else {
         heap.iter()
-            .filter(|snap| save::is_saved(snap.store_key()))
+            .filter(|snap| snap.is_prepared_with_card() || save::is_saved(snap.store_key()))
             .map(|snap| mem::kept_alone_bytes(&snap.chunk_frames))
             .sum()
     }
@@ -635,7 +642,19 @@ pub fn keep(copy: save::Copy) {
     }
     copy.snap.set_prepared(copy.prepared);
     insert_snapshot(Arc::clone(&copy.snap));
-    save::start(copy);
+    if copy.snap.is_prepared_with_card() {
+        // The program must not go back to an older copy.
+        crate::vm_snapshot_store::delete_slot(&copy.key);
+    } else {
+        save::start(copy);
+    }
+}
+
+/// Deletes the copy of a prepared program. Nobody used the program, so nobody gets a message.
+pub fn forget_prepared(slot: &str) {
+    SNAPSHOTS
+        .lock()
+        .retain(|snap| !matches_cache_name(&snap.name, slot) || !snap.is_prepared_with_card());
 }
 
 fn follow_catalog() {
@@ -760,7 +779,9 @@ pub fn drop_copies_without_card() {
     let drop_one = |snap: &Arc<LiveVmSnapshot>| {
         delete_snapshot(&snap.name);
         crate::vm_snapshot_store::delete_slot(snap.store_key());
-        tell_lost_card(snap.store_key());
+        if !snap.prepared.load(Ordering::Acquire) {
+            tell_lost_card(snap.store_key());
+        }
     };
     if lost_heap.is_empty() {
         for snap in lost_stack[..count].iter().flatten() {
@@ -833,6 +854,9 @@ fn take_memory(patience_ns: Option<u64>) -> bool {
     );
     let left = |snap: &Arc<LiveVmSnapshot>| {
         let key = snap.store_key();
+        if snap.is_prepared_with_card() {
+            return Some(0);
+        }
         save::time_left_ns(key)
             .map(|ns| ns.max(1))
             .or(save::is_saved(key).then_some(0))
@@ -887,6 +911,9 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         // The disk can have an older copy. The program must not go back to it.
         crate::vm_snapshot_store::delete_slot(snap.store_key());
+        if snap.is_prepared_with_card() {
+            crate::prepare::try_again(snap.store_key());
+        }
         if !snap.prepared.load(Ordering::Acquire) {
             let mut msg = String::with_capacity(96);
             msg.push_str("The memory was not enough to keep ");

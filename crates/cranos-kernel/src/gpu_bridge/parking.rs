@@ -194,9 +194,18 @@ pub fn holds(token: &CardToken) -> bool {
         .unwrap_or(false)
 }
 
+pub fn has_parked() -> bool {
+    HAS_PARKED.load(Ordering::Acquire)
+}
+
+/// Returns true while the local model has the card.
+pub fn has_model() -> bool {
+    read(|svc, _| svc.card_ref_held).unwrap_or(false)
+}
+
 /// The programs with a parked card, the longest wait first.
 pub fn parked() -> Vec<ParkedCard> {
-    if !HAS_PARKED.load(Ordering::Acquire) {
+    if !has_parked() {
         return Vec::new();
     }
     read(|_, bridge| bridge.parked()).unwrap_or_default()
@@ -204,7 +213,7 @@ pub fn parked() -> Vec<ParkedCard> {
 
 /// Returns true when this program has a parked card.
 pub fn waits_for(program: &str) -> bool {
-    if !HAS_PARKED.load(Ordering::Acquire) {
+    if !has_parked() {
         return false;
     }
     parked().iter().any(|card| card.program == program)
@@ -266,7 +275,7 @@ pub fn step() {
         return;
     }
     NEXT.store(now + CHECK_NS, Ordering::Relaxed);
-    if HAS_PARKED.load(Ordering::Acquire) {
+    if has_parked() {
         for card in parked() {
             if card.dead || !crate::vm_snapshot_host::has_copy(&card.program) {
                 end(&card.program);

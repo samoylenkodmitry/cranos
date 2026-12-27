@@ -567,6 +567,10 @@ fn sync_atomic_hints(state: &ServiceState) {
                 svc.client_slots_overflow,
                 Ordering::Release,
             );
+            if ready && !SERVICE_READY_HINT.load(Ordering::Acquire) {
+                // A program with the card could not be prepared before.
+                crate::prepare::look_again();
+            }
             store_bool_if_changed(&SERVICE_READY_HINT, ready, Ordering::Release);
             store_bool_if_changed(
                 &SERVICE_WAITING_FENCES_HINT,
@@ -628,6 +632,15 @@ impl Drop for DirectGpuLease {
         let mut pending = PENDING_DIRECT_BAR1.lock();
         *pending = None;
         PENDING_DIRECT_BAR1_HINT.store(false, Ordering::Release);
+    }
+}
+
+/// Ends the prepared programs that hold the service, and waits for the end of a service without a client.
+pub async fn leave_direct_gpu() {
+    crate::kept_cards::end_prepared();
+    let end = crate::cpu::now_nanos() + 5_000_000_000;
+    while SERVICE_STOPPING_HINT.load(Ordering::SeqCst) && crate::cpu::now_nanos() < end {
+        cranos_runtime::checkpoint().await;
     }
 }
 
@@ -3572,6 +3585,7 @@ pub fn status_json() -> String {
     };
     let mut out = String::with_capacity(1024);
     let mut wake_service = false;
+    let prepared = crate::kept_cards::prepared();
     {
         let mut guard = lock_state();
         match &mut *guard {
@@ -3662,6 +3676,7 @@ pub fn status_json() -> String {
                                 program: &card.program,
                                 seconds: gpu_bridge_parked_age_secs(now, card.since_ns),
                                 blob_bytes: card.blob_bytes,
+                                prepared: prepared.contains(&card.program),
                             },
                         );
                     }
@@ -3861,6 +3876,7 @@ fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
 /// tearing it down runs PCIe FLR on Turing and resets `PDISP` (blanking eDP/HDMI until reboot).
 /// With `force` the closed programs lose the card that they keep, so they start new.
 pub fn stop_idle_service(force: bool) -> Result<bool, String> {
+    crate::kept_cards::end_prepared();
     let (started_stopping, suspend_gen) = {
         let mut guard = lock_state();
         let (started, gen_opt, should_reset) = match &mut *guard {
@@ -4036,6 +4052,7 @@ fn wait_card_answer(timeout_ms: u64) -> Result<CardAnswer, CardError> {
 /// Core 0. Poll completion with [`card_poll_answer`]; on failure or early abort call
 /// [`card_leave_start`] / [`card_leave_poll`] (or [`card_leave`]) to release the service ref.
 pub fn card_open_start() -> Result<(), CardError> {
+    crate::kept_cards::end_prepared();
     {
         let mut guard = lock_state();
         let ServiceState::Active(svc) = &mut *guard else {
@@ -4205,6 +4222,7 @@ pub fn card_leave_poll(deadline_ns: u64) -> cranos_runtime::model_arena_reclaim:
     };
     if release_ref {
         release_client_ref();
+        crate::prepare::look_again();
     }
     outcome
 }

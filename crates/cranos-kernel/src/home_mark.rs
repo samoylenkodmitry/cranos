@@ -162,6 +162,14 @@ pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
     crate::svm_smp::save_order(surface).or_else(|| crate::svm::save_order(surface))
 }
 
+fn has_place(surface: u64) -> bool {
+    let takes = crate::kept_cards::takes_prepared();
+    if !takes {
+        crate::prepare::note_no_place(surface);
+    }
+    takes
+}
+
 /// Answers [`cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL`]. A guest asks for its order, or it reports
 /// that it cannot save. Its programs then go on, and [`crate::live_window::poll_pending_closes`] asks
 /// them to close. So a program can show its question about unsaved work.
@@ -176,13 +184,12 @@ pub fn guest_asks(
     }
     let Some(order) = order else { return 0 };
     if reason == SNAP_ASKS_FOR_CARD {
-        // The card does not survive the end of the session. A program that no person opened keeps no card,
-        // because the card would take a place of the graphics service.
+        // The card does not survive the end of the session.
         let stays = order.ends_with_copy()
             && !crate::session_end::is_active()
             && id.is_some_and(|id| {
-                !crate::live_window::is_hidden(id.surface)
-                    && crate::gpu_bridge::parking::may_keep(id)
+                crate::gpu_bridge::parking::may_keep(id)
+                    && (!crate::live_window::is_hidden(id.surface) || has_place(id.surface))
             });
         return if stays { SNAPSHOT_KEEPS_CARD } else { 0 };
     }

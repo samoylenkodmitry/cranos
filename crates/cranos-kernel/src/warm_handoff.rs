@@ -16,7 +16,7 @@
 //!    zero BSS, switch `CR3` + `RSP`, and enter the new kernel's `_start`.
 
 use alloc::alloc::{Layout, alloc_zeroed, dealloc};
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::arch::x86_64::__cpuid;
@@ -34,10 +34,14 @@ use cranos_runtime::kernel_boot_s3_search_hotpath::{
     StackSha256Hex, plan_handoff_meta_pt_layout, write_warm_oom_error_into,
     write_warm_trampoline_size_error_into,
 };
+use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
+    effective_trial_watchdog_secs, format_warm_handoff_error_string,
+    usable_ram_bytes_and_max_phys,
+};
 use cranos_runtime::warm_handoff::{
     CopyDirection, DEFAULT_MIN_DEST_PHYS, HandoffConstraints, MAX_LOAD_SEGMENTS, PAGE_SIZE,
-    PhysRange, WarmHandoffPlan, plan_warm_handoff, reserve_regions_in_memory_map,
-    validate_elf_image,
+    PhysRange, WarmHandoffPlan, WarmHandoffScratch, plan_warm_handoff_into,
+    reserve_regions_in_memory_map_into, validate_elf_image,
 };
 use cranos_runtime::xapian_hwid_hotpath::{
     WarmHandoffArmedView, WarmHandoffDryRunView, WarmHandoffStatusView,
@@ -450,10 +454,8 @@ pub fn is_ready_to_execute() -> bool {
 pub fn status_json() -> String {
     let snap = SNAPSHOT.lock();
     let captured = snap.captured && snap.memory_map_len > 0;
-    let usable_bytes: u64 = snap.memory_map[..snap.memory_map_len]
-        .iter()
-        .filter(|r| r.kind == MemoryKind::Usable && r.note == 0)
-        .fold(0u64, |acc, r| acc.saturating_add(r.len));
+    let (usable_bytes, _) =
+        usable_ram_bytes_and_max_phys(&snap.memory_map[..snap.memory_map_len], 0, 0);
     let bi = snap.boot_info;
     let has_v2 = snap.has_v2;
     let map_len = snap.memory_map_len;
@@ -699,6 +701,125 @@ fn alloc_or_reuse_trampoline_page() -> Result<u64, String> {
     Ok(page)
 }
 
+fn plan_dry_run_sync(
+    elf_bytes: &[u8],
+    expected_sha256: [u8; 32],
+    target_label: &'static str,
+    base_map: &[MemoryRegion],
+    bi_snap: &BootInfo,
+    fb_range: Option<PhysRange>,
+) -> Result<String, (&'static str, String)> {
+    let tmp_tramp = PageBlock::alloc_zeroed(PAGE_SIZE as usize)
+        .map_err(|e| ("500 Internal Server Error", e))?;
+    let tmp_bi = PageBlock::alloc_zeroed(PAGE_SIZE as usize)
+        .map_err(|e| ("500 Internal Server Error", e))?;
+    let mut constraints = HandoffConstraints::new(
+        base_map,
+        PhysRange::new(tmp_tramp.phys_addr(), PAGE_SIZE),
+        PhysRange::new(tmp_bi.phys_addr(), PAGE_SIZE),
+        elf_bytes.as_ptr() as u64,
+    );
+    constraints.framebuffer = fb_range;
+    constraints.acpi_rsdp_phys = bi_snap.acpi_rsdp_addr;
+    constraints.min_dest_phys = DEFAULT_MIN_DEST_PHYS;
+
+    let mut scratch = WarmHandoffScratch::new();
+    let mut plan = WarmHandoffPlan::empty();
+    plan_warm_handoff_into(elf_bytes, expected_sha256, &constraints, &mut scratch, &mut plan)
+        .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+
+    let mut resp = String::with_capacity(320);
+    write_warm_handoff_dry_run_json(
+        &mut resp,
+        &WarmHandoffDryRunView {
+            target_slot: target_label,
+            sha256: &plan.sha256,
+            entry_virt: plan.entry_virt,
+            virt_base: plan.virt_base,
+            dest_phys_base: plan.dest_phys_base,
+            image_size: plan.image_size,
+            segments: plan.segments.len(),
+            copy_ops: plan.copy_ops.len(),
+            zero_ops: plan.zero_ops.len(),
+            bss_bytes: plan.total_bss_bytes(),
+        },
+    );
+    Ok(resp)
+}
+
+struct LivePlanInputs<'a> {
+    elf_bytes: &'a [u8],
+    expected_sha256: [u8; 32],
+    base_map: &'a [MemoryRegion],
+    fb_range: Option<PhysRange>,
+    acpi_rsdp_addr: u64,
+    trampoline_phys: u64,
+    boot_info_phys: u64,
+    regions_phys: u64,
+    regions_pages: usize,
+    boot_entries_phys: u64,
+    pt_pool_phys: u64,
+    pt_pool_bytes: u64,
+    dest_kernel_phys: u64,
+    stack_phys: u64,
+    stack_size: u64,
+    meta_pt_bytes: usize,
+    max_phys: u64,
+    has_1gib: bool,
+}
+
+fn prepare_live_plan_and_pt_sync(
+    inp: &LivePlanInputs<'_>,
+    plan: &mut WarmHandoffPlan,
+    updated_map: &mut Vec<MemoryRegion>,
+) -> Result<u64, (&'static str, String)> {
+    let reserved_ranges = [
+        PhysRange::new(inp.regions_phys, (inp.regions_pages as u64) * PAGE_SIZE),
+        PhysRange::new(inp.boot_entries_phys, PAGE_SIZE),
+        PhysRange::new(inp.pt_pool_phys, inp.pt_pool_bytes),
+        PhysRange::new(inp.stack_phys, inp.stack_size),
+    ];
+    let mut constraints = HandoffConstraints::new(
+        inp.base_map,
+        PhysRange::new(inp.trampoline_phys, PAGE_SIZE),
+        PhysRange::new(inp.boot_info_phys, PAGE_SIZE),
+        inp.elf_bytes.as_ptr() as u64,
+    );
+    constraints.framebuffer = inp.fb_range;
+    constraints.acpi_rsdp_phys = inp.acpi_rsdp_addr;
+    constraints.reserved_ranges = &reserved_ranges;
+    constraints.target_phys_base = Some(inp.dest_kernel_phys);
+    constraints.min_dest_phys = DEFAULT_MIN_DEST_PHYS;
+
+    let mut scratch = WarmHandoffScratch::new();
+    plan_warm_handoff_into(
+        inp.elf_bytes,
+        inp.expected_sha256,
+        &constraints,
+        &mut scratch,
+        plan,
+    )
+    .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+
+    let claimed_kernel_ranges = [
+        PhysRange::new(plan.dest_phys_base, plan.image_size),
+        PhysRange::new(inp.stack_phys, inp.stack_size),
+        PhysRange::new(inp.boot_info_phys, inp.meta_pt_bytes as u64),
+    ];
+    reserve_regions_in_memory_map_into(
+        inp.base_map,
+        &claimed_kernel_ranges,
+        MAX_BOOT_REGIONS,
+        &mut scratch,
+        updated_map,
+    )
+    .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+
+    let mut pt_pool = LowPagePool::new(inp.pt_pool_phys, inp.pt_pool_bytes);
+    build_handoff_page_tables(&mut pt_pool, plan, inp.stack_phys, inp.max_phys, inp.has_1gib)
+        .map_err(|e| ("500 Internal Server Error", e))
+}
+
 async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'static str, String)> {
     check_runtime_preconditions()?;
 
@@ -712,20 +833,15 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
 
     // Pure preflight ELF + SHA-256 verification before touching any physical page allocation.
     let summary = validate_elf_image(&selection.elf_bytes, selection.expected_sha256)
-        .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
+        .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
 
-    let (base_map, bi_snap, esp_guid, hibernate_location, boot_entries_vec) = {
+    let (base_map, bi_snap, esp_guid, hibernate_location) = {
         let snap = SNAPSHOT.lock();
         (
             snap.memory_map[..snap.memory_map_len].to_vec(),
             snap.boot_info,
             snap.esp_guid,
             snap.hibernate_location,
-            if req.dry_run {
-                Vec::new()
-            } else {
-                snap.boot_entries[..snap.boot_entries_len].to_vec()
-            },
         )
     };
 
@@ -733,41 +849,14 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         .then(|| PhysRange::new(bi_snap.fb.phys_addr, bi_snap.fb.size));
 
     if req.dry_run {
-        // Validate full placement & overlap-safe copy plan using temporary RAII scratch pages.
-        let tmp_tramp = PageBlock::alloc_zeroed(PAGE_SIZE as usize)
-            .map_err(|e| ("500 Internal Server Error", e))?;
-        let tmp_bi = PageBlock::alloc_zeroed(PAGE_SIZE as usize)
-            .map_err(|e| ("500 Internal Server Error", e))?;
-        let mut constraints = HandoffConstraints::new(
+        return plan_dry_run_sync(
+            &selection.elf_bytes,
+            selection.expected_sha256,
+            selection.target_label,
             &base_map,
-            PhysRange::new(tmp_tramp.phys_addr(), PAGE_SIZE),
-            PhysRange::new(tmp_bi.phys_addr(), PAGE_SIZE),
-            selection.elf_bytes.as_ptr() as u64,
+            &bi_snap,
+            fb_range,
         );
-        constraints.framebuffer = fb_range;
-        constraints.acpi_rsdp_phys = bi_snap.acpi_rsdp_addr;
-        constraints.min_dest_phys = DEFAULT_MIN_DEST_PHYS;
-
-        let plan = plan_warm_handoff(&selection.elf_bytes, selection.expected_sha256, &constraints)
-            .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
-
-        let mut resp = String::with_capacity(320);
-        write_warm_handoff_dry_run_json(
-            &mut resp,
-            &WarmHandoffDryRunView {
-                target_slot: selection.target_label,
-                sha256: &plan.sha256,
-                entry_virt: plan.entry_virt,
-                virt_base: plan.virt_base,
-                dest_phys_base: plan.dest_phys_base,
-                image_size: plan.image_size,
-                segments: plan.segments.len(),
-                copy_ops: plan.copy_ops.len(),
-                zero_ops: plan.zero_ops.len(),
-                bss_bytes: plan.total_bss_bytes(),
-            },
-        );
-        return Ok(resp);
     }
 
     // Live warm handoff preparation: allocate destination image + stack (RAII) and <4 GiB metadata/PTs.
@@ -779,11 +868,9 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         alloc_or_reuse_trampoline_page().map_err(|e| ("500 Internal Server Error", e))?;
 
     let has_1gib = cpu_supports_1gib_pages();
-    let mut max_phys = bi_snap.fb.phys_addr.saturating_add(bi_snap.fb.size);
-    for r in &base_map {
-        max_phys = max_phys.max(r.start.saturating_add(r.len));
-    }
-    max_phys = max_phys
+    let (_, base_max_phys) =
+        usable_ram_bytes_and_max_phys(&base_map, bi_snap.fb.phys_addr, bi_snap.fb.size);
+    let max_phys = base_max_phys
         .max(dest_kernel_buf.phys_addr().saturating_add(dest_kernel_buf.size()))
         .max(stack_buf.phys_addr().saturating_add(stack_buf.size()));
 
@@ -827,46 +914,32 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     let pt_pool_phys = boot_entries_phys + PAGE_SIZE;
     let pt_pool_bytes = (pt_pages as u64) * PAGE_SIZE;
 
-    let reserved_ranges = [
-        PhysRange::new(regions_phys, (regions_pages as u64) * PAGE_SIZE),
-        PhysRange::new(boot_entries_phys, PAGE_SIZE),
-        PhysRange::new(pt_pool_phys, pt_pool_bytes),
-        PhysRange::new(stack_buf.phys_addr(), stack_buf.size()),
-    ];
-    let mut constraints = HandoffConstraints::new(
-        &base_map,
-        PhysRange::new(trampoline_phys, PAGE_SIZE),
-        PhysRange::new(boot_info_phys, PAGE_SIZE),
-        selection.elf_bytes.as_ptr() as u64,
-    );
-    constraints.framebuffer = fb_range;
-    constraints.acpi_rsdp_phys = bi_snap.acpi_rsdp_addr;
-    constraints.reserved_ranges = &reserved_ranges;
-    constraints.target_phys_base = Some(dest_kernel_buf.phys_addr());
-    constraints.min_dest_phys = DEFAULT_MIN_DEST_PHYS;
-
-    let plan = plan_warm_handoff(&selection.elf_bytes, selection.expected_sha256, &constraints)
-        .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
-
-    // Carve the new kernel image, new stack, and new BootInfo/page-table block out of Usable RAM
-    // in the outgoing memory map so Boot 2's `mem::init()` never allocates over itself.
-    let claimed_kernel_ranges = [
-        PhysRange::new(plan.dest_phys_base, plan.image_size),
-        PhysRange::new(stack_buf.phys_addr(), stack_buf.size()),
-        PhysRange::new(meta_pt_phys, meta_pt_bytes as u64),
-    ];
-    let updated_map = reserve_regions_in_memory_map(&base_map, &claimed_kernel_ranges, MAX_BOOT_REGIONS)
-        .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
-
-    let mut pt_pool = LowPagePool::new(pt_pool_phys, pt_pool_bytes);
-    let new_cr3 = build_handoff_page_tables(
-        &mut pt_pool,
-        &plan,
-        stack_buf.phys_addr(),
-        max_phys,
-        has_1gib,
-    )
-    .map_err(|e| ("500 Internal Server Error", e))?;
+    let mut plan = WarmHandoffPlan::empty();
+    let mut updated_map = Vec::with_capacity(base_map.len().saturating_add(8));
+    let new_cr3 = prepare_live_plan_and_pt_sync(
+        &LivePlanInputs {
+            elf_bytes: &selection.elf_bytes,
+            expected_sha256: selection.expected_sha256,
+            base_map: &base_map,
+            fb_range,
+            acpi_rsdp_addr: bi_snap.acpi_rsdp_addr,
+            trampoline_phys,
+            boot_info_phys,
+            regions_phys,
+            regions_pages,
+            boot_entries_phys,
+            pt_pool_phys,
+            pt_pool_bytes,
+            dest_kernel_phys: dest_kernel_buf.phys_addr(),
+            stack_phys: stack_buf.phys_addr(),
+            stack_size: stack_buf.size(),
+            meta_pt_bytes,
+            max_phys,
+            has_1gib,
+        },
+        &mut plan,
+        &mut updated_map,
+    )?;
 
     // Commit durable Slot B trial debit ONLY after ELF, memory map, and page tables are ready.
     let final_update = match selection.pending_trial_debit {
@@ -876,17 +949,11 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         None => selection.update,
     };
 
-    let prev_trial_wdt =
-        cranos_boot_info::watchdog::decode_trial_watchdog_word(bi_snap.trial_watchdog_tagged);
-    let trial_watchdog_secs = if final_update.trial_boot != 0 {
-        if prev_trial_wdt > 0 {
-            prev_trial_wdt
-        } else {
-            cranos_boot_info::watchdog::DEFAULT_TRIAL_WATCHDOG_SECS
-        }
-    } else {
-        0
-    };
+    let trial_watchdog_secs = effective_trial_watchdog_secs(
+        bi_snap.trial_watchdog_tagged,
+        final_update.trial_boot,
+        cranos_boot_info::watchdog::DEFAULT_TRIAL_WATCHDOG_SECS,
+    );
     let effective_watchdog_secs = cranos_boot_info::watchdog::WatchdogPolicy::new(
         bi_snap.watchdog_secs,
         trial_watchdog_secs,
@@ -894,8 +961,12 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     )
     .effective_secs();
 
-    // Populate outgoing MemoryRegion and UefiBootEntry tables in `< 4 GiB` handoff memory.
-    unsafe {
+    let mut fresh_rng = [0u8; 64];
+    let rng_ok = pal::fill_random(&mut fresh_rng).is_ok();
+
+    // Populate outgoing MemoryRegion and UefiBootEntry tables in `< 4 GiB` handoff memory
+    // without cloning `boot_entries` onto the heap.
+    let (boot_entries_len, snap_random) = unsafe {
         let out_regions = core::slice::from_raw_parts_mut(
             regions_phys as *mut MemoryRegion,
             MAX_BOOT_REGIONS,
@@ -909,14 +980,15 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         for slot in out_entries.iter_mut() {
             *slot = UefiBootEntry::ZERO;
         }
-        out_entries[..boot_entries_vec.len()].copy_from_slice(&boot_entries_vec);
-    }
-
-    let mut fresh_rng = [0u8; 64];
-    let firmware_random = if pal::fill_random(&mut fresh_rng).is_ok() {
+        let snap = SNAPSHOT.lock();
+        let e_len = snap.boot_entries_len.min(MAX_BOOT_ENTRIES);
+        out_entries[..e_len].copy_from_slice(&snap.boot_entries[..e_len]);
+        (e_len as u32, snap.firmware_random)
+    };
+    let firmware_random = if rng_ok {
         FirmwareRandom::new(fresh_rng)
     } else {
-        SNAPSHOT.lock().firmware_random
+        snap_random
     };
 
     let mut next_bi = bi_snap;
@@ -930,9 +1002,9 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     next_bi.active_slot = selection.active_slot;
     next_bi.trial_watchdog_tagged =
         cranos_boot_info::watchdog::encode_trial_watchdog_word(trial_watchdog_secs);
-    if !boot_entries_vec.is_empty() {
+    if boot_entries_len > 0 {
         next_bi.boot_entries_ptr = boot_entries_phys;
-        next_bi.boot_entries_len = boot_entries_vec.len() as u32;
+        next_bi.boot_entries_len = boot_entries_len;
     }
 
     unsafe {

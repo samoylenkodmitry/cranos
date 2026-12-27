@@ -5,7 +5,6 @@
 //! yielding APs on demand when `gpu-service` or a Direct-GPU container requests dedicated physical
 //! cores. The guests are the non-IOMMU multi-vCPU Linux containers and each other [`PooledGuest`].
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -13,6 +12,9 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
+    InlineCopyBuf, VcpuPoolStatsJsonView, with_initial_vcpu_states, write_vcpu_pool_stats_json_into,
+};
 use cranos_runtime::vcpu_sched::{
     CoreWaits, DEFAULT_COMPUTE_POOL_FLOOR, DEFAULT_SLICE_US, InitialVcpuState, MAX_POOL_APS, MAX_POOL_SLOTS,
     PickDecision, PoolScheduler, YieldOutcome,
@@ -97,6 +99,8 @@ struct PoolInner {
     workers: [Option<ApHandle>; MAX_POOL_APS],
     worker_dma: [Option<(u64, u64)>; MAX_POOL_APS],
     vms: [Option<PooledVmEntry>; MAX_POOL_SLOTS],
+    apic_scratch: Vec<u32>,
+    drain_scratch: Vec<(usize, u32)>,
 }
 
 impl PoolInner {
@@ -107,6 +111,8 @@ impl PoolInner {
             workers: [None; MAX_POOL_APS],
             worker_dma: [None; MAX_POOL_APS],
             vms: [const { None }; MAX_POOL_SLOTS],
+            apic_scratch: Vec::with_capacity(MAX_POOL_APS),
+            drain_scratch: Vec::with_capacity(MAX_POOL_APS),
         }
     }
 
@@ -207,20 +213,22 @@ pub(crate) fn vcpu_pool_stats_json() -> String {
     };
     let mhz = (crate::cpu::tsc_hz() / 1_000_000).max(1);
     let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / mhz;
-    format!(
-        "{{\"active_workers\":{},\"busy_workers\":{},\"idle_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{},\"guest_us\":{},\"look_us\":{},\"empty_looks\":{}}}",
-        stats.active_workers,
-        stats.busy_workers,
-        stats.idle_workers,
-        stats.pooled_vms,
-        stats.runnable_vcpus,
-        stats.preemptions,
-        stats.wakeups,
-        stats.migrations,
-        us(&GUEST_TICKS),
-        us(&LOOK_TICKS),
-        stats.sleeps,
-    )
+    let view = VcpuPoolStatsJsonView {
+        active_workers: stats.active_workers,
+        busy_workers: stats.busy_workers,
+        idle_workers: stats.idle_workers,
+        pooled_vms: stats.pooled_vms,
+        runnable_vcpus: stats.runnable_vcpus,
+        preemptions: stats.preemptions,
+        wakeups: stats.wakeups,
+        migrations: stats.migrations,
+        guest_us: us(&GUEST_TICKS),
+        look_us: us(&LOOK_TICKS),
+        empty_looks: stats.sleeps,
+    };
+    let mut out = String::with_capacity(288);
+    write_vcpu_pool_stats_json_into(&mut out, &view);
+    out
 }
 
 /// RAII guard holding pending dedicated AP demand while a caller reclaims and allocates physical
@@ -437,22 +445,28 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     if add_count == 0 {
         return Ok(current_workers);
     }
-    let mut new_handles: Vec<ApHandle> = Vec::with_capacity(add_count);
-    for _ in 0..add_count {
+    let mut new_handles = [None::<ApHandle>; MAX_POOL_APS];
+    let mut new_count = 0usize;
+    let target = add_count.min(MAX_POOL_APS);
+    for _ in 0..target {
         if let Some(h) = crate::smp::alloc_dedicated_ap() {
-            new_handles.push(h);
+            new_handles[new_count] = Some(h);
+            new_count += 1;
         } else {
             break;
         }
     }
-    if new_handles.is_empty() {
+    let Some(seed_handle) = new_handles[0] else {
         return Ok(current_workers);
-    }
+    };
 
-    let mut dispatch: Vec<(ApHandle, extern "C" fn(*mut ()), *mut ())> =
-        Vec::with_capacity(new_handles.len());
+    let mut dispatch = InlineCopyBuf::<(ApHandle, extern "C" fn(*mut ()), *mut ()), MAX_POOL_APS>::new((
+        seed_handle,
+        pool_ap_entry as extern "C" fn(*mut ()),
+        core::ptr::null_mut(),
+    ));
     let res: Result<(), String> = with_pool(|inner| {
-        for handle in &new_handles {
+        for handle in new_handles[..new_count].iter().flatten() {
             let Some(ap_idx) = inner.sched.add_worker(handle.apic_id) else {
                 break;
             };
@@ -466,7 +480,7 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
             inner.workers[ap_idx] = Some(*handle);
             POOL_WORKER_DRAINING[ap_idx].store(false, Ordering::Release);
             POOL_WORKER_APICS[ap_idx].store(handle.apic_id, Ordering::Release);
-            dispatch.push((*handle, pool_ap_entry, ap_idx as *mut ()));
+            let _ = dispatch.try_push((*handle, pool_ap_entry, ap_idx as *mut ()));
         }
         inner.publish_workers();
         inner.publish_demand();
@@ -474,20 +488,20 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     });
 
     if let Err(err) = res {
-        for h in new_handles {
-            if !dispatch.iter().any(|(d, _, _)| d.slot == h.slot) {
+        for h in new_handles[..new_count].iter().flatten().copied() {
+            if !dispatch.as_slice().iter().any(|(d, _, _)| d.slot == h.slot) {
                 crate::smp::cancel_unstarted_ap(h);
             }
         }
         // Any handles already added to `dispatch` must be started or cancelled cleanly.
         if !dispatch.is_empty() {
             with_pool(|inner| {
-                for (h, _, idx_ptr) in &dispatch {
-                    let ap_idx = *idx_ptr as usize;
+                for &(h, _, idx_ptr) in dispatch.as_slice() {
+                    let ap_idx = idx_ptr as usize;
                     inner.sched.remove_worker(ap_idx);
                     inner.workers[ap_idx] = None;
                     POOL_WORKER_APICS[ap_idx].store(u32::MAX, Ordering::Release);
-                    crate::smp::cancel_unstarted_ap(*h);
+                    crate::smp::cancel_unstarted_ap(h);
                 }
                 inner.publish_workers();
                 inner.publish_demand();
@@ -496,13 +510,13 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
         return Err(err);
     }
 
-    for h in &new_handles {
-        if !dispatch.iter().any(|(d, _, _)| d.slot == h.slot) {
-            crate::smp::cancel_unstarted_ap(*h);
+    for h in new_handles[..new_count].iter().flatten().copied() {
+        if !dispatch.as_slice().iter().any(|(d, _, _)| d.slot == h.slot) {
+            crate::smp::cancel_unstarted_ap(h);
         }
     }
     if !dispatch.is_empty() {
-        unsafe { crate::smp::start_dedicated_aps(&dispatch) };
+        unsafe { crate::smp::start_dedicated_aps(dispatch.as_slice()) };
     }
     Ok(POOL_ACTIVE_WORKERS.load(Ordering::Acquire))
 }
@@ -527,27 +541,29 @@ fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
     if POOL_DRAINING_WORKERS.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    let finished: Vec<(usize, ApHandle)> = with_pool(|inner| {
-        let mut out = Vec::new();
+    let (finished, finished_len) = with_pool(|inner| {
+        let mut out = [None::<(usize, ApHandle)>; MAX_POOL_APS];
+        let mut len = 0usize;
         for ap_idx in 0..MAX_POOL_APS {
             if POOL_WORKER_DRAINING[ap_idx].load(Ordering::Acquire)
                 && let Some(handle) = inner.workers[ap_idx]
                 && crate::smp::is_ap_done(handle)
             {
-                out.push((ap_idx, handle));
+                out[len] = Some((ap_idx, handle));
+                len += 1;
             }
         }
-        out
+        (out, len)
     });
-    if finished.is_empty() {
+    if finished_len == 0 {
         return 0;
     }
-    for &(_, h) in &finished {
+    for &(_, h) in finished[..finished_len].iter().flatten() {
         crate::smp::release_dedicated_ap_handle(h);
     }
     let avail = crate::smp::available_dedicated_aps();
     let need_regrow = with_pool(|inner| {
-        for &(ap_idx, _) in &finished {
+        for &(ap_idx, _) in finished[..finished_len].iter().flatten() {
             POOL_WORKER_DRAINING[ap_idx].store(false, Ordering::Release);
             POOL_WORKER_APICS[ap_idx].store(u32::MAX, Ordering::Release);
             inner.workers[ap_idx] = None;
@@ -560,30 +576,32 @@ fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
     if need_regrow {
         let _ = ensure_pool_workers_for_demand();
     }
-    finished.len()
+    finished_len
 }
 
 fn request_drain_workers_inner(count: usize, idle_only: bool) {
-    let (wake_apics, alarm_wake): (Vec<u32>, Option<u32>) = with_pool(|inner| {
-        let reqs = if idle_only {
-            inner.sched.request_drain_idle_workers(count)
+    let (wake_apics, alarm_wake) = with_pool(|inner| {
+        let sched = &mut inner.sched;
+        let drain_scratch = &mut inner.drain_scratch;
+        if idle_only {
+            sched.request_drain_idle_workers_into(count, drain_scratch);
         } else {
-            inner.sched.request_drain_workers(count)
-        };
-        let mut apics = Vec::with_capacity(reqs.len());
-        for (ap_idx, apic_id) in reqs {
+            sched.request_drain_workers_into(count, drain_scratch);
+        }
+        let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        for &(ap_idx, apic_id) in drain_scratch.iter() {
             POOL_WORKER_DRAINING[ap_idx].store(true, Ordering::Release);
-            apics.push(apic_id);
+            let _ = apics.try_push(apic_id);
         }
         inner.publish_workers();
         inner.publish_demand();
         (apics, inner.sched.worker_to_wake())
     });
-    for &apic_id in &wake_apics {
+    for &apic_id in wake_apics.as_slice() {
         crate::smp::wake_ap(apic_id);
     }
     if let Some(apic_id) = alarm_wake
-        && !wake_apics.contains(&apic_id)
+        && !wake_apics.as_slice().contains(&apic_id)
     {
         crate::smp::wake_ap(apic_id);
     }
@@ -663,15 +681,9 @@ pub(super) fn attach_pooled_vm(
     shared: *const SmpShared<'static>,
     vcpus: *const [UnsafeCell<VcpuExecContext>],
 ) -> Result<(), String> {
-    let mut states = Vec::with_capacity(vcpu_count);
-    for i in 0..vcpu_count {
-        states.push(if i == 0 {
-            InitialVcpuState::Runnable
-        } else {
-            InitialVcpuState::WaitingSipi
-        });
-    }
-    attach_pooled_vm_with_states(slot_idx, &states, shared, vcpus)
+    with_initial_vcpu_states(vcpu_count, |states| {
+        attach_pooled_vm_with_states(slot_idx, states, shared, vcpus)
+    })
 }
 
 /// Attaches a pooled multi-vCPU VM with explicit per-vCPU initial scheduling states (used for
@@ -695,10 +707,14 @@ fn attach_guest(slot_idx: usize, vcpu_states: &[InitialVcpuState], guest: Pooled
             return Err(String::from("pooled SMP app slot already registered"));
         }
         inner.vms[slot_idx] = Some(PooledVmEntry { guest, vcpu_count });
-        let Some((_asid, wakes)) = inner.sched.register_vm_with_states(slot_idx, vcpu_states) else {
+        let sched = &mut inner.sched;
+        let scratch = &mut inner.apic_scratch;
+        let Some(_asid) = sched.register_vm_with_states_into(slot_idx, vcpu_states, scratch) else {
             inner.vms[slot_idx] = None;
             return Err(String::from("failed to register VM in vCPU pool scheduler"));
         };
+        let mut wakes = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        wakes.extend_from_slice_capped(scratch);
         inner.publish_workers();
         inner.publish_demand();
         Ok(wakes)
@@ -712,7 +728,7 @@ fn attach_guest(slot_idx: usize, vcpu_states: &[InitialVcpuState], guest: Pooled
         stop_and_detach_pooled_vm(slot_idx);
         return Err(String::from("no AP cores available for shared vCPU pool"));
     }
-    for apic_id in wake_apics {
+    for &apic_id in wake_apics.as_slice() {
         crate::smp::wake_ap(apic_id);
     }
     Ok(())
@@ -727,11 +743,15 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
         return;
     }
     let running_apics = with_pool(|inner| {
-        let apics = inner.sched.set_vm_frozen(slot_idx, true);
+        let sched = &mut inner.sched;
+        let scratch = &mut inner.apic_scratch;
+        sched.set_vm_frozen_into(slot_idx, true, scratch);
+        let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        apics.extend_from_slice_capped(scratch);
         inner.publish_demand();
         apics
     });
-    for apic_id in running_apics {
+    for &apic_id in running_apics.as_slice() {
         crate::smp::wake_ap(apic_id);
     }
     let mut spins = 0u32;
@@ -742,8 +762,13 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
         }
         spins = spins.wrapping_add(1);
         if (spins & 0x3FFF) == 0 {
-            let apics = with_pool(|inner| inner.sched.running_apics_for_vm(slot_idx, None));
-            for apic_id in apics {
+            let apics = with_pool(|inner| {
+                inner.sched.running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
+                let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+                apics.extend_from_slice_capped(&inner.apic_scratch);
+                apics
+            });
+            for &apic_id in apics.as_slice() {
                 crate::smp::wake_ap(apic_id);
             }
         }
@@ -754,11 +779,15 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
 /// Like [`freeze_pooled_vm`] without a wait, or the opposite.
 pub(super) fn set_still(slot_idx: usize, still: bool) {
     let apics = with_pool(|inner| {
-        let apics = inner.sched.set_vm_frozen(slot_idx, still);
+        let sched = &mut inner.sched;
+        let scratch = &mut inner.apic_scratch;
+        sched.set_vm_frozen_into(slot_idx, still, scratch);
+        let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        apics.extend_from_slice_capped(scratch);
         inner.publish_demand();
         apics
     });
-    for apic_id in apics {
+    for &apic_id in apics.as_slice() {
         crate::smp::wake_ap(apic_id);
     }
 }
@@ -777,11 +806,15 @@ pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
         return;
     }
     let wake_apics = with_pool(|inner| {
-        let wakes = inner.sched.set_vm_frozen(slot_idx, false);
+        let sched = &mut inner.sched;
+        let scratch = &mut inner.apic_scratch;
+        sched.set_vm_frozen_into(slot_idx, false, scratch);
+        let mut wakes = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        wakes.extend_from_slice_capped(scratch);
         inner.publish_demand();
         wakes
     });
-    for apic_id in wake_apics {
+    for &apic_id in wake_apics.as_slice() {
         crate::smp::wake_ap(apic_id);
     }
 }
@@ -798,12 +831,16 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
         unsafe { guest.stop() };
     }
     let running_apics = with_pool(|inner| {
-        let apics = inner.sched.stop_vm(slot_idx);
+        let sched = &mut inner.sched;
+        let scratch = &mut inner.apic_scratch;
+        sched.stop_vm_into(slot_idx, scratch);
+        let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        apics.extend_from_slice_capped(scratch);
         inner.publish_demand();
         apics
     });
-    for apic_id in &running_apics {
-        crate::smp::wake_ap(*apic_id);
+    for &apic_id in running_apics.as_slice() {
+        crate::smp::wake_ap(apic_id);
     }
     let mut spins = 0u32;
     loop {
@@ -817,8 +854,13 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
         }
         spins = spins.wrapping_add(1);
         if (spins & 0x3FFF) == 0 {
-            let apics = with_pool(|inner| inner.sched.running_apics_for_vm(slot_idx, None));
-            for apic_id in apics {
+            let apics = with_pool(|inner| {
+                inner.sched.running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
+                let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+                apics.extend_from_slice_capped(&inner.apic_scratch);
+                apics
+            });
+            for &apic_id in apics.as_slice() {
                 crate::smp::wake_ap(apic_id);
             }
         }
@@ -897,8 +939,15 @@ pub(crate) fn core_waits_json(slot_idx: usize) -> serde_json::Value {
 }
 
 pub(super) fn wake_running_vm_vcpus(slot_idx: usize, except_vcpu: Option<u8>) {
-    let apics = with_pool(|inner| inner.sched.running_apics_for_vm(slot_idx, except_vcpu));
-    for apic_id in apics {
+    let apics = with_pool(|inner| {
+        inner
+            .sched
+            .running_apics_for_vm_into(slot_idx, except_vcpu, &mut inner.apic_scratch);
+        let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
+        apics.extend_from_slice_capped(&inner.apic_scratch);
+        apics
+    });
+    for &apic_id in apics.as_slice() {
         crate::smp::wake_ap(apic_id);
     }
 }

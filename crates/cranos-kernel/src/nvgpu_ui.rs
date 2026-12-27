@@ -29,6 +29,10 @@ use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
     write_ui_frost_scratch_err_into, write_ui_glass_scratch_err_into,
     write_ui_gop_range_err_into, write_ui_readback_mismatch_err_into,
 };
+use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
+    GlassBlurPlanError, compute_ui_bench_cpu_rates, compute_ui_bench_gpu_rates,
+    plan_frost_scratch, plan_glass_blur_rect, plan_vram_rect_extent,
+};
 use cranos_runtime::nvgpu_host_hotpath::{
     UiBenchSnapshot, VsyncStatusSnapshot, write_ui_bench_json_into, write_vsync_status_json_into,
 };
@@ -82,6 +86,26 @@ pub struct RasterHeadPos {
     pub vblanke: u16,
     pub pixel_clock_hz: u32,
     pub in_vblank: bool,
+}
+
+fn read_head_vblank_raw(bar0: u64, head: u32) -> Option<(u16, u16, bool)> {
+    let rg_off = head.checked_mul(0x800)?;
+    let arm_off = 0x8000u32.checked_add(head.checked_mul(0x400)?)?;
+    // Reading vline latches hline atomically on GV100+/TU10x.
+    let vreg = nvgpu::rd32_pub(bar0, 0x0061_6330 + rg_off);
+    let _hreg = nvgpu::rd32_pub(bar0, 0x0061_6334 + rg_off);
+    if vreg == u32::MAX {
+        return None;
+    }
+    let total = nvgpu::rd32_pub(bar0, 0x0068_2064 + arm_off);
+    let blanke = nvgpu::rd32_pub(bar0, 0x0068_206C + arm_off);
+    let blanks = nvgpu::rd32_pub(bar0, 0x0068_2070 + arm_off);
+    let vline = (vreg & 0xFFFF) as u16;
+    let vtotal = (total >> 16) as u16;
+    let vblanke = (blanke >> 16) as u16;
+    let vblanks = (blanks >> 16) as u16;
+    let in_vblank = vtotal > 0 && vblanks > vblanke && (vline >= vblanks || vline < vblanke);
+    Some((vline, vtotal, in_vblank))
 }
 
 fn read_head_pos(bar0: u64, head: u32) -> Option<RasterHeadPos> {
@@ -166,19 +190,27 @@ pub fn raster_head_pos() -> Option<RasterHeadPos> {
 /// Returns `true` when UEFI GOP scanout is in vblank, has wrapped to a new frame since the
 /// previous flip, or has no hardware raster head attached (never blocks or sleeps).
 pub fn is_safe_to_flip_now() -> bool {
-    let Some(pos) = raster_head_pos() else {
-        return true;
-    };
-    if pos.vtotal == 0 {
+    if !UI_GPU_READY.load(Ordering::Acquire) {
         return true;
     }
-    if pos.in_vblank {
+    let Some(head) = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }.and_then(|u| u.active_head)
+    else {
+        return true;
+    };
+    let Some((vline, vtotal, in_vblank)) =
+        nvgpu_exec::with_compute(|st| Ok(read_head_vblank_raw(st.bar0(), head)))
+            .ok()
+            .flatten()
+    else {
+        return true;
+    };
+    if vtotal == 0 || in_vblank {
         return true;
     }
     let prev_line = LAST_PRESENT_VLINE.load(Ordering::Acquire);
     let prev_ns = LAST_PRESENT_NS.load(Ordering::Acquire);
     let now = cpu::now_nanos();
-    prev_line == u64::MAX || (pos.vline as u64) < prev_line || now.saturating_sub(prev_ns) >= 16_666_667
+    prev_line == u64::MAX || (vline as u64) < prev_line || now.saturating_sub(prev_ns) >= 16_666_667
 }
 
 /// Reports active display head raster geometry and a one-shot 2 ms scanline progression check.
@@ -430,25 +462,23 @@ pub fn try_present_rect(x: u32, y: u32, w: u32, h: u32) -> bool {
     matches!(ok, Ok(true))
 }
 
-/// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
-/// (`0xC5B5`) without rendering directly into visible VRAM. Yields immediately (`skipped_busy`)
-/// while the copy engine serves LLM DMA instead of blocking the frame loop.
-/// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
-/// (`0xC5B5`). When `pace_vsync` is `true`, skips without blocking while mid-scanout in the same
-/// display refresh frame (`skipped_busy = true`).
-#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
-pub fn present_vram_to_gop_paced(
+struct VramPresentBlit {
     src_va: u64,
     src_stride_bytes: u32,
+    dst_x: u32,
+    dst_y: u32,
     width: u32,
     height: u32,
     block_linear: bool,
     pace_vsync: bool,
-) -> Result<PresentStats, String> {
+    empty_err: &'static str,
+}
+
+fn present_vram_common(req: VramPresentBlit) -> Result<PresentStats, String> {
     if !UI_GPU_READY.load(Ordering::Acquire) {
         return Err(String::from("nvgpu_ui not attached"));
     }
-    if pace_vsync && !is_safe_to_flip_now() {
+    if req.pace_vsync && !is_safe_to_flip_now() {
         VSYNC_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
         return Ok(PresentStats {
             elapsed_us: 0,
@@ -458,22 +488,50 @@ pub fn present_vram_to_gop_paced(
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
         .ok_or_else(|| String::from("nvgpu_ui state missing"))?;
-    let cw = width.min(ui.width);
-    let ch = height.min(ui.height);
-    if cw == 0 || ch == 0 {
-        return Err(String::from("empty present extent"));
-    }
+    let plan = plan_vram_rect_extent(
+        req.dst_x,
+        req.dst_y,
+        req.width,
+        req.height,
+        ui.width,
+        ui.height,
+    )
+    .map_err(|msg| {
+        String::from(if msg == "empty present rectangle" {
+            req.empty_err
+        } else {
+            msg
+        })
+    })?;
     let dst_pitch = ui.stride_px * 4;
-    let line_bytes = cw * 4;
+    let dst_va = ui
+        .gop_va
+        .saturating_add((plan.dst_y as u64).saturating_mul(dst_pitch as u64))
+        .saturating_add((plan.dst_x as u64).saturating_mul(4));
+    let line_bytes = plan.cw * 4;
     let t0 = cpu::now_nanos();
     let presented = nvgpu_exec::with_compute(|st| {
         if !st.is_copy_idle() {
             return Ok(false);
         }
-        if block_linear {
-            st.dma_copy_bl_to_pitch_sync(ui.gop_va, src_va, src_stride_bytes, dst_pitch, line_bytes, ch)?;
+        if req.block_linear {
+            st.dma_copy_bl_to_pitch_sync(
+                dst_va,
+                req.src_va,
+                req.src_stride_bytes,
+                dst_pitch,
+                line_bytes,
+                plan.ch,
+            )?;
         } else {
-            st.dma_copy_2d_sync(ui.gop_va, dst_pitch, src_va, src_stride_bytes, line_bytes, ch)?;
+            st.dma_copy_2d_sync(
+                dst_va,
+                dst_pitch,
+                req.src_va,
+                req.src_stride_bytes,
+                line_bytes,
+                plan.ch,
+            )?;
         }
         st.fb_flush();
         if let Some(head) = ui.active_head
@@ -494,6 +552,31 @@ pub fn present_vram_to_gop_paced(
         elapsed_us: now.saturating_sub(t0) / 1000,
         skipped_busy: !presented,
         present_seq: seq,
+    })
+}
+
+/// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
+/// (`0xC5B5`). When `pace_vsync` is `true`, skips without blocking while mid-scanout in the same
+/// display refresh frame (`skipped_busy = true`).
+#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+pub fn present_vram_to_gop_paced(
+    src_va: u64,
+    src_stride_bytes: u32,
+    width: u32,
+    height: u32,
+    block_linear: bool,
+    pace_vsync: bool,
+) -> Result<PresentStats, String> {
+    present_vram_common(VramPresentBlit {
+        src_va,
+        src_stride_bytes,
+        dst_x: 0,
+        dst_y: 0,
+        width,
+        height,
+        block_linear,
+        pace_vsync,
+        empty_err: "empty present extent",
     })
 }
 
@@ -518,58 +601,16 @@ pub fn present_vram_rect(
     height: u32,
     pace_vsync: bool,
 ) -> Result<PresentStats, String> {
-    if !UI_GPU_READY.load(Ordering::Acquire) {
-        return Err(String::from("nvgpu_ui not attached"));
-    }
-    if pace_vsync && !is_safe_to_flip_now() {
-        VSYNC_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
-        return Ok(PresentStats {
-            elapsed_us: 0,
-            skipped_busy: true,
-            present_seq: PRESENT_COUNT.load(Ordering::Acquire),
-        });
-    }
-    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
-        .ok_or_else(|| String::from("nvgpu_ui state missing"))?;
-    if dst_x >= ui.width || dst_y >= ui.height {
-        return Err(String::from("present rectangle outside GOP display bounds"));
-    }
-    let cw = width.min(ui.width - dst_x);
-    let ch = height.min(ui.height - dst_y);
-    if cw == 0 || ch == 0 {
-        return Err(String::from("empty present rectangle"));
-    }
-    let dst_pitch = ui.stride_px * 4;
-    let dst_va = ui
-        .gop_va
-        .saturating_add((dst_y as u64).saturating_mul(dst_pitch as u64))
-        .saturating_add((dst_x as u64).saturating_mul(4));
-    let line_bytes = cw * 4;
-    let t0 = cpu::now_nanos();
-    let presented = nvgpu_exec::with_compute(|st| {
-        if !st.is_copy_idle() {
-            return Ok(false);
-        }
-        st.dma_copy_2d_sync(dst_va, dst_pitch, src_va, src_stride_bytes, line_bytes, ch)?;
-        st.fb_flush();
-        if let Some(head) = ui.active_head
-            && let Some(pos) = read_head_pos(st.bar0(), head)
-        {
-            LAST_PRESENT_VLINE.store(pos.vline as u64, Ordering::Release);
-        }
-        Ok(true)
-    })?;
-    let now = cpu::now_nanos();
-    let seq = if presented {
-        LAST_PRESENT_NS.store(now, Ordering::Release);
-        PRESENT_COUNT.fetch_add(1, Ordering::AcqRel) + 1
-    } else {
-        PRESENT_COUNT.load(Ordering::Acquire)
-    };
-    Ok(PresentStats {
-        elapsed_us: now.saturating_sub(t0) / 1000,
-        skipped_busy: !presented,
-        present_seq: seq,
+    present_vram_common(VramPresentBlit {
+        src_va,
+        src_stride_bytes,
+        dst_x,
+        dst_y,
+        width,
+        height,
+        block_linear: false,
+        pace_vsync,
+        empty_err: "empty present rectangle",
     })
 }
 
@@ -686,18 +727,17 @@ pub fn frost_vram_rect(
         return Err(String::from("GOP scratch unavailable for frost pass"));
     }
     let r = u32::from(radius);
-    let hy0 = dst_y.saturating_sub(r).max(bound_y0);
-    let hy1 = dst_y.saturating_add(vh).saturating_add(r).min(bound_y1);
-    let hh = hy1.saturating_sub(hy0);
-    if hh == 0 {
-        return Ok(());
-    }
-    let scratch_need = (vw as u64).saturating_mul(hh as u64).saturating_mul(4);
-    if scratch_need > ui.scratch_bytes {
-        let mut err = String::with_capacity(64);
-        write_ui_frost_scratch_err_into(&mut err, scratch_need, ui.scratch_bytes);
-        return Err(err);
-    }
+    let scratch_plan = match plan_frost_scratch(dst_y, vh, bound_y0, bound_y1, vw, radius, ui.scratch_bytes) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return Ok(()),
+        Err((scratch_need, cap)) => {
+            let mut err = String::with_capacity(64);
+            write_ui_frost_scratch_err_into(&mut err, scratch_need, cap);
+            return Err(err);
+        }
+    };
+    let hy0 = scratch_plan.hy0;
+    let hh = scratch_plan.hh;
 
     // Horizontal pass (56 bytes, p_dst at offset 16).
     let ph = encode_ui_frost_h_params(
@@ -863,17 +903,19 @@ pub fn apply_glass_blur_rect(
     if ui.scratch_va == 0 || ui.scratch_bytes == 0 {
         return Err(String::from("GOP reserve scratch unavailable"));
     }
-    if x >= ui.width || y >= ui.height || w == 0 || h == 0 {
-        return Err(String::from("glass blur rectangle out of bounds"));
-    }
-    let rw = w.min(ui.width - x);
-    let rh = h.min(ui.height - y);
-    let need = (rw as u64).saturating_mul(rh as u64).saturating_mul(4);
-    if need > ui.scratch_bytes {
-        let mut err = String::with_capacity(80);
-        write_ui_glass_scratch_err_into(&mut err, rw, rh, need, ui.scratch_bytes);
-        return Err(err);
-    }
+    let plan = match plan_glass_blur_rect(x, y, w, h, ui.width, ui.height, ui.scratch_bytes) {
+        Ok(p) => p,
+        Err(GlassBlurPlanError::OutOfBounds) => {
+            return Err(String::from("glass blur rectangle out of bounds"));
+        }
+        Err(GlassBlurPlanError::ScratchTooSmall { rw, rh, need, cap }) => {
+            let mut err = String::with_capacity(80);
+            write_ui_glass_scratch_err_into(&mut err, rw, rh, need, cap);
+            return Err(err);
+        }
+    };
+    let rw = plan.rw;
+    let rh = plan.rh;
     let rad = radius.clamp(1, 12);
     let tint_packed = pack_rgb_tint(tint_rgb, ui.is_bgrx);
     let grid_x = rw.saturating_mul(rh).div_ceil(256);
@@ -958,10 +1000,10 @@ pub fn run_ui_bench() -> Result<String, String> {
     let bytes = (info.width as u64) * (info.height as u64) * 4;
     let (scalar_us, avx2_us) = fb::bench_cpu_present_bar1(4)
         .ok_or_else(|| String::from("CPU framebuffer bench failed"))?;
-    let to_mbs = |us: u64| -> u64 { ((bytes as u128) / (us.max(1) as u128)) as u64 };
-    let sc_mbs = to_mbs(scalar_us);
-    let av_mbs = to_mbs(avx2_us);
-    let sp_avx2_x10 = (scalar_us.saturating_mul(10)) / avx2_us.max(1);
+    let cpu_rates = compute_ui_bench_cpu_rates(bytes, scalar_us, avx2_us);
+    let sc_mbs = cpu_rates.scalar_mbs;
+    let av_mbs = cpu_rates.avx2_mbs;
+    let sp_avx2_x10 = cpu_rates.speedup_avx2_x10;
 
     let (mut gpu_dma_us, mut gpu_dma_mbs, mut sp_dma_x10) = (0u64, 0u64, 0u64);
     let (mut aurora_us, mut aurora_fps, mut aurora_gbs_x10) = (0u64, 0u64, 0u64);
@@ -993,9 +1035,6 @@ pub fn run_ui_bench() -> Result<String, String> {
             }
             st.fb_flush();
             let dt_d_ns = cpu::now_nanos().saturating_sub(td).max(1);
-            gpu_dma_us = (dt_d_ns / (iters_d * 1000)).max(1);
-            gpu_dma_mbs = ((bytes as u128) * (iters_d as u128) * 1000 / (dt_d_ns as u128)) as u64;
-            sp_dma_x10 = (scalar_us.saturating_mul(10)) / gpu_dma_us.max(1);
 
             // Warmup + 20 iterations of live sm_75 ui_aurora_1080p directly in GOP GDDR6.
             launch_aurora(st, ui, 0)?;
@@ -1005,9 +1044,14 @@ pub fn run_ui_bench() -> Result<String, String> {
                 launch_aurora(st, ui, i as u32)?;
             }
             let dt_a_ns = cpu::now_nanos().saturating_sub(ta).max(1);
-            aurora_us = (dt_a_ns / (iters_a * 1000)).max(1);
-            aurora_fps = ((iters_a as u128) * 1_000_000_000 / (dt_a_ns as u128)) as u64;
-            aurora_gbs_x10 = ((bytes as u128) * (iters_a as u128) * 10 / (dt_a_ns as u128)) as u64;
+            let gpu_rates =
+                compute_ui_bench_gpu_rates(bytes, scalar_us, iters_d, dt_d_ns, iters_a, dt_a_ns);
+            gpu_dma_us = gpu_rates.dma_us;
+            gpu_dma_mbs = gpu_rates.dma_mbs;
+            sp_dma_x10 = gpu_rates.speedup_dma_x10;
+            aurora_us = gpu_rates.aurora_us;
+            aurora_fps = gpu_rates.aurora_fps;
+            aurora_gbs_x10 = gpu_rates.aurora_gbs_x10;
 
             // Restore exact original desktop frame from shadow to GOP VRAM!
             st.dma_copy_2d_sync(ui.gop_va, dst_pitch, ui.shadow_va, src_pitch, line_bytes, line_count)?;

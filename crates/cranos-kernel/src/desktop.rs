@@ -16,12 +16,16 @@ use cranos_runtime::desktop_host_openai_hotpath::{
     write_ring3_ok_into, write_terminal_ls_entry_into,
 };
 use cranos_runtime::kernel_aux_hotpath::contains_ascii_ignore_case;
+use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
+    append_cranscript_result_into, cmp_dir_entry_meta, prepend_str_in_place, push_bounded_lines,
+    strip_prefix_repeated_in_place, trim_string_in_place,
+};
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     DesktopGpuLabel, DesktopStatePrefixView, TerminalSysInfoView,
     write_desktop_state_prefix_json_into, write_desktop_state_suffix_json_into,
     write_terminal_sys_info_into,
 };
-use cranos_runtime::openai_sse::{push_u64_dec, write_desktop_window_json_into};
+use cranos_runtime::openai_sse::write_desktop_window_json_into;
 use cranos_runtime::session_end::Goal;
 use cranos_runtime::system_config::BootApp;
 use cranos_runtime::user_message::NetFailure;
@@ -1173,8 +1177,13 @@ impl EditorUiState {
 
     /// Names of the files that a restart deletes: the ones in memory and the changed text in the window.
     pub fn files_in_memory(&self) -> Vec<String> {
-        let mut names: Vec<_> =
-            crate::cranscript::ram_list().iter().map(|(path, _)| String::from(path.trim_start_matches("/ram/"))).collect();
+        let mut names: Vec<_> = crate::cranscript::ram_list()
+            .into_iter()
+            .map(|(mut path, _)| {
+                strip_prefix_repeated_in_place(&mut path, "/ram/");
+                path
+            })
+            .collect();
         let template = EDITOR_TEMPLATES.iter().any(|(.., source)| *source == self.source);
         let name = self.filename.trim_start_matches("/ram/");
         if self.dirty && !template && !names.iter().any(|known| known == name) {
@@ -1263,37 +1272,20 @@ impl TerminalUiState {
     }
 
     pub fn push(&mut self, kind: u8, text: String) {
-        if !text.is_empty() && !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
-            self.lines.push(TermLine { text, kind });
-        } else {
-            for ln in text.lines() {
-                self.lines.push(TermLine {
-                    text: String::from(ln),
-                    kind,
-                });
-            }
-        }
-        if self.lines.len() > 240 {
-            let drop_n = self.lines.len() - 240;
-            self.lines.drain(..drop_n);
-        }
+        push_bounded_lines(
+            &mut self.lines,
+            240,
+            kind,
+            text,
+            |line| &mut line.text,
+            |line| &mut line.kind,
+            |text, kind| TermLine { text, kind },
+        );
     }
 }
 
 pub fn sort_dir_entries(entries: &mut [FsDirEntry]) {
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.starts_with('.').cmp(&b.name.starts_with('.')))
-            .then_with(|| {
-                a.name
-                    .as_bytes()
-                    .iter()
-                    .map(u8::to_ascii_lowercase)
-                    .cmp(b.name.as_bytes().iter().map(u8::to_ascii_lowercase))
-            })
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by(|a, b| cmp_dir_entry_meta(a.is_dir, &a.name, b.is_dir, &b.name));
 }
 
 pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
@@ -1303,11 +1295,14 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
     } else if p == "/ram" || p.starts_with("/ram/") {
         crate::cranscript::ram_list()
             .into_iter()
-            .map(|(name, sz)| FsDirEntry {
-                name: String::from(name.trim_start_matches("/ram/")),
-                inode: 0,
-                is_dir: false,
-                size: sz as u64,
+            .map(|(mut name, sz)| {
+                strip_prefix_repeated_in_place(&mut name, "/ram/");
+                FsDirEntry {
+                    name,
+                    inode: 0,
+                    is_dir: false,
+                    size: sz as u64,
+                }
             })
             .collect()
     } else if volume_kind(p) == Some("ntfs") {
@@ -1479,6 +1474,9 @@ pub fn is_any_dir(path: &str) -> bool {
     if crate::wifi::is_restricted_secret_path(p) {
         return false;
     }
+    if p == "/ram" || p.starts_with("/ram/") {
+        return true;
+    }
     list_any_dir(p).is_ok()
 }
 
@@ -1613,11 +1611,9 @@ fn format_terminal_ls(target: &str) -> (u8, String) {
             }
             (0, out)
         }
-        Err(e) => {
-            let mut out = String::with_capacity(10 + e.len());
-            out.push_str("ls error: ");
-            out.push_str(&e);
-            (3, out)
+        Err(mut e) => {
+            prepend_str_in_place(&mut e, "ls error: ");
+            (3, e)
         }
     }
 }
@@ -1628,11 +1624,9 @@ fn format_terminal_cat(path: &str) -> (u8, String) {
             truncate_utf8_chars_in_place(&mut txt, 2400);
             (0, txt)
         }
-        Err(e) => {
-            let mut out = String::with_capacity(11 + e.len());
-            out.push_str("cat error: ");
-            out.push_str(&e);
-            (3, out)
+        Err(mut e) => {
+            prepend_str_in_place(&mut e, "cat error: ");
+            (3, e)
         }
     }
 }
@@ -1703,11 +1697,9 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         let args = trimmed.get(3..).unwrap_or("").trim();
         return match crate::adb::exec_cli(args) {
             Ok(out) => (2, out, false, false),
-            Err(err) => {
-                let mut out = String::with_capacity(11 + err.len());
-                out.push_str("adb error: ");
-                out.push_str(&err);
-                (3, out, false, false)
+            Err(mut err) => {
+                prepend_str_in_place(&mut err, "adb error: ");
+                (3, err, false, false)
             }
         };
     }
@@ -1744,12 +1736,13 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
     }
     if trimmed.eq_ignore_ascii_case("uibench") {
         return match crate::nvgpu_ui::run_ui_bench() {
-            Ok(j) => (2, j.trim().into(), false, false),
-            Err(e) => {
-                let mut out = String::with_capacity(15 + e.len());
-                out.push_str("uibench error: ");
-                out.push_str(&e);
-                (3, out, false, false)
+            Ok(mut j) => {
+                trim_string_in_place(&mut j);
+                (2, j, false, false)
+            }
+            Err(mut e) => {
+                prepend_str_in_place(&mut e, "uibench error: ");
+                (3, e, false, false)
             }
         };
     }
@@ -1769,10 +1762,10 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return match crate::net::ping(rest.trim(), 2) {
             Ok(r) => (2, r, false, false),
             Err(e) => {
-                let mut out = String::with_capacity(12 + e.len());
-                out.push_str("ping error: ");
-                out.push_str(&e);
-                (3, out, false, false)
+                let mut msg = String::with_capacity("ping error: ".len() + e.len());
+                msg.push_str("ping error: ");
+                msg.push_str(e);
+                (3, msg, false, false)
             }
         };
     }
@@ -1792,26 +1785,13 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         };
     }
     match crate::cranscript::run_script(trimmed, None) {
-        Ok(r) => {
-            let mut msg = String::with_capacity(r.output.len() + r.return_val.len() + 32);
-            if !r.output.is_empty() {
-                msg.push_str(&r.output);
-                if !msg.ends_with('\n') {
-                    msg.push('\n');
-                }
-            }
-            msg.push_str("=> ");
-            msg.push_str(&r.return_val);
-            msg.push_str(" (");
-            push_u64_dec(&mut msg, r.elapsed_us);
-            msg.push_str(" us)");
-            (2, msg, r.drew_canvas, r.interactive_canvas)
+        Ok(mut r) => {
+            append_cranscript_result_into(&mut r.output, &r.return_val, r.elapsed_us);
+            (2, r.output, r.drew_canvas, r.interactive_canvas)
         }
-        Err(e) => {
-            let mut msg = String::with_capacity(7 + e.message.len());
-            msg.push_str("error: ");
-            msg.push_str(&e.message);
-            (3, msg, e.drew_canvas, false)
+        Err(mut e) => {
+            prepend_str_in_place(&mut e.message, "error: ");
+            (3, e.message, e.drew_canvas, false)
         }
     }
 }

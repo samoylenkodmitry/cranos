@@ -167,6 +167,7 @@ pub mod vtx_idle_power_warm_display_gate;
 pub mod vtx_input;
 pub mod vtx_ipc_build_budget;
 pub mod vtx_linux_zygote;
+pub mod vtx_live_sleep_zerocopy_autoprep_gate;
 pub mod vtx_media_balloon;
 pub mod vtx_mmio;
 pub mod vtx_multidisplay_vfs_bootgate;

@@ -531,6 +531,17 @@ pub(crate) fn reap_drained_workers() -> usize {
     reaped
 }
 
+/// Non-blockingly reaps any draining pool AP workers that have finished exiting without regrowing
+/// the pool. Fast-paths to a single atomic load when no workers are draining, so Core 0 can call
+/// it from the desktop idle loop and power reconciliation path at near-zero cost.
+#[inline]
+pub(crate) fn reap_drained_workers_if_any() -> usize {
+    if POOL_DRAINING_WORKERS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    reap_drained_workers_inner(false)
+}
+
 /// A vCPU waits, and the pool has fewer workers than vCPUs.
 fn needs_more_workers() -> bool {
     POOL_RUNNABLE.load(Ordering::Relaxed) > 0

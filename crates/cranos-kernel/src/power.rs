@@ -452,6 +452,7 @@ fn apply_policy_all_cores(pstate: u8, boost: bool, force: bool) {
     if !HAS_AMD_PSTATES.load(Ordering::Acquire) {
         return;
     }
+    let _ = crate::svm_smp::reap_drained_workers_if_any();
     let max_p = MAX_PSTATE.load(Ordering::Relaxed);
     let clamped = pstate.min(max_p);
     let prev_p = TARGET_PSTATE.swap(clamped, Ordering::AcqRel);

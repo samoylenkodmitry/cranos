@@ -4,7 +4,8 @@
 //! picture alone does not tell these cases apart.
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 /// Each step counts once, at its first time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +105,8 @@ impl Stop {
 const WAITS: usize = 8;
 /// A shorter wait counts for the sum alone.
 const LONG_WAIT_US: u64 = 2_000;
+/// A program that looks every few milliseconds for a file still waits. A shorter work between two waits joins them.
+const SHORT_WORK_US: u64 = 500;
 /// What ended a wait when it was no interrupt.
 const NO_VECTOR: u8 = 0;
 const PICTURE: u8 = 1;
@@ -113,12 +116,17 @@ const PICTURE: u8 = 1;
 struct Wait(u64);
 
 impl Wait {
-    fn new(from_us: u64, us: u64, end: u8) -> Self {
-        Self(us.min(0xFFF_FFFF) << 36 | from_us.min(0xFFF_FFFF) << 8 | u64::from(end))
+    fn new(from_us: u64, us: u64, pieces: u64, end: u8) -> Self {
+        Self(us.min(0xFF_FFFF) << 40 | from_us.min(0x3FF_FFFF) << 14 | pieces.min(0x3F) << 8 | u64::from(end))
     }
 
     fn describe(self) -> String {
-        let (ms, from) = ((self.0 >> 36) / 1000, (self.0 >> 8 & 0xFFF_FFFF) / 1000);
+        let (ms, from) = ((self.0 >> 40) / 1000, (self.0 >> 14 & 0x3FF_FFFF) / 1000);
+        let pieces = match self.0 >> 8 & 0x3F {
+            1 => String::new(),
+            0x3F => String::from(" in 63 or more pieces"),
+            pieces => format!(" in {pieces} pieces"),
+        };
         let end = match self.0 as u8 {
             NO_VECTOR => String::from("a step without an interrupt"),
             PICTURE => String::from("the picture"),
@@ -127,7 +135,7 @@ impl Wait {
             line @ 0x30..=0x3F => format!("device {}", line - 0x30),
             other => format!("interrupt {other:#x}"),
         };
-        format!("{ms} ms from {from} until {end}")
+        format!("{ms} ms{pieces} from {from} until {end}")
     }
 }
 
@@ -150,6 +158,18 @@ pub struct StartRecord {
     asleep_since: AtomicU64,
     waited_ns: AtomicU64,
     waits: [AtomicU64; WAITS],
+    /// The wait that can still go on after a short work.
+    last: LastWait,
+}
+
+/// Only the processor that ends a wait writes here.
+#[derive(Default)]
+struct LastWait {
+    from: AtomicU64,
+    until: AtomicU64,
+    ns: AtomicU64,
+    pieces: AtomicU64,
+    end: AtomicU8,
 }
 
 impl StartRecord {
@@ -194,22 +214,36 @@ impl StartRecord {
         if since == 0 {
             return;
         }
-        let ns = now.saturating_sub(since);
+        let (ns, last) = (now.saturating_sub(since), &self.last);
         self.waited_ns.fetch_add(ns, Relaxed);
-        if ns / 1000 < LONG_WAIT_US {
-            return;
+        if since.saturating_sub(last.until.load(Relaxed)) / 1000 >= SHORT_WORK_US {
+            if let (Some(wait), Some(least)) =
+                (self.last_wait(), self.waits.iter().min_by_key(|wait| wait.load(Relaxed)))
+            {
+                least.fetch_max(wait, Relaxed);
+            }
+            last.from.store(since, Relaxed);
+            last.ns.store(0, Relaxed);
+            last.pieces.store(0, Relaxed);
         }
-        let wait = Wait::new(since.saturating_sub(self.asked) / 1000, ns / 1000, end).0;
-        if let Some(least) = self.waits.iter().min_by_key(|wait| wait.load(Relaxed)) {
-            least.fetch_max(wait, Relaxed);
-        }
+        last.until.store(now, Relaxed);
+        last.ns.fetch_add(ns, Relaxed);
+        last.pieces.fetch_add(1, Relaxed);
+        last.end.store(end, Relaxed);
+    }
+
+    fn last_wait(&self) -> Option<u64> {
+        let (last, us) = (&self.last, self.last.ns.load(Relaxed) / 1000);
+        let from = last.from.load(Relaxed).saturating_sub(self.asked) / 1000;
+        (us >= LONG_WAIT_US).then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.end.load(Relaxed)).0)
     }
 
     /// Describes the times in which no processor of the guest worked. The longest one comes first.
     pub fn waits(&self) -> Option<String> {
         self.at(Step::Picture).filter(|_| self.asked != 0)?;
-        let mut waits = self.waits.each_ref().map(|wait| wait.load(Relaxed));
+        let mut waits: Vec<u64> = self.waits.iter().map(|wait| wait.load(Relaxed)).chain(self.last_wait()).collect();
         waits.sort_unstable_by(|a, b| b.cmp(a));
+        waits.truncate(WAITS);
         let mut line = format!("no processor worked for {} ms", self.waited_ns.load(Relaxed) / 1_000_000);
         for (nr, wait) in waits.into_iter().filter(|wait| *wait != 0).enumerate() {
             line += if nr == 0 { ": " } else { ", " };

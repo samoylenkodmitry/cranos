@@ -85,6 +85,22 @@ fn a_record_keeps_the_longest_waits() {
 }
 
 #[test]
+fn a_wait_goes_on_after_a_short_work() {
+    let start = StartRecord::new(500 * MS);
+    // The program looks for its display every 4 ms, and each look takes 0.2 ms.
+    start.works(0, || None, || 550 * MS);
+    start.sleeps(0, || 550 * MS);
+    for look in 1..=50 {
+        start.works(0, || Some(if look == 50 { 0x32 } else { 0xEC }), || (550 + look * 4) * MS);
+        start.sleeps(0, || (550 + look * 4) * MS + if look == 50 { 10 * MS } else { MS / 5 });
+    }
+    start.works(0, || Some(0xEC), || 763 * MS);
+    assert!(start.mark(Step::Picture, || 800 * MS));
+    let line = "no processor worked for 193 ms: 190 ms in 50 pieces from 50 until device 2, 3 ms from 260 until the timer";
+    assert_eq!(start.waits().as_deref(), Some(line));
+}
+
+#[test]
 fn a_stop_has_the_name_of_its_work() {
     for (code, address, msr, stop) in [
         (0x60, 0, 0, Stop::Intr),

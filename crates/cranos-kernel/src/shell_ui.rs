@@ -28,11 +28,15 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_numbered_program_name_into, write_shell_ram_programs_warning_into,
     write_shell_unsaved_files_warning_into, write_shortcut_modifiers_into,
 };
+use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
+    ShellBarSlotBuf, ShellBarSlotEntry, ShellBarSlotKind, shell_bar_slot_static_tag,
+    shell_bar_title_cow, shell_calendar_x, shell_menu_popover_top, write_shell_bar_slot_tag_into,
+};
 use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
 use cranos_runtime::ui_frame_hotpath::{
     ModelActivityKind, workspace_number_str, write_guest_name_into, write_keyboard_pill_into,
     write_model_activity_into, write_percent_into, write_prefixed_u64_into,
-    write_truncated_bar_title_into, write_workspace_label_into,
+    write_workspace_label_into,
 };
 use cranos_shell::calendar;
 use cranos_shell::controls::{
@@ -188,38 +192,24 @@ impl Front {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Slot {
-    Own(BarMenu),
-    /// Menu that an application registered with Cranpose.
-    Host { owner: u64, index: usize },
-}
-
-/// One title at the left of the menu bar and its position.
-struct BarSlot {
-    slot: Slot,
-    label: String,
-    x: f32,
-}
-
 const BAR_PAD: f32 = 6.0;
 
-fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
-    let mut slots = Vec::with_capacity(4);
+fn bar_slots(s: &UiShared, front: &Front) -> ShellBarSlotBuf {
+    let mut slots = ShellBarSlotBuf::new();
     let mut x = BAR_PAD;
-    let mut add = |slot, label: String| {
-        let width = match slot {
-            Slot::Own(BarMenu::System) => parts::BAR_SYMBOL_W,
-            slot => parts::bar_text_width(&label, slot == Slot::Own(BarMenu::App)),
-        };
-        slots.push(BarSlot { slot, label, x });
-        x += width;
+    slots.push_static(ShellBarSlotKind::System, "", x);
+    x += parts::BAR_SYMBOL_W;
+    let app_label = match front {
+        Front::Desktop => Cow::Borrowed("Desktop"),
+        _ => Cow::Owned(shell_bar_title_cow(front.name_cow(), 32).into_owned()),
     };
-    add(Slot::Own(BarMenu::System), String::new());
-    let front_name = front.name_cow();
-    let mut name = String::with_capacity(front_name.len().min(36) + 3);
-    write_truncated_bar_title_into(&mut name, &front_name, 32);
-    add(Slot::Own(BarMenu::App), name);
+    let app_w = parts::bar_text_width(&app_label, true);
+    slots.push(ShellBarSlotEntry {
+        kind: ShellBarSlotKind::App,
+        label: app_label,
+        x,
+    });
+    x += app_w;
     let guest = matches!(front, Front::Guest(..) | Front::Builtin(AppId::Guest));
     if !guest
         && let Some(state) = s.desktop.active_native_window
@@ -227,39 +217,62 @@ fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
             cranpose::menu_host::menu_bars().into_iter().find(|b| b.window == Some(state))
     {
         for (index, menu) in bar.menus.iter().enumerate() {
-            add(Slot::Host { owner: bar.owner, index }, menu.title.clone());
+            if let Ok(index) = u32::try_from(index) {
+                let w = parts::bar_text_width(&menu.title, false);
+                slots.push(ShellBarSlotEntry {
+                    kind: ShellBarSlotKind::Host {
+                        owner: bar.owner,
+                        index,
+                    },
+                    label: Cow::Owned(menu.title.clone()),
+                    x,
+                });
+                x += w;
+            }
         }
     }
     if guest && crate::live_window::container_info(front.guest_window()).is_some() {
-        add(Slot::Own(BarMenu::Container), String::from("Container"));
+        let w = parts::bar_text_width("Container", false);
+        slots.push_static(ShellBarSlotKind::Container, "Container", x);
+        x += w;
     }
-    add(Slot::Own(BarMenu::Window), String::from("Window"));
+    slots.push_static(ShellBarSlotKind::Window, "Window", x);
     slots
 }
 
-fn slot_is_open(d: &DesktopState, slot: Slot) -> bool {
-    match slot {
-        Slot::Own(menu) => d.bar_menu == Some(menu),
-        Slot::Host { owner, index } => matches!(
+fn bar_menu_for_kind(kind: ShellBarSlotKind) -> Option<BarMenu> {
+    match kind {
+        ShellBarSlotKind::System => Some(BarMenu::System),
+        ShellBarSlotKind::App => Some(BarMenu::App),
+        ShellBarSlotKind::Container => Some(BarMenu::Container),
+        ShellBarSlotKind::Window => Some(BarMenu::Window),
+        ShellBarSlotKind::Host { .. } => None,
+    }
+}
+
+fn slot_is_open(d: &DesktopState, kind: ShellBarSlotKind) -> bool {
+    match kind {
+        ShellBarSlotKind::Host { owner, index } => matches!(
             d.open_menubar_menu,
-            Some((o, i, focus, _)) if o == owner && i == index && focus == d.focus_gen
+            Some((o, i, focus, _)) if o == owner && i == index as usize && focus == d.focus_gen
         ),
+        other => d.bar_menu == bar_menu_for_kind(other),
     }
 }
 
 /// Opens a menu of the bar, or closes it when it is open.
-fn toggle_slot(shared: &Shared, slot: Slot) {
+fn toggle_slot(shared: &Shared, kind: ShellBarSlotKind) {
     let mut s = shared.borrow_mut();
-    let open = slot_is_open(&s.desktop, slot);
+    let open = slot_is_open(&s.desktop, kind);
     s.desktop.close_popovers();
     if !open {
-        match slot {
-            Slot::Own(menu) => s.desktop.bar_menu = Some(menu),
-            Slot::Host { owner, index } => {
+        match kind {
+            ShellBarSlotKind::Host { owner, index } => {
                 let focus = s.desktop.focus_gen;
                 let revision = cranpose::menu_host::revision();
-                s.desktop.open_menubar_menu = Some((owner, index, focus, revision));
+                s.desktop.open_menubar_menu = Some((owner, index as usize, focus, revision));
             }
+            other => s.desktop.bar_menu = bar_menu_for_kind(other),
         }
     }
     s.notify();
@@ -304,7 +317,7 @@ fn model_activity(s: &UiShared) -> Option<String> {
 pub fn MenuBar(rev: u64, handle: UiHandle) {
     let _ = rev;
     let p = palette();
-    let left = handle.0.clone();
+    let left = Rc::clone(&handle.0);
     let right = handle.0;
     Box(
         Modifier::empty().fill_max_width().height(TOP_BAR_H).background(p.menu_bar),
@@ -333,12 +346,12 @@ fn BarTitles(shared: &Shared) {
     let s = shared.borrow();
     let slots = bar_slots(&s, &Front::of(&s));
     let follow = s.desktop.bar_menu.is_some() || s.desktop.open_menubar_menu.is_some();
-    for BarSlot { slot, label, .. } in slots {
-        let open = slot_is_open(&s.desktop, slot);
+    for ShellBarSlotEntry { kind, label, .. } in slots {
+        let open = slot_is_open(&s.desktop, kind);
         let shared = Rc::clone(shared);
-        let toggle = move || toggle_slot(&shared, slot);
-        match slot {
-            Slot::Own(BarMenu::System) => BarSymbol(
+        let toggle = move || toggle_slot(&shared, kind);
+        match kind {
+            ShellBarSlotKind::System => BarSymbol(
                 "bar:system".into(),
                 "System".into(),
                 Symbol::Logo,
@@ -348,20 +361,17 @@ fn BarTitles(shared: &Shared) {
                 follow,
                 toggle,
             ),
-            slot => {
-                let bold = slot == Slot::Own(BarMenu::App);
-                let tag = match slot {
-                    Slot::Own(BarMenu::App) => String::from("bar:app"),
-                    Slot::Own(BarMenu::Container) => String::from("bar:container"),
-                    Slot::Own(BarMenu::Window) => String::from("bar:window"),
-                    Slot::Own(BarMenu::System) => String::from("bar:system"),
-                    Slot::Host { index, .. } => {
+            kind => {
+                let bold = kind == ShellBarSlotKind::App;
+                let tag = match shell_bar_slot_static_tag(kind) {
+                    Some(static_tag) => String::from(static_tag),
+                    None => {
                         let mut tag = String::with_capacity(16);
-                        write_prefixed_u64_into(&mut tag, "bar:menu:", index as u64);
+                        write_shell_bar_slot_tag_into(&mut tag, kind);
                         tag
                     }
                 };
-                BarText(tag, label, bold, open, follow, toggle);
+                BarText(tag, label.into_owned(), bold, open, follow, toggle);
             }
         }
     }
@@ -632,16 +642,19 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
 
     if d.bar_menu.is_some() || d.open_menubar_menu.is_some() {
         let front = Front::of(&s);
-        for BarSlot { slot, x, .. } in bar_slots(&s, &front) {
-            if !slot_is_open(d, slot) {
+        let slots = bar_slots(&s, &front);
+        for (kind, _, x) in slots.iter() {
+            if !slot_is_open(d, kind) {
                 continue;
             }
-            let (name, items) = match slot {
-                Slot::Own(BarMenu::System) => ("__system_menu", system_menu(&shared, d)),
-                Slot::Own(BarMenu::App) => ("__app_menu", app_menu(&shared, &front)),
-                Slot::Own(BarMenu::Window) => ("__window_menu", window_menu(&shared, d, &front)),
-                Slot::Own(BarMenu::Container) => ("__container_menu", container_menu(&shared, &front)),
-                Slot::Host { owner, index } => ("__app_menubar", host_menu(&shared, d, owner, index)),
+            let (name, items) = match kind {
+                ShellBarSlotKind::System => ("__system_menu", system_menu(&shared, d)),
+                ShellBarSlotKind::App => ("__app_menu", app_menu(&shared, &front)),
+                ShellBarSlotKind::Window => ("__window_menu", window_menu(&shared, d, &front)),
+                ShellBarSlotKind::Container => ("__container_menu", container_menu(&shared, &front)),
+                ShellBarSlotKind::Host { owner, index } => {
+                    ("__app_menubar", host_menu(&shared, d, owner, index as usize))
+                }
             };
             if !items.is_empty() {
                 MenuPopover(name, x, TOP_BAR_H + 2.0, screen, items);
@@ -665,7 +678,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
         MenuPopover("__choices", menu.x - 16.0, menu.y + 8.0, screen, menu.items.clone());
     }
     if let Some((name, x, items)) = crate::dock_ui::open_menu(&shared, &s) {
-        let top = screen.height - DOCK_AREA_H - menu_height(&items);
+        let top = shell_menu_popover_top(screen.height, DOCK_AREA_H, menu_height(&items));
         MenuPopover(name, x, top, screen, items);
     }
     if d.power_menu_open {
@@ -674,7 +687,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if let (Some(page), Some(now)) = (d.calendar, crate::local_time::now()) {
         let shared = Rc::clone(&shared);
         let place = Rect {
-            x: screen.width - calendar::WIDTH - GAP,
+            x: shell_calendar_x(screen.width, calendar::WIDTH, GAP),
             y: TOP_BAR_H + GAP,
             width: calendar::WIDTH,
             height: calendar::HEIGHT,

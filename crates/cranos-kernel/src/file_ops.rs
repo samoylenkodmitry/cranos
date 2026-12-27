@@ -5,15 +5,17 @@
 //! One change runs at a time. The others wait in a queue.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::file_ops::rules::{self, Access, Hiberfile, Partition};
 use cranos_runtime::file_ops::{self as ops, Ask, Change, Claim, Done, Fault, Place, Progress, Request, Storage, Survey, Volume};
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    write_file_ops_service_start_err_into, write_file_ops_unknown_change_err_into,
+    write_file_ops_vol_path_into,
+};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::sticks::is_stick;
 use cranos_runtime::storage_service::FsKind;
@@ -225,7 +227,7 @@ fn claims() -> Vec<Claim> {
     let parts = bridge::snapshot_status().partitions;
     let vols: Vec<&str> = parts.iter().map(|part| part.vol.as_str()).collect();
     let catalog = crate::live_window::catalog();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(catalog.len().saturating_mul(2).saturating_add(8));
     for (index, entry) in catalog.iter().enumerate() {
         let folders = entry.home_dir.iter().map(String::as_str).chain(entry.mounts.iter().map(|mount| mount.host_path.as_str()));
         out.extend(rules::needs(&entry.label, crate::live_window::is_in_use(index), entry.image(), folders, &vols));
@@ -240,11 +242,10 @@ fn claims() -> Vec<Claim> {
         .enumerate()
         .filter_map(|(index, entry)| Some((crate::live_window::running_binding_for_app(index)?, entry.label.as_str())))
         .collect();
-    let mut path_buf = String::new();
+    let mut path_buf = String::with_capacity(64);
     for used in crate::vfs_ro::guest_paths().into_iter().filter(|used| used.writable) {
         let label = labels.iter().find(|(id, _)| *id == used.id).map_or("A program", |(_, label)| label);
-        path_buf.clear();
-        let _ = write!(path_buf, "/{}{}", used.vol, used.path);
+        write_file_ops_vol_path_into(&mut path_buf, &used.vol, &used.path);
         out.extend(rules::needs(label, true, "", [path_buf.as_str()], &[]));
     }
     let windows = "Windows";
@@ -272,7 +273,11 @@ async fn work(change: Change) -> Outcome {
         return Err(closed_text(change.vol(), why));
     }
     for vol in change.volumes() {
-        bridge::ensure_ready_for(vol).await.map_err(|why| format!("The file service did not start: {why}"))?;
+        bridge::ensure_ready_for(vol).await.map_err(|why| {
+            let mut msg = String::with_capacity(32 + why.len());
+            write_file_ops_service_start_err_into(&mut msg, &why);
+            msg
+        })?;
     }
     // The first look at the volume in this change checks the running service again.
     ops::run(&live, &change).await
@@ -485,7 +490,11 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
     match op {
         "status" => {
             let id = json["id"].as_u64().ok_or("status needs the id of a change")?;
-            status(id).ok_or_else(|| format!("CranOS does not know the change {id}"))
+            status(id).ok_or_else(|| {
+                let mut msg = String::with_capacity(52);
+                write_file_ops_unknown_change_err_into(&mut msg, id);
+                msg
+            })
         }
         "stop" => {
             stop();

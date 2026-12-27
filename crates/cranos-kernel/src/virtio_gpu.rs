@@ -3,12 +3,19 @@
 //! Enables hardware-style 2D resource creation, backing attachment, scanout setup,
 //! host transfer, and flush under QEMU/KVM when no NVIDIA Turing PCIe GPU is present.
 
-use alloc::format;
 use alloc::string::String;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use cranos_runtime::fb_kvm_stream_hotpath::{VirtioGpuProbeView, write_virtio_gpu_probe_json};
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    virtio_gpu_backing_size, virtio_gpu_encode_get_display_info,
+    virtio_gpu_encode_resource_attach_backing, virtio_gpu_encode_resource_create_2d,
+    virtio_gpu_encode_resource_flush, virtio_gpu_encode_resource_unref,
+    virtio_gpu_encode_set_scanout, virtio_gpu_encode_transfer_to_host_2d, virtio_gpu_pack_bdf,
+    virtio_gpu_parse_display_info, virtio_gpu_unpack_bdf, write_virtio_gpu_cmd_failed_err_into,
+    write_virtio_gpu_controlq_small_err_into, write_virtio_gpu_reserved_bdf_err_into,
+};
 
 use crate::cpu;
 use crate::gpu_hal;
@@ -27,17 +34,8 @@ const STATUS_FEATURES_OK: u8 = 8;
 const VRING_DESC_F_NEXT: u16 = 1;
 const VRING_DESC_F_WRITE: u16 = 2;
 
-const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
-const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
-const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
-const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
-const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
-const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
-const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
-const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
-const VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM: u32 = 67;
 
 const CMD_TIMEOUT_NS: u64 = 1_000_000_000;
 
@@ -79,17 +77,7 @@ static mut STATE: Option<VirtioGpuState> = None;
 
 /// Returns the `(bus, dev, func)` of any `virtio-gpu-pci` device claimed by the kernel driver.
 pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
-    let packed = CLAIMED_BDF.load(Ordering::Acquire);
-    if packed == 0 {
-        None
-    } else {
-        let raw = packed - 1;
-        Some((((raw >> 8) & 0xFF) as u8, ((raw >> 3) & 0x1F) as u8, (raw & 0x7) as u8))
-    }
-}
-
-fn pack_bdf(bus: u8, dev: u8, func: u8) -> u32 {
-    ((u32::from(bus) << 8) | (u32::from(dev) << 3) | u32::from(func & 7)) + 1
+    virtio_gpu_unpack_bdf(CLAIMED_BDF.load(Ordering::Acquire))
 }
 
 #[inline]
@@ -236,43 +224,38 @@ impl VirtioGpuState {
         let mut resp = [0u8; 24];
         let ty = self.submit_cmd(req, &mut resp)?;
         if ty != VIRTIO_GPU_RESP_OK_NODATA {
-            return Err(format!("virtio-gpu {label} failed: resp={ty:#x}"));
+            let mut msg = String::with_capacity(48 + label.len());
+            write_virtio_gpu_cmd_failed_err_into(&mut msg, label, ty);
+            return Err(msg);
         }
         Ok(())
     }
 
     fn query_display_info(&mut self) -> Result<(u32, u32), String> {
-        let mut req = [0u8; 24];
-        req[0..4].copy_from_slice(&VIRTIO_GPU_CMD_GET_DISPLAY_INFO.to_le_bytes());
+        let req = virtio_gpu_encode_get_display_info();
         let mut resp = [0u8; 24 + 16 * 24];
         let ty = self.submit_cmd(&req, &mut resp)?;
         if ty != VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
-            return Err(format!("virtio-gpu GET_DISPLAY_INFO failed: resp={ty:#x}"));
+            let mut msg = String::with_capacity(64);
+            write_virtio_gpu_cmd_failed_err_into(&mut msg, "GET_DISPLAY_INFO", ty);
+            return Err(msg);
         }
-        let rd = |o: usize| u32::from_le_bytes([resp[o], resp[o + 1], resp[o + 2], resp[o + 3]]);
-        for i in 0..16 {
-            let base = 24 + i * 24;
-            if rd(base + 16) != 0 && rd(base + 8) > 0 && rd(base + 12) > 0 {
-                self.display_w = rd(base + 8);
-                self.display_h = rd(base + 12);
-                return Ok((self.display_w, self.display_h));
-            }
+        let (w, h) = virtio_gpu_parse_display_info(&resp);
+        if w > 0 && h > 0 {
+            self.display_w = w;
+            self.display_h = h;
         }
-        Ok((0, 0))
+        Ok((w, h))
     }
 
     fn unref_resource(&mut self, res_id: u32) -> Result<(), String> {
-        let mut req = [0u8; 32];
-        req[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_UNREF.to_le_bytes());
-        req[24..28].copy_from_slice(&res_id.to_le_bytes());
+        let req = virtio_gpu_encode_resource_unref(res_id);
         self.cmd_nodata(&req, "RESOURCE_UNREF")
     }
 
     fn ensure_resource(&mut self, w: u32, h: u32, bgra: bool) -> Result<u32, String> {
-        let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-        if need == 0 {
-            return Err(String::from("virtio-gpu empty resource size"));
-        }
+        let (need, alloc_sz) = virtio_gpu_backing_size(w, h)
+            .ok_or_else(|| String::from("virtio-gpu empty resource size"))?;
         if self.active_res_id != 0 && self.active_w == w && self.active_h == h {
             return Ok(self.active_res_id);
         }
@@ -282,40 +265,20 @@ impl VirtioGpuState {
             let _ = self.unref_resource(old);
         }
         if need > self.backing_cap {
-            let alloc_sz = (need + 0xFFF) & !0xFFF;
             self.backing_pa = mem::alloc_dma_zeroed(alloc_sz, 4096)
                 .ok_or_else(|| String::from("virtio-gpu backing DMA allocation failed"))?;
             self.backing_cap = alloc_sz;
         }
         let res_id = self.next_res_id;
         self.next_res_id = self.next_res_id.wrapping_add(1).max(1);
-        let fmt = if bgra {
-            VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
-        } else {
-            VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
-        };
-        let mut create = [0u8; 40];
-        create[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_CREATE_2D.to_le_bytes());
-        create[24..28].copy_from_slice(&res_id.to_le_bytes());
-        create[28..32].copy_from_slice(&fmt.to_le_bytes());
-        create[32..36].copy_from_slice(&w.to_le_bytes());
-        create[36..40].copy_from_slice(&h.to_le_bytes());
+        let create = virtio_gpu_encode_resource_create_2d(res_id, w, h, bgra);
         self.cmd_nodata(&create, "RESOURCE_CREATE_2D")?;
 
-        let mut attach = [0u8; 48];
-        attach[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
-        attach[24..28].copy_from_slice(&res_id.to_le_bytes());
-        attach[28..32].copy_from_slice(&1u32.to_le_bytes());
-        attach[32..40].copy_from_slice(&self.backing_pa.to_le_bytes());
-        attach[40..44].copy_from_slice(&(need as u32).to_le_bytes());
+        let attach =
+            virtio_gpu_encode_resource_attach_backing(res_id, self.backing_pa, need as u32);
         self.cmd_nodata(&attach, "RESOURCE_ATTACH_BACKING")?;
 
-        let mut scanout = [0u8; 48];
-        scanout[0..4].copy_from_slice(&VIRTIO_GPU_CMD_SET_SCANOUT.to_le_bytes());
-        scanout[32..36].copy_from_slice(&w.to_le_bytes());
-        scanout[36..40].copy_from_slice(&h.to_le_bytes());
-        scanout[40..44].copy_from_slice(&0u32.to_le_bytes());
-        scanout[44..48].copy_from_slice(&res_id.to_le_bytes());
+        let scanout = virtio_gpu_encode_set_scanout(res_id, w, h);
         self.cmd_nodata(&scanout, "SET_SCANOUT")?;
 
         self.active_res_id = res_id;
@@ -325,7 +288,8 @@ impl VirtioGpuState {
     }
 
     fn present(&mut self, w: u32, h: u32, pixels: &[u8], bgra: bool) -> Result<u64, String> {
-        let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let (need, _) = virtio_gpu_backing_size(w, h)
+            .ok_or_else(|| String::from("virtio-gpu empty resource size"))?;
         if pixels.len() < need {
             return Err(String::from("virtio-gpu pixel buffer truncated"));
         }
@@ -334,18 +298,10 @@ impl VirtioGpuState {
         unsafe {
             core::ptr::copy_nonoverlapping(pixels.as_ptr(), self.backing_pa as *mut u8, need);
         }
-        let mut xfer = [0u8; 56];
-        xfer[0..4].copy_from_slice(&VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D.to_le_bytes());
-        xfer[32..36].copy_from_slice(&w.to_le_bytes());
-        xfer[36..40].copy_from_slice(&h.to_le_bytes());
-        xfer[48..52].copy_from_slice(&res_id.to_le_bytes());
+        let xfer = virtio_gpu_encode_transfer_to_host_2d(res_id, w, h);
         self.cmd_nodata(&xfer, "TRANSFER_TO_HOST_2D")?;
 
-        let mut flush = [0u8; 48];
-        flush[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_FLUSH.to_le_bytes());
-        flush[32..36].copy_from_slice(&w.to_le_bytes());
-        flush[36..40].copy_from_slice(&h.to_le_bytes());
-        flush[40..44].copy_from_slice(&res_id.to_le_bytes());
+        let flush = virtio_gpu_encode_resource_flush(res_id, w, h);
         self.cmd_nodata(&flush, "RESOURCE_FLUSH")?;
 
         FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -376,13 +332,12 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
             }
         }
     }
-    CLAIMED_BDF.store(pack_bdf(bus, dev, func), Ordering::Release);
+    CLAIMED_BDF.store(virtio_gpu_pack_bdf(bus, dev, func), Ordering::Release);
     let mut claim_guard = ClaimGuard(true);
     if crate::iommu::is_pci_function_reserved_or_quarantined(bus, dev, func) {
-        return Err(format!(
-            "virtio-gpu-pci {:02x}:{:02x}.{} is reserved or quarantined by Ring-3 driver",
-            bus, dev, func
-        ));
+        let mut msg = String::with_capacity(72);
+        write_virtio_gpu_reserved_bdf_err_into(&mut msg, bus, dev, func);
+        return Err(msg);
     }
     let cmd = ring0::pci_read32(bus, dev, func, 0x04);
     crate::pci::pci_write32(bus, dev, func, 0x04, cmd | 0x0406);
@@ -418,7 +373,9 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
         wr16(c_pa + 0x16, 0);
         let max_q = rd16(c_pa + 0x18);
         if max_q < 4 {
-            return Err(format!("virtio-gpu controlq too small ({max_q})"));
+            let mut msg = String::with_capacity(40);
+            write_virtio_gpu_controlq_small_err_into(&mut msg, max_q);
+            return Err(msg);
         }
         (max_q.min(16), rd16(c_pa + 0x1E))
     };
@@ -490,7 +447,7 @@ pub fn run_probe() -> Result<String, String> {
         c.copy_from_slice(&[40, 180, 220, 255]);
     }
     let elapsed_us = st.present(64, 64, &px, false)?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_virtio_gpu_probe_json(
         &mut out,
         &VirtioGpuProbeView {

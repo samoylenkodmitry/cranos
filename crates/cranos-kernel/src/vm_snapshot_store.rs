@@ -7,7 +7,6 @@
 //! payloads occupy 2 MiB-aligned spans starting at `2 MiB`.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -17,6 +16,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    SnapshotFieldMismatch, SnapshotGuestShape, align_down_snapshot_store_cap,
+    collect_removed_snapshot_offsets, find_snapshot_expected_mismatch, snapshot_load_percent_step5,
+    snapshot_prefetch_room_bytes, snapshot_store_index_bank_offset,
+};
 use cranos_runtime::program_note::{self, ProgramNote};
 use cranos_runtime::storage_vfs_hotpath::{
     translate_extent_slices_into, write_snapshot_store_status_json,
@@ -153,7 +157,7 @@ impl StoreBacking {
     fn write_index(&mut self) -> Result<nvme::Job, &'static str> {
         self.index.seq = self.index.seq.saturating_add(1);
         let page = encode_store_index(&self.index)?;
-        let bank = if self.index.seq & 1 == 0 { BANK_A_OFF } else { BANK_B_OFF };
+        let bank = snapshot_store_index_bank_offset(self.index.seq, BANK_B_OFF);
         let ranges = self.translate_slices(bank, page.len()).ok_or("snapshot store write out of extent bounds")?;
         Ok(nvme::Job::write(self.disk, ranges, page.to_vec()))
     }
@@ -197,8 +201,7 @@ async fn write_index(number: u64) -> Result<(), &'static str> {
     let mut guard = STORE.lock();
     let store = guard.as_mut().filter(|store| store.number == number).ok_or(REOPENED)?;
     store.saved = changes;
-    let gone = store.named.iter().filter(|place| !named.contains(place));
-    store.left.extend(gone);
+    collect_removed_snapshot_offsets(&store.named, &named, &mut store.left);
     store.named = named;
     Ok(())
 }
@@ -289,11 +292,14 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
     } else {
         match read_later(|| ext4::OpenFile::open(STORE_FILE_PATH)).await {
             Ok(file) => {
-                let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
-                if cap < MIN_STORE_BYTES {
+                let Some(cap) = align_down_snapshot_store_cap(
+                    file.size(),
+                    SnapshotStoreIndex::SLOT_ALIGN,
+                    MIN_STORE_BYTES,
+                ) else {
                     create::note_too_small(file.size());
                     return Ok(None);
-                }
+                };
                 // An error drops the claim.
                 let claim = FileClaim::take(STORE_FILE_PATH, cap).await?;
                 create::note_ready(cap);
@@ -371,7 +377,7 @@ pub fn step_prefetch() -> Option<String> {
         };
         // The copies take at most half of the free memory. A guest that needs more gets it from them.
         let used = PREFETCH_BYTES_USED.load(Ordering::Relaxed);
-        let room = ((used + crate::mem::free_guest_ram_bytes() as u64) / 2).saturating_sub(used);
+        let room = snapshot_prefetch_room_bytes(used, crate::mem::free_guest_ram_bytes() as u64);
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
             // Linux preparation checks the system itself. Older bases contain app disks.
@@ -475,7 +481,7 @@ pub fn has_answered() -> bool {
 /// How much of the memory of a starting program came from the disk, in steps of 5 percent.
 pub fn load_percent() -> Option<u64> {
     let (done, total) = (LOADED_MIB.load(Ordering::Relaxed), LOADING_MIB.load(Ordering::Relaxed));
-    (LOADS.load(Ordering::Acquire) > 0 && total > 0).then(|| done.min(total) * 20 / total * 5)
+    snapshot_load_percent_step5(LOADS.load(Ordering::Acquire), done, total)
 }
 
 /// Returns true once after each change of [`load_percent`].
@@ -514,16 +520,21 @@ pub struct Expected {
 
 impl Expected {
     /// Names the first difference.
-    fn difference(&self, slot: &SnapshotStoreSlot) -> Option<String> {
-        [
-            ("image_size", slot.image_size, self.image_size),
-            ("home_write_seq", slot.home_write_seq, self.home_write_seq),
-            ("mem_mib", slot.mem_mib as u64, self.mem_mib as u64),
-            ("vcpus", slot.vcpu_count as u64, self.vcpus as u64),
-        ]
-        .into_iter()
-        .find(|(_, saved, now)| *now != 0 && saved != now)
-        .map(|(name, saved, now)| format!("{name} {saved} != {now}"))
+    fn difference(&self, slot: &SnapshotStoreSlot) -> Option<SnapshotFieldMismatch> {
+        find_snapshot_expected_mismatch(
+            SnapshotGuestShape {
+                image_size: slot.image_size,
+                home_write_seq: slot.home_write_seq,
+                mem_mib: slot.mem_mib as u64,
+                vcpus: slot.vcpu_count as u64,
+            },
+            SnapshotGuestShape {
+                image_size: self.image_size,
+                home_write_seq: self.home_write_seq,
+                mem_mib: self.mem_mib as u64,
+                vcpus: self.vcpus as u64,
+            },
+        )
     }
 }
 
@@ -545,8 +556,13 @@ fn begin_load(
     let store = ensure_store_open(&mut guard)?;
     store.prefetch.skip(app_key);
     let slot = store.index.slots.iter().find(|slot| slot.app_key == app_key)?;
-    if let Some(difference) = expected.difference(slot) {
-        crate::kprintln!("[vm-snapshot-store] ignoring stale '{app_key}' ({difference})");
+    if let Some(m) = expected.difference(slot) {
+        crate::kprintln!(
+            "[vm-snapshot-store] ignoring stale '{app_key}' ({} {} != {})",
+            m.name,
+            m.saved,
+            m.now
+        );
         return None;
     }
     match adopted.filter(|state| state.store == store.number) {

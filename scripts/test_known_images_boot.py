@@ -3,7 +3,10 @@
 
 The settings and each start through the network ask for the list of the images. The disk of this test is slow, so a
 look at all images takes seconds. The next answers must not wait for the disk. Then the test changes one image like a
-guest that writes to it: other bytes inside and another superblock, without a change of the file times."""
+guest that writes to it: other bytes inside and another superblock, without a change of the file times.
+
+Another disk has a FAT32 volume with a million small clusters. Each answer counts its free clusters, which takes more
+than 60 reads one after another. The desktop core rests between two answers, and it must not sleep between two reads."""
 import argparse
 import json
 from pathlib import Path
@@ -14,6 +17,7 @@ import time
 import uuid
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_task_boot import probe
 
@@ -21,6 +25,8 @@ IMAGES, ENTRIES = 8, 40
 SPEED = 2 << 20  # Bytes in a second.
 SCRIPT = "#!/bin/bash\nexec {0}\n"
 ENTRY = "[Desktop Entry]\nType=Application\nName=Entry {0}\nExec=entry{0} %U\nMimeType=text/plain;\n"
+VOLUME_MIB, FIRST_SECTOR = 512, 2048
+BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 # The places of the write time and of the UUID in a superblock.
 WRITE_TIME, UUID = 0x30, 0x68
 
@@ -43,6 +49,17 @@ def make_disk(tmp):
     return disk, names
 
 
+def make_volume(tmp):
+    volume = tmp / "volume.img"
+    with volume.open("wb") as file:
+        file.truncate(VOLUME_MIB << 20)
+    subprocess.run(["sfdisk", "-q", volume], input=f"label: gpt\n{FIRST_SECTOR},,{BASIC_DATA}\n", text=True, check=True)
+    size = (VOLUME_MIB << 10) - 2 * (FIRST_SECTOR >> 1)
+    subprocess.run(["mkfs.fat", "-F", "32", "-s", "1", f"--offset={FIRST_SECTOR}", volume, str(size)], check=True,
+                   stdout=subprocess.DEVNULL)
+    return volume
+
+
 def change(disk, name):
     """Give the program of the first image another name."""
     data = disk.read_bytes()
@@ -61,8 +78,10 @@ def exercise(port, disk, names):
 
     def programs():
         began = time.monotonic()
-        found = json.loads(client.get("/config", timeout=60)[0])["discovered_images"]
-        return {image["image"]: image["programs"] for image in found}, time.monotonic() - began
+        answer = json.loads(client.get("/config", timeout=60)[0])
+        took = time.monotonic() - began
+        assert any(volume["free_mib"] > VOLUME_MIB // 2 for volume in answer["cranos_storage"]["writable_volumes"]), answer
+        return {image["image"]: image["programs"] for image in answer["discovered_images"]}, took
 
     expected = {f"pkg_{index}": [f"before{index}"] for index in range(IMAGES)}
     end = time.monotonic() + 90
@@ -78,7 +97,7 @@ def exercise(port, disk, names):
     print(f"an answer with known images: {known * 1000:.0f} ms, after a change of one: {changed * 1000:.0f} ms", flush=True)
     assert found == expected | {"pkg_0": ["after_0"]}, found
     assert programs()[0] == found
-    assert known < 0.4, "CranOS read the images again"
+    assert known < 0.3, "CranOS read the images again, or it slept between two reads"
     print("PASS the known images answer at once, and a changed image is read again")
 
 
@@ -89,9 +108,11 @@ def main():
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
         disk, names = make_disk(tmp)
+        # This disk answers after about 0.1 ms, like a real one. A file of the emulator answers faster.
+        volume = FaultDisk(make_volume(tmp), tmp / "volume.sock")
         esp = tmp / "esp.img"
         build_image(str(args.efi), str(esp), None, net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, esp, model_disk=disk, disk_bps=SPEED,
+        probe(tmp, esp, model_disk=disk, disk_bps=SPEED, volumes=(volume.uri,),
               exercise=lambda port: exercise(port, disk, names))
 
 

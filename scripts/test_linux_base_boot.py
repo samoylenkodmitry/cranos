@@ -138,6 +138,27 @@ def check_cores(log):
     print("PASS a service with two cores changes no start", flush=True)
 
 
+def check_rest(desktop, log):
+    """The first processor of the graphics service has work only during a request. It sleeps for up to 100 ms at a time."""
+    first = int(re.search(r"\[gpu-service\] launching 2-vCPU .*vcpu0_apic=(\d+)", log.read_text(errors="replace"))[1])
+
+    def wakes():
+        return next(core["sleep_returns"] for core in desktop.get("/vm/status")["core_idle"] if core["apic"] == first)
+
+    def rests():
+        before, began = wakes(), time.monotonic()
+        time.sleep(4)
+        rates.append(round((wakes() - before) / (time.monotonic() - began)))
+        return rates[-1] <= 30
+
+    rates = []
+    try:
+        wait_for("rest of the graphics service", rests, 60)
+    finally:
+        print(f"wakes per second of the graphics service at rest: {rates}", flush=True)
+    print("PASS the first processor of the graphics service sleeps at rest", flush=True)
+
+
 def check_running(port, tmp, *words):
     """Run the check of a running CranOS. Return its exit code and its output."""
     done = subprocess.run([sys.executable, Path(__file__).with_name("check_running.py"), "--host", "127.0.0.1",
@@ -168,6 +189,7 @@ def exercise(tmp, args, stored):
         second = launch(desktop, log, 1)
         if args.service:
             check_cores(log)
+            check_rest(desktop, log)
         assert first != second and {first, second} <= surfaces(desktop.get("/vm/window"))
         desktop.post("/desktop", dict(action="focus", app="guest", surface_id=first))
         wait_visible_app(desktop, first, COLORS[0], "refocus", t0=time.monotonic(), max_rtt_ms=3000)

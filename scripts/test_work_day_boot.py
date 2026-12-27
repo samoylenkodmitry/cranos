@@ -861,6 +861,8 @@ def container_source(log, image):
     """Read in the log of one start where its container came from. The value is None without a mark.
 
     A start of Linux makes the start cold, also when the program came from a copy after it."""
+    # CranOS can prepare another program at the same time. Its next fork belongs to this preparation.
+    log = re.sub(r"\[prepare\] '[^\n]*' starts without a window\n(?s:.*?)\[vm-snapshot\] forked '[^\n]*", "", log)
     if "[guest-boot-ms] role=app" in log or re.search(r"\[guest-smp\] .* launching .* guest", log):
         return "cold"
     forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", log)

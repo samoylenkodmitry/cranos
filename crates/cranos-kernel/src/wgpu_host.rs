@@ -12,7 +12,6 @@
 //! - When no Turing GPU is attached (QEMU / headless software framebuffer), composition falls
 //!   back cleanly to the CPU shadow path while retaining per-surface redraw and zero-damage skips.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Arc;
@@ -24,13 +23,18 @@ use cranpose_core::NodeId;
 use cranpose_foundation::{PointerButton, PointerSource};
 use cranpose_render_common::{Renderer, text_fonts::TextFonts};
 use cranpose_render_wgpu::{
-    FrameDamage, GpuTarget, PresentOutcome, RenderStatsSnapshot, WgpuRenderer, WgpuTextSystem,
+    FrameDamage, GpuTarget, PresentOutcome, RenderStatsSnapshot, WgpuRenderer, WgpuRendererError,
+    WgpuTextSystem,
 };
 use cranpose_services::{SystemTheme, set_platform_system_theme};
 use cranpose_ui::{KeyEventType, Modifiers, Point};
 use cranos_runtime::compositor::{
     PixelRect, SWAPCHAIN_SLOTS, SurfaceCompositePlan, SurfaceContentDirty, SurfaceDamageTracker,
-    SurfaceLayerInput, union_opt_rect,
+    SurfaceLayerInput,
+};
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    wgpu_host_back_slot, wgpu_host_clamp_surface_dims, wgpu_host_union_damage_rects,
+    write_wgpu_render_failed_err_into,
 };
 
 use crate::cranpose_host::WindowRouter;
@@ -145,19 +149,17 @@ fn extract_wgpu_damage_rect(
     let FrameDamage::Part(rects) = stats?.damage else {
         return None;
     };
-    let mut acc = None;
-    for &[x, y, w, h] in rects.rects() {
-        let clipped = PixelRect::clip_signed(
-            x as i32,
-            y as i32,
-            x.saturating_add(w) as i32,
-            y.saturating_add(h) as i32,
-            width,
-            height,
-        );
-        acc = union_opt_rect(acc, clipped);
+    wgpu_host_union_damage_rects(rects.rects(), width, height)
+}
+
+fn format_wgpu_render_err(err: WgpuRendererError) -> String {
+    match err {
+        WgpuRendererError::Wgpu(inner) => {
+            let mut out = String::with_capacity(40 + inner.len());
+            write_wgpu_render_failed_err_into(&mut out, &inner);
+            out
+        }
     }
-    acc
 }
 
 fn ensure_encoder<'a>(
@@ -211,8 +213,7 @@ impl CranposeWgpuHost {
         content: impl FnMut() + 'static,
     ) -> Result<Self, String> {
         set_platform_system_theme(theme);
-        let w = width_px.clamp(1, 4096);
-        let h = height_px.clamp(1, 4096);
+        let (w, h) = wgpu_host_clamp_surface_dims(width_px, height_px);
         let (instance, adapter, device, queue) = create_gpu_context()?;
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let target = DoubleBufferedTarget::new(&device, w, h, format);
@@ -258,9 +259,9 @@ impl CranposeWgpuHost {
             dirty: true,
             target,
             primary_target: None,
-            win_targets: Vec::new(),
+            win_targets: Vec::with_capacity(8),
             damage: SurfaceDamageTracker::new(w, h),
-            layer_inputs: Vec::new(),
+            layer_inputs: Vec::with_capacity(8),
             stats: WgpuCompositeStats::default(),
             last_gpu_active: crate::nvgpu_ui::is_ready(),
             pending_flip: false,
@@ -337,7 +338,7 @@ impl CranposeWgpuHost {
 
     #[inline]
     fn current_back_slot(&self) -> usize {
-        ((self.target.flips().wrapping_add(1)) % (SWAPCHAIN_SLOTS as u64)) as usize
+        wgpu_host_back_slot(self.target.flips(), SWAPCHAIN_SLOTS)
     }
 
     fn ensure_window_target(
@@ -514,7 +515,7 @@ impl CranposeWgpuHost {
             let outcome = self
                 .router
                 .in_scope(|| self.shell.renderer().render(tex, tv, width, height))
-                .map_err(|e| format!("WgpuRenderer::render failed: {e:?}"))?;
+                .map_err(format_wgpu_render_err)?;
             match outcome {
                 PresentOutcome::Presented => {
                     self.dirty = false;
@@ -567,7 +568,7 @@ impl CranposeWgpuHost {
             let outcome = self
                 .router
                 .in_scope(|| self.shell.renderer().render(&pt.texture, &pt.view, width, height))
-                .map_err(|e| format!("WgpuRenderer::render failed: {e:?}"))?;
+                .map_err(format_wgpu_render_err)?;
             match outcome {
                 PresentOutcome::Presented => {
                     pt.rendered_once = true;

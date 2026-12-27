@@ -21,6 +21,13 @@ use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     write_ext4_rebuilt_symlink_into, write_ext4_size_limit_err_into,
     write_model_display_path_into,
 };
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    ext4_bytes_to_string_lossy_zero_copy, ext4_is_gguf_filename, ext4_is_skipped_search_dir,
+    ext4_is_valid_container_ident, ext4_parse_label_str, ext4_truncate_utf8_at_max,
+    ext4_write_joined_components_into, ext4_write_joined_path_into,
+    write_ext4_grep_hit_line_into, write_ext4_grep_hits_summary_into,
+    write_ext4_grep_zero_summary_into,
+};
 use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
 use cranos_runtime::storage_fs_hotpath::{
@@ -373,10 +380,10 @@ impl Ext4Volume {
         &self,
         inode: &Inode,
     ) -> Result<Vec<cranos_runtime::model_load::DiskExtent>, &'static str> {
-        let mut out = Vec::new();
         if inode.size == 0 {
-            return Ok(out);
+            return Ok(Vec::new());
         }
+        let mut out = Vec::with_capacity(8);
         let bs = self.sb.block_size;
         if (inode.flags & EXT4_EXTENTS_FL) == 0 {
             let mut file_off = 0u64;
@@ -543,7 +550,7 @@ impl Ext4Volume {
         dir_ino: u32,
         fetch_sizes: bool,
     ) -> Result<Vec<FsDirEntry>, &'static str> {
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(16);
         self.visit_dir_inode(dir_ino, |entry_ino, name, ftype| {
             let (is_dir, file_size) = if ftype == 2 {
                 (true, 0)
@@ -726,9 +733,7 @@ fn parse_super(sb: &[u8; 1024]) -> Option<Ext4Super> {
 }
 
 fn label(sb: &[u8; 1024]) -> String {
-    let raw = &sb[0x78..0x88];
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    String::from(core::str::from_utf8(&raw[..end]).unwrap_or("").trim())
+    String::from(ext4_parse_label_str(sb))
 }
 
 /// Extracts `general.name` and `general.architecture` from the leading bytes of a `.gguf` header.
@@ -825,10 +830,7 @@ fn scan_dir_for_gguf(
         if ftype == 2 {
             return true;
         }
-        // Check `.gguf` suffix on raw UTF-8 bytes so multi-byte filenames never hit a char-boundary panic.
-        let nb = name.as_bytes();
-        let lower_match = nb.len() > 5 && nb[nb.len() - 5..].eq_ignore_ascii_case(b".gguf");
-        if !lower_match {
+        if !ext4_is_gguf_filename(name) {
             return true;
         }
         let Ok(inode) = vol.read_inode(entry_ino) else {
@@ -1189,46 +1191,36 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
             break;
         }
         visited_dirs += 1;
-        let Ok(entries) = vol.list_dir_inode(ino) else {
-            continue;
-        };
-        for e in entries {
+        let _ = vol.visit_dir_inode(ino, |entry_ino, name, ftype| {
             if results.len() >= max_results {
-                break;
+                return false;
             }
-            if e.name.starts_with('.') || e.name == "target" || e.name == "node_modules" {
-                continue;
+            if ext4_is_skipped_search_dir(name) {
+                return true;
             }
-            let matched = ascii_contains_ignore_case(&e.name, query);
-            let push_child = e.is_dir && depth < 3;
+            let is_dir =
+                ftype == 2 || (ftype == 0 && vol.read_inode(entry_ino).is_ok_and(|ci| ci.is_dir()));
+            let matched = ascii_contains_ignore_case(name, query);
+            let push_child = is_dir && depth < 3;
             if !matched && !push_child {
-                continue;
+                return true;
             }
-            let mut full = String::with_capacity(
-                (if cur_path == "/" { 1 } else { cur_path.len() + 1 }) + e.name.len() + 1,
-            );
-            if cur_path != "/" {
-                full.push_str(&cur_path);
-            }
-            full.push('/');
-            full.push_str(&e.name);
+            let mut full = String::new();
+            ext4_write_joined_path_into(&cur_path, name, matched && !push_child && is_dir, &mut full);
             if matched {
                 if push_child {
-                    let mut hit = String::with_capacity(full.len() + 1);
-                    hit.push_str(&full);
-                    hit.push('/');
+                    let mut hit = String::new();
+                    ext4_write_joined_path_into(&cur_path, name, true, &mut hit);
                     results.push(hit);
-                    stack.push((full, e.inode, depth + 1));
+                    stack.push((full, entry_ino, depth + 1));
                 } else {
-                    if e.is_dir {
-                        full.push('/');
-                    }
                     results.push(full);
                 }
             } else if push_child {
-                stack.push((full, e.inode, depth + 1));
+                stack.push((full, entry_ino, depth + 1));
             }
-        }
+            true
+        });
     }
     Ok(results)
 }
@@ -1236,8 +1228,6 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
 /// Recursive case-insensitive full-text grep across UTF-8 config/log files on ext4 SSDs
 /// (designed for offline rescue inspection of `/etc`, `/var/log`, `/boot`, or user projects).
 pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'static str> {
-    use core::fmt::Write as _;
-
     let (vol, rel, start_ino) = resolve_vol_and_inode(dir)?;
     let pat = pattern.trim();
     if pat.is_empty() {
@@ -1263,19 +1253,13 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             if hits >= limit || files_scanned >= 256 {
                 break;
             }
-            if e.name.starts_with('.') || e.name == "target" || e.name == "node_modules" {
+            if ext4_is_skipped_search_dir(&e.name) {
                 continue;
             }
             if e.is_dir {
                 if depth < 3 {
-                    let mut full = String::with_capacity(
-                        (if cur_path == "/" { 1 } else { cur_path.len() + 1 }) + e.name.len(),
-                    );
-                    if cur_path != "/" {
-                        full.push_str(&cur_path);
-                    }
-                    full.push('/');
-                    full.push_str(&e.name);
+                    let mut full = String::new();
+                    ext4_write_joined_path_into(&cur_path, &e.name, false, &mut full);
                     stack.push((full, e.inode, depth + 1));
                 }
                 continue;
@@ -1298,25 +1282,13 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             if data.iter().take(512).any(|&b| b == 0) {
                 continue; // skip binary files
             }
-            let Ok(text) = core::str::from_utf8(&data) else {
+            let Ok(text) = core::str::from_utf8(data) else {
                 continue;
             };
             for (li, line) in text.lines().enumerate() {
                 if ascii_contains_ignore_case(line, pat) {
-                    let trimmed = line.trim();
-                    let snippet = if trimmed.len() > 140 {
-                        let mut cut = 140;
-                        while cut > 0 && !trimmed.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        &trimmed[..cut]
-                    } else {
-                        trimmed
-                    };
-                    if cur_path != "/" {
-                        out.push_str(&cur_path);
-                    }
-                    let _ = writeln!(out, "/{}:{}: {}", e.name, li + 1, snippet);
+                    let snippet = ext4_truncate_utf8_at_max(line.trim(), 140);
+                    write_ext4_grep_hit_line_into(&mut out, &cur_path, &e.name, li + 1, snippet);
                     hits += 1;
                     if hits >= limit || out.len() >= 2600 {
                         break;
@@ -1326,13 +1298,10 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
         }
     }
     if hits == 0 {
-        let _ = write!(
-            out,
-            "0 matches for '{pattern}' under {dir} (scanned {files_scanned} files)",
-        );
+        write_ext4_grep_zero_summary_into(&mut out, pattern, dir, files_scanned);
         Ok(out)
     } else {
-        let _ = write!(out, "({hits} match(es) across {files_scanned} scanned files)");
+        write_ext4_grep_hits_summary_into(&mut out, hits, files_scanned);
         Ok(out)
     }
 }
@@ -1559,7 +1528,7 @@ impl OpenFile {
             return Err("ext4 partition not 4 KiB-aligned");
         }
 
-        let mut extents: Vec<cranos_runtime::block_volume::PhysicalExtent> = Vec::new();
+        let mut extents: Vec<cranos_runtime::block_volume::PhysicalExtent> = Vec::with_capacity(8);
         let mut pos = 0u64;
         while pos < required_bytes {
             let (es, ee, phys_rel, unwritten) = self.lookup_extent(vol, pos)?;
@@ -1608,16 +1577,8 @@ impl OpenFile {
 pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
     let (vol, rel) = resolve_vol_and_path(path)?;
     let names = vol.resolve_path_depth(rel, 0)?.1;
-    let total_len: usize = names.iter().map(|n| 1 + n.len()).sum::<usize>().max(1);
-    let mut joined = String::with_capacity(total_len);
-    if names.is_empty() {
-        joined.push('/');
-    } else {
-        for name in &names {
-            joined.push('/');
-            joined.push_str(name);
-        }
-    }
+    let mut joined = String::new();
+    ext4_write_joined_components_into(&names, &mut joined);
     Ok((vol.disk_idx, vol.part_byte_start, joined))
 }
 
@@ -1655,11 +1616,7 @@ pub struct DiscoveredContainerImage {
 }
 
 fn valid_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 48
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    ext4_is_valid_container_ident(s)
 }
 
 fn nested_parse_super(file: &mut crate::svm_mmio::GuestDiskFile) -> Option<Ext4Super> {
@@ -1693,10 +1650,17 @@ fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     Some(Inode::parse(&raw))
 }
 
-/// Reads the first 256 KiB of a directory or a file in a container image.
-fn nested_read_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, inode: &Inode) -> Option<Vec<u8>> {
+/// Reads the first 256 KiB of a directory or a file in a container image into `out`,
+/// reusing its heap buffer across consecutive directory hops.
+fn nested_read_bytes_into(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    inode: &Inode,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let total = (inode.size as usize).min(256 * 1024);
-    let mut out = vec![0u8; total];
+    out.clear();
+    out.resize(total, 0);
     let bs = sb.block_size;
     if (inode.flags & EXT4_EXTENTS_FL) != 0 {
         let node = &inode.block_data;
@@ -1720,7 +1684,7 @@ fn nested_read_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
             let len = ((ee_len * bs) as usize).min(total - dst_start);
             let _ = file.read_at(phys_blk * bs, &mut out[dst_start..dst_start + len]);
         }
-        Some(out)
+        Some(())
     } else {
         for i in 0..12usize {
             let dst_start = i * (bs as usize);
@@ -1734,37 +1698,40 @@ fn nested_read_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
             let len = (bs as usize).min(total - dst_start);
             let _ = file.read_at(blk * bs, &mut out[dst_start..dst_start + len]);
         }
-        Some(out)
+        Some(())
     }
 }
 
-fn nested_read_dir_bytes(
+fn nested_read_dir_bytes_into(
     file: &mut crate::svm_mmio::GuestDiskFile,
     sb: &Ext4Super,
     dir_ino: u32,
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let inode = nested_read_inode(file, sb, dir_ino).filter(Inode::is_dir)?;
-    nested_read_bytes(file, sb, &inode)
+    nested_read_bytes_into(file, sb, &inode, out)
 }
 
-fn nested_find_child(
+fn nested_find_child_with_buf(
     file: &mut crate::svm_mmio::GuestDiskFile,
     sb: &Ext4Super,
     dir_ino: u32,
     target: &[u8],
+    scratch: &mut Vec<u8>,
 ) -> Option<u32> {
-    let data = nested_read_dir_bytes(file, sb, dir_ino)?;
-    find_ext4_dir_entry_multi_block(&data, sb.block_size as usize, target)
+    nested_read_dir_bytes_into(file, sb, dir_ino, scratch)?;
+    find_ext4_dir_entry_multi_block(scratch, sb.block_size as usize, target)
 }
 
-fn nested_list_dir(
+fn nested_list_dir_with_buf(
     file: &mut crate::svm_mmio::GuestDiskFile,
     sb: &Ext4Super,
     dir_ino: u32,
+    scratch: &mut Vec<u8>,
 ) -> Option<Vec<(String, u32)>> {
-    let data = nested_read_dir_bytes(file, sb, dir_ino)?;
+    nested_read_dir_bytes_into(file, sb, dir_ino, scratch)?;
     let mut out = Vec::new();
-    for (entry_ino, name_bytes) in Ext4DirEntryIter::new(&data, sb.block_size as usize) {
+    for (entry_ino, name_bytes) in Ext4DirEntryIter::new(scratch, sb.block_size as usize) {
         if let Ok(name) = core::str::from_utf8(name_bytes) {
             out.push((String::from(name), entry_ino));
         }
@@ -1787,13 +1754,14 @@ fn inspect_container_image(
     size_bytes: u64,
 ) -> Option<DiscoveredContainerImage> {
     let sb = nested_parse_super(&mut file)?;
-    let root_data = nested_read_dir_bytes(&mut file, &sb, ROOT_INO)?;
-    let root = scan_ext4_root_markers(&root_data, sb.block_size as usize);
+    let mut dir_scratch = Vec::new();
+    nested_read_dir_bytes_into(&mut file, &sb, ROOT_INO, &mut dir_scratch)?;
+    let root = scan_ext4_root_markers(&dir_scratch, sb.block_size as usize);
 
     let mut programs: Vec<String> = Vec::new();
     let mut program_types: Vec<ProgramTypes> = Vec::new();
     if let Some(aino) = root.apps_ino
-        && let Some(entries) = nested_list_dir(&mut file, &sb, aino)
+        && let Some(entries) = nested_list_dir_with_buf(&mut file, &sb, aino, &mut dir_scratch)
     {
         for (name, _) in &entries {
             if let Some(stem) = name.strip_suffix(".sh")
@@ -1807,8 +1775,11 @@ fn inspect_container_image(
                         .find(|(n, _)| n.strip_suffix(".open") == Some(stem))
                         .and_then(|(_, ino)| nested_read_inode(&mut file, &sb, *ino))
                         .filter(|inode| inode.is_regular() && inode.size as usize <= MAX_TYPES_BYTES)
-                        .and_then(|inode| nested_read_bytes(&mut file, &sb, &inode))
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                        .and_then(|inode| {
+                            let mut open_buf = Vec::new();
+                            nested_read_bytes_into(&mut file, &sb, &inode, &mut open_buf)?;
+                            Some(ext4_bytes_to_string_lossy_zero_copy(open_buf))
+                        });
                     program_types.push(ProgramTypes::new(&image, stem, text.as_deref()));
                 }
             }
@@ -1818,8 +1789,10 @@ fn inspect_container_image(
 
     let etc = root
         .etc_ino
-        .and_then(|eino| nested_read_dir_bytes(&mut file, &sb, eino))
-        .map(|data| scan_ext4_etc_markers(&data, sb.block_size as usize))
+        .and_then(|eino| {
+            nested_read_dir_bytes_into(&mut file, &sb, eino, &mut dir_scratch)?;
+            Some(scan_ext4_etc_markers(&dir_scratch, sb.block_size as usize))
+        })
         .unwrap_or_default();
     if !etc.is_guest && programs.is_empty() {
         return None;
@@ -1850,9 +1823,10 @@ pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Opti
     let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path)?;
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
-    let root_data = nested_read_dir_bytes(&mut file, &sb, ROOT_INO).ok_or_else(broken)?;
+    let mut scratch = Vec::new();
+    nested_read_dir_bytes_into(&mut file, &sb, ROOT_INO, &mut scratch).ok_or_else(broken)?;
     let Some(ino) = find_ext4_dir_entry_multi_block(
-        &root_data,
+        &scratch,
         sb.block_size as usize,
         file_name.as_bytes(),
     ) else {
@@ -1861,8 +1835,8 @@ pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Opti
     let inode = nested_read_inode(&mut file, &sb, ino)
         .filter(Inode::is_regular)
         .ok_or_else(broken)?;
-    let bytes = nested_read_bytes(&mut file, &sb, &inode).ok_or_else(broken)?;
-    String::from_utf8(bytes).map(Some).map_err(|_| broken())
+    nested_read_bytes_into(&mut file, &sb, &inode, &mut scratch).ok_or_else(broken)?;
+    String::from_utf8(scratch).map(Some).map_err(|_| broken())
 }
 
 /// The names in the folder `folder` of a container image.
@@ -1870,10 +1844,11 @@ pub fn container_folder(disk_path: &str, folder: &str) -> Option<Vec<String>> {
     let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path).ok()?;
     let sb = nested_parse_super(&mut file)?;
     let mut ino = ROOT_INO;
+    let mut scratch = Vec::new();
     for part in folder.split('/') {
-        ino = nested_find_child(&mut file, &sb, ino, part.as_bytes())?;
+        ino = nested_find_child_with_buf(&mut file, &sb, ino, part.as_bytes(), &mut scratch)?;
     }
-    let entries = nested_list_dir(&mut file, &sb, ino)?;
+    let entries = nested_list_dir_with_buf(&mut file, &sb, ino, &mut scratch)?;
     Some(entries.into_iter().map(|(name, _)| name).collect())
 }
 
@@ -1885,7 +1860,9 @@ pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     let Some(sb) = nested_parse_super(&mut file) else {
         return false;
     };
-    nested_find_child(&mut file, &sb, ROOT_INO, file_name.as_bytes()).is_some()
+    let mut scratch = Vec::new();
+    nested_find_child_with_buf(&mut file, &sb, ROOT_INO, file_name.as_bytes(), &mut scratch)
+        .is_some()
 }
 
 /// Scans `vol0:/cranos/*.img` for installed CranOS Linux container ext4 images and inspects
@@ -1925,15 +1902,17 @@ pub fn read_container_app_file(disk_path: &str, name: &str) -> Result<Option<Vec
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
     let mut ino = ROOT_INO;
+    let mut scratch = Vec::new();
     for part in ["apps", name] {
-        let dir_data = nested_read_dir_bytes(&mut file, &sb, ino).ok_or_else(broken)?;
+        nested_read_dir_bytes_into(&mut file, &sb, ino, &mut scratch).ok_or_else(broken)?;
         let Some(found) =
-            find_ext4_dir_entry_multi_block(&dir_data, sb.block_size as usize, part.as_bytes())
+            find_ext4_dir_entry_multi_block(&scratch, sb.block_size as usize, part.as_bytes())
         else {
             return Ok(None);
         };
         ino = found;
     }
     let inode = nested_read_inode(&mut file, &sb, ino).filter(Inode::is_regular).ok_or_else(broken)?;
-    nested_read_bytes(&mut file, &sb, &inode).ok_or_else(broken).map(Some)
+    nested_read_bytes_into(&mut file, &sb, &inode, &mut scratch).ok_or_else(broken)?;
+    Ok(Some(scratch))
 }

@@ -17,6 +17,10 @@ use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     write_xhci_port_bound_err_into, write_xhci_port_range_err_into, write_xhci_setup_err_into,
     write_xhci_xfer_err_into,
 };
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    XhciDmaPageList, xhci_collect_connected_ports, xhci_ep_dci, xhci_hub_port_changed,
+    xhci_intr_interval,
+};
 use cranos_runtime::hid_mouse::MouseReport;
 use cranos_runtime::usb_generic::{
     Ep0TransferOutcome, GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_DMA_BYTES,
@@ -242,9 +246,12 @@ impl Hub {
         changes.listens = false;
         let len = (changes.len as usize).saturating_sub(rest);
         let bits = unsafe { core::slice::from_raw_parts((self.buf + HUB_CHANGES_AT) as *const u8, len) };
-        let has = |number: usize| bits.get(number / 8).is_some_and(|byte| byte & 1 << (number % 8) != 0);
-        self.has_news |= has(0);
-        self.ports.iter_mut().enumerate().filter(|(index, _)| has(index + 1)).for_each(|(_, port)| port.has_news());
+        self.has_news |= xhci_hub_port_changed(bits, 0);
+        self.ports
+            .iter_mut()
+            .enumerate()
+            .filter(|(index, _)| xhci_hub_port_changed(bits, index + 1))
+            .for_each(|(_, port)| port.has_news());
         true
     }
 }
@@ -253,20 +260,6 @@ impl Hub {
 pub fn format_port(port: u8, route: u32) -> String {
     let mut buf = [0u8; 24];
     String::from(format_usb_port_into(port, route, &mut buf))
-}
-
-fn xhci_intr_interval(speed: u32, raw_interval: u8) -> u32 {
-    match speed {
-        1 | 2 => {
-            let ms = (raw_interval as u32).clamp(1, 255);
-            let mut p = 0u32;
-            while (1u32 << p) < ms && p < 8 {
-                p += 1;
-            }
-            (p + 3).clamp(3, 10)
-        }
-        _ => (raw_interval as u32).saturating_sub(1).clamp(0, 15),
-    }
 }
 
 const RING_LEN: usize = 64;
@@ -640,8 +633,8 @@ struct GenericUsbDevice {
 }
 
 impl GenericUsbDevice {
-    fn dma_pages(&self) -> Vec<u64> {
-        let mut pages = Vec::new();
+    fn dma_pages(&self) -> XhciDmaPageList {
+        let mut pages = XhciDmaPageList::new();
         if self.ep0_dma_phys != 0 {
             pages.push(self.ep0_dma_phys);
         }
@@ -2539,7 +2532,8 @@ impl XhciController {
                 Some(stopped) => stopped,
                 None => self.disable_slot_confirmed(dev.slot_id),
             };
-            self.generic_dma_pool.release(&dev.dma_pages(), hw_stopped);
+            self.generic_dma_pool
+                .release(dev.dma_pages().as_slice(), hw_stopped);
         }
         for stick in gone_sticks {
             kprintln!("[xhci] Unplugged USB Mass Storage on port {name}");
@@ -3692,7 +3686,7 @@ impl XhciController {
         parsed: ParsedGenericUsb,
         raw_cfg: &[u8],
     ) -> ProbeOutcome {
-        let mut allocated_pages: Vec<u64> = Vec::new();
+        let mut allocated_pages = XhciDmaPageList::new();
         let Some(ep0_dma_phys) = self.alloc_generic_dma_page() else {
             self.disable_slot(slot_id);
             return ProbeOutcome::Retryable;
@@ -3706,20 +3700,17 @@ impl XhciController {
         for iface in parsed.interfaces {
             let mut eps = Vec::with_capacity(iface.endpoints.len());
             for ep in iface.endpoints {
-                let is_in = (ep.ep_addr & 0x80) != 0;
-                let ep_num = ep.ep_addr & 0x0F;
-                let dci = if is_in { ep_num * 2 + 1 } else { ep_num * 2 };
-                if !(2..32).contains(&dci) {
+                let Some(dci) = xhci_ep_dci(ep.ep_addr) else {
                     continue;
-                }
+                };
                 let Some(ring_phys) = self.alloc_generic_dma_page() else {
-                    self.generic_dma_pool.release(&allocated_pages, true);
+                    self.generic_dma_pool.release(allocated_pages.as_slice(), true);
                     self.disable_slot(slot_id);
                     return ProbeOutcome::Retryable;
                 };
                 allocated_pages.push(ring_phys);
                 let Some(dma_phys) = self.alloc_generic_dma_page() else {
-                    self.generic_dma_pool.release(&allocated_pages, true);
+                    self.generic_dma_pool.release(allocated_pages.as_slice(), true);
                     self.disable_slot(slot_id);
                     return ProbeOutcome::Retryable;
                 };
@@ -3745,7 +3736,8 @@ impl XhciController {
             });
         }
         if ep_total == 0 {
-            self.generic_dma_pool.release(&allocated_pages, true);
+            self.generic_dma_pool
+                .release(allocated_pages.as_slice(), true);
             self.disable_slot(slot_id);
             return ProbeOutcome::NonHid;
         }
@@ -3785,7 +3777,8 @@ impl XhciController {
             .is_none()
         {
             let stopped = self.disable_slot_confirmed(slot_id);
-            self.generic_dma_pool.release(&allocated_pages, stopped);
+            self.generic_dma_pool
+                .release(allocated_pages.as_slice(), stopped);
             return ProbeOutcome::Retryable;
         }
 
@@ -4841,13 +4834,8 @@ pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
                     connected_mask |= 1u64 << port;
                 }
             }
-            let mut connected = Vec::with_capacity(connected_mask.count_ones() as usize);
-            let mut m = connected_mask;
-            while m != 0 {
-                let port = m.trailing_zeros() as u8;
-                m &= m - 1;
-                connected.push(port);
-            }
+            let mut connected = Vec::new();
+            xhci_collect_connected_ports(connected_mask, &mut connected);
             out.push((
                 ctrl.pci_loc.0,
                 ctrl.pci_loc.1,

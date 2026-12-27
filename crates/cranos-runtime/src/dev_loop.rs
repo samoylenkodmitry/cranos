@@ -572,6 +572,9 @@ impl SourceSnapshotStore {
         // deletions (permits atomic file-to-directory replacement and catches non-adjacent keys
         // such as `code`, `code-extra.rs`, `code/lib.rs`).
         for path in files.keys() {
+            if !path.as_bytes().contains(&b'/') {
+                continue;
+            }
             let mut prefix = path.as_str();
             while let Some((dir, _)) = prefix.rsplit_once('/') {
                 if files.contains_key(dir) {
@@ -589,15 +592,25 @@ impl SourceSnapshotStore {
         let sha256 = compute_snapshot_sha256(&files);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        while self.snapshots.len() >= MAX_SOURCE_SNAPSHOTS {
-            self.snapshots.remove(0);
+        if self.snapshots.len() >= MAX_SOURCE_SNAPSHOTS {
+            let excess = self.snapshots.len() - MAX_SOURCE_SNAPSHOTS;
+            if excess > 0 {
+                self.snapshots.drain(0..excess);
+            }
+            self.snapshots.rotate_left(1);
+            let slot = self.snapshots.last_mut().expect("non-empty snapshots");
+            slot.id = id;
+            slot.parent_id = parent_id;
+            slot.sha256 = sha256;
+            slot.files = files;
+        } else {
+            self.snapshots.push(SourceSnapshot {
+                id,
+                parent_id,
+                sha256,
+                files,
+            });
         }
-        self.snapshots.push(SourceSnapshot {
-            id,
-            parent_id,
-            sha256,
-            files,
-        });
         Ok(self.snapshots.len() - 1)
     }
 
@@ -1073,7 +1086,8 @@ impl DevLedger {
                 self.chain_anchor_id = evicted.id;
                 self.chain_anchor_hash = evicted.entry_hash;
             }
-            let mut reused = self.receipts.remove(0);
+            self.receipts.rotate_left(1);
+            let reused = self.receipts.last_mut().expect("non-empty receipts");
             self.chain_anchor_id = reused.id;
             self.chain_anchor_hash = reused.entry_hash;
             reused.id = id;
@@ -1092,8 +1106,7 @@ impl DevLedger {
             reused.parent_receipt_id = input.parent_receipt_id;
             sanitize_bounded_utf8_into(input.detail, MAX_RECEIPT_DETAIL_BYTES, &mut reused.detail);
             reused.prev_hash = prev_hash;
-            reused.entry_hash = compute_receipt_hash(&reused);
-            self.receipts.push(reused);
+            reused.entry_hash = compute_receipt_hash(reused);
         } else {
             let mut receipt = DevReceipt {
                 id,
@@ -1310,21 +1323,31 @@ impl DevLedger {
 
     /// Decodes and verifies a `CRNDEV01` binary envelope into `self`, reusing receipt buffers.
     pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), String> {
-        let res = self.decode_inner(raw);
+        let res = self.decode_inner(raw, true);
         if res.is_err() {
             self.reset_empty();
         }
         res
     }
 
-    fn decode_inner(&mut self, raw: &[u8]) -> Result<(), String> {
+    fn decode_verified_into(&mut self, raw: &[u8]) -> Result<(), String> {
+        let res = self.decode_inner(raw, false);
+        if res.is_err() {
+            self.reset_empty();
+        }
+        res
+    }
+
+    fn decode_inner(&mut self, raw: &[u8], verify_integrity: bool) -> Result<(), String> {
         if raw.len() < 8 + 4 + 8 + 8 + 8 + 32 + 4 + 8 + 4 + 4 || raw.len() > MAX_DEV_STORE_BYTES {
             return Err(String::from("dev ledger blob length out of bounds"));
         }
         let body = &raw[..raw.len() - 4];
-        let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
-        if crc32_ieee(body) != expected_crc {
-            return Err(String::from("dev ledger CRC32 mismatch"));
+        if verify_integrity {
+            let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+            if crc32_ieee(body) != expected_crc {
+                return Err(String::from("dev ledger CRC32 mismatch"));
+            }
         }
         let mut cur = Cursor::new(body);
         if cur.take(8)? != DEV_STORE_MAGIC {
@@ -1416,7 +1439,11 @@ impl DevLedger {
         if cur.remaining() != 0 {
             return Err(String::from("trailing bytes in dev ledger envelope"));
         }
-        self.verify_chain()
+        if verify_integrity {
+            self.verify_chain()
+        } else {
+            Ok(())
+        }
     }
 
     fn matches_with_generation(&self, other: &Self, expected_gen: u64) -> bool {
@@ -1742,23 +1769,60 @@ impl DevPersistError {
     }
 }
 
+/// Validates two borrowed `CRNDEV01` bank slices with zero intermediate `DevLedger` allocation,
+/// decoding only the highest-generation valid bank into caller-owned `out`.
+///
+/// Returns `(active_bank, corrupt_banks)`.
+pub fn restore_ledger_from_slices_into(
+    bank0: Option<&[u8]>,
+    bank1: Option<&[u8]>,
+    out: &mut DevLedger,
+) -> (Option<usize>, usize) {
+    let banks = [bank0, bank1];
+    let mut best: Option<(usize, u64, &[u8])> = None;
+    let mut corrupt_banks = 0usize;
+    for (bank, slot) in banks.into_iter().enumerate() {
+        let Some(raw) = slot else { continue };
+        match DevLedger::verify_encoded_bytes(raw) {
+            Ok((gen_id, _)) => {
+                if best.is_none_or(|(_, cur_gen, _)| gen_id > cur_gen) {
+                    best = Some((bank, gen_id, raw));
+                }
+            }
+            Err(_) => {
+                corrupt_banks += 1;
+            }
+        }
+    }
+    if let Some((bank, _, raw)) = best
+        && out.decode_verified_into(raw).is_ok()
+    {
+        return (Some(bank), corrupt_banks);
+    }
+    out.generation = 0;
+    out.next_receipt_id = 1;
+    out.chain_anchor_id = 0;
+    out.chain_anchor_hash = [0u8; 32];
+    out.receipts.clear();
+    (None, corrupt_banks)
+}
+
 /// Loads both `CRANDEV0.DAT` and `CRANDEV1.DAT`, verifies CRC32 + SHA-256 hash chains, and
 /// returns the highest-generation valid bank (falling back safely if one bank was torn by power loss).
 pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
-    let mut best: Option<(usize, DevLedger)> = None;
+    let mut best: Option<(usize, u64, Vec<u8>)> = None;
     let mut unreadable_banks = 0usize;
     let mut corrupt_banks = 0usize;
     let mut warnings = Vec::new();
     for (bank, name) in DEV_STORE_BANKS.iter().enumerate() {
         match io.read_bank(name) {
-            Ok(Some(raw)) => match DevLedger::decode(&raw) {
-                Ok(ledger) => {
-                    let take = match &best {
-                        None => true,
-                        Some((_, cur)) => ledger.generation > cur.generation,
-                    };
-                    if take {
-                        best = Some((bank, ledger));
+            Ok(Some(raw)) => match DevLedger::verify_encoded_bytes(&raw) {
+                Ok((gen_id, _)) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, cur_gen, _)| gen_id > *cur_gen)
+                    {
+                        best = Some((bank, gen_id, raw));
                     }
                 }
                 Err(err) => {
@@ -1774,13 +1838,34 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
         }
     }
     match best {
-        Some((bank, ledger)) => RestoredDevLedger {
-            ledger,
-            active_bank: Some(bank),
-            unreadable_banks,
-            corrupt_banks,
-            warnings,
-        },
+        Some((bank, _, raw)) => {
+            let mut ledger = DevLedger::new();
+            match ledger.decode_verified_into(&raw) {
+                Ok(()) => RestoredDevLedger {
+                    ledger,
+                    active_bank: Some(bank),
+                    unreadable_banks,
+                    corrupt_banks,
+                    warnings,
+                },
+                Err(err) => {
+                    corrupt_banks += 1;
+                    warnings.push(err_bank_warning(
+                        bank,
+                        DEV_STORE_BANKS[bank],
+                        ") invalid: ",
+                        &err,
+                    ));
+                    RestoredDevLedger {
+                        ledger: DevLedger::new(),
+                        active_bank: None,
+                        unreadable_banks,
+                        corrupt_banks,
+                        warnings,
+                    }
+                }
+            }
+        }
         None => RestoredDevLedger {
             ledger: DevLedger::new(),
             active_bank: None,

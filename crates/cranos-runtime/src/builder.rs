@@ -458,17 +458,26 @@ pub fn prepare_build_outputs_into(
         if rel == ".vm_log.txt" {
             saw_log = true;
             let tail = reusable_log.get_or_insert_with(String::new);
-            let text = alloc::string::String::from_utf8_lossy(data);
             tail.clear();
-            if text.len() > 6000 {
-                let mut start = text.len() - 6000;
-                while !text.is_char_boundary(start) {
+            if data.len() > 6000 {
+                // Fast O(6000) tail scan: avoid validating or allocating lossy UTF-8 over
+                // multi-megabyte log prefixes that are immediately discarded.
+                let mut start = data.len() - 6000;
+                while start < data.len() && (data[start] & 0xC0) == 0x80 {
                     start += 1;
                 }
                 tail.push_str("...");
-                tail.push_str(&text[start..]);
+                match core::str::from_utf8(&data[start..]) {
+                    Ok(s) => tail.push_str(s),
+                    Err(_) => {
+                        tail.push_str(&alloc::string::String::from_utf8_lossy(&data[start..]))
+                    }
+                }
             } else {
-                tail.push_str(&text);
+                match core::str::from_utf8(data) {
+                    Ok(s) => tail.push_str(s),
+                    Err(_) => tail.push_str(&alloc::string::String::from_utf8_lossy(data)),
+                }
             }
             continue;
         }
@@ -1100,10 +1109,9 @@ pub fn normalize_ram_path(raw: &str) -> String {
     out
 }
 
-/// Reusable-buffer variant of [`preflight_ram_writes`] updating `out` in place.
-pub fn preflight_ram_writes_into(
-    existing_paths: &[String],
-    writes: &[(String, String)],
+fn preflight_ram_writes_impl<E: AsRef<str>, P: AsRef<str>, B: AsRef<str>>(
+    existing_paths: &[E],
+    writes: &[(P, B)],
     out: &mut Vec<(String, String)>,
 ) -> Result<(), &'static str> {
     if writes.is_empty() {
@@ -1124,14 +1132,14 @@ pub fn preflight_ram_writes_into(
     };
     let ex_mask = ex_slots.len() - 1;
     for (idx, full) in existing_paths.iter().enumerate() {
-        if let Some(rel) = full.strip_prefix("/ram/") {
+        if let Some(rel) = full.as_ref().strip_prefix("/ram/") {
             let h = fnv1a_32_str(rel);
             let mut pos = (h as usize) & ex_mask;
             let mut dup = false;
             while ex_slots[pos].index_plus_1 != 0 {
                 let prev = (ex_slots[pos].index_plus_1 - 1) as usize;
                 if ex_slots[pos].hash == h
-                    && existing_paths[prev].strip_prefix("/ram/") == Some(rel)
+                    && existing_paths[prev].as_ref().strip_prefix("/ram/") == Some(rel)
                 {
                     dup = true;
                     break;
@@ -1161,7 +1169,8 @@ pub fn preflight_ram_writes_into(
     let mut new_files = 0usize;
 
     for (raw_path, body) in writes {
-        let stripped = normalize_ram_stripped(raw_path);
+        let stripped = normalize_ram_stripped(raw_path.as_ref());
+        let body = body.as_ref();
         if stripped.is_empty() {
             out.clear();
             return Err("filename cannot be empty");
@@ -1193,7 +1202,7 @@ pub fn preflight_ram_writes_into(
         while ex_slots[epos].index_plus_1 != 0 {
             let eidx = (ex_slots[epos].index_plus_1 - 1) as usize;
             if ex_slots[epos].hash == h
-                && existing_paths[eidx].strip_prefix("/ram/") == Some(stripped)
+                && existing_paths[eidx].as_ref().strip_prefix("/ram/") == Some(stripped)
             {
                 in_existing = true;
                 break;
@@ -1218,7 +1227,7 @@ pub fn preflight_ram_writes_into(
             let mut norm = String::with_capacity(5 + stripped.len());
             norm.push_str("/ram/");
             norm.push_str(stripped);
-            out.push((norm, body.clone()));
+            out.push((norm, String::from(body)));
         }
         pl_slots[ppos] = StrHashSlot {
             hash: h,
@@ -1229,6 +1238,25 @@ pub fn preflight_ram_writes_into(
 
     out.truncate(planned_len);
     Ok(())
+}
+
+/// Reusable-buffer variant of [`preflight_ram_writes`] accepting borrowed `&str` slices so
+/// callers avoid allocating temporary `String` inputs.
+pub fn preflight_ram_writes_borrowed_into(
+    existing_paths: &[&str],
+    writes: &[(&str, &str)],
+    out: &mut Vec<(String, String)>,
+) -> Result<(), &'static str> {
+    preflight_ram_writes_impl(existing_paths, writes, out)
+}
+
+/// Reusable-buffer variant of [`preflight_ram_writes`] updating `out` in place.
+pub fn preflight_ram_writes_into(
+    existing_paths: &[String],
+    writes: &[(String, String)],
+    out: &mut Vec<(String, String)>,
+) -> Result<(), &'static str> {
+    preflight_ram_writes_impl(existing_paths, writes, out)
 }
 
 /// Preflights a batch of `/ram` writes against existing normalized paths, the `256 KiB` file cap,
@@ -1640,21 +1668,27 @@ impl Builds {
         {
             return Err("invalid kernel_output path");
         }
-        let mut outputs = Vec::with_capacity(files.len());
+        let mut elf_count = 0usize;
         let mut has_kernel = kernel.is_none();
-        for (name, data) in files {
-            if !is_control_output(&name) && data.starts_with(b"\x7fELF") {
+        for (name, data) in &files {
+            if !is_control_output(name) && data.starts_with(b"\x7fELF") {
+                elf_count += 1;
                 if !has_kernel && kernel.as_deref() == Some(name.as_str()) {
                     has_kernel = true;
                 }
-                outputs.push((name, data));
             }
         }
         if !has_kernel {
             return Err("declared kernel output missing");
         }
+        self.outputs.clear();
+        self.outputs.reserve(elf_count);
+        for (name, data) in files {
+            if !is_control_output(&name) && data.starts_with(b"\x7fELF") {
+                self.outputs.push((name, data));
+            }
+        }
         self.backend = Some(backend);
-        self.outputs = outputs;
         self.kernel = kernel;
         Ok(())
     }

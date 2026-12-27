@@ -6,15 +6,14 @@
 //! Pure `#![no_std]` + `alloc` implementation with zero raw pointer arithmetic or unverified
 //! shortcuts so identical enforcement runs inside `cranos-kernel` and host integration tests.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::shader_handles::{
-    CrnpStageKey, CrnvBlob, OpaqueShaderHandle, ShaderHandleAttribution, ShaderHandleRegistry,
-    ShaderPackId, ShaderPackScope, ShaderRegistryError, ShaderSourceKind, SurfaceId, SurfaceScope,
-    encode_crnp_v2_pack, fnv1a64, is_supported_sm, parse_crnv,
+    CRNP_MAGIC, CrnpStageKey, CrnvBlob, OpaqueShaderHandle, ShaderHandleAttribution,
+    ShaderHandleRegistry, ShaderPackId, ShaderPackScope, ShaderRegistryError, ShaderSourceKind,
+    SurfaceId, SurfaceScope, fnv1a64, is_supported_sm, parse_crnv,
 };
 
 const FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
@@ -725,14 +724,52 @@ pub fn validate_spirv_binary(
     })
 }
 
+fn encode_crnp_v2_pack_into(
+    sm: u32,
+    compiler_id: u64,
+    entries: &[(CrnpStageKey, &[u8])],
+    out: &mut Vec<u8>,
+) {
+    let header_size = 24 + entries.len() * 32;
+    let mut payload_len = 0usize;
+    for &(_, blob) in entries {
+        payload_len = (payload_len + 3) & !3;
+        payload_len += blob.len();
+    }
+    out.clear();
+    out.reserve(header_size + payload_len);
+    for w in [CRNP_MAGIC, 2u32, sm, entries.len() as u32] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(&compiler_id.to_le_bytes());
+    let mut cursor = header_size;
+    for &(key, blob) in entries {
+        cursor = (cursor + 3) & !3;
+        out.extend_from_slice(&key.source_hash.to_le_bytes());
+        out.extend_from_slice(&key.overrides_hash.to_le_bytes());
+        out.extend_from_slice(&key.entry_hash.to_le_bytes());
+        out.extend_from_slice(&(cursor as u32).to_le_bytes());
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        cursor += blob.len();
+    }
+    for &(_, blob) in entries {
+        let pad = (4 - (out.len() & 3)) & 3;
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 3][..pad]);
+        }
+        out.extend_from_slice(blob);
+    }
+}
+
 /// Registers a compiled `CRNV` stage into `ShaderPackScope::Session` owned by `req.owner`,
-/// indexing both the WGSL source digest and optional Naga IR structural digest under the active
-/// pinned `compiler_id`, and immediately mints a surface-scoped opaque handle.
-pub fn bind_session_shader<P, F>(
+/// encoding the `CRNP v2` pack into caller-owned `pack_scratch` to eliminate per-call pack
+/// buffer allocations.
+pub fn bind_session_shader_into<P, F>(
     registry: &mut ShaderHandleRegistry<P>,
     req: &ValidatedWgslRequest<'_>,
     naga_hash: Option<u64>,
     crnv: &[u8],
+    pack_scratch: &mut Vec<u8>,
     mut build_payload: F,
 ) -> Result<(SessionShaderBinding, Vec<(ShaderHandleAttribution, P)>), WgslPipelineError>
 where
@@ -769,11 +806,16 @@ where
         entries_len = 2;
     }
     let compiler_id = registry.expected_compiler_id();
-    let pack = encode_crnp_v2_pack(req.target_sm, compiler_id, &entries_buf[..entries_len]);
+    encode_crnp_v2_pack_into(
+        req.target_sm,
+        compiler_id,
+        &entries_buf[..entries_len],
+        pack_scratch,
+    );
     let (pack_id, _, reclaimed) = registry.register_pack(
         ShaderPackScope::Session,
         SurfaceScope::Surface(req.owner),
-        &pack,
+        pack_scratch,
     )?;
     let handle = match registry.resolve_and_mint(
         SurfaceScope::Surface(req.owner),
@@ -806,6 +848,30 @@ where
         },
         reclaimed,
     ))
+}
+
+/// Registers a compiled `CRNV` stage into `ShaderPackScope::Session` owned by `req.owner`,
+/// indexing both the WGSL source digest and optional Naga IR structural digest under the active
+/// pinned `compiler_id`, and immediately mints a surface-scoped opaque handle.
+pub fn bind_session_shader<P, F>(
+    registry: &mut ShaderHandleRegistry<P>,
+    req: &ValidatedWgslRequest<'_>,
+    naga_hash: Option<u64>,
+    crnv: &[u8],
+    build_payload: F,
+) -> Result<(SessionShaderBinding, Vec<(ShaderHandleAttribution, P)>), WgslPipelineError>
+where
+    F: FnMut(&CrnvBlob<'_>) -> Result<P, WgslPipelineError>,
+{
+    let mut pack_scratch = Vec::new();
+    bind_session_shader_into(
+        registry,
+        req,
+        naga_hash,
+        crnv,
+        &mut pack_scratch,
+        build_payload,
+    )
 }
 
 #[inline]
@@ -1327,6 +1393,17 @@ fn parse_json_fields_single_pass(trimmed: &str) -> Result<ParsedJsonFields, Wgsl
     Ok(fields)
 }
 
+#[cold]
+fn err_invalid_int(field: &str, raw: &str) -> WgslPipelineError {
+    let mut msg = String::with_capacity(20 + field.len() + raw.len());
+    msg.push_str("invalid ");
+    msg.push_str(field);
+    msg.push_str(" integer '");
+    msg.push_str(raw);
+    msg.push('\'');
+    WgslPipelineError::InvalidRequest(msg)
+}
+
 fn parse_u64_strict(raw: &str, field: &str) -> Result<u64, WgslPipelineError> {
     let t = raw.trim();
     let parsed = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -1334,13 +1411,12 @@ fn parse_u64_strict(raw: &str, field: &str) -> Result<u64, WgslPipelineError> {
     } else {
         t.parse::<u64>()
     };
-    parsed.map_err(|_| WgslPipelineError::InvalidRequest(format!("invalid {field} integer '{t}'")))
+    parsed.map_err(|_| err_invalid_int(field, t))
 }
 
 fn parse_u32_strict(raw: &str, field: &str) -> Result<u32, WgslPipelineError> {
     let t = raw.trim();
-    t.parse::<u32>()
-        .map_err(|_| WgslPipelineError::InvalidRequest(format!("invalid {field} integer '{t}'")))
+    t.parse::<u32>().map_err(|_| err_invalid_int(field, t))
 }
 
 fn with_json_str_or_prim<R>(

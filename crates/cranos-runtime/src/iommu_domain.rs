@@ -282,7 +282,9 @@ pub fn primary_flr_passthrough_func(slot_funcs: &[PciFuncInfo]) -> Result<PciFun
 /// HDMI audio, USB-C xHCI, and UCSI functions), while guest PCI config exposure is restricted to
 /// the FLR-capable primary GPU function so guest kernel drivers cannot bind or enable DMA on
 /// sibling functions that PCIe FLR cannot reset.
-pub fn primary_flr_passthrough_funcs(slot_funcs: &[PciFuncInfo]) -> Result<Vec<PciFuncInfo>, String> {
+pub fn primary_flr_passthrough_funcs(
+    slot_funcs: &[PciFuncInfo],
+) -> Result<Vec<PciFuncInfo>, String> {
     primary_flr_passthrough_func(slot_funcs).map(|primary| alloc::vec![primary])
 }
 
@@ -355,7 +357,9 @@ impl ReadWindow {
         const PAGE: u64 = PAGE_SIZE_2M as u64;
         let fits = (PAGE..=(MAX_READ_WINDOW_PD_PAGES as u64) << 30).contains(&bytes)
             && (hpa | bytes).is_multiple_of(PAGE)
-            && hpa.checked_add(bytes).is_some_and(|end| end <= ADDR_MASK_4K);
+            && hpa
+                .checked_add(bytes)
+                .is_some_and(|end| end <= ADDR_MASK_4K);
         fits.then_some(Self { hpa, bytes })
     }
 
@@ -526,7 +530,10 @@ fn validate_pci_target_prefix(
             "",
         ));
     }
-    if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF
+    if target.vendor == 0
+        || target.vendor == 0xFFFF
+        || target.device == 0
+        || target.device == 0xFFFF
     {
         return Err(err_pci_bdf_msg(
             "no present PCI function at ",
@@ -648,8 +655,13 @@ pub fn validate_driver_pci_target_with_boot_display(
             ": UEFI GOP framebuffer resides in system RAM (cannot prove separation from virtio-gpu boot scanout)",
         ));
     }
-    let Some(fb_end) = boot_display.gop_fb_phys.checked_add(boot_display.gop_fb_bytes) else {
-        return Err(String::from("UEFI GOP framebuffer physical span overflows u64"));
+    let Some(fb_end) = boot_display
+        .gop_fb_phys
+        .checked_add(boot_display.gop_fb_bytes)
+    else {
+        return Err(String::from(
+            "UEFI GOP framebuffer physical span overflows u64",
+        ));
     };
 
     // Pass 1: locate best_base <= gop_fb_phys and detect any intervening BAR in (gop_fb_phys, fb_end).
@@ -706,9 +718,7 @@ pub fn validate_driver_pci_target_with_boot_display(
             Some(sz) if sz != 0 => b
                 .bar_base
                 .checked_add(sz)
-                .is_some_and(|bar_end| {
-                    fb_end <= bar_end && (b.is_64 || bar_end <= 0x1_0000_0000)
-                }),
+                .is_some_and(|bar_end| fb_end <= bar_end && (b.is_64 || bar_end <= 0x1_0000_0000)),
             Some(_) => false,
             None => b.bar_base == boot_display.gop_fb_phys && (b.is_64 || fb_end <= 0x1_0000_0000),
         };
@@ -752,20 +762,110 @@ const fn pack_bdf(bdf: (u8, u8, u8)) -> u32 {
     ((bdf.0 as u32) << 16) | ((bdf.1 as u32) << 8) | (bdf.2 as u32)
 }
 
+const INLINE_BDF_CAP: usize = 32;
+
+#[derive(Clone, Debug)]
+struct InlineBdfSet {
+    inline: [u32; INLINE_BDF_CAP],
+    len: u8,
+    overflow: Option<Vec<u32>>,
+}
+
+impl Default for InlineBdfSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineBdfSet {
+    const fn new() -> Self {
+        Self {
+            inline: [0; INLINE_BDF_CAP],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match &self.overflow {
+            Some(v) => v.as_slice(),
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: u32) -> bool {
+        self.as_slice().binary_search(&key).is_ok()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32) -> bool {
+        if let Some(v) = &mut self.overflow {
+            match v.binary_search(&key) {
+                Ok(_) => false,
+                Err(pos) => {
+                    v.insert(pos, key);
+                    true
+                }
+            }
+        } else {
+            let n = usize::from(self.len);
+            match self.inline[..n].binary_search(&key) {
+                Ok(_) => false,
+                Err(pos) => {
+                    if n < INLINE_BDF_CAP {
+                        self.inline.copy_within(pos..n, pos + 1);
+                        self.inline[pos] = key;
+                        self.len += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(INLINE_BDF_CAP + 8);
+                        v.extend_from_slice(&self.inline);
+                        v.insert(pos, key);
+                        self.overflow = Some(v);
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: u32) -> bool {
+        if let Some(v) = &mut self.overflow {
+            if let Ok(pos) = v.binary_search(&key) {
+                v.remove(pos);
+                true
+            } else {
+                false
+            }
+        } else {
+            let n = usize::from(self.len);
+            if let Ok(pos) = self.inline[..n].binary_search(&key) {
+                self.inline.copy_within(pos + 1..n, pos);
+                self.len -= 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// Exclusive per-BDF ownership and permanent-quarantine registry shared by DMA drivers, MMIO-only
 /// drivers, and diagnostic probes so no caller can size BARs or write `PCI_COMMAND` on a function
 /// that is already in use or left quarantined.
 #[derive(Clone, Debug, Default)]
 pub struct PciFunctionReservationTable {
-    active: Vec<u32>,
-    quarantined: Vec<u32>,
+    active: InlineBdfSet,
+    quarantined: InlineBdfSet,
 }
 
 impl PciFunctionReservationTable {
     pub const fn new() -> Self {
         Self {
-            active: Vec::new(),
-            quarantined: Vec::new(),
+            active: InlineBdfSet::new(),
+            quarantined: InlineBdfSet::new(),
         }
     }
 
@@ -776,7 +876,7 @@ impl PciFunctionReservationTable {
         global_iommu_quarantined: bool,
     ) -> Result<(), String> {
         let key = pack_bdf(bdf);
-        if global_iommu_quarantined || self.quarantined.binary_search(&key).is_ok() {
+        if global_iommu_quarantined || self.quarantined.contains(key) {
             return Err(err_pci_bdf_msg(
                 "PCI ",
                 bdf.0,
@@ -785,48 +885,38 @@ impl PciFunctionReservationTable {
                 " is quarantined after a prior IOMMU/DMA failure; reboot required",
             ));
         }
-        match self.active.binary_search(&key) {
-            Ok(_) => Err(err_pci_bdf_msg(
+        if !self.active.insert(key) {
+            return Err(err_pci_bdf_msg(
                 "PCI ",
                 bdf.0,
                 bdf.1,
                 bdf.2,
                 " is already reserved by an active driver or IOMMU probe",
-            )),
-            Err(pos) => {
-                self.active.insert(pos, key);
-                Ok(())
-            }
+            ));
         }
+        Ok(())
     }
 
     #[inline]
     pub fn release(&mut self, bdf: (u8, u8, u8)) {
-        let key = pack_bdf(bdf);
-        if let Ok(pos) = self.active.binary_search(&key) {
-            self.active.remove(pos);
-        }
+        self.active.remove(pack_bdf(bdf));
     }
 
     #[inline]
     pub fn quarantine(&mut self, bdf: (u8, u8, u8)) {
         let key = pack_bdf(bdf);
-        if let Ok(pos) = self.active.binary_search(&key) {
-            self.active.remove(pos);
-        }
-        if let Err(pos) = self.quarantined.binary_search(&key) {
-            self.quarantined.insert(pos, key);
-        }
+        self.active.remove(key);
+        self.quarantined.insert(key);
     }
 
     #[inline]
     pub fn is_reserved(&self, bdf: (u8, u8, u8)) -> bool {
-        self.active.binary_search(&pack_bdf(bdf)).is_ok()
+        self.active.contains(pack_bdf(bdf))
     }
 
     #[inline]
     pub fn is_quarantined(&self, bdf: (u8, u8, u8)) -> bool {
-        self.quarantined.binary_search(&pack_bdf(bdf)).is_ok()
+        self.quarantined.contains(pack_bdf(bdf))
     }
 }
 
@@ -885,9 +975,8 @@ impl PciMsixCapability {
         let Some(end) = offset.checked_add(len) else {
             return true;
         };
-        let ranges_overlap = |a_start: u64, a_end: u64, b_start: u64, b_end: u64| {
-            a_start < b_end && b_start < a_end
-        };
+        let ranges_overlap =
+            |a_start: u64, a_end: u64, b_start: u64, b_end: u64| a_start < b_end && b_start < a_end;
         if bar_index == self.table_bir {
             let t_start = u64::from(self.table_offset);
             let t_end = t_start.saturating_add(self.table_bytes() as u64);
@@ -1338,7 +1427,10 @@ pub trait PciMsixTableIo: PciMsiConfigIo {
 
 /// Disables PCIe MSI-X (sets `Function Mask`, masks vector 0 in the MSI-X table, and clears
 /// `MSI-X Enable`), verifying every readback before returning `true`.
-pub fn disable_and_verify_pci_msix<IO: PciMsixTableIo>(io: &mut IO, cap: PciMsixCapability) -> bool {
+pub fn disable_and_verify_pci_msix<IO: PciMsixTableIo>(
+    io: &mut IO,
+    cap: PciMsixCapability,
+) -> bool {
     if io.read_cfg16(0x00) == 0xFFFF {
         return false;
     }
@@ -1349,7 +1441,10 @@ pub fn disable_and_verify_pci_msix<IO: PciMsixTableIo>(io: &mut IO, cap: PciMsix
     }
     io.write_cfg16(ctrl_off, ctrl | MSIX_CTRL_FUNCTION_MASK);
     io.write_table32(0, 3, MSIX_ENTRY_MASK_BIT);
-    io.write_cfg16(ctrl_off, (ctrl & !MSIX_CTRL_ENABLE) | MSIX_CTRL_FUNCTION_MASK);
+    io.write_cfg16(
+        ctrl_off,
+        (ctrl & !MSIX_CTRL_ENABLE) | MSIX_CTRL_FUNCTION_MASK,
+    );
     let rb_ctrl = io.read_cfg16(ctrl_off);
     let rb_vec0 = io.read_table32(0, 3);
     if rb_ctrl == 0xFFFF
@@ -1376,7 +1471,9 @@ pub fn attach_and_verify_pci_msix<IO: PciMsixTableIo>(
     vector_base: u8,
 ) -> Result<(usize, u8), MsiAttachError> {
     if target_apic_id >= 0xFF {
-        return Err(MsiAttachError::FailedClean(err_invalid_apic_id(target_apic_id)));
+        return Err(MsiAttachError::FailedClean(err_invalid_apic_id(
+            target_apic_id,
+        )));
     }
     let slot = slots
         .try_allocate(bdf)
@@ -1549,7 +1646,9 @@ impl DriverMsiSlotTable {
             ));
         }
         let Some(slot) = self.slots.iter().position(|s| *s == MsiSlotState::Free) else {
-            return Err(String::from("all isolated PCI driver MSI vector slots are in use or quarantined"));
+            return Err(String::from(
+                "all isolated PCI driver MSI vector slots are in use or quarantined",
+            ));
         };
         self.slots[slot] = MsiSlotState::Allocated(bdf);
         Ok(slot)
@@ -1718,11 +1817,7 @@ impl VtdRegSnapshot {
     /// Number of hardware-supported VT-d domains (`2^(4 + 2*ND)`).
     pub const fn ndoms(self) -> u32 {
         let nd = (self.cap & 0x7) as u32;
-        if nd > 6 {
-            0
-        } else {
-            1u32 << (4 + 2 * nd)
-        }
+        if nd > 6 { 0 } else { 1u32 << (4 + 2 * nd) }
     }
 
     /// Supported Adjusted Guest Address Widths bitmask (`bit 1 = 39-bit`, `bit 2 = 48-bit`, `bit 3 = 57-bit`).
@@ -1872,7 +1967,15 @@ pub struct VtdDriverUnitConfig {
 }
 
 #[cold]
-fn err_vtd_range_msg(kind: &str, start: u64, end: u64, mid: &str, a: u64, b: Option<u64>, end_paren: bool) -> String {
+fn err_vtd_range_msg(
+    kind: &str,
+    start: u64,
+    end: u64,
+    mid: &str,
+    a: u64,
+    b: Option<u64>,
+    end_paren: bool,
+) -> String {
     let mut s = String::with_capacity(96);
     s.push_str(kind);
     push_hex_u64_prefixed(&mut s, start);
@@ -1908,7 +2011,9 @@ pub fn validate_vtd_unit_for_driver_isolation(
         return Err(String::from("Intel VT-d DRHD MMIO registers unreadable"));
     }
     if regs.translation_enabled() {
-        return Err(String::from("Intel VT-d translation already active before attach"));
+        return Err(String::from(
+            "Intel VT-d translation already active before attach",
+        ));
     }
     if regs.qi_enabled() {
         return Err(String::from(
@@ -2314,7 +2419,9 @@ fn visit_dmar_scopes(
     let mut pos = 0usize;
     while pos < raw.len() {
         if pos + 6 > raw.len() {
-            return Err(String::from("truncated Intel VT-d DMAR device scope header"));
+            return Err(String::from(
+                "truncated Intel VT-d DMAR device scope header",
+            ));
         }
         let scope_type = raw[pos];
         let scope_len = usize::from(raw[pos + 1]);
@@ -2565,8 +2672,7 @@ pub fn select_vtd_drhd_from_raw_dmar(
                 }
             }
             DMAR_TYPE_RMRR => {
-                let (segment, _base_addr, _limit_addr) =
-                    parse_dmar_rmrr_fields(bytes, off, slen)?;
+                let (segment, _base_addr, _limit_addr) = parse_dmar_rmrr_fields(bytes, off, slen)?;
                 visit_dmar_scopes(&bytes[off + 24..off + slen], |st, _eid, sb, pairs| {
                     if segment == 0 && !rmrr_conflict {
                         match match_dmar_scope_hops(
@@ -2662,8 +2768,7 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
                 });
             }
             DMAR_TYPE_RMRR => {
-                let (segment, base_addr, limit_addr) =
-                    parse_dmar_rmrr_fields(bytes, off, slen)?;
+                let (segment, base_addr, limit_addr) = parse_dmar_rmrr_fields(bytes, off, slen)?;
                 let scopes = parse_dmar_scopes(&bytes[off + 24..off + slen])?;
                 rmrrs.push(DmarRmrr {
                     segment,
@@ -2696,9 +2801,7 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
 /// Validates guest RAM alignment and capacity for 2 MiB AMD-Vi leaf mappings.
 /// Returns the number of 2 MiB chunks to map.
 pub fn validate_guest_span(guest_hpa: u64, guest_bytes: usize) -> Result<usize, String> {
-    if (guest_hpa & 0x1F_FFFF) != 0
-        || guest_bytes < PAGE_SIZE_2M
-        || (guest_bytes & 0x1F_FFFF) != 0
+    if (guest_hpa & 0x1F_FFFF) != 0 || guest_bytes < PAGE_SIZE_2M || (guest_bytes & 0x1F_FFFF) != 0
     {
         return Err(err_hex_range_msg(
             "guest RAM ",
@@ -2775,13 +2878,95 @@ pub trait IommuHardware {
     fn release_busy_lock(&mut self);
 }
 
+const INLINE_SESSION_FUNCS: usize = 8;
+
+struct InlineFuncs {
+    inline: [(PciFuncInfo, u16); INLINE_SESSION_FUNCS],
+    inline_devids: [u16; INLINE_SESSION_FUNCS],
+    len: u8,
+    overflow_funcs: Option<Vec<(PciFuncInfo, u16)>>,
+    overflow_devids: Option<Vec<u16>>,
+}
+
+impl InlineFuncs {
+    const DUMMY_FUNC: PciFuncInfo = PciFuncInfo {
+        bus: 0,
+        dev: 0,
+        func: 0,
+        vendor: 0,
+        device: 0,
+        flr_supported: false,
+    };
+
+    fn new() -> Self {
+        Self {
+            inline: [(Self::DUMMY_FUNC, 0); INLINE_SESSION_FUNCS],
+            inline_devids: [0; INLINE_SESSION_FUNCS],
+            len: 0,
+            overflow_funcs: None,
+            overflow_devids: None,
+        }
+    }
+
+    fn push(&mut self, func: PciFuncInfo, saved_cmd: u16) {
+        let devid = func.devid();
+        if let (Some(vf), Some(vd)) = (&mut self.overflow_funcs, &mut self.overflow_devids) {
+            vf.push((func, saved_cmd));
+            vd.push(devid);
+            return;
+        }
+        let n = usize::from(self.len);
+        if n < INLINE_SESSION_FUNCS {
+            self.inline[n] = (func, saved_cmd);
+            self.inline_devids[n] = devid;
+            self.len += 1;
+        } else {
+            let mut vf = Vec::with_capacity(INLINE_SESSION_FUNCS + 4);
+            vf.extend_from_slice(&self.inline);
+            vf.push((func, saved_cmd));
+            let mut vd = Vec::with_capacity(INLINE_SESSION_FUNCS + 4);
+            vd.extend_from_slice(&self.inline_devids);
+            vd.push(devid);
+            self.overflow_funcs = Some(vf);
+            self.overflow_devids = Some(vd);
+        }
+    }
+
+    #[inline]
+    fn funcs(&self) -> &[(PciFuncInfo, u16)] {
+        match &self.overflow_funcs {
+            Some(v) => v.as_slice(),
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    #[inline]
+    fn devids(&self) -> &[u16] {
+        match &self.overflow_devids {
+            Some(v) => v.as_slice(),
+            None => &self.inline_devids[..usize::from(self.len)],
+        }
+    }
+
+    fn take_devids_vec(&mut self) -> Vec<u16> {
+        if let Some(v) = self.overflow_devids.take() {
+            v
+        } else {
+            let n = usize::from(self.len);
+            let mut v = Vec::with_capacity(n);
+            v.extend_from_slice(&self.inline_devids[..n]);
+            self.len = 0;
+            v
+        }
+    }
+}
+
 /// Active AMD-Vi isolation session that enforces fail-closed attach, DMA-quiesced teardown, and
 /// fail-safe RAM/domain quarantine on any drain, reset, or invalidation failure.
 pub struct IsolationSession<H: IommuHardware> {
     hw: H,
     domid: u16,
-    funcs: Vec<(PciFuncInfo, u16)>,
-    devids: Vec<u16>,
+    funcs: InlineFuncs,
     guest_hpa: u64,
     guest_bytes: usize,
     mapped_mib: usize,
@@ -2799,7 +2984,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
         self.hw.write_read_window(Some(window))?;
         self.window = Some(window);
-        if self.hw.flush_devids_sync(&self.devids) {
+        if self.hw.flush_devids_sync(self.funcs.devids()) {
             return Ok(());
         }
         let _ = self.close_read_window();
@@ -2813,7 +2998,8 @@ impl<H: IommuHardware> IsolationSession<H> {
         if self.window.is_none() {
             return true;
         }
-        let closed = self.hw.write_read_window(None).is_ok() && self.hw.flush_devids_sync(&self.devids);
+        let closed = self.hw.write_read_window(None).is_ok()
+            && self.hw.flush_devids_sync(self.funcs.devids());
         if closed {
             self.window = None;
         }
@@ -2901,14 +3087,16 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
         if hw.is_enabled() {
             hw.release_busy_lock();
-            return Err(String::from("IOMMU translation already active before attach"));
+            return Err(String::from(
+                "IOMMU translation already active before attach",
+            ));
         }
 
-        let mut saved_funcs = Vec::with_capacity(funcs.len());
+        let mut saved_funcs = InlineFuncs::new();
         for &func in funcs {
             let saved_cmd = hw.read_pci_command(func);
             if !hw.quiesce_dma(func) {
-                for &(prev_func, prev_cmd) in &saved_funcs {
+                for &(prev_func, prev_cmd) in saved_funcs.funcs() {
                     hw.write_pci_command(prev_func, prev_cmd);
                 }
                 hw.release_busy_lock();
@@ -2920,17 +3108,21 @@ impl<H: IommuHardware> IsolationSession<H> {
                     " did not drain DMA transactions before IOMMU attach",
                 ));
             }
-            saved_funcs.push((func, saved_cmd));
+            saved_funcs.push(func, saved_cmd);
         }
 
         if let Err(err) = hw.program_and_enable(funcs, guest_hpa, guest_bytes) {
             if hw.is_enabled() {
-                for &(func, _) in &saved_funcs {
+                for &(func, _) in saved_funcs.funcs() {
                     hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
                 }
-                hw.quarantine_ram(guest_hpa, guest_bytes, QuarantineReason::AttachRollbackFailed);
+                hw.quarantine_ram(
+                    guest_hpa,
+                    guest_bytes,
+                    QuarantineReason::AttachRollbackFailed,
+                );
             } else {
-                for &(func, saved_cmd) in &saved_funcs {
+                for &(func, saved_cmd) in saved_funcs.funcs() {
                     let restore_cmd = if domid == DRIVER_PCI_DOMID {
                         PCI_CMD_INTX_DISABLE
                     } else {
@@ -2943,15 +3135,14 @@ impl<H: IommuHardware> IsolationSession<H> {
             return Err(err);
         }
 
-        let devids: Vec<u16> = funcs.iter().map(|f| f.devid()).collect();
-        let attach_wait_ok = hw.flush_devids_sync(&devids);
+        let attach_wait_ok = hw.flush_devids_sync(saved_funcs.devids());
         if !attach_wait_ok {
-            hw.write_passthrough_dtes(&devids);
-            let rollback_ok = hw.flush_devids_sync(&devids);
+            hw.write_passthrough_dtes(saved_funcs.devids());
+            let rollback_ok = hw.flush_devids_sync(saved_funcs.devids());
             if rollback_ok {
                 hw.clear_io_page_tables();
                 hw.restore_iommu_registers();
-                for &(func, saved_cmd) in &saved_funcs {
+                for &(func, saved_cmd) in saved_funcs.funcs() {
                     hw.write_pci_command(func, saved_cmd);
                 }
                 hw.release_busy_lock();
@@ -2959,10 +3150,14 @@ impl<H: IommuHardware> IsolationSession<H> {
                     "IOMMU attach invalidation (COMPLETION_WAIT) timed out; domain rolled back",
                 ));
             }
-            for &(func, _) in &saved_funcs {
+            for &(func, _) in saved_funcs.funcs() {
                 hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
             }
-            hw.quarantine_ram(guest_hpa, guest_bytes, QuarantineReason::AttachRollbackFailed);
+            hw.quarantine_ram(
+                guest_hpa,
+                guest_bytes,
+                QuarantineReason::AttachRollbackFailed,
+            );
             return Err(String::from(
                 "IOMMU attach and rollback invalidation (COMPLETION_WAIT) timed out; domain and RAM quarantined",
             ));
@@ -2972,7 +3167,6 @@ impl<H: IommuHardware> IsolationSession<H> {
             hw,
             domid,
             funcs: saved_funcs,
-            devids,
             guest_hpa,
             guest_bytes,
             mapped_mib: guest_bytes >> 20,
@@ -2987,10 +3181,12 @@ impl<H: IommuHardware> IsolationSession<H> {
         if self.released {
             return;
         }
-        for &(func, _) in &self.funcs {
+        for &(func, _) in self.funcs.funcs() {
             let cur = self.hw.read_pci_command(func);
-            self.hw
-                .write_pci_command(func, (cur | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE);
+            self.hw.write_pci_command(
+                func,
+                (cur | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE,
+            );
         }
     }
 
@@ -3000,7 +3196,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         if self.released {
             return;
         }
-        for &(func, _) in &self.funcs {
+        for &(func, _) in self.funcs.funcs() {
             let cur = self.hw.read_pci_command(func);
             self.hw.write_pci_command(
                 func,
@@ -3027,13 +3223,14 @@ impl<H: IommuHardware> IsolationSession<H> {
         flr_outcomes: Vec<FuncFlrOutcome>,
         reason: QuarantineReason,
     ) -> TeardownOutcome {
-        for &(func, _) in &self.funcs {
+        for &(func, _) in self.funcs.funcs() {
             self.hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
         }
         let evts = self.hw.read_event_log();
         // The card cannot start a read any more. This removes the way to the weights for a late one.
         let _ = self.hw.write_read_window(None);
-        self.hw.quarantine_ram(self.guest_hpa, self.guest_bytes, reason);
+        self.hw
+            .quarantine_ram(self.guest_hpa, self.guest_bytes, reason);
         self.released = true;
         // Intentionally do NOT write passthrough DTEs (unless already attempted before detach
         // wait timeout), do NOT clear IO page tables, do NOT disable AMD-Vi, and do NOT release
@@ -3041,7 +3238,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         let summary = IsolationSummary {
             domid: self.domid,
             mapped_mib: self.mapped_mib,
-            devids: core::mem::take(&mut self.devids),
+            devids: self.funcs.take_devids_vec(),
             attach_wait_ok: self.attach_wait_ok,
             detach_wait_ok: false,
             quiesce_ok,
@@ -3053,13 +3250,16 @@ impl<H: IommuHardware> IsolationSession<H> {
             evt_count: evts.count,
             first_evt: evts.first,
         };
-        TeardownOutcome { summary, flr_outcomes }
+        TeardownOutcome {
+            summary,
+            flr_outcomes,
+        }
     }
 
     fn teardown(&mut self, reset: TeardownReset) -> TeardownOutcome {
         // 1. Quiesce DMA across every slot function while AMD-Vi still confines them to guest RAM.
         let mut quiesce_ok = true;
-        for &(func, _) in &self.funcs {
+        for &(func, _) in self.funcs.funcs() {
             if !self.hw.quiesce_dma(func) {
                 quiesce_ok = false;
             }
@@ -3076,7 +3276,11 @@ impl<H: IommuHardware> IsolationSession<H> {
 
         // 2. Optionally run FLR on every FLR-capable slot function before switching DTEs back.
         let flr_cap = if reset == TeardownReset::FlrSupportedFuncs {
-            self.funcs.iter().filter(|(f, _)| f.flr_supported).count()
+            self.funcs
+                .funcs()
+                .iter()
+                .filter(|(f, _)| f.flr_supported)
+                .count()
         } else {
             0
         };
@@ -3084,7 +3288,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         let mut flr_attempted = 0usize;
         let mut flr_ok = true;
         if reset == TeardownReset::FlrSupportedFuncs {
-            for &(func, _) in &self.funcs {
+            for &(func, _) in self.funcs.funcs() {
                 if func.flr_supported {
                     flr_attempted += 1;
                     let result = self.hw.flr_func_silenced(func);
@@ -3107,8 +3311,8 @@ impl<H: IommuHardware> IsolationSession<H> {
 
         // 3. Restore passthrough DTEs and wait for hardware invalidation before touching IO page
         //    tables or AMD-Vi control registers.
-        self.hw.write_passthrough_dtes(&self.devids);
-        let detach_wait_ok = self.hw.flush_devids_sync(&self.devids);
+        self.hw.write_passthrough_dtes(self.funcs.devids());
+        let detach_wait_ok = self.hw.flush_devids_sync(self.funcs.devids());
         if !detach_wait_ok {
             return self.finish_quarantined(
                 true,
@@ -3129,11 +3333,11 @@ impl<H: IommuHardware> IsolationSession<H> {
         // decoding enabled after leaving their isolated AMD-Vi domain back to passthrough.
         let cmd_restored = evts.count == 0 && self.domid != DRIVER_PCI_DOMID;
         if cmd_restored {
-            for &(func, saved_cmd) in &self.funcs {
+            for &(func, saved_cmd) in self.funcs.funcs() {
                 self.hw.write_pci_command(func, saved_cmd);
             }
         } else {
-            for &(func, _) in &self.funcs {
+            for &(func, _) in self.funcs.funcs() {
                 self.hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
             }
         }
@@ -3144,7 +3348,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         let summary = IsolationSummary {
             domid: self.domid,
             mapped_mib: self.mapped_mib,
-            devids: core::mem::take(&mut self.devids),
+            devids: self.funcs.take_devids_vec(),
             attach_wait_ok: self.attach_wait_ok,
             detach_wait_ok: true,
             quiesce_ok: true,
@@ -3156,7 +3360,10 @@ impl<H: IommuHardware> IsolationSession<H> {
             evt_count: evts.count,
             first_evt: evts.first,
         };
-        TeardownOutcome { summary, flr_outcomes }
+        TeardownOutcome {
+            summary,
+            flr_outcomes,
+        }
     }
 
     /// Quiesces DMA, runs the requested reset policy, restores AMD-Vi, and returns telemetry.

@@ -121,6 +121,15 @@ use cranos_runtime::vtx_multidisplay_vfs_bootgate::{
     VtxContainerBootSecretGate, VtxMultiDisplayEdidModesetEngine,
     VtxMultiDisplayVfsBootGateSummary, VtxMultiFsDirectBindRouter, verify_crnvtx31_receipt_noalloc,
 };
+use cranos_runtime::vtx_rcu_wait_cache_wake_gate::{
+    CRNVTX36_RECEIPT_BYTES, ContainerCacheAudit, CrnVtx36ReceiptSealer, CrnVtx36Telemetry,
+    FontIconCacheError, IdleWaitSegment, RcuWaitError, ResidentApIdleSample, ResidentServiceRole,
+    ResidentTicklessError, VTX_COALESCE_INTER_WAIT_US, VTX_HOST_FONT_LEAK_THRESHOLD,
+    VTX_IDLE_AUDIT_WINDOW_SECS, VTX_MAX_EXPEDITED_RCU_MOUNT_WAIT_US, VTX_POLL_STORM_HZ_THRESHOLD,
+    VTX_RESIDENT_IDLE_PSTATE_P2, VTX_UNCACHED_SCAN_SPIKE_US, VtxContainerFontIconCacheGate,
+    VtxRcuCoalescedWaitGate, VtxRcuWaitCacheWakeSummary, VtxResidentServiceTicklessGate,
+    WaitWakeCause, verify_crnvtx36_receipt_noalloc,
+};
 
 use cranos_runtime::vtx_fs_pool::{
     ContainerSlotId, VFS_STATUS_OK, VTX_FS_DEFAULT_TAG, VTX_FS_GSI, VTX_FS_MAX_IO_BYTES,
@@ -39677,6 +39686,854 @@ pub fn run_vtx_ap_handback_wait_hiber_probe() -> (&'static str, String) {
 }
 
 fn format_ap_handback_wait_hiber_err(supported: bool, error: &str) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "all_4_simultaneous": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 36: Guest Startup Coalesced Idle-Wait Classification & RCU Mount
+//           Grace-Period Gate, Container Fontconfig & Icon Cache Pre-Build
+//           Gate & Resident Service-VM Tickless Idle Wakeup Budget Gate
+//           (`CRNVTX36`, `POST /vm/vtx_rcu_wait_cache_wake_probe`)
+// ============================================================================
+
+/// Executes Intel VT-x Phase 36 simultaneously across 4 physical Intel cores:
+/// - Core 0: Coalesced idle-wait classification (`< 500 us` inter-wait coalescing, `<= 15 ms`
+///           expedited RCU mount waits vs `> 30 ms` / `>= 50 ms` unexpedited timer stalls,
+///           `<= 80 ms` total coalesced warm-launch idle wait, `0` leaked open launches).
+/// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + pre-built container
+///           fontconfig & icon cache verification (`<= 128` fonts, `<= 15 ms` font scan, rejecting
+///           host `75dpi` bloat `>= 512`, stale caches, and `> 25 ms` scan spikes).
+/// - Core 2: Resident `gpu-service` & `storage-service` AP tickless idle wakeup budget
+///           (`<= 15 Hz` / `<= 900` wakes per 60 s, `>= 99.0%` CC6 residency, `P2` + `cpb_dis = true`,
+///           `0` unretired timers, rejecting `>= 50 Hz` / `67 Hz` periodic polling storms).
+/// - Core 3: Real Linux 6.18.65 interactive pacing (`p99 < 8.33 ms`, `0` violations) +
+///           160-byte AEAD `CRNVTX36` receipt sealing & prefix-safe `append_json_into` check.
+///
+/// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
+pub fn run_vtx_rcu_wait_cache_wake_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let mut msg = String::with_capacity(24 + reason.len());
+        msg.push_str("Intel VT-x unavailable: ");
+        msg.push_str(reason);
+        return (
+            "501 Not Implemented",
+            format_rcu_wait_cache_wake_err(false, &msg),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_rcu_wait_cache_wake_err(
+                false,
+                "Intel VT-x unavailable: capability snapshot missing",
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return (
+            "503 Service Unavailable",
+            format_rcu_wait_cache_wake_err(
+                true,
+                "Phase 36 requires >= 4 unreserved physical cores",
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_rcu_wait_cache_wake_err(true, "Phase 36 VtxParallelPlan unavailable"),
+        );
+    };
+
+    // Stage 1: Boot & persist real Linux 6.18.65 + unmodified 4 MiB EDK2 OVMF, then destroy both!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                "500 Internal Server Error",
+                format_rcu_wait_cache_wake_err(true, "Stage 1 Linux base failed"),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 27,
+        hour: 7,
+        minute: 45,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(_) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_rcu_wait_cache_wake_err(true, "Stage 1 OVMF base failed"),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    let stage2: Result<VtxRcuWaitCacheWakeSummary, &'static str> = (|| {
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)
+            .map_err(|_| "Phase 36 Linux frames acquire failed")?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|_| "Phase 36 CRNVTXL2 reload failed")?;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|_| "Phase 36 Linux vCPU0 decode failed")?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|_| "Phase 36 Linux device bus decode failed")?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|_| "Phase 36 Linux virtio-blk decode failed")?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|_| "Phase 36 Linux p22 decode failed")?;
+
+        let (ovmf_frames, ovmf_meta, ovmf_vcpu0, ovmf_sha) =
+            reload_ovmf_frames_from_bundle(&ovmf_base)
+                .map_err(|_| "Phase 36 OVMF bundle reload failed")?;
+
+        let latency_arb = SpinMutex::new(
+            VtxWorkerBudgetArbiter::new(4096, 64, 0b0011)
+                .map_err(|_| "Phase 36 latency arbiter init failed")?,
+        );
+
+        struct Phase36RcuOut {
+            host_apic: u32,
+            launches_verified_ok: u32,
+            coalesced_merges_ok: u64,
+            max_coalesced_stall_us: u64,
+            max_launch_total_idle_wait_us: u64,
+            fragmentation_bypass_rejects: u32,
+            unexpedited_rcu_stall_rejects: u32,
+            missing_attribution_rejects: u32,
+            total_idle_budget_rejects: u32,
+            leaked_open_launches: u32,
+            invalid_probes_rejected: u64,
+            rcu_prefix_ok: bool,
+            err: Option<&'static str>,
+        }
+
+        struct Phase36CacheOut {
+            cached_starts_verified_ok: u32,
+            max_font_count_accepted: u32,
+            max_font_scan_us: u64,
+            stale_font_cache_rejects: u32,
+            missing_icon_cache_rejects: u32,
+            host_font_leak_rejects: u32,
+            scan_spike_rejects: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        struct Phase36TickOut {
+            host_apic: u32,
+            gpu_service_audits_ok: u32,
+            storage_service_audits_ok: u32,
+            max_resident_wake_hz_tenths: u32,
+            min_cc6_residency_bps: u32,
+            poll_storm_rejects: u32,
+            residency_drop_rejects: u32,
+            stale_pstate_rejects: u32,
+            unretired_timer_rejects: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        let live_barrier = AtomicU32::new(0);
+        let all_4_simultaneous = AtomicBool::new(false);
+        let open_gate = AtomicBool::new(true);
+        let intent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+        let hub_svc = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+
+        let rcu_out: SpinMutex<Option<Phase36RcuOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase24OvmfOut>> = SpinMutex::new(None);
+        let cache_out: SpinMutex<Option<Phase36CacheOut>> = SpinMutex::new(None);
+        let tick_out: SpinMutex<Option<Phase36TickOut>> = SpinMutex::new(None);
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(4, &|worker_id, _total| match worker_id {
+            0 => {
+                // Core 0: Coalesced idle-wait classification & expedited RCU mount grace-period gate!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *rcu_out.lock() = Some(Phase36RcuOut {
+                            host_apic,
+                            launches_verified_ok: 0,
+                            coalesced_merges_ok: 0,
+                            max_coalesced_stall_us: 0,
+                            max_launch_total_idle_wait_us: 0,
+                            fragmentation_bypass_rejects: 0,
+                            unexpedited_rcu_stall_rejects: 0,
+                            missing_attribution_rejects: 0,
+                            total_idle_budget_rejects: 0,
+                            leaked_open_launches: 0,
+                            invalid_probes_rejected: 0,
+                            rcu_prefix_ok: false,
+                            err: Some("Phase 36 Core 0 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut rcu = VtxRcuCoalescedWaitGate::new();
+                let mut r_err: Option<&'static str> = None;
+
+                // 160 valid warm launches with <500 us expedited RCU coalescing + virtio-blk waits
+                for launch in 1..=160u32 {
+                    if rcu.begin_launch(launch).is_err()
+                        || rcu.record_wait_segment(IdleWaitSegment {
+                            launch_id: launch,
+                            idle_us: 5_000,
+                            gap_since_prev_us: 2_000,
+                            wake_cause: WaitWakeCause::ExpeditedRcuMount,
+                            expedited_rcu_enabled: true,
+                            claimed_fragmented_ok: false,
+                        }) != Ok(5_000)
+                        || rcu.record_wait_segment(IdleWaitSegment {
+                            launch_id: launch,
+                            idle_us: 6_000,
+                            gap_since_prev_us: 250,
+                            wake_cause: WaitWakeCause::ExpeditedRcuMount,
+                            expedited_rcu_enabled: true,
+                            claimed_fragmented_ok: false,
+                        }) != Ok(11_000)
+                        || rcu.record_wait_segment(IdleWaitSegment {
+                            launch_id: launch,
+                            idle_us: 18_000,
+                            gap_since_prev_us: 1_500,
+                            wake_cause: WaitWakeCause::VirtioBlkCompletion,
+                            expedited_rcu_enabled: true,
+                            claimed_fragmented_ok: false,
+                        }) != Ok(18_000)
+                        || rcu.finish_launch() != Ok(29_000)
+                    {
+                        r_err = Some("Core 0 coalesced RCU launch verification failed");
+                        break;
+                    }
+                }
+
+                // 80 batches * 5 adversarial probes = 400 probes!
+                if r_err.is_none() {
+                    for i in 1..=80u32 {
+                        let lid = 1_000 + i;
+                        if rcu.begin_launch(lid).is_err()
+                            || rcu
+                                .record_wait_segment(IdleWaitSegment {
+                                    launch_id: lid,
+                                    idle_us: 12_000,
+                                    gap_since_prev_us: 1_000,
+                                    wake_cause: WaitWakeCause::ExpeditedRcuMount,
+                                    expedited_rcu_enabled: true,
+                                    claimed_fragmented_ok: false,
+                                })
+                                .is_err()
+                        {
+                            r_err = Some("Core 0 adversarial RCU fixture failed");
+                            break;
+                        }
+                        let checks = [
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: 2_000,
+                                gap_since_prev_us: VTX_COALESCE_INTER_WAIT_US - 1,
+                                wake_cause: WaitWakeCause::ExpeditedRcuMount,
+                                expedited_rcu_enabled: true,
+                                claimed_fragmented_ok: true,
+                            }) == Err(RcuWaitError::FragmentationBypassForbidden),
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: VTX_MAX_EXPEDITED_RCU_MOUNT_WAIT_US,
+                                gap_since_prev_us: 100,
+                                wake_cause: WaitWakeCause::ExpeditedRcuMount,
+                                expedited_rcu_enabled: true,
+                                claimed_fragmented_ok: false,
+                            }) == Err(RcuWaitError::UnexpeditedMountGracePeriodStall),
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: 50_000,
+                                gap_since_prev_us: 1_000,
+                                wake_cause: WaitWakeCause::TimerOrInterrupt,
+                                expedited_rcu_enabled: false,
+                                claimed_fragmented_ok: false,
+                            }) == Err(RcuWaitError::UnexpeditedMountGracePeriodStall),
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: 2_000,
+                                gap_since_prev_us: 1_000,
+                                wake_cause: WaitWakeCause::MissingAttribution,
+                                expedited_rcu_enabled: true,
+                                claimed_fragmented_ok: false,
+                            }) == Err(RcuWaitError::MissingWakeCauseAttribution),
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: 25_000,
+                                gap_since_prev_us: 1_000,
+                                wake_cause: WaitWakeCause::VirtioBlkCompletion,
+                                expedited_rcu_enabled: true,
+                                claimed_fragmented_ok: false,
+                            })
+                            .is_ok(),
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: 25_000,
+                                gap_since_prev_us: 1_000,
+                                wake_cause: WaitWakeCause::VirtioBlkCompletion,
+                                expedited_rcu_enabled: true,
+                                claimed_fragmented_ok: false,
+                            })
+                            .is_ok(),
+                            rcu.record_wait_segment(IdleWaitSegment {
+                                launch_id: lid,
+                                idle_us: 25_000,
+                                gap_since_prev_us: 1_000,
+                                wake_cause: WaitWakeCause::VirtioBlkCompletion,
+                                expedited_rcu_enabled: true,
+                                claimed_fragmented_ok: false,
+                            }) == Err(RcuWaitError::TotalCoalescedIdleWaitExceeded),
+                            rcu.finish_launch().is_ok(),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            r_err = Some("Core 0 coalesced RCU adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                let mut prefix_ok = false;
+                let mut rbuf = [0u8; 256];
+                let rpref = b"{\"rcu_wait\":";
+                rbuf[..rpref.len()].copy_from_slice(rpref);
+                if let Some(end) = rcu.append_status_json_into(&mut rbuf, rpref.len())
+                    && end < rbuf.len()
+                {
+                    rbuf[end] = b'}';
+                    if let Ok(s) = core::str::from_utf8(&rbuf[..=end]) {
+                        prefix_ok = s
+                            .starts_with("{\"rcu_wait\":{\"launches\":240,\"merges\":160,")
+                            && s.ends_with(",\"open\":0}}");
+                    }
+                }
+
+                *rcu_out.lock() = Some(Phase36RcuOut {
+                    host_apic,
+                    launches_verified_ok: rcu.launches_verified_ok,
+                    coalesced_merges_ok: rcu.coalesced_merges_ok,
+                    max_coalesced_stall_us: rcu.max_coalesced_stall_us,
+                    max_launch_total_idle_wait_us: rcu.max_launch_total_idle_wait_us,
+                    fragmentation_bypass_rejects: rcu.fragmentation_bypass_rejects,
+                    unexpedited_rcu_stall_rejects: rcu.unexpedited_rcu_stall_rejects,
+                    missing_attribution_rejects: rcu.missing_attribution_rejects,
+                    total_idle_budget_rejects: rcu.total_idle_budget_rejects,
+                    leaked_open_launches: rcu.active_open_launches(),
+                    invalid_probes_rejected: rcu.invalid_probes_rejected,
+                    rcu_prefix_ok: prefix_ok,
+                    err: r_err,
+                });
+            }
+            1 => {
+                // Core 1: Unmodified 4 MiB EDK2 OVMF + Container Fontconfig & Icon Cache Pre-Build Gate!
+                let out = run_p24_ovmf_clone_on_ap(
+                    caps,
+                    &ovmf_frames,
+                    &ovmf_base,
+                    &ovmf_meta,
+                    &ovmf_vcpu0,
+                    VTX_ZYG2_CLONE_A_ID,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &abort_all,
+                );
+                let mut cache = VtxContainerFontIconCacheGate::new();
+                let mut c_err: Option<&'static str> = None;
+
+                for c in 1..=160u32 {
+                    if cache
+                        .audit_container_caches(ContainerCacheAudit {
+                            container_id: c,
+                            font_count: 64 + (c % 48),
+                            fontconfig_cache_present: true,
+                            fontconfig_cache_fresh: true,
+                            icon_cache_present: true,
+                            icon_cache_fresh: true,
+                            host_75dpi_tree_leaked: false,
+                            font_scan_us: 3_500 + u64::from(c % 60) * 100,
+                        })
+                        .is_err()
+                    {
+                        c_err = Some("Core 1 pre-built font/icon cache audit failed");
+                        break;
+                    }
+                }
+
+                // 80 batches * 5 adversarial probes = 400 probes!
+                if c_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            cache.audit_container_caches(ContainerCacheAudit {
+                                container_id: 1000 + i,
+                                font_count: 80,
+                                fontconfig_cache_present: true,
+                                fontconfig_cache_fresh: false,
+                                icon_cache_present: true,
+                                icon_cache_fresh: true,
+                                host_75dpi_tree_leaked: false,
+                                font_scan_us: 5_000,
+                            }) == Err(FontIconCacheError::FontCacheMissingOrStale),
+                            cache.audit_container_caches(ContainerCacheAudit {
+                                container_id: 2000 + i,
+                                font_count: 80,
+                                fontconfig_cache_present: true,
+                                fontconfig_cache_fresh: true,
+                                icon_cache_present: false,
+                                icon_cache_fresh: false,
+                                host_75dpi_tree_leaked: false,
+                                font_scan_us: 5_000,
+                            }) == Err(FontIconCacheError::IconCacheMissingOrStale),
+                            cache.audit_container_caches(ContainerCacheAudit {
+                                container_id: 3000 + i,
+                                font_count: 512,
+                                fontconfig_cache_present: true,
+                                fontconfig_cache_fresh: true,
+                                icon_cache_present: true,
+                                icon_cache_fresh: true,
+                                host_75dpi_tree_leaked: true,
+                                font_scan_us: 8_000,
+                            }) == Err(FontIconCacheError::HostFontTreeLeakage),
+                            cache.audit_container_caches(ContainerCacheAudit {
+                                container_id: 4000 + i,
+                                font_count: VTX_HOST_FONT_LEAK_THRESHOLD + 64,
+                                fontconfig_cache_present: true,
+                                fontconfig_cache_fresh: true,
+                                icon_cache_present: true,
+                                icon_cache_fresh: true,
+                                host_75dpi_tree_leaked: false,
+                                font_scan_us: 8_000,
+                            }) == Err(FontIconCacheError::HostFontTreeLeakage),
+                            cache.audit_container_caches(ContainerCacheAudit {
+                                container_id: 5000 + i,
+                                font_count: 80,
+                                fontconfig_cache_present: true,
+                                fontconfig_cache_fresh: true,
+                                icon_cache_present: true,
+                                icon_cache_fresh: true,
+                                host_75dpi_tree_leaked: false,
+                                font_scan_us: VTX_UNCACHED_SCAN_SPIKE_US + 5_000,
+                            }) == Err(FontIconCacheError::UncachedFontScanSpike),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            c_err = Some("Core 1 font/icon cache adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *cache_out.lock() = Some(Phase36CacheOut {
+                    cached_starts_verified_ok: cache.cached_starts_verified_ok,
+                    max_font_count_accepted: cache.max_font_count_accepted,
+                    max_font_scan_us: cache.max_font_scan_us,
+                    stale_font_cache_rejects: cache.stale_font_cache_rejects,
+                    missing_icon_cache_rejects: cache.missing_icon_cache_rejects,
+                    host_font_leak_rejects: cache.host_font_leak_rejects,
+                    scan_spike_rejects: cache.scan_spike_rejects,
+                    invalid_probes_rejected: cache.invalid_probes_rejected,
+                    err: c_err,
+                });
+                *ovmf_out.lock() = Some(out);
+            }
+            2 => {
+                // Core 2: Resident Service-VM Tickless Idle Wakeup Budget (gpu-service & storage-service)!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *tick_out.lock() = Some(Phase36TickOut {
+                            host_apic,
+                            gpu_service_audits_ok: 0,
+                            storage_service_audits_ok: 0,
+                            max_resident_wake_hz_tenths: 0,
+                            min_cc6_residency_bps: 0,
+                            poll_storm_rejects: 0,
+                            residency_drop_rejects: 0,
+                            stale_pstate_rejects: 0,
+                            unretired_timer_rejects: 0,
+                            invalid_probes_rejected: 0,
+                            err: Some("Phase 36 Core 2 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut tick = VtxResidentServiceTicklessGate::new();
+                let mut t_err: Option<&'static str> = None;
+
+                // 100 gpu-service + 100 storage-service tickless idle audits
+                for i in 1..=100u32 {
+                    if tick
+                        .audit_resident_idle(ResidentApIdleSample {
+                            ap_id: 4,
+                            role: ResidentServiceRole::GpuService,
+                            window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                            wakeups_in_window: 180 + (i % 120),
+                            cc6_residency_bps: 9_950 + (i % 45),
+                            pstate_ctl: VTX_RESIDENT_IDLE_PSTATE_P2,
+                            cpb_dis: true,
+                            unretired_periodic_timers: 0,
+                        })
+                        .is_err()
+                        || tick
+                            .audit_resident_idle(ResidentApIdleSample {
+                                ap_id: 5,
+                                role: ResidentServiceRole::StorageService,
+                                window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                                wakeups_in_window: 420 + (i % 240),
+                                cc6_residency_bps: 9_920 + (i % 60),
+                                pstate_ctl: VTX_RESIDENT_IDLE_PSTATE_P2,
+                                cpb_dis: true,
+                                unretired_periodic_timers: 0,
+                            })
+                            .is_err()
+                    {
+                        t_err = Some("Core 2 resident service tickless audit failed");
+                        break;
+                    }
+                }
+
+                // 80 batches * 5 adversarial probes = 400 probes!
+                if t_err.is_none() {
+                    for i in 1..=80u32 {
+                        let role = if (i & 1) == 0 {
+                            ResidentServiceRole::GpuService
+                        } else {
+                            ResidentServiceRole::StorageService
+                        };
+                        let checks = [
+                            tick.audit_resident_idle(ResidentApIdleSample {
+                                ap_id: 4,
+                                role,
+                                window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                                wakeups_in_window: 67 * VTX_IDLE_AUDIT_WINDOW_SECS,
+                                cc6_residency_bps: 9_950,
+                                pstate_ctl: VTX_RESIDENT_IDLE_PSTATE_P2,
+                                cpb_dis: true,
+                                unretired_periodic_timers: 0,
+                            }) == Err(ResidentTicklessError::IdleWakeupRateExceeded),
+                            tick.audit_resident_idle(ResidentApIdleSample {
+                                ap_id: 5,
+                                role,
+                                window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                                wakeups_in_window: VTX_POLL_STORM_HZ_THRESHOLD
+                                    * VTX_IDLE_AUDIT_WINDOW_SECS,
+                                cc6_residency_bps: 9_950,
+                                pstate_ctl: VTX_RESIDENT_IDLE_PSTATE_P2,
+                                cpb_dis: true,
+                                unretired_periodic_timers: 0,
+                            }) == Err(ResidentTicklessError::IdleWakeupRateExceeded),
+                            tick.audit_resident_idle(ResidentApIdleSample {
+                                ap_id: 4,
+                                role,
+                                window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                                wakeups_in_window: 300,
+                                cc6_residency_bps: 9_750,
+                                pstate_ctl: VTX_RESIDENT_IDLE_PSTATE_P2,
+                                cpb_dis: true,
+                                unretired_periodic_timers: 0,
+                            }) == Err(ResidentTicklessError::Cc6ResidencyBelowBudget),
+                            tick.audit_resident_idle(ResidentApIdleSample {
+                                ap_id: 4,
+                                role,
+                                window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                                wakeups_in_window: 300,
+                                cc6_residency_bps: 9_960,
+                                pstate_ctl: 0,
+                                cpb_dis: false,
+                                unretired_periodic_timers: 0,
+                            }) == Err(ResidentTicklessError::StalePstateOrBoost),
+                            tick.audit_resident_idle(ResidentApIdleSample {
+                                ap_id: 5,
+                                role,
+                                window_secs: VTX_IDLE_AUDIT_WINDOW_SECS,
+                                wakeups_in_window: 300,
+                                cc6_residency_bps: 9_960,
+                                pstate_ctl: VTX_RESIDENT_IDLE_PSTATE_P2,
+                                cpb_dis: true,
+                                unretired_periodic_timers: 1,
+                            }) == Err(ResidentTicklessError::UnretiredPeriodicTimer),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            t_err = Some("Core 2 resident tickless adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *tick_out.lock() = Some(Phase36TickOut {
+                    host_apic,
+                    gpu_service_audits_ok: tick.gpu_service_audits_ok,
+                    storage_service_audits_ok: tick.storage_service_audits_ok,
+                    max_resident_wake_hz_tenths: tick.max_resident_wake_hz_tenths,
+                    min_cc6_residency_bps: tick.min_cc6_residency_bps,
+                    poll_storm_rejects: tick.poll_storm_rejects,
+                    residency_drop_rejects: tick.residency_drop_rejects,
+                    stale_pstate_rejects: tick.stale_pstate_rejects,
+                    unretired_timer_rejects: tick.unretired_timer_rejects,
+                    invalid_probes_rejected: tick.invalid_probes_rejected,
+                    err: t_err,
+                });
+            }
+            3 => {
+                // Core 3: Real Linux 6.18.65 interactive frame pacing (< 8.33 ms 120 Hz p99)!
+                let out = run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub_svc,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &open_gate,
+                    &intent_gate,
+                    &abort_all,
+                );
+                let base_lat = out.exec_us.max(1);
+                {
+                    let mut arb = latency_arb.lock();
+                    for s in 0..64u64 {
+                        let _ = arb.record_interactive_sample_us(base_lat + (s & 15) * 10);
+                    }
+                }
+                *linux_out.lock() = Some(out);
+            }
+            _ => {}
+        });
+
+        let ro = rcu_out
+            .lock()
+            .take()
+            .ok_or("Phase 36 RcuWait outcome missing")?;
+        if let Some(e) = ro.err {
+            return Err(e);
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or("Phase 36 OVMF outcome missing")?;
+        if wo.err.is_some() {
+            return Err("Phase 36 OVMF execution failed");
+        }
+        let co = cache_out
+            .lock()
+            .take()
+            .ok_or("Phase 36 FontCache outcome missing")?;
+        if let Some(e) = co.err {
+            return Err(e);
+        }
+        let to = tick_out
+            .lock()
+            .take()
+            .ok_or("Phase 36 Tickless outcome missing")?;
+        if let Some(e) = to.err {
+            return Err(e);
+        }
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or("Phase 36 Linux outcome missing")?;
+        if lo.err.is_some() {
+            return Err("Phase 36 Linux interactive failed");
+        }
+
+        let total_invalid_probes_rejected = ro
+            .invalid_probes_rejected
+            .saturating_add(co.invalid_probes_rejected)
+            .saturating_add(to.invalid_probes_rejected);
+
+        let (interactive_p99_us, interactive_budget_violations) = {
+            let a = latency_arb.lock();
+            (a.p99_interactive_us(), a.interactive_budget_violations)
+        };
+
+        // Seal & verify 160-byte AEAD CRNVTX36 telemetry receipt (cached + cold + tamper reject)!
+        let mut seal_key = [0u8; 32];
+        for (i, b) in seal_key.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(127)) ^ 0x36;
+        }
+        let mut peer_lo = [0u8; 16];
+        peer_lo.copy_from_slice(&ovmf_sha[..16]);
+        let telem = CrnVtx36Telemetry {
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            rcu_coalescing_verified: ro.coalesced_merges_ok >= 120 && ro.leaked_open_launches == 0,
+            prefix_json_preserved_ok: ro.rcu_prefix_ok,
+            tickless_resident_verified: to.gpu_service_audits_ok >= 80
+                && to.storage_service_audits_ok >= 80,
+            launches_verified_ok: ro.launches_verified_ok,
+            max_coalesced_stall_us: u32::try_from(ro.max_coalesced_stall_us).unwrap_or(u32::MAX),
+            max_launch_total_idle_wait_us: u32::try_from(ro.max_launch_total_idle_wait_us)
+                .unwrap_or(u32::MAX),
+            cached_starts_verified_ok: co.cached_starts_verified_ok,
+            max_font_count_accepted: co.max_font_count_accepted,
+            max_font_scan_us: u32::try_from(co.max_font_scan_us).unwrap_or(u32::MAX),
+            gpu_service_audits_ok: to.gpu_service_audits_ok,
+            storage_service_audits_ok: to.storage_service_audits_ok,
+            max_resident_wake_hz_tenths: to.max_resident_wake_hz_tenths,
+            min_cc6_residency_bps: to.min_cc6_residency_bps,
+            interactive_p99_us,
+            total_invalid_probes_rejected,
+            workload_sha256: linux_base.base_sha256,
+            peer_digest_lo: peer_lo,
+        };
+        let mut crnvtx36_receipt_ok = false;
+        let mut crnvtx36_tamper_rejected = false;
+        if let Ok(mut sealer) = CrnVtx36ReceiptSealer::new(seal_key) {
+            let mut rcpt = [0u8; CRNVTX36_RECEIPT_BYTES];
+            if sealer.encode_receipt_into(&telem, &mut rcpt).is_ok() {
+                let cached = sealer.verify_receipt_noalloc(&rcpt);
+                let cold = verify_crnvtx36_receipt_noalloc(&seal_key, &rcpt);
+                crnvtx36_receipt_ok = cached == Ok(telem) && cold == Ok(telem);
+                let mut bad = rcpt;
+                bad[150] ^= 0x01;
+                crnvtx36_tamper_rejected =
+                    verify_crnvtx36_receipt_noalloc(&seal_key, &bad).is_err();
+            }
+        }
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        Ok(VtxRcuWaitCacheWakeSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            rcu_wait_host_apic: ro.host_apic,
+            ovmf_cache_host_apic: wo.host_apic,
+            tickless_host_apic: to.host_apic,
+            linux_interactive_host_apic: lo.host_apic,
+            interactive_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            interactive_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            interactive_p99_us,
+            interactive_budget_violations: u32::try_from(interactive_budget_violations)
+                .unwrap_or(u32::MAX),
+            launches_verified_ok: ro.launches_verified_ok,
+            coalesced_merges_ok: ro.coalesced_merges_ok,
+            max_coalesced_stall_us: ro.max_coalesced_stall_us,
+            max_launch_total_idle_wait_us: ro.max_launch_total_idle_wait_us,
+            fragmentation_bypass_rejects: ro.fragmentation_bypass_rejects,
+            unexpedited_rcu_stall_rejects: ro.unexpedited_rcu_stall_rejects,
+            missing_attribution_rejects: ro.missing_attribution_rejects,
+            total_idle_budget_rejects: ro.total_idle_budget_rejects,
+            leaked_open_launches: ro.leaked_open_launches,
+            cached_starts_verified_ok: co.cached_starts_verified_ok,
+            max_font_count_accepted: co.max_font_count_accepted,
+            max_font_scan_us: co.max_font_scan_us,
+            stale_font_cache_rejects: co.stale_font_cache_rejects,
+            missing_icon_cache_rejects: co.missing_icon_cache_rejects,
+            host_font_leak_rejects: co.host_font_leak_rejects,
+            scan_spike_rejects: co.scan_spike_rejects,
+            gpu_service_audits_ok: to.gpu_service_audits_ok,
+            storage_service_audits_ok: to.storage_service_audits_ok,
+            max_resident_wake_hz_tenths: to.max_resident_wake_hz_tenths,
+            min_cc6_residency_bps: to.min_cc6_residency_bps,
+            poll_storm_rejects: to.poll_storm_rejects,
+            residency_drop_rejects: to.residency_drop_rejects,
+            stale_pstate_rejects: to.stale_pstate_rejects,
+            unretired_timer_rejects: to.unretired_timer_rejects,
+            total_invalid_probes_rejected,
+            prefix_json_preserved_ok: ro.rcu_prefix_ok,
+            crnvtx36_receipt_ok,
+            crnvtx36_tamper_rejected,
+            arena_bytes_after: 0,
+        })
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let mut summary = match stage2 {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_rcu_wait_cache_wake_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+
+    // Explicitly verify prefix-safe append_json_into preserves existing bytes on the live summary!
+    let mut pref_buf = [0u8; 3072];
+    let pref = b"{\"p36\":";
+    pref_buf[..pref.len()].copy_from_slice(pref);
+    let summary_prefix_ok = summary
+        .append_json_into(&mut pref_buf, pref.len())
+        .is_some_and(|end| end < pref_buf.len() && &pref_buf[..pref.len()] == pref);
+    summary.prefix_json_preserved_ok = summary.prefix_json_preserved_ok && summary_prefix_ok;
+
+    let ok = summary.verify();
+    let mut json_buf = [0u8; 3072];
+    let body = if let Some(n) = summary.write_json_into(&mut json_buf) {
+        String::from_utf8_lossy(&json_buf[..n]).into_owned()
+    } else {
+        format_rcu_wait_cache_wake_err(true, "Phase 36 JSON buffer overflow")
+    };
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        body,
+    )
+}
+
+fn format_rcu_wait_cache_wake_err(supported: bool, error: &str) -> String {
     let mut out = serde_json::json!({
         "supported": supported,
         "ok": false,

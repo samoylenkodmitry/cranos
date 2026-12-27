@@ -6,8 +6,9 @@ use cranos_runtime::hotkeys::{HotkeyChord, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::keyboard::Layout;
 use cranos_runtime::linux_app;
 use cranos_runtime::system_config::{
-    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAGIC, MAX_BOOT_APPS,
-    MAX_BYTES, MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key, stream_save_outcome,
+    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAGIC,
+    MAX_BOOT_APPS, MAX_BYTES, MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref,
+    container_key, stream_save_outcome,
 };
 use cranos_runtime::time_zone::{ClockStyle, Zone};
 use cranos_runtime::vr_bus::Codec;
@@ -31,11 +32,8 @@ fn system_config_roundtrip_and_corruption_rejection() {
     };
     cfg.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Files), true)
         .unwrap();
-    cfg.set_boot_on_start(
-        BootApp::Container(String::from("venus/chrome+venus")),
-        true,
-    )
-    .unwrap();
+    cfg.set_boot_on_start(BootApp::Container(String::from("venus/chrome+venus")), true)
+        .unwrap();
     cfg.set_container_persistence("chrome/chrome", LaunchPersistence::Temporary)
         .unwrap();
     cfg.set_container_persistence(
@@ -352,10 +350,7 @@ fn boot_on_start_roundtrip_limits_and_rejection() {
         full.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Chat), true),
         Err("too many boot-on-start apps")
     );
-    assert_eq!(
-        SystemConfig::decode(&full.encode().unwrap()).unwrap(),
-        full
-    );
+    assert_eq!(SystemConfig::decode(&full.encode().unwrap()).unwrap(), full);
 }
 
 #[test]
@@ -402,15 +397,23 @@ fn display_output_preferences_roundtrip_and_reject_invalid_connectors() {
 fn desktop_look_roundtrip_keeps_old_files_readable() {
     let usual = SystemConfig::default().encode().unwrap();
     assert!(!String::from_utf8_lossy(&usual[12..]).contains("desktop."));
-    assert_eq!(SystemConfig::decode(&usual).unwrap().look, DesktopLook::default());
+    assert_eq!(
+        SystemConfig::decode(&usual).unwrap().look,
+        DesktopLook::default()
+    );
 
     for appearance in Appearance::ALL {
         for accent in Accent::ALL {
-            let cfg = SystemConfig { look: DesktopLook { appearance, accent }, ..SystemConfig::default() };
-            assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap().look, cfg.look);
+            let cfg = SystemConfig {
+                look: DesktopLook { appearance, accent },
+                ..SystemConfig::default()
+            };
+            assert_eq!(
+                SystemConfig::decode(&cfg.encode().unwrap()).unwrap().look,
+                cfg.look
+            );
         }
     }
-
 }
 
 #[test]
@@ -431,8 +434,18 @@ fn the_clock_settings_keep_old_files_and_later_zones() {
     // A zone that this version does not know leaves the other settings alone and stays in the file.
     let later = "vr.fps=90\ntime.zone=Mars/Base\ntime.clock=decimal\ntime.network=radio\n";
     let mut cfg = SystemConfig::decode(&file(later)).unwrap();
-    assert_eq!((cfg.vr.stream.refresh_hz, cfg.time), (90, Default::default()));
-    assert_eq!(cfg.unknown, ["time.zone=Mars/Base", "time.clock=decimal", "time.network=radio"]);
+    assert_eq!(
+        (cfg.vr.stream.refresh_hz, cfg.time),
+        (90, Default::default())
+    );
+    assert_eq!(
+        cfg.unknown,
+        [
+            "time.zone=Mars/Base",
+            "time.clock=decimal",
+            "time.network=radio"
+        ]
+    );
     // Each choice of the user replaces its own line.
     cfg.set_clock(ClockStyle::Hours12);
     assert_eq!(cfg.unknown, ["time.zone=Mars/Base", "time.network=radio"]);
@@ -441,7 +454,10 @@ fn the_clock_settings_keep_old_files_and_later_zones() {
     cfg.set_zone(None);
     assert!(cfg.unknown.is_empty());
     let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
-    assert!(saved.contains("time.clock=12h\n") && !saved.contains("time.zone"), "{saved}");
+    assert!(
+        saved.contains("time.clock=12h\n") && !saved.contains("time.zone"),
+        "{saved}"
+    );
 }
 
 #[test]
@@ -455,18 +471,27 @@ fn windows_has_the_chosen_number_of_processors() {
         // The choice of the default stays in the file, because a later CranOS can have another default.
         assert!(String::from_utf8_lossy(&bytes).contains(&format!("windows.processors={count}\n")));
         cfg = SystemConfig::decode(&bytes).unwrap();
-        assert_eq!((cfg.windows_processors, cfg.windows_processors()), (Some(count), count.into()));
+        assert_eq!(
+            (cfg.windows_processors, cfg.windows_processors()),
+            (Some(count), count.into())
+        );
     }
     for wrong in [0, 3, 255] {
         assert!(cfg.set_windows_processors(Some(wrong)).is_err());
     }
     assert_eq!(cfg.windows_processors(), 1);
     cfg.set_windows_processors(None).unwrap();
-    assert_eq!((cfg.encode().unwrap(), cfg.windows_processors()), (usual, 2));
+    assert_eq!(
+        (cfg.encode().unwrap(), cfg.windows_processors()),
+        (usual, 2)
+    );
 
     // A number of a later version leaves the other settings alone. It stays in the file until the person changes it.
     let mut cfg = SystemConfig::decode(&file("vr.fps=90\nwindows.processors=4\n")).unwrap();
-    assert_eq!((cfg.vr.stream.refresh_hz, cfg.windows_processors()), (90, 2));
+    assert_eq!(
+        (cfg.vr.stream.refresh_hz, cfg.windows_processors()),
+        (90, 2)
+    );
     assert_eq!(cfg.unknown, ["windows.processors=4"]);
     cfg.set_windows_processors(Some(1)).unwrap();
     assert!(cfg.unknown.is_empty());
@@ -490,18 +515,32 @@ fn a_muted_container_stays_muted_until_the_person_changes_it() {
     assert!(cfg.set_muted("desktop/chat=on\nvr.fps", true).is_err());
     // A value from a later version stays in the file until the person changes it.
     let mut cfg = SystemConfig::decode(&file("notices.desktop/chat=quiet\n")).unwrap();
-    assert_eq!((cfg.muted.len(), &cfg.unknown[..]), (0, &["notices.desktop/chat=quiet".to_string()][..]));
+    assert_eq!(
+        (cfg.muted.len(), &cfg.unknown[..]),
+        (0, &["notices.desktop/chat=quiet".to_string()][..])
+    );
     cfg.set_muted("desktop/chat", false).unwrap();
     assert!(cfg.unknown.is_empty());
     let twice = "notices.desktop/chat=off\nnotices.desktop/chat=off\n";
-    assert_eq!(SystemConfig::decode(&file(twice)).unwrap().muted, ["desktop/chat"]);
+    assert_eq!(
+        SystemConfig::decode(&file(twice)).unwrap().muted,
+        ["desktop/chat"]
+    );
 }
 
 #[test]
 fn the_keyboard_settings_keep_old_files_and_later_layouts() {
     let usual = SystemConfig::default();
     assert!(!String::from_utf8_lossy(&usual.encode().unwrap()[12..]).contains("keyboard"));
-    assert_eq!(usual.effective_hotkeys().last().unwrap().chord.display_label(), "Super+Space");
+    assert_eq!(
+        usual
+            .effective_hotkeys()
+            .last()
+            .unwrap()
+            .chord
+            .display_label(),
+        "Super+Space"
+    );
 
     let mut cfg = SystemConfig::default();
     cfg.set_keyboard_layouts(Layout::parse_list("us,de").unwrap());
@@ -512,20 +551,35 @@ fn the_keyboard_settings_keep_old_files_and_later_layouts() {
     // action in the list of shortcuts, so the switch stays out of that list.
     assert!(!cfg.hotkeys_custom);
     let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
-    assert!(!saved.lines().any(|line| line.starts_with("hotkey") && line.contains("system:keyboard")), "{saved}");
+    assert!(
+        !saved
+            .lines()
+            .any(|line| line.starts_with("hotkey") && line.contains("system:keyboard")),
+        "{saved}"
+    );
     let back = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
     assert_eq!(back, cfg);
     assert_eq!(back.effective_hotkeys().last(), Some(&switch));
 
     assert!(cfg.remove_hotkey(KEYBOARD_SWITCH));
     let cfg = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
-    assert!(cfg.effective_hotkeys().iter().all(|hotkey| hotkey.id != KEYBOARD_SWITCH));
+    assert!(
+        cfg.effective_hotkeys()
+            .iter()
+            .all(|hotkey| hotkey.id != KEYBOARD_SWITCH)
+    );
 
     // Settings from a later version stay in the file until the person changes them.
     let later = "vr.fps=90\nkeyboard.layouts=us,xx\nkeyboard.switch=fn+globe\n";
     let mut cfg = SystemConfig::decode(&file(later)).unwrap();
-    assert_eq!((cfg.vr.stream.refresh_hz, cfg.keyboard_layouts.len()), (90, 0));
-    assert_eq!(cfg.unknown, ["keyboard.layouts=us,xx", "keyboard.switch=fn+globe"]);
+    assert_eq!(
+        (cfg.vr.stream.refresh_hz, cfg.keyboard_layouts.len()),
+        (90, 0)
+    );
+    assert_eq!(
+        cfg.unknown,
+        ["keyboard.layouts=us,xx", "keyboard.switch=fn+globe"]
+    );
     cfg.set_keyboard_layouts(Layout::parse_list("fr").unwrap());
     cfg.reset_hotkeys();
     assert!(cfg.unknown.is_empty());
@@ -534,14 +588,26 @@ fn the_keyboard_settings_keep_old_files_and_later_layouts() {
 #[test]
 fn an_older_shortcut_keeps_its_keys() {
     let mut cfg = SystemConfig::default();
-    let mut clipboard = cfg.effective_hotkeys().into_iter().find(|hotkey| hotkey.id == "clipboard").unwrap();
-    assert_eq!(earlier_binding(&cfg.effective_hotkeys(), KEYBOARD_SWITCH), None);
+    let mut clipboard = cfg
+        .effective_hotkeys()
+        .into_iter()
+        .find(|hotkey| hotkey.id == "clipboard")
+        .unwrap();
+    assert_eq!(
+        earlier_binding(&cfg.effective_hotkeys(), KEYBOARD_SWITCH),
+        None
+    );
     clipboard.chord = HotkeyChord::parse("super+space").unwrap();
     cfg.set_hotkey(clipboard).unwrap();
     let all = cfg.effective_hotkeys();
-    let first = all.iter().find(|hotkey| hotkey.chord == HotkeyChord::parse("super+space").unwrap());
+    let first = all
+        .iter()
+        .find(|hotkey| hotkey.chord == HotkeyChord::parse("super+space").unwrap());
     assert_eq!(first.unwrap().id, "clipboard");
-    assert_eq!(earlier_binding(&all, KEYBOARD_SWITCH).unwrap().id, "clipboard");
+    assert_eq!(
+        earlier_binding(&all, KEYBOARD_SWITCH).unwrap().id,
+        "clipboard"
+    );
     assert_eq!(earlier_binding(&all, "clipboard"), None);
     // The action belongs to its own binding only.
     let mut other = all.last().unwrap().clone();
@@ -556,23 +622,26 @@ fn file(body: &str) -> Vec<u8> {
     file
 }
 
-/// A list of shortcuts with the lock screen loads here. The first versions of the list know no lock
-/// screen and refuse a file with an unknown action in `hotkey.`.
 #[test]
 fn an_older_desktop_reads_the_list_with_the_lock_screen() {
     let mut cfg = SystemConfig::default();
     assert!(cfg.remove_hotkey("layout"));
     let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
-    let old: Vec<_> = saved.lines().filter(|line| line.starts_with("hotkey.")).collect();
+    let old: Vec<_> = saved
+        .lines()
+        .filter(|line| line.starts_with("hotkey."))
+        .collect();
     assert_eq!(old.len(), 3, "{saved}");
     assert!(old.iter().all(|line| !line.contains("lock")), "{saved}");
     assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
 
     let later = "hotkeys.custom=on\nhotkeys.new.sleep=super+s|system:sleep|on\n";
-    assert_eq!(SystemConfig::decode(&file(later)).unwrap().unknown, ["hotkeys.new.sleep=super+s|system:sleep|on"]);
+    assert_eq!(
+        SystemConfig::decode(&file(later)).unwrap().unknown,
+        ["hotkeys.new.sleep=super+s|system:sleep|on"]
+    );
 }
 
-/// Lines that a later version may write.
 const LATER: [&str; 7] = [
     "network.proxy = http://10.0.2.2:3128?a=b",
     "vr.foveation=high",
@@ -600,7 +669,8 @@ fn keys_of_a_later_version_go_back_into_the_file_unchanged() {
     assert_eq!(SystemConfig::decode(&file(&saved)).unwrap(), cfg);
 
     // A field alone does not make a record. A removed record takes its fields along.
-    let alone = SystemConfig::decode(&file("profile.work.color=teal\napp.notes.icon=pencil\n")).unwrap();
+    let alone =
+        SystemConfig::decode(&file("profile.work.color=teal\napp.notes.icon=pencil\n")).unwrap();
     assert!(alone.profiles.is_empty() && alone.apps.is_empty());
     assert!(cfg.remove_profile("work"));
     assert!(cfg.remove_app("notes"));
@@ -618,7 +688,11 @@ fn a_known_key_with_a_bad_value_is_an_error() {
         ("app.notes.source=nowhere", "invalid app source"),
         ("a line without a value", "malformed system config line"),
     ] {
-        assert_eq!(SystemConfig::decode(&file(&format!("{}\n{line}\n", LATER[0]))), Err(error), "{line}");
+        assert_eq!(
+            SystemConfig::decode(&file(&format!("{}\n{line}\n", LATER[0]))),
+            Err(error),
+            "{line}"
+        );
     }
 
     // The lines of a later version count for the size of the file.
@@ -626,7 +700,6 @@ fn a_known_key_with_a_bad_value_is_an_error() {
     cfg.unknown.push("x".repeat(MAX_BYTES));
     assert_eq!(cfg.encode(), Err("the settings file is full"));
 }
-
 
 #[test]
 fn system_config_roundtrips_expanded_vr_presets_and_per_sink_audio() {

@@ -779,9 +779,7 @@ fn zero_alloc_steady_state_proof_across_all_five_modules() {
             is_esp: false,
         },
     ];
-    let existing = [[
-        b'C', b'R', b'A', b'N', b'V', b'R', b'~', b'1', b'P', b'N', b'G',
-    ]];
+    let existing = [*b"CRANVR~1PNG"];
     let mut target = CaptureTarget {
         mount: String::with_capacity(32),
         root_dir: String::with_capacity(32),

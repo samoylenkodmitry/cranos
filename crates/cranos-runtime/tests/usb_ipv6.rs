@@ -54,7 +54,7 @@ fn build_udp(
     build_ipv6_eth(dst_mac, src_mac, src_ip, dst_ip, 17, 64, &udp)
 }
 
-fn build_tcp(
+struct TcpSegment<'a> {
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
     src_ip: [u8; 16],
@@ -65,23 +65,33 @@ fn build_tcp(
     ack: u32,
     flags: u8,
     wnd: u16,
-    opts: &[u8],
-    payload: &[u8],
-) -> Vec<u8> {
-    let hdr_len = 20 + opts.len();
-    let mut tcp = vec![0u8; hdr_len + payload.len()];
-    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    opts: &'a [u8],
+    payload: &'a [u8],
+}
+
+fn build_tcp(seg: TcpSegment<'_>) -> Vec<u8> {
+    let hdr_len = 20 + seg.opts.len();
+    let mut tcp = vec![0u8; hdr_len + seg.payload.len()];
+    tcp[0..2].copy_from_slice(&seg.src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&seg.dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seg.seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&seg.ack.to_be_bytes());
     tcp[12] = ((hdr_len / 4) as u8) << 4;
-    tcp[13] = flags;
-    tcp[14..16].copy_from_slice(&wnd.to_be_bytes());
-    tcp[20..hdr_len].copy_from_slice(opts);
-    tcp[hdr_len..].copy_from_slice(payload);
-    let csum = ipv6_upper_checksum(src_ip, dst_ip, 6, &tcp);
+    tcp[13] = seg.flags;
+    tcp[14..16].copy_from_slice(&seg.wnd.to_be_bytes());
+    tcp[20..hdr_len].copy_from_slice(seg.opts);
+    tcp[hdr_len..].copy_from_slice(seg.payload);
+    let csum = ipv6_upper_checksum(seg.src_ip, seg.dst_ip, 6, &tcp);
     tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-    build_ipv6_eth(dst_mac, src_mac, src_ip, dst_ip, 6, 64, &tcp)
+    build_ipv6_eth(
+        seg.dst_mac,
+        seg.src_mac,
+        seg.src_ip,
+        seg.dst_ip,
+        6,
+        64,
+        &tcp,
+    )
 }
 
 #[test]
@@ -126,7 +136,10 @@ fn ndp_neighbor_solicitation_and_ff02_1_discovery_udp() {
     assert_eq!(na_frame[58], 0x60); // Solicited | Override
     assert_eq!(&na_frame[62..78], &host_ip);
     assert_eq!(&na_frame[80..86], &host_mac);
-    assert_eq!(ipv6_upper_checksum(host_ip, quest_ip, 58, &na_frame[54..]), 0);
+    assert_eq!(
+        ipv6_upper_checksum(host_ip, quest_ip, 58, &na_frame[54..]),
+        0
+    );
     assert_eq!(stack.lookup_neighbor(quest_ip), Some(QUEST_MAC));
 
     // 2. Quest sends CranVR discovery query UDP to ff02::1:9950.
@@ -168,10 +181,30 @@ fn established() -> (UsbIpv6Stack, u32, u32) {
     let quest_ip = eui64_link_local(QUEST_MAC);
 
     // 1. Quest SYN with MSS=1440, WScale=2.
-    let syn_opts = [2, 4, (IPV6_TCP_MSS >> 8) as u8, (IPV6_TCP_MSS & 0xFF) as u8, 1, 3, 3, 2];
-    let syn = build_tcp(
-        QUEST_MAC, host_mac, quest_ip, host_ip, 50000, 9950, 1000, 0, 0x02, 16384, &syn_opts, &[],
-    );
+    let syn_opts = [
+        2,
+        4,
+        (IPV6_TCP_MSS >> 8) as u8,
+        (IPV6_TCP_MSS & 0xFF) as u8,
+        1,
+        3,
+        3,
+        2,
+    ];
+    let syn = build_tcp(TcpSegment {
+        src_mac: QUEST_MAC,
+        dst_mac: host_mac,
+        src_ip: quest_ip,
+        dst_ip: host_ip,
+        src_port: 50000,
+        dst_port: 9950,
+        seq: 1000,
+        ack: 0,
+        flags: 0x02,
+        wnd: 16384,
+        opts: &syn_opts,
+        payload: &[],
+    });
     stack.handle_frame(&syn, 10_000);
     let syn_ack = stack.pop_tx_frame().expect("expected SYN+ACK");
     assert_eq!(ipv6_upper_checksum(host_ip, quest_ip, 6, &syn_ack[54..]), 0);
@@ -181,25 +214,28 @@ fn established() -> (UsbIpv6Stack, u32, u32) {
     assert_eq!(syn_ack[67], 0x12); // SYN|ACK
 
     // 2. Quest completes handshake with ACK + initial CranVR preamble bytes.
-    let ack = build_tcp(
-        QUEST_MAC,
-        host_mac,
-        quest_ip,
-        host_ip,
-        50000,
-        9950,
-        1001,
-        host_isn.wrapping_add(1),
-        0x10,
-        16384,
-        &[],
-        b"CRANVR",
-    );
+    let ack = build_tcp(TcpSegment {
+        src_mac: QUEST_MAC,
+        dst_mac: host_mac,
+        src_ip: quest_ip,
+        dst_ip: host_ip,
+        src_port: 50000,
+        dst_port: 9950,
+        seq: 1001,
+        ack: host_isn.wrapping_add(1),
+        flags: 0x10,
+        wnd: 16384,
+        opts: &[],
+        payload: b"CRANVR",
+    });
     stack.handle_frame(&ack, 20_000);
     let conn_id = match stack.pop_event() {
-        Some(UsbIpv6Event::TcpAccepted { conn_id, peer_port: 50000, local_port: 9950, .. }) => {
-            conn_id
-        }
+        Some(UsbIpv6Event::TcpAccepted {
+            conn_id,
+            peer_port: 50000,
+            local_port: 9950,
+            ..
+        }) => conn_id,
         other => panic!("expected TcpAccepted, got {other:?}"),
     };
     assert_eq!(
@@ -239,20 +275,20 @@ fn ipv6_tcp_handshake_multi_segment_transfer_retransmit_and_close() {
     while stack.pop_tx_frame().is_some() {}
 
     // Quest ACKs all 4000 bytes and closes with FIN.
-    let fin = build_tcp(
-        QUEST_MAC,
-        host_mac,
-        quest_ip,
-        host_ip,
-        50000,
-        9950,
-        1007,
-        host_isn.wrapping_add(1 + 4000),
-        0x11, // FIN|ACK
-        16384,
-        &[],
-        &[],
-    );
+    let fin = build_tcp(TcpSegment {
+        src_mac: QUEST_MAC,
+        dst_mac: host_mac,
+        src_ip: quest_ip,
+        dst_ip: host_ip,
+        src_port: 50000,
+        dst_port: 9950,
+        seq: 1007,
+        ack: host_isn.wrapping_add(1 + 4000),
+        flags: 0x11, // FIN|ACK
+        wnd: 16384,
+        opts: &[],
+        payload: &[],
+    });
     stack.handle_frame(&fin, 30_000 + 210_000_000);
     assert_eq!(stack.pop_event(), Some(UsbIpv6Event::TcpClosed { conn_id }));
 }
@@ -270,7 +306,10 @@ fn usb_net_bridge_host_mode_yields_to_exclusive_guest_lease() {
     assert_eq!(bridge.pop_for_usb().as_deref(), Some(&frame[..]));
 
     // Once a legacy guest claims exclusive Lease, host access yields completely.
-    let guest = Binding { instance: 1, surface: 1 };
+    let guest = Binding {
+        instance: 1,
+        surface: 1,
+    };
     assert!(bridge.open_lease(guest));
     bridge.push_from_usb(&frame);
     assert!(bridge.host_recv().is_none());
@@ -314,7 +353,10 @@ fn usb_udp_burst_uses_both_queues_in_order() {
         }
         let frame = bridge.pop_for_usb().unwrap();
         assert_eq!(&frame[62..], packet);
-        assert_eq!(ipv6_upper_checksum(stack.host_ip(), ip, 17, &frame[54..]), 0);
+        assert_eq!(
+            ipv6_upper_checksum(stack.host_ip(), ip, 17, &frame[54..]),
+            0
+        );
     }
     assert!(stack.pop_tx_frame().is_none());
     assert!(!bridge.has_tx_pending());
@@ -328,7 +370,10 @@ fn usb_udp_full_bridge_never_spins_or_forwards_to_a_guest() {
     let mut bridge = UsbNetBridge::new();
     bridge.attach_device(0x2833, 0x5018, DEVICE_MAC);
     bridge.set_host_active(true);
-    let guest = Binding { instance: 1, surface: 1 };
+    let guest = Binding {
+        instance: 1,
+        surface: 1,
+    };
     assert!(bridge.open_lease(guest));
     let ip = eui64_link_local(QUEST_MAC);
     let packets = usb_burst(520);
@@ -345,7 +390,10 @@ fn usb_udp_full_bridge_never_spins_or_forwards_to_a_guest() {
     assert_eq!(bridge.stats().tx_frames, 512);
     assert_eq!(bridge.stats().tx_dropped, 0);
     let invalid = vec![vec![0; 1453], vec![0; 1452]];
-    assert_eq!(stack.send_udp_batch(ip, Some(QUEST_MAC), 9951, 50001, &invalid, |_| {}), 1);
+    assert_eq!(
+        stack.send_udp_batch(ip, Some(QUEST_MAC), 9951, 50001, &invalid, |_| {}),
+        1
+    );
     stack.flush_tx(&mut bridge);
     assert_eq!(bridge.stats().tx_queue_drops, 0);
     for packet in &packets[..512] {
@@ -367,10 +415,20 @@ fn tcp_reclaims_partial_ack_before_rejecting_a_record() {
         sent += frame.len() - 74;
     }
     assert_eq!(sent, 65536);
-    let ack = build_tcp(
-        QUEST_MAC, stack.host_mac(), ip, stack.host_ip(), 50000, 9950, 1007,
-        isn.wrapping_add(1 + 32768), 0x10, 16384, &[], &[],
-    );
+    let ack = build_tcp(TcpSegment {
+        src_mac: QUEST_MAC,
+        dst_mac: stack.host_mac(),
+        src_ip: ip,
+        dst_ip: stack.host_ip(),
+        src_port: 50000,
+        dst_port: 9950,
+        seq: 1007,
+        ack: isn.wrapping_add(1 + 32768),
+        flags: 0x10,
+        wnd: 16384,
+        opts: &[],
+        payload: &[],
+    });
     stack.handle_frame(&ack, 40_000);
     assert!(!stack.tcp_send(id, &vec![2; 32769], 41_000));
     assert!(stack.tcp_send(id, &vec![3; 32768], 42_000));

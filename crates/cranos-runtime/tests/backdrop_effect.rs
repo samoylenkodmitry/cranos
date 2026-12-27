@@ -67,7 +67,10 @@ impl IsolationHarness {
 
     fn set_source_pixels(&mut self, id: HostWindowId, pixels: Vec<u8>) {
         let win = self.scene.window(id).expect("mapped window");
-        assert_eq!(pixels.len(), (win.surface_w as usize) * (win.surface_h as usize) * 4);
+        assert_eq!(
+            pixels.len(),
+            (win.surface_w as usize) * (win.surface_h as usize) * 4
+        );
         self.sources.insert(
             (id, win.backing_gen),
             BackdropSurface {
@@ -133,8 +136,6 @@ impl IsolationHarness {
         [px[0], px[1], px[2], px[3]]
     }
 
-    /// Completely independent full-screen bottom-to-top oracle for stacked translucent backdrop
-    /// layers (with NO protected surfaces in the scene).
     fn independent_stacked_full_redraw(&self) -> Vec<u8> {
         let w = self.w as usize;
         let h = self.h as usize;
@@ -251,9 +252,8 @@ impl IsolationHarness {
                         } else if sa > 0 {
                             let inv = 255 - sa;
                             for c in 0..4 {
-                                out[dp + c] =
-                                    (s[c] + (u32::from(out[dp + c]) * inv + 127) / 255).min(255)
-                                        as u8;
+                                out[dp + c] = (s[c] + (u32::from(out[dp + c]) * inv + 127) / 255)
+                                    .min(255) as u8;
                             }
                         }
                     }
@@ -272,10 +272,26 @@ fn fail_closed_validation_rejects_prohibited_ops_limits_and_ungranted_clients() 
     // 1. Valid boundary spec: exactly 4 passes, 64 px cumulative margin, 256 B uniform, read-only.
     let valid_boundary = BackdropEffectSpec {
         passes: vec![
-            BackdropPassSpec { shader_digest: 1, sampling_margin_px: 16, scale_shift: 0 },
-            BackdropPassSpec { shader_digest: 2, sampling_margin_px: 16, scale_shift: 1 },
-            BackdropPassSpec { shader_digest: 3, sampling_margin_px: 16, scale_shift: 2 },
-            BackdropPassSpec { shader_digest: 4, sampling_margin_px: 16, scale_shift: 0 },
+            BackdropPassSpec {
+                shader_digest: 1,
+                sampling_margin_px: 16,
+                scale_shift: 0,
+            },
+            BackdropPassSpec {
+                shader_digest: 2,
+                sampling_margin_px: 16,
+                scale_shift: 1,
+            },
+            BackdropPassSpec {
+                shader_digest: 3,
+                sampling_margin_px: 16,
+                scale_shift: 2,
+            },
+            BackdropPassSpec {
+                shader_digest: 4,
+                sampling_margin_px: 16,
+                scale_shift: 0,
+            },
         ],
         uniform_bytes: MAX_UNIFORM_BYTES,
         flags: BackdropEffectFlags::READ_ONLY,
@@ -337,7 +353,10 @@ fn fail_closed_validation_rejects_prohibited_ops_limits_and_ungranted_clients() 
     });
     assert_eq!(
         validate_backdrop_effect(&five_passes, grant),
-        Err(BackdropRejectReason::TooManyPasses { requested: 5, max: 4 })
+        Err(BackdropRejectReason::TooManyPasses {
+            requested: 5,
+            max: 4
+        })
     );
 
     // 4. Cumulative sampling margin > 64 px rejected (including u32 overflow protection).
@@ -345,7 +364,10 @@ fn fail_closed_validation_rejects_prohibited_ops_limits_and_ungranted_clients() 
     margin_65.passes[3].sampling_margin_px = 17;
     assert_eq!(
         validate_backdrop_effect(&margin_65, grant),
-        Err(BackdropRejectReason::SamplingMarginExceeded { requested_px: 65, max_px: 64 })
+        Err(BackdropRejectReason::SamplingMarginExceeded {
+            requested_px: 65,
+            max_px: 64
+        })
     );
 
     // 5. Uniform block > 256 B rejected.
@@ -383,11 +405,17 @@ fn fail_closed_validation_rejects_prohibited_ops_limits_and_ungranted_clients() 
     // Static limits MUST still clamp an overly generous grant!
     assert_eq!(
         table.validate_for_client(client, &five_passes),
-        Err(BackdropRejectReason::TooManyPasses { requested: 5, max: 4 })
+        Err(BackdropRejectReason::TooManyPasses {
+            requested: 5,
+            max: 4
+        })
     );
     assert_eq!(
         table.validate_for_client(client, &margin_65),
-        Err(BackdropRejectReason::SamplingMarginExceeded { requested_px: 65, max_px: 64 })
+        Err(BackdropRejectReason::SamplingMarginExceeded {
+            requested_px: 65,
+            max_px: 64
+        })
     );
     assert!(table.validate_for_client(client, &valid_boundary).is_ok());
 
@@ -593,7 +621,10 @@ fn protected_content_substitution_prevents_secret_leak_across_stacked_backdrop_l
     // opposite secret patterns inside the protected surface!
     let (frame_secret_1, subs_1) = run_scene([255, 0, 255, 255], [0, 255, 0, 255]);
     let (frame_secret_2, subs_2) = run_scene([5, 10, 15, 255], [240, 220, 180, 255]);
-    assert!(subs_1 >= 2, "both stacked backdrop layers must record protected substitution");
+    assert!(
+        subs_1 >= 2,
+        "both stacked backdrop layers must record protected substitution"
+    );
     assert_eq!(subs_1, subs_2);
 
     // A. Uncovered pixels of protected window P (e.g. x=[20..35), y=[20..45)) MUST still display
@@ -628,7 +659,10 @@ fn protected_content_substitution_prevents_secret_leak_across_stacked_backdrop_l
     //    35 px right of P) MUST still sample the real non-protected background!
     let mut h_bg_a = IsolationHarness::new(160, 120);
     let mut h_bg_b = IsolationHarness::new(160, 120);
-    for (h, bg_col) in [(&mut h_bg_a, [10, 20, 30, 255]), (&mut h_bg_b, [230, 240, 250, 255])] {
+    for (h, bg_col) in [
+        (&mut h_bg_a, [10, 20, 30, 255]),
+        (&mut h_bg_b, [230, 240, 250, 255]),
+    ] {
         h.bg = solid_rgba(160, 120, bg_col);
         let c = BackdropClientId(7);
         h.scene.grant_backdrop(BackdropGrant::standard(c));
@@ -697,8 +731,12 @@ fn scratch_pool_enforces_size_class_and_global_caps_and_reclaims_on_100_client_d
         })
     );
     // Size-class exhaustion on Small (cap = 2 slots of 256 KiB).
-    let l1 = pool.acquire(c1, HostWindowId(1), 100 << 10, 8 << 20).unwrap();
-    let l2 = pool.acquire(c1, HostWindowId(2), 200 << 10, 8 << 20).unwrap();
+    let l1 = pool
+        .acquire(c1, HostWindowId(1), 100 << 10, 8 << 20)
+        .unwrap();
+    let l2 = pool
+        .acquire(c1, HostWindowId(2), 200 << 10, 8 << 20)
+        .unwrap();
     assert_eq!(l1.class(), ScratchSizeClass::Small);
     assert_eq!(l2.class(), ScratchSizeClass::Small);
     assert_eq!(
@@ -787,10 +825,19 @@ fn scratch_pool_enforces_size_class_and_global_caps_and_reclaims_on_100_client_d
 
         // Simulate abrupt client death without graceful window close!
         let freed = scene.on_client_died(client);
-        assert!(freed > 0, "cycle {cycle}: client death must reclaim scratch bytes");
+        assert!(
+            freed > 0,
+            "cycle {cycle}: client death must reclaim scratch bytes"
+        );
         let st = scene.backdrop_scratch_stats();
-        assert_eq!(st.used_bytes, 0, "cycle {cycle}: leaked scratch bytes after client death");
-        assert_eq!(st.live_leases, 0, "cycle {cycle}: leaked scratch lease after client death");
+        assert_eq!(
+            st.used_bytes, 0,
+            "cycle {cycle}: leaked scratch bytes after client death"
+        );
+        assert_eq!(
+            st.live_leases, 0,
+            "cycle {cycle}: leaked scratch lease after client death"
+        );
         assert_eq!(st.class_used_slots, [0, 0, 0, 0]);
         assert!(!scene.backdrop_grants().is_granted(client));
         assert!(scene.windows().is_empty());
@@ -874,7 +921,10 @@ fn zero_margin_backdrop_redacts_protected_and_revoke_or_oversized_resize_degrade
     }
     // Uncovered left strip x=[10..20) still renders real protected content.
     let uncovered = (25usize * 96 + 15) * 4;
-    assert_ne!(&f_a[uncovered..uncovered + 4], &f_b[uncovered..uncovered + 4]);
+    assert_ne!(
+        &f_a[uncovered..uncovered + 4],
+        &f_b[uncovered..uncovered + 4]
+    );
 
     // 2. Resizing a backdrop window past its per-surface scratch cap degrades cleanly and
     //    reclaims scratch; revoking a client's grant immediately clears effects + scratch.

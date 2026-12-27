@@ -1,4 +1,3 @@
-//! The volumes of a stick, read from disks in memory.
 use cranos_runtime::stick::{Blocks, Volume, volumes};
 use cranos_runtime::storage_service::FsKind;
 use std::cell::Cell;
@@ -15,23 +14,39 @@ fn now<T>(job: impl Future<Output = T>) -> T {
     }
 }
 
-struct Disk {
-    bytes: Vec<u8>,
-    /// The disk goes away after this number of reads.
+struct Disk<'a> {
+    bytes: &'a [u8],
     reads: Cell<usize>,
 }
 
-impl Blocks for Disk {
+impl Blocks for Disk<'_> {
     async fn read(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
         self.reads.set(self.reads.get().checked_sub(1)?);
         let start = offset as usize;
-        Some(self.bytes.get(start..start + len).expect("a read past the end of the disk").to_vec())
+        Some(
+            self.bytes
+                .get(start..start + len)
+                .expect("a read past the end of the disk")
+                .to_vec(),
+        )
     }
 }
 
-fn survey(bytes: Vec<u8>, sector: usize) -> Vec<Volume> {
+fn survey_ref(bytes: &[u8], sector: usize) -> Vec<Volume> {
     let size = bytes.len() as u64;
-    now(volumes(&Disk { bytes, reads: Cell::new(1000) }, sector, size)).unwrap()
+    now(volumes(
+        &Disk {
+            bytes,
+            reads: Cell::new(1000),
+        },
+        sector,
+        size,
+    ))
+    .unwrap()
+}
+
+fn survey(bytes: Vec<u8>, sector: usize) -> Vec<Volume> {
+    survey_ref(&bytes, sector)
 }
 
 fn put(bytes: &mut [u8], at: usize, data: &[u8]) {
@@ -45,7 +60,6 @@ fn entry(name: &[u8; 11], kind: u8) -> [u8; 32] {
     entry
 }
 
-/// `label` is the name in the root folder. The start of the volume has another one.
 fn fat(fat32: bool, label: Option<&[u8; 11]>) -> Vec<u8> {
     let mut fs = vec![0; 2 * MIB];
     put(&mut fs, 11, &512u16.to_le_bytes());
@@ -66,7 +80,11 @@ fn fat(fat32: bool, label: Option<&[u8; 11]>) -> Vec<u8> {
         put(&mut fs, 54, b"FAT16   ");
         (32 + 200) * 512
     };
-    let mut entries = vec![entry(b"\xE5OTHER     ", 0x08), entry(b"A LONG NAME", 0x0F), entry(b"FILE    TXT", 0x20)];
+    let mut entries = vec![
+        entry(b"\xE5OTHER     ", 0x08),
+        entry(b"A LONG NAME", 0x0F),
+        entry(b"FILE    TXT", 0x20),
+    ];
     entries.extend(label.map(|label| entry(label, 0x08)));
     put(&mut fs, root, &entries.concat());
     fs
@@ -83,7 +101,11 @@ fn exfat(label: &str) -> Vec<u8> {
     let units: Vec<u8> = label.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut entry = [vec![0x83, (units.len() / 2) as u8], units].concat();
     entry.resize(32, 0);
-    put(&mut fs, (256 + 2 * 8) * 512, &[[0x81; 32].as_slice(), &entry].concat());
+    put(
+        &mut fs,
+        (256 + 2 * 8) * 512,
+        &[[0x81; 32].as_slice(), &entry].concat(),
+    );
     fs
 }
 
@@ -101,7 +123,6 @@ fn cd(label: &str) -> Vec<u8> {
     fs
 }
 
-/// Puts the volumes behind a table in the first sector. Each one starts at a whole MiB.
 fn mbr(sector: usize, parts: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let mut disk = vec![0; MIB];
     for (index, (kind, fs)) in parts.iter().enumerate() {
@@ -109,7 +130,11 @@ fn mbr(sector: usize, parts: &[(u8, Vec<u8>)]) -> Vec<u8> {
         disk[at + 4] = *kind;
         let start = disk.len();
         put(&mut disk, at + 8, &((start / sector) as u32).to_le_bytes());
-        put(&mut disk, at + 12, &((fs.len() / sector) as u32).to_le_bytes());
+        put(
+            &mut disk,
+            at + 12,
+            &((fs.len() / sector) as u32).to_le_bytes(),
+        );
         disk.extend(fs);
     }
     put(&mut disk, 510, &[0x55, 0xAA]);
@@ -129,18 +154,26 @@ fn gpt(sector: usize, parts: &[([u8; 16], Vec<u8>)]) -> Vec<u8> {
         let start = disk.len();
         put(&mut disk, at, kind);
         put(&mut disk, at + 32, &((start / sector) as u64).to_le_bytes());
-        put(&mut disk, at + 40, &(((start + fs.len()) / sector - 1) as u64).to_le_bytes());
+        put(
+            &mut disk,
+            at + 40,
+            &(((start + fs.len()) / sector - 1) as u64).to_le_bytes(),
+        );
         disk.extend(fs);
     }
     disk.resize(disk.len() + MIB, 0);
     disk
 }
 
-const ESP: [u8; 16] =
-    [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
+const ESP: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
 
 fn brief(found: &[Volume]) -> Vec<(usize, FsKind, &str)> {
-    found.iter().map(|volume| (volume.part, volume.fs, volume.label.as_str())).collect()
+    found
+        .iter()
+        .map(|volume| (volume.part, volume.fs, volume.label.as_str()))
+        .collect()
 }
 
 #[test]
@@ -175,7 +208,11 @@ fn a_disk_without_a_table_is_one_volume() {
 fn the_program_text_in_the_first_sector_is_no_table() {
     let mut fs = fat(true, Some(b"WHOLE      "));
     // The start program of a FAT volume has its messages in this place.
-    put(&mut fs, 446, b"\r\nRemove disks or other media.\xFF\r\nDisk error\xFF\r\nPress any key");
+    put(
+        &mut fs,
+        446,
+        b"\r\nRemove disks or other media.\xFF\r\nDisk error\xFF\r\nPress any key",
+    );
     assert_eq!(brief(&survey(fs, 512)), [(0, FsKind::Vfat, "WHOLE")]);
 }
 
@@ -183,8 +220,18 @@ fn the_program_text_in_the_first_sector_is_no_table() {
 fn the_volume_for_the_firmware_stays_hidden() {
     let data = [7; 16];
     for sector in [512, 4096] {
-        let disk = gpt(sector, &[(ESP, fat(true, Some(b"EFI        "))), (data, exfat("Data")), (data, ext4("Linux"))]);
-        assert_eq!(brief(&survey(disk, sector)), [(2, FsKind::Exfat, "Data"), (3, FsKind::Ext4, "Linux")]);
+        let disk = gpt(
+            sector,
+            &[
+                (ESP, fat(true, Some(b"EFI        "))),
+                (data, exfat("Data")),
+                (data, ext4("Linux")),
+            ],
+        );
+        assert_eq!(
+            brief(&survey(disk, sector)),
+            [(2, FsKind::Exfat, "Data"), (3, FsKind::Ext4, "Linux")]
+        );
     }
     let disk = mbr(512, &[(0x07, exfat("Ventoy")), (0xEF, fat(false, None))]);
     assert_eq!(brief(&survey(disk, 512)), [(1, FsKind::Exfat, "Ventoy")]);
@@ -202,7 +249,10 @@ fn an_installer_is_one_disc() {
         put(&mut disk, at + 8, &start.to_le_bytes());
         put(&mut disk, at + 12, &2048u32.to_le_bytes());
     }
-    assert_eq!(brief(&survey(disk, 512)), [(0, FsKind::Iso9660, "ARCH_202612")]);
+    assert_eq!(
+        brief(&survey(disk, 512)),
+        [(0, FsKind::Iso9660, "ARCH_202612")]
+    );
 }
 const ESP_BYTE: u8 = 0xEF;
 
@@ -227,7 +277,10 @@ fn a_volume_without_a_name_has_an_empty_one() {
 #[test]
 fn a_label_cannot_change_the_row() {
     assert_eq!(survey(ext4("a\nb\u{202E}c\td"), 512)[0].label, "a b c d");
-    assert_eq!(survey(fat(true, Some(b"B\x99CHER     ")), 512)[0].label, "B_CHER");
+    assert_eq!(
+        survey(fat(true, Some(b"B\x99CHER     ")), 512)[0].label,
+        "B_CHER"
+    );
 }
 
 #[test]
@@ -235,7 +288,10 @@ fn a_wrong_table_gives_no_volume() {
     let mut disk = mbr(512, &[(0x0C, fat(true, None)), (0x07, exfat("Real"))]);
     // The first partition ends behind the disk.
     put(&mut disk, 446 + 12, &u32::MAX.to_le_bytes());
-    assert_eq!(brief(&survey(disk.clone(), 512)), [(2, FsKind::Exfat, "Real")]);
+    assert_eq!(
+        brief(&survey(disk.clone(), 512)),
+        [(2, FsKind::Exfat, "Real")]
+    );
     let mut disk = gpt(512, &[([7; 16], exfat("Real"))]);
     put(&mut disk, 512 + 72, &u64::MAX.to_le_bytes());
     assert_eq!(survey(disk, 512), []);
@@ -246,14 +302,24 @@ fn a_wrong_table_gives_no_volume() {
 #[test]
 fn wild_numbers_in_a_volume_do_no_harm() {
     let mut number = 1u64;
-    for fs in [fat(true, None), fat(false, None), exfat("Real"), ext4("Real"), cd("Real")] {
+    for mut disk in [
+        fat(true, None),
+        fat(false, None),
+        exfat("Real"),
+        ext4("Real"),
+        cd("Real"),
+    ] {
+        let mut orig_sector0 = [0u8; 512];
+        orig_sector0.copy_from_slice(&disk[..512]);
         for _ in 0..3000 {
-            let mut disk = fs.clone();
             for _ in 0..8 {
-                number = number.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                number = number
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 disk[(number >> 33) as usize % 512] = (number >> 24) as u8;
             }
-            survey(disk, 512);
+            survey_ref(&disk, 512);
+            disk[..512].copy_from_slice(&orig_sector0);
         }
     }
 }
@@ -262,7 +328,10 @@ fn wild_numbers_in_a_volume_do_no_harm() {
 fn a_stick_can_go_away_during_the_survey() {
     let bytes = gpt(512, &[(ESP, fat(true, None)), ([7; 16], exfat("Data"))]);
     let size = bytes.len() as u64;
-    let disk = Disk { bytes, reads: Cell::new(1000) };
+    let disk = Disk {
+        bytes: &bytes,
+        reads: Cell::new(1000),
+    };
     now(volumes(&disk, 512, size)).unwrap();
     for last in 0..1000 - disk.reads.get() {
         disk.reads.set(last);

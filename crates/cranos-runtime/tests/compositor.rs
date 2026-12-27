@@ -23,9 +23,7 @@ struct SimHarness {
     bg: Vec<u8>,
     scene: CompositorScene,
     slots: [Vec<u8>; SWAPCHAIN_SLOTS],
-    /// Live window source pixels (keyed by `(HostWindowId, backing_gen)`).
     sources: HashMap<(HostWindowId, u64), TestSurface>,
-    /// Retained GPU texture copies (updated ONLY when `layer.needs_upload == true`).
     gpu_textures: HashMap<(HostWindowId, u64), TestSurface>,
     upload_counts: HashMap<HostWindowId, u64>,
 }
@@ -66,8 +64,6 @@ impl SimHarness {
         self.bg[off..off + 4].copy_from_slice(&rgba);
     }
 
-    /// Completely independent full-frame redraw oracle (does NOT share `rebuild_damaged_rect`,
-    /// `frost_backdrop_rgba`, or `composite_layer_rgba`!).
     fn independent_full_redraw(&self) -> Vec<u8> {
         let w = self.w as usize;
         let h = self.h as usize;
@@ -201,9 +197,8 @@ impl SimHarness {
                         } else if sa > 0 {
                             let inv = 255 - sa;
                             for c in 0..4 {
-                                out[dp + c] =
-                                    (s[c] + (u32::from(out[dp + c]) * inv + 127) / 255).min(255)
-                                        as u8;
+                                out[dp + c] = (s[c] + (u32::from(out[dp + c]) * inv + 127) / 255)
+                                    .min(255) as u8;
                             }
                         }
                     }
@@ -261,7 +256,6 @@ impl SimHarness {
         );
     }
 
-    /// Executes one incremental damaged-rect GPU composite + queue + fence completion + present.
     fn step_frame(&mut self, present_ok: bool) -> Option<FrameSubmission> {
         let (sub, layers) = self.scene.begin_frame()?;
         self.upload_planned(&layers);
@@ -580,7 +574,10 @@ fn gpu_fence_gating_dropped_queued_frame_and_aborted_plan_retirement_safety() {
         sub_retry.gpu_fence
     );
 
-    let aborted = h.scene.abort_frame(sub_retry).expect("unqueued plan must abort");
+    let aborted = h
+        .scene
+        .abort_frame(sub_retry)
+        .expect("unqueued plan must abort");
     assert_eq!(aborted.aborted_fence, sub_retry.gpu_fence);
     assert_eq!(aborted.fallback_fence, sub_drop.gpu_fence);
     // Still pending because `sub_drop.gpu_fence` hasn't finished on the GPU yet!
@@ -622,7 +619,10 @@ fn gpu_fence_gating_dropped_queued_frame_and_aborted_plan_retirement_safety() {
     let (plan_fresh, layers_fresh) = h.scene.begin_frame().unwrap();
     assert_eq!(plan_stale.back_slot, plan_fresh.back_slot);
     assert_eq!(plan_stale.gpu_fence, plan_fresh.gpu_fence);
-    assert_eq!(plan_stale.submitted_damage_epoch, plan_fresh.submitted_damage_epoch);
+    assert_eq!(
+        plan_stale.submitted_damage_epoch,
+        plan_fresh.submitted_damage_epoch
+    );
     assert_ne!(plan_stale.plan_serial(), plan_fresh.plan_serial());
     assert!(!h.scene.mark_queued(plan_stale));
     assert!(h.scene.abort_frame(plan_stale).is_none());
@@ -845,7 +845,9 @@ fn multi_button_pointer_capture_keyboard_release_and_menu_target_across_apps() {
     // Releasing button 1 MUST deliver to w_native and KEEP capture alive until button 2 releases!
     assert_eq!(h.scene.pointer_up(1), Some(w_native));
     assert_eq!(
-        h.scene.pointer_capture().map(|c| (c.window_id, c.pressed_buttons)),
+        h.scene
+            .pointer_capture()
+            .map(|c| (c.window_id, c.pressed_buttons)),
         Some((w_native, 1 << 2))
     );
     // Releasing button 2 delivers to w_native and ends capture.
@@ -874,7 +876,10 @@ fn multi_button_pointer_capture_keyboard_release_and_menu_target_across_apps() {
     assert_eq!(h.scene.pointer_down(100, 25, 1), Some(w_guest));
     assert_eq!(shell.focus_window(w_guest), Some(w_guest));
     let blur_released = keys.release_for_blur(w_native);
-    assert_eq!(blur_released, vec![(38, KeyRecipient::NativeWindow(w_native))]);
+    assert_eq!(
+        blur_released,
+        vec![(38, KeyRecipient::NativeWindow(w_native))]
+    );
     assert_eq!(keys.on_key_up(38), KeyUpDecision::Swallow);
     let snap_b = shell.snapshot(1);
     assert_eq!(snap_b.effective_target, Some(w_guest));
@@ -1070,7 +1075,9 @@ fn capture_backpressure_retains_unpresented_damage_until_release() {
     // Release one capture lease with ZERO subsequent input -> pending move reaches screen cleanly!
     assert!(h.scene.release_capture_lease(lease_a).is_ok());
     assert!(h.scene.has_unpresented_damage());
-    let final_sub = h.step_frame(true).expect("unpinned slot must now present pending damage");
+    let final_sub = h
+        .step_frame(true)
+        .expect("unpinned slot must now present pending damage");
     assert_eq!(final_sub.back_slot, h.scene.front_slot());
     assert!(!h.scene.has_unpresented_damage());
     assert_eq!(
@@ -1276,7 +1283,11 @@ fn a_shadow_layer_changes_its_strength_without_an_upload() {
     for _ in 0..SWAPCHAIN_SLOTS {
         if let Some((sub, layers)) = scene.begin_frame() {
             for layer in layers.iter().filter(|l| l.needs_upload) {
-                assert!(scene.mark_layer_uploaded(layer.window_id, layer.backing_gen, layer.content_rev));
+                assert!(scene.mark_layer_uploaded(
+                    layer.window_id,
+                    layer.backing_gen,
+                    layer.content_rev
+                ));
             }
             assert!(scene.mark_queued(sub));
             let _ = scene.on_gpu_fence_complete(sub.gpu_fence);
@@ -1288,10 +1299,13 @@ fn a_shadow_layer_changes_its_strength_without_an_upload() {
     let (sub, layers) = scene.begin_frame().unwrap();
     assert_eq!(sub.damage, PixelRect::new(20, 20, 140, 120));
     assert!(layers.iter().all(|l| !l.needs_upload));
-    assert_eq!(layers.iter().map(|l| (l.window_id, l.opacity)).collect::<Vec<_>>(), [
-        (shadow, 142),
-        (window, 255)
-    ]);
+    assert_eq!(
+        layers
+            .iter()
+            .map(|l| (l.window_id, l.opacity))
+            .collect::<Vec<_>>(),
+        [(shadow, 142), (window, 255)]
+    );
 }
 
 struct SurfaceRingHarness {
@@ -1361,7 +1375,14 @@ impl SurfaceRingHarness {
                 }
             }
         }
-        self.surfaces.insert(id, TestSurface { width: w, height: h, pixels });
+        self.surfaces.insert(
+            id,
+            TestSurface {
+                width: w,
+                height: h,
+                pixels,
+            },
+        );
     }
 
     fn paint_surface_subrect(&mut self, id: u64, rect: PixelRect, color: [u8; 4]) {
@@ -1383,7 +1404,6 @@ impl SurfaceRingHarness {
         }
     }
 
-    /// Independent full-frame CPU reference redraw over `primary` + `last_layers`.
     fn independent_full_cpu_reference(&self) -> Vec<u8> {
         let w = self.w as usize;
         let h = self.h as usize;
@@ -1442,7 +1462,11 @@ impl SurfaceRingHarness {
             self.h,
             &self.primary,
             &plan,
-            |id| surfaces.get(&id).map(|s| (s.pixels.as_slice(), s.width, s.height)),
+            |id| {
+                surfaces
+                    .get(&id)
+                    .map(|s| (s.pixels.as_slice(), s.width, s.height))
+            },
         );
         self.tracker.commit_slot_rendered(slot, plan.damage_epoch);
         if flip_ok {
@@ -1545,7 +1569,9 @@ fn surface_damage_tracker_propagates_move_resize_local_rect_and_z_order_damage()
             content_dirty: SurfaceContentDirty::Clean,
         },
     ];
-    let delta_shrink = tracker.sync_surfaces(&resized).expect("shrink produces damage");
+    let delta_shrink = tracker
+        .sync_surfaces(&resized)
+        .expect("shrink produces damage");
     assert_eq!(delta_shrink, PixelRect::new(120, 80, 50, 40));
 
     // Slot 1 was clean before the shrink, so slot 1 sees strictly the shrink damage (120,80,50,40).
@@ -1566,7 +1592,9 @@ fn surface_damage_tracker_propagates_move_resize_local_rect_and_z_order_damage()
     ];
     let delta_m2 = tracker.sync_surfaces(&moved_again).expect("second move");
     assert_eq!(delta_m2, PixelRect::new(10, 20, 60, 35));
-    let plan_s0_union = tracker.plan_slot(0, true).expect("slot 0 union of shrink + move");
+    let plan_s0_union = tracker
+        .plan_slot(0, true)
+        .expect("slot 0 union of shrink + move");
     assert_eq!(plan_s0_union.damage, PixelRect::new(10, 20, 160, 100));
     tracker.commit_slot_rendered(0, plan_s0_union.damage_epoch);
     tracker.commit_slot_presented(0);
@@ -1585,11 +1613,16 @@ fn surface_damage_tracker_propagates_move_resize_local_rect_and_z_order_damage()
             ..moved_again[0]
         },
     ];
-    let delta_local = tracker.sync_surfaces(&local_dirty).expect("local dirty rect");
+    let delta_local = tracker
+        .sync_surfaces(&local_dirty)
+        .expect("local dirty rect");
     assert_eq!(delta_local, PixelRect::new(15, 24, 10, 8));
     let plan_local = tracker.plan_slot(0, true).expect("local rect plan");
     assert_eq!(plan_local.damage, PixelRect::new(15, 24, 10, 8));
-    assert!(!plan_local.needs_primary, "opaque window fully covers its own interior damage");
+    assert!(
+        !plan_local.needs_primary,
+        "opaque window fully covers its own interior damage"
+    );
     assert_eq!(plan_local.layers.len(), 1);
     assert_eq!(plan_local.layers[0].id, 1);
     assert_eq!(plan_local.layers[0].clip, PixelRect::new(15, 24, 10, 8));
@@ -1640,20 +1673,35 @@ fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_
 
         // Warm all 3 ring slots (frame 0 full, frames 1..2 tiny 1x1 interior pixel inside
         // window 3's upcoming sub-rect so slots 1, 2, and 0 all hold a complete base image).
-        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
-        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        assert!(
+            h.composite_and_flip(&layers, expand_transparent, true)
+                .is_some()
+        );
+        assert_eq!(
+            h.front_pixels(),
+            h.independent_full_cpu_reference().as_slice()
+        );
         for l in &mut layers {
             l.content_dirty = SurfaceContentDirty::Clean;
         }
         for _ in 1..SWAPCHAIN_SLOTS {
             layers[2].content_dirty = SurfaceContentDirty::Rect(PixelRect::new(6, 4, 1, 1));
-            assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
-            assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+            assert!(
+                h.composite_and_flip(&layers, expand_transparent, true)
+                    .is_some()
+            );
+            assert_eq!(
+                h.front_pixels(),
+                h.independent_full_cpu_reference().as_slice()
+            );
             layers[2].content_dirty = SurfaceContentDirty::Clean;
         }
 
         // Idle frame MUST skip cleanly with zero damage.
-        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_none());
+        assert!(
+            h.composite_and_flip(&layers, expand_transparent, true)
+                .is_none()
+        );
 
         // Step A: Partial interior update inside opaque window 3 (strictly outside window 2).
         let sub = PixelRect::new(6, 4, 14, 12);
@@ -1666,7 +1714,10 @@ fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_
         assert!(!plan_a.needs_primary);
         assert_eq!(plan_a.layers.len(), 1);
         assert_eq!(plan_a.layers[0].id, 3);
-        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        assert_eq!(
+            h.front_pixels(),
+            h.independent_full_cpu_reference().as_slice()
+        );
         layers[2].content_dirty = SurfaceContentDirty::Clean;
 
         // Step B: Move translucent window 2 across 4 frames (including negative off-screen origin).
@@ -1677,7 +1728,10 @@ fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_
                 .composite_and_flip(&layers, expand_transparent, true)
                 .expect("translucent move must composite");
             assert!(plan.damaged_pixels() > 0);
-            assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+            assert_eq!(
+                h.front_pixels(),
+                h.independent_full_cpu_reference().as_slice()
+            );
         }
 
         // Step C: Update a small primary background region partially underneath translucent window 2.
@@ -1691,7 +1745,10 @@ fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_
             // Must expand to cover all of translucent window 2 so no double-blending occurs.
             assert!(plan_c.damage.contains_rect(PixelRect::new(38, 22, 48, 36)));
         }
-        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        assert_eq!(
+            h.front_pixels(),
+            h.independent_full_cpu_reference().as_slice()
+        );
 
         // Step D: Swap overlapping z-order (put opaque window 1 ABOVE translucent window 2).
         layers.swap(0, 1);
@@ -1699,7 +1756,10 @@ fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_
             .composite_and_flip(&layers, expand_transparent, true)
             .expect("overlapping z-order swap must composite");
         assert!(plan_d.damaged_pixels() > 0);
-        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        assert_eq!(
+            h.front_pixels(),
+            h.independent_full_cpu_reference().as_slice()
+        );
 
         // Step E: Resize window 1 larger & move partially offscreen, then close window 2 completely.
         h.set_surface_pattern(1, 72, 54, [90, 60, 210, 255], false);
@@ -1708,17 +1768,32 @@ fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_
         layers[1].width = 72;
         layers[1].height = 54;
         layers[1].content_dirty = SurfaceContentDirty::Full;
-        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
-        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        assert!(
+            h.composite_and_flip(&layers, expand_transparent, true)
+                .is_some()
+        );
+        assert_eq!(
+            h.front_pixels(),
+            h.independent_full_cpu_reference().as_slice()
+        );
         layers[1].content_dirty = SurfaceContentDirty::Clean;
 
         // Remove translucent window 2.
         layers.remove(0);
-        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
-        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        assert!(
+            h.composite_and_flip(&layers, expand_transparent, true)
+                .is_some()
+        );
+        assert_eq!(
+            h.front_pixels(),
+            h.independent_full_cpu_reference().as_slice()
+        );
 
         // Subsequent idle frame skips with zero damage!
-        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_none());
+        assert!(
+            h.composite_and_flip(&layers, expand_transparent, true)
+                .is_none()
+        );
     }
 }
 
@@ -1758,7 +1833,10 @@ fn surface_damage_tracker_zero_damage_skip_and_busy_flip_retry_preservation() {
     h.flips += 1;
     h.tracker.commit_slot_presented(slot_before);
     assert!(!h.tracker.has_unpresented_damage());
-    assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+    assert_eq!(
+        h.front_pixels(),
+        h.independent_full_cpu_reference().as_slice()
+    );
 
     for _ in 0..5 {
         assert_eq!(

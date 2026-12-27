@@ -1,4 +1,3 @@
-//! The list of the parts that a program reads at its start, and the reads before the program needs them.
 use cranos_runtime::start_reads::{Ahead, Answer, Lists, PIECE, Reads, end_of_start};
 
 const KIB: u64 = 1 << 10;
@@ -11,7 +10,6 @@ fn reads(parts: &[(u64, usize)]) -> Reads {
     reads
 }
 
-/// The disk gives the lowest byte of the number of each 4 KiB block.
 fn disk(at: u64, len: usize) -> Vec<u8> {
     (at..at + len as u64).map(|at| (at / 4096) as u8).collect()
 }
@@ -26,7 +24,13 @@ fn answer(ahead: &mut Ahead) -> bool {
 
 #[test]
 fn near_parts_join() {
-    let list = reads(&[(0, 4096), (900 * KIB, 4096), (4096, 8192), (40 * KIB, 4096), (8192, 4096)]);
+    let list = reads(&[
+        (0, 4096),
+        (900 * KIB, 4096),
+        (4096, 8192),
+        (40 * KIB, 4096),
+        (8192, 4096),
+    ]);
     assert_eq!(list.parts(), [0..44 * KIB, 900 * KIB..904 * KIB]);
     assert_eq!(list.bytes(), 48 * KIB);
 }
@@ -34,15 +38,23 @@ fn near_parts_join() {
 #[test]
 fn a_part_between_two_joins_both() {
     let list = reads(&[(0, 4096), (100 * KIB, 4096), (32 * KIB, 40 << 10)]);
-    assert_eq!(list.parts(), [0..104 * KIB]);
+    assert_eq!(list.parts(), std::slice::from_ref(&(0..104 * KIB)));
     assert_eq!(list.bytes(), 104 * KIB);
 }
 
 #[test]
 fn no_part_is_larger_than_a_piece() {
     let step = 256 * KIB;
-    let list = reads(&(0..10).map(|n| (n * step, step as usize)).collect::<Vec<_>>());
-    assert!(list.parts().iter().all(|part| part.end - part.start <= PIECE));
+    let list = reads(
+        &(0..10)
+            .map(|n| (n * step, step as usize))
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        list.parts()
+            .iter()
+            .all(|part| part.end - part.start <= PIECE)
+    );
     assert_eq!(list.bytes(), 10 * step);
 }
 
@@ -82,14 +94,20 @@ fn a_small_change_is_no_reason_for_a_write() {
 fn lists_survive_the_disk() {
     let mut lists = Lists::default();
     for program in 0..10 {
-        lists.put(program, reads(&[(program * PIECE, 4096), ((program + 50) * PIECE, 8192)]));
+        lists.put(
+            program,
+            reads(&[(program * PIECE, 4096), ((program + 50) * PIECE, 8192)]),
+        );
     }
     // The first two left, because an image keeps eight lists.
     assert!(lists.get(1).is_none());
     lists.put(2, reads(&[(0, 4096)]));
     let read = Lists::from_text(&lists.text()).unwrap();
     assert_eq!(read, lists);
-    assert_eq!(read.get(2).unwrap().parts(), [0..4096]);
+    assert_eq!(
+        read.get(2).unwrap().parts(),
+        std::slice::from_ref(&(0..4096))
+    );
     assert_eq!(read.get(9).unwrap().bytes(), 12288);
 }
 
@@ -122,7 +140,12 @@ fn the_program_gets_its_data_from_the_memory() {
     let mut ahead = Ahead::new(&list, 8 * PIECE);
     assert!(answer(&mut ahead) && answer(&mut ahead) && !answer(&mut ahead));
     assert!(ahead.is_done());
-    for (at, len) in [(4 * PIECE + 4096, 8192), (0, 64 << 10), (4 * PIECE, 4096), (4 * PIECE + 12288, 116 << 10)] {
+    for (at, len) in [
+        (4 * PIECE + 4096, 8192),
+        (0, 64 << 10),
+        (4 * PIECE, 4096),
+        (4 * PIECE + 12288, 116 << 10),
+    ] {
         assert_eq!(ahead.read(at, len), Answer::Data(disk(at, len)));
     }
     // Each byte left the memory after its read.
@@ -142,7 +165,10 @@ fn a_read_waits_for_its_piece() {
     ahead.came(Some(disk(0, 4096)));
     assert_eq!(ahead.next(), Some((4 * PIECE, 4096)));
     ahead.came(Some(disk(4 * PIECE, 4096)));
-    assert_eq!(ahead.read(4 * PIECE, 4096), Answer::Data(disk(4 * PIECE, 4096)));
+    assert_eq!(
+        ahead.read(4 * PIECE, 4096),
+        Answer::Data(disk(4 * PIECE, 4096))
+    );
     // No part of the list has these bytes.
     assert_eq!(ahead.read(6 * PIECE, 4096), Answer::None);
     assert_eq!(ahead.read(0, 8192), Answer::None);
@@ -173,7 +199,11 @@ fn a_smaller_image_gets_no_read_past_its_end() {
 
 #[test]
 fn the_memory_has_a_limit() {
-    let list = reads(&(0..100).map(|n| (2 * n * PIECE, PIECE as usize)).collect::<Vec<_>>());
+    let list = reads(
+        &(0..100)
+            .map(|n| (2 * n * PIECE, PIECE as usize))
+            .collect::<Vec<_>>(),
+    );
     let mut ahead = Ahead::new(&list, 1000 * PIECE);
     let piece = |n: u64| 2 * n * PIECE;
     let fill = |ahead: &mut Ahead| core::iter::from_fn(|| answer(ahead).then_some(())).count();
@@ -182,26 +212,47 @@ fn the_memory_has_a_limit() {
     // The program reads three whole pieces, almost all of another one, and a small part of one more. The fifth
     // one stays, because the program still reads it.
     for n in 0..3 {
-        assert_eq!(ahead.read(piece(n), PIECE as usize), Answer::Data(disk(piece(n), PIECE as usize)));
+        assert_eq!(
+            ahead.read(piece(n), PIECE as usize),
+            Answer::Data(disk(piece(n), PIECE as usize))
+        );
     }
-    assert_eq!(ahead.read(piece(3), 1000 << 10), Answer::Data(disk(piece(3), 1000 << 10)));
-    assert_eq!(ahead.read(piece(4), 4096), Answer::Data(disk(piece(4), 4096)));
+    assert_eq!(
+        ahead.read(piece(3), 1000 << 10),
+        Answer::Data(disk(piece(3), 1000 << 10))
+    );
+    assert_eq!(
+        ahead.read(piece(4), 4096),
+        Answer::Data(disk(piece(4), 4096))
+    );
     assert_eq!(fill(&mut ahead), 4);
     assert_eq!(ahead.read(piece(3), 4096), Answer::None);
-    assert_eq!(ahead.read(piece(4), 4096), Answer::Data(disk(piece(4), 4096)));
+    assert_eq!(
+        ahead.read(piece(4), 4096),
+        Answer::Data(disk(piece(4), 4096))
+    );
 
     // The program waits for a later piece. The oldest one in use leaves for it.
     assert_eq!(ahead.read(piece(90), 4096), Answer::Soon);
     assert!(answer(&mut ahead));
-    assert_eq!(ahead.read(piece(90), 4096), Answer::Data(disk(piece(90), 4096)));
+    assert_eq!(
+        ahead.read(piece(90), 4096),
+        Answer::Data(disk(piece(90), 4096))
+    );
     assert_eq!(ahead.read(piece(4), 4096), Answer::None);
-    assert_eq!(ahead.read(piece(5), 4096), Answer::Data(disk(piece(5), 4096)));
+    assert_eq!(
+        ahead.read(piece(5), 4096),
+        Answer::Data(disk(piece(5), 4096))
+    );
 }
 
-/// The storage service has the data in memory, so it answers faster than the program reads.
 #[test]
 fn a_long_start_gets_all_its_data_from_the_memory() {
-    let list = reads(&(0..200).map(|n| (2 * n * PIECE, 900 << 10)).collect::<Vec<_>>());
+    let list = reads(
+        &(0..200)
+            .map(|n| (2 * n * PIECE, 900 << 10))
+            .collect::<Vec<_>>(),
+    );
     let mut ahead = Ahead::new(&list, 1000 * PIECE);
     // The program reads two pieces in turn and leaves the last blocks of each one out.
     for pair in 0..100 {

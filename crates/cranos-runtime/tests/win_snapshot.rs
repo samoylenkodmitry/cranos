@@ -1,7 +1,3 @@
-//! Integration tests for `CRANWIN1` Windows/UEFI base-snapshot format, slab-backed layered CoW
-//! isolation, provenance & encryption-at-rest key-header gating, monotonic cold-boot clock
-//! rebasing, write cancellation/failure, and corruption fail-closed checks (#415 point 102 W1a).
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -49,7 +45,11 @@ fn test_encrypted_key_header() -> WinStoreKeyHeader {
 
 impl MemBlockDevice {
     fn new(bytes: usize) -> Self {
-        Self { data: vec![0u8; bytes], flushes: 0, writes_remaining: None }
+        Self {
+            data: vec![0u8; bytes],
+            flushes: 0,
+            writes_remaining: None,
+        }
     }
 }
 
@@ -59,8 +59,16 @@ impl WinSnapshotBlockDevice for MemBlockDevice {
     }
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-        assert_eq!(offset % 4096, 0, "WinSnapshotStore read offset must be 4 KiB-aligned");
-        assert_eq!(dst.len() % 4096, 0, "WinSnapshotStore read length must be 4 KiB-aligned");
+        assert_eq!(
+            offset % 4096,
+            0,
+            "WinSnapshotStore read offset must be 4 KiB-aligned"
+        );
+        assert_eq!(
+            dst.len() % 4096,
+            0,
+            "WinSnapshotStore read length must be 4 KiB-aligned"
+        );
         let start = offset as usize;
         let end = start.checked_add(dst.len()).ok_or("read overflow")?;
         if end > self.data.len() {
@@ -71,8 +79,16 @@ impl WinSnapshotBlockDevice for MemBlockDevice {
     }
 
     fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), &'static str> {
-        assert_eq!(offset % 4096, 0, "WinSnapshotStore write offset must be 4 KiB-aligned");
-        assert_eq!(src.len() % 4096, 0, "WinSnapshotStore write length must be 4 KiB-aligned");
+        assert_eq!(
+            offset % 4096,
+            0,
+            "WinSnapshotStore write offset must be 4 KiB-aligned"
+        );
+        assert_eq!(
+            src.len() % 4096,
+            0,
+            "WinSnapshotStore write length must be 4 KiB-aligned"
+        );
         if let Some(rem) = self.writes_remaining.as_mut() {
             if *rem == 0 {
                 return Err("injected write failure");
@@ -205,8 +221,18 @@ fn sample_manifest(source: WinSourceFingerprint) -> WinSnapshotManifest {
         fw_cfg_blob: fw_cfg.encode_snapshot(),
         legacy_misc_blob,
         ram_chunks: vec![
-            WinChunkDesc { chunk_idx: 0, gpa: 0, byte_len: 8192, sha256: [0; 32] },
-            WinChunkDesc { chunk_idx: 4, gpa: 4 * 0x20_0000, byte_len: 8192, sha256: [0; 32] },
+            WinChunkDesc {
+                chunk_idx: 0,
+                gpa: 0,
+                byte_len: 8192,
+                sha256: [0; 32],
+            },
+            WinChunkDesc {
+                chunk_idx: 4,
+                gpa: 4 * 0x20_0000,
+                byte_len: 8192,
+                sha256: [0; 32],
+            },
         ],
         fb_chunks: vec![WinChunkDesc {
             chunk_idx: 0,
@@ -244,9 +270,16 @@ fn all_uefi_windows_devices_and_manifest_roundtrip_with_cold_boot_clock_rebase()
     assert_eq!(restore_host_tsc.wrapping_add(tsc_offset), 700_000_000_000);
 
     // Hyper-V TIME_REF_COUNT must continue seamlessly from 200 s (2_000_000_000 * 100ns) forward.
-    let hv = HyperVState::decode_snapshot(&decoded.hyperv_blob, restore_now_ns, 3_500_000_000).unwrap();
-    assert_eq!(hv.read_msr(HV_X64_MSR_GUEST_OS_ID, 0, restore_now_ns), Some(0x0001_040A_0000_58B1));
-    assert_eq!(hv.read_msr(HV_X64_MSR_TIME_REF_COUNT, 0, restore_now_ns), Some(2_000_000_000));
+    let hv =
+        HyperVState::decode_snapshot(&decoded.hyperv_blob, restore_now_ns, 3_500_000_000).unwrap();
+    assert_eq!(
+        hv.read_msr(HV_X64_MSR_GUEST_OS_ID, 0, restore_now_ns),
+        Some(0x0001_040A_0000_58B1)
+    );
+    assert_eq!(
+        hv.read_msr(HV_X64_MSR_TIME_REF_COUNT, 0, restore_now_ns),
+        Some(2_000_000_000)
+    );
     assert_eq!(
         hv.read_msr(HV_X64_MSR_TIME_REF_COUNT, 0, restore_now_ns + 500_000_000),
         Some(2_005_000_000)
@@ -268,7 +301,14 @@ fn all_uefi_windows_devices_and_manifest_roundtrip_with_cold_boot_clock_rebase()
     let mut cmos = VirtualCmos::decode_snapshot(&decoded.cmos_blob).unwrap();
     cmos.write_index(0x09);
     assert_eq!(
-        cmos.read_data(RtcUtc { year: 2027, month: 1, day: 15, hour: 9, minute: 30, second: 5 }),
+        cmos.read_data(RtcUtc {
+            year: 2027,
+            month: 1,
+            day: 15,
+            hour: 9,
+            minute: 30,
+            second: 5
+        }),
         27
     );
 
@@ -276,7 +316,10 @@ fn all_uefi_windows_devices_and_manifest_roundtrip_with_cold_boot_clock_rebase()
     let pci = VirtualPciBus::decode_snapshot(&decoded.pci_blob).unwrap();
     assert_eq!(pci.read_cf8(), 0x8000_1804);
     let vbe = BochsVbe::decode_snapshot(&decoded.vbe_blob).unwrap();
-    assert_eq!((vbe.xres, vbe.yres, vbe.bpp, vbe.enable), (1280, 720, 32, 0x41));
+    assert_eq!(
+        (vbe.xres, vbe.yres, vbe.bpp, vbe.enable),
+        (1280, 720, 32, 0x41)
+    );
     let nvme = VirtualNvme::decode_snapshot(&decoded.nvme_blob).unwrap();
     assert_eq!(nvme.encode_snapshot(), decoded.nvme_blob);
     let xhci = VirtualXhci::decode_snapshot(&decoded.xhci_blob).unwrap();
@@ -307,14 +350,20 @@ fn provenance_and_encryption_key_header_gate_personal_windows_snapshots() {
     // RAM-only provenance gating: OwnerPersonalWindows rejects shared-template use, rejects
     // CleanManagedImage mismatch, and allows isolated owner-private clones in RAM.
     assert_eq!(
-        personal_src.validate_for_restore(&personal_src, true).unwrap_err(),
+        personal_src
+            .validate_for_restore(&personal_src, true)
+            .unwrap_err(),
         WinSnapshotError::NotShareableTemplate
     );
     assert_eq!(
-        personal_src.validate_for_restore(&clean_source(), false).unwrap_err(),
+        personal_src
+            .validate_for_restore(&clean_source(), false)
+            .unwrap_err(),
         WinSnapshotError::OriginPolicyRejected
     );
-    personal_src.validate_for_restore(&personal_src, false).unwrap();
+    personal_src
+        .validate_for_restore(&personal_src, false)
+        .unwrap();
 
     // Open-store WinSnapshotStore MUST refuse writing OwnerPersonalWindows fail-closed (point 110).
     let mut dev = MemBlockDevice::new((WIN_STORE_DATA_OFFSET as usize) + 512 * 1024);
@@ -336,7 +385,10 @@ fn provenance_and_encryption_key_header_gate_personal_windows_snapshots() {
     let disk_hdr = WinDiskHeader {
         version: 1,
         manifest_len: 4096,
-        manifest_sha256: [0xAB, 0xCD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        manifest_sha256: [
+            0xAB, 0xCD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0,
+        ],
         total_len: 32 * 1024,
         key_header: enc_hdr,
     };
@@ -408,7 +460,11 @@ fn two_sequential_restores_isolate_ram_slab_cow_deltas_and_identities_while_pres
     //    transfers ownership of its slabs directly into FrozenCowLayer via `into_frozen()`.
     let mut base_boot_cow = CowOverlay::new(64);
     assert!(base_boot_cow.write_range(COW_PAGE_BYTES as u64, &[0xB1; 512], read_source));
-    assert!(base_boot_cow.write_range((3 * COW_PAGE_BYTES + 1024) as u64, &[0xB3; 1024], read_source));
+    assert!(base_boot_cow.write_range(
+        (3 * COW_PAGE_BYTES + 1024) as u64,
+        &[0xB3; 1024],
+        read_source
+    ));
     let expected_slab_bytes = base_boot_cow.slab_bytes();
     let frozen: FrozenCowLayer = base_boot_cow.into_frozen();
     assert_eq!(frozen.page_count(), 2);
@@ -446,16 +502,28 @@ fn two_sequential_restores_isolate_ram_slab_cow_deltas_and_identities_while_pres
 
         clone1.ram_chunks[0].2[0..16].fill(0xFE);
         assert!(disk1.write_range(COW_PAGE_BYTES as u64, &[0xC1; 512], read_source));
-        assert!(disk1.write_range((3 * COW_PAGE_BYTES + 2048) as u64, &[0xC3; 512], read_source));
+        assert!(disk1.write_range(
+            (3 * COW_PAGE_BYTES + 2048) as u64,
+            &[0xC3; 512],
+            read_source
+        ));
         assert!(disk1.write_range((5 * COW_PAGE_BYTES) as u64, &[0xC5; 512], read_source));
         assert_eq!(disk1.private_page_count(), 3);
 
         let mut verify1 = [0u8; 512];
         assert!(disk1.read_range(COW_PAGE_BYTES as u64, &mut verify1, read_source));
         assert_eq!(verify1, [0xC1; 512]);
-        assert!(disk1.read_range((3 * COW_PAGE_BYTES + 1024) as u64, &mut verify1, read_source));
+        assert!(disk1.read_range(
+            (3 * COW_PAGE_BYTES + 1024) as u64,
+            &mut verify1,
+            read_source
+        ));
         assert_eq!(verify1, [0xB3; 512]); // untouched slice of base page 3 preserved
-        assert!(disk1.read_range((3 * COW_PAGE_BYTES + 2048) as u64, &mut verify1, read_source));
+        assert!(disk1.read_range(
+            (3 * COW_PAGE_BYTES + 2048) as u64,
+            &mut verify1,
+            read_source
+        ));
         assert_eq!(verify1, [0xC3; 512]);
         // Zero-copy extraction of private overlay preserves all 3 clone-private dirty pages.
         let frozen_private = disk1.into_private().into_frozen();
@@ -484,10 +552,16 @@ fn two_sequential_restores_isolate_ram_slab_cow_deltas_and_identities_while_pres
     assert_eq!(check, [0xB1; 512]);
     // Base page 3 at +2048 shows original source bytes, NOT Clone 1's 0xC3.
     assert!(disk2.read_range((3 * COW_PAGE_BYTES + 2048) as u64, &mut check, read_source));
-    assert_eq!(check, &source_disk[3 * COW_PAGE_BYTES + 2048..3 * COW_PAGE_BYTES + 2560]);
+    assert_eq!(
+        check,
+        &source_disk[3 * COW_PAGE_BYTES + 2048..3 * COW_PAGE_BYTES + 2560]
+    );
     // Clean page 5 shows original source bytes, NOT Clone 1's 0xC5.
     assert!(disk2.read_range((5 * COW_PAGE_BYTES) as u64, &mut check, read_source));
-    assert_eq!(check, &source_disk[5 * COW_PAGE_BYTES..5 * COW_PAGE_BYTES + 512]);
+    assert_eq!(
+        check,
+        &source_disk[5 * COW_PAGE_BYTES..5 * COW_PAGE_BYTES + 512]
+    );
 
     // Source image remained 100% immutable byte-for-byte.
     assert_eq!(sha256_bytes(&source_disk), orig_source_sha);
@@ -524,7 +598,10 @@ fn cancelled_replacement_write_preserves_prior_valid_base_snapshot() {
     assert!(!job.step(&mut store_dev).unwrap()); // Header written to Half 1
     assert!(!job.step(&mut store_dev).unwrap()); // First RAM chunk written to Half 1
     job.cancel();
-    assert_eq!(job.step(&mut store_dev).unwrap_err(), WinSnapshotError::Cancelled);
+    assert_eq!(
+        job.step(&mut store_dev).unwrap_err(),
+        WinSnapshotError::Cancelled
+    );
 
     // Generation 1 must still restore intact from Half 0 / Bank A!
     let mut alloc = WinCloneAllocator::default();
@@ -564,7 +641,10 @@ fn incompatible_source_corrupted_chunks_and_io_failures_fail_closed() {
     let src = clean_source();
     let mut store_dev = MemBlockDevice::new((WIN_STORE_DATA_OFFSET as usize) + 512 * 1024);
     let mut base_cow_layers = BTreeMap::new();
-    base_cow_layers.insert(1u32, Arc::new(FrozenCowLayer::from_pages([(2u64, [0x88; COW_PAGE_BYTES])])));
+    base_cow_layers.insert(
+        1u32,
+        Arc::new(FrozenCowLayer::from_pages([(2u64, [0x88; COW_PAGE_BYTES])])),
+    );
     WinSnapshotStore::write_all(
         &mut store_dev,
         WinSnapshotPayload {
@@ -660,25 +740,44 @@ fn incompatible_source_corrupted_chunks_and_io_failures_fail_closed() {
         WinSnapshotError::BlockIo("injected write failure")
     );
     store_dev.writes_remaining = None;
-    assert!(matches!(job.step(&mut store_dev), Err(WinSnapshotError::BlockIo(_))));
+    assert!(matches!(
+        job.step(&mut store_dev),
+        Err(WinSnapshotError::BlockIo(_))
+    ));
     let still_ok = WinSnapshotStore::restore_clone(&store_dev, &src, true, &mut alloc).unwrap();
     assert_eq!(still_ok.ram_chunks[0].2, vec![0x55; 8192]);
 
     // Invalid manifest invariants fail closed on encode.
     let mut bad_chunk = sample_manifest(src.clone());
     bad_chunk.ram_chunks[0].byte_len = 123; // unaligned
-    assert!(matches!(encode_manifest(&bad_chunk), Err(WinSnapshotError::Codec(_))));
+    assert!(matches!(
+        encode_manifest(&bad_chunk),
+        Err(WinSnapshotError::Codec(_))
+    ));
 
     let mut bad_vmcb = sample_manifest(src.clone());
     bad_vmcb.vcpu.vmcb_save.pop();
-    assert!(matches!(encode_manifest(&bad_vmcb), Err(WinSnapshotError::Codec(_))));
+    assert!(matches!(
+        encode_manifest(&bad_vmcb),
+        Err(WinSnapshotError::Codec(_))
+    ));
 
     let mut bad_nsid = sample_manifest(src.clone());
-    bad_nsid.cow_pages = vec![WinCowPageDesc { nsid: 0, page_idx: 0, sha256: [0; 32] }];
-    assert!(matches!(encode_manifest(&bad_nsid), Err(WinSnapshotError::Codec(_))));
+    bad_nsid.cow_pages = vec![WinCowPageDesc {
+        nsid: 0,
+        page_idx: 0,
+        sha256: [0; 32],
+    }];
+    assert!(matches!(
+        encode_manifest(&bad_nsid),
+        Err(WinSnapshotError::Codec(_))
+    ));
     bad_nsid.cow_pages.clear();
     bad_nsid.source.mem_mib = 0;
-    assert!(matches!(encode_manifest(&bad_nsid), Err(WinSnapshotError::Codec(_))));
+    assert!(matches!(
+        encode_manifest(&bad_nsid),
+        Err(WinSnapshotError::Codec(_))
+    ));
 
     // Zero RAM/vCPU CMOS blob fails closed.
     let zero_cmos = VirtualCmos::new(GuestRamLayout::new(0), 0).encode_snapshot();
@@ -699,7 +798,9 @@ fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_ta
     assert_ne!(first_a.guest_mac, second_a.guest_mac);
 
     let mut wrapped = WinCloneAllocator::new((1u64 << 32) + 100, 1);
-    let avoided = wrapped.try_allocate_avoiding(|mac| mac == first_a.guest_mac).unwrap();
+    let avoided = wrapped
+        .try_allocate_avoiding(|mac| mac == first_a.guest_mac)
+        .unwrap();
     assert_ne!(avoided.guest_mac, first_a.guest_mac);
 
     let mut maxed = WinCloneAllocator::new(u64::MAX, 1);
@@ -751,8 +852,16 @@ fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_ta
     // 3. Duplicate (nsid, page_idx) in CoW layer fails closed on encode.
     let mut dup_cow = sample_manifest(src.clone());
     dup_cow.cow_pages = vec![
-        WinCowPageDesc { nsid: 1, page_idx: 7, sha256: [0x11; 32] },
-        WinCowPageDesc { nsid: 1, page_idx: 7, sha256: [0x22; 32] },
+        WinCowPageDesc {
+            nsid: 1,
+            page_idx: 7,
+            sha256: [0x11; 32],
+        },
+        WinCowPageDesc {
+            nsid: 1,
+            page_idx: 7,
+            sha256: [0x22; 32],
+        },
     ];
     assert_eq!(
         encode_manifest(&dup_cow).unwrap_err(),
@@ -770,8 +879,16 @@ fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_ta
         sha256: [0; 32],
     });
     valid.cow_pages = vec![
-        WinCowPageDesc { nsid: 1, page_idx: 2, sha256: [0x11; 32] },
-        WinCowPageDesc { nsid: 1, page_idx: 5, sha256: [0x22; 32] },
+        WinCowPageDesc {
+            nsid: 1,
+            page_idx: 2,
+            sha256: [0x11; 32],
+        },
+        WinCowPageDesc {
+            nsid: 1,
+            page_idx: 5,
+            sha256: [0x22; 32],
+        },
     ];
     let wire = encode_manifest(&valid).unwrap();
     // Tail layout: ram(4 + 2*48) + fb(4 + 2*48) + cow(4 + 2*44) = 292 bytes.
@@ -823,10 +940,29 @@ fn the_changed_pages_of_a_disk_come_back_from_their_ranges() {
     overlay.drop_range(4 * 4096, 2 * 4096, &mut budget);
     let layer = overlay.into_frozen();
     let runs = layer.runs();
-    let run = |first, pages, dropped| CowRun { first, pages, dropped };
-    assert_eq!(runs, [run(3, 1, false), run(4, 2, true), run(6, 1, false), run(900, 1, false), run(1 << 33, 1, false)]);
+    let run = |first, pages, dropped| CowRun {
+        first,
+        pages,
+        dropped,
+    };
+    assert_eq!(
+        runs,
+        [
+            run(3, 1, false),
+            run(4, 2, true),
+            run(6, 1, false),
+            run(900, 1, false),
+            run(1 << 33, 1, false)
+        ]
+    );
     let places = layer.places();
-    assert_eq!(places.iter().map(|place| layer.page_at(*place)[0]).collect::<Vec<_>>(), [3, 6, 9, 1]);
+    assert_eq!(
+        places
+            .iter()
+            .map(|place| layer.page_at(*place)[0])
+            .collect::<Vec<_>>(),
+        [3, 6, 9, 1]
+    );
 
     let mut again = LayerBuilder::new(runs.clone());
     assert_eq!(again.pages(), 4);
@@ -838,7 +974,9 @@ fn the_changed_pages_of_a_disk_come_back_from_their_ranges() {
     assert!(again == layer && again.runs() == runs);
     // The dropped page hides the disk below it.
     let mut read = page(0xFF);
-    assert!(again.read_range(5 * 4096, &mut read, |_, _| panic!("the disk below has old bytes")));
+    assert!(again.read_range(5 * 4096, &mut read, |_, _| panic!(
+        "the disk below has old bytes"
+    )));
     assert_eq!(read, page(0));
 
     let mut short = LayerBuilder::new(runs);
@@ -848,9 +986,9 @@ fn the_changed_pages_of_a_disk_come_back_from_their_ranges() {
 
 #[test]
 fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
+    use cranos_runtime::guest_apics::Start;
     use cranos_runtime::guest_tcp::LocalTcpServer;
     use cranos_runtime::virtual_nvme::CowRun;
-    use cranos_runtime::guest_apics::Start;
     use cranos_runtime::vlapic::VirtualLapic;
     use cranos_runtime::win_snapshot::{StoredProcessor, StoredWindows};
     let record = StoredWindows {
@@ -859,21 +997,59 @@ fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
         others: vec![],
         network_card: true,
         agent: Some(LocalTcpServer::new(47701)),
-        disks: vec![vec![CowRun { first: 5, pages: 2, dropped: true }, CowRun { first: 7, pages: 1, dropped: false }], vec![]],
+        disks: vec![
+            vec![
+                CowRun {
+                    first: 5,
+                    pages: 2,
+                    dropped: true,
+                },
+                CowRun {
+                    first: 7,
+                    pages: 1,
+                    dropped: false,
+                },
+            ],
+            vec![],
+        ],
     };
     let bytes = record.encode().unwrap();
     let again = StoredWindows::decode(&bytes).unwrap();
-    assert_eq!((again.processor, &again.manifest, again.network_card), (record.processor, &record.manifest, true));
+    assert_eq!(
+        (again.processor, &again.manifest, again.network_card),
+        (record.processor, &record.manifest, true)
+    );
     assert_eq!((again.agent.is_some(), &again.disks), (true, &record.disks));
     for len in (0..bytes.len()).step_by(7) {
         assert!(StoredWindows::decode(&bytes[..len]).is_err(), "{len}");
     }
     // Two ranges with the same page would lose one of the pages.
-    let wrong = vec![CowRun { first: 5, pages: 3, dropped: false }, CowRun { first: 7, pages: 1, dropped: false }];
-    assert!(StoredWindows { disks: vec![wrong], ..record.clone() }.encode().is_err());
+    let wrong = vec![
+        CowRun {
+            first: 5,
+            pages: 3,
+            dropped: false,
+        },
+        CowRun {
+            first: 7,
+            pages: 1,
+            dropped: false,
+        },
+    ];
+    assert!(
+        StoredWindows {
+            disks: vec![wrong],
+            ..record.clone()
+        }
+        .encode()
+        .is_err()
+    );
 
     // An older CranOS reads the copy of one processor. It refuses more of them by the version and prepares Windows again.
-    assert_eq!((bytes[..4].to_vec(), again.others.len()), (vec![1, 0, 0, 0], 0));
+    assert_eq!(
+        (bytes[..4].to_vec(), again.others.len()),
+        (vec![1, 0, 0, 0], 0)
+    );
     let one = |start, nmi, page| {
         let manifest = sample_manifest(clean_source());
         let mut lapic = VirtualLapic::new(1, 3_000_000_000).snapshot_state(0);
@@ -881,14 +1057,30 @@ fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
         let mut registers = manifest.vcpu;
         (registers.rbx, registers.lapic_irr[1], registers.halted) = (page, 1 << 7, nmi);
         registers.vmcb_save[100] = page as u8;
-        StoredProcessor { registers, lapic, mtrrs: vec![3; 40], start, nmi, assist_page: page << 12 }
+        StoredProcessor {
+            registers,
+            lapic,
+            mtrrs: vec![3; 40],
+            start,
+            nmi,
+            assist_page: page << 12,
+        }
     };
-    for others in [vec![one(Start::Runs, true, 9)], vec![one(Start::Waits, false, 1), one(Start::At(0x9A), false, 2)]] {
-        let more = StoredWindows { others: others.clone(), ..record.clone() };
+    for others in [
+        vec![one(Start::Runs, true, 9)],
+        vec![one(Start::Waits, false, 1), one(Start::At(0x9A), false, 2)],
+    ] {
+        let more = StoredWindows {
+            others: others.clone(),
+            ..record.clone()
+        };
         let bytes = more.encode().unwrap();
         assert_eq!(bytes[..4], [2, 0, 0, 0]);
         let again = StoredWindows::decode(&bytes).unwrap();
-        assert_eq!((&again.others, &again.manifest, &again.disks), (&others, &record.manifest, &record.disks));
+        assert_eq!(
+            (&again.others, &again.manifest, &again.disks),
+            (&others, &record.manifest, &record.disks)
+        );
         for len in (0..bytes.len()).step_by(7) {
             assert!(StoredWindows::decode(&bytes[..len]).is_err(), "{len}");
         }
@@ -901,15 +1093,26 @@ fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
     let mut damaged = one(Start::Runs, false, 0);
     damaged.registers.vmcb_save.pop();
     for others in [vec![damaged], vec![one(Start::Runs, false, 0); 64]] {
-        assert!(StoredWindows { others, ..record.clone() }.encode().is_err());
+        assert!(
+            StoredWindows {
+                others,
+                ..record.clone()
+            }
+            .encode()
+            .is_err()
+        );
     }
 }
 
-/// An older CranOS can have written the copy on the disk. After a change of a device or of its record raise
-/// [`WIN_GUEST_LAYOUT_VERSION`] and put the new sum here. CranOS then prepares Windows again.
 #[test]
 fn a_changed_device_has_a_new_version() {
     let record = encode_manifest(&sample_manifest(clean_source())).unwrap();
-    let sum: String = sha256_bytes(&record)[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!((WIN_GUEST_LAYOUT_VERSION, sum.as_str()), (1, "0620bc4e55d001f5"));
+    let sum: String = sha256_bytes(&record)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        (WIN_GUEST_LAYOUT_VERSION, sum.as_str()),
+        (1, "0620bc4e55d001f5")
+    );
 }

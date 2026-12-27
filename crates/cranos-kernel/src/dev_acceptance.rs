@@ -10,7 +10,6 @@ use cranos_runtime::kernel_tail_13mod_hotpath::{
 
 use crate::sync::SpinMutex;
 
-#[derive(Clone, Default)]
 struct DevAcceptanceState {
     runs: u64,
     last_report: Option<AcceptanceSuiteReport>,
@@ -21,8 +20,6 @@ static DEV_ACCEPTANCE_STATE: SpinMutex<DevAcceptanceState> = SpinMutex::new(DevA
     last_report: None,
 });
 
-/// Returns read-only JSON status for `GET /dev/acceptance/status`, including the latest recorded
-/// `POST /dev/acceptance/run` report when available.
 pub(crate) fn status_json() -> String {
     let guard = DEV_ACCEPTANCE_STATE.lock();
     let mut out = String::with_capacity(if guard.last_report.is_some() {
@@ -34,8 +31,6 @@ pub(crate) fn status_json() -> String {
     out
 }
 
-/// Runs [`cranos_runtime::dev_acceptance::run_acceptance_suite`] inside kernel space, stores the
-/// verified report, and returns structured JSON for `POST /dev/acceptance/run`.
 pub(crate) fn run_json() -> Result<String, String> {
     let report = run_acceptance_suite();
     let passed = report.all_passed();

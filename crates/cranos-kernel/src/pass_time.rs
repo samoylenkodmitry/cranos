@@ -4,7 +4,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static LAST_NS: AtomicU64 = AtomicU64::new(0);
 static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
-/// The desktop core waited this long for disks and for the storage service in this pass.
 static DISK_NS: AtomicU64 = AtomicU64::new(0);
 static LONGEST_DISK_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -28,7 +27,10 @@ pub fn disk_wait() -> DiskWait {
 
 impl Drop for DiskWait {
     fn drop(&mut self) {
-        DISK_NS.fetch_add(crate::cpu::now_nanos().saturating_sub(self.0), Ordering::Relaxed);
+        DISK_NS.fetch_add(
+            crate::cpu::now_nanos().saturating_sub(self.0),
+            Ordering::Relaxed,
+        );
     }
 }
 

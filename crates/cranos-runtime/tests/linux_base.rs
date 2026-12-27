@@ -95,7 +95,7 @@ fn no_space_for_a_template_keeps_a_saved_draft() {
         ..Default::default()
     };
     assert_eq!(index.make_room(3 * unit, unit, KEY), None);
-    assert_eq!(index.slots, [draft.clone()]);
+    assert_eq!(index.slots, std::slice::from_ref(&draft));
     let (offset, gone) = index.make_room(4 * unit, unit, KEY).unwrap();
     assert!(gone.is_empty());
     assert_eq!(offset, 3 * unit);
@@ -140,7 +140,7 @@ fn migrate_per_image_bases_without_losing_older_work() {
         index.make_room(3 * unit, unit, KEY),
         Some((2 * unit, vec!["base:office".into()]))
     );
-    assert_eq!(index.slots, [draft.clone()]);
+    assert_eq!(index.slots, std::slice::from_ref(&draft));
     index.add(slot(KEY, 2));
     assert_eq!(
         index.make_room(3 * unit, unit, "office/notes"),

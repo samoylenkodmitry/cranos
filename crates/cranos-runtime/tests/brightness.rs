@@ -1,19 +1,40 @@
 use cranos_runtime::brightness::{Answer, LOWEST, Mailbox, Registers, Work, step};
 
-/// `OperationRegion (GPPB, PCI_Config, 0xB4, 0x14)` and its fields.
 fn table(space: u8) -> Vec<u8> {
     let mut fields = b"GPPB\x11".to_vec();
-    for (name, bits) in [("PBCI", 8), ("PBNP", 8), ("PBLS", 8), ("PBCC", 8), ("PBCN", 32), ("PBDI", 32), ("PBDO", 32), ("PBMX", 32)] {
+    for (name, bits) in [
+        ("PBCI", 8),
+        ("PBNP", 8),
+        ("PBLS", 8),
+        ("PBCC", 8),
+        ("PBCN", 32),
+        ("PBDI", 32),
+        ("PBDO", 32),
+        ("PBMX", 32),
+    ] {
         fields.extend(name.as_bytes());
         fields.push(bits);
     }
-    let head = [&[0; 36][..], b"\x5b\x80GPPB", &[space, 0x0A, 0xB4, 0x0A, 0x14, 0x5b, 0x81, fields.len() as u8 + 1]].concat();
+    let head = [
+        &[0; 36][..],
+        b"\x5b\x80GPPB",
+        &[
+            space,
+            0x0A,
+            0xB4,
+            0x0A,
+            0x14,
+            0x5b,
+            0x81,
+            fields.len() as u8 + 1,
+        ],
+    ]
+    .concat();
     [head, fields].concat()
 }
 
 struct Gpu {
     bytes: [u8; 256],
-    /// How many times the GPU gets an order before it answers.
     slow: u32,
     orders: Vec<u32>,
 }
@@ -25,7 +46,11 @@ impl Gpu {
         bytes[0x34] = 0x60;
         bytes[0x60..0x62].copy_from_slice(&[0x01, 0xB4]);
         bytes[0xB4..0xB8].copy_from_slice(&[0x09, 0x00, 0x14, 0x01]);
-        Self { bytes, slow, orders: Vec::new() }
+        Self {
+            bytes,
+            slow,
+            orders: Vec::new(),
+        }
     }
 
     fn word(&self, at: usize) -> u32 {
@@ -63,8 +88,14 @@ fn mailbox() -> Mailbox {
 }
 
 fn run(gpu: &mut Gpu, mut work: Work) -> Answer {
-    let answer = (0..2000).find_map(|_| work.poll(gpu)).expect("the work ends");
-    assert_eq!((gpu.word(0xB8), gpu.word(0xC4)), (0, 0), "the mailbox is free again");
+    let answer = (0..2000)
+        .find_map(|_| work.poll(gpu))
+        .expect("the work ends");
+    assert_eq!(
+        (gpu.word(0xB8), gpu.word(0xC4)),
+        (0, 0),
+        "the mailbox is free again"
+    );
     answer
 }
 
@@ -109,8 +140,17 @@ fn a_key_changes_the_brightness_in_steps() {
         all.pop();
         all
     };
-    assert_eq!(walk(true, 0), [0, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
-    assert_eq!(walk(false, 100), [100, 90, 80, 70, 60, 50, 40, 30, 20, 15, 10, 5]);
-    assert_eq!((step(33, true), step(33, false), step(12, false)), (40, 30, 10));
+    assert_eq!(
+        walk(true, 0),
+        [0, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    );
+    assert_eq!(
+        walk(false, 100),
+        [100, 90, 80, 70, 60, 50, 40, 30, 20, 15, 10, 5]
+    );
+    assert_eq!(
+        (step(33, true), step(33, false), step(12, false)),
+        (40, 30, 10)
+    );
     assert_eq!(step(0, false), LOWEST);
 }

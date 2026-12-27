@@ -1,11 +1,12 @@
-//! Saves of programs in a folder that shows them only one document.
-
 use std::collections::BTreeMap;
 
-use cranos_runtime::document::{Document, HIDDEN, Plan, Step, beside, grant_number, grant_place, hidden_start};
+use cranos_runtime::document::{
+    Document, HIDDEN, Plan, Step, beside, grant_number, grant_place, hidden_start,
+};
 use cranos_runtime::unsaved_files::Unsaved;
 use cranos_runtime::vfs_bridge::{
-    STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
+    STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC,
+    Vfs2Request,
 };
 
 const EXCL: u32 = 0o200;
@@ -13,14 +14,11 @@ const TRUNC: u32 = 0o1000;
 
 type Files = BTreeMap<String, String>;
 
-/// A real folder with one document in use and one other file.
 struct Folder {
     disk: Files,
     doc: Document,
     full: bool,
-    /// The volume does its work, but its answers get lost.
     mute: bool,
-    /// The desktop has time to delete files.
     cleans: bool,
 }
 
@@ -36,8 +34,11 @@ impl Folder {
         }
     }
 
-    /// Does the work of the kernel and of the storage service for one request.
-    fn run(&mut self, plan: Result<Plan, i16>, same: impl FnOnce(&mut Files, &str)) -> Result<(), i16> {
+    fn run(
+        &mut self,
+        plan: Result<Plan, i16>,
+        same: impl FnOnce(&mut Files, &str),
+    ) -> Result<(), i16> {
         let result = plan.and_then(|plan| self.step(plan, same));
         if self.cleans {
             for hidden in self.doc.take_waste() {
@@ -82,7 +83,14 @@ impl Folder {
     }
 
     fn create(&mut self, name: &str, flags: u32) -> Result<(), i16> {
-        let plan = self.doc.plan(name, &Vfs2Request::Create { path: String::new(), mode: 0o644, flags });
+        let plan = self.doc.plan(
+            name,
+            &Vfs2Request::Create {
+                path: String::new(),
+                mode: 0o644,
+                flags,
+            },
+        );
         self.run(plan, |disk, real| {
             if flags & TRUNC != 0 {
                 disk.insert(real.into(), String::new());
@@ -91,13 +99,26 @@ impl Folder {
     }
 
     fn write(&mut self, name: &str, text: &str) -> Result<(), i16> {
-        let request = Vfs2Request::Write { path: String::new(), offset: 0, flags: 0, data: Vec::new(), unsaved: Unsaved::NONE };
+        let request = Vfs2Request::Write {
+            path: String::new(),
+            offset: 0,
+            flags: 0,
+            data: Vec::new(),
+            unsaved: Unsaved::NONE,
+        };
         let plan = self.doc.plan(name, &request);
-        self.run(plan, |disk, real| disk.get_mut(real).unwrap().push_str(text))
+        self.run(plan, |disk, real| {
+            disk.get_mut(real).unwrap().push_str(text)
+        })
     }
 
     fn unlink(&mut self, name: &str) -> Result<(), i16> {
-        let plan = self.doc.plan(name, &Vfs2Request::Unlink { path: String::new() });
+        let plan = self.doc.plan(
+            name,
+            &Vfs2Request::Unlink {
+                path: String::new(),
+            },
+        );
         self.run(plan, |_, _| panic!("a delete reached the volume"))
     }
 
@@ -107,12 +128,23 @@ impl Folder {
     }
 
     fn flush(&mut self, name: &str) -> Result<(), i16> {
-        let plan = self.doc.plan(name, &Vfs2Request::Fsync { path: String::new(), unsaved: Unsaved::NONE });
+        let plan = self.doc.plan(
+            name,
+            &Vfs2Request::Fsync {
+                path: String::new(),
+                unsaved: Unsaved::NONE,
+            },
+        );
         self.run(plan, |_, _| {})
     }
 
     fn read(&mut self, name: &str) -> Result<String, i16> {
-        let request = Vfs2Request::Read { path: String::new(), offset: 0, max_len: 9, unsaved: Unsaved::NONE };
+        let request = Vfs2Request::Read {
+            path: String::new(),
+            offset: 0,
+            max_len: 9,
+            unsaved: Unsaved::NONE,
+        };
         match self.doc.plan(name, &request)?.step {
             Step::Same(real) => Ok(self.disk[&real].clone()),
             step => panic!("{step:?}"),
@@ -125,7 +157,10 @@ impl Folder {
 
     fn view(&mut self) -> Files {
         let names: Vec<String> = self.doc.list().into_iter().map(String::from).collect();
-        names.into_iter().map(|n| (n.clone(), self.read(&n).unwrap())).collect()
+        names
+            .into_iter()
+            .map(|n| (n.clone(), self.read(&n).unwrap()))
+            .collect()
     }
 
     fn end(mut self) -> Files {
@@ -137,7 +172,9 @@ impl Folder {
 }
 
 fn after(text: &str) -> Files {
-    [("note.txt", text), ("other.txt", "secret")].map(|(n, t)| (n.into(), t.into())).into()
+    [("note.txt", text), ("other.txt", "secret")]
+        .map(|(n, t)| (n.into(), t.into()))
+        .into()
 }
 
 #[test]
@@ -159,7 +196,11 @@ fn the_document_stays_while_a_program_moves_it_away_and_writes_a_new_one() {
     f.rename("note.txt", "note.txt~", 0).unwrap();
     assert_eq!(f.on_disk(), "old");
     assert_eq!(f.read("note.txt"), Err(STATUS_ENOENT));
-    assert_eq!(f.write("note.txt~", "x"), Err(STATUS_EACCES), "the only old copy");
+    assert_eq!(
+        f.write("note.txt~", "x"),
+        Err(STATUS_EACCES),
+        "the only old copy"
+    );
     f.create("note.txt", EXCL).unwrap();
     f.write("note.txt", "ne").unwrap();
     assert_eq!(f.on_disk(), "old");
@@ -205,8 +246,14 @@ fn an_interrupted_save_leaves_the_old_document() {
 
     // The guest ended before the answer to its last request. The new file still goes.
     let mut f = Folder::new();
-    let request = Vfs2Request::Create { path: String::new(), mode: 0o644, flags: EXCL };
-    let Step::Create(hidden) = f.doc.plan("t", &request).unwrap().step else { panic!() };
+    let request = Vfs2Request::Create {
+        path: String::new(),
+        mode: 0o644,
+        flags: EXCL,
+    };
+    let Step::Create(hidden) = f.doc.plan("t", &request).unwrap().step else {
+        panic!()
+    };
     f.disk.insert(hidden, String::new());
     assert_eq!(f.end(), after("old"));
 }
@@ -228,10 +275,20 @@ fn a_program_sees_and_changes_no_other_file() {
     assert_eq!(f.disk["other.txt"], "secret");
     assert_eq!(f.create("other.txt", EXCL), Err(STATUS_EEXIST));
     assert_eq!(f.rename("other.txt", "note.txt", 1), Err(STATUS_EEXIST));
-    assert_eq!(f.rename("other.txt", "note.txt", 2), Err(STATUS_EINVAL), "a swap");
-    let folder = Vfs2Request::Mkdir { path: String::new(), mode: 0o755 };
+    assert_eq!(
+        f.rename("other.txt", "note.txt", 2),
+        Err(STATUS_EINVAL),
+        "a swap"
+    );
+    let folder = Vfs2Request::Mkdir {
+        path: String::new(),
+        mode: 0o755,
+    };
     assert_eq!(f.doc.plan("d", &folder), Err(STATUS_EACCES));
-    let link = Vfs2Request::Symlink { link_path: String::new(), target: "/".into() };
+    let link = Vfs2Request::Symlink {
+        link_path: String::new(),
+        target: "/".into(),
+    };
     assert_eq!(f.doc.plan("l", &link), Err(STATUS_EACCES));
     assert_eq!(f.end(), after("old"));
 }
@@ -247,7 +304,9 @@ fn the_person_opens_a_document_again_that_the_program_deleted() {
 #[test]
 fn a_program_cannot_fill_the_folder_with_files() {
     let mut f = Folder::new();
-    let made = (0..99).take_while(|n| f.create(&format!("f{n}"), EXCL).is_ok()).count();
+    let made = (0..99)
+        .take_while(|n| f.create(&format!("f{n}"), EXCL).is_ok())
+        .count();
     assert_eq!((made, f.create("one-more", EXCL)), (16, Err(STATUS_ENOSPC)));
     assert_eq!(f.end(), after("old"));
 
@@ -291,8 +350,6 @@ fn a_program_with_a_backup_file_can_save_all_day() {
     }
 }
 
-/// Random requests give the same names and texts as in a usual folder. The real document is there
-/// after each request.
 #[test]
 fn the_folder_behaves_like_a_usual_folder() {
     let names = ["note.txt", "note.txt~", "t", "other.txt"];
@@ -314,7 +371,11 @@ fn the_folder_behaves_like_a_usual_folder() {
             let (result, wanted) = match random(6) {
                 0 => {
                     let flags = [0, EXCL, TRUNC][random(3)];
-                    let wanted = if flags == EXCL && usual.contains_key(a) { Err(STATUS_EEXIST) } else { Ok(()) };
+                    let wanted = if flags == EXCL && usual.contains_key(a) {
+                        Err(STATUS_EEXIST)
+                    } else {
+                        Ok(())
+                    };
                     let result = f.create(a, flags);
                     if result.is_ok() && (flags == TRUNC || !usual.contains_key(a)) {
                         usual.insert(a.into(), String::new());
@@ -349,13 +410,19 @@ fn the_folder_behaves_like_a_usual_folder() {
                 _ => (f.flush(a), usual.get(a).map(|_| ()).ok_or(STATUS_ENOENT)),
             };
             // A full disk and the only old copy are the two extra reasons for a refusal.
-            assert!(result == wanted || matches!(result, Err(STATUS_ENOSPC | STATUS_EACCES)), "{result:?} {wanted:?}");
+            assert!(
+                result == wanted || matches!(result, Err(STATUS_ENOSPC | STATUS_EACCES)),
+                "{result:?} {wanted:?}"
+            );
             done += usize::from(result.is_ok());
             assert_eq!(f.view(), usual);
             assert!(f.disk.contains_key("note.txt"));
             assert_eq!(f.disk["other.txt"], "secret");
         }
-        assert_eq!(f.end().keys().collect::<Vec<_>>(), ["note.txt", "other.txt"]);
+        assert_eq!(
+            f.end().keys().collect::<Vec<_>>(),
+            ["note.txt", "other.txt"]
+        );
     }
     assert!(done > 40_000, "{done}");
 }
@@ -370,7 +437,13 @@ fn hidden_names_belong_to_one_document_and_one_session() {
     assert_ne!(hidden_start("a"), hidden_start("b"));
     assert_eq!(grant_place("/grants/12/a b.txt"), Some((12, "a b.txt")));
     assert_eq!(grant_place("/grants/12"), Some((12, "")));
-    for path in ["/grants", "/grants/x/a", "/grants/1/a/b", "/mounts/1/a", "/"] {
+    for path in [
+        "/grants",
+        "/grants/x/a",
+        "/grants/1/a/b",
+        "/mounts/1/a",
+        "/",
+    ] {
         assert_eq!(grant_place(path), None, "{path}");
     }
 }
@@ -400,7 +473,11 @@ fn the_right_ends_after_the_last_change() {
 fn two_plans_for_one_request_change_the_names_once() {
     let mut doc = Document::new("note.txt", "note.txt", 7);
     let path = || String::from("/grants/1/new");
-    let create = Vfs2Request::Create { path: path(), mode: 0o644, flags: 0 };
+    let create = Vfs2Request::Create {
+        path: path(),
+        mode: 0o644,
+        flags: 0,
+    };
     // The processor of the guest could not send the first plan.
     let first = doc.plan("new", &create).unwrap();
     let second = doc.plan("new", &create).unwrap();
@@ -409,13 +486,18 @@ fn two_plans_for_one_request_change_the_names_once() {
     doc.done(second.change, false);
     assert_eq!(doc.list(), ["note.txt", "new"]);
     // The file of the first plan can exist, so somebody deletes it.
-    let Step::Create(unused) = first.step else { panic!() };
+    let Step::Create(unused) = first.step else {
+        panic!()
+    };
     assert_eq!(doc.take_waste(), [unused]);
 
     let rename = |doc: &mut Document| doc.plan_rename("new", "note.txt", 0).unwrap();
     assert_eq!(rename(&mut doc), rename(&mut doc));
     let unlink = Vfs2Request::Unlink { path: path() };
-    assert_eq!(doc.plan("new", &unlink).unwrap(), doc.plan("new", &unlink).unwrap());
+    assert_eq!(
+        doc.plan("new", &unlink).unwrap(),
+        doc.plan("new", &unlink).unwrap()
+    );
     assert_eq!(doc.list(), ["note.txt", "new"]);
 }
 
@@ -433,11 +515,19 @@ fn a_file_has_the_same_address_after_each_start() {
     ];
     assert!(!others.contains(&number), "{number} {others:?}");
     // The end of a volume number is not the start of a path.
-    assert_ne!(grant_number(&secret, b"ab", "c"), grant_number(&secret, b"a", "bc"));
+    assert_ne!(
+        grant_number(&secret, b"ab", "c"),
+        grant_number(&secret, b"a", "bc")
+    );
     // An address in a guest takes this number.
     assert!((1..1 << 53).contains(&number));
-    assert_eq!(grant_place(&format!("/grants/{number}/letter.odt")), Some((number, "letter.odt")));
-    assert!(cranos_runtime::linux_app::is_safe_grant_open_path(&format!("/grants/{number}/letter.odt")));
+    assert_eq!(
+        grant_place(&format!("/grants/{number}/letter.odt")),
+        Some((number, "letter.odt"))
+    );
+    assert!(cranos_runtime::linux_app::is_safe_grant_open_path(
+        &format!("/grants/{number}/letter.odt")
+    ));
 }
 
 #[test]
@@ -448,7 +538,15 @@ fn a_new_text_of_the_desktop_starts_beside_the_file() {
     assert!(draft[folder + 1..].starts_with(&hidden_start("note.txt")));
     assert_ne!(beside("/vol0/homes/a b/note.txt", 8).unwrap().1, draft);
     assert_eq!(beside("/vol0/note.txt", 7).unwrap().0, "/vol0".len());
-    for path in ["/vol0", "/vol0/", "/vol0/homes/", "/vol0/homes/..", "/vol0/.", "note.txt", ""] {
+    for path in [
+        "/vol0",
+        "/vol0/",
+        "/vol0/homes/",
+        "/vol0/homes/..",
+        "/vol0/.",
+        "note.txt",
+        "",
+    ] {
         assert_eq!(beside(path, 7), None, "{path}");
     }
 }

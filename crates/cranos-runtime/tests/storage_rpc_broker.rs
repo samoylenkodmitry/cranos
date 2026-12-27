@@ -1,12 +1,15 @@
 use core::cell::RefCell;
 
 use cranos_runtime::storage_rpc::{
-    DIRECT_CORE_NS, DIRECT_WAIT_NS, DirectEnd, DirectWait, FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
-    STATUS_NOT_SENT, StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
+    DIRECT_CORE_NS, DIRECT_WAIT_NS, DirectEnd, DirectWait, EJECT_STILL_SAVES, Eject,
+    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
+    STATUS_NOT_SENT, StorageMailboxOps, StorageRpcBroker, VfsMessage, eject_result,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{PickDecision, PoolScheduler, VcpuKey, YieldOutcome};
-use cranos_runtime::vfs_bridge::{OP_HOME_MARK, OP_READ, OP_STAT, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
+use cranos_runtime::vfs_bridge::{
+    OP_HOME_MARK, OP_READ, OP_STAT, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK,
+};
 
 #[derive(Default)]
 struct MockMailboxState {
@@ -180,7 +183,11 @@ fn timeout_late_reply_discard_and_generation_abort_do_not_wedge_mailbox() {
     let t3 = broker.enqueue(1, OP_WRITE, msg(b"queued"), 500).unwrap();
     mailbox.abort_generation(1);
     broker.abort_generation(1);
-    assert_eq!(broker.take_completed(t3), Some(Err(STATUS_NOT_SENT)), "the next service can get it");
+    assert_eq!(
+        broker.take_completed(t3),
+        Some(Err(STATUS_NOT_SENT)),
+        "the next service can get it"
+    );
     assert!(!broker.advance(130, &mailbox));
     assert_eq!(broker.take_completed(t2), Some(Err(STATUS_EIO)));
 
@@ -190,7 +197,10 @@ fn timeout_late_reply_discard_and_generation_abort_do_not_wedge_mailbox() {
     assert!(broker.advance(200, &mailbox));
     assert!(mailbox.deliver_reply(OP_STAT, b"fresh"));
     assert!(!broker.advance(210, &mailbox));
-    assert_eq!(broker.take_completed(t4).unwrap().unwrap().payload, b"fresh");
+    assert_eq!(
+        broker.take_completed(t4).unwrap().unwrap().payload,
+        b"fresh"
+    );
 }
 
 #[test]
@@ -225,11 +235,17 @@ fn cancel_queued_in_flight_and_completed_tickets_leaves_no_leaks() {
 fn second_vfs_caller_yields_without_spinning_and_wakes_when_first_completes() {
     let mut ch = PooledVfsChannel::new();
 
-    assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        ch.submit(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
     assert!(ch.needs_bsp_poll());
 
     // Sibling vCPU 1 arrives while vCPU 0 is still submitted -> BusyYield (no lock spin).
-    assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
     assert!(ch.has_waiters());
 
     // BSP picks up vCPU 0's request; unrelated wake on vCPU 0 stays halted without advancing RIP.
@@ -238,7 +254,10 @@ fn second_vfs_caller_yields_without_spinning_and_wakes_when_first_completes() {
     assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::StillWaiting);
 
     // Sibling vCPU 2 arrives while vCPU 0 is in flight.
-    assert_eq!(ch.submit(req(2, 0x3000, 0x6004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit(req(2, 0x3000, 0x6004)),
+        PooledVfsSubmit::BusyYield
+    );
 
     // BSP completes vCPU 0; vCPU 0 resumes once and wakes both waiters (vCPU 1 and vCPU 2).
     assert!(ch.complete(0, 0));
@@ -253,7 +272,10 @@ fn second_vfs_caller_yields_without_spinning_and_wakes_when_first_completes() {
     );
 
     // Channel is now idle; vCPU 1 re-executes VMMCALL at unchanged RIP and submits immediately.
-    assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        ch.submit(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::SubmittedYield
+    );
 }
 
 #[test]
@@ -266,17 +288,36 @@ fn wake_before_yield_latches_in_pool_scheduler_and_resumes_vcpu_once() {
     // Pick app slot 1 vCPU 0 (after slot 0 vCPU 0 runs and halts).
     assert!(matches!(
         sched.pick_next(ap0, 100),
-        PickDecision::Run { key: VcpuKey { slot: 0, vcpu_id: 0 }, .. }
+        PickDecision::Run {
+            key: VcpuKey {
+                slot: 0,
+                vcpu_id: 0
+            },
+            ..
+        }
     ));
-    let _ = sched.yield_vcpu(ap0, VcpuKey::new(0, 0), YieldOutcome::Halted { deadline_tsc: None });
+    let _ = sched.yield_vcpu(
+        ap0,
+        VcpuKey::new(0, 0),
+        YieldOutcome::Halted { deadline_tsc: None },
+    );
 
     assert!(matches!(
         sched.pick_next(ap0, 200),
-        PickDecision::Run { key: VcpuKey { slot: 1, vcpu_id: 0 }, .. }
+        PickDecision::Run {
+            key: VcpuKey {
+                slot: 1,
+                vcpu_id: 0
+            },
+            ..
+        }
     ));
 
     let mut ch = PooledVfsChannel::new();
-    assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        ch.submit(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
     let taken = ch.take_submitted().unwrap();
     assert_eq!(taken.vcpu_id, 0);
 
@@ -288,13 +329,17 @@ fn wake_before_yield_latches_in_pool_scheduler_and_resumes_vcpu_once() {
     let _ = sched.yield_vcpu(
         ap0,
         VcpuKey::new(1, 0),
-        YieldOutcome::Halted {
-            deadline_tsc: None,
-        },
+        YieldOutcome::Halted { deadline_tsc: None },
     );
     assert!(matches!(
         sched.pick_next(ap0, 300),
-        PickDecision::Run { key: VcpuKey { slot: 1, vcpu_id: 0 }, .. }
+        PickDecision::Run {
+            key: VcpuKey {
+                slot: 1,
+                vcpu_id: 0
+            },
+            ..
+        }
     ));
     assert_eq!(
         ch.poll_vcpu_resume(0),
@@ -311,8 +356,14 @@ fn wake_before_yield_latches_in_pool_scheduler_and_resumes_vcpu_once() {
 #[test]
 fn freeze_while_waiting_drains_and_applies_reply_or_declines_on_abort() {
     let mut ch = PooledVfsChannel::new();
-    assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
-    assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
+    assert_eq!(
+        ch.submit(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
 
     // Freeze arrives while vCPU 0 is still submitted -> NeedDrain.
     assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
@@ -330,14 +381,26 @@ fn freeze_while_waiting_drains_and_applies_reply_or_declines_on_abort() {
             wake_waiters_mask: 1 << 1,
         }
     );
-    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::ReadyToSnapshot);
+    assert_eq!(
+        ch.finish_for_freeze(false),
+        FreezeVfsAction::ReadyToSnapshot
+    );
 
     // If channel was aborted during wait, snapshot is cleanly declined.
     let mut aborted = PooledVfsChannel::new();
-    assert_eq!(aborted.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
-    assert_eq!(aborted.submit(req(2, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        aborted.submit(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
+    assert_eq!(
+        aborted.submit(req(2, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
     assert_eq!(aborted.abort(), (1 << 0) | (1 << 2));
-    assert_eq!(aborted.finish_for_freeze(false), FreezeVfsAction::DeclineSnapshot);
+    assert_eq!(
+        aborted.finish_for_freeze(false),
+        FreezeVfsAction::DeclineSnapshot
+    );
     assert_eq!(aborted.poll_vcpu_resume(0), PooledVfsResume::Aborted);
 }
 
@@ -347,32 +410,57 @@ fn a_close_during_the_freeze_declines_the_snapshot_and_keeps_the_reply() {
     // The VM can also stop while no request waits.
     assert_eq!(ch.finish_for_freeze(true), FreezeVfsAction::DeclineSnapshot);
 
-    assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
-    assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
+    assert_eq!(
+        ch.submit(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
     let _ = ch.take_submitted().unwrap();
     assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
     // The reply comes in the same turn of the desktop core as the close.
     assert!(ch.complete(0, 7));
     assert_eq!(ch.finish_for_freeze(true), FreezeVfsAction::DeclineSnapshot);
     // The vCPU gets its reply once after the freeze and wakes the waiting one.
-    let ready = PooledVfsResume::Ready { ret: 7, next_rip: 0x4004, wake_waiters_mask: 1 << 1 };
+    let ready = PooledVfsResume::Ready {
+        ret: 7,
+        next_rip: 0x4004,
+        wake_waiters_mask: 1 << 1,
+    };
     assert_eq!(ch.poll_vcpu_resume(0), ready);
     assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::NotOwner);
-    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::ReadyToSnapshot);
+    assert_eq!(
+        ch.finish_for_freeze(false),
+        FreezeVfsAction::ReadyToSnapshot
+    );
 }
 
 #[test]
 fn cancel_and_slot_reuse_starts_clean() {
     let mut ch = PooledVfsChannel::new();
-    assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
-    assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
+    assert_eq!(
+        ch.submit(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
     assert_eq!(ch.abort(), (1 << 0) | (1 << 1));
     assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::Aborted);
 
     // Reused slot creates a fresh channel with zero stale waiter or state residue.
     let mut reused = PooledVfsChannel::new();
-    assert_eq!(reused.finish_for_freeze(false), FreezeVfsAction::ReadyToSnapshot);
-    assert_eq!(reused.submit(req(0, 0x3000, 0x7004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        reused.finish_for_freeze(false),
+        FreezeVfsAction::ReadyToSnapshot
+    );
+    assert_eq!(
+        reused.submit(req(0, 0x3000, 0x7004)),
+        PooledVfsSubmit::SubmittedYield
+    );
     let _ = reused.take_submitted().unwrap();
     assert!(reused.complete(0, 0));
     assert_eq!(
@@ -414,7 +502,8 @@ fn drain_workers_prefers_lower_idle_worker_over_higher_busy_workers() {
 }
 
 #[test]
-fn pending_dedicated_demand_prevents_pooled_tick_from_stealing_reclaimed_ap_and_restores_on_cancel() {
+fn pending_dedicated_demand_prevents_pooled_tick_from_stealing_reclaimed_ap_and_restores_on_cancel()
+{
     let mut sched = PoolScheduler::new(16);
     let w0 = sched.add_worker(1).unwrap();
     let w1 = sched.add_worker(2).unwrap();
@@ -439,28 +528,49 @@ fn pending_dedicated_demand_prevents_pooled_tick_from_stealing_reclaimed_ap_and_
     // Drained worker exits and an interleaved pooled tick reaps it (avail = 1, demand = 3, active = 2).
     sched.remove_worker(drained_idx);
     assert_eq!(sched.active_worker_count(), 2);
-    assert_eq!(sched.pool_grow_count(3, 1), 0, "interleaved pooled tick must not steal reserved AP");
+    assert_eq!(
+        sched.pool_grow_count(3, 1),
+        0,
+        "interleaved pooled tick must not steal reserved AP"
+    );
 
     // If the dedicated launch is cancelled while awaiting, releasing its demand restores pool growth.
     sched.release_dedicated_demand(1);
     assert_eq!(sched.pending_dedicated_demand(), 0);
-    assert_eq!(sched.pool_grow_count(3, 1), 1, "cancelled reclamation must restore AP to pool");
+    assert_eq!(
+        sched.pool_grow_count(3, 1),
+        1,
+        "cancelled reclamation must restore AP to pool"
+    );
 }
 
 fn eject_reply(status: i16, names: &str) -> Result<VfsMessage, i16> {
-    Ok(VfsMessage { status, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: names.into() })
+    Ok(VfsMessage {
+        status,
+        arg0: 0,
+        arg1: 0,
+        aux0: 0,
+        aux1: 0,
+        payload: names.into(),
+    })
 }
 
 #[test]
 fn an_eject_reports_the_volumes_that_did_not_save() {
-    assert_eq!(eject_result(eject_reply(STATUS_OK, ""), true, true), Eject::Ended(Ok(())));
+    assert_eq!(
+        eject_result(eject_reply(STATUS_OK, ""), true, true),
+        Eject::Ended(Ok(()))
+    );
     let error = |answer| match eject_result(answer, false, true) {
         Eject::Ended(Err(text)) => text,
         other => panic!("{other:?}"),
     };
     let named = error(eject_reply(STATUS_EIO, "vol0, ntfs1"));
     assert_eq!(named, "Not every change is saved on: vol0, ntfs1");
-    assert_eq!(error(eject_reply(STATUS_EIO, "")), "A volume did not save every change.");
+    assert_eq!(
+        error(eject_reply(STATUS_EIO, "")),
+        "A volume did not save every change."
+    );
     assert!(error(Err(STATUS_EIO)).contains("did not confirm"));
     // The text reaches the screen and a JSON answer.
     let wild = error(eject_reply(STATUS_EIO, &"\"\n\u{202e}x".repeat(500)));
@@ -471,21 +581,35 @@ fn an_eject_reports_the_volumes_that_did_not_save() {
 fn an_eject_that_waits_behind_a_slow_write_never_reaches_the_service() {
     let mailbox = MockMailbox::new(1);
     let mut broker = StorageRpcBroker::new();
-    let request = || VfsMessage { status: 0, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+    let request = || VfsMessage {
+        status: 0,
+        arg0: 0,
+        arg1: 0,
+        aux0: 0,
+        aux1: 0,
+        payload: Vec::new(),
+    };
     broker.enqueue(1, OP_WRITE, request(), 1_000).unwrap();
     assert!(broker.advance(0, &mailbox));
-    let eject = broker.enqueue(1, OP_SYNC_UNMOUNT, request(), 1_100).unwrap();
+    let eject = broker
+        .enqueue(1, OP_SYNC_UNMOUNT, request(), 1_100)
+        .unwrap();
     broker.advance(1_101, &mailbox);
-    let reply = broker.take_completed(eject).expect("the time of the eject is over");
+    let reply = broker
+        .take_completed(eject)
+        .expect("the time of the eject is over");
     assert_eq!(mailbox.0.borrow().submitted_ops, [(1, OP_WRITE)]);
     // The person must not wait for an end that never comes.
-    let Eject::Pending(text) = eject_result(reply.clone(), true, false) else { panic!() };
+    let Eject::Pending(text) = eject_result(reply.clone(), true, false) else {
+        panic!()
+    };
     assert!(text.contains("No disk is ejected"));
-    assert_eq!(eject_result(reply, true, true), Eject::Pending(EJECT_STILL_SAVES));
+    assert_eq!(
+        eject_result(reply, true, true),
+        Eject::Pending(EJECT_STILL_SAVES)
+    );
 }
 
-/// A program asks for its saved memory only after every change before it. So a file that somebody saved
-/// before the start always wins.
 #[test]
 fn a_question_waits_for_the_slow_change_before_it() {
     let mailbox = MockMailbox::new(1);
@@ -499,17 +623,22 @@ fn a_question_waits_for_the_slow_change_before_it() {
     assert!(mailbox.deliver_reply(OP_WRITE, b""));
     broker.advance(51, &mailbox);
     assert_eq!(ops(), [(1, OP_WRITE), (1, OP_HOME_MARK)]);
-    assert!(broker.take_completed(change).is_some_and(|reply| reply.is_ok()));
+    assert!(
+        broker
+            .take_completed(change)
+            .is_some_and(|reply| reply.is_ok())
+    );
     assert!(broker.take_completed(question).is_none());
 }
 
-/// The reply of an unclaimed request goes away in each of the four ways in which a request ends.
 #[test]
 fn an_unclaimed_request_runs_and_leaves_no_reply() {
     let mailbox = MockMailbox::new(1);
     let mut broker = StorageRpcBroker::new();
     let send = |broker: &mut StorageRpcBroker, generation, deadline| {
-        broker.enqueue(generation, OP_WRITE, msg(b"x"), deadline).unwrap()
+        broker
+            .enqueue(generation, OP_WRITE, msg(b"x"), deadline)
+            .unwrap()
     };
     let ahead = send(&mut broker, 1, 100);
     let queued = send(&mut broker, 1, 100);
@@ -546,7 +675,14 @@ fn an_unclaimed_request_runs_and_leaves_no_reply() {
 
 #[test]
 fn a_ticket_names_its_broker() {
-    let request = VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+    let request = VfsMessage {
+        status: STATUS_OK,
+        arg0: 0,
+        arg1: 0,
+        aux0: 0,
+        aux1: 0,
+        payload: Vec::new(),
+    };
     let mut tickets = Vec::new();
     for number in 0..5 {
         let mut broker = StorageRpcBroker::numbered(number);
@@ -562,18 +698,30 @@ fn a_ticket_names_its_broker() {
 #[test]
 fn guest_processor_answers_its_own_request() {
     let mut ch = PooledVfsChannel::new();
-    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        ch.submit_direct(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
     // The desktop core has nothing to do.
     assert!(!ch.needs_bsp_poll());
     assert!(ch.take_submitted().is_none());
     // A second thread of the guest waits, so the order of the requests stays.
-    assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
-    assert_eq!(ch.submit(req(2, 0x3000, 0x6004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit_direct(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
+    assert_eq!(
+        ch.submit(req(2, 0x3000, 0x6004)),
+        PooledVfsSubmit::BusyYield
+    );
 
     assert_eq!(ch.finish_direct(), Some(0b110));
     assert_eq!(ch.finish_direct(), None);
     assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::NotOwner);
-    assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        ch.submit_direct(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::SubmittedYield
+    );
 }
 
 #[test]
@@ -626,31 +774,52 @@ fn request_reaches_the_desktop_core_one_time() {
     assert!(!ch.complete(0, 7));
     assert_eq!(
         ch.poll_vcpu_resume(0),
-        PooledVfsResume::Ready { ret: 7, next_rip: 0x4004, wake_waiters_mask: 0 }
+        PooledVfsResume::Ready {
+            ret: 7,
+            next_rip: 0x4004,
+            wake_waiters_mask: 0
+        }
     );
 }
 
 #[test]
 fn close_and_freeze_wait_for_the_guest_processor() {
     let mut ch = PooledVfsChannel::new();
-    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(
+        ch.submit_direct(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
     assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
     assert!(ch.hand_over());
     assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
     assert!(ch.complete(0, 5));
     assert_eq!(
         ch.finish_for_freeze(false),
-        FreezeVfsAction::ApplyReply { vcpu_id: 0, next_rip: 0x4004, ret: 5, wake_waiters_mask: 0 }
+        FreezeVfsAction::ApplyReply {
+            vcpu_id: 0,
+            next_rip: 0x4004,
+            ret: 5,
+            wake_waiters_mask: 0
+        }
     );
 
     // The guest ends while its processor waits. No way leads back to the desktop core.
     let mut ch = PooledVfsChannel::new();
-    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
-    assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(
+        ch.submit_direct(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::SubmittedYield
+    );
+    assert_eq!(
+        ch.submit_direct(req(1, 0x2000, 0x5004)),
+        PooledVfsSubmit::BusyYield
+    );
     assert_eq!(ch.abort(), 0b11);
     assert_eq!(ch.finish_direct(), None);
     assert!(!ch.give_back() && !ch.hand_over());
-    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::Aborted);
+    assert_eq!(
+        ch.submit_direct(req(0, 0x1000, 0x4004)),
+        PooledVfsSubmit::Aborted
+    );
 }
 
 #[test]
@@ -676,15 +845,24 @@ fn a_left_request_keeps_no_answer() {
     assert!(broker.advance(40, &mailbox));
     mailbox.deliver_reply(OP_STAT, b"answer");
     broker.advance(50, &mailbox);
-    assert_eq!(broker.take_completed(ticket).unwrap().unwrap().payload, b"answer");
+    assert_eq!(
+        broker.take_completed(ticket).unwrap().unwrap().payload,
+        b"answer"
+    );
     assert_eq!(broker.completed_len(), 0);
 }
 
 #[test]
 fn guest_processor_waits_for_a_short_time() {
     let mut wait = DirectWait::new(100);
-    assert_eq!(wait.end(100 + DIRECT_WAIT_NS - 1, false, false, false), None);
-    assert_eq!(wait.end(100 + DIRECT_WAIT_NS, false, false, false), Some(DirectEnd::Late));
+    assert_eq!(
+        wait.end(100 + DIRECT_WAIT_NS - 1, false, false, false),
+        None
+    );
+    assert_eq!(
+        wait.end(100 + DIRECT_WAIT_NS, false, false, false),
+        Some(DirectEnd::Late)
+    );
     assert_eq!(wait.end(101, true, false, false), Some(DirectEnd::Stopped));
 
     // The storage service waits for a core for a moment. A free core takes it.
@@ -694,12 +872,18 @@ fn guest_processor_waits_for_a_short_time() {
     assert_eq!(wait.end(DIRECT_CORE_NS + 10, false, true, false), None);
     assert_eq!(wait.end(2 * DIRECT_CORE_NS + 9, false, true, false), None);
     // No core is free, so the service needs this one.
-    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 10, false, true, false), Some(DirectEnd::CoreNeeded));
+    assert_eq!(
+        wait.end(2 * DIRECT_CORE_NS + 10, false, true, false),
+        Some(DirectEnd::CoreNeeded)
+    );
 
     // The desktop core does the disk work of the service, so it gets a request that needs the disk.
     let mut wait = DirectWait::new(0);
     assert_eq!(wait.end(10, false, false, true), None);
     assert_eq!(wait.end(DIRECT_CORE_NS, false, false, false), None);
     assert_eq!(wait.end(DIRECT_CORE_NS + 10, false, false, true), None);
-    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 10, false, false, true), Some(DirectEnd::Disk));
+    assert_eq!(
+        wait.end(2 * DIRECT_CORE_NS + 10, false, false, true),
+        Some(DirectEnd::Disk)
+    );
 }

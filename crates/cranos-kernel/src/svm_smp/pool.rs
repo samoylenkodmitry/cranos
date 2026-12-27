@@ -48,8 +48,7 @@ impl Turn {
     pub(crate) fn must_leave(&self, ran_ns: u64) -> bool {
         self.worker.is_some_and(|worker| {
             is_worker_draining_fast(worker)
-                || ran_ns >= DEFAULT_SLICE_US * 1000
-                    && needs_worker(unsafe { core::arch::x86_64::_rdtsc() })
+                || ran_ns >= DEFAULT_SLICE_US * 1000 && needs_worker_now()
         })
     }
 }
@@ -84,7 +83,6 @@ const MAX_SLEEP_MS: u32 = 100;
 
 struct PoolInner {
     sched: PoolScheduler,
-    nasid_synced: bool,
     workers: [Option<ApHandle>; MAX_POOL_APS],
     worker_dma: [Option<(u64, u64)>; MAX_POOL_APS],
     vms: [Option<PooledVmEntry>; MAX_POOL_SLOTS],
@@ -96,7 +94,6 @@ impl PoolInner {
     fn new() -> Self {
         Self {
             sched: PoolScheduler::new(64),
-            nasid_synced: false,
             workers: [None; MAX_POOL_APS],
             worker_dma: [None; MAX_POOL_APS],
             vms: [const { None }; MAX_POOL_SLOTS],
@@ -142,25 +139,42 @@ static POOL_WORKER_DRAINING: [AtomicBool; MAX_POOL_APS] =
 static POOL_WORKER_APICS: [AtomicU32; MAX_POOL_APS] =
     [const { AtomicU32::new(u32::MAX) }; MAX_POOL_APS];
 
+#[cold]
+#[inline(never)]
+fn init_pool_inner(slot: &mut Option<PoolInner>) -> &mut PoolInner {
+    let mut inner = PoolInner::new();
+    let caps = crate::svm::probe();
+    if caps.nasid >= 2 {
+        inner.sched.set_nasid(caps.nasid);
+    }
+    // 250 ms bucket -> 250..500 ms sliding peak hysteresis window.
+    let win_tsc = (crate::cpu::tsc_hz() / 4).max(1);
+    inner.sched.set_demand_window_tsc(win_tsc);
+    slot.insert(inner)
+}
+
+#[inline]
 fn with_pool<R>(f: impl FnOnce(&mut PoolInner) -> R) -> R {
     let mut guard = POOL.lock();
-    let inner = guard.get_or_insert_with(PoolInner::new);
-    if !inner.nasid_synced {
-        let caps = crate::svm::probe();
-        if caps.nasid >= 2 {
-            inner.sched.set_nasid(caps.nasid);
-        }
-        // 250 ms bucket -> 250..500 ms sliding peak hysteresis window.
-        let win_tsc = (crate::cpu::tsc_hz() / 4).max(1);
-        inner.sched.set_demand_window_tsc(win_tsc);
-        inner.nasid_synced = true;
-    }
+    let inner = match guard.as_mut() {
+        Some(inner) => inner,
+        None => init_pool_inner(&mut guard),
+    };
     f(inner)
 }
 
 #[inline]
 pub(super) fn needs_worker(now: u64) -> bool {
     POOL_RUNNABLE.load(Ordering::Relaxed) > 0 || now >= POOL_NEXT_DEADLINE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn needs_worker_now() -> bool {
+    if POOL_RUNNABLE.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let deadline = POOL_NEXT_DEADLINE.load(Ordering::Relaxed);
+    deadline != u64::MAX && unsafe { core::arch::x86_64::_rdtsc() } >= deadline
 }
 
 /// A vCPU of a guest runs or waits for a core now. A guest that sleeps does not count.
@@ -398,8 +412,9 @@ pub async fn reclaim_pool_aps_for_dedicated(needed: usize) -> DedicatedApClaim {
     if drain_count > 0 {
         request_drain_workers_nonblocking(drain_count);
     }
-    let deadline_ns = crate::cpu::now_nanos().saturating_add(2_000_000_000);
-    let mut last_ipi_ns = crate::cpu::now_nanos();
+    let start_ns = crate::cpu::now_nanos();
+    let deadline_ns = start_ns.saturating_add(2_000_000_000);
+    let mut last_ipi_ns = start_ns;
     while POOL_DRAINING_WORKERS.load(Ordering::Acquire) > 0
         && crate::smp::available_dedicated_aps() < needed
     {
@@ -464,10 +479,14 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
                 break;
             };
             if inner.worker_dma[ap_idx].is_none() {
-                let hsave_pa = mem::alloc_dma_zeroed(4096, 4096)
-                    .ok_or_else(|| String::from("pool worker HSAVE page allocation failed"))?;
-                let host_vmcb_pa = mem::alloc_dma_zeroed(4096, 4096)
-                    .ok_or_else(|| String::from("pool worker host VMCB page allocation failed"))?;
+                let Some(hsave_pa) = mem::alloc_dma_zeroed(4096, 4096) else {
+                    inner.sched.remove_worker(ap_idx);
+                    return Err(String::from("pool worker HSAVE page allocation failed"));
+                };
+                let Some(host_vmcb_pa) = mem::alloc_dma_zeroed(4096, 4096) else {
+                    inner.sched.remove_worker(ap_idx);
+                    return Err(String::from("pool worker host VMCB page allocation failed"));
+                };
                 inner.worker_dma[ap_idx] = Some((hsave_pa, host_vmcb_pa));
             }
             inner.workers[ap_idx] = Some(*handle);
@@ -480,12 +499,15 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
         Ok(())
     });
 
+    for h in new_handles[dispatch.len()..new_count]
+        .iter()
+        .flatten()
+        .copied()
+    {
+        crate::smp::cancel_unstarted_ap(h);
+    }
+
     if let Err(err) = res {
-        for h in new_handles[..new_count].iter().flatten().copied() {
-            if !dispatch.as_slice().iter().any(|(d, _, _)| d.slot == h.slot) {
-                crate::smp::cancel_unstarted_ap(h);
-            }
-        }
         // Any handles already added to `dispatch` must be started or cancelled cleanly.
         if !dispatch.is_empty() {
             with_pool(|inner| {
@@ -503,11 +525,6 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
         return Err(err);
     }
 
-    for h in new_handles[..new_count].iter().flatten().copied() {
-        if !dispatch.as_slice().iter().any(|(d, _, _)| d.slot == h.slot) {
-            crate::smp::cancel_unstarted_ap(h);
-        }
-    }
     if !dispatch.is_empty() {
         unsafe { crate::smp::start_dedicated_aps(dispatch.as_slice()) };
     }
@@ -766,23 +783,16 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
         }
         spins = spins.wrapping_add(1);
         if (spins & 0x3FFF) == 0 {
-            let apics = with_pool(|inner| {
-                inner
-                    .sched
-                    .running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
-                let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
-                apics.extend_from_slice_capped(&inner.apic_scratch);
-                apics
-            });
-            for &apic_id in apics.as_slice() {
-                crate::smp::wake_ap(apic_id);
-            }
+            wake_running_vm_vcpus(slot_idx, None);
         }
         core::hint::spin_loop();
     }
 }
 
 pub(super) fn set_still(slot_idx: usize, still: bool) {
+    if slot_idx >= MAX_POOL_SLOTS {
+        return;
+    }
     let apics = with_pool(|inner| {
         let sched = &mut inner.sched;
         let scratch = &mut inner.apic_scratch;
@@ -798,6 +808,9 @@ pub(super) fn set_still(slot_idx: usize, still: bool) {
 }
 
 pub(super) fn works_now(slot_idx: usize) -> bool {
+    if slot_idx >= MAX_POOL_SLOTS || POOL_TOTAL_WORKERS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     with_pool(|inner| !inner.sched.is_vm_quiesced(slot_idx))
 }
 
@@ -806,21 +819,7 @@ pub(super) fn set_background(slot_idx: usize, background: bool) {
 }
 
 pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
-    if slot_idx >= MAX_POOL_SLOTS {
-        return;
-    }
-    let wake_apics = with_pool(|inner| {
-        let sched = &mut inner.sched;
-        let scratch = &mut inner.apic_scratch;
-        sched.set_vm_frozen_into(slot_idx, false, scratch);
-        let mut wakes = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
-        wakes.extend_from_slice_capped(scratch);
-        inner.publish_demand();
-        wakes
-    });
-    for &apic_id in wake_apics.as_slice() {
-        crate::smp::wake_ap(apic_id);
-    }
+    set_still(slot_idx, false);
 }
 
 pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
@@ -856,17 +855,7 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
         }
         spins = spins.wrapping_add(1);
         if (spins & 0x3FFF) == 0 {
-            let apics = with_pool(|inner| {
-                inner
-                    .sched
-                    .running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
-                let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
-                apics.extend_from_slice_capped(&inner.apic_scratch);
-                apics
-            });
-            for &apic_id in apics.as_slice() {
-                crate::smp::wake_ap(apic_id);
-            }
+            wake_running_vm_vcpus(slot_idx, None);
         }
         core::hint::spin_loop();
     }
@@ -915,8 +904,11 @@ fn wake_with(
     vcpu_id: usize,
     wake: impl FnOnce(&mut PoolScheduler, usize, usize, u64) -> Option<u32>,
 ) -> bool {
+    if slot_idx >= MAX_POOL_SLOTS {
+        return false;
+    }
     let (in_pool, wake) = with_pool(|inner| {
-        if slot_idx >= MAX_POOL_SLOTS || inner.vms[slot_idx].is_none() {
+        if inner.vms[slot_idx].is_none() {
             return (false, None);
         }
         let w = wake(&mut inner.sched, slot_idx, vcpu_id, unsafe {
@@ -1000,6 +992,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
         policy_epoch: 0,
     };
     let tsc_hz = crate::cpu::tsc_hz();
+    let tsc_mhz = (tsc_hz / 1_000_000).max(1);
 
     unsafe {
         let orig_efer = rdmsr(MSR_EFER);
@@ -1097,10 +1090,9 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     let began = awake_since;
                     awake_since = count_ticks(&GUEST_TICKS, began);
                     if let PooledVm::Linux { shared, .. } = guest {
-                        let mhz = (tsc_hz / 1_000_000).max(1);
                         (*shared)
                             .start
-                            .ran(awake_since.saturating_sub(began).saturating_mul(1000) / mhz);
+                            .ran(awake_since.saturating_sub(began).saturating_mul(1000) / tsc_mhz);
                     }
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
                         let w = inner.sched.yield_vcpu(ap_idx, key, outcome);

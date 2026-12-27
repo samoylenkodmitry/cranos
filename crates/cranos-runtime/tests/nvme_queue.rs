@@ -1,4 +1,3 @@
-//! Exercise the kernel queues with memory-backed rings and a deterministic clock.
 #[path = "../../cranos-kernel/src/nvme/queue.rs"]
 #[allow(dead_code)] // The controller uses the rest.
 mod queue;
@@ -118,8 +117,8 @@ fn a_reset_clears_the_rings_and_continues_the_identifiers() {
 fn recovery_consumes_the_correct_phase_at_ring_wrap() {
     let mut rings = Rings::new();
     let mut q = rings.queue();
-    for i in 0..Q_DEPTH - 1 {
-        rings.cq[i][3] = 0x10000 | (i + 1) as u32;
+    for (i, slot) in rings.cq.iter_mut().enumerate().take(Q_DEPTH - 1) {
+        slot[3] = 0x10000 | (i + 1) as u32;
         q.submit_and_wait(read(), 5000).unwrap();
     }
     assert!(q.submit_and_wait(read(), 5000).is_err());
@@ -155,7 +154,11 @@ fn the_drive_can_publish_an_answer_between_two_cpu_loads() {
 
 #[test]
 fn a_controller_tells_that_it_has_no_such_namespace() {
-    let result = |status: u32| queue::read_completion(true, |index| [0, 0, 0, status << 17 | 1 << 16][index]).unwrap().result;
+    let result = |status: u32| {
+        queue::read_completion(true, |index| [0, 0, 0, status << 17 | 1 << 16][index])
+            .unwrap()
+            .result
+    };
     assert_eq!(result(0), Ok(0));
     // The controller can add that the command makes no sense again.
     for status in [0x0B, 0x400B] {

@@ -1122,11 +1122,8 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
     assert!(stage_forget(&mut restarted, &mut io, "NetB").is_err());
     // Re-enable backup writes: retry after restart scrubs WIFI.BAK, then becomes idempotent no-op.
     io.fail_backup_only = false;
-    assert_eq!(stage_forget(&mut restarted, &mut io, "NetB").unwrap(), true);
-    assert_eq!(
-        stage_forget(&mut restarted, &mut io, "NetB").unwrap(),
-        false
-    );
+    assert!(stage_forget(&mut restarted, &mut io, "NetB").unwrap());
+    assert!(!stage_forget(&mut restarted, &mut io, "NetB").unwrap());
     // Corrupt primary WIFI.KEY -> restored fallback MUST contain only NetA (never resurrect NetB).
     io.files.get_mut(WIFI_STORE_PATH).unwrap()[8] ^= 0x33;
     let (after_retry_corrupt, _) = restore_profiles_from(&io);
@@ -1766,7 +1763,10 @@ fn wifi_ht_vht_negotiation_assoc_ies_and_qos_encap() {
         off += 2 + len;
     }
     assert!(ie_ids.contains(&45), "AssocReq missing HT Capabilities IE");
-    assert!(ie_ids.contains(&191), "AssocReq missing VHT Capabilities IE");
+    assert!(
+        ie_ids.contains(&191),
+        "AssocReq missing VHT Capabilities IE"
+    );
     assert!(ie_ids.contains(&221), "AssocReq missing WMM Info IE");
 
     // AssocResp confirming VHT + HT (omitting VHT Op to test Beacon fallback for center_freq_seg0)
@@ -1784,8 +1784,9 @@ fn wifi_ht_vht_negotiation_assoc_ies_and_qos_encap() {
     append_vht_ies(&mut assoc_resp, 0xFFFA, 1, 106);
     append_wmm_ie(&mut assoc_resp);
 
-    let MgmtResponse::AssocResp { aid, wmm, ht, vht, .. } =
-        parse_mgmt_response(&assoc_resp).expect("AssocResp")
+    let MgmtResponse::AssocResp {
+        aid, wmm, ht, vht, ..
+    } = parse_mgmt_response(&assoc_resp).expect("AssocResp")
     else {
         panic!("expected AssocResp");
     };
@@ -1842,11 +1843,18 @@ fn wifi_ht_vht_negotiation_assoc_ies_and_qos_encap() {
     while off + 2 <= assoc_24.len() {
         let id = assoc_24[off];
         let len = assoc_24[off + 1] as usize;
-        if id == 45 { saw_ht = true; }
-        if id == 191 { saw_vht = true; }
+        if id == 45 {
+            saw_ht = true;
+        }
+        if id == 191 {
+            saw_vht = true;
+        }
         off += 2 + len;
     }
-    assert!(saw_ht && !saw_vht, "2.4 GHz AssocReq must send HT without VHT");
+    assert!(
+        saw_ht && !saw_vht,
+        "2.4 GHz AssocReq must send HT without VHT"
+    );
     let link_24 = AssocLinkConfig::negotiate(&bss_24, true, ht, vht);
     assert_eq!(link_24.mode, WifiMode::Ht);
     assert_eq!(link_24.width, ChannelWidth::Mhz40);

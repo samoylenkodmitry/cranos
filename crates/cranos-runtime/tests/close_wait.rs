@@ -1,8 +1,9 @@
-use cranos_runtime::close_wait::{CloseWait, Order, Progress, SAVE_NS, SaveOrder, Step, TAKE_NS, cannot_save_text};
+use cranos_runtime::close_wait::{
+    CloseWait, Order, Progress, SAVE_NS, SaveOrder, Step, TAKE_NS, cannot_save_text,
+};
 
 const END: Order = Order::SaveAndEnd;
 
-/// The order for a guest whose memory CranOS can copy.
 fn with_copies() -> SaveOrder {
     let order = SaveOrder::new();
     order.open(true);
@@ -15,7 +16,10 @@ fn a_guest_reads_its_order_until_it_is_done() {
     assert_eq!((order.take(), order.progress()), (0, Progress::Done));
     order.give(Order::Checkpoint);
     assert_eq!(order.progress(), Progress::Open);
-    assert_eq!((order.take(), order.take(), order.progress()), (1, 1, Progress::Taken));
+    assert_eq!(
+        (order.take(), order.take(), order.progress()),
+        (1, 1, Progress::Taken)
+    );
     order.give(END);
     assert_eq!((order.progress(), order.take()), (Progress::Open, 2));
     order.clear();
@@ -42,13 +46,22 @@ fn a_program_without_a_copy_still_writes_its_files() {
     let order = SaveOrder::new();
     // A program with a mounted folder never starts from a copy.
     order.give(END);
-    assert_eq!((order.wants_copy(), order.take(), order.wants_copy()), (false, 2, false));
+    assert_eq!(
+        (order.wants_copy(), order.take(), order.wants_copy()),
+        (false, 2, false)
+    );
     order.open(true);
     assert_eq!((order.copies(), order.progress()), (true, Progress::Done));
     order.give(END);
-    assert_eq!((order.wants_copy(), order.take(), order.wants_copy()), (true, 2, true));
+    assert_eq!(
+        (order.wants_copy(), order.take(), order.wants_copy()),
+        (true, 2, true)
+    );
     order.give(Order::WriteAndEnd);
-    assert_eq!((order.wants_copy(), order.take(), order.wants_copy()), (false, 2, false));
+    assert_eq!(
+        (order.wants_copy(), order.take(), order.wants_copy()),
+        (false, 2, false)
+    );
     assert_eq!(order.progress(), Progress::Taken);
     // The next guest gets a new order.
     order.open(false);
@@ -69,7 +82,10 @@ fn only_a_guest_that_ends_with_a_copy_can_leave_its_card() {
     }
     order.open(false);
     order.give(END);
-    assert!(!order.ends_with_copy(), "this program never starts from a copy");
+    assert!(
+        !order.ends_with_copy(),
+        "this program never starts from a copy"
+    );
 }
 
 #[test]
@@ -79,7 +95,11 @@ fn a_program_that_never_asks_for_its_order_ends_in_the_ordinary_way() {
     let mut wait = CloseWait::new(0, 5);
     assert_eq!(wait.update(TAKE_NS + 4, Some(&order)), Step::Wait);
     assert_eq!(wait.update(TAKE_NS + 5, Some(&order)), Step::Quit);
-    assert_eq!(order.take(), 0, "a program that shows a question must not stand still");
+    assert_eq!(
+        order.take(),
+        0,
+        "a program that shows a question must not stand still"
+    );
 }
 
 #[test]
@@ -115,8 +135,14 @@ fn a_program_goes_on_when_its_guest_cannot_save() {
     assert_eq!(wait.update(1, Some(&order)), Step::Wait);
     assert!(order.refuse(), "the unsaved work is only in the program");
     // The desktop asks at once, and the guest gets the order no second time.
-    assert_eq!((wait.update(2, Some(&order)), order.take()), (Step::Quit, 0));
-    assert!(!order.copies(), "the next close is a question from the start");
+    assert_eq!(
+        (wait.update(2, Some(&order)), order.take()),
+        (Step::Quit, 0)
+    );
+    assert!(
+        !order.copies(),
+        "the next close is a question from the start"
+    );
 
     // A copy of an open program. The guest must not stand still again and again.
     let order = with_copies();
@@ -142,5 +168,8 @@ fn the_log_names_the_program_that_holds_the_graphics_card() {
     );
     assert!(cannot_save_text("Notes", u64::from_le_bytes(*b"long-nam")).contains("'long-nam'"));
     // A guest can send anything.
-    assert!(cannot_save_text("Notes", u64::from_le_bytes(*b"\x1b[31m\0\0\0")).contains("because a program in"));
+    assert!(
+        cannot_save_text("Notes", u64::from_le_bytes(*b"\x1b[31m\0\0\0"))
+            .contains("because a program in")
+    );
 }

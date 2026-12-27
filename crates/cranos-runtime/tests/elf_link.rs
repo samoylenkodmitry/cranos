@@ -119,7 +119,7 @@ fn build_synthetic_obj(
 
     let mut out = vec![0u8; 64];
     let mut push_sec = |buf: &[u8]| -> (u64, u64) {
-        while out.len() % 8 != 0 {
+        while !out.len().is_multiple_of(8) {
             out.push(0);
         }
         let off = out.len() as u64;
@@ -134,12 +134,20 @@ fn build_synthetic_obj(
     let (o_sym, l_sym) = push_sec(&symtab);
     let (o_rela, l_rela) = push_sec(&rela_bytes);
 
-    while out.len() % 8 != 0 {
+    while !out.len().is_multiple_of(8) {
         out.push(0);
     }
     let shoff = out.len() as u64;
 
-    let mut push_sh = |name: u32, ty: u32, flags: u64, off: u64, sz: u64, link: u32, info: u32, align: u64, es: u64| {
+    let mut push_sh = |name: u32,
+                       ty: u32,
+                       flags: u64,
+                       off: u64,
+                       sz: u64,
+                       link: u32,
+                       info: u32,
+                       align: u64,
+                       es: u64| {
         let mut sh = [0u8; 64];
         sh[0..4].copy_from_slice(&name.to_le_bytes());
         sh[4..8].copy_from_slice(&ty.to_le_bytes());
@@ -199,7 +207,8 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
     // main.o calls helper() via PLT32 and loads local .rodata symbol via GOTPCREL (Cranelift pattern).
     let main_code = [
         0xE8, 0, 0, 0, 0, // call helper (reloc @ 1, R_X86_64_PLT32, addend -4)
-        0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + disp32] (reloc @ 8, R_X86_64_GOTPCREL, addend -4)
+        0x48, 0x8B, 0x05, 0, 0, 0,
+        0,    // mov rax, [rip + disp32] (reloc @ 8, R_X86_64_GOTPCREL, addend -4)
         0xC3, // ret
     ];
     let main_obj = build_synthetic_obj(
@@ -207,9 +216,9 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
         b"HELLO_CRANOS\0",
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[
-            (".Lmsg", 0, 4, 0, 13),       // sym 1: local in .rodata
-            ("_start", 1, 3, 0, 13),      // sym 2: global entry in .text
-            ("helper", 1, 0, 0, 0),       // sym 3: undefined global
+            (".Lmsg", 0, 4, 0, 13),            // sym 1: local in .rodata
+            ("_start", 1, 3, 0, 13),           // sym 2: global entry in .text
+            ("helper", 1, 0, 0, 0),            // sym 3: undefined global
             ("common_buf", 1, 0xfff2, 16, 64), // sym 4: COMMON
         ],
         &[
@@ -226,28 +235,37 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
         &[("helper", 1, 3, 0, 6)],
         &[],
     );
-    let dead_obj = build_synthetic_obj(
-        &[0xCC; 64],
-        &[],
-        &[],
-        &[("never_called", 1, 3, 0, 64)],
-        &[],
-    );
+    let dead_obj =
+        build_synthetic_obj(&[0xCC; 64], &[], &[], &[("never_called", 1, 3, 0, 64)], &[]);
     let archive = wrap_ar(&[("dead.o", &dead_obj), ("helper.o", &helper_obj)]);
 
     // Standalone W^X link.
     let inputs = [
-        LinkInput { name: "main.o", bytes: &main_obj },
-        LinkInput { name: "libtest.a", bytes: &archive },
+        LinkInput {
+            name: "main.o",
+            bytes: &main_obj,
+        },
+        LinkInput {
+            name: "libtest.a",
+            bytes: &archive,
+        },
     ];
     let out1 = link(&inputs, &LinkConfig::default()).expect("standalone link");
     let out2 = link(&inputs, &LinkConfig::default()).expect("deterministic second link");
-    assert_eq!(out1.elf, out2.elf, "linker output must be byte-for-byte deterministic");
+    assert_eq!(
+        out1.elf, out2.elf,
+        "linker output must be byte-for-byte deterministic"
+    );
     assert_eq!(out1.stats.archive_members_loaded, 1);
     assert_eq!(out1.stats.got_entries, 1);
     let parsed = worker_image(&out1.elf).expect("valid worker_image");
     assert_eq!(parsed.entry, out1.stats.entry_va);
-    assert!(parsed.segments.iter().all(|s| !(s.executable && s.writable)));
+    assert!(
+        parsed
+            .segments
+            .iter()
+            .all(|s| !(s.executable && s.writable))
+    );
 
     // Verify PLT32 call displacement points accurately to helper.
     let text_seg = &parsed.segments[0];
@@ -255,7 +273,10 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
     let call_disp = i32::from_le_bytes(text_bytes[1..5].try_into().unwrap());
     let helper_va = (text_seg.start as i64 + 5 + call_disp as i64) as u64;
     let helper_off = (helper_va - text_seg.start) as usize;
-    assert_eq!(&text_bytes[helper_off..helper_off + 6], &[0xB8, 42, 0, 0, 0, 0xC3]);
+    assert_eq!(
+        &text_bytes[helper_off..helper_off + 6],
+        &[0xB8, 42, 0, 0, 0, 0xC3]
+    );
 
     // Sandbox W^X link.
     let sb = link(
@@ -277,7 +298,10 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
 
     // Missing symbol fails clearly.
     let err = link(
-        &[LinkInput { name: "main.o", bytes: &main_obj }],
+        &[LinkInput {
+            name: "main.o",
+            bytes: &main_obj,
+        }],
         &LinkConfig::default(),
     )
     .unwrap_err();
@@ -286,8 +310,14 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
     // Duplicate strong symbol fails clearly.
     let dup = link(
         &[
-            LinkInput { name: "h1.o", bytes: &helper_obj },
-            LinkInput { name: "h2.o", bytes: &helper_obj },
+            LinkInput {
+                name: "h1.o",
+                bytes: &helper_obj,
+            },
+            LinkInput {
+                name: "h2.o",
+                bytes: &helper_obj,
+            },
         ],
         &LinkConfig {
             layout: LinkLayout::Standalone,
@@ -328,10 +358,10 @@ fn links_higher_half_kernel_layout_with_signed_32s_and_bss_bounds() {
             ("kscratch", 1, 0xfff2, 16, 256), // SHN_COMMON: 16-byte aligned, 256 bytes in .bss
         ],
         &[
-            (1, 3, 4, -4),  // R_X86_64_PLT32 -> helper
-            (8, 2, 11, 0),  // R_X86_64_32S -> msg (higher-half negative i32)
-            (14, 4, 1, 0),  // R_X86_64_64 -> __bss_start
-            (24, 5, 1, 0),  // R_X86_64_64 -> __bss_end
+            (1, 3, 4, -4), // R_X86_64_PLT32 -> helper
+            (8, 2, 11, 0), // R_X86_64_32S -> msg (higher-half negative i32)
+            (14, 4, 1, 0), // R_X86_64_64 -> __bss_start
+            (24, 5, 1, 0), // R_X86_64_64 -> __bss_end
         ],
     );
     // Keep kscratch reachable via an R_X86_64_64 relocation in a helper object loaded from archive.
@@ -354,14 +384,23 @@ fn links_higher_half_kernel_layout_with_signed_32s_and_bss_bounds() {
         gc_sections: true,
     };
     let inputs = [
-        LinkInput { name: "kernel.o", bytes: &main_obj },
-        LinkInput { name: "libhelper.a", bytes: &lib_ar },
+        LinkInput {
+            name: "kernel.o",
+            bytes: &main_obj,
+        },
+        LinkInput {
+            name: "libhelper.a",
+            bytes: &lib_ar,
+        },
     ];
     let out1 = link(&inputs, &cfg).expect("kernel link");
     let out2 = link(&inputs, &cfg).expect("deterministic second kernel link");
     assert_eq!(out1.elf, out2.elf, "kernel link must be deterministic");
     assert_eq!(out1.stats.entry_va, cranos_boot_info::KERNEL_VIRT_BASE);
-    assert!(out1.stats.bss_bytes >= 256, "COMMON must contribute to .bss");
+    assert!(
+        out1.stats.bss_bytes >= 256,
+        "COMMON must contribute to .bss"
+    );
 
     // Verify CranOS's candidate-kernel guest loader accepts and maps the linked ELF cleanly.
     let plan = plan_candidate_kernel(&out1.elf).expect("valid candidate kernel ELF");
@@ -388,11 +427,11 @@ fn links_higher_half_kernel_layout_with_signed_32s_and_bss_bounds() {
 #[test]
 fn links_real_rustc_object_against_core_and_compiler_builtins_rlibs() {
     let Some((sysroot, target, rlibs)) = find_rustc_sysroot_rlibs() else {
-        assert!(
-            !cfg!(target_os = "linux"),
-            "expected an x86_64 ELF rustc sysroot (none/linux-gnu) on Linux"
+        #[cfg(target_os = "linux")]
+        panic!("expected an x86_64 ELF rustc sysroot (none/linux-gnu) on Linux");
+        eprintln!(
+            "skipping real rustc ELF link test: no x86_64 ELF target sysroot installed locally"
         );
-        eprintln!("skipping real rustc ELF link test: no x86_64 ELF target sysroot installed locally");
         return;
     };
     let tmp = std::env::temp_dir().join(format!("cranos-elf-link-test-{}", std::process::id()));
@@ -454,7 +493,10 @@ pub extern "C" fn _start(x: u64) -> u64 {
 
     let rustc = rustc_bin();
     for (backend_name, backend_flags) in &backends {
-        for (label, src, obj) in [("app", &src_path, &obj_path), ("buttons", &buttons_src, &buttons_obj)] {
+        for (label, src, obj) in [
+            ("app", &src_path, &obj_path),
+            ("buttons", &buttons_src, &buttons_obj),
+        ] {
             let status = Command::new(&rustc)
                 .args([
                     "--edition",
@@ -490,8 +532,9 @@ pub extern "C" fn _start(x: u64) -> u64 {
                 inputs.push(LinkInput { name, bytes });
             }
 
-            let standalone = link(&inputs, &LinkConfig::default())
-                .unwrap_or_else(|e| panic!("link {label} ({backend_name}/{target}) standalone: {e}"));
+            let standalone = link(&inputs, &LinkConfig::default()).unwrap_or_else(|e| {
+                panic!("link {label} ({backend_name}/{target}) standalone: {e}")
+            });
             let parsed = worker_image(&standalone.elf).expect("standalone worker_image valid");
             assert!(parsed.entry >= 0x80_0020_0000);
             assert!(standalone.stats.sections_kept > 0);
@@ -582,8 +625,10 @@ pub extern "C" fn _start(x: u64) -> u64 {
     let _ = std::fs::remove_dir_all(Path::new(&tmp));
 }
 
+type ArMemberSpec<'a> = (&'a str, u64, u32, u32, u32, &'a [u8]);
+
 fn wrap_ar_with_metadata(
-    members: &[(&str, u64, u32, u32, u32, &[u8])],
+    members: &[ArMemberSpec<'_>],
     include_symtab: bool,
     rmeta_bytes: Option<&[u8]>,
 ) -> Vec<u8> {
@@ -619,7 +664,15 @@ fn wrap_ar_with_metadata(
         push_entry(&mut ar, "/", 1_700_000_000, 0, 0, 0o100644, &[0, 0, 0, 0]);
     }
     if let Some(rmeta) = rmeta_bytes {
-        push_entry(&mut ar, "lib.rmeta/", 1_799_999_999, 999, 999, 0o100644, rmeta);
+        push_entry(
+            &mut ar,
+            "lib.rmeta/",
+            1_799_999_999,
+            999,
+            999,
+            0o100644,
+            rmeta,
+        );
     }
     for &(name, mtime, uid, gid, mode, data) in members {
         let tag = format!("{name}/");
@@ -708,7 +761,11 @@ fn repeated_clean_links_produce_identical_sha256_despite_archive_metadata_and_or
         ),
     ];
 
-    for layout in [LinkLayout::Standalone, LinkLayout::Kernel, LinkLayout::Sandbox] {
+    for layout in [
+        LinkLayout::Standalone,
+        LinkLayout::Kernel,
+        LinkLayout::Sandbox,
+    ] {
         let cfg = LinkConfig {
             layout,
             entry: String::from("_start"),
@@ -719,8 +776,14 @@ fn repeated_clean_links_produce_identical_sha256_despite_archive_metadata_and_or
 
         for (run_idx, archive) in archives.iter().enumerate() {
             let inputs = [
-                LinkInput { name: "main.o", bytes: &main_obj },
-                LinkInput { name: "libdeps.rlib", bytes: archive },
+                LinkInput {
+                    name: "main.o",
+                    bytes: &main_obj,
+                },
+                LinkInput {
+                    name: "libdeps.rlib",
+                    bytes: archive,
+                },
             ];
             let out = link(&inputs, &cfg)
                 .unwrap_or_else(|e| panic!("layout {layout:?} run {run_idx} failed: {e}"));
@@ -734,7 +797,10 @@ fn repeated_clean_links_produce_identical_sha256_despite_archive_metadata_and_or
             // Verify archive budget accounting: only alpha.o + beta.o loaded, dead.o skipped.
             assert_eq!(out.stats.archive_members_loaded, 2);
             assert_eq!(out.stats.input_archive_bytes, archive.len());
-            assert_eq!(out.stats.loaded_member_bytes, alpha_obj.len() + beta_obj.len());
+            assert_eq!(
+                out.stats.loaded_member_bytes,
+                alpha_obj.len() + beta_obj.len()
+            );
             assert_eq!(out.stats.skipped_member_bytes, dead_obj.len());
 
             match (&baseline_elf, &baseline_sha) {

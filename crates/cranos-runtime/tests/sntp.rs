@@ -55,33 +55,41 @@ fn request_and_reply_roundtrip_subtracts_server_processing_and_half_rtt() {
     let mut network = NetworkClock::new();
     assert_eq!((network.sync_count(), network.server()), (0, None));
     network.apply_sample(sample, String::from("10.0.2.2:123"));
-    assert_eq!((network.sync_count(), network.server()), (1, Some("10.0.2.2:123")));
+    assert_eq!(
+        (network.sync_count(), network.server()),
+        (1, Some("10.0.2.2:123"))
+    );
 
     // The clock goes on from the answer. It never touches the hardware clock.
     let clock = UnixClock::new();
     clock.set(sample.unix_ns, sample.mono_ns);
     assert_eq!(clock.now(mono_t4), Some(target_unix as i64));
-    assert_eq!(clock.now(mono_t4 + 90_500_000_000), Some(target_unix as i64 + 91));
+    assert_eq!(
+        clock.now(mono_t4 + 90_500_000_000),
+        Some(target_unix as i64 + 91)
+    );
 }
 
 const SECOND: i64 = 1_000_000_000;
 const HOUR: i64 = 3_600;
 const DAY: i64 = 24 * HOUR;
 const YEAR: i64 = 365 * DAY;
-/// The right time at the boot. CranOS is 30 days old then.
 const BOOT: i64 = 1_858_351_330;
 const BUILT: i64 = BOOT - 30 * DAY;
 const FIRST: ([u8; 4], u16) = ([192, 0, 2, 1], 123);
 const SECOND_SERVER: ([u8; 4], u16) = ([198, 51, 100, 7], 123);
 const THIRD: ([u8; 4], u16) = ([203, 0, 113, 9], 123);
 
-/// An answer `after` seconds from the boot of a server whose clock is `wrong` seconds ahead.
 fn answer(after: i64, wrong: i64) -> SntpSample {
     let mono_ns = (after * SECOND) as u64;
-    SntpSample { unix_ns: (BOOT + after + wrong) * SECOND, mono_ns, delay_ns: 20_000_000, stratum: 2 }
+    SntpSample {
+        unix_ns: (BOOT + after + wrong) * SECOND,
+        mono_ns,
+        delay_ns: 20_000_000,
+        stratum: 2,
+    }
 }
 
-/// A judge for a computer whose clock is `wrong` seconds ahead.
 fn judge(wrong: i64) -> Judge {
     Judge::new(Some((BOOT + wrong) * SECOND), BUILT, false)
 }
@@ -89,17 +97,33 @@ fn judge(wrong: i64) -> Judge {
 #[test]
 fn the_settings_name_the_source_of_the_time() {
     let text = |on, servers, answer| source_text(on, servers, answer);
-    assert_eq!(text(true, true, Some("08:20")), "Time from the network, last at 08:20");
-    assert_eq!(text(true, true, None), "Time from the clock of the computer, no answer yet");
-    assert_eq!(text(false, true, None), "Time from the clock of the computer");
-    assert_eq!(text(false, true, Some("08:20")), "CranOS asks no time server. The last answer came at 08:20.");
+    assert_eq!(
+        text(true, true, Some("08:20")),
+        "Time from the network, last at 08:20"
+    );
+    assert_eq!(
+        text(true, true, None),
+        "Time from the clock of the computer, no answer yet"
+    );
+    assert_eq!(
+        text(false, true, None),
+        "Time from the clock of the computer"
+    );
+    assert_eq!(
+        text(false, true, Some("08:20")),
+        "CranOS asks no time server. The last answer came at 08:20."
+    );
     assert!(text(true, false, None).contains("NET.CFG"));
 }
 
 #[test]
 fn a_near_answer_counts_alone() {
     for wrong in [0, 59, -59, HOUR, -HOUR] {
-        assert_eq!(judge(wrong).hear(FIRST, &answer(4, 0)), Verdict::Good, "{wrong}");
+        assert_eq!(
+            judge(wrong).hear(FIRST, &answer(4, 0)),
+            Verdict::Good,
+            "{wrong}"
+        );
     }
 }
 
@@ -111,7 +135,11 @@ fn a_far_answer_needs_a_second_server() {
         // The first server cannot confirm itself.
         assert_eq!(judge.hear(FIRST, &answer(5, 0)), Verdict::Far, "{wrong}");
         // The answers have 9 seconds between them. The clocks of the servers differ by 2 seconds.
-        assert_eq!(judge.hear(SECOND_SERVER, &answer(13, -2)), Verdict::Good, "{wrong}");
+        assert_eq!(
+            judge.hear(SECOND_SERVER, &answer(13, -2)),
+            Verdict::Good,
+            "{wrong}"
+        );
     }
 }
 
@@ -282,8 +310,15 @@ fn parses_net_cfg_ntp_overrides_and_rejects_bad_values() {
         Some(Ok(vec![first(), second()]))
     );
     assert_eq!(parse_net_cfg_ntp("ntp=192.0.2.1 ntp=off"), Some(Ok(vec![])));
-    assert_eq!(parse_net_cfg_ntp("ntp=off ntp=192.0.2.1"), Some(Ok(vec![first()])));
-    assert!(parse_net_cfg_ntp("ntp=192.0.2.1 ntp=0.0.0.0").unwrap().is_err());
+    assert_eq!(
+        parse_net_cfg_ntp("ntp=off ntp=192.0.2.1"),
+        Some(Ok(vec![first()]))
+    );
+    assert!(
+        parse_net_cfg_ntp("ntp=192.0.2.1 ntp=0.0.0.0")
+            .unwrap()
+            .is_err()
+    );
     assert!(parse_ntp_endpoint("999.1.2.3").is_err());
     assert!(parse_ntp_endpoint("0.0.0.0").is_err());
     assert!(parse_ntp_endpoint("127.0.0.1").is_err());

@@ -7,8 +7,6 @@ use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
 };
 
 impl NvmeController {
-    /// Waits for one command. The wait ends early when the controller stops or leaves the bus.
-    /// The next request starts the recovery after an error.
     fn run(&mut self, cmd: NvmeCmd) -> Result<(), &'static str> {
         let _wait = pass_time::disk_wait();
         let cid = self.io_q.submit(cmd);
@@ -87,7 +85,8 @@ impl NvmeController {
         {
             // Read-modify-write whenever the write doesn't cover whole sectors cleanly
             if step.needs_rmw {
-                let cmd = self.transfer_command(nsid, sector_size, step.lba, step.sectors, false)?;
+                let cmd =
+                    self.transfer_command(nsid, sector_size, step.lba, step.sectors, false)?;
                 self.run(cmd)?;
             }
             unsafe {

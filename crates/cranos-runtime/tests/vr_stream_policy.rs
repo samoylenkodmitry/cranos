@@ -1,5 +1,3 @@
-//! Integration tests for `cranos_runtime::vr_stream_policy`.
-
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_stream_policy::{
     AdaptiveStreamController, CalibrationError, DEFAULT_DWELL_US, DEFAULT_STALE_TIMEOUT_US,

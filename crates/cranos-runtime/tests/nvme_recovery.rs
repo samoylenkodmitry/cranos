@@ -2,13 +2,11 @@ use cranos_runtime::nvme_recovery::*;
 
 const MS: u64 = 1_000_000;
 
-/// A controller that writes the transfer buffer of a held command as late as the rules allow.
 struct Device {
     csts: u32,
     present: bool,
     enabled: bool,
     bus_master: bool,
-    /// The command that still owns the transfer buffer.
     held: Option<u16>,
     abort_works: bool,
     stops: bool,
@@ -63,7 +61,11 @@ impl Controller for Device {
         if self.abort_works {
             self.held = None;
         }
-        if self.held.is_some() { Lost::Pending } else { Lost::Finished }
+        if self.held.is_some() {
+            Lost::Pending
+        } else {
+            Lost::Finished
+        }
     }
     fn disable(&mut self) {
         self.enabled = false;
@@ -72,7 +74,10 @@ impl Controller for Device {
         self.bus_master = false;
     }
     fn enable(&mut self) {
-        assert!(!self.may_write_memory(), "the queues are reused while the device owns them");
+        assert!(
+            !self.may_write_memory(),
+            "the queues are reused while the device owns them"
+        );
         self.enabled = true;
         self.bus_master = true;
         self.resets += 1;
@@ -88,14 +93,16 @@ impl Controller for Device {
     }
 }
 
-/// Polls each millisecond until the recovery ends or `limit` milliseconds pass.
 fn run(r: &mut Recovery, d: &mut Device, now: &mut u64, limit: u64) -> Vec<Event> {
     let mut events = Vec::new();
     for _ in 0..limit {
         *now += MS;
         events.extend(r.step(*now, d));
         if r.is_ready() {
-            assert!(!d.may_write_memory(), "a ready queue still has an old owner");
+            assert!(
+                !d.may_write_memory(),
+                "a ready queue still has an old owner"
+            );
             break;
         }
     }
@@ -107,7 +114,10 @@ fn a_finished_abort_needs_no_reset() {
     let (mut r, mut d, mut now) = (Recovery::new(500), Device::new(), 0);
     d.held = Some(7);
     let before = r.epoch();
-    assert_eq!(r.fault(now, Fault::Timeout(7), &mut d), Some(Event::AbortSent(7)));
+    assert_eq!(
+        r.fault(now, Fault::Timeout(7), &mut d),
+        Some(Event::AbortSent(7))
+    );
     assert_eq!(r.health(), Health::Recovering);
     assert_eq!(run(&mut r, &mut d, &mut now, 100), [Event::Finished]);
     assert_eq!((d.aborts, d.resets, r.epoch()), (vec![7], 0, before));
@@ -119,7 +129,10 @@ fn an_abort_without_effect_leads_to_a_reset() {
     (d.held, d.abort_works) = (Some(7), false);
     let before = r.epoch();
     r.fault(now, Fault::Timeout(7), &mut d);
-    assert_eq!(run(&mut r, &mut d, &mut now, 30_000), [Event::ResetStarted, Event::ResetDone]);
+    assert_eq!(
+        run(&mut r, &mut d, &mut now, 30_000),
+        [Event::ResetStarted, Event::ResetDone]
+    );
     assert!((25_000 * MS..25_100 * MS).contains(&now), "{now}");
     assert_eq!(d.resets, 1);
     assert_ne!(r.epoch(), before);
@@ -129,7 +142,10 @@ fn an_abort_without_effect_leads_to_a_reset() {
 fn a_fatal_status_resets_without_an_abort() {
     let (mut r, mut d, mut now) = (Recovery::new(500), Device::new(), 0);
     (d.held, d.csts) = (Some(7), READY | FATAL);
-    assert_eq!(r.fault(now, Fault::Timeout(7), &mut d), Some(Event::ResetStarted));
+    assert_eq!(
+        r.fault(now, Fault::Timeout(7), &mut d),
+        Some(Event::ResetStarted)
+    );
     assert_eq!(run(&mut r, &mut d, &mut now, 100), [Event::ResetDone]);
     assert!(d.aborts.is_empty());
 }
@@ -155,7 +171,12 @@ fn a_disk_that_stays_broken_reports_once_and_waits_longer() {
     d.fatal_start = true;
     r.fault(now, Fault::Broken, &mut d);
     let events = run(&mut r, &mut d, &mut now, 300_000);
-    assert_eq!(events, [Event::Failed("the controller reports a fatal error after the reset")]);
+    assert_eq!(
+        events,
+        [Event::Failed(
+            "the controller reports a fatal error after the reset"
+        )]
+    );
     assert_eq!(r.health(), Health::Failed);
     assert!((6..=9).contains(&d.resets), "{} tries in 300 s", d.resets);
 }
@@ -173,13 +194,19 @@ fn commands_that_never_finish_do_not_cause_endless_resets() {
         }
         events.extend(run(&mut r, &mut d, &mut now, 30_000));
     }
-    assert_eq!(events.last(), Some(&Event::Failed("the disk lost several commands in a row")));
+    assert_eq!(
+        events.last(),
+        Some(&Event::Failed("the disk lost several commands in a row"))
+    );
     assert_eq!(d.resets, 3);
     // One answered command starts the count again.
     assert_eq!(run(&mut r, &mut d, &mut now, 10_000), [Event::ResetDone]);
     r.answered();
     d.held = Some(9);
-    assert_eq!(r.fault(now, Fault::Timeout(9), &mut d), Some(Event::AbortSent(9)));
+    assert_eq!(
+        r.fault(now, Fault::Timeout(9), &mut d),
+        Some(Event::AbortSent(9))
+    );
 }
 
 #[test]
@@ -187,12 +214,21 @@ fn a_removed_disk_waits_for_its_return() {
     let (mut r, mut d, mut now) = (Recovery::new(500), Device::new(), 0);
     let old = Client::new(r.epoch());
     (d.held, d.present) = (Some(7), false);
-    assert_eq!(r.fault(now, Fault::Timeout(7), &mut d), Some(Event::Removed));
+    assert_eq!(
+        r.fault(now, Fault::Timeout(7), &mut d),
+        Some(Event::Removed)
+    );
     assert!(run(&mut r, &mut d, &mut now, 5_000).is_empty());
     assert_eq!(r.health(), Health::Removed);
     d.present = true;
-    assert_eq!(run(&mut r, &mut d, &mut now, 2_000), [Event::Returned, Event::ResetDone]);
-    assert!(old.check(r.epoch()).is_err(), "an old mount works on a returned disk");
+    assert_eq!(
+        run(&mut r, &mut d, &mut now, 2_000),
+        [Event::Returned, Event::ResetDone]
+    );
+    assert!(
+        old.check(r.epoch()).is_err(),
+        "an old mount works on a returned disk"
+    );
     assert!(Client::new(r.epoch()).check(r.epoch()).is_ok());
 }
 
@@ -204,7 +240,13 @@ fn another_disk_in_the_same_slot_is_refused() {
     r.fault(now, Fault::Broken, &mut d);
     (d.present, d.setup) = (true, Setup::Refused("another disk is in the slot"));
     let events = run(&mut r, &mut d, &mut now, 3_000);
-    assert_eq!(events, [Event::Returned, Event::Failed("another disk is in the slot")]);
+    assert_eq!(
+        events,
+        [
+            Event::Returned,
+            Event::Failed("another disk is in the slot")
+        ]
+    );
     assert!(!d.bus_master);
     // The right disk comes back after that. Old mounts still end.
     d.setup = Setup::Done;
@@ -224,7 +266,11 @@ fn a_disk_can_leave_in_every_step() {
             continue;
         }
         d.present = false;
-        assert_eq!(run(&mut r, &mut d, &mut now, 2), [Event::Removed], "after {leave} ms");
+        assert_eq!(
+            run(&mut r, &mut d, &mut now, 2),
+            [Event::Removed],
+            "after {leave} ms"
+        );
     }
 }
 
@@ -242,7 +288,10 @@ fn a_reset_between_a_write_and_its_flush_fails_the_flush() {
     // A later write does not hide the lost one.
     writer.wrote(r.epoch());
     assert!(writer.check(r.epoch()).is_err());
-    assert!(idle.check(r.epoch()).is_ok(), "everything of this client was flushed");
+    assert!(
+        idle.check(r.epoch()).is_ok(),
+        "everything of this client was flushed"
+    );
 }
 
 #[test]
@@ -252,5 +301,9 @@ fn command_identifiers_continue_and_skip_the_reserved_value() {
     assert_eq!(first, [1, 2, 3]);
     let all: Vec<u16> = (0..0xFFFF).map(|_| ids.next()).collect();
     assert!(!all.contains(&0xFFFF) && !all.contains(&0));
-    assert_eq!(all[0xFFFE - 1], 3, "each identifier returns after all others");
+    assert_eq!(
+        all[0xFFFE - 1],
+        3,
+        "each identifier returns after all others"
+    );
 }

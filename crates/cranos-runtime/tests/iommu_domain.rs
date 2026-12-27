@@ -2,24 +2,24 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranos_runtime::iommu_domain::{
-    ADDR_MASK_4K, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE, DRIVER_MSI_SLOT_COUNT,
-    DRIVER_PCI_DOMID, DmarDeviceScope, DmarDrhd, DmarRmrr, DmarTable, DriverMsiSlotTable,
-    DriverTeardownAction, FlrResult, IommuEventLog, IommuHardware, IsolationSession,
-    LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES, MSI_CTRL_64BIT, MSI_CTRL_ENABLE,
-    MSI_CTRL_PVM, MSIX_CTRL_ENABLE, MsiAttachError, PAGE_SIZE_2M, PAGE_SIZE_4K, PCI_CAP_ID_MSI,
-    PCI_CAP_ID_MSIX, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE,
-    PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, PciFunctionReservationTable, PciMsiConfigIo,
-    QuarantineReason, RamDisposition, ReadWindow, TeardownReset, VTD_AW_39BIT, VTD_AW_48BIT,
-    VTD_PASSTHROUGH_DOMID, VtdRegSnapshot, attach_and_verify_pci_msi, branch_iopt_entry,
-    build_pci_msi_program, classify_driver_drain_evidence, disable_and_verify_pci_msi,
-    dmar_rmrr_conflicts_bdf, driver_teardown_action, is_io_page_fault_for, isolated_v1_dte,
-    leaf_2m_pde, leaf_4k_pte, parse_dmar, parse_pci_msi_capability, passthrough_dte,
-    quiesce_pci_command, select_vtd_drhd_index_for_bdf, validate_driver_dma_span,
-    validate_driver_pci_target, validate_driver_pci_target_with_boot_display,
-    validate_driver_zero_dma_span, validate_guest_span, validate_vtd_driver_dma_hpa_width,
-    validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
-    vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts, vtd_root_entry, vtd_slpt_branch,
-    vtd_slpt_leaf_4k, BootDisplayEvidence, PciMmioBarInfo,
+    ADDR_MASK_4K, BootDisplayEvidence, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE,
+    DRIVER_MSI_SLOT_COUNT, DRIVER_PCI_DOMID, DmarDeviceScope, DmarDrhd, DmarRmrr, DmarTable,
+    DriverMsiSlotTable, DriverTeardownAction, FlrResult, IommuEventLog, IommuHardware,
+    IsolationSession, LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES, MSI_CTRL_64BIT,
+    MSI_CTRL_ENABLE, MSI_CTRL_PVM, MSIX_CTRL_ENABLE, MsiAttachError, PAGE_SIZE_2M, PAGE_SIZE_4K,
+    PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE,
+    PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, PciFunctionReservationTable, PciMmioBarInfo,
+    PciMsiConfigIo, QuarantineReason, RamDisposition, ReadWindow, TeardownReset, VTD_AW_39BIT,
+    VTD_AW_48BIT, VTD_PASSTHROUGH_DOMID, VtdRegSnapshot, attach_and_verify_pci_msi,
+    branch_iopt_entry, build_pci_msi_program, classify_driver_drain_evidence,
+    disable_and_verify_pci_msi, dmar_rmrr_conflicts_bdf, driver_teardown_action,
+    is_io_page_fault_for, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
+    parse_pci_msi_capability, passthrough_dte, quiesce_pci_command, select_vtd_drhd_index_for_bdf,
+    validate_driver_dma_span, validate_driver_pci_target,
+    validate_driver_pci_target_with_boot_display, validate_driver_zero_dma_span,
+    validate_guest_span, validate_vtd_driver_dma_hpa_width, validate_vtd_unit_for_driver_isolation,
+    vtd_context_passthrough, vtd_context_slpt, vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts,
+    vtd_root_entry, vtd_slpt_branch, vtd_slpt_leaf_4k,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +133,10 @@ impl IommuHardware for FakeHw {
     }
 
     fn write_passthrough_dtes(&mut self, devids: &[u16]) {
-        self.state.borrow_mut().events.push(Event::PassthroughDtes(devids.to_vec()));
+        self.state
+            .borrow_mut()
+            .events
+            .push(Event::PassthroughDtes(devids.to_vec()));
     }
 
     fn read_event_log(&self) -> IommuEventLog {
@@ -158,7 +161,8 @@ impl IommuHardware for FakeHw {
     fn quarantine_ram(&mut self, guest_hpa: u64, guest_bytes: usize, reason: QuarantineReason) {
         let mut st = self.state.borrow_mut();
         st.quarantined_spans.push((guest_hpa, guest_bytes, reason));
-        st.events.push(Event::QuarantineRam(guest_hpa, guest_bytes, reason));
+        st.events
+            .push(Event::QuarantineRam(guest_hpa, guest_bytes, reason));
     }
 
     fn release_busy_lock(&mut self) {
@@ -170,10 +174,38 @@ impl IommuHardware for FakeHw {
 
 fn rtx2070_slot_funcs() -> Vec<PciFuncInfo> {
     vec![
-        PciFuncInfo { bus: 7, dev: 0, func: 0, vendor: 0x10de, device: 0x1f14, flr_supported: true },
-        PciFuncInfo { bus: 7, dev: 0, func: 1, vendor: 0x10de, device: 0x10f9, flr_supported: true },
-        PciFuncInfo { bus: 7, dev: 0, func: 2, vendor: 0x10de, device: 0x1ada, flr_supported: true },
-        PciFuncInfo { bus: 7, dev: 0, func: 3, vendor: 0x10de, device: 0x1adb, flr_supported: false },
+        PciFuncInfo {
+            bus: 7,
+            dev: 0,
+            func: 0,
+            vendor: 0x10de,
+            device: 0x1f14,
+            flr_supported: true,
+        },
+        PciFuncInfo {
+            bus: 7,
+            dev: 0,
+            func: 1,
+            vendor: 0x10de,
+            device: 0x10f9,
+            flr_supported: true,
+        },
+        PciFuncInfo {
+            bus: 7,
+            dev: 0,
+            func: 2,
+            vendor: 0x10de,
+            device: 0x1ada,
+            flr_supported: true,
+        },
+        PciFuncInfo {
+            bus: 7,
+            dev: 0,
+            func: 3,
+            vendor: 0x10de,
+            device: 0x1adb,
+            flr_supported: false,
+        },
     ]
 }
 
@@ -206,8 +238,8 @@ fn attach_fails_closed_when_completion_wait_times_out() {
     assert!(st.events.contains(&Event::ClearIoPt));
     assert!(st.events.contains(&Event::RestoreIommu));
     assert_eq!(st.events.last(), Some(&Event::ReleaseLock));
-    for f in 0..4 {
-        assert_eq!(st.cmds[f], host_cmd());
+    for &cmd in &st.cmds[..4] {
+        assert_eq!(cmd, host_cmd());
     }
 }
 
@@ -230,20 +262,33 @@ fn attach_quarantines_domain_and_ram_if_rollback_flush_also_fails() {
     assert!(err.contains("quarantined"));
 
     let st = state.borrow();
-    assert!(st.enabled, "AMD-Vi must remain enabled when rollback flush fails");
-    assert!(st.busy_locked, "domain lock must remain poisoned until reboot");
+    assert!(
+        st.enabled,
+        "AMD-Vi must remain enabled when rollback flush fails"
+    );
+    assert!(
+        st.busy_locked,
+        "domain lock must remain poisoned until reboot"
+    );
     assert!(!st.events.contains(&Event::ClearIoPt));
     assert!(!st.events.contains(&Event::RestoreIommu));
     assert!(!st.events.contains(&Event::ReleaseLock));
     assert_eq!(
         st.quarantined_spans,
-        vec![(0x1_0000_0000, 256 << 20, QuarantineReason::AttachRollbackFailed)]
+        vec![(
+            0x1_0000_0000,
+            256 << 20,
+            QuarantineReason::AttachRollbackFailed
+        )]
     );
-    for f in 0..4 {
-        assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
+    for &cmd in &st.cmds[..4] {
+        assert_eq!(cmd, PCI_CMD_INTX_DISABLE);
     }
     drop(st);
-    assert!(FakeHw::acquire(state).is_err(), "poisoned domain must reject reuse");
+    assert!(
+        FakeHw::acquire(state).is_err(),
+        "poisoned domain must reject reuse"
+    );
 }
 
 #[test]
@@ -268,7 +313,11 @@ fn attach_aborts_before_iommu_touch_if_quiesce_fails() {
     assert!(!st.enabled);
     assert!(!st.busy_locked);
     assert!(st.quarantined_spans.is_empty());
-    assert!(!st.events.iter().any(|e| matches!(e, Event::ProgramEnable(_, _))));
+    assert!(
+        !st.events
+            .iter()
+            .any(|e| matches!(e, Event::ProgramEnable(_, _)))
+    );
     assert_eq!(st.events.last(), Some(&Event::ReleaseLock));
     // Function 0 quiesced cleanly and was restored; wedged function 1 stays silenced.
     assert_eq!(st.cmds[0], host_cmd());
@@ -347,10 +396,18 @@ fn drop_after_failed_dma_drain_quarantines_ram_and_blocks_passthrough_or_reuse()
     }
 
     let st = state.borrow();
-    assert!(st.enabled, "AMD-Vi must stay enabled after failed DMA drain");
-    assert!(st.busy_locked, "domain lock must remain held to block reuse");
     assert!(
-        !st.events.iter().any(|e| matches!(e, Event::PassthroughDtes(_))),
+        st.enabled,
+        "AMD-Vi must stay enabled after failed DMA drain"
+    );
+    assert!(
+        st.busy_locked,
+        "domain lock must remain held to block reuse"
+    );
+    assert!(
+        !st.events
+            .iter()
+            .any(|e| matches!(e, Event::PassthroughDtes(_))),
         "failed DMA drain must never restore passthrough DTEs"
     );
     assert!(!st.events.contains(&Event::ClearIoPt));
@@ -358,13 +415,20 @@ fn drop_after_failed_dma_drain_quarantines_ram_and_blocks_passthrough_or_reuse()
     assert!(!st.events.contains(&Event::ReleaseLock));
     assert_eq!(
         st.quarantined_spans,
-        vec![(0x2_0000_0000, 512 << 20, QuarantineReason::TeardownQuiesceFailed)]
+        vec![(
+            0x2_0000_0000,
+            512 << 20,
+            QuarantineReason::TeardownQuiesceFailed
+        )]
     );
-    for f in 0..4 {
-        assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
+    for &cmd in &st.cmds[..4] {
+        assert_eq!(cmd, PCI_CMD_INTX_DISABLE);
     }
     drop(st);
-    assert!(FakeHw::acquire(state).is_err(), "quarantined domain must prevent reuse");
+    assert!(
+        FakeHw::acquire(state).is_err(),
+        "quarantined domain must prevent reuse"
+    );
 }
 
 #[test]
@@ -392,7 +456,10 @@ fn failed_flr_quarantines_ram_and_never_restores_passthrough_dtes() {
     assert!(!summary.flr_ok);
     assert!(!summary.cmd_restored);
     assert_eq!(summary.ram_disposition, RamDisposition::Quarantine);
-    assert_eq!(summary.quarantine_reason, Some(QuarantineReason::TeardownFlrFailed));
+    assert_eq!(
+        summary.quarantine_reason,
+        Some(QuarantineReason::TeardownFlrFailed)
+    );
     assert_eq!(outcome.flr_outcomes.len(), 3);
     assert_eq!(outcome.flr_outcomes[2].func.func, 2);
     assert!(outcome.flr_outcomes[2].result.is_err());
@@ -400,16 +467,24 @@ fn failed_flr_quarantines_ram_and_never_restores_passthrough_dtes() {
     let st = state.borrow();
     assert!(st.enabled);
     assert!(st.busy_locked);
-    assert!(!st.events.iter().any(|e| matches!(e, Event::PassthroughDtes(_))));
+    assert!(
+        !st.events
+            .iter()
+            .any(|e| matches!(e, Event::PassthroughDtes(_)))
+    );
     assert!(!st.events.contains(&Event::ClearIoPt));
     assert!(!st.events.contains(&Event::RestoreIommu));
     assert!(!st.events.contains(&Event::ReleaseLock));
     assert_eq!(
         st.quarantined_spans,
-        vec![(0x2_0000_0000, 256 << 20, QuarantineReason::TeardownFlrFailed)]
+        vec![(
+            0x2_0000_0000,
+            256 << 20,
+            QuarantineReason::TeardownFlrFailed
+        )]
     );
-    for f in 0..4 {
-        assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
+    for &cmd in &st.cmds[..4] {
+        assert_eq!(cmd, PCI_CMD_INTX_DISABLE);
     }
 }
 
@@ -433,17 +508,30 @@ fn failed_detach_completion_wait_quarantines_ram_without_clearing_iopt_or_unlock
     assert!(!outcome.summary.detach_wait_ok);
     assert!(!outcome.summary.cmd_restored);
     assert_eq!(outcome.summary.ram_disposition, RamDisposition::Quarantine);
-    assert_eq!(outcome.summary.quarantine_reason, Some(QuarantineReason::DetachWaitTimedOut));
+    assert_eq!(
+        outcome.summary.quarantine_reason,
+        Some(QuarantineReason::DetachWaitTimedOut)
+    );
 
     let st = state.borrow();
-    assert!(st.enabled, "AMD-Vi must stay enabled if detach COMPLETION_WAIT times out");
-    assert!(st.busy_locked, "lock must stay held if detach COMPLETION_WAIT times out");
+    assert!(
+        st.enabled,
+        "AMD-Vi must stay enabled if detach COMPLETION_WAIT times out"
+    );
+    assert!(
+        st.busy_locked,
+        "lock must stay held if detach COMPLETION_WAIT times out"
+    );
     assert!(!st.events.contains(&Event::ClearIoPt));
     assert!(!st.events.contains(&Event::RestoreIommu));
     assert!(!st.events.contains(&Event::ReleaseLock));
     assert_eq!(
         st.quarantined_spans,
-        vec![(0x3_0000_0000, 128 << 20, QuarantineReason::DetachWaitTimedOut)]
+        vec![(
+            0x3_0000_0000,
+            128 << 20,
+            QuarantineReason::DetachWaitTimedOut
+        )]
     );
 }
 
@@ -471,13 +559,22 @@ fn teardown_quiesce_only_skips_flr_and_restores_cmd_when_clean() {
     assert_eq!(summary.ram_disposition, RamDisposition::Reusable);
     assert_eq!(summary.quarantine_reason, None);
     assert!(outcome.flr_outcomes.is_empty());
-    assert!(!state.borrow().events.iter().any(|e| matches!(e, Event::FlrSilenced(_))));
+    assert!(
+        !state
+            .borrow()
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::FlrSilenced(_)))
+    );
 }
 
 #[test]
 fn span_validation_and_descriptor_encodings_support_up_to_16gib() {
     assert_eq!(validate_guest_span(0x1_0000_0000, PAGE_SIZE_2M).unwrap(), 1);
-    assert_eq!(validate_guest_span(0x1_0000_0000, MAX_IOPT_BYTES).unwrap(), 8192);
+    assert_eq!(
+        validate_guest_span(0x1_0000_0000, MAX_IOPT_BYTES).unwrap(),
+        8192
+    );
     assert!(validate_guest_span(0x1_0000_1000, PAGE_SIZE_2M).is_err());
     assert!(validate_guest_span(0x1_0000_0000, PAGE_SIZE_2M / 2).is_err());
     assert!(validate_guest_span(0x1_0000_0000, MAX_IOPT_BYTES + PAGE_SIZE_2M).is_err());
@@ -508,7 +605,11 @@ fn a_read_window_has_no_writable_entry_and_only_whole_pages() {
     assert_eq!((entries[40 * 512].0, entries[40 * 512].1), (40, 0));
     for (i, (_, _, entry)) in entries.into_iter().enumerate() {
         let writable = leaf_2m_pde(0x1_2340_0000 + i as u64 * PAGE);
-        assert_eq!(entry, writable & !(1 << 62), "entry {i} is a leaf without the right to write");
+        assert_eq!(
+            entry,
+            writable & !(1 << 62),
+            "entry {i} is a leaf without the right to write"
+        );
     }
 
     assert!(ReadWindow::new(PAGE, 64 << 30).is_some());
@@ -527,7 +628,10 @@ fn a_read_window_has_no_writable_entry_and_only_whole_pages() {
 
 #[test]
 fn a_read_window_ends_only_after_the_answer_of_the_iommu() {
-    let state = Rc::new(RefCell::new(FakeState { cmds: [host_cmd(); 8], ..Default::default() }));
+    let state = Rc::new(RefCell::new(FakeState {
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
     let mut session = IsolationSession::attach(
         FakeHw::acquire(state.clone()).unwrap(),
         rtx2070_slot_funcs(),
@@ -544,8 +648,14 @@ fn a_read_window_ends_only_after_the_answer_of_the_iommu() {
     assert!(session.close_read_window(), "nothing to close");
     assert_eq!(events(), []);
     session.open_read_window(window).unwrap();
-    assert_eq!(events(), [Event::Window(Some(window)), Event::Flush(devids.clone())]);
-    assert!(session.open_read_window(window).is_err(), "one window at a time");
+    assert_eq!(
+        events(),
+        [Event::Window(Some(window)), Event::Flush(devids.clone())]
+    );
+    assert!(
+        session.open_read_window(window).is_err(),
+        "one window at a time"
+    );
     assert_eq!(events(), []);
 
     // The card may still know the old entries, so the memory is not free.
@@ -710,7 +820,10 @@ fn parse_dmar_decodes_drhd_rmrr_scopes_and_rejects_malformed_tables() {
 
 #[test]
 fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
-    assert_eq!(validate_driver_dma_span(0x2000_0000, PAGE_SIZE_4K).unwrap(), 1);
+    assert_eq!(
+        validate_driver_dma_span(0x2000_0000, PAGE_SIZE_4K).unwrap(),
+        1
+    );
     assert_eq!(
         validate_driver_dma_span(0x2000_0000, MAX_DRIVER_IOPT_BYTES).unwrap(),
         MAX_DRIVER_IOPT_BYTES / PAGE_SIZE_4K
@@ -818,9 +931,7 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     ];
     // Secondary virtio-gpu (1af4:1050) allowed when distinct active boot display matches exact
     // GOP BAR base.
-    assert!(
-        validate_driver_pci_target_with_boot_display(vgpu, &[], qemu_boot, &qemu_bars).is_ok()
-    );
+    assert!(validate_driver_pci_target_with_boot_display(vgpu, &[], qemu_boot, &qemu_bars).is_ok());
     // Kernel-claimed virtio-gpu BDF is still rejected.
     assert!(
         validate_driver_pci_target_with_boot_display(vgpu, &[(1, 0, 0)], qemu_boot, &qemu_bars)
@@ -1006,10 +1117,18 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     )
     .expect("driver 4 KiB attach succeeds");
     guard.enable_isolated_bus_master();
-    assert_eq!(state.borrow().cmds[0] & PCI_CMD_BUS_MASTER, PCI_CMD_BUS_MASTER);
+    assert_eq!(
+        state.borrow().cmds[0] & PCI_CMD_BUS_MASTER,
+        PCI_CMD_BUS_MASTER
+    );
 
     // Simulate a hardware IO_PAGE_FAULT captured in the AMD-Vi event log.
-    let fault_evt = [edu.to_func_info().devid() as u32, 0x200a_0000, 0x0020_0000, 0];
+    let fault_evt = [
+        edu.to_func_info().devid() as u32,
+        0x200a_0000,
+        0x0020_0000,
+        0,
+    ];
     assert!(is_io_page_fault_for(fault_evt, edu.to_func_info().devid()));
     state.borrow_mut().event_log = IommuEventLog {
         count: 1,
@@ -1019,7 +1138,10 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
     assert_eq!(outcome.summary.domid, DRIVER_PCI_DOMID);
     assert_eq!(outcome.summary.evt_count, 1);
-    assert!(!outcome.summary.cmd_restored, "faulted driver device must stay silenced");
+    assert!(
+        !outcome.summary.cmd_restored,
+        "faulted driver device must stay silenced"
+    );
     assert_eq!(outcome.summary.ram_disposition, RamDisposition::Reusable);
     assert_eq!(state.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
     assert!(!state.borrow().busy_locked);
@@ -1040,7 +1162,10 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     let q_outcome = guard2.quarantine_unverified_drain();
     assert!(!q_outcome.summary.quiesce_ok);
     assert!(!q_outcome.summary.cmd_restored);
-    assert_eq!(q_outcome.summary.ram_disposition, RamDisposition::Quarantine);
+    assert_eq!(
+        q_outcome.summary.ram_disposition,
+        RamDisposition::Quarantine
+    );
     assert_eq!(
         q_outcome.summary.quarantine_reason,
         Some(QuarantineReason::TeardownQuiesceFailed)
@@ -1160,7 +1285,11 @@ fn driver_dma_buffer_pinned_on_attach_rollback_timeout_and_freed_on_ordinary_rej
     assert!(state_q.borrow().busy_locked);
     assert_eq!(
         state_q.borrow().quarantined_spans,
-        vec![(0x2000_0000, PAGE_SIZE_4K, QuarantineReason::AttachRollbackFailed)]
+        vec![(
+            0x2000_0000,
+            PAGE_SIZE_4K,
+            QuarantineReason::AttachRollbackFailed
+        )]
     );
 }
 
@@ -1439,8 +1568,7 @@ fn pci_msi_capability_parser_slot_quarantine_and_zero_dma_domain() {
 
     // Reject already-enabled MSI and already-enabled MSI-X routes before touching any registers.
     let mut active_msi_cfg = cfg;
-    active_msi_cfg[0x82..0x84]
-        .copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
+    active_msi_cfg[0x82..0x84].copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
     assert!(parse_pci_msi_capability(&active_msi_cfg).is_err());
 
     let mut active_msix_cfg = cfg;
@@ -1466,8 +1594,7 @@ fn pci_msi_capability_parser_slot_quarantine_and_zero_dma_domain() {
     dup_msi_cfg[0x42..0x44].copy_from_slice(&MSI_CTRL_64BIT.to_le_bytes());
     dup_msi_cfg[0x60] = PCI_CAP_ID_MSI;
     dup_msi_cfg[0x61] = 0x00;
-    dup_msi_cfg[0x62..0x64]
-        .copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
+    dup_msi_cfg[0x62..0x64].copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
     let dup_err = parse_pci_msi_capability(&dup_msi_cfg).unwrap_err();
     assert!(dup_err.contains("duplicate"), "{dup_err}");
     // Even if both MSI entries are inactive, duplicate MSI capabilities are ambiguous and rejected.
@@ -1479,7 +1606,10 @@ fn pci_msi_capability_parser_slot_quarantine_and_zero_dma_domain() {
     let mut bad_ptr_cfg = cfg;
     bad_ptr_cfg[0x81] = 0x20;
     let ptr_err = parse_pci_msi_capability(&bad_ptr_cfg).unwrap_err();
-    assert!(ptr_err.contains("invalid PCI capability pointer"), "{ptr_err}");
+    assert!(
+        ptr_err.contains("invalid PCI capability pointer"),
+        "{ptr_err}"
+    );
 
     // Unterminated capability list exceeding 48 entries (48 distinct 4-byte caps without 0 terminator) fails closed.
     // Note: 0x40..=0xFC holds 48 distinct 4-byte aligned slots (0x40 + 47*4 = 0xFC); linking
@@ -1552,7 +1682,8 @@ fn pci_msi_capability_parser_slot_quarantine_and_zero_dma_domain() {
         flr_supported: false,
     };
     let mut zero_guard =
-        IsolationSession::attach_driver_zero_dma(FakeHw::acquire(st.clone()).unwrap(), edu).unwrap();
+        IsolationSession::attach_driver_zero_dma(FakeHw::acquire(st.clone()).unwrap(), edu)
+            .unwrap();
     zero_guard.enable_isolated_bus_master_no_intx();
     assert!(st.borrow().events.contains(&Event::ProgramEnable(0, 0)));
     let out = zero_guard.release_with_reset(TeardownReset::QuiesceOnly);
@@ -1669,7 +1800,8 @@ fn pci_msi_attach_and_teardown_verify_readbacks_and_quarantine_on_failure() {
     let mut io = FakeMsiIo::new_pvm_64bit();
     let cfg = io.cfg;
     let mut slots = DriverMsiSlotTable::new();
-    let (cap, slot, vec) = attach_and_verify_pci_msi(&mut io, &mut slots, bdf, &cfg, 3, 0x60).unwrap();
+    let (cap, slot, vec) =
+        attach_and_verify_pci_msi(&mut io, &mut slots, bdf, &cfg, 3, 0x60).unwrap();
     assert_eq!((slot, vec), (0, 0x60));
     assert_eq!(io.read_cfg32(0x84), 0xFEE0_3000);
     assert_eq!(io.read_cfg32(0x88), 0);
@@ -1692,8 +1824,12 @@ fn pci_msi_attach_and_teardown_verify_readbacks_and_quarantine_on_failure() {
             _ => unreachable!(),
         }
         let mut s = DriverMsiSlotTable::new();
-        let err = attach_and_verify_pci_msi(&mut bad_io, &mut s, bdf, &bad_cfg, 0, 0x60).unwrap_err();
-        assert!(matches!(err, MsiAttachError::FailedClean(_)), "{case}: {err:?}");
+        let err =
+            attach_and_verify_pci_msi(&mut bad_io, &mut s, bdf, &bad_cfg, 0, 0x60).unwrap_err();
+        assert!(
+            matches!(err, MsiAttachError::FailedClean(_)),
+            "{case}: {err:?}"
+        );
         assert_eq!((s.active_count(), s.quarantined_count()), (0, 0));
     }
 
@@ -1705,7 +1841,10 @@ fn pci_msi_attach_and_teardown_verify_readbacks_and_quarantine_on_failure() {
     let mut s_q = DriverMsiSlotTable::new();
     let err = attach_and_verify_pci_msi(&mut stuck_attach, &mut s_q, bdf, &stuck_cfg, 0, 0x60)
         .unwrap_err();
-    assert!(matches!(err, MsiAttachError::FailedQuarantined(_)), "{err:?}");
+    assert!(
+        matches!(err, MsiAttachError::FailedQuarantined(_)),
+        "{err:?}"
+    );
     assert_eq!((s_q.active_count(), s_q.quarantined_count()), (0, 1));
 
     // 4. Teardown disable failures (vanished 0xFFFF device, stuck MSI_CTRL_ENABLE, stuck PVM mask)
@@ -1756,25 +1895,41 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert_eq!(vtd_root_entry(0x0012_3000), [0x0012_3001, 0]);
     let pt_ctx = vtd_context_passthrough(VTD_AW_39BIT);
     assert_eq!(pt_ctx[0], (0b10 << 2) | 1);
-    assert_eq!(pt_ctx[1], ((VTD_PASSTHROUGH_DOMID as u64) << 8) | u64::from(VTD_AW_39BIT));
+    assert_eq!(
+        pt_ctx[1],
+        ((VTD_PASSTHROUGH_DOMID as u64) << 8) | u64::from(VTD_AW_39BIT)
+    );
     let iso_ctx = vtd_context_slpt(0x0045_6000, DRIVER_PCI_DOMID, VTD_AW_48BIT);
     assert_eq!(iso_ctx[0], 0x0045_6001);
-    assert_eq!(iso_ctx[1], ((DRIVER_PCI_DOMID as u64) << 8) | u64::from(VTD_AW_48BIT));
+    assert_eq!(
+        iso_ctx[1],
+        ((DRIVER_PCI_DOMID as u64) << 8) | u64::from(VTD_AW_48BIT)
+    );
     assert_eq!(vtd_slpt_branch(0x00AB_C000), 0x00AB_C003);
     assert_eq!(vtd_slpt_leaf_4k(0x00DE_F000), 0x00DE_F003);
 
     // 2. Primary Fault Recording Register (FRCD) matching requires F=1, FR!=0, exact SID.
-    let devid: u16 = (0 << 8) | (3 << 3) | 0; // 00:03.0
-    assert!(vtd_frcd_matches_devid([0x0001_1000, 0, u32::from(devid), (1 << 31) | 0x05], devid));
-    assert!(!vtd_frcd_matches_devid([0x0001_1000, 0, u32::from(devid), 0x05], devid)); // F=0
-    assert!(!vtd_frcd_matches_devid([0x0001_1000, 0, u32::from(devid), 1 << 31], devid)); // FR=0
+    let devid: u16 = 3 << 3; // 00:03.0
+    assert!(vtd_frcd_matches_devid(
+        [0x0001_1000, 0, u32::from(devid), (1 << 31) | 0x05],
+        devid
+    ));
+    assert!(!vtd_frcd_matches_devid(
+        [0x0001_1000, 0, u32::from(devid), 0x05],
+        devid
+    )); // F=0
+    assert!(!vtd_frcd_matches_devid(
+        [0x0001_1000, 0, u32::from(devid), 1 << 31],
+        devid
+    )); // FR=0
     assert!(!vtd_frcd_matches_devid(
         [0x0001_1000, 0, u32::from(devid + 8), (1 << 31) | 0x05],
         devid
     ));
 
     // 3. GCMD base masks out one-shot status bits (RTPS=30, FLS=29, AFLS=28, WBFS=27, IRTPS=24).
-    let noisy_gsts = (1 << 31) | (1 << 30) | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 23);
+    let noisy_gsts =
+        (1 << 31) | (1 << 30) | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 23);
     assert_eq!(
         vtd_gcmd_base_from_gsts(noisy_gsts),
         (1 << 31) | (1 << 26) | (1 << 25) | (1 << 23)
@@ -1815,7 +1970,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
 
     let cfg48 = validate_vtd_unit_for_driver_isolation(&base_drhd, good_regs, 39).unwrap();
     assert_eq!((cfg48.aw, cfg48.slpt_levels), (VTD_AW_48BIT, 4));
-    assert_eq!((cfg48.fro_bytes, cfg48.nfr_count, cfg48.iro_bytes), (0x220, 16, 0x100));
+    assert_eq!(
+        (cfg48.fro_bytes, cfg48.nfr_count, cfg48.iro_bytes),
+        (0x220, 16, 0x100)
+    );
 
     // 39-bit only SAGAW selects 3-level SLPT.
     let regs39 = VtdRegSnapshot {
@@ -1832,7 +1990,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { gsts: 1 << 31, ..good_regs },
+            VtdRegSnapshot {
+                gsts: 1 << 31,
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1840,7 +2001,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { gsts: 1 << 26, ..good_regs },
+            VtdRegSnapshot {
+                gsts: 1 << 26,
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1849,7 +2013,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { gsts: 1 << 25, ..good_regs },
+            VtdRegSnapshot {
+                gsts: 1 << 25,
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1857,7 +2024,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { ecap: good_ecap & !(1 << 6), ..good_regs },
+            VtdRegSnapshot {
+                ecap: good_ecap & !(1 << 6),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1865,7 +2035,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { cap: (good_cap & !0x7) | 7, ..good_regs },
+            VtdRegSnapshot {
+                cap: (good_cap & !0x7) | 7,
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1874,7 +2047,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { cap: good_cap & !(0x1F << 8), ..good_regs },
+            VtdRegSnapshot {
+                cap: good_cap & !(0x1F << 8),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1883,7 +2059,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { cap: good_cap & !(0x3FF << 24), ..good_regs },
+            VtdRegSnapshot {
+                cap: good_cap & !(0x3FF << 24),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1891,7 +2070,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { cap: (good_cap & !(0x3FF << 24)) | (0x100 << 24), ..good_regs },
+            VtdRegSnapshot {
+                cap: (good_cap & !(0x3FF << 24)) | (0x100 << 24),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1899,7 +2081,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { ecap: good_ecap & !(0x3FF << 8), ..good_regs },
+            VtdRegSnapshot {
+                ecap: good_ecap & !(0x3FF << 8),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1907,7 +2092,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { ecap: (good_ecap & !(0x3FF << 8)) | (0x100 << 8), ..good_regs },
+            VtdRegSnapshot {
+                ecap: (good_ecap & !(0x3FF << 8)) | (0x100 << 8),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1916,7 +2104,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { ecap: (good_ecap & !(0x3FF << 8)) | (0x22 << 8), ..good_regs },
+            VtdRegSnapshot {
+                ecap: (good_ecap & !(0x3FF << 8)) | (0x22 << 8),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -1924,7 +2115,10 @@ fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
     assert!(
         validate_vtd_unit_for_driver_isolation(
             &base_drhd,
-            VtdRegSnapshot { ecap: (good_ecap & !(0x3FF << 8)) | (0x31 << 8), ..good_regs },
+            VtdRegSnapshot {
+                ecap: (good_ecap & !(0x3FF << 8)) | (0x31 << 8),
+                ..good_regs
+            },
             39
         )
         .is_err()
@@ -2140,7 +2334,11 @@ fn attach_driver_quarantines_ram_if_program_and_enable_fails_while_enabled() {
     assert!(st_stuck.borrow().busy_locked);
     assert_eq!(
         st_stuck.borrow().quarantined_spans,
-        vec![(0x2000_0000, PAGE_SIZE_4K, QuarantineReason::AttachRollbackFailed)]
+        vec![(
+            0x2000_0000,
+            PAGE_SIZE_4K,
+            QuarantineReason::AttachRollbackFailed
+        )]
     );
     assert_eq!(st_stuck.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
 }
@@ -2154,7 +2352,12 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
         parse_pci_interrupt_capability,
     };
 
-    let make_msix_cfg = |table_size_minus1: u16, table_bir: u8, table_off: u32, pba_bir: u8, pba_off: u32, enabled: bool| {
+    let make_msix_cfg = |table_size_minus1: u16,
+                         table_bir: u8,
+                         table_off: u32,
+                         pba_bir: u8,
+                         pba_off: u32,
+                         enabled: bool| {
         let mut cfg = [0u8; 256];
         cfg[0..2].copy_from_slice(&0x1AF4u16.to_le_bytes());
         cfg[2..4].copy_from_slice(&0x1042u16.to_le_bytes());
@@ -2193,7 +2396,10 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
     use cranos_runtime::iommu_domain::parse_pci_msix_capability_optional;
     let mut no_cap_cfg = [0u8; 256];
     no_cap_cfg[0x00..0x02].copy_from_slice(&0x1234u16.to_le_bytes());
-    assert_eq!(parse_pci_msix_capability_optional(&no_cap_cfg).unwrap(), None);
+    assert_eq!(
+        parse_pci_msix_capability_optional(&no_cap_cfg).unwrap(),
+        None
+    );
 
     let mut dual_cfg = make_msix_cfg(1, 3, 0x0, 3, 0x800, false);
     // Prepend a 64-bit MSI capability at 0x40 linking to the MSI-X capability at 0x50.
@@ -2232,7 +2438,10 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
             u32::from_le_bytes(self.cfg[off..off + 4].try_into().unwrap())
         }
         fn write_cfg16(&mut self, offset: u8, val: u16) {
-            if offset == 0x52 && (val & MSIX_CTRL_ENABLE) != 0 && (val & MSIX_CTRL_FUNCTION_MASK) == 0 {
+            if offset == 0x52
+                && (val & MSIX_CTRL_ENABLE) != 0
+                && (val & MSIX_CTRL_FUNCTION_MASK) == 0
+            {
                 self.ever_cleared_function_mask = true;
             }
             if self.ignore_disable && offset == 0x52 && (val & MSIX_CTRL_ENABLE) == 0 {
@@ -2279,7 +2488,8 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
         ignore_disable: false,
         ever_cleared_function_mask: false,
     };
-    let (slot, vec) = attach_and_verify_pci_msix(&mut io, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap();
+    let (slot, vec) =
+        attach_and_verify_pci_msix(&mut io, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap();
     assert_eq!((slot, vec), (0, 0x60));
     assert!(io.ever_cleared_function_mask);
     assert_eq!(io.table[0][0], 0xFEE0_0000);
@@ -2287,7 +2497,10 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
     assert_eq!(io.table[0][2], 0x60);
     assert_eq!(io.table[0][3] & MSIX_ENTRY_MASK_BIT, 0);
     assert_eq!(io.table[1][3] & MSIX_ENTRY_MASK_BIT, MSIX_ENTRY_MASK_BIT);
-    assert_eq!(io.read_cfg16(0x52) & (MSIX_CTRL_ENABLE | MSIX_CTRL_FUNCTION_MASK), MSIX_CTRL_ENABLE);
+    assert_eq!(
+        io.read_cfg16(0x52) & (MSIX_CTRL_ENABLE | MSIX_CTRL_FUNCTION_MASK),
+        MSIX_CTRL_ENABLE
+    );
     assert!(disable_and_verify_pci_msix(&mut io, cap));
     assert_eq!(io.read_cfg16(0x52) & MSIX_CTRL_ENABLE, 0);
     assert_ne!(io.table[0][3] & MSIX_ENTRY_MASK_BIT, 0);
@@ -2304,7 +2517,8 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
         ignore_disable: false,
         ever_cleared_function_mask: false,
     };
-    let err1 = attach_and_verify_pci_msix(&mut io_clean_fail, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap_err();
+    let err1 = attach_and_verify_pci_msix(&mut io_clean_fail, &mut slots, (0, 9, 0), cap, 0, 0x60)
+        .unwrap_err();
     assert!(matches!(err1, MsiAttachError::FailedClean(_)));
     assert!(!io_clean_fail.ever_cleared_function_mask);
     assert_eq!(slots.active_count(), 0);
@@ -2321,7 +2535,9 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
         ignore_disable: false,
         ever_cleared_function_mask: false,
     };
-    let err_sec = attach_and_verify_pci_msix(&mut io_unreadable_sec, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap_err();
+    let err_sec =
+        attach_and_verify_pci_msix(&mut io_unreadable_sec, &mut slots, (0, 9, 0), cap, 0, 0x60)
+            .unwrap_err();
     assert!(matches!(err_sec, MsiAttachError::FailedClean(_)));
     assert!(!io_unreadable_sec.ever_cleared_function_mask);
     assert_eq!(slots.active_count(), 0);
@@ -2337,8 +2553,19 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
         ignore_disable: false,
         ever_cleared_function_mask: false,
     };
-    assert!(!disable_and_verify_pci_msix(&mut io_unreadable_disable, cap));
-    let err_u0 = attach_and_verify_pci_msix(&mut io_unreadable_disable, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap_err();
+    assert!(!disable_and_verify_pci_msix(
+        &mut io_unreadable_disable,
+        cap
+    ));
+    let err_u0 = attach_and_verify_pci_msix(
+        &mut io_unreadable_disable,
+        &mut slots,
+        (0, 9, 0),
+        cap,
+        0,
+        0x60,
+    )
+    .unwrap_err();
     assert!(matches!(err_u0, MsiAttachError::FailedQuarantined(_)));
     assert!(!io_unreadable_disable.ever_cleared_function_mask);
     assert_eq!(slots.quarantined_count(), 1);
@@ -2354,7 +2581,8 @@ fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
         ignore_disable: true,
         ever_cleared_function_mask: false,
     };
-    let err2 = attach_and_verify_pci_msix(&mut io_quar, &mut slots, (0, 10, 0), cap, 0, 0x60).unwrap_err();
+    let err2 =
+        attach_and_verify_pci_msix(&mut io_quar, &mut slots, (0, 10, 0), cap, 0, 0x60).unwrap_err();
     assert!(matches!(err2, MsiAttachError::FailedQuarantined(_)));
     assert!(!io_quar.ever_cleared_function_mask);
     assert_eq!(slots.quarantined_count(), 2);
@@ -2445,9 +2673,13 @@ fn vtd_drhd_and_rmrr_resolve_pcie_bridge_subhierarchies_and_fail_closed() {
         select_vtd_drhd_index_for_bdf_with_bridges(&table, 1, 0, 0, bridges).unwrap(),
         0
     );
-    assert!(!dmar_rmrr_conflicts_bdf_with_bridges(&table, 1, 0, 0, bridges));
+    assert!(!dmar_rmrr_conflicts_bdf_with_bridges(
+        &table, 1, 0, 0, bridges
+    ));
     // Bus 2 endpoint behind nested switch IS blocked by RMRR.
-    assert!(dmar_rmrr_conflicts_bdf_with_bridges(&table, 2, 0, 0, bridges));
+    assert!(dmar_rmrr_conflicts_bdf_with_bridges(
+        &table, 2, 0, 0, bridges
+    ));
     assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 2, 0, 0, bridges).is_err());
     // Bus 4 multi-hop endpoint resolves to DRHD 1.
     assert_eq!(
@@ -2459,7 +2691,13 @@ fn vtd_drhd_and_rmrr_resolve_pcie_bridge_subhierarchies_and_fail_closed() {
     // Missing bridge config fails closed for bus >= 1 (does not guess).
     assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 1, 0, 0, |_, _, _| None).is_err());
     // Invalid/inverted bridge window (subordinate < secondary) fails closed.
-    let bad_bridge = |b: u8, d: u8, f: u8| if (b, d, f) == (0, 9, 0) { Some((3, 1)) } else { None };
+    let bad_bridge = |b: u8, d: u8, f: u8| {
+        if (b, d, f) == (0, 9, 0) {
+            Some((3, 1))
+        } else {
+            None
+        }
+    };
     assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 1, 0, 0, bad_bridge).is_err());
 
     // AMD-Vi IO_PAGE_FAULT matching: bare metal requires exact 16-bit devid; hypervisor quirk
@@ -2470,8 +2708,16 @@ fn vtd_drhd_and_rmrr_resolve_pcie_bridge_subhierarchies_and_fail_closed() {
     let wrong_devfn = [0x0048, 0x200A_0000, 0, 0];
     let non_iopf = [0x0000, 0x3000_0000, 0, 0];
     assert!(is_io_page_fault_for_device(exact_bus1, 0x0100, false));
-    assert!(!is_io_page_fault_for_device(qemu_truncated_bus1, 0x0100, false));
-    assert!(is_io_page_fault_for_device(qemu_truncated_bus1, 0x0100, true));
+    assert!(!is_io_page_fault_for_device(
+        qemu_truncated_bus1,
+        0x0100,
+        false
+    ));
+    assert!(is_io_page_fault_for_device(
+        qemu_truncated_bus1,
+        0x0100,
+        true
+    ));
     assert!(!is_io_page_fault_for_device(wrong_devfn, 0x0100, true));
     assert!(!is_io_page_fault_for_device(non_iopf, 0x0100, true));
 }

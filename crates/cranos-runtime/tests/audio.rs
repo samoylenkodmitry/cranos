@@ -119,17 +119,19 @@ fn output_sink_routing_and_scaled_mixer_obey_volume_and_mute() {
 #[test]
 fn system_config_round_trips_audio_settings() {
     use cranos_runtime::system_config::SystemConfig;
-    let mut cfg = SystemConfig::default();
-    cfg.audio = AudioConfig {
-        volume_pct: 65,
-        muted: true,
-        output_sink: OutputSink::Both,
-        mic_enabled: false,
-        mic_source: MicSource::Headset,
-        speakers_volume_pct: 85,
-        speakers_muted: false,
-        headset_volume_pct: 45,
-        headset_muted: true,
+    let cfg = SystemConfig {
+        audio: AudioConfig {
+            volume_pct: 65,
+            muted: true,
+            output_sink: OutputSink::Both,
+            mic_enabled: false,
+            mic_source: MicSource::Headset,
+            speakers_volume_pct: 85,
+            speakers_muted: false,
+            headset_volume_pct: 45,
+            headset_muted: true,
+        },
+        ..SystemConfig::default()
     };
     let encoded = cfg.encode().expect("encode SystemConfig with audio");
     let decoded = SystemConfig::decode(&encoded).expect("decode SystemConfig with audio");
@@ -213,10 +215,17 @@ fn pcm_normalizer_converts_rates_channels_and_sample_formats() {
     assert!(norm.push(&[0], &mut out2).is_none());
     let total_frames = (out1.len() + out2.len()) / FRAME_BYTES;
     assert!((956..=962).contains(&total_frames), "frames={total_frames}");
-    let stereo_frames: Vec<[i16; 2]> = [out1, out2]
-        .concat()
-        .chunks_exact(4)
-        .map(|f| [i16::from_le_bytes([f[0], f[1]]), i16::from_le_bytes([f[2], f[3]])])
+    let combined = [out1, out2].concat();
+    let stereo_frames: Vec<[i16; 2]> = combined
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| {
+            [
+                i16::from_le_bytes([f[0], f[1]]),
+                i16::from_le_bytes([f[2], f[3]]),
+            ]
+        })
         .collect();
     assert!(stereo_frames.iter().all(|&[l, r]| l == r));
     assert!(stereo_frames.iter().any(|&[l, _]| l.abs() > 10_000));
@@ -239,7 +248,14 @@ fn pcm_normalizer_converts_rates_channels_and_sample_formats() {
     // 48 kHz 5.1 (6ch) S32_LE folds surround cleanly into L/R without overflowing.
     let mut sur_norm = PcmNormalizer::new(PcmSpec::new(48_000, 6, SampleFormat::S32Le)).unwrap();
     let mut sur_in = Vec::new();
-    for s in [i32::MAX / 2, -(i32::MAX / 2), i32::MAX / 4, 0, i32::MAX / 4, -(i32::MAX / 4)] {
+    for s in [
+        i32::MAX / 2,
+        -(i32::MAX / 2),
+        i32::MAX / 4,
+        0,
+        i32::MAX / 4,
+        -(i32::MAX / 4),
+    ] {
         sur_in.extend_from_slice(&s.to_le_bytes());
     }
     let mut sur_out = Vec::new();

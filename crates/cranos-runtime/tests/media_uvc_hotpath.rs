@@ -74,7 +74,6 @@ fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     (out, count, bytes)
 }
 
-/// Exact pre-optimization scalar PcmNormalizer reference oracle for differential testing.
 struct RefNormalizer {
     spec: PcmSpec,
     step_q32: u64,
@@ -734,7 +733,6 @@ fn usb_uvc_encode_into_and_pool_recycle_parity_and_error_recovery() {
     }
 }
 
-/// Zero-allocation slice-backed `MediatedUsbHost` to test `UvcCameraDriver::poll_frame` directly.
 struct SliceUvcHost {
     cfg: Vec<u8>,
     frame_pkts: [Vec<Vec<u8>>; 2],

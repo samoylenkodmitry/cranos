@@ -29,7 +29,12 @@ fn reply(seq: u64, generation: u32, inventory: &[u8]) -> Vec<u8> {
 }
 
 fn put(bytes: &mut [u8], offset: usize, fields: &[u32]) {
-    for (field, value) in bytes[offset..].chunks_exact_mut(4).zip(fields) {
+    for (field, value) in bytes[offset..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(fields)
+    {
         field.copy_from_slice(&value.to_le_bytes());
     }
 }
@@ -146,7 +151,9 @@ fn counts_report_truncation_without_requesting_extra_memory() {
 fn display_refresh_replaces_cached_inventory_and_rejects_duplicate_reply() {
     let (mut bridge, seq1) = query();
     // Initial reply reports HDMI-A-2 disconnected with 0 modes.
-    bridge.push_service_rx(&reply(seq1, 0, &snapshot())).unwrap();
+    bridge
+        .push_service_rx(&reply(seq1, 0, &snapshot()))
+        .unwrap();
     assert!(!bridge.has_pending_display_query());
     assert_eq!(bridge.displays().unwrap().items[1].connected, Some(false));
     assert_eq!(bridge.displays().unwrap().items[1].mode_count, 0);
@@ -164,7 +171,11 @@ fn display_refresh_replaces_cached_inventory_and_rejects_duplicate_reply() {
 
     // Updated reply reports HDMI-A-2 connected with 3840x2160@60Hz.
     let mut updated = snapshot();
-    put(&mut updated, 304, &[11, 11, 2, 1, 0, 1, 0, 0, 0, 0, 3840, 2160, 60000, 1]);
+    put(
+        &mut updated,
+        304,
+        &[11, 11, 2, 1, 0, 1, 0, 0, 0, 0, 3840, 2160, 60000, 1],
+    );
     let msg2 = reply(req2.header.seq, 0, &updated);
     bridge.push_service_rx(&msg2).unwrap();
     assert!(!bridge.has_pending_display_query());

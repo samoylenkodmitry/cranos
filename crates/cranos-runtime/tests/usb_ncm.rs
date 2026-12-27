@@ -1,12 +1,9 @@
 use cranos_runtime::surface::Binding;
 use cranos_runtime::usb_ncm::{
-    decode_ntb16, encode_ntb16, parse_mac_utf16le, parse_ncm_config, NcmError, NtbParams,
-    UsbNetBridge, DEFAULT_NTB_SIZE, MAX_QUEUED_FRAMES, MAX_TX_QUEUED_FRAMES,
+    DEFAULT_NTB_SIZE, MAX_QUEUED_FRAMES, MAX_TX_QUEUED_FRAMES, NcmError, NtbParams, UsbNetBridge,
+    decode_ntb16, encode_ntb16, parse_mac_utf16le, parse_ncm_config,
 };
 
-/// Realistic composite USB 3.0 configuration descriptor modeled after Meta Quest 3 (`2833:5018`):
-/// CDC-NCM communication interface 0 + CDC Data interface 1 (alt 0 idle, alt 1 Bulk IN/OUT + SS
-/// companion burst descriptors) + trailing ADB vendor interface 2.
 fn quest3_ncm_plus_adb_config_descriptor() -> Vec<u8> {
     let mut cfg = Vec::new();
     // Configuration descriptor (9 bytes) — total length filled at end.
@@ -88,14 +85,22 @@ fn ntb16_round_trips_multi_frame_ipv6_with_alignment_divisor_and_short_packet_pa
     assert_eq!(params.negotiated_in_size(DEFAULT_NTB_SIZE), 16384);
 
     // Two synthetic IPv6 Ethernet frames (ethertype 0x86DD).
-    let mut f1 = vec![0x33, 0x33, 0x00, 0x00, 0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x86, 0xDD];
+    let mut f1 = vec![
+        0x33, 0x33, 0x00, 0x00, 0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x86, 0xDD,
+    ];
     f1.extend_from_slice(&[0x60; 80]);
-    let mut f2 = vec![0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x86, 0xDD];
+    let mut f2 = vec![
+        0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x86, 0xDD,
+    ];
     f2.extend_from_slice(&[0x5A; 1400]);
 
     let mut buf = vec![0u8; DEFAULT_NTB_SIZE];
     let n = encode_ntb16(&[&f1, &f2], 42, &params, 1024, &mut buf).expect("encode_ntb16");
-    assert_ne!(n % 1024, 0, "short-packet padding must avoid exact MPS multiple");
+    assert_ne!(
+        n % 1024,
+        0,
+        "short-packet padding must avoid exact MPS multiple"
+    );
 
     // Verify NDP alignment and payload divisor/remainder invariants directly on wire bytes.
     let ndp_idx = u16::from_le_bytes([buf[10], buf[11]]) as usize;
@@ -117,7 +122,10 @@ fn ntb16_decoder_rejects_malformed_cyclic_and_oob_inputs() {
 
     let mut bad_sig = [0u8; 32];
     bad_sig[0..4].copy_from_slice(b"XXXX");
-    assert_eq!(decode_ntb16(&bad_sig, |_| {}), Err(NcmError::BadNthSignature));
+    assert_eq!(
+        decode_ntb16(&bad_sig, |_| {}),
+        Err(NcmError::BadNthSignature)
+    );
 
     // Cyclic NDP chain pointing back to itself at offset 12.
     let mut cyclic = [0u8; 32];
@@ -128,7 +136,10 @@ fn ntb16_decoder_rejects_malformed_cyclic_and_oob_inputs() {
     cyclic[12..16].copy_from_slice(b"NCM0");
     cyclic[16..18].copy_from_slice(&16u16.to_le_bytes());
     cyclic[18..20].copy_from_slice(&12u16.to_le_bytes()); // self-loop!
-    assert_eq!(decode_ntb16(&cyclic, |_| {}), Err(NcmError::NdpChainTooDeep));
+    assert_eq!(
+        decode_ntb16(&cyclic, |_| {}),
+        Err(NcmError::NdpChainTooDeep)
+    );
 
     // Out-of-bounds datagram pointer.
     let mut oob = [0u8; 32];
@@ -140,17 +151,29 @@ fn ntb16_decoder_rejects_malformed_cyclic_and_oob_inputs() {
     oob[16..18].copy_from_slice(&16u16.to_le_bytes());
     oob[20..22].copy_from_slice(&28u16.to_le_bytes());
     oob[22..24].copy_from_slice(&64u16.to_le_bytes()); // past block_len=32
-    assert_eq!(decode_ntb16(&oob, |_| {}), Err(NcmError::DatagramOutOfBounds));
+    assert_eq!(
+        decode_ntb16(&oob, |_| {}),
+        Err(NcmError::DatagramOutOfBounds)
+    );
 }
 
 #[test]
 fn usb_net_bridge_enforces_single_vr_lease_and_clears_on_detach() {
     let mut bridge = UsbNetBridge::new();
-    let vr = Binding { instance: 1, surface: 1 };
-    let other = Binding { instance: 2, surface: 1 };
+    let vr = Binding {
+        instance: 1,
+        surface: 1,
+    };
+    let other = Binding {
+        instance: 2,
+        surface: 1,
+    };
 
     assert!(bridge.open_lease(vr));
-    assert!(!bridge.open_lease(other), "second guest must not steal USB net lease");
+    assert!(
+        !bridge.open_lease(other),
+        "second guest must not steal USB net lease"
+    );
     assert_eq!(bridge.guest_recv(other, &mut [0u8; 64]), None);
     assert_eq!(bridge.guest_send(other, &[0u8; 64]), None);
 
@@ -223,7 +246,11 @@ fn bridge_batches_multiple_frames_into_ntb16_within_budget() {
     decode_ntb16(&ntb[..n2], |f| decoded.push(f.to_vec())).expect("valid ntb2");
     assert_eq!(decoded, vec![f3]);
     assert!(!bridge.has_tx_pending());
-    assert!(bridge.encode_next_ntb16(3, &params, 512, &mut ntb).is_none());
+    assert!(
+        bridge
+            .encode_next_ntb16(3, &params, 512, &mut ntb)
+            .is_none()
+    );
 }
 
 #[test]

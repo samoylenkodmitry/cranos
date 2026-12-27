@@ -5,7 +5,6 @@ const TABLE: usize = BLOCKS * 4;
 const SECTOR: usize = 4096;
 const LONGEST: usize = CHUNK - CHUNK / 16;
 
-/// Memory of a program: text, empty pages and numbers without a pattern.
 fn memory(seed: u64, empty: usize, noise: usize) -> Vec<u8> {
     let mut state = seed | 1;
     let mut next = || {
@@ -44,7 +43,6 @@ fn pack(chunk: &[u8]) -> Option<Vec<u8>> {
     packer.finish()
 }
 
-/// Exact pre-optimization packed format oracle for bit-for-bit byte parity checks.
 fn pack_reference(chunk: &[u8]) -> Option<Vec<u8>> {
     let mut bytes = vec![0u8; TABLE];
     let mut next = 0usize;

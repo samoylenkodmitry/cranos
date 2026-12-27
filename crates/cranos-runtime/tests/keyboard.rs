@@ -1,4 +1,7 @@
-use cranos_runtime::keyboard::{CAPS_LOCK, Keyboard, Layout, MAX_LAYOUTS, Modifiers, Ps2Light, Repeat, Typed, ps2_usage, us_key, usb_lights};
+use cranos_runtime::keyboard::{
+    CAPS_LOCK, Keyboard, Layout, MAX_LAYOUTS, Modifiers, Ps2Light, Repeat, Typed, ps2_usage,
+    us_key, usb_lights,
+};
 
 const NONE: Modifiers = Modifiers(0);
 const CTRL: Modifiers = Modifiers(0x01);
@@ -13,16 +16,19 @@ fn keyboard(list: &str) -> Keyboard {
     keyboard
 }
 
-/// Key of the US character `c`.
 fn usage(c: char) -> u8 {
-    (0x04..=0x64).find(|&usage| Layout::us().key(usage, false, false) == Some(c)).expect("key")
+    (0x04..=0x64)
+        .find(|&usage| Layout::us().key(usage, false, false) == Some(c))
+        .expect("key")
 }
 
 fn only(key: char) -> Typed {
-    Typed { before: None, key: Some(key) }
+    Typed {
+        before: None,
+        key: Some(key),
+    }
 }
 
-/// Text from presses of US keys. A capital letter holds Shift.
 fn text(keyboard: &mut Keyboard, keys: &str) -> String {
     let mut out = String::new();
     for c in keys.chars() {
@@ -44,9 +50,17 @@ fn the_table_has_every_layout() {
         assert!(!layout.short().is_empty() && !layout.name().is_empty());
         assert_eq!(layout.is_latin(), !["ru", "ua"].contains(&layout.id()));
         // Every key has a character with and without Shift.
-        for usage in (0x04..=0x27).chain(0x2C..=0x31).chain(0x33..=0x38).chain([0x64]) {
+        for usage in (0x04..=0x27)
+            .chain(0x2C..=0x31)
+            .chain(0x33..=0x38)
+            .chain([0x64])
+        {
             for shift in [false, true] {
-                assert!(layout.key(usage, shift, false).is_some(), "{} {usage:02x} {shift}", layout.id());
+                assert!(
+                    layout.key(usage, shift, false).is_some(),
+                    "{} {usage:02x} {shift}",
+                    layout.id()
+                );
             }
         }
     }
@@ -69,7 +83,10 @@ fn each_layout_types_its_letters() {
 #[test]
 fn alt_gr_gives_the_third_character() {
     let mut polish = keyboard("pl");
-    let word: String = "aslxz".chars().filter_map(|c| polish.press(usage(c), RIGHT_ALT).key).collect();
+    let word: String = "aslxz"
+        .chars()
+        .filter_map(|c| polish.press(usage(c), RIGHT_ALT).key)
+        .collect();
     assert_eq!(word, "ąśłźż");
     assert_eq!(polish.press(usage('e'), Modifiers(0x42)), only('Ę'));
     assert_eq!(keyboard("de").press(usage('q'), RIGHT_ALT), only('@'));
@@ -84,13 +101,21 @@ fn a_dead_key_waits_for_the_next_letter() {
     let mut french = keyboard("fr");
     let circumflex = usage('[');
     assert_eq!(french.press(circumflex, NONE), Typed::default());
-    assert_eq!(french.press(circumflex, NONE), Typed::default(), "a repeat of the held key");
+    assert_eq!(
+        french.press(circumflex, NONE),
+        Typed::default(),
+        "a repeat of the held key"
+    );
     assert_eq!(french.release(circumflex), None);
     assert_eq!(french.press(usage('e'), NONE), only('ê'));
     assert_eq!(french.release(usage('e')), Some('ê'));
     assert_eq!(text(&mut french, "[["), "^");
     assert_eq!(text(&mut french, "[ "), "^");
-    assert_eq!(text(&mut french, "[r"), "^r", "no letter r with a circumflex");
+    assert_eq!(
+        text(&mut french, "[r"),
+        "^r",
+        "no letter r with a circumflex"
+    );
     // A shortcut and a change of the layout drop the dead key.
     french.press(circumflex, NONE);
     french.release(circumflex);
@@ -104,7 +129,10 @@ fn caps_lock_changes_letters_and_leaves_digits() {
     let mut german = keyboard("de,ru");
     german.press(CAPS_LOCK, NONE);
     german.press(CAPS_LOCK, NONE);
-    assert!(german.caps_lock(), "a repeat of the held key changes nothing");
+    assert!(
+        german.caps_lock(),
+        "a repeat of the held key changes nothing"
+    );
     german.release(CAPS_LOCK);
     assert_eq!(text(&mut german, "a1;A"), "A1Öa");
     german.next_layout();
@@ -131,7 +159,13 @@ fn a_shortcut_has_the_letter_of_a_latin_layout() {
     assert_eq!(keyboard("ru").shortcut(usage('y'), false), Some('y'));
     // A French keyboard has the digits behind Shift.
     let french = keyboard("fr");
-    assert_eq!([french.shortcut(usage('1'), false), french.shortcut(usage('m'), false)], [Some('1'), Some(',')]);
+    assert_eq!(
+        [
+            french.shortcut(usage('1'), false),
+            french.shortcut(usage('m'), false)
+        ],
+        [Some('1'), Some(',')]
+    );
 }
 
 #[test]
@@ -181,7 +215,9 @@ fn a_us_guest_gets_a_us_key_for_every_letter() {
 #[test]
 fn both_kinds_of_keyboard_have_the_same_keys() {
     let row = |codes: std::ops::RangeInclusive<u8>| -> String {
-        codes.filter_map(|code| Layout::us().key(ps2_usage(code, false)?, false, false)).collect()
+        codes
+            .filter_map(|code| Layout::us().key(ps2_usage(code, false)?, false, false))
+            .collect()
     };
     assert_eq!(row(0x02..=0x0D), "1234567890-=");
     assert_eq!(row(0x10..=0x1B), "qwertyuiop[]");
@@ -190,23 +226,48 @@ fn both_kinds_of_keyboard_have_the_same_keys() {
     assert_eq!(row(0x47..=0x53), "789-456+1230.");
     assert_eq!(ps2_usage(0x56, false), Some(0x64));
     assert_eq!(ps2_usage(0x3A, false), Some(CAPS_LOCK));
-    assert_eq!([ps2_usage(0x38, false), ps2_usage(0x38, true)], [Some(0xE2), Some(0xE6)]);
+    assert_eq!(
+        [ps2_usage(0x38, false), ps2_usage(0x38, true)],
+        [Some(0xE2), Some(0xE6)]
+    );
     // F1 to F12, then the keys with the prefix E0.
-    let keys: Vec<_> = (0x3B..=0x44).chain([0x57, 0x58]).map(|code| ps2_usage(code, false).unwrap()).collect();
+    let keys: Vec<_> = (0x3B..=0x44)
+        .chain([0x57, 0x58])
+        .map(|code| ps2_usage(code, false).unwrap())
+        .collect();
     assert_eq!(keys, (0x3A..=0x45).collect::<Vec<_>>());
     let arrows = [0x4D, 0x4B, 0x50, 0x48].map(|code| ps2_usage(code, true).unwrap());
     assert_eq!(arrows, [0x4F, 0x50, 0x51, 0x52]);
-    assert_eq!([ps2_usage(0x59, false), ps2_usage(0x2A, true), ps2_usage(0xFF, false)], [None; 3]);
+    assert_eq!(
+        [
+            ps2_usage(0x59, false),
+            ps2_usage(0x2A, true),
+            ps2_usage(0xFF, false)
+        ],
+        [None; 3]
+    );
 }
 
 #[test]
 fn the_first_guess_comes_from_a_linux_system() {
-    let ids = |files: &[&str]| Layout::guess(files).into_iter().map(Layout::id).collect::<Vec<_>>();
+    let ids = |files: &[&str]| {
+        Layout::guess(files)
+            .into_iter()
+            .map(Layout::id)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(ids(&["KEYMAP=de-latin1\nFONT=lat9w-16\n"]), ["de"]);
     assert_eq!(ids(&["# comment\nKEYMAP=\"ua-utf\"\n"]), ["us", "ua"]);
     assert_eq!(ids(&["KEYMAP=uk"]), ["gb"]);
     assert_eq!(ids(&["KEYMAP=pl2"]), ["pl"]);
-    for other in ["KEYMAP=de_CH-latin1", "KEYMAP=fr-bepo", "KEYMAP=espanol", "KEYMAP=", "", "XKBLAYOUT=jp"] {
+    for other in [
+        "KEYMAP=de_CH-latin1",
+        "KEYMAP=fr-bepo",
+        "KEYMAP=espanol",
+        "KEYMAP=",
+        "",
+        "XKBLAYOUT=jp",
+    ] {
         assert_eq!(ids(&[other]), [""; 0], "{other}");
     }
     let xorg = "Section \"InputClass\"\n    Option \"XkbLayout\" \"us,es\"\n    Option \"XkbModel\" \"pc105\"\nEndSection\n";
@@ -233,10 +294,17 @@ fn a_found_list_starts_with_latin_letters_and_a_chosen_one_with_its_first_layout
         ("XKBLAYOUT=ru,ua,fr", "fr,ru,ua", "fr"),
         ("KEYMAP=ru", "us,ru", "us"),
     ] {
-        assert_eq!(start(Layout::guess(&[file])), (list.into(), first), "{file}");
+        assert_eq!(
+            start(Layout::guess(&[file])),
+            (list.into(), first),
+            "{file}"
+        );
     }
     for (list, first) in [("ru,us", "ru"), ("de,us", "de"), ("us,ru", "us")] {
-        assert_eq!(start(Layout::parse_list(list).unwrap()), (list.into(), first));
+        assert_eq!(
+            start(Layout::parse_list(list).unwrap()),
+            (list.into(), first)
+        );
     }
 }
 
@@ -248,9 +316,11 @@ fn a_list_with_an_unknown_name_is_invalid() {
     assert_eq!(Layout::parse_list("fr, us").unwrap().len(), 2);
 }
 
-/// Number of repeats between two moments, for a reader that looks each 4 ms.
 fn repeats(repeat: &mut Repeat, from_ms: u64, to_ms: u64) -> usize {
-    (from_ms..to_ms).step_by(4).filter(|ms| repeat.due(ms * 1_000_000).is_some()).count()
+    (from_ms..to_ms)
+        .step_by(4)
+        .filter(|ms| repeat.due(ms * 1_000_000).is_some())
+        .count()
 }
 
 #[test]
@@ -293,7 +363,12 @@ fn the_last_key_repeats_alone() {
 #[test]
 fn modifiers_have_the_bits_of_a_usb_report() {
     let new = Modifiers::new;
-    let keys = [new(true, false, false, false), new(false, true, false, false), new(false, false, true, false), new(false, false, false, true)];
+    let keys = [
+        new(true, false, false, false),
+        new(false, true, false, false),
+        new(false, false, true, false),
+        new(false, false, false, true),
+    ];
     assert_eq!(keys, [SHIFT, CTRL, ALT, SUPER]);
 }
 

@@ -1,6 +1,6 @@
 use cranos_runtime::host_desktop::{
-    BridgeStatus, DisplayRectPx, HostDesktopPolicy, HostInputAction, WindowDescriptor,
-    WindowIdentity, BTN_LEFT, BTN_RIGHT, MOD_CTRL, MOD_SHIFT, copy_packed_rect,
+    BTN_LEFT, BTN_RIGHT, BridgeStatus, DisplayRectPx, HostDesktopPolicy, HostInputAction, MOD_CTRL,
+    MOD_SHIFT, WindowDescriptor, WindowIdentity, copy_packed_rect,
 };
 use cranos_runtime::surface::Binding;
 
@@ -24,8 +24,14 @@ fn grant_revocation_rejects_stale_grant_and_releases_held_buttons_and_modifiers(
         actions,
         vec![
             HostInputAction::MouseAbs { x: 16384, y: 8192 },
-            HostInputAction::MouseButton { button: 0, pressed: true },
-            HostInputAction::MouseButton { button: 1, pressed: true },
+            HostInputAction::MouseButton {
+                button: 0,
+                pressed: true
+            },
+            HostInputAction::MouseButton {
+                button: 1,
+                pressed: true
+            },
             HostInputAction::MouseWheel { delta: 3 },
         ]
     );
@@ -48,8 +54,14 @@ fn grant_revocation_rejects_stale_grant_and_releases_held_buttons_and_modifiers(
     assert_eq!(
         releases,
         vec![
-            HostInputAction::MouseButton { button: 0, pressed: false },
-            HostInputAction::MouseButton { button: 1, pressed: false },
+            HostInputAction::MouseButton {
+                button: 0,
+                pressed: false
+            },
+            HostInputAction::MouseButton {
+                button: 1,
+                pressed: false
+            },
             HostInputAction::Modifiers {
                 shift: false,
                 ctrl: false,
@@ -71,48 +83,85 @@ fn grant_revocation_rejects_stale_grant_and_releases_held_buttons_and_modifiers(
     assert!(policy.is_grant_valid(g2));
 
     // Ray exit (`hit = false`) releases held buttons without requiring full revoke.
-    let _ = policy.inject_mouse(g2, true, 0.2, 0.2, BTN_LEFT, 0.0).unwrap();
+    let _ = policy
+        .inject_mouse(g2, true, 0.2, 0.2, BTN_LEFT, 0.0)
+        .unwrap();
     let exit_actions = policy.inject_mouse(g2, false, 0.0, 0.0, 0, 0.0).unwrap();
     assert_eq!(
         exit_actions,
-        vec![HostInputAction::MouseButton { button: 0, pressed: false }]
+        vec![HostInputAction::MouseButton {
+            button: 0,
+            pressed: false
+        }]
     );
 }
 
 #[test]
 fn generation_checked_windows_separate_guest_bindings_detect_occlusion_and_retire_closed_ids() {
     let mut policy = HostDesktopPolicy::new();
-    let b_chrome = Binding { instance: 10, surface: 101 };
-    let b_steam = Binding { instance: 11, surface: 102 };
+    let b_chrome = Binding {
+        instance: 10,
+        surface: 101,
+    };
+    let b_steam = Binding {
+        instance: 11,
+        surface: 102,
+    };
 
     // Front-to-back order: Chat (top) overlaps Chrome and Files; Steam does not overlap.
     let descs = vec![
         WindowDescriptor {
-            identity: WindowIdentity::Native { app_index: 0, open_gen: 1 },
+            identity: WindowIdentity::Native {
+                app_index: 0,
+                open_gen: 1,
+            },
             title: "AI Chat".into(),
             owner: "CranOS".into(),
-            bounds: DisplayRectPx { x: 100, y: 100, width: 500, height: 400 },
+            bounds: DisplayRectPx {
+                x: 100,
+                y: 100,
+                width: 500,
+                height: 400,
+            },
             isolated_surface: false,
         },
         WindowDescriptor {
             identity: WindowIdentity::LiveSurface(b_chrome),
             title: "Chromium".into(),
             owner: "Linux".into(),
-            bounds: DisplayRectPx { x: 200, y: 200, width: 600, height: 400 },
+            bounds: DisplayRectPx {
+                x: 200,
+                y: 200,
+                width: 600,
+                height: 400,
+            },
             isolated_surface: true,
         },
         WindowDescriptor {
             identity: WindowIdentity::LiveSurface(b_steam),
             title: "Steam".into(),
             owner: "Linux".into(),
-            bounds: DisplayRectPx { x: 900, y: 100, width: 500, height: 400 },
+            bounds: DisplayRectPx {
+                x: 900,
+                y: 100,
+                width: 500,
+                height: 400,
+            },
             isolated_surface: true,
         },
         WindowDescriptor {
-            identity: WindowIdentity::Native { app_index: 2, open_gen: 1 },
+            identity: WindowIdentity::Native {
+                app_index: 2,
+                open_gen: 1,
+            },
             title: "Files".into(),
             owner: "CranOS".into(),
-            bounds: DisplayRectPx { x: 150, y: 150, width: 400, height: 300 },
+            bounds: DisplayRectPx {
+                x: 150,
+                y: 150,
+                width: 400,
+                height: 300,
+            },
             isolated_surface: false,
         },
     ];
@@ -132,17 +181,30 @@ fn generation_checked_windows_separate_guest_bindings_detect_occlusion_and_retir
     // Close Chrome and reopen Chat with a new open_gen -> old IDs are retired!
     let descs2 = vec![
         WindowDescriptor {
-            identity: WindowIdentity::Native { app_index: 0, open_gen: 2 },
+            identity: WindowIdentity::Native {
+                app_index: 0,
+                open_gen: 2,
+            },
             title: "AI Chat".into(),
             owner: "CranOS".into(),
-            bounds: DisplayRectPx { x: 100, y: 100, width: 500, height: 400 },
+            bounds: DisplayRectPx {
+                x: 100,
+                y: 100,
+                width: 500,
+                height: 400,
+            },
             isolated_surface: false,
         },
         WindowDescriptor {
             identity: WindowIdentity::LiveSurface(b_steam),
             title: "Steam".into(),
             owner: "Linux".into(),
-            bounds: DisplayRectPx { x: 900, y: 100, width: 500, height: 400 },
+            bounds: DisplayRectPx {
+                x: 900,
+                y: 100,
+                width: 500,
+                height: 400,
+            },
             isolated_surface: true,
         },
     ];
@@ -160,14 +222,19 @@ fn generation_checked_windows_separate_guest_bindings_detect_occlusion_and_retir
 #[test]
 fn packed_rect_crop_preserves_pixels_and_checks_bounds() {
     let mut src = vec![0u32; 8 * 4];
-    src[1 * 8 + 2] = 0x1122_3344;
+    src[8 + 2] = 0x1122_3344;
     src[2 * 8 + 5] = 0x5566_7788;
     let mut dst = vec![0u8; 4 * 2 * 4];
     let n = copy_packed_rect(
         &src,
         8,
         4,
-        DisplayRectPx { x: 2, y: 1, width: 4, height: 2 },
+        DisplayRectPx {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 2,
+        },
         &mut dst,
     )
     .expect("crop rect");
@@ -179,7 +246,12 @@ fn packed_rect_crop_preserves_pixels_and_checks_bounds() {
             &src,
             8,
             4,
-            DisplayRectPx { x: 6, y: 1, width: 4, height: 2 },
+            DisplayRectPx {
+                x: 6,
+                y: 1,
+                width: 4,
+                height: 2
+            },
             &mut dst,
         ),
         Err(BridgeStatus::Invalid)
@@ -190,7 +262,12 @@ fn packed_rect_crop_preserves_pixels_and_checks_bounds() {
             &src,
             8,
             4,
-            DisplayRectPx { x: 2, y: 1, width: 4, height: 2 },
+            DisplayRectPx {
+                x: 2,
+                y: 1,
+                width: 4,
+                height: 2
+            },
             &mut tiny,
         ),
         Err(BridgeStatus::BufferTooSmall)
@@ -203,9 +280,18 @@ fn vr_lobby_enforces_saved_busy_stale_focus_and_verified_vr_owner_stop() {
         CatalogItem, CatalogKind, ContainerCommand, ContainerPersistence, RunningContainer,
     };
 
-    let b_chrome = Binding { instance: 1, surface: 10 };
-    let b_vr_old = Binding { instance: 2, surface: 20 };
-    let b_vr_restarted = Binding { instance: 3, surface: 21 };
+    let b_chrome = Binding {
+        instance: 1,
+        surface: 10,
+    };
+    let b_vr_old = Binding {
+        instance: 2,
+        surface: 20,
+    };
+    let b_vr_restarted = Binding {
+        instance: 3,
+        surface: 21,
+    };
 
     // 1) Busy saved group: entry 0 (Steam VR) holds the saved home, sibling entry 1 shares it.
     let busy_catalog = vec![
@@ -214,12 +300,18 @@ fn vr_lobby_enforces_saved_busy_stale_focus_and_verified_vr_owner_stop() {
             title: "Steam VR (Venus)".into(),
             detail: CatalogItem::container_detail(
                 ContainerPersistence::SavedInUse,
-                Some(RunningContainer { binding: b_vr_old, saved: true }),
+                Some(RunningContainer {
+                    binding: b_vr_old,
+                    saved: true,
+                }),
             )
             .into(),
             kind: CatalogKind::Container {
                 persistence: ContainerPersistence::SavedInUse,
-                running: Some(RunningContainer { binding: b_vr_old, saved: true }),
+                running: Some(RunningContainer {
+                    binding: b_vr_old,
+                    saved: true,
+                }),
             },
         },
         CatalogItem {
@@ -245,12 +337,18 @@ fn vr_lobby_enforces_saved_busy_stale_focus_and_verified_vr_owner_stop() {
             title: "Google Chrome".into(),
             detail: CatalogItem::container_detail(
                 ContainerPersistence::SavedAvailable,
-                Some(RunningContainer { binding: b_chrome, saved: false }),
+                Some(RunningContainer {
+                    binding: b_chrome,
+                    saved: false,
+                }),
             )
             .into(),
             kind: CatalogKind::Container {
                 persistence: ContainerPersistence::SavedAvailable,
-                running: Some(RunningContainer { binding: b_chrome, saved: false }),
+                running: Some(RunningContainer {
+                    binding: b_chrome,
+                    saved: false,
+                }),
             },
         },
     ];
@@ -309,12 +407,18 @@ fn vr_lobby_enforces_saved_busy_stale_focus_and_verified_vr_owner_stop() {
             title: "Steam VR (Venus)".into(),
             detail: CatalogItem::container_detail(
                 ContainerPersistence::SavedInUse,
-                Some(RunningContainer { binding: b_vr_restarted, saved: true }),
+                Some(RunningContainer {
+                    binding: b_vr_restarted,
+                    saved: true,
+                }),
             )
             .into(),
             kind: CatalogKind::Container {
                 persistence: ContainerPersistence::SavedInUse,
-                running: Some(RunningContainer { binding: b_vr_restarted, saved: true }),
+                running: Some(RunningContainer {
+                    binding: b_vr_restarted,
+                    saved: true,
+                }),
             },
         },
         busy_catalog[3].clone(),
@@ -350,7 +454,10 @@ fn vr_pointer_click_stabilizes_trigger_recoil_without_blocking_drags() {
         down,
         vec![
             HostInputAction::MouseAbs { x: 16384, y: 16384 },
-            HostInputAction::MouseButton { button: 0, pressed: true },
+            HostInputAction::MouseButton {
+                button: 0,
+                pressed: true
+            },
         ]
     );
 
@@ -358,7 +465,10 @@ fn vr_pointer_click_stabilizes_trigger_recoil_without_blocking_drags() {
     let jitter = policy
         .inject_mouse(grant, true, 0.51, 0.52, BTN_LEFT, 0.0)
         .expect("jitter");
-    assert!(jitter.is_empty(), "expected trigger recoil to stay pinned: {jitter:?}");
+    assert!(
+        jitter.is_empty(),
+        "expected trigger recoil to stay pinned: {jitter:?}"
+    );
 
     // 3. Release within stabilization emits MouseButton(up) BEFORE moving cursor to final point.
     let up = policy
@@ -367,20 +477,22 @@ fn vr_pointer_click_stabilizes_trigger_recoil_without_blocking_drags() {
     assert_eq!(
         up,
         vec![
-            HostInputAction::MouseButton { button: 0, pressed: false },
+            HostInputAction::MouseButton {
+                button: 0,
+                pressed: false
+            },
             HostInputAction::MouseAbs { x: 16711, y: 17039 },
         ]
     );
 
     // 4. Intentional drag past stabilization radius unlocks 1:1 tracking and drops at drag end.
-    let _ = policy.inject_mouse(grant, true, 0.40, 0.40, BTN_LEFT, 0.0).unwrap();
+    let _ = policy
+        .inject_mouse(grant, true, 0.40, 0.40, BTN_LEFT, 0.0)
+        .unwrap();
     let drag = policy
         .inject_mouse(grant, true, 0.45, 0.40, BTN_LEFT, 0.0)
         .expect("drag");
-    assert_eq!(
-        drag,
-        vec![HostInputAction::MouseAbs { x: 14745, y: 13107 }]
-    );
+    assert_eq!(drag, vec![HostInputAction::MouseAbs { x: 14745, y: 13107 }]);
     let drop = policy
         .inject_mouse(grant, true, 0.46, 0.41, 0, 0.0)
         .expect("drop");
@@ -388,11 +500,13 @@ fn vr_pointer_click_stabilizes_trigger_recoil_without_blocking_drags() {
         drop,
         vec![
             HostInputAction::MouseAbs { x: 15073, y: 13434 },
-            HostInputAction::MouseButton { button: 0, pressed: false },
+            HostInputAction::MouseButton {
+                button: 0,
+                pressed: false
+            },
         ]
     );
 }
-
 
 #[test]
 fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap() {
@@ -410,14 +524,24 @@ fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap()
             identity: WindowIdentity::HostWindow(h_chrome),
             title: "Google Chrome".into(),
             owner: "Linux".into(),
-            bounds: DisplayRectPx { x: 100, y: 80, width: 800, height: 600 },
+            bounds: DisplayRectPx {
+                x: 100,
+                y: 80,
+                width: 800,
+                height: 600,
+            },
             isolated_surface: true,
         },
         WindowDescriptor {
             identity: WindowIdentity::HostWindow(h_keepass),
             title: "KeePassXC".into(),
             owner: "Linux".into(),
-            bounds: DisplayRectPx { x: 300, y: 200, width: 640, height: 480 },
+            bounds: DisplayRectPx {
+                x: 300,
+                y: 200,
+                width: 640,
+                height: 480,
+            },
             isolated_surface: true,
         },
     ];
@@ -506,9 +630,11 @@ fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap()
         policy.inject_window_pointer(grant, id_kp, gen1, 0.5, 0.5, BTN_LEFT, 0.0),
         Err(BridgeStatus::StaleWindow)
     );
-    assert!(policy
-        .inject_window_pointer(grant, id_kp, gen2, 0.5, 0.5, BTN_LEFT, 0.0)
-        .is_ok());
+    assert!(
+        policy
+            .inject_window_pointer(grant, id_kp, gen2, 0.5, 0.5, BTN_LEFT, 0.0)
+            .is_ok()
+    );
 
     // Close and remap Chrome with a new HostWindowId -> old id_chrome is permanently retired!
     let h_chrome_remapped = HostWindowId(1003);
@@ -517,7 +643,12 @@ fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap()
             identity: WindowIdentity::HostWindow(h_chrome_remapped),
             title: "Google Chrome".into(),
             owner: "Linux".into(),
-            bounds: DisplayRectPx { x: 100, y: 80, width: 800, height: 600 },
+            bounds: DisplayRectPx {
+                x: 100,
+                y: 80,
+                width: 800,
+                height: 600,
+            },
             isolated_surface: true,
         },
         sync_moved[1].clone(),
@@ -704,29 +835,74 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
     let mut modal_gate = GrabDismissGate::new();
     let h_modal = HostWindowId(2002);
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, false, Some(h_modal)),
+        decide_targeted_window_button(
+            &mut modal_gate,
+            h_parent,
+            0,
+            true,
+            false,
+            false,
+            false,
+            Some(h_modal)
+        ),
         TargetedButtonAction::FocusModal(h_modal)
     );
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, false, Some(h_modal)),
+        decide_targeted_window_button(
+            &mut modal_gate,
+            h_parent,
+            0,
+            false,
+            false,
+            false,
+            false,
+            Some(h_modal)
+        ),
         TargetedButtonAction::ConsumeRelease
     );
     assert!(!modal_gate.has_suppressed_buttons());
 
     // Modal closes before release -> matching release is STILL consumed.
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, false, Some(h_modal)),
+        decide_targeted_window_button(
+            &mut modal_gate,
+            h_parent,
+            0,
+            true,
+            false,
+            false,
+            false,
+            Some(h_modal)
+        ),
         TargetedButtonAction::FocusModal(h_modal)
     );
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, false, None),
+        decide_targeted_window_button(
+            &mut modal_gate,
+            h_parent,
+            0,
+            false,
+            false,
+            false,
+            false,
+            None
+        ),
         TargetedButtonAction::ConsumeRelease
     );
     assert!(!modal_gate.has_suppressed_buttons());
 
     // Press delivered BEFORE modal appears -> matching release STILL delivers cleanly!
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, false, None),
+        decide_targeted_window_button(
+            &mut modal_gate,
+            h_parent,
+            0,
+            true,
+            false,
+            false,
+            false,
+            None
+        ),
         TargetedButtonAction::DeliverButton {
             host_id: h_parent,
             linux_code: 272,
@@ -735,7 +911,16 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
         }
     );
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, false, Some(h_modal)),
+        decide_targeted_window_button(
+            &mut modal_gate,
+            h_parent,
+            0,
+            false,
+            false,
+            false,
+            false,
+            Some(h_modal)
+        ),
         TargetedButtonAction::DeliverButton {
             host_id: h_parent,
             linux_code: 272,
@@ -754,7 +939,9 @@ fn a_late_press_of_a_headset_leaves_a_window_in_the_dock_alone() {
     let window = HostWindowId(2001);
     let mut gate = GrabDismissGate::new();
     let mut button = |pressed, menu_open, hidden| {
-        decide_targeted_window_button(&mut gate, window, 0, pressed, menu_open, false, hidden, None)
+        decide_targeted_window_button(
+            &mut gate, window, 0, pressed, menu_open, false, hidden, None,
+        )
     };
     let delivered = |pressed| TargetedButtonAction::DeliverButton {
         host_id: window,
@@ -765,7 +952,10 @@ fn a_late_press_of_a_headset_leaves_a_window_in_the_dock_alone() {
     // The press also leaves an open menu of another window alone. Its release goes nowhere, also
     // when the window is back by then.
     assert_eq!(button(true, true, true), TargetedButtonAction::Ignore);
-    assert_eq!(button(false, true, false), TargetedButtonAction::ConsumeRelease);
+    assert_eq!(
+        button(false, true, false),
+        TargetedButtonAction::ConsumeRelease
+    );
     // The guest gets the release of a press that came before the window went to the dock.
     assert_eq!(button(true, false, false), delivered(true));
     assert_eq!(button(false, false, true), delivered(false));

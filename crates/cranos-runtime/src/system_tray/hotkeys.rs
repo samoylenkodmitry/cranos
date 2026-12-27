@@ -677,10 +677,20 @@ enum WinnerRef {
     App(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DispatchSlot {
+    mods_bits: u8,
+    priority: u8,
+    order: u32,
+    key_hash: u64,
+    target: WinnerRef,
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecomputeScratch {
     has_override: Vec<bool>,
     winners: Vec<WinnerRef>,
+    winner_table: Vec<u32>,
     sys_winner: Vec<usize>,
     app_winner: Vec<usize>,
     winner_sources: Vec<Option<HotkeyConflictSource>>,
@@ -696,6 +706,8 @@ pub struct GlobalHotkeyBroker {
     user_overrides: Vec<UserHotkeyOverride>,
     system_shadowed_by: Vec<Option<HotkeyConflictSource>>,
     system_security_reserved: Vec<bool>,
+    active_mods_mask: u16,
+    dispatch_index: Vec<DispatchSlot>,
     scratch: RecomputeScratch,
 }
 
@@ -715,6 +727,8 @@ impl GlobalHotkeyBroker {
             user_overrides: Vec::new(),
             system_shadowed_by: Vec::new(),
             system_security_reserved: Vec::new(),
+            active_mods_mask: 0,
+            dispatch_index: Vec::new(),
             scratch: RecomputeScratch::default(),
         };
         broker.recompute();
@@ -983,6 +997,11 @@ impl GlobalHotkeyBroker {
         // 3) Ordinary non-security OS system bindings (earliest wins)
         // 4) Ordinary app registrations (earliest wins)
         scratch.winners.clear();
+        let table_cap = ((sys_len + app_count).saturating_mul(2))
+            .max(16)
+            .next_power_of_two();
+        scratch.winner_table.clear();
+        scratch.winner_table.resize(table_cap, u32::MAX);
         scratch.sys_winner.clear();
         scratch.sys_winner.resize(sys_len, usize::MAX);
         scratch.app_winner.clear();
@@ -990,16 +1009,15 @@ impl GlobalHotkeyBroker {
 
         // Pass 1: Security-reserved OS system bindings.
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            if self.system_security_reserved[i]
-                && find_winner_slot(
-                    &scratch.winners,
+            if self.system_security_reserved[i] {
+                let _ = intern_winner_slot(
+                    &mut scratch.winners,
+                    &mut scratch.winner_table,
                     &self.system_hotkeys,
                     &self.app_hotkeys,
                     &sys.chord,
-                )
-                .is_none()
-            {
-                scratch.winners.push(WinnerRef::System(i));
+                    WinnerRef::System(i),
+                );
             }
         }
 
@@ -1008,38 +1026,26 @@ impl GlobalHotkeyBroker {
             if !scratch.has_override[idx] {
                 continue;
             }
-            let slot = match find_winner_slot(
-                &scratch.winners,
+            scratch.app_winner[idx] = intern_winner_slot(
+                &mut scratch.winners,
+                &mut scratch.winner_table,
                 &self.system_hotkeys,
                 &self.app_hotkeys,
                 &entry.effective_chord,
-            ) {
-                Some(s) => s,
-                None => {
-                    let s = scratch.winners.len();
-                    scratch.winners.push(WinnerRef::App(idx));
-                    s
-                }
-            };
-            scratch.app_winner[idx] = slot;
+                WinnerRef::App(idx),
+            );
         }
 
         // Pass 3: Remaining non-security OS system bindings.
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            let slot = match find_winner_slot(
-                &scratch.winners,
+            scratch.sys_winner[i] = intern_winner_slot(
+                &mut scratch.winners,
+                &mut scratch.winner_table,
                 &self.system_hotkeys,
                 &self.app_hotkeys,
                 &sys.chord,
-            ) {
-                Some(s) => s,
-                None => {
-                    let s = scratch.winners.len();
-                    scratch.winners.push(WinnerRef::System(i));
-                    s
-                }
-            };
-            scratch.sys_winner[i] = slot;
+                WinnerRef::System(i),
+            );
         }
 
         // Pass 4: Remaining ordinary app registrations.
@@ -1047,20 +1053,14 @@ impl GlobalHotkeyBroker {
             if scratch.has_override[idx] {
                 continue;
             }
-            let slot = match find_winner_slot(
-                &scratch.winners,
+            scratch.app_winner[idx] = intern_winner_slot(
+                &mut scratch.winners,
+                &mut scratch.winner_table,
                 &self.system_hotkeys,
                 &self.app_hotkeys,
                 &entry.effective_chord,
-            ) {
-                Some(s) => s,
-                None => {
-                    let s = scratch.winners.len();
-                    scratch.winners.push(WinnerRef::App(idx));
-                    s
-                }
-            };
-            scratch.app_winner[idx] = slot;
+                WinnerRef::App(idx),
+            );
         }
 
         scratch.winner_sources.clear();
@@ -1132,6 +1132,35 @@ impl GlobalHotkeyBroker {
                 }
             }
         }
+
+        // Build O(1) modifier bitmask + sorted hash dispatch index from active winning entries.
+        self.active_mods_mask = 0;
+        self.dispatch_index.clear();
+        for &winner in &scratch.winners {
+            let (chord, priority, order) = match winner {
+                WinnerRef::System(i) => (
+                    &self.system_hotkeys[i].chord,
+                    if self.system_security_reserved[i] {
+                        0u8
+                    } else {
+                        2u8
+                    },
+                    i as u32,
+                ),
+                WinnerRef::App(i) => (&self.app_hotkeys[i].effective_chord, 1u8, i as u32),
+            };
+            let bits = mods_to_bits(chord.mods);
+            self.active_mods_mask |= 1u16 << bits;
+            self.dispatch_index.push(DispatchSlot {
+                mods_bits: bits,
+                priority,
+                order,
+                key_hash: fnv1a_ascii_lower(&chord.key),
+                target: winner,
+            });
+        }
+        self.dispatch_index
+            .sort_unstable_by_key(|s| (s.mods_bits, s.key_hash, s.priority, s.order));
     }
 
     /// Evaluates `(mods, key)` against effective system + app hotkeys and [`FocusSnapshot`] with
@@ -1144,37 +1173,34 @@ impl GlobalHotkeyBroker {
         on_system: impl FnOnce(&HotkeyBinding) -> R,
         on_app: impl FnOnce(&AppHotkeyBinding) -> R,
     ) -> Option<R> {
+        let bits = mods_to_bits(mods);
+        if (self.active_mods_mask & (1u16 << bits)) == 0 {
+            return None;
+        }
+        let key_hash = fnv1a_ascii_lower(key);
+        let start = self
+            .dispatch_index
+            .partition_point(|s| (s.mods_bits, s.key_hash) < (bits, key_hash));
         let guest_active = snap.is_guest && !snap.has_host_popover;
-
-        // Reserved OS security bindings always trigger first regardless of focus.
-        for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            if self.system_shadowed_by[i].is_none()
-                && self.system_security_reserved[i]
-                && sys.chord.matches(mods, key)
-            {
-                return (!guest_active || sys.intercept_in_guest).then(|| on_system(sys));
+        for slot in &self.dispatch_index[start..] {
+            if slot.mods_bits != bits || slot.key_hash != key_hash {
+                break;
             }
-        }
-
-        // Effective winning app bindings.
-        for entry in &self.app_hotkeys {
-            if !matches!(entry.status, HotkeyBindStatus::Conflicted { .. })
-                && entry.effective_chord.matches(mods, key)
-            {
-                if guest_active && !entry.intercept_in_guest {
-                    return None;
+            match slot.target {
+                WinnerRef::System(i) => {
+                    let sys = &self.system_hotkeys[i];
+                    if sys.chord.matches(mods, key) {
+                        return (!guest_active || sys.intercept_in_guest).then(|| on_system(sys));
+                    }
                 }
-                return Some(on_app(entry));
+                WinnerRef::App(i) => {
+                    let entry = &self.app_hotkeys[i];
+                    if entry.effective_chord.matches(mods, key) {
+                        return (!guest_active || entry.intercept_in_guest).then(|| on_app(entry));
+                    }
+                }
             }
         }
-
-        // Active non-shadowed system bindings.
-        for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            if self.system_shadowed_by[i].is_none() && sys.chord.matches(mods, key) {
-                return (!guest_active || sys.intercept_in_guest).then(|| on_system(sys));
-            }
-        }
-
         None
     }
 
@@ -1225,32 +1251,58 @@ impl GlobalHotkeyBroker {
         }
     }
 
-    /// Populates `out` with all active conflict diagnostics, reusing existing `out` vector
-    /// capacity across calls.
+    /// Populates `out` with all active conflict diagnostics, reusing existing `out` vector and
+    /// nested string capacities for zero steady-state heap allocations.
     pub fn conflicts_into(&self, out: &mut Vec<HotkeyConflictDiagnostic>) {
-        out.clear();
+        let mut pos = 0usize;
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
             if let Some(winner) = &self.system_shadowed_by[i] {
-                out.push(HotkeyConflictDiagnostic {
-                    shadowed_kind: "system",
-                    shadowed_id: sys.id.clone(),
-                    shadowed_owner_key: None,
-                    chord: sys.chord.clone(),
-                    winner: winner.clone(),
-                });
+                if let Some(dst) = out.get_mut(pos) {
+                    dst.shadowed_kind = "system";
+                    dst.shadowed_id.clear();
+                    dst.shadowed_id.push_str(&sys.id);
+                    dst.shadowed_owner_key = None;
+                    assign_chord_in_place(&mut dst.chord, &sys.chord);
+                    assign_conflict_source_in_place(&mut dst.winner, winner);
+                } else {
+                    out.push(HotkeyConflictDiagnostic {
+                        shadowed_kind: "system",
+                        shadowed_id: sys.id.clone(),
+                        shadowed_owner_key: None,
+                        chord: sys.chord.clone(),
+                        winner: winner.clone(),
+                    });
+                }
+                pos += 1;
             }
         }
         for entry in &self.app_hotkeys {
             if let HotkeyBindStatus::Conflicted { blocked_by } = &entry.status {
-                out.push(HotkeyConflictDiagnostic {
-                    shadowed_kind: "app",
-                    shadowed_id: entry.binding_id.clone(),
-                    shadowed_owner_key: Some(entry.owner.owner_key()),
-                    chord: entry.effective_chord.clone(),
-                    winner: blocked_by.clone(),
-                });
+                if let Some(dst) = out.get_mut(pos) {
+                    dst.shadowed_kind = "app";
+                    dst.shadowed_id.clear();
+                    dst.shadowed_id.push_str(&entry.binding_id);
+                    if let Some(ref mut ok) = dst.shadowed_owner_key {
+                        ok.clear();
+                        entry.owner.write_owner_key(ok);
+                    } else {
+                        dst.shadowed_owner_key = Some(entry.owner.owner_key());
+                    }
+                    assign_chord_in_place(&mut dst.chord, &entry.effective_chord);
+                    assign_conflict_source_in_place(&mut dst.winner, blocked_by);
+                } else {
+                    out.push(HotkeyConflictDiagnostic {
+                        shadowed_kind: "app",
+                        shadowed_id: entry.binding_id.clone(),
+                        shadowed_owner_key: Some(entry.owner.owner_key()),
+                        chord: entry.effective_chord.clone(),
+                        winner: blocked_by.clone(),
+                    });
+                }
+                pos += 1;
             }
         }
+        out.truncate(pos);
     }
 
     /// Returns all active conflict diagnostics across system and app runtime bindings.
@@ -1337,41 +1389,77 @@ impl GlobalHotkeyBroker {
     }
 
     /// Populates `out` with the combined effective system + app hotkey table, reusing existing
-    /// vector capacity.
+    /// vector and per-entry string capacities for zero steady-state heap allocations.
     pub fn snapshot_into(&self, out: &mut Vec<HotkeySnapshotEntry>) {
-        out.clear();
-        out.reserve(self.system_hotkeys.len() + self.app_hotkeys.len());
+        let total = self.system_hotkeys.len() + self.app_hotkeys.len();
+        if out.capacity() < total {
+            out.reserve(total - out.len());
+        }
+        let mut pos = 0usize;
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            let blocked_by = self.system_shadowed_by[i].clone();
-            out.push(HotkeySnapshotEntry {
-                kind: "system",
-                binding_id: sys.id.clone(),
-                owner_key: String::from("system"),
-                chord: sys.chord.clone(),
-                action: sys.action.label(),
-                intercept_in_guest: sys.intercept_in_guest,
-                active: blocked_by.is_none(),
-                security_reserved: self.system_security_reserved[i],
-                blocked_by,
-            });
+            let blocked = self.system_shadowed_by[i].as_ref();
+            if let Some(dst) = out.get_mut(pos) {
+                dst.kind = "system";
+                dst.binding_id.clear();
+                dst.binding_id.push_str(&sys.id);
+                dst.owner_key.clear();
+                dst.owner_key.push_str("system");
+                assign_chord_in_place(&mut dst.chord, &sys.chord);
+                dst.action.clear();
+                sys.action.write_label_into(&mut dst.action);
+                dst.intercept_in_guest = sys.intercept_in_guest;
+                dst.active = blocked.is_none();
+                dst.security_reserved = self.system_security_reserved[i];
+                assign_opt_conflict_source_in_place(&mut dst.blocked_by, blocked);
+            } else {
+                out.push(HotkeySnapshotEntry {
+                    kind: "system",
+                    binding_id: sys.id.clone(),
+                    owner_key: String::from("system"),
+                    chord: sys.chord.clone(),
+                    action: sys.action.label(),
+                    intercept_in_guest: sys.intercept_in_guest,
+                    active: blocked.is_none(),
+                    security_reserved: self.system_security_reserved[i],
+                    blocked_by: blocked.cloned(),
+                });
+            }
+            pos += 1;
         }
         for entry in &self.app_hotkeys {
-            let blocked_by = match &entry.status {
-                HotkeyBindStatus::Conflicted { blocked_by } => Some(blocked_by.clone()),
+            let blocked = match &entry.status {
+                HotkeyBindStatus::Conflicted { blocked_by } => Some(blocked_by),
                 HotkeyBindStatus::Active | HotkeyBindStatus::ActiveOverridden { .. } => None,
             };
-            out.push(HotkeySnapshotEntry {
-                kind: "app",
-                binding_id: entry.binding_id.clone(),
-                owner_key: entry.owner.owner_key(),
-                chord: entry.effective_chord.clone(),
-                action: entry.action_id.clone(),
-                intercept_in_guest: entry.intercept_in_guest,
-                active: blocked_by.is_none(),
-                security_reserved: false,
-                blocked_by,
-            });
+            if let Some(dst) = out.get_mut(pos) {
+                dst.kind = "app";
+                dst.binding_id.clear();
+                dst.binding_id.push_str(&entry.binding_id);
+                dst.owner_key.clear();
+                entry.owner.write_owner_key(&mut dst.owner_key);
+                assign_chord_in_place(&mut dst.chord, &entry.effective_chord);
+                dst.action.clear();
+                dst.action.push_str(&entry.action_id);
+                dst.intercept_in_guest = entry.intercept_in_guest;
+                dst.active = blocked.is_none();
+                dst.security_reserved = false;
+                assign_opt_conflict_source_in_place(&mut dst.blocked_by, blocked);
+            } else {
+                out.push(HotkeySnapshotEntry {
+                    kind: "app",
+                    binding_id: entry.binding_id.clone(),
+                    owner_key: entry.owner.owner_key(),
+                    chord: entry.effective_chord.clone(),
+                    action: entry.action_id.clone(),
+                    intercept_in_guest: entry.intercept_in_guest,
+                    active: blocked.is_none(),
+                    security_reserved: false,
+                    blocked_by: blocked.cloned(),
+                });
+            }
+            pos += 1;
         }
+        out.truncate(pos);
     }
 
     /// Returns the combined effective system + app hotkey table for inspection and HTTP status.
@@ -1383,11 +1471,91 @@ impl GlobalHotkeyBroker {
 }
 
 #[inline]
+const fn mods_to_bits(mods: HotkeyModifiers) -> u8 {
+    (mods.ctrl as u8)
+        | ((mods.alt as u8) << 1)
+        | ((mods.shift as u8) << 2)
+        | ((mods.meta as u8) << 3)
+}
+
+#[inline]
+fn fnv1a_exact(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_ascii_lower(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
 fn assign_chord_in_place(dst: &mut HotkeyChord, src: &HotkeyChord) {
     dst.mods = src.mods;
     if dst.key != src.key {
         dst.key.clear();
         dst.key.push_str(&src.key);
+    }
+}
+
+#[inline]
+fn assign_conflict_source_in_place(dst: &mut HotkeyConflictSource, src: &HotkeyConflictSource) {
+    match (dst, src) {
+        (
+            HotkeyConflictSource::SystemBinding {
+                binding_id: d_id,
+                action_label: d_lbl,
+            },
+            HotkeyConflictSource::SystemBinding {
+                binding_id: s_id,
+                action_label: s_lbl,
+            },
+        ) => {
+            d_id.clear();
+            d_id.push_str(s_id);
+            d_lbl.clear();
+            d_lbl.push_str(s_lbl);
+        }
+        (
+            HotkeyConflictSource::AppBinding {
+                runtime_id: d_rt,
+                owner_key: d_own,
+                binding_id: d_id,
+            },
+            HotkeyConflictSource::AppBinding {
+                runtime_id: s_rt,
+                owner_key: s_own,
+                binding_id: s_id,
+            },
+        ) => {
+            *d_rt = *s_rt;
+            d_own.clear();
+            d_own.push_str(s_own);
+            d_id.clear();
+            d_id.push_str(s_id);
+        }
+        (dst_slot, src_val) => *dst_slot = src_val.clone(),
+    }
+}
+
+#[inline]
+fn assign_opt_conflict_source_in_place(
+    dst: &mut Option<HotkeyConflictSource>,
+    src: Option<&HotkeyConflictSource>,
+) {
+    match (dst, src) {
+        (Some(d), Some(s)) => assign_conflict_source_in_place(d, s),
+        (slot, Some(s)) => *slot = Some(s.clone()),
+        (slot, None) => *slot = None,
     }
 }
 
@@ -1404,16 +1572,33 @@ fn winner_chord<'a>(
 }
 
 #[inline]
-fn find_winner_slot(
-    winners: &[WinnerRef],
+fn intern_winner_slot(
+    winners: &mut Vec<WinnerRef>,
+    table: &mut [u32],
     sys: &[HotkeyBinding],
     apps: &[AppHotkeyBinding],
     chord: &HotkeyChord,
-) -> Option<usize> {
-    winners.iter().position(|&w| {
-        let wc = winner_chord(w, sys, apps);
-        wc.mods == chord.mods && wc.key == chord.key
-    })
+    candidate: WinnerRef,
+) -> usize {
+    let mask = table.len() - 1;
+    let hash = fnv1a_exact(&chord.key)
+        ^ (u64::from(mods_to_bits(chord.mods)).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut bucket = (hash as usize) & mask;
+    loop {
+        let entry = table[bucket];
+        if entry == u32::MAX {
+            let slot = winners.len();
+            winners.push(candidate);
+            table[bucket] = slot as u32;
+            return slot;
+        }
+        let slot = entry as usize;
+        let wc = winner_chord(winners[slot], sys, apps);
+        if wc.mods == chord.mods && wc.key == chord.key {
+            return slot;
+        }
+        bucket = (bucket + 1) & mask;
+    }
 }
 
 fn push_json_escaped(out: &mut String, input: &str) {

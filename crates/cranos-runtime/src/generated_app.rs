@@ -1867,32 +1867,35 @@ impl AppRegistry {
         })
     }
 
-    /// Restore both the previous code revision and its previous state snapshot atomically.
-    pub fn undo(
+    /// Restore both the previous code revision and its previous state snapshot atomically into
+    /// caller-owned `receipt_out`, reusing its string and snapshot buffers for zero steady-state
+    /// heap allocations across repeated commit/undo cycles.
+    pub fn undo_into(
         &mut self,
         name: &str,
         persist: impl FnOnce(&str, &str, &AppStateSnapshot) -> Result<(), String>,
-    ) -> Result<UndoReceipt, PreviewDiagnostic> {
-        let app = self
+        receipt_out: &mut UndoReceipt,
+    ) -> Result<(), PreviewDiagnostic> {
+        let app_idx = self
             .apps
-            .iter_mut()
-            .find(|a| a.name == name)
+            .iter()
+            .position(|a| a.name == name)
             .ok_or_else(|| compose_app_not_found_err(name))?;
-        let (prev_rev, prev_state) = match (app.previous.as_ref(), app.previous_state.as_ref()) {
-            (Some(rev), Some(state)) => (rev, state),
-            _ => {
-                return Err(no_previous_revision_err(name));
-            }
-        };
+        {
+            let app = &self.apps[app_idx];
+            let (prev_rev, prev_state) = match (app.previous.as_ref(), app.previous_state.as_ref())
+            {
+                (Some(rev), Some(state)) => (rev, state),
+                _ => return Err(no_previous_revision_err(name)),
+            };
+            persist(&app.name, &prev_rev.code, prev_state).map_err(PreviewDiagnostic::commit)?;
+        }
 
-        persist(&app.name, &prev_rev.code, prev_state).map_err(PreviewDiagnostic::commit)?;
-
+        let app = &mut self.apps[app_idx];
         core::mem::swap(&mut app.current, app.previous.as_mut().unwrap());
         core::mem::swap(&mut app.live_state, app.previous_state.as_mut().unwrap());
 
         let app_id = app.id;
-        let restored_rev = app.current.clone();
-        let restored_state = app.live_state.clone();
         for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
             if let (Some(inst_prev_rev), Some(inst_prev_state)) = (
                 inst.previous_revision.as_mut(),
@@ -1901,17 +1904,35 @@ impl AppRegistry {
                 core::mem::swap(&mut inst.current_revision, inst_prev_rev);
                 core::mem::swap(&mut inst.state, inst_prev_state);
             } else {
-                inst.current_revision.clone_from_reusing(&restored_rev);
-                inst.state.clone_from_reusing(&restored_state);
+                inst.current_revision.clone_from_reusing(&app.current);
+                inst.state.clone_from_reusing(&app.live_state);
             }
         }
 
-        Ok(UndoReceipt {
-            app_id,
-            restored_revision: restored_rev.id,
-            restored_code: restored_rev.code,
-            restored_state,
-        })
+        receipt_out.app_id = app_id;
+        receipt_out.restored_revision = app.current.id;
+        receipt_out.restored_code.clear();
+        receipt_out.restored_code.push_str(&app.current.code);
+        receipt_out
+            .restored_state
+            .clone_from_reusing(&app.live_state);
+        Ok(())
+    }
+
+    /// Restore both the previous code revision and its previous state snapshot atomically.
+    pub fn undo(
+        &mut self,
+        name: &str,
+        persist: impl FnOnce(&str, &str, &AppStateSnapshot) -> Result<(), String>,
+    ) -> Result<UndoReceipt, PreviewDiagnostic> {
+        let mut receipt = UndoReceipt {
+            app_id: AppId(0),
+            restored_revision: RevisionId(0),
+            restored_code: String::new(),
+            restored_state: AppStateSnapshot::new(0),
+        };
+        self.undo_into(name, persist, &mut receipt)?;
+        Ok(receipt)
     }
 
     pub fn remove_app(&mut self, name: &str) -> bool {

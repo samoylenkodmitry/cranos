@@ -15,7 +15,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -156,6 +155,75 @@ impl fmt::Display for CatalogPolicyError {
 }
 
 impl core::error::Error for CatalogPolicyError {}
+
+/// Writes the exact `Display` representation of `err` directly into `out` after clearing it,
+/// without `core::fmt` overhead or intermediate heap allocations.
+pub fn write_catalog_policy_error_into(err: &CatalogPolicyError, out: &mut String) {
+    out.clear();
+    match err {
+        CatalogPolicyError::InvalidAppId => out.push_str("invalid canonical app id"),
+        CatalogPolicyError::InvalidGroupId => out.push_str("invalid container group id"),
+        CatalogPolicyError::InvalidHandleId => {
+            out.push_str("invalid container or window handle id");
+        }
+        CatalogPolicyError::UnsafeMetadata(reason) => {
+            out.push_str("unsafe app metadata: ");
+            out.push_str(reason);
+        }
+        CatalogPolicyError::IncompatibleOriginRuntime {
+            origin_kind,
+            runtime,
+        } => {
+            out.push_str("origin '");
+            out.push_str(origin_kind);
+            out.push_str("' does not support runtime '");
+            out.push_str(runtime.as_str());
+            out.push('\'');
+        }
+        CatalogPolicyError::GroupRuntimeMismatch {
+            app_runtime,
+            group_runtime,
+        } => {
+            out.push_str("app runtime '");
+            out.push_str(app_runtime.as_str());
+            out.push_str("' cannot run in container group pinned to '");
+            out.push_str(group_runtime.as_str());
+            out.push('\'');
+        }
+        CatalogPolicyError::NativeRuntimePlacementRejected => {
+            out.push_str("native host apps cannot use container placement policies");
+        }
+        CatalogPolicyError::InvalidGroupRuntime => {
+            out.push_str("container group runtime must be containerized");
+        }
+        CatalogPolicyError::CatalogFull => out.push_str("app catalog capacity exceeded"),
+        CatalogPolicyError::TooManyGroups => out.push_str("container group capacity exceeded"),
+        CatalogPolicyError::UnknownApp => out.push_str("unknown app in catalog"),
+        CatalogPolicyError::UnknownContainerGroup => {
+            out.push_str("unknown container group");
+        }
+        CatalogPolicyError::UnknownWindow => out.push_str("unknown running window"),
+        CatalogPolicyError::GroupWindowLimitReached { group_id, limit } => {
+            out.push_str("container group '");
+            out.push_str(group_id.as_str());
+            out.push_str("' reached concurrent window limit ");
+            push_u64_dec(out, *limit as u64);
+        }
+        CatalogPolicyError::TooManyBootAutostartApps => {
+            out.push_str("boot autostart queue limit (");
+            push_u64_dec(out, MAX_BOOT_AUTOSTART_APPS as u64);
+            out.push_str(") exceeded");
+        }
+        CatalogPolicyError::InvalidGroupConfig(reason) => {
+            out.push_str("invalid group config: ");
+            out.push_str(reason);
+        }
+        CatalogPolicyError::CorruptLedger(reason) => {
+            out.push_str("corrupt catalog ledger: ");
+            out.push_str(reason);
+        }
+    }
+}
 
 /// Canonical lowercase identifier (`1..=96` ASCII `[a-z0-9._:-]`, no leading `.`, no `..`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1235,10 +1303,13 @@ impl AppCatalog {
         list
     }
 
-    /// Populates `out` after clearing it with the bounded ordered boot-autostart queue (0 heap allocations when reused).
-    pub fn boot_autostart_queue_into<'a>(&'a self, out: &mut Vec<&'a CanonicalAppId>) {
-        out.clear();
-        let mut items: [(u64, Option<&'a CanonicalAppId>); MAX_BOOT_AUTOSTART_APPS] =
+    fn collect_boot_autostart_stack(
+        &self,
+    ) -> (
+        [(u64, Option<&CanonicalAppId>); MAX_BOOT_AUTOSTART_APPS],
+        usize,
+    ) {
+        let mut items: [(u64, Option<&CanonicalAppId>); MAX_BOOT_AUTOSTART_APPS] =
             [(u64::MAX, None); MAX_BOOT_AUTOSTART_APPS];
         let mut count = 0usize;
         for e in self.entries.values() {
@@ -1264,6 +1335,13 @@ impl AppCatalog {
             }
         }
         items[..count].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        (items, count)
+    }
+
+    /// Populates `out` after clearing it with the bounded ordered boot-autostart queue (0 heap allocations when reused).
+    pub fn boot_autostart_queue_into<'a>(&'a self, out: &mut Vec<&'a CanonicalAppId>) {
+        out.clear();
+        let (items, count) = self.collect_boot_autostart_stack();
         for item in &items[..count] {
             if let Some(id) = item.1 {
                 out.push(id);
@@ -1273,9 +1351,14 @@ impl AppCatalog {
 
     /// Returns the bounded ordered queue of apps configured for automatic start at boot.
     pub fn boot_autostart_queue(&self) -> Vec<CanonicalAppId> {
-        let mut refs = Vec::with_capacity(MAX_BOOT_AUTOSTART_APPS);
-        self.boot_autostart_queue_into(&mut refs);
-        refs.into_iter().cloned().collect()
+        let (items, count) = self.collect_boot_autostart_stack();
+        let mut out = Vec::with_capacity(count);
+        for item in &items[..count] {
+            if let Some(id) = item.1 {
+                out.push((*id).clone());
+            }
+        }
+        out
     }
 
     /// Computes a borrowed zero-allocation [`LaunchPlanRef`] for `raw_app_id` against live running containers/windows.
@@ -2129,9 +2212,11 @@ pub fn decode_policy_snapshot(raw: &str) -> Result<CatalogPolicySnapshot, Catalo
 pub fn decode_or_default(catalog: &mut AppCatalog, raw: &str) -> CatalogRecoveryOutcome {
     match catalog.apply_persisted_policy(raw) {
         Ok(()) => CatalogRecoveryOutcome::Recovered,
-        Err(err) => CatalogRecoveryOutcome::ResetToDefault {
-            reason: format!("{err}"),
-        },
+        Err(err) => {
+            let mut reason = String::with_capacity(80);
+            write_catalog_policy_error_into(&err, &mut reason);
+            CatalogRecoveryOutcome::ResetToDefault { reason }
+        }
     }
 }
 
@@ -2264,7 +2349,9 @@ pub fn run_selftest() -> Result<AppCatalogSelftestSummary, CatalogPolicyError> {
         icon_path: None,
         default_show_in_launcher: true,
     })?;
-    if catalog.boot_autostart_queue() != [pad_id.clone()] {
+    let mut autostart_refs = Vec::new();
+    catalog.boot_autostart_queue_into(&mut autostart_refs);
+    if autostart_refs.as_slice() != [&pad_id] {
         return Err(CatalogPolicyError::UnsafeMetadata(
             "boot_autostart lost across re-discovery",
         ));

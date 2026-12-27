@@ -695,7 +695,7 @@ pub enum InputRouteResult {
 }
 
 /// Result of reconciling windows and uncertain requests upon agent reconnect.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconcileSummary {
     pub survived_host_ids: Vec<HostWindowId>,
     pub retired_host_ids: Vec<HostWindowId>,
@@ -717,6 +717,7 @@ pub struct WindowsEnvController {
     held_agent_keys: Vec<(HostWindowId, u32)>,
     active_grants: BTreeSet<(RunId, GrantId)>,
     windows: Vec<ManagedWin32Window>,
+    reconcile_windows_scratch: Vec<ManagedWin32Window>,
     requests: Vec<FileRequest>,
     queued_launches: Vec<PendingAppLaunch>,
     queued_closes: Vec<(AgentGen, HostWindowId)>,
@@ -738,6 +739,7 @@ impl WindowsEnvController {
             held_agent_keys: Vec::new(),
             active_grants: BTreeSet::new(),
             windows: Vec::new(),
+            reconcile_windows_scratch: Vec::new(),
             requests: Vec::new(),
             queued_launches: Vec::new(),
             queued_closes: Vec::new(),
@@ -1155,15 +1157,22 @@ impl WindowsEnvController {
     }
 
     /// Reconnects a fresh agent generation `agent_gen` for `session_gen`, reconciling windows via
-    /// non-zero, non-duplicated continuity proofs and never auto-replaying `UncertainAfterDispatch`.
-    /// Does NOT hijack `InputOwner::RecoveryDesktop` if the user is actively typing in desktop view.
-    pub fn on_agent_reconnected(
+    /// non-zero, non-duplicated continuity proofs directly into caller-owned `summary` and reusing
+    /// internal window storage for zero steady-state heap allocations.
+    pub fn on_agent_reconnected_into(
         &mut self,
         session_gen: SessionGen,
         agent_gen: AgentGen,
         live_windows: &[(RunId, WindowContinuityProof)],
         completed_receipts: &[RequestId],
-    ) -> ReconcileSummary {
+        summary: &mut ReconcileSummary,
+    ) {
+        summary.survived_host_ids.clear();
+        summary.retired_host_ids.clear();
+        summary.fresh_host_ids.clear();
+        summary.confirmed_requests.clear();
+        summary.uncertain_requests.clear();
+
         let prev_session = match self.phase {
             EnvPhase::AgentConnectedAwaitingDesktop { session_gen: s, .. }
             | EnvPhase::Ready { session_gen: s, .. }
@@ -1179,14 +1188,6 @@ impl WindowsEnvController {
         self.previews_masked = false;
         self.queued_closes.clear();
 
-        let mut summary = ReconcileSummary {
-            survived_host_ids: Vec::with_capacity(live_windows.len()),
-            retired_host_ids: Vec::new(),
-            fresh_host_ids: Vec::with_capacity(live_windows.len()),
-            confirmed_requests: Vec::new(),
-            uncertain_requests: Vec::new(),
-        };
-
         if !same_session {
             // Different user session: drop all previous user's queued/uncertain requests and
             // retire every previous window ID so zero cross-user leakage can occur.
@@ -1198,14 +1199,18 @@ impl WindowsEnvController {
             self.requests.retain(|r| r.session_gen == session_gen);
             self.queued_launches.clear();
             self.active_grants.clear();
+            summary.fresh_host_ids.reserve(live_windows.len());
             for &(run_id, proof) in live_windows {
                 let hid = self.map_window(run_id, session_gen, proof);
                 summary.fresh_host_ids.push(hid);
             }
-            return summary;
+            return;
         }
 
-        let old_windows = core::mem::take(&mut self.windows);
+        // Reuse internal window scratch vector so steady-state reconnects allocate 0 bytes.
+        let mut old_windows = core::mem::take(&mut self.reconcile_windows_scratch);
+        old_windows.clear();
+        core::mem::swap(&mut self.windows, &mut old_windows);
         self.windows.reserve(live_windows.len());
         let mut matched_bits: u64 = 0;
         let mut matched_overflow: Option<Vec<bool>> =
@@ -1338,6 +1343,8 @@ impl WindowsEnvController {
                 summary.retired_host_ids.push(old.host_id);
             }
         }
+        old_windows.clear();
+        self.reconcile_windows_scratch = old_windows;
 
         // Reconcile uncertain requests ONLY with explicit guest receipts; never auto-replay!
         if completed_receipts.len() <= RECONCILE_STACK_MAX {
@@ -1369,6 +1376,26 @@ impl WindowsEnvController {
                 }
             }
         }
+    }
+
+    /// Reconnects a fresh agent generation `agent_gen` for `session_gen`, reconciling windows via
+    /// non-zero, non-duplicated continuity proofs and never auto-replaying `UncertainAfterDispatch`.
+    /// Does NOT hijack `InputOwner::RecoveryDesktop` if the user is actively typing in desktop view.
+    pub fn on_agent_reconnected(
+        &mut self,
+        session_gen: SessionGen,
+        agent_gen: AgentGen,
+        live_windows: &[(RunId, WindowContinuityProof)],
+        completed_receipts: &[RequestId],
+    ) -> ReconcileSummary {
+        let mut summary = ReconcileSummary::default();
+        self.on_agent_reconnected_into(
+            session_gen,
+            agent_gen,
+            live_windows,
+            completed_receipts,
+            &mut summary,
+        );
         summary
     }
 
@@ -1986,7 +2013,7 @@ fn format_temp_disk_fatal_notice_into(
 /// Formats one host-authored fatal notice distinguishing temporary-disk exhaustion from host
 /// memory pressure so a low-heap stop never claims the temporary disk is full.
 pub fn format_temp_disk_fatal_notice(container_name: &str, reason: CowRejectReason) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     format_temp_disk_fatal_notice_into(container_name, reason, &mut out);
     out
 }

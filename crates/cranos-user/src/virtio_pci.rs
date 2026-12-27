@@ -219,17 +219,29 @@ pub(crate) struct VirtioModernQueue {
     pub(crate) total_irqs: u64,
 }
 
+pub(crate) struct VirtioQueueSpec {
+    pub(crate) mmio: GrantInfoEntry,
+    pub(crate) dma: GrantInfoEntry,
+    pub(crate) irq: GrantInfoEntry,
+    pub(crate) expected_device_id: u16,
+    pub(crate) min_device_cfg_len: u32,
+    pub(crate) tag: &'static str,
+}
+
 impl VirtioModernQueue {
     pub(crate) fn init<T>(
-        mmio: GrantInfoEntry,
-        dma: GrantInfoEntry,
-        irq: GrantInfoEntry,
-        expected_device_id: u16,
-        min_device_cfg_len: u32,
-        tag: &str,
+        spec: VirtioQueueSpec,
         select_lo_features: impl FnOnce(u64) -> u64,
         read_device_cfg: impl FnOnce(u64, u32) -> Result<T, i32>,
     ) -> Result<(Self, u64, T), i32> {
+        let VirtioQueueSpec {
+            mmio,
+            dma,
+            irq,
+            expected_device_id,
+            min_device_cfg_len,
+            tag,
+        } = spec;
         let mmio_h = mmio.handle.0;
         let dma_h = dma.handle.0;
         let irq_h = irq.handle.0;
@@ -328,13 +340,18 @@ impl VirtioModernQueue {
         {
             return Err(213);
         }
-        let max_q = pci_mmio_read(mmio_h, layout.common_off + COMMON_Q_SIZE, 2).map_err(|_| 213)?
-            as u16;
+        let max_q =
+            pci_mmio_read(mmio_h, layout.common_off + COMMON_Q_SIZE, 2).map_err(|_| 213)? as u16;
         if max_q < Q_SIZE {
             eprintln!("{tag} queue 0 size {max_q} < {Q_SIZE}");
             return Err(213);
         }
-        if pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_SIZE, 2, u64::from(Q_SIZE)) != 0
+        if pci_mmio_write(
+            mmio_h,
+            layout.common_off + COMMON_Q_SIZE,
+            2,
+            u64::from(Q_SIZE),
+        ) != 0
             || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_MSIX_VEC, 2, 0) != 0
         {
             return Err(213);
@@ -345,9 +362,8 @@ impl VirtioModernQueue {
             eprintln!("{tag} queue 0 MSI-X vector rejected (got {rb_vec:#x}, expected 0)");
             return Err(213);
         }
-        let q_notify_off =
-            pci_mmio_read(mmio_h, layout.common_off + COMMON_Q_NOTIFY_OFF, 2).map_err(|_| 213)?
-                as u16;
+        let q_notify_off = pci_mmio_read(mmio_h, layout.common_off + COMMON_Q_NOTIFY_OFF, 2)
+            .map_err(|_| 213)? as u16;
         let Some(doorbell_off) = layout.doorbell_offset(q_notify_off, mmio.param2) else {
             eprintln!(
                 "{tag} doorbell offset out of bounds (q_notify_off={q_notify_off} notify_len={:#x})",
@@ -372,8 +388,12 @@ impl VirtioModernQueue {
             4,
             desc_iova & 0xFFFF_FFFF,
         ) != 0
-            || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_DESC_HI, 4, desc_iova >> 32)
-                != 0
+            || pci_mmio_write(
+                mmio_h,
+                layout.common_off + COMMON_Q_DESC_HI,
+                4,
+                desc_iova >> 32,
+            ) != 0
             || pci_mmio_write(
                 mmio_h,
                 layout.common_off + COMMON_Q_AVAIL_LO,
@@ -392,8 +412,12 @@ impl VirtioModernQueue {
                 4,
                 used_iova & 0xFFFF_FFFF,
             ) != 0
-            || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_USED_HI, 4, used_iova >> 32)
-                != 0
+            || pci_mmio_write(
+                mmio_h,
+                layout.common_off + COMMON_Q_USED_HI,
+                4,
+                used_iova >> 32,
+            ) != 0
             || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_ENABLE, 2, 1) != 0
         {
             return Err(213);
@@ -523,7 +547,10 @@ impl VirtioModernQueue {
         };
         self.used_idx = expected_used;
         if elem.id != 0 {
-            eprintln!("{tag} unexpected used descriptor id={}; forcing FLR", elem.id);
+            eprintln!(
+                "{tag} unexpected used descriptor id={}; forcing FLR",
+                elem.id
+            );
             return Err(217);
         }
         if irqs == 0 {

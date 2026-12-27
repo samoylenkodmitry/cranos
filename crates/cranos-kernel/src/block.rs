@@ -7,6 +7,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::disk_look;
 use cranos_runtime::kernel_tail_apps_pol_hotpath::{
@@ -59,7 +60,7 @@ fn disk_geometry(disk_idx: usize) -> Option<(BlockBackendKind, usize, usize, u64
 
 pub fn disk_info(disk_idx: usize) -> Option<BlockDiskInfo> {
     let (kind, unit, sector_size, total_sectors) = disk_geometry(disk_idx)?;
-    let mut name = String::new();
+    let mut name = String::with_capacity(8);
     write_block_disk_name_into(kind, unit, &mut name);
     Some(BlockDiskInfo {
         name,
@@ -112,29 +113,35 @@ pub fn read_bytes_phys(
 
 /// Returns `(part_num, byte_start, byte_len)` for GPT or MBR primary partitions on `disk_idx`.
 pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
-    let parts = disk_geometry(disk_idx).and_then(|(_, _, sector_size, total_sectors)| {
+    let Some(parts) = disk_geometry(disk_idx).and_then(|(_, _, sector_size, total_sectors)| {
         let size = total_sectors.saturating_mul(sector_size as u64);
         disk_look::partitions(sector_size, size, |at, bytes| {
             read_bytes(disk_idx, at, bytes).is_ok()
         })
-    });
-    parts
-        .unwrap_or_default()
-        .into_iter()
-        .map(|part| (part.part_num, part.byte_start, part.byte_len))
-        .collect()
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push((part.part_num, part.byte_start, part.byte_len));
+    }
+    out
 }
 
-/// The first disk that CranOS could not start.
 static NOT_STARTED: SpinMutex<Option<Place>> = SpinMutex::new(None);
+static HAS_NOT_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// CranOS cannot read this disk before the next power-on, so nobody knows what is on it.
 pub(crate) fn did_not_start(place: Place, why: impl core::fmt::Display) {
     crate::kprintln!("[storage] the disk {place} did not start: {why}");
-    NOT_STARTED.lock().get_or_insert(place);
+    let mut guard = NOT_STARTED.lock();
+    guard.get_or_insert(place);
+    HAS_NOT_STARTED.store(true, Ordering::Release);
 }
 
 pub fn not_started() -> Option<Place> {
+    if !HAS_NOT_STARTED.load(Ordering::Acquire) {
+        return None;
+    }
     *NOT_STARTED.lock()
 }
 

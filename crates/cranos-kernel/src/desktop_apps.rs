@@ -4,7 +4,9 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 
-use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
+use cranos_shell::chrome::{
+    Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface,
+};
 use cranos_shell::controls::{Action, IconButton};
 use cranos_shell::icons::Symbol;
 use cranos_shell::theme::{canvas, palette};
@@ -36,15 +38,16 @@ pub fn builtin_window_state(id: AppId) -> Option<cranpose::WindowState> {
 /// The built-in app that shows a window with this state.
 pub fn builtin_app_of(state: cranpose::WindowState) -> Option<AppId> {
     let states = BUILTIN_WINDOW_STATES.lock();
-    crate::desktop::ALL_APPS.iter().copied().find(|id| states[id.index()] == Some(state))
+    crate::desktop::ALL_APPS
+        .iter()
+        .copied()
+        .find(|id| states[id.index()] == Some(state))
 }
 
 pub fn is_builtin_window_state(id: AppId, state: cranpose::WindowState) -> bool {
     BUILTIN_WINDOW_STATES.lock()[id.index()] == Some(state)
 }
 
-/// Lets the bar of a built-in window move it, snap it to a screen edge and zoom it with a
-/// double click.
 fn title_drag(
     id: AppId,
     movable: bool,
@@ -84,7 +87,10 @@ fn title_drag(
 }
 
 /// Brings a window to the front when the user presses a button over it.
-pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: impl Fn() -> bool + 'static) -> Modifier {
+pub fn focus_on_press(
+    key: impl PartialEq + core::hash::Hash + 'static,
+    focus: impl Fn() -> bool + 'static,
+) -> Modifier {
     let focus = Rc::new(focus);
     Modifier::empty().pointer_input(key, move |scope| {
         let focus = Rc::clone(&focus);
@@ -93,8 +99,10 @@ pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: i
                 .await_pointer_event_scope(|events| async move {
                     loop {
                         let ev = events.await_pointer_event().await;
-                        let pressed =
-                            matches!(ev.kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_));
+                        let pressed = matches!(
+                            ev.kind,
+                            PointerEventKind::Down | PointerEventKind::ButtonDown(_)
+                        );
                         if pressed && !focus() {
                             break;
                         }
@@ -105,30 +113,54 @@ pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: i
     })
 }
 
-/// Clipboard and app list of the guest window in its title bar.
 #[composable(no_skip)]
 fn GuestControls(surface: Option<u64>, shared: &Rc<RefCell<UiShared>>) {
     // Another session can be active before this title bar draws again.
-    let binding = crate::live_window::common_binding().filter(|binding| Some(binding.surface) == surface);
+    let binding =
+        crate::live_window::common_binding().filter(|binding| Some(binding.surface) == surface);
     if let Some(binding) = binding {
         let clip = crate::clipboard::ui_snapshot(Some(binding));
         let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
         let shared = Rc::clone(shared);
-        IconButton("guest:paste".into(), "Paste Clip".into(), Symbol::Clipboard, needs, true, move || {
-            shared.borrow_mut().actions.push(UiAction::ApproveClipboard(binding, shown));
-        });
+        IconButton(
+            "guest:paste".into(),
+            "Paste Clip".into(),
+            Symbol::Clipboard,
+            needs,
+            true,
+            move || {
+                shared
+                    .borrow_mut()
+                    .actions
+                    .push(UiAction::ApproveClipboard(binding, shown));
+            },
+        );
     }
     if let Some(from) = surface
         && crate::live_window::has_common_app()
     {
         let shared = Rc::clone(shared);
-        IconButton("guest:apps".into(), "Apps".into(), Symbol::Grid, false, true, move || {
-            shared.borrow_mut().actions.push(UiAction::SelectGuest(from, 0));
-        });
+        IconButton(
+            "guest:apps".into(),
+            "Apps".into(),
+            Symbol::Grid,
+            false,
+            true,
+            move || {
+                shared
+                    .borrow_mut()
+                    .actions
+                    .push(UiAction::SelectGuest(from, 0));
+            },
+        );
     }
 }
 
 /// Window of a built-in app: surface, title bar with its controls, and the content.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Cranpose composable parameters are called from ui.rs"
+)]
 #[composable(no_skip)]
 pub fn WindowFrame(
     id: AppId,
@@ -154,8 +186,11 @@ pub fn WindowFrame(
     let surface = (id == AppId::Guest).then(crate::live_window::common_surface);
     let current = move || is_guest_surface_current(surface, crate::live_window::common_surface());
     let page = id == AppId::Guest && crate::live_window::common_window_name().is_none();
-    let close =
-        move || surface.filter(|_| !page).map_or(UiAction::WinClose(id), UiAction::CloseGuest);
+    let close = move || {
+        surface
+            .filter(|_| !page)
+            .map_or(UiAction::WinClose(id), UiAction::CloseGuest)
+    };
     let movable = window_is_movable(floating, maximized);
 
     let (moved, resized, closed) = (Rc::clone(&shared), Rc::clone(&shared), Rc::clone(&shared));
@@ -211,8 +246,12 @@ pub fn WindowFrame(
         maximized,
         actions: LightActions {
             close: push(Rc::new(move || Some(close()))),
-            minimize: push(Rc::new(move || current().then_some(UiAction::WinMinimize(id)))),
-            zoom: push(Rc::new(move || current().then_some(UiAction::WinMaximize(id)))),
+            minimize: push(Rc::new(move || {
+                current().then_some(UiAction::WinMinimize(id))
+            })),
+            zoom: push(Rc::new(move || {
+                current().then_some(UiAction::WinMaximize(id))
+            })),
         },
         drag: title_drag(id, movable, floating, dragging, current, &shared),
         inset: titlebar_inset_for_guest(id == AppId::Guest),

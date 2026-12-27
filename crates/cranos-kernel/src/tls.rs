@@ -22,17 +22,15 @@ use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, ServerName,
     SignatureVerificationAlgorithm, UnixTime, alg_id,
 };
-use webpki::{EndEntityCert, KeyUsage};
 use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier;
+use webpki::{EndEntityCert, KeyUsage};
 
 use crate::cpu;
 use crate::local_time;
 use crate::net::AsyncTcpStream;
 use crate::sync::SpinMutex;
-use cranos_runtime::http_wire::{
-    TLS13_VERIFY_MSG_MAX, build_tls13_certificate_verify_msg,
-};
+use cranos_runtime::http_wire::{TLS13_VERIFY_MSG_MAX, build_tls13_certificate_verify_msg};
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     TlsHostBuf, tls_next_read_take, tls_read_deadline_ns, write_tls_connect_err_into,
 };
@@ -88,7 +86,6 @@ impl Drop for TlsScratchGuard {
     }
 }
 
-/// The random source of the kernel, see [`cranos_runtime::entropy`].
 struct Random;
 
 impl RngCore for Random {
@@ -131,9 +128,11 @@ macro_rules! rsa_pkcs1_alg {
                 message: &[u8],
                 signature: &[u8],
             ) -> Result<(), InvalidSignature> {
-                let pk = rsa::RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
+                let pk =
+                    rsa::RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
                 let vk = rsa::pkcs1v15::VerifyingKey::<$hash>::new(pk);
-                let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| InvalidSignature)?;
+                let sig =
+                    rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| InvalidSignature)?;
                 vk.verify(message, &sig).map_err(|_| InvalidSignature)
             }
         }
@@ -157,7 +156,8 @@ macro_rules! rsa_pss_alg {
                 message: &[u8],
                 signature: &[u8],
             ) -> Result<(), InvalidSignature> {
-                let pk = rsa::RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
+                let pk =
+                    rsa::RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
                 let vk = rsa::pss::VerifyingKey::<$hash>::new(pk);
                 let sig = rsa::pss::Signature::try_from(signature).map_err(|_| InvalidSignature)?;
                 vk.verify(message, &sig).map_err(|_| InvalidSignature)
@@ -188,8 +188,8 @@ impl SignatureVerificationAlgorithm for EcdsaP256Sha256 {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
-        let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key)
-            .map_err(|_| InvalidSignature)?;
+        let vk =
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
         let sig = p256::ecdsa::DerSignature::from_bytes(signature).map_err(|_| InvalidSignature)?;
         vk.verify(message, &sig).map_err(|_| InvalidSignature)
     }
@@ -210,8 +210,8 @@ impl SignatureVerificationAlgorithm for EcdsaP384Sha384 {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
-        let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(public_key)
-            .map_err(|_| InvalidSignature)?;
+        let vk =
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
         let sig = p384::ecdsa::DerSignature::from_bytes(signature).map_err(|_| InvalidSignature)?;
         vk.verify(message, &sig).map_err(|_| InvalidSignature)
     }
@@ -233,8 +233,8 @@ impl SignatureVerificationAlgorithm for Ed25519Alg {
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
         let key_bytes: [u8; 32] = public_key.try_into().map_err(|_| InvalidSignature)?;
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)
-            .map_err(|_| InvalidSignature)?;
+        let vk =
+            ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).map_err(|_| InvalidSignature)?;
         let sig = ed25519_dalek::Signature::from_slice(signature).map_err(|_| InvalidSignature)?;
         vk.verify(message, &sig).map_err(|_| InvalidSignature)
     }
@@ -252,7 +252,9 @@ static ALL_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
     &RsaPkcs1Sha512,
 ];
 
-fn scheme_to_alg(s: SignatureScheme) -> Result<&'static dyn SignatureVerificationAlgorithm, TlsError> {
+fn scheme_to_alg(
+    s: SignatureScheme,
+) -> Result<&'static dyn SignatureVerificationAlgorithm, TlsError> {
     match s {
         SignatureScheme::EcdsaSecp256r1Sha256 => Ok(&EcdsaP256Sha256),
         SignatureScheme::EcdsaSecp384r1Sha384 => Ok(&EcdsaP384Sha384),
@@ -350,13 +352,16 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier<'_> {
             None,
         )
         .map_err(|e| {
-            crate::kprintln!("[tls] cert verify failed for {:?}: {:?}", self.host_str(), e);
+            crate::kprintln!(
+                "[tls] cert verify failed for {:?}: {:?}",
+                self.host_str(),
+                e
+            );
             TlsError::InvalidCertificate
         })?;
 
         if let Some(host) = self.host_str() {
-            let sname = ServerName::try_from(host)
-                .map_err(|_| TlsError::InvalidCertificate)?;
+            let sname = ServerName::try_from(host).map_err(|_| TlsError::InvalidCertificate)?;
             ee.verify_is_valid_for_subject_name(&sname).map_err(|e| {
                 crate::kprintln!("[tls] hostname verify failed for {}: {:?}", host, e);
                 TlsError::InvalidCertificate
@@ -525,10 +530,12 @@ async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
     let config = TlsConfig::new()
         .with_server_name(req.host)
         .enable_rsa_signatures();
-    let mut conn: TlsConnection<'_, AsyncTlsSocket, CS> =
-        TlsConnection::new(sock, rx_rec, tx_rec);
-    conn.open(TlsContext::new(&config, CranOsProvider::<CS>::new(leaf_der)))
-        .await?;
+    let mut conn: TlsConnection<'_, AsyncTlsSocket, CS> = TlsConnection::new(sock, rx_rec, tx_rec);
+    conn.open(TlsContext::new(
+        &config,
+        CranOsProvider::<CS>::new(leaf_der),
+    ))
+    .await?;
 
     let mut sent = 0usize;
     while sent < req.request.len() {
@@ -594,7 +601,7 @@ pub async fn https_exchange_async(
     match exchange_with_suite_async::<Aes128GcmSha256>(req, rx_rec, tx_rec, leaf_der).await {
         Ok(data) => Ok(data),
         Err(TlsError::IoError) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48 + host.len());
             write_tls_connect_err_into(&mut msg, host);
             Err(msg)
         }

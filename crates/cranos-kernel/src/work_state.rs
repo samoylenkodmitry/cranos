@@ -11,10 +11,7 @@ use cranos_runtime::work_state::{DocumentWork, SaveOutcome, SaveToken, WorkState
 use crate::sync::SpinMutex;
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(2);
-/// Code Studio starts on an unmodified bundled template (`Saved`).
 static EDITOR_WORK: SpinMutex<DocumentWork> = SpinMutex::new(DocumentWork::new_clean(1));
-/// True once a user buffer has been saved to volatile `/ram` (lost on restart even after opening
-/// another file or clean template).
 static VOLATILE_RAM_SAVED: AtomicBool = AtomicBool::new(false);
 
 fn alloc_instance_id() -> u64 {
@@ -68,10 +65,19 @@ pub fn editor_finish_save(token: SaveToken, outcome: SaveOutcome) {
 pub fn status_json() -> String {
     let (doc_state, editor_rev, durable_rev, volatile_rev) = {
         let doc = EDITOR_WORK.lock();
-        (doc.state(), doc.revision(), doc.durable_revision(), doc.volatile_revision())
+        (
+            doc.state(),
+            doc.revision(),
+            doc.durable_revision(),
+            doc.volatile_revision(),
+        )
     };
     let volatile_ram = VOLATILE_RAM_SAVED.load(Ordering::Acquire);
-    let editor_state = if volatile_ram { doc_state.join(WorkState::Unsaved) } else { doc_state };
+    let editor_state = if volatile_ram {
+        doc_state.join(WorkState::Unsaved)
+    } else {
+        doc_state
+    };
     let captures_state = crate::vr_captures::work_state();
     let native = WorkState::combine([editor_state, captures_state]);
     let mut out = String::with_capacity(192);

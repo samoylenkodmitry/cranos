@@ -23,7 +23,7 @@ pub fn enumerate(
     roots: Option<[u8; 8]>,
     mut read: impl FnMut(u8, u8, u8, u8) -> u32,
 ) -> (Vec<Device>, usize) {
-    let mut list = Vec::new();
+    let mut list = Vec::with_capacity(32);
     let mut visited = [false; 256];
     let mut limits = [None; 256];
     if let Some(roots) = roots {

@@ -75,10 +75,13 @@ fn class(bs: &BootServices, handle: Handle) -> Option<usize> {
     // SAFETY: a successful HandleProtocol supplies this interface. The buffer has one value of 32 bits.
     let status =
         unsafe { ((*pci).read_config)(pci, WIDTH_U32, CLASS_REGISTER, 1, (&raw mut value).cast()) };
+    if status != EFI_SUCCESS {
+        return None;
+    }
     let found = [(value >> 24) as u8, (value >> 16) as u8];
     DRIVER_CLASSES
         .iter()
-        .position(|(_, class, sub)| status == EFI_SUCCESS && found == [*class, *sub])
+        .position(|(_, class, sub)| found == [*class, *sub])
 }
 
 pub fn stop(bs: &BootServices, times: &mut FirmwareExit) {

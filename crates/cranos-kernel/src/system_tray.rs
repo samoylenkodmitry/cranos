@@ -4,7 +4,7 @@
 //! Exposes `/desktop/tray` (`GET`), `/desktop/tray/invoke` (`POST`), and
 //! `/desktop/hotkeys` (`GET`) cleanly without hardcoding application identities.
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use cranos_runtime::desktop_services_hotpath::{
     sanitize_tray_display_into, sanitize_tray_ident_into, write_hotkeys_json_into,
@@ -33,7 +33,7 @@ struct KernelSystemTrayState {
     trays: SystemTrayRegistry,
     hotkeys: GlobalHotkeyBroker,
     decorations: DecorationRegistry,
-    native_tray_owners: BTreeMap<TrayId, u64>,
+    native_tray_owners: Vec<(TrayId, u64)>,
     native_shortcut_owners: Vec<u64>,
     last_menu_rev: Option<u64>,
 }
@@ -44,10 +44,29 @@ impl KernelSystemTrayState {
             trays: SystemTrayRegistry::new(),
             hotkeys: GlobalHotkeyBroker::new(system_config::effective_hotkeys()),
             decorations: DecorationRegistry::new(DecorationPolicy::default()),
-            native_tray_owners: BTreeMap::new(),
+            native_tray_owners: Vec::new(),
             native_shortcut_owners: Vec::new(),
             last_menu_rev: None,
         }
+    }
+
+    fn set_native_tray_owner(&mut self, id: TrayId, owner: u64) {
+        if let Some((_, existing)) = self
+            .native_tray_owners
+            .iter_mut()
+            .find(|(tid, _)| *tid == id)
+        {
+            *existing = owner;
+        } else {
+            self.native_tray_owners.push((id, owner));
+        }
+    }
+
+    fn native_tray_owner_for(&self, id: TrayId) -> Option<u64> {
+        self.native_tray_owners
+            .iter()
+            .find(|(tid, _)| *tid == id)
+            .map(|&(_, owner)| owner)
     }
 }
 
@@ -238,37 +257,35 @@ fn sync_from_live_desktop() {
         (None, None)
     };
     let v2_windows = live_window::v2_windows_snapshot();
-    let v2_window_meta: Vec<(HostWindowId, DesktopOwner, String, DecorationCapabilities)> =
-        v2_windows
+    let mut v2_window_meta: Vec<(HostWindowId, DesktopOwner, String, DecorationCapabilities)> =
+        Vec::with_capacity(v2_windows.len());
+    for w in v2_windows {
+        let binding_id = w.binding.surface.max(1);
+        let launch_id = w.launch_id.max(1);
+        let container = live_window::containers_of(w.binding, w.launch_id)
             .into_iter()
-            .map(|w| {
-                let binding_id = w.binding.surface.max(1);
-                let launch_id = w.launch_id.max(1);
-                let container = live_window::containers_of(w.binding, w.launch_id)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| {
-                        let mut s = String::with_capacity(24);
-                        write_prefixed_u64_into(&mut s, "surface-", binding_id);
-                        s
-                    });
-                let owner = DesktopOwner::GuestSession {
-                    binding_id,
-                    launch_id,
-                    container_key: sanitize_ident(&container, "guest"),
-                    app_id: sanitize_ident(&w.app_id, "guest-window"),
-                };
-                let v2_flags = if w.resizable { META_FLAG_RESIZABLE } else { 0 };
-                let caps = DecorationCapabilities::from_v2_surface(
-                    w.has_frame,
-                    v2_flags,
-                    w.kind,
-                    true,
-                    live_window::is_v2_window_fullscreen(w.host_id),
-                );
-                (w.host_id, owner, w.title, caps)
-            })
-            .collect();
+            .next()
+            .unwrap_or_else(|| {
+                let mut s = String::with_capacity(24);
+                write_prefixed_u64_into(&mut s, "surface-", binding_id);
+                s
+            });
+        let owner = DesktopOwner::GuestSession {
+            binding_id,
+            launch_id,
+            container_key: sanitize_ident(&container, "guest"),
+            app_id: sanitize_ident(&w.app_id, "guest-window"),
+        };
+        let v2_flags = if w.resizable { META_FLAG_RESIZABLE } else { 0 };
+        let caps = DecorationCapabilities::from_v2_surface(
+            w.has_frame,
+            v2_flags,
+            w.kind,
+            true,
+            live_window::is_v2_window_fullscreen(w.host_id),
+        );
+        v2_window_meta.push((w.host_id, owner, w.title, caps));
+    }
     let eff_system_hotkeys = system_config::effective_hotkeys();
 
     let mut guard = SYSTEM_TRAY_STATE.lock();
@@ -311,19 +328,20 @@ fn sync_from_live_desktop() {
                 menu,
             };
             if let Ok(id) = st.trays.register(owner, spec) {
-                st.native_tray_owners.insert(id, t.owner);
+                st.set_native_tray_owner(id, t.owner);
             }
         }
-        let mut gone_trays = StackU64Set::<32>::new();
-        for (&tid, &owner_id) in &st.native_tray_owners {
-            if !live_tray_ids.contains(owner_id) {
-                gone_trays.insert_unique(tid.0);
+        let mut gone_owners = StackU64Set::<32>::new();
+        st.native_tray_owners.retain(|&(_, owner_id)| {
+            if live_tray_ids.contains(owner_id) {
+                true
+            } else {
+                gone_owners.insert_unique(owner_id);
+                false
             }
-        }
-        for tid_raw in gone_trays.iter() {
-            if let Some(oid) = st.native_tray_owners.remove(&TrayId(tid_raw)) {
-                st.trays.reclaim_owner(&native_tray_owner(oid));
-            }
+        });
+        for oid in gone_owners.iter() {
+            st.trays.reclaim_owner(&native_tray_owner(oid));
         }
 
         let mut live_shortcut_ids = StackU64Set::<32>::new();
@@ -434,7 +452,7 @@ pub fn invoke_tray_json(body: &str) -> (&'static str, String) {
         } else {
             st.trays.invoke_menu_action(tray_id, action_id)
         };
-        let owner = st.native_tray_owners.get(&tray_id).copied();
+        let owner = st.native_tray_owner_for(tray_id);
         (res, owner)
     };
 
@@ -484,6 +502,11 @@ pub fn hotkeys_json() -> String {
     let conflicts = st.hotkeys.conflicts();
     let est = 96 + snapshot.len() * 256 + conflicts.len() * 224;
     let mut out = String::with_capacity(est);
-    write_hotkeys_json_into(&mut out, &snapshot, &conflicts, st.hotkeys.user_overrides().len());
+    write_hotkeys_json_into(
+        &mut out,
+        &snapshot,
+        &conflicts,
+        st.hotkeys.user_overrides().len(),
+    );
     out
 }

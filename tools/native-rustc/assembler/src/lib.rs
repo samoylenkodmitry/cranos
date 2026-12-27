@@ -10,7 +10,6 @@ use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
     SymbolScope, elf,
 };
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const MAX_SOURCE: usize = 512 * 1024;
@@ -53,7 +52,9 @@ fn span_in_source(source: &str, sub: &str) -> SliceSpan {
     let base = source.as_ptr() as usize;
     let ptr = sub.as_ptr() as usize;
     if let Some(off) = ptr.checked_sub(base)
-        && off.checked_add(sub.len()).is_some_and(|end| end <= source.len())
+        && off
+            .checked_add(sub.len())
+            .is_some_and(|end| end <= source.len())
         && source.as_bytes().get(off..off + sub.len()) == Some(sub.as_bytes())
     {
         return SliceSpan {
@@ -172,8 +173,7 @@ impl AssembleScratch {
     }
 
     fn intern_sym(&mut self, source: &str, sym: &str) -> usize {
-        if self.sym_buckets.is_empty()
-            || (self.sym_records.len() + 1) * 2 >= self.sym_buckets.len()
+        if self.sym_buckets.is_empty() || (self.sym_records.len() + 1) * 2 >= self.sym_buckets.len()
         {
             self.rehash_syms();
         }
@@ -328,6 +328,12 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
 }
 
+struct LargeNumLabel {
+    num: u32,
+    count: usize,
+    pending_fwd: Option<usize>,
+}
+
 struct Text {
     name_span: SliceSpan,
     sec_idx: u16,
@@ -335,8 +341,7 @@ struct Text {
     align: u64,
     small_num_counts: [u32; LOCAL_NUM_SMALL],
     small_pending_fwd: u16,
-    large_num_counts: BTreeMap<u32, usize>,
-    large_pending_fwd: BTreeMap<u32, usize>,
+    large_nums: Vec<LargeNumLabel>,
 }
 
 impl Text {
@@ -355,8 +360,7 @@ impl Text {
             align: 1,
             small_num_counts: [0; LOCAL_NUM_SMALL],
             small_pending_fwd: 0,
-            large_num_counts: BTreeMap::new(),
-            large_pending_fwd: BTreeMap::new(),
+            large_nums: Vec::new(),
         }
     }
 
@@ -401,11 +405,24 @@ impl Text {
             self.small_pending_fwd &= !(1u16 << slot);
             return self.small_num_counts[slot] as usize;
         }
-        let entry = self.large_num_counts.entry(n).or_insert(0);
-        *entry += 1;
-        let occ = *entry;
-        if self.large_pending_fwd.get(&n) == Some(&occ) {
-            self.large_pending_fwd.remove(&n);
+        let entry = match self.large_nums.binary_search_by_key(&n, |e| e.num) {
+            Ok(idx) => &mut self.large_nums[idx],
+            Err(idx) => {
+                self.large_nums.insert(
+                    idx,
+                    LargeNumLabel {
+                        num: n,
+                        count: 0,
+                        pending_fwd: None,
+                    },
+                );
+                &mut self.large_nums[idx]
+            }
+        };
+        entry.count += 1;
+        let occ = entry.count;
+        if entry.pending_fwd == Some(occ) {
+            entry.pending_fwd = None;
         }
         occ
     }
@@ -449,16 +466,35 @@ impl Text {
                     count
                 }
             } else {
-                let count = self.large_num_counts.get(&n).copied().unwrap_or(0);
-                if forward {
-                    let next = count + 1;
-                    self.large_pending_fwd.insert(n, next);
-                    next
-                } else {
-                    if count == 0 {
-                        return Err("undefined backward numeric label");
+                match self.large_nums.binary_search_by_key(&n, |e| e.num) {
+                    Ok(idx) => {
+                        let entry = &mut self.large_nums[idx];
+                        if forward {
+                            let next = entry.count + 1;
+                            entry.pending_fwd = Some(next);
+                            next
+                        } else {
+                            if entry.count == 0 {
+                                return Err("undefined backward numeric label");
+                            }
+                            entry.count
+                        }
                     }
-                    count
+                    Err(idx) => {
+                        if forward {
+                            self.large_nums.insert(
+                                idx,
+                                LargeNumLabel {
+                                    num: n,
+                                    count: 0,
+                                    pending_fwd: Some(1),
+                                },
+                            );
+                            1
+                        } else {
+                            return Err("undefined backward numeric label");
+                        }
+                    }
                 }
             };
             if !rewritten {
@@ -641,7 +677,8 @@ pub fn assemble_into(
             ".att_syntax" if args.is_empty() || args == "prefix" => intel = false,
             ".text" if args.is_empty() => {
                 if resolve_span(source, active_span) != ".text" && !scratch.batch_buf.is_empty() {
-                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    let sec_idx =
+                        ensure_section(&mut sections, &mut active_idx, source, active_span);
                     flush_batch(
                         sections[sec_idx].encoder_mut(),
                         &mut scratch.batch_buf,
@@ -654,7 +691,8 @@ pub fn assemble_into(
             ".section" => {
                 let next = parse_text_section(args).map_err(|r| line_error(line_no, r))?;
                 if next != resolve_span(source, active_span) && !scratch.batch_buf.is_empty() {
-                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    let sec_idx =
+                        ensure_section(&mut sections, &mut active_idx, source, active_span);
                     flush_batch(
                         sections[sec_idx].encoder_mut(),
                         &mut scratch.batch_buf,
@@ -670,7 +708,8 @@ pub fn assemble_into(
                 }
                 let next = parse_text_section(args).map_err(|r| line_error(line_no, r))?;
                 if next != resolve_span(source, active_span) && !scratch.batch_buf.is_empty() {
-                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    let sec_idx =
+                        ensure_section(&mut sections, &mut active_idx, source, active_span);
                     flush_batch(
                         sections[sec_idx].encoder_mut(),
                         &mut scratch.batch_buf,
@@ -692,7 +731,8 @@ pub fn assemble_into(
                 if resolve_span(source, prev) != resolve_span(source, active_span)
                     && !scratch.batch_buf.is_empty()
                 {
-                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    let sec_idx =
+                        ensure_section(&mut sections, &mut active_idx, source, active_span);
                     flush_batch(
                         sections[sec_idx].encoder_mut(),
                         &mut scratch.batch_buf,
@@ -710,7 +750,11 @@ pub fn assemble_into(
                     .ok_or_else(|| line_error(line_no, "invalid alignment"))?;
                 let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
                 let text = &mut sections[sec_idx];
-                flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+                flush_batch(
+                    text.encoder_mut(),
+                    &mut scratch.batch_buf,
+                    &mut scratch.batch_line,
+                )?;
                 text.align = text.align.max(u64::from(align));
                 text.encoder_mut().align(align);
             }
@@ -723,7 +767,11 @@ pub fn assemble_into(
                 let align = 1u32 << shift;
                 let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
                 let text = &mut sections[sec_idx];
-                flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+                flush_batch(
+                    text.encoder_mut(),
+                    &mut scratch.batch_buf,
+                    &mut scratch.batch_line,
+                )?;
                 text.align = text.align.max(u64::from(align));
                 text.encoder_mut().align(align);
             }
@@ -789,7 +837,11 @@ pub fn assemble_into(
                 }
                 rec.flags |= SYM_SIZED;
                 let text = &mut sections[sec_idx];
-                flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+                flush_batch(
+                    text.encoder_mut(),
+                    &mut scratch.batch_buf,
+                    &mut scratch.batch_line,
+                )?;
                 scratch.label_buf.clear();
                 scratch.label_buf.push_str(END);
                 scratch.label_buf.push_str(sym);
@@ -847,13 +899,18 @@ pub fn assemble_into(
                     let idx = scratch.intern_sym(source, sym);
                     let rec = &mut scratch.sym_records[idx];
                     total_defined += 1;
-                    if (rec.flags & SYM_DEFINED) != 0 || total_defined + total_numeric > MAX_LABELS {
+                    if (rec.flags & SYM_DEFINED) != 0 || total_defined + total_numeric > MAX_LABELS
+                    {
                         return Err(line_error(line_no, "duplicate label or too many labels"));
                     }
                     rec.flags |= SYM_DEFINED;
                     rec.def_sec = sec_idx as u16;
                     let text = &mut sections[sec_idx];
-                    flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+                    flush_batch(
+                        text.encoder_mut(),
+                        &mut scratch.batch_buf,
+                        &mut scratch.batch_line,
+                    )?;
                     text.encoder_mut()
                         .label(sym)
                         .map_err(|e| line_error_display(line_no, &e))?;
@@ -913,7 +970,7 @@ pub fn assemble_into(
     for sec_idx_pos in 0..scratch.sec_order.len() {
         let sec_idx = scratch.sec_order[sec_idx_pos];
         let text = &mut sections[sec_idx];
-        if text.small_pending_fwd != 0 || !text.large_pending_fwd.is_empty() {
+        if text.small_pending_fwd != 0 || text.large_nums.iter().any(|e| e.pending_fwd.is_some()) {
             return Err("undefined forward numeric label".into());
         }
         scratch.ext_scratch.clear();
@@ -939,11 +996,11 @@ pub fn assemble_into(
         let has_exts = !scratch.ext_scratch.is_empty();
         if has_exts {
             let enc = text.encoder_mut();
-            enc.label(TAIL).map_err(|e| e.to_string())?;
-            enc.db(&[0x90; EXT_TAIL_PAD]).map_err(|e| e.to_string())?;
+            enc.label(TAIL).map_err(display_err)?;
+            enc.db(&[0x90; EXT_TAIL_PAD]).map_err(display_err)?;
             for &sym_idx in &scratch.ext_scratch {
                 let sym = resolve_span(source, scratch.sym_records[sym_idx as usize].span);
-                enc.label(sym).map_err(|e| e.to_string())?;
+                enc.label(sym).map_err(display_err)?;
             }
         }
         let code = text
@@ -951,7 +1008,7 @@ pub fn assemble_into(
             .take()
             .ok_or_else(|| String::from("missing assembler encoder"))?
             .finish()
-            .map_err(|e| e.to_string())?;
+            .map_err(display_err)?;
         let real_len = if !has_exts {
             code.len()
         } else {
@@ -1129,10 +1186,16 @@ pub fn assemble_into(
                 flags: RelocationFlags::Elf { r_type: rel.r_type },
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(display_err)?;
     }
     out.clear();
-    elf.emit(out).map_err(|e| e.to_string())
+    elf.emit(out).map_err(display_err)
+}
+
+fn display_err(err: impl core::fmt::Display) -> String {
+    let mut s = String::with_capacity(64);
+    let _ = s.write_fmt(format_args!("{err}"));
+    s
 }
 
 fn emit_intel_instruction(
@@ -1186,7 +1249,11 @@ fn emit_intel_instruction(
         args
     };
     if let Some(bytes) = fma4_lower(op_lo, resolved_args).map_err(|r| line_error(line_no, r))? {
-        flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+        flush_batch(
+            text.encoder_mut(),
+            &mut scratch.batch_buf,
+            &mut scratch.batch_line,
+        )?;
         text.encoder_mut()
             .db(&bytes)
             .map(|_| ())
@@ -1194,7 +1261,11 @@ fn emit_intel_instruction(
     } else if let Some((bytes, len)) =
         system_op_lower(op_lo, resolved_args).map_err(|r| line_error(line_no, r))?
     {
-        flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+        flush_batch(
+            text.encoder_mut(),
+            &mut scratch.batch_buf,
+            &mut scratch.batch_line,
+        )?;
         text.encoder_mut()
             .db(&bytes[..len])
             .map(|_| ())
@@ -1212,7 +1283,11 @@ fn emit_intel_instruction(
         }
         scratch.batch_buf.push('\n');
         if scratch.batch_buf.len() >= BATCH_FLUSH_BYTES {
-            flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+            flush_batch(
+                text.encoder_mut(),
+                &mut scratch.batch_buf,
+                &mut scratch.batch_line,
+            )?;
         }
         Ok(())
     }

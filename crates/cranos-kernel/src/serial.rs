@@ -20,14 +20,15 @@ static mut LOG_WRAPPED: bool = false;
 
 fn push_log_byte(b: u8) {
     unsafe {
-        let pos = *(&raw const LOG_WRITE_POS);
-        (*(&raw mut LOG_RING))[pos] = b;
+        let pos = LOG_WRITE_POS;
+        let ring = &raw mut LOG_RING;
+        (*ring)[pos] = b;
         let next = pos + 1;
         if next >= LOG_RING_CAP {
-            *(&raw mut LOG_WRITE_POS) = 0;
-            *(&raw mut LOG_WRAPPED) = true;
+            LOG_WRITE_POS = 0;
+            LOG_WRAPPED = true;
         } else {
-            *(&raw mut LOG_WRITE_POS) = next;
+            LOG_WRITE_POS = next;
         }
     }
 }
@@ -46,10 +47,10 @@ pub fn recent_logs(max_bytes: usize) -> String {
         core::hint::spin_loop();
     }
     unsafe {
-        let pos = *(&raw const LOG_WRITE_POS);
-        let wrapped = *(&raw const LOG_WRAPPED);
-        let ring = &*(&raw const LOG_RING);
-        copy_log_ring_tail_into(ring, pos, wrapped, take_cap, &mut bytes);
+        let pos = LOG_WRITE_POS;
+        let wrapped = LOG_WRAPPED;
+        let ring = &raw const LOG_RING;
+        copy_log_ring_tail_into(&*ring, pos, wrapped, take_cap, &mut bytes);
     }
     SERIAL_LOCK.store(false, Ordering::Release);
     vec_into_string_lossy(bytes)
@@ -57,13 +58,17 @@ pub fn recent_logs(max_bytes: usize) -> String {
 
 #[inline]
 pub unsafe fn outb(port: u16, val: u8) {
-    unsafe { asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags))
+    };
 }
 
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
     let val: u8;
-    unsafe { asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags))
+    };
     val
 }
 
@@ -82,7 +87,7 @@ pub fn init() {
 
         outb(COM1 + 1, 0x00); // Disable interrupts
         outb(COM1 + 3, 0x80); // Enable DLAB
-        outb(COM1 + 0, 0x01); // 115200 baud divisor low
+        outb(COM1, 0x01); // 115200 baud divisor low
         outb(COM1 + 1, 0x00); // divisor high
         outb(COM1 + 3, 0x03); // 8N1
         outb(COM1 + 2, 0xC7); // Enable FIFO

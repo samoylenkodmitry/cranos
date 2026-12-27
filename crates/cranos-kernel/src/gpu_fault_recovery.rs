@@ -40,7 +40,7 @@ pub fn run_selftest_json() -> String {
     match run_selftest_inner() {
         Ok(report) => report,
         Err(err) => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(96);
             write_gpu_fault_selftest_err_json_into(err, &mut out);
             out
         }
@@ -310,7 +310,7 @@ fn run_selftest_inner() -> Result<String, &'static str> {
         return Err("non-zero resource leak detected after selftest");
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_gpu_fault_selftest_ok_json_into(
         GpuFaultSelftestMetrics {
             checks_passed: 5,

@@ -30,6 +30,7 @@ use cranvr_common::audio::AudioOutput;
 use cranvr_common::codec::StreamCodec;
 use cranvr_common::controls::HandControls;
 use cranvr_common::menu::{Button, Buttons, ChoiceShape, Item, Page, Press, Style, Tone};
+use cranvr_host_core::DesktopWindowEntry;
 use cranvr_host_core::app_model::{
     AppModel, AppSettings, GameEntry, HeadsetInfo, HostPlatform, NativeStatus, PairedHeadset,
     RecordingControls, SteamState, UsbStatus,
@@ -37,7 +38,6 @@ use cranvr_host_core::app_model::{
 use cranvr_host_core::launch::Engine;
 use cranvr_host_core::pages::pages as core_pages;
 use cranvr_host_core::recommend::{LinkSnapshot, RecommendState, StreamPath};
-use cranvr_host_core::DesktopWindowEntry;
 use cranvr_proto::discovery::DEFAULT_PORT;
 use cranvr_proto::identity::{KEY_LEN, to_hex};
 
@@ -342,7 +342,9 @@ pub fn build_pages(
 ) -> Vec<Page> {
     let mut pages = core_pages(settings, model);
     if let Some((headset_name, code)) = pending_approval
-        && let Some(play) = pages.iter_mut().find(|p| p.id == cranvr_host_core::pages::PLAY)
+        && let Some(play) = pages
+            .iter_mut()
+            .find(|p| p.id == cranvr_host_core::pages::PLAY)
     {
         let mut title = String::with_capacity(headset_name.len() + code.len() + 32);
         write_vr_pairing_title_into(&mut title, headset_name, code);

@@ -5,7 +5,7 @@
 
 use alloc::string::String;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use cranos_runtime::fb_kvm_stream_hotpath::{VirtioGpuProbeView, write_virtio_gpu_probe_json};
 use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
@@ -21,6 +21,7 @@ use crate::cpu;
 use crate::gpu_hal;
 use crate::mem;
 use crate::ring0;
+use crate::sync::SpinMutex;
 
 const PCI_CAP_ID_VNDR: u8 = 0x09;
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
@@ -70,10 +71,9 @@ struct VirtioGpuState {
     display_h: u32,
 }
 
-static READY: AtomicBool = AtomicBool::new(false);
 static FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
 static CLAIMED_BDF: AtomicU32 = AtomicU32::new(0);
-static mut STATE: Option<VirtioGpuState> = None;
+static STATE: SpinMutex<Option<VirtioGpuState>> = SpinMutex::new(None);
 
 /// Returns the `(bus, dev, func)` of any `virtio-gpu-pci` device claimed by the kernel driver.
 pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
@@ -155,7 +155,9 @@ fn find_modern_caps(bus: u8, dev: u8, func: u8) -> Result<(u64, u64, u64, u64, u
             let len = ring0::pci_read32(bus, dev, func, ptr + 12) as u64;
             if let Some(bar_base) = pci_read_bar(bus, dev, func, bar) {
                 match cfg_type {
-                    VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => common = Some((bar_base + off, len.max(0x40))),
+                    VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => {
+                        common = Some((bar_base + off, len.max(0x40)))
+                    }
                     VIRTIO_PCI_CAP_NOTIFY_CFG if notify.is_none() => {
                         let mult = ring0::pci_read32(bus, dev, func, ptr + 16);
                         notify = Some((bar_base + off, len.max(4), mult));
@@ -167,14 +169,17 @@ fn find_modern_caps(bus: u8, dev: u8, func: u8) -> Result<(u64, u64, u64, u64, u
         ptr = next;
     }
     let (c_pa, c_len) = common.ok_or_else(|| String::from("virtio-gpu missing COMMON_CFG cap"))?;
-    let (n_pa, n_len, n_mult) = notify.ok_or_else(|| String::from("virtio-gpu missing NOTIFY_CFG cap"))?;
+    let (n_pa, n_len, n_mult) =
+        notify.ok_or_else(|| String::from("virtio-gpu missing NOTIFY_CFG cap"))?;
     Ok((c_pa, c_len, n_pa, n_len, n_mult))
 }
 
 impl VirtioGpuState {
     fn submit_cmd(&mut self, req: &[u8], resp: &mut [u8]) -> Result<u32, String> {
         if req.len() > 4096 || resp.len() < 24 || resp.len() > 4096 {
-            return Err(String::from("virtio-gpu controlq payload size out of bounds"));
+            return Err(String::from(
+                "virtio-gpu controlq payload size out of bounds",
+            ));
         }
         unsafe {
             core::ptr::copy_nonoverlapping(req.as_ptr(), self.req_pa as *mut u8, req.len());
@@ -215,7 +220,11 @@ impl VirtioGpuState {
             }
             fence(Ordering::SeqCst);
             self.last_used_idx = self.last_used_idx.wrapping_add(1);
-            core::ptr::copy_nonoverlapping(self.resp_pa as *const u8, resp.as_mut_ptr(), resp.len());
+            core::ptr::copy_nonoverlapping(
+                self.resp_pa as *const u8,
+                resp.as_mut_ptr(),
+                resp.len(),
+            );
         }
         Ok(u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]))
     }
@@ -309,12 +318,7 @@ impl VirtioGpuState {
     }
 }
 
-fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
-    if READY.load(Ordering::Acquire)
-        && let Some(st) = unsafe { (*(&raw mut STATE)).as_mut() }
-    {
-        return Ok(st);
-    }
+fn init_state() -> Result<VirtioGpuState, String> {
     let devs = gpu_hal::pci_probe_virtio_gpu();
     let &(bus, dev, func, _) = devs
         .iter()
@@ -342,10 +346,16 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
     let cmd = ring0::pci_read32(bus, dev, func, 0x04);
     crate::pci::pci_write32(bus, dev, func, 0x04, cmd | 0x0406);
     let (c_pa, c_len, n_pa, n_len, n_mult) = find_modern_caps(bus, dev, func)?;
-    ring0::map_mmio_uc(c_pa & !0xFFFu64, ((c_pa & 0xFFF) + c_len + 0xFFF) & !0xFFFu64)
-        .map_err(String::from)?;
-    ring0::map_mmio_uc(n_pa & !0xFFFu64, ((n_pa & 0xFFF) + n_len + 0xFFF) & !0xFFFu64)
-        .map_err(String::from)?;
+    ring0::map_mmio_uc(
+        c_pa & !0xFFFu64,
+        ((c_pa & 0xFFF) + c_len + 0xFFF) & !0xFFFu64,
+    )
+    .map_err(String::from)?;
+    ring0::map_mmio_uc(
+        n_pa & !0xFFFu64,
+        ((n_pa & 0xFFF) + n_len + 0xFFF) & !0xFFFu64,
+    )
+    .map_err(String::from)?;
 
     let (qsize, notify_off) = unsafe {
         wr8(c_pa + 0x14, 0);
@@ -357,7 +367,7 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
         }
         wr8(c_pa + 0x14, STATUS_ACKNOWLEDGE);
         wr8(c_pa + 0x14, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-        wr32(c_pa + 0x00, 1);
+        wr32(c_pa, 1);
         let hi_feat = rd32(c_pa + 0x04);
         if (hi_feat & 1) == 0 {
             return Err(String::from("virtio-gpu missing VIRTIO_F_VERSION_1"));
@@ -366,7 +376,10 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
         wr32(c_pa + 0x0C, 0);
         wr32(c_pa + 0x08, 1);
         wr32(c_pa + 0x0C, 1);
-        wr8(c_pa + 0x14, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
+        wr8(
+            c_pa + 0x14,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
         if (rd8(c_pa + 0x14) & STATUS_FEATURES_OK) == 0 {
             return Err(String::from("virtio-gpu rejected VIRTIO_F_VERSION_1"));
         }
@@ -400,57 +413,64 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
             c_pa + 0x14,
             STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
         );
-        STATE = Some(VirtioGpuState {
-            bus,
-            dev,
-            func,
-            notify_addr,
-            qsize,
-            desc_pa,
-            avail_pa,
-            used_pa,
-            req_pa,
-            resp_pa,
-            avail_idx: 0,
-            last_used_idx: 0,
-            next_res_id: 1,
-            active_res_id: 0,
-            active_w: 0,
-            active_h: 0,
-            backing_pa: 0,
-            backing_cap: 0,
-            display_w: 0,
-            display_h: 0,
-        });
     }
-    READY.store(true, Ordering::Release);
     claim_guard.0 = false;
-    let st = unsafe { (*(&raw mut STATE)).as_mut().unwrap() };
-    let _ = st.query_display_info();
-    Ok(st)
+    let mut state = VirtioGpuState {
+        bus,
+        dev,
+        func,
+        notify_addr,
+        qsize,
+        desc_pa,
+        avail_pa,
+        used_pa,
+        req_pa,
+        resp_pa,
+        avail_idx: 0,
+        last_used_idx: 0,
+        next_res_id: 1,
+        active_res_id: 0,
+        active_w: 0,
+        active_h: 0,
+        backing_pa: 0,
+        backing_cap: 0,
+        display_w: 0,
+        display_h: 0,
+    };
+    let _ = state.query_display_info();
+    Ok(state)
+}
+
+fn with_state<T>(f: impl FnOnce(&mut VirtioGpuState) -> Result<T, String>) -> Result<T, String> {
+    let mut guard = STATE.lock();
+    if let Some(st) = guard.as_mut() {
+        return f(st);
+    }
+    let state = init_state()?;
+    let st = guard.insert(state);
+    f(st)
 }
 
 /// Presents a tightly packed 2D `RGBA8` or `BGRA8` buffer to `virtio-gpu` scanout 0.
-#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "desktop-demo", feature = "wgpu-custom")),
+    allow(dead_code)
+)]
 pub fn present_2d(width: u32, height: u32, pixels: &[u8], bgra: bool) -> Result<u64, String> {
-    let st = ensure_init()?;
-    st.present(width, height, pixels, bgra)
+    with_state(|st| st.present(width, height, pixels, bgra))
 }
 
 /// Exercises `virtio-gpu` 1.0 `controlq` discovery, `GET_DISPLAY_INFO`, `RESOURCE_CREATE_2D`,
 /// `RESOURCE_ATTACH_BACKING`, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, and `RESOURCE_FLUSH`.
 pub fn run_probe() -> Result<String, String> {
-    let st = ensure_init()?;
-    let (dw, dh) = st.query_display_info()?;
-    let mut px = alloc::vec![0u8; 64 * 64 * 4];
-    for c in px.chunks_exact_mut(4) {
-        c.copy_from_slice(&[40, 180, 220, 255]);
-    }
-    let elapsed_us = st.present(64, 64, &px, false)?;
-    let mut out = String::with_capacity(256);
-    write_virtio_gpu_probe_json(
-        &mut out,
-        &VirtioGpuProbeView {
+    let view = with_state(|st| {
+        let (dw, dh) = st.query_display_info()?;
+        let mut px = alloc::vec![0u8; 64 * 64 * 4];
+        for c in px.as_chunks_mut::<4>().0 {
+            *c = [40, 180, 220, 255];
+        }
+        let elapsed_us = st.present(64, 64, &px, false)?;
+        Ok(VirtioGpuProbeView {
             bus: st.bus,
             dev: st.dev,
             func: st.func,
@@ -460,7 +480,9 @@ pub fn run_probe() -> Result<String, String> {
             resource_id: st.active_res_id,
             present_us: elapsed_us,
             flushes: FLUSH_COUNT.load(Ordering::Relaxed),
-        },
-    );
+        })
+    })?;
+    let mut out = String::with_capacity(256);
+    write_virtio_gpu_probe_json(&mut out, &view);
     Ok(out)
 }

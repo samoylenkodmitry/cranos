@@ -26,6 +26,7 @@ use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
 use crate::cpu;
 use crate::live_window::{self, Lease};
 use crate::net::NetTcpStream;
+use crate::sync::SpinMutex;
 
 const CMD_PULL_FRAME: u8 = 1;
 const CMD_CLOSE: u8 = 5;
@@ -36,11 +37,21 @@ const IO_TIMEOUT_MS: u64 = 4_000;
 /// Deferred control operation executed on the main loop outside `NetStack`'s active borrow.
 pub enum RemoteWindowCmd {
     /// Connects to a `CRNW` v1 server at `ip:port` and sets the screen placement origin.
-    Connect { ip: [u8; 4], port: u16, x: u32, y: u32 },
+    Connect {
+        ip: [u8; 4],
+        port: u16,
+        x: u32,
+        y: u32,
+    },
     /// Requests one frame and optionally blits it to the active framebuffer.
     Pull { present: bool },
     /// Sends a pointer move (`2`), pointer button (`3`), or key (`4`) event.
-    Input { kind: u8, flags: u16, a: i32, b: i32 },
+    Input {
+        kind: u8,
+        flags: u16,
+        a: i32,
+        b: i32,
+    },
     /// Notifies the host, closes the TCP stream, and frees the retained frame buffer.
     Disconnect,
 }
@@ -62,7 +73,7 @@ struct Session {
     display: Option<Lease>,
 }
 
-static mut SESSION: Option<Session> = None;
+static SESSION: SpinMutex<Option<Session>> = SpinMutex::new(None);
 
 fn read_exact(stream: &mut NetTcpStream, dst: &mut [u8], timeout_ms: u64) -> Result<(), String> {
     let mut got = 0usize;
@@ -85,14 +96,18 @@ pub fn parse_input_kind(raw: &str) -> Option<u8> {
     remote_window_parse_input_kind(raw)
 }
 
+fn close_session(mut s: Session, notify_peer: bool) {
+    if notify_peer {
+        let pkt = encode_crnw_packet(CMD_CLOSE, 0, 0, 0);
+        let _ = s.stream.write_all(&pkt);
+    }
+    s.stream.close();
+}
+
 pub fn close_active(notify_peer: bool) {
-    let prev = unsafe { (*(&raw mut SESSION)).take() };
-    if let Some(mut s) = prev {
-        if notify_peer {
-            let pkt = encode_crnw_packet(CMD_CLOSE, 0, 0, 0);
-            let _ = s.stream.write_all(&pkt);
-        }
-        s.stream.close();
+    let prev = SESSION.lock().take();
+    if let Some(s) = prev {
+        close_session(s, notify_peer);
     }
 }
 
@@ -102,55 +117,55 @@ fn connect(ip: [u8; 4], port: u16, x: u32, y: u32) -> Result<String, String> {
     }
     close_active(true);
     let stream = NetTcpStream::connect(ip, port, IO_TIMEOUT_MS)?;
-    unsafe {
-        SESSION = Some(Session {
-            stream,
-            ip,
-            port,
-            dst_x: x,
-            dst_y: y,
-            width: 0,
-            height: 0,
-            seq: 0,
-            frames: 0,
-            events_sent: 0,
-            last_pull_us: 0,
-            frame_rgba: Vec::new(),
-            present_rgba: Vec::new(),
-            display: None,
-        });
-    }
+    *SESSION.lock() = Some(Session {
+        stream,
+        ip,
+        port,
+        dst_x: x,
+        dst_y: y,
+        width: 0,
+        height: 0,
+        seq: 0,
+        frames: 0,
+        events_sent: 0,
+        last_pull_us: 0,
+        frame_rgba: Vec::new(),
+        present_rgba: Vec::new(),
+        display: None,
+    });
     Ok(status_json())
 }
 
 fn pull(present: bool) -> Result<String, String> {
-    let s = unsafe { (*(&raw mut SESSION)).as_mut() }
+    let mut s = SESSION
+        .lock()
+        .take()
         .ok_or_else(|| String::from("no active remote window session"))?;
     let t0 = cpu::now_nanos();
     let req = encode_crnw_packet(CMD_PULL_FRAME, 0, 0, 0);
     if let Err(err) = s.stream.write_all(&req) {
-        close_active(false);
+        close_session(s, false);
         return Err(err);
     }
     let mut hdr = [0u8; HEADER_BYTES];
     if let Err(err) = read_exact(&mut s.stream, &mut hdr, IO_TIMEOUT_MS) {
-        close_active(false);
+        close_session(s, false);
         return Err(err);
     }
     let parsed = match parse_crnf_header(&hdr) {
         Ok(h) => h,
         Err(CrnfHeaderError::InvalidHeader) => {
-            close_active(false);
+            close_session(s, false);
             return Err(String::from("invalid CRNF frame header"));
         }
         Err(CrnfHeaderError::UnsupportedFormat(fmt)) => {
-            close_active(false);
+            close_session(s, false);
             let mut msg = String::with_capacity(48);
             write_remote_unsupported_fmt_err_into(&mut msg, u32::from(fmt));
             return Err(msg);
         }
         Err(CrnfHeaderError::DimensionsOutOfRange { width, height }) => {
-            close_active(false);
+            close_session(s, false);
             let mut msg = String::with_capacity(64);
             write_remote_dims_err_into(&mut msg, width, height);
             return Err(msg);
@@ -162,19 +177,23 @@ fn pull(present: bool) -> Result<String, String> {
     let payload_len = parsed.payload_bytes;
     let mut len_buf = [0u8; 4];
     if let Err(err) = read_exact(&mut s.stream, &mut len_buf, IO_TIMEOUT_MS) {
-        close_active(false);
+        close_session(s, false);
         return Err(err);
     }
     let wire_len = u32::from_le_bytes(len_buf) as usize;
     if !remote_window_validate_frame_payload(wire_len, payload_len) {
-        close_active(false);
+        close_session(s, false);
         let mut msg = String::with_capacity(72);
         write_remote_len_mismatch_err_into(&mut msg, wire_len, payload_len);
         return Err(msg);
     }
     s.frame_rgba.resize(payload_len, 0);
-    if let Err(err) = read_exact(&mut s.stream, &mut s.frame_rgba[..payload_len], IO_TIMEOUT_MS) {
-        close_active(false);
+    if let Err(err) = read_exact(
+        &mut s.stream,
+        &mut s.frame_rgba[..payload_len],
+        IO_TIMEOUT_MS,
+    ) {
+        close_session(s, false);
         return Err(err);
     }
     if parsed.is_bgra {
@@ -187,11 +206,18 @@ fn pull(present: bool) -> Result<String, String> {
     s.last_pull_us = remote_window_elapsed_us(t0, cpu::now_nanos());
     if present {
         if s.display.is_none() {
-            s.display = Some(Lease::attach(0, Some((s.dst_x, s.dst_y)))?);
+            match Lease::attach(0, Some((s.dst_x, s.dst_y))) {
+                Ok(lease) => s.display = Some(lease),
+                Err(err) => {
+                    *SESSION.lock() = Some(s);
+                    return Err(String::from(err));
+                }
+            }
         }
         let id = s.display.as_ref().unwrap().0;
         remote_window_copy_rgba_into(&mut s.present_rgba, &s.frame_rgba);
         if !live_window::publish(id, w, h, &mut s.present_rgba) {
+            *SESSION.lock() = Some(s);
             return Err("remote surface retired".into());
         }
     }
@@ -213,6 +239,7 @@ fn pull(present: bool) -> Result<String, String> {
             fnv1a64: hash,
         },
     );
+    *SESSION.lock() = Some(s);
     Ok(out)
 }
 
@@ -220,16 +247,19 @@ fn send_input(kind: u8, flags: u16, a: i32, b: i32) -> Result<String, String> {
     if !remote_window_is_valid_input_kind(kind) {
         return Err(String::from("remote input kind must be 2, 3, or 4"));
     }
-    let s = unsafe { (*(&raw mut SESSION)).as_mut() }
+    let mut s = SESSION
+        .lock()
+        .take()
         .ok_or_else(|| String::from("no active remote window session"))?;
     let pkt = encode_crnw_packet(kind, flags, a, b);
     if let Err(err) = s.stream.write_all(&pkt) {
-        close_active(false);
+        close_session(s, false);
         return Err(err);
     }
     s.events_sent = s.events_sent.saturating_add(1);
     let mut out = String::with_capacity(128);
     write_remote_window_input_json(&mut out, kind, flags, a, b, s.events_sent);
+    *SESSION.lock() = Some(s);
     Ok(out)
 }
 
@@ -248,17 +278,24 @@ pub fn execute(cmd: RemoteWindowCmd) -> Result<String, String> {
 
 /// Encodes the most recently received remote frame as a 24-bit top-down BGR BMP image.
 pub fn screenshot_bmp() -> Option<Vec<u8>> {
-    let s = unsafe { (*(&raw const SESSION)).as_ref() }?;
+    let guard = SESSION.lock();
+    let s = guard.as_ref()?;
     if !remote_window_has_complete_frame(s.width, s.height, s.frame_rgba.len()) {
         return None;
     }
-    Some(crate::fb::encode_topdown_bmp(s.width, s.height, &s.frame_rgba, false))
+    Some(crate::fb::encode_topdown_bmp(
+        s.width,
+        s.height,
+        &s.frame_rgba,
+        false,
+    ))
 }
 
 /// Returns JSON status of the active remote window streaming session.
 pub fn status_json() -> String {
     let mut out = String::with_capacity(256);
-    let view = unsafe { (*(&raw const SESSION)).as_ref() }.map(|s| RemoteWindowStatusView {
+    let guard = SESSION.lock();
+    let view = guard.as_ref().map(|s| RemoteWindowStatusView {
         ip: s.ip,
         port: s.port,
         dst_x: s.dst_x,

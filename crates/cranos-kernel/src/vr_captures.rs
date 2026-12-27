@@ -7,7 +7,7 @@
 //!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>`. A job of the desktop core
 //!   gives each of them to a FAT volume with enough space while the desktop goes on. See [`poll`].
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -67,13 +67,13 @@ pub fn load_or_create_identity() -> Identity {
         // Fallback entropy from monotonic TSC if RDRAND is unavailable.
         let mut seed = [0u8; KEY_LEN];
         let mut x = cpu::now_nanos() ^ 0x9E37_79B9_7F4A_7C15;
-        for chunk in seed.chunks_exact_mut(8) {
+        for chunk in seed.as_chunks_mut::<8>().0 {
             x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = x;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes());
+            *chunk = z.to_le_bytes();
         }
         Identity::from_seed(seed)
     });
@@ -136,8 +136,8 @@ fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
     out
 }
 
-/// Adds the pictures and the recordings of the disks to the list. Only a remote request needs the list. The
-/// first one waits for the disks.
+// Adds the pictures and the recordings of the disks to the list. Only a remote request needs the list. The
+// first one waits for the disks.
 fn ensure_hydrated() {
     if store_lock().is_hydrated() {
         return;
@@ -205,13 +205,13 @@ pub enum Then {
 
 enum Step {
     New,
-    /// The search for the volume.
+    // The search for the volume.
     Search(Look<Result<CaptureTarget, &'static str>>),
-    /// The writer of the volume has the file. The number belongs to [`fat32::result`].
+    // The writer of the volume has the file. The number belongs to [`fat32::result`].
     Write(u64, CaptureTarget),
 }
 
-/// A capture on its way to the disk.
+// A capture on its way to the disk.
 struct Job {
     name: String,
     kind: &'static str,
@@ -223,7 +223,7 @@ struct Job {
 }
 
 impl Job {
-    /// Gives the file to the writer of the volume.
+    // Gives the file to the writer of the volume.
     fn write(&mut self, mut target: CaptureTarget) -> Result<Option<String>, &'static str> {
         join_slash_into(&mut target.full_path, &target.full_dir, &self.name);
         let number = fat32::save_new(
@@ -238,8 +238,10 @@ impl Job {
 
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static HEADSET_NOTES: Mutex<VecDeque<(CaptureKind, String)>> = Mutex::new(VecDeque::new());
-/// Per-client results of remote requests in [`Then::AnswerAll`]: `(persisted, failed)`.
-static TRIED: Mutex<BTreeMap<(usize, u64), (usize, usize)>> = Mutex::new(BTreeMap::new());
+type AnswerAllEntry = ((usize, u64), (usize, usize));
+
+// Per-client results of remote requests in [`Then::AnswerAll`]: `(persisted, failed)`.
+static TRIED: Mutex<Vec<AnswerAllEntry>> = Mutex::new(Vec::new());
 
 fn lock<T>(what: &'static Mutex<T>) -> MutexGuard<'static, T> {
     what.lock().unwrap_or_else(|e| e.into_inner())
@@ -397,14 +399,20 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
             let key = (client.conn_idx, client.token);
             let counts = {
                 let mut tried = lock(&TRIED);
-                let counts = tried.entry(key).or_insert((0, 0));
+                let pos = match tried.iter().position(|&(k, _)| k == key) {
+                    Some(i) => i,
+                    None => {
+                        tried.push((key, (0, 0)));
+                        tried.len() - 1
+                    }
+                };
                 if saved.persisted_path.is_some() {
-                    counts.0 += 1;
+                    tried[pos].1.0 += 1;
                 } else {
-                    counts.1 += 1;
+                    tried[pos].1.1 += 1;
                 }
                 if last_try {
-                    tried.remove(&key).unwrap_or((0, 0))
+                    tried.swap_remove(pos).1
                 } else {
                     return;
                 }
@@ -498,7 +506,7 @@ pub fn read_capture(name: &str) -> Option<(&'static str, Arc<Vec<u8>>)> {
     match found {
         CaptureLookup::Cached(content_type, bytes) => Some((content_type, bytes)),
         CaptureLookup::Disk(content_type, path, size_bytes) => {
-            let limit = size_bytes.max(1).min(MAX_SINGLE_CAPTURE_BYTES);
+            let limit = size_bytes.clamp(1, MAX_SINGLE_CAPTURE_BYTES);
             fat32::read_complete(&path, limit)
                 .ok()
                 .map(|bytes| (content_type, Arc::new(bytes)))
@@ -743,7 +751,7 @@ pub enum ClientCaptureNotice {
         kind: CaptureKind,
         message: String,
     },
-    /// The file is here and goes to the disk. [`take_headset_note`] has the result.
+    // The file is here and goes to the disk. [`take_headset_note`] has the result.
     Received(CaptureKind),
 }
 
@@ -842,9 +850,7 @@ impl BareMetalClientCaptureReceiver {
                 None
             }
             ClientCaptureEvent::FileChunk { transfer_id, data } => {
-                let Some(tx) = self.transfers.get_mut(&transfer_id) else {
-                    return None;
-                };
+                let tx = self.transfers.get_mut(&transfer_id)?;
                 if tx.data.len().saturating_add(data.len()) > tx.expected_bytes {
                     let kind = tx.kind;
                     self.transfers.remove(&transfer_id);

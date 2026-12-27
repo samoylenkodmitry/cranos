@@ -1,17 +1,7 @@
-//! The clock of a Windows container.
-//!
-//! A container goes on from a stored Windows, so its clock shows the time of the store. Windows reads the
-//! clock of the computer only once in an hour. `CRANOS.EXE --service` asks CranOS for the time once in a
-//! second and corrects a difference of half a second. A Linux container does the same (`host_clock.h`).
-//! CranOS adds the service only to the settings of the container.
-
-/// The CPUID page with the time of CranOS, see `cranos_runtime::win_platform::clock_page`.
 pub const PAGE: u32 = 0x4000_0100;
 const NAME: [u32; 2] = [u32::from_le_bytes(*b"Cran"), u32::from_le_bytes(*b"OS t")];
 const LIMIT_NS: u64 = 500_000_000;
 
-/// The time of CranOS from its page, in nanoseconds since 1970. `None`: this is no computer of CranOS, or
-/// CranOS does not know the time.
 pub fn time_of([low, high, name @ ..]: [u32; 4]) -> Option<u64> {
     let ns = u64::from(high) << 32 | u64::from(low);
     (name == NAME && ns != 0).then_some(ns)
@@ -102,13 +92,11 @@ mod win32 {
 
     const SERVICE: &str = "CranOS";
     const EVENT: &str = r"Global\CranOSClock";
-    /// The system has all rights. A signed-in program can wake the service and nothing more.
     const RIGHTS: &str = "D:(A;;GA;;;SY)(A;;0x2;;;AU)";
     const SERVICE_W: [u16; SERVICE.len() + 1] = ascii_to_utf16_nul(SERVICE.as_bytes());
     const EVENT_W: [u16; EVENT.len() + 1] = ascii_to_utf16_nul(EVENT.as_bytes());
     const RIGHTS_W: [u16; RIGHTS.len() + 1] = ascii_to_utf16_nul(RIGHTS.as_bytes());
     const EVENT_MODIFY_STATE: u32 = 2;
-    /// Between the years 1601 and 1970, in steps of 100 ns.
     const EPOCH: u64 = 116_444_736_000_000_000;
     const STOPPED: u32 = 1;
     const RUNNING: u32 = 4;
@@ -121,7 +109,6 @@ mod win32 {
         time_of([page.eax, page.ebx, page.ecx, page.edx])
     }
 
-    /// The clock of this Windows in nanoseconds since 1970.
     pub fn own_ns() -> u64 {
         let mut time = 0;
         unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
@@ -140,8 +127,6 @@ mod win32 {
         }
     }
 
-    /// Wakes the service and waits until the clock is right. A program of a new container must not see the
-    /// time of the store.
     pub fn wait_until_right() {
         let begin = Instant::now();
         while right_ns().is_some_and(|right| is_wrong(own_ns(), right))
@@ -217,7 +202,6 @@ mod win32 {
         }
     }
 
-    /// Runs as the service of Windows until Windows stops it. A program that computes must not hold up the clock.
     pub fn serve() {
         const HIGH_PRIORITY_CLASS: u32 = 0x80;
         unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };

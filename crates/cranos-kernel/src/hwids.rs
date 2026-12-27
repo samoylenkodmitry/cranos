@@ -95,7 +95,11 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
     }
 }
 
-fn with_db<R>(slot: &Mutex<Option<CachedIds>>, paths: &[&str], f: impl FnOnce(&CachedIds) -> R) -> R {
+fn with_db<R>(
+    slot: &Mutex<Option<CachedIds>>,
+    paths: &[&str],
+    f: impl FnOnce(&CachedIds) -> R,
+) -> R {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     let db = guard.get_or_insert_with(|| load_first_db(paths));
     f(db)
@@ -180,7 +184,10 @@ pub fn query_ids(
         if let Some(v) = vendor {
             let mut out = String::with_capacity(96);
             write_hwids_vendor_prefix_into(&mut out, v, device);
-            if !db.index.lookup_vendor_into(&db.text, v, device, subsys, &mut out) {
+            if !db
+                .index
+                .lookup_vendor_into(&db.text, v, device, subsys, &mut out)
+            {
                 out.push_str("not listed");
             }
             write_hwids_source_suffix_into(&mut out, src);

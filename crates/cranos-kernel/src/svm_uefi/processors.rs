@@ -19,10 +19,8 @@ use cranos_runtime::windows_container::MOST_PROCESSORS;
 
 use super::*;
 
-/// The control blocks of the other processors. Only one UEFI guest runs at a time.
 static MORE_BLOCKS: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
-/// How often a processor waited for the lock of the guest.
 pub(super) static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LONGEST_LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -43,10 +41,14 @@ pub fn setting() -> Setting {
     let aps = crate::smp::guest_aps();
     let next = windows_processor_count_for_cores(wanted, aps);
     let too_few = format_too_few_cores_reason(wanted, aps);
-    Setting { wanted, next, stored: stored::processors(), too_few }
+    Setting {
+        wanted,
+        next,
+        stored: stored::processors(),
+        too_few,
+    }
 }
 
-/// Lock-free / zero-alloc processor core policy probe for periodic polling ticks.
 #[inline]
 pub(super) fn poll_core_policy() -> (usize, usize, usize) {
     let wanted = crate::system_config::windows_processors();
@@ -54,14 +56,13 @@ pub(super) fn poll_core_policy() -> (usize, usize, usize) {
     (wanted, aps, windows_processor_count_for_cores(wanted, aps))
 }
 
-/// The number of processors for a guest that starts its firmware. A test asks for a number of its own, also on a
-/// computer with too few cores.
 pub(super) fn count_for_firmware(own: Option<usize>) -> usize {
-    own.map_or_else(|| poll_core_policy().2, |count| count.clamp(1, MOST_PROCESSORS))
+    own.map_or_else(
+        || poll_core_policy().2,
+        |count| count.clamp(1, MOST_PROCESSORS),
+    )
 }
 
-/// Streams `/vm/uefi/status` `processors` JSON on a stack buffer directly into `f`, releasing
-/// `windows_base`'s lock before invoking `f`.
 pub(super) fn with_status_json<R>(running: Option<usize>, f: impl FnOnce(&str) -> R) -> R {
     let ticks_per_us = (cpu::tsc_hz() / 1_000_000).max(1);
     let (setting, guest_aps, next) = poll_core_policy();
@@ -92,14 +93,9 @@ pub(super) fn with_status_json<R>(running: Option<usize>, f: impl FnOnce(&str) -
     }
 }
 
-/// The part of a guest that belongs to one processor. Its core uses it, or the holder of the lock while the
-/// processor is outside of the guest.
-///
-/// `XSAVEOPT64` and `XSAVE64` need an address on a line of 64 bytes.
 #[repr(C, align(64))]
 pub(super) struct Processor {
     pub(super) id: usize,
-    /// The last core and the number of the address space there.
     place: Option<(u32, u32)>,
     pub(super) host_xs: XsaveState,
     pub(super) guest_xs: XsaveState,
@@ -110,21 +106,14 @@ pub(super) struct Processor {
     pub(super) tsc_aux: u64,
     pub(super) spec_ctrl: u64,
     pub(super) hlt: VcpuHltController,
-    /// The page of Hyper-V for this processor. The first processor has it in [`HyperVState`].
     pub(super) assist_page: u64,
-    /// The moves of guest memory after which this processor forgot its old addresses.
     pub(super) flushed_moves: u64,
-    /// The last change of the page table for which this processor forgot its old addresses.
     known_change: u64,
     pub(super) slice_exits: u32,
     pub(super) slice_start_ns: u64,
-    /// The guest waits for something that another processor must do first.
     pub(super) gives_way: bool,
-    /// All wakes before the last look at the events.
     pub(super) wakes: u64,
-    /// The time at which [`LONGEST_REST_NS`] ends the last rest, when the rest has no earlier end of its own.
     pub(super) long_rest: Option<u64>,
-    /// Such a rest took the whole time without a wake. An interrupt in the next step is then an unseen event.
     pub(super) overslept: bool,
 }
 
@@ -154,7 +143,6 @@ impl Processor {
         }
     }
 
-    /// The core can still have addresses from an earlier turn, and they can be old.
     unsafe fn come_to(&mut self, core: &mut Turn) {
         let place = Some((core.apic_id, core.asid));
         if core::mem::take(&mut core.flush) || self.place != place {
@@ -166,13 +154,12 @@ impl Processor {
         }
     }
 
-    /// The state after a reset: 16 bit code from `base` + `rip`.
-    ///
-    /// # Safety
-    /// The processor is outside of the guest.
     pub(super) unsafe fn stand_at(&mut self, selector: u16, base: u64, rip: u64) {
         let vmcb = self.vmcb;
-        self.regs = GuestRegs { rdx: 0x0000_0600, ..Default::default() };
+        self.regs = GuestRegs {
+            rdx: 0x0000_0600,
+            ..Default::default()
+        };
         self.hlt = VcpuHltController::new();
         unsafe {
             wr_u64(vmcb, VMCB_EVENTINJ, 0);
@@ -199,10 +186,6 @@ impl Processor {
         }
     }
 
-    /// Another processor sent the start message with the number of a page.
-    ///
-    /// # Safety
-    /// See [`Self::stand_at`].
     pub(super) unsafe fn start_at(&mut self, page: u8, base_int_ctl: u32) {
         unsafe {
             self.stand_at(u16::from(page) << 8, u64::from(page) << 12, 0);
@@ -212,23 +195,20 @@ impl Processor {
     }
 }
 
-/// Knows which processors are inside the guest.
 struct InGuest {
     changes: Changes,
     places: Vec<(Inside, AtomicU32)>,
 }
 
 impl InGuest {
-    /// Returns when no processor is inside the guest. The caller is outside and holds the lock of the guest, so
-    /// nobody goes in before it gives the lock back. Each processor then forgets its old addresses first.
     fn leave(&self) {
-        self.changes.leave_old(self.places.iter().map(|(inside, _)| inside), |id| {
-            crate::smp::wake_ap(self.places[id].1.load(Ordering::Acquire));
-        });
+        self.changes
+            .leave_old(self.places.iter().map(|(inside, _)| inside), |id| {
+                crate::smp::wake_ap(self.places[id].1.load(Ordering::Acquire));
+            });
     }
 }
 
-/// All processors of one guest.
 pub(super) struct Processors {
     all: Vec<UnsafeCell<Box<Processor>>>,
     in_guest: Arc<InGuest>,
@@ -242,38 +222,45 @@ impl Processors {
     pub(super) fn new(count: usize, first_block: u64) -> Result<Self, String> {
         let mut more = MORE_BLOCKS.lock();
         while more.len() + 1 < count {
-            let block = mem::alloc_dma_zeroed(4096, 4096).ok_or("no memory for another processor of the guest")?;
+            let block = mem::alloc_dma_zeroed(4096, 4096)
+                .ok_or("no memory for another processor of the guest")?;
             more.push(block);
         }
-        let blocks = core::iter::once(first_block).chain(more.iter().copied()).take(count);
+        let blocks = core::iter::once(first_block)
+            .chain(more.iter().copied())
+            .take(count);
         let mut all = Vec::with_capacity(count);
         for (id, block) in blocks.enumerate() {
             all.push(UnsafeCell::new(Box::new(Processor::new(id, block))));
         }
-        let places = (0..all.len()).map(|_| (Inside::new(), AtomicU32::new(u32::MAX))).collect();
-        Ok(Self { all, in_guest: Arc::new(InGuest { changes: Changes::new(), places }) })
+        let mut places = Vec::with_capacity(all.len());
+        for _ in 0..all.len() {
+            places.push((Inside::new(), AtomicU32::new(u32::MAX)));
+        }
+        Ok(Self {
+            all,
+            in_guest: Arc::new(InGuest {
+                changes: Changes::new(),
+                places,
+            }),
+        })
     }
 
     pub(super) fn count(&self) -> usize {
         self.all.len()
     }
 
-    /// # Safety
-    /// The caller holds the lock of the guest, and this processor is outside of it. Or the caller is the core of
-    /// this processor and runs it. The caller has no other reference to this processor.
     #[allow(clippy::mut_from_ref)]
     pub(super) unsafe fn at(&self, id: usize) -> &mut Processor {
         unsafe { &mut *self.all[id].get() }
     }
 
-    /// See [`InGuest::leave`].
     pub(super) fn others_leave(&self) {
         if self.count() > 1 {
             self.in_guest.leave();
         }
     }
 
-    /// The memory of the guest calls this before a page gets another place.
     pub(super) fn guard(&self, npt: NptTable) -> NptTable {
         if self.count() == 1 {
             return npt;
@@ -282,16 +269,17 @@ impl Processors {
         npt.with_others(move || in_guest.leave())
     }
 
-    /// All processors before the first instruction after the power-on. Nobody is inside the guest.
     pub(super) unsafe fn power_on(&self) {
         for id in 0..self.count() {
             let p = unsafe { self.at(id) };
             // The number of the last change goes on, because `changes` does.
-            *p = Processor { known_change: p.known_change, ..Processor::new(id, p.vmcb) };
+            *p = Processor {
+                known_change: p.known_change,
+                ..Processor::new(id, p.vmcb)
+            };
         }
     }
 
-    /// The processor goes into the guest as its next step. `true`: it must forget its old addresses first.
     pub(super) fn enters(&self, p: &mut Processor, core: &Turn) -> bool {
         let (inside, apic_id) = &self.in_guest.places[p.id];
         apic_id.store(core.apic_id, Ordering::Release);
@@ -303,32 +291,29 @@ impl Processors {
     }
 }
 
-/// What a processor did before it took the lock of its guest.
 #[derive(Clone, Copy)]
 enum CameFrom {
-    /// It just got its core.
     Outside,
-    /// It ran the guest in the start with this number.
     Guest(u64),
-    /// It read blocks of an image, see [`super::Fetch`].
     Disk,
 }
 
-/// The whole life of a guest, from the first start to the end after its last reset.
 pub(super) struct Run<'a> {
     pub(super) guest: Guest<'a>,
     pub(super) copy: Option<Arc<stored::StoredGuest>>,
     pub(super) now: Option<Boot>,
-    /// Counts the starts. A processor that ran the guest in an earlier start forgets what the guest wanted.
     pub(super) starts: u64,
     pub(super) result: Option<Result<String, String>>,
 }
 
 impl Run<'_> {
-    /// Goes on with one processor up to its entry into the guest (`None`) or to the end of its turn. `came` tells
-    /// what it did before. A core of the guest also starts and closes it, because this takes
-    /// long. [`Slice::Ended`] comes with the result.
-    fn go_on(&mut self, all: &Processors, id: usize, core: &mut Turn, came: CameFrom) -> Option<Slice> {
+    fn go_on(
+        &mut self,
+        all: &Processors,
+        id: usize,
+        core: &mut Turn,
+        came: CameFrom,
+    ) -> Option<Slice> {
         if self.result.is_some() {
             return Some(Slice::Ended);
         }
@@ -361,7 +346,13 @@ impl Run<'_> {
         Some(Slice::Ended)
     }
 
-    fn try_go_on(&mut self, all: &Processors, id: usize, core: &mut Turn, came: CameFrom) -> Result<Option<Slice>, String> {
+    fn try_go_on(
+        &mut self,
+        all: &Processors,
+        id: usize,
+        core: &mut Turn,
+        came: CameFrom,
+    ) -> Result<Option<Slice>, String> {
         if self.now.is_none() {
             // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
             self.now = Some(self.guest.start(self.copy.take(), all)?);
@@ -394,7 +385,6 @@ impl Run<'_> {
     }
 }
 
-/// A guest with its processors, for the pool or for the desktop core.
 pub(super) struct PooledRun<'a> {
     run: SpinMutex<Run<'a>>,
     all: Processors,
@@ -425,7 +415,10 @@ impl<'a> PooledRun<'a> {
     }
 
     pub(super) fn into_result(self) -> Result<String, String> {
-        self.run.into_inner().result.expect("the guest ends with a result")
+        self.run
+            .into_inner()
+            .result
+            .expect("the guest ends with a result")
     }
 
     fn lock(&self) -> crate::sync::SpinMutexGuard<'_, Run<'a>> {
@@ -441,20 +434,26 @@ impl<'a> PooledRun<'a> {
         run
     }
 
-    /// Runs one processor until it rests, until other work must have a turn or until the end of the guest.
     pub(super) fn step(&self, id: usize, core: &mut Turn) -> Slice {
         let mut came = CameFrom::Outside;
         loop {
             let mut run = self.lock();
             let slice = run.go_on(&self.all, id, core, came);
             came = CameFrom::Guest(run.starts);
-            let wakes = run.now.as_mut().map(|boot| boot.apics.take_wakes()).into_iter().flatten();
+            let wakes = run
+                .now
+                .as_mut()
+                .map(|boot| boot.apics.take_wakes())
+                .into_iter()
+                .flatten();
             // The other processors look at this number under the lock.
             wakes.clone().for_each(|other| {
                 UEFI_WAKES[other].fetch_add(1, Ordering::AcqRel);
             });
             // This processor is outside the guest, so nobody waits for it during the read.
-            let fetch = matches!(slice, Some(Slice::Preempted)).then(|| run.guest.disk.take_fetch()).flatten();
+            let fetch = matches!(slice, Some(Slice::Preempted))
+                .then(|| run.guest.disk.take_fetch())
+                .flatten();
             drop(run);
             for other in wakes {
                 svm_smp::wake_processor(UEFI_SLOT, other);
@@ -500,9 +499,14 @@ impl PooledGuest for PooledRun<'_> {
                 }
                 Slice::Preempted => {}
                 Slice::Rest { until_ns } => {
-                    let rest_ns = until_ns.saturating_sub(cpu::now_nanos()).min(LONGEST_REST_NS);
-                    let ticks = (u128::from(rest_ns) * u128::from(cpu::tsc_hz()) / 1_000_000_000) as u64;
-                    return YieldOutcome::Halted { deadline_tsc: Some(unsafe { _rdtsc() }.saturating_add(ticks)) };
+                    let rest_ns = until_ns
+                        .saturating_sub(cpu::now_nanos())
+                        .min(LONGEST_REST_NS);
+                    let ticks =
+                        (u128::from(rest_ns) * u128::from(cpu::tsc_hz()) / 1_000_000_000) as u64;
+                    return YieldOutcome::Halted {
+                        deadline_tsc: Some(unsafe { _rdtsc() }.saturating_add(ticks)),
+                    };
                 }
                 Slice::Ended => {
                     self.ended.store(true, Ordering::Release);

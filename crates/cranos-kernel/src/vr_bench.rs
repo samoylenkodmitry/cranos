@@ -119,6 +119,7 @@ pub struct RecommendBench {
 }
 
 /// Terminal outcome emitted once [`RecommendBench`] finishes or fails.
+#[expect(clippy::large_enum_variant)]
 pub enum BenchOutcome {
     Running,
     Done(Recommendation, BenchmarkReport),
@@ -303,7 +304,7 @@ impl RecommendBench {
             fps_den: 1,
             bitrate_bps: spec.bitrate_bps,
             max_bitrate_bps: spec.bitrate_bps.saturating_add(spec.bitrate_bps / 2),
-            codec: 0, // HEVC
+            codec: 0,  // HEVC
             format: 0, // BGRX8
         };
         if let Err(err) = gpu_bridge::host_nvenc_init(BENCH_CHANNEL, req) {
@@ -353,11 +354,7 @@ impl RecommendBench {
         {
             let _ = gpu_bridge::host_nvenc_free_slot(BENCH_CHANNEL, 0);
             let _ = gpu_bridge::host_nvenc_shutdown(BENCH_CHANNEL);
-            return BenchOutcome::Failed(bench_err(
-                "NVENC benchmark submit failed: ",
-                None,
-                &err,
-            ));
+            return BenchOutcome::Failed(bench_err("NVENC benchmark submit failed: ", None, &err));
         }
         self.phase = BenchPhase::Encoding {
             frame_idx,
@@ -426,7 +423,11 @@ impl RecommendBench {
                 gpu_ms: ten_ms,
                 encode_ms: ten_ms,
                 encode_p95_ms: p95_ms + 0.25,
-                max_fps: if ten_ms > 0.05 { 1000.0 / ten_ms } else { 1000.0 },
+                max_fps: if ten_ms > 0.05 {
+                    1000.0 / ten_ms
+                } else {
+                    1000.0
+                },
                 ..base
             });
         } else {
@@ -451,7 +452,8 @@ impl RecommendBench {
 }
 
 fn bench_err(prefix: &str, profile_id: Option<&str>, err: &str) -> String {
-    let mut out = String::new();
+    let mut out =
+        String::with_capacity(prefix.len() + profile_id.map_or(0, str::len) + err.len() + 4);
     write_vr_bench_err_into(&mut out, prefix, profile_id, err);
     out
 }

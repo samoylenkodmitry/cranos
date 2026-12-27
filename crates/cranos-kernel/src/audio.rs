@@ -133,7 +133,10 @@ pub fn apply_config(cfg: AudioConfig) -> Result<AudioConfig, String> {
     cfg.validate().map_err(String::from)?;
     sync_from_system_config(cfg);
     if let Err(err) = system_config::save_audio_config(cfg) {
-        kprintln!("[audio] live audio config applied (ESP save deferred: {})", err);
+        kprintln!(
+            "[audio] live audio config applied (ESP save deferred: {})",
+            err
+        );
     }
     Ok(cfg)
 }
@@ -239,22 +242,21 @@ fn name(owner: Source) -> (&'static str, u64) {
 }
 
 fn map_sources(sources: Vec<ActiveSource>) -> Vec<AudioStreamInfo> {
-    sources
-        .into_iter()
-        .map(|s| {
-            let (kind, id) = name(s.owner);
-            AudioStreamInfo {
-                kind,
-                id,
-                gain_pct: s.gain_pct,
-                muted: s.muted,
-                queued_frames: s.queued_frames,
-                underruns: s.underruns,
-                causes: s.causes,
-                dropped_frames: s.dropped_frames,
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(sources.len());
+    for s in sources {
+        let (kind, id) = name(s.owner);
+        out.push(AudioStreamInfo {
+            kind,
+            id,
+            gain_pct: s.gain_pct,
+            muted: s.muted,
+            queued_frames: s.queued_frames,
+            underruns: s.underruns,
+            causes: s.causes,
+            dropped_frames: s.dropped_frames,
+        });
+    }
+    out
 }
 
 pub fn snapshot() -> AudioUiSnapshot {

@@ -29,33 +29,30 @@ use crate::{cpu, ext4, kprintln, lock_screen, storage_bridge, system_config, sys
 
 mod hardware_clock;
 
-/// The one clock. Every core reads it without a lock.
 static CLOCK: UnixClock = UnixClock::new();
 /// Unix time of the build. A time server cannot give an earlier time.
 pub const BUILT: i64 = unix_time(env!("CRANOS_BUILD_TIME"));
-/// The rate of the processor and the one of the hardware clock differ by some seconds in a day.
 const HARDWARE_CLOCK_STEP_NS: u64 = 600 * 1_000_000_000;
 static NEXT_LOOK_NS: AtomicU64 = AtomicU64::new(0);
 static NO_SERVERS: AtomicBool = AtomicBool::new(false);
 
-/// Zones of the Linux systems on the disks of this computer.
 static FOUND: SpinMutex<Vec<Zone>> = SpinMutex::new(Vec::new());
 
-static SEARCH: SpinMutex<Search> = SpinMutex::new(Search { question: Question::Wait, service: Service::NotAsked });
+static SEARCH: SpinMutex<Search> = SpinMutex::new(Search {
+    question: Question::Wait,
+    service: Service::NotAsked,
+});
 
 struct Search {
     question: Question,
     service: Service,
 }
 
-/// The question for the city of the person.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Question {
-    /// The desktop still looks for the disks.
     Wait,
     Due,
     Asked,
-    /// The zone is known.
     Done,
 }
 
@@ -65,10 +62,8 @@ enum Service {
     Asked,
 }
 
-/// The last good answer of a time server. [`CLOCK`] has its time.
 static NETWORK_CLOCK: SpinMutex<NetworkClock> = SpinMutex::new(NetworkClock::new());
 
-/// Count of malformed, spoofed, or unsynchronized SNTP replies rejected since boot.
 static SNTP_REJECTED: AtomicU32 = AtomicU32::new(0);
 
 /// Looks for the zone after the disks are ready, but only when the settings have none. The result goes
@@ -108,7 +103,10 @@ pub fn find_zone() {
 
 fn add_zones(zones: &[Zone]) {
     for zone in zones {
-        kprintln!("[time] a Linux system on the disk uses the zone {}", zone.name());
+        kprintln!(
+            "[time] a Linux system on the disk uses the zone {}",
+            zone.name()
+        );
     }
     FOUND.lock().extend_from_slice(zones);
 }
@@ -132,11 +130,14 @@ pub fn poll(shared: &Shared) -> bool {
         return false;
     }
     match &mut search.service {
-        Service::NotAsked if storage_bridge::is_service_ready() && system_config::time().zone.is_none() => {
+        Service::NotAsked
+            if storage_bridge::is_service_ready() && system_config::time().zone.is_none() =>
+        {
             search.service = Service::Reads(Box::pin(zones_of_service()));
         }
         Service::Reads(work) => {
-            if let Poll::Ready(zones) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            if let Poll::Ready(zones) = work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            {
                 search.service = Service::Asked;
                 add_zones(&zones);
                 // The new zones can differ from the first one.
@@ -173,15 +174,19 @@ pub fn poll(shared: &Shared) -> bool {
     }
     search.question = Question::Asked;
     let mut s = shared.borrow_mut();
-    s.desktop.notices.list.ask("The clock shows UTC. Choose your city.", system_ui::TIME_ZONE, cpu::now_nanos());
+    s.desktop.notices.list.ask(
+        "The clock shows UTC. Choose your city.",
+        system_ui::TIME_ZONE,
+        cpu::now_nanos(),
+    );
     s.notify();
     true
 }
 
-/// Zones on the disks that the storage service mounted.
 async fn zones_of_service() -> Vec<Zone> {
-    let mut zones = Vec::new();
-    for (volume, kind) in storage_bridge::service_volumes() {
+    let vols = storage_bridge::service_volumes();
+    let mut zones = Vec::with_capacity(vols.len());
+    for (volume, kind) in vols {
         if zone_search::needs_service(kind) {
             zones.extend(zone_search::zones(&ServiceDisks, &volume, kind).await);
         }
@@ -192,13 +197,13 @@ async fn zones_of_service() -> Vec<Zone> {
 struct ServiceDisks;
 
 impl ServiceDisks {
-    /// `limit` is the number of bytes in the answer.
     async fn ask(volume: &str, op: u16, limit: u32, path: &str) -> Option<Vec<u8>> {
         let mut req_path = Vec::with_capacity(1 + volume.len() + path.len());
         write_service_vfs_path_bytes_into(volume, path, &mut req_path);
-        let reply = storage_bridge::execute_vfs2_rpc_async(volume, false, op, 0, limit, 0, 0, req_path)
-            .await
-            .ok()?;
+        let reply =
+            storage_bridge::execute_vfs2_rpc_async(volume, false, op, 0, limit, 0, 0, req_path)
+                .await
+                .ok()?;
         (reply.status == STATUS_OK).then_some(reply.payload)
     }
 }
@@ -222,13 +227,19 @@ impl Disks for ServiceDisks {
 
 /// Zone that the user chose, or the one of the Linux system, or UTC.
 pub fn zone() -> Zone {
-    system_config::time().zone.or_else(found_zone).unwrap_or(Zone::UTC)
+    system_config::time()
+        .zone
+        .or_else(found_zone)
+        .unwrap_or(Zone::UTC)
 }
 
 const fn unix_time(digits: &str) -> i64 {
     let (digits, mut time, mut at) = (digits.as_bytes(), 0, 0);
     while at < digits.len() {
-        assert!(digits[at].is_ascii_digit(), "CRANOS_BUILD_TIME is no Unix time");
+        assert!(
+            digits[at].is_ascii_digit(),
+            "CRANOS_BUILD_TIME is no Unix time"
+        );
         time = time * 10 + (digits[at] - b'0') as i64;
         at += 1;
     }
@@ -244,7 +255,9 @@ pub fn follow_hardware_clock() {
     }
     NEXT_LOOK_NS.store(now + HARDWARE_CLOCK_STEP_NS, Ordering::Relaxed);
     match hardware_clock::read() {
-        Some(unix) if CLOCK.follow(unix, cpu::now_nanos()) => kprintln!("[time] the hardware clock gives unix={unix}"),
+        Some(unix) if CLOCK.follow(unix, cpu::now_nanos()) => {
+            kprintln!("[time] the hardware clock gives unix={unix}")
+        }
         Some(_) => {}
         None => kprintln!("[time] the hardware clock has no valid date"),
     }
@@ -270,7 +283,9 @@ pub fn unix_or_built() -> u64 {
 /// The exact time for a guest that corrects its clock while it runs. Zero says that the time is unknown.
 /// The guest keeps its clock then.
 pub fn guest_ns() -> u64 {
-    unix_now_ns().and_then(|now| u64::try_from(now).ok()).unwrap_or(0)
+    unix_now_ns()
+        .and_then(|now| u64::try_from(now).ok())
+        .unwrap_or(0)
 }
 
 /// The answer to `HC_CLOCK`. The guest asks for the exact time with 1, for the look of the desktop with 2
@@ -286,7 +301,10 @@ pub fn guest_answer(question: u64) -> u64 {
 
 /// Text of the settings about the source of the time.
 pub fn source_text() -> String {
-    let answer = NETWORK_CLOCK.lock().sample().map(|sample| sample.unix_secs());
+    let answer = NETWORK_CLOCK
+        .lock()
+        .sample()
+        .map(|sample| sample.unix_secs());
     let cfg = system_config::time();
     let answer_local = answer.map(|at| DateTime::local(at, zone()));
     let mut out = String::with_capacity(80);
@@ -395,5 +413,10 @@ pub fn zone_text() -> String {
 /// Date of a file for a list, as in `Today, 14:05`. The argument is a Unix time.
 #[allow(dead_code)] // The Files window uses it next.
 pub fn file_date(at: i64) -> String {
-    time_zone::file_date(at, unix_now().unwrap_or(at), zone(), system_config::time().clock)
+    time_zone::file_date(
+        at,
+        unix_now().unwrap_or(at),
+        zone(),
+        system_config::time().clock,
+    )
 }

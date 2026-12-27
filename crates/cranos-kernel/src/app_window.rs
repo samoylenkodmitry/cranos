@@ -4,7 +4,9 @@ use alloc::rc::Rc;
 use alloc::string::String;
 
 use cranos_runtime::kernel_policy_tail_hotpath::{compute_first_window_place, is_double_press_hit};
-use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
+use cranos_shell::chrome::{
+    Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface,
+};
 use cranos_shell::controls::Action;
 use cranos_shell::theme::palette;
 use cranpose::{WindowModifierExt, WindowState, prelude::*};
@@ -38,7 +40,6 @@ pub struct AppWindow {
     pub inset: f32,
 }
 
-/// Size of the desktop between the menu bar and the dock.
 fn work_area() -> Size {
     let (w, h) = crate::cranpose_services_host::screen_size();
     Size::new(w, h - TOP_BAR_H - DOCK_AREA_H)
@@ -48,7 +49,8 @@ fn work_area() -> Size {
 /// clear of the menu bar and the dock when it fits between them.
 pub fn first_place(step: f32, width: f32, height: f32) -> Point {
     let area = work_area();
-    let (x, y) = compute_first_window_place(step, width, height, area.width, area.height, TOP_BAR_H);
+    let (x, y) =
+        compute_first_window_place(step, width, height, area.width, area.height, TOP_BAR_H);
     Point::new(x, y)
 }
 
@@ -66,7 +68,8 @@ pub fn on_double_press(modifier: Modifier, key: u64, run: Rc<dyn Fn()>) -> Modif
                         if ev.kind == PointerEventKind::Down
                             && ev.buttons.contains(PointerButton::Primary)
                         {
-                            let (now, pos) = (crate::cpu::now_nanos(), crate::fb::live_cursor_pos());
+                            let (now, pos) =
+                                (crate::cpu::now_nanos(), crate::fb::live_cursor_pos());
                             let double = is_double_press_hit(last, now, pos);
                             last = (!double).then_some((now, pos));
                             if double {
@@ -88,7 +91,17 @@ pub fn AppWindow(
     trailing: impl Fn() + 'static,
     content: impl Fn() + 'static,
 ) {
-    let AppWindow { id, title, detail, state, active, limits, on_close, on_resized, inset } = window;
+    let AppWindow {
+        id,
+        title,
+        detail,
+        state,
+        active,
+        limits,
+        on_close,
+        on_resized,
+        inset,
+    } = window;
     // Place of the window before the zoom.
     let before = cranpose::rememberMutableStateOf(|| None::<(Option<Point>, Size)>);
     let maximized = before.get().is_some();
@@ -120,7 +133,10 @@ pub fn AppWindow(
                     before.set(Some((state.position(), state.size())));
                     let area = work_area();
                     let size = Size::new(area.width.min(max.width), area.height.min(max.height));
-                    (Some(Point::new((area.width - size.width) * 0.5, TOP_BAR_H)), size)
+                    (
+                        Some(Point::new((area.width - size.width) * 0.5, TOP_BAR_H)),
+                        size,
+                    )
                 }
             };
             state.set_position(position);
@@ -140,7 +156,11 @@ pub fn AppWindow(
         detail,
         active,
         maximized,
-        actions: LightActions { close: Some(on_close), minimize: None, zoom },
+        actions: LightActions {
+            close: Some(on_close),
+            minimize: None,
+            zoom,
+        },
         drag,
         inset,
     };

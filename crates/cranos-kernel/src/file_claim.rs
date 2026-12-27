@@ -14,7 +14,9 @@ use cranos_runtime::fb_kvm_stream_hotpath::{
 };
 use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FileMap, PartitionDesc, parts_from_bytes};
-use cranos_runtime::vfs_bridge::{OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK};
+use cranos_runtime::vfs_bridge::{
+    OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK,
+};
 
 use crate::ext4;
 use crate::read_later::read_later;
@@ -23,17 +25,19 @@ use crate::storage_bridge::{self, LEASES};
 /// A later try can have another result.
 pub const LATER: &str = "The storage service is busy with this disk. Try again in a moment.";
 /// The journal holds changes. The service puts them in their place when it mounts the volume.
-pub const NEEDS_SERVICE: &str = "This disk was not unmounted. The storage service must open it first.";
+pub const NEEDS_SERVICE: &str =
+    "This disk was not unmounted. The storage service must open it first.";
 /// The file must change before CranOS can use it.
-pub const UNSUITABLE: &str = "This file has empty or shared blocks. Create it again with all its blocks.";
+pub const UNSUITABLE: &str =
+    "This file has empty or shared blocks. Create it again with all its blocks.";
 const READ_ONLY: &str = "This disk is read-only now, so CranOS cannot write to the file on it.";
 /// Running `STORAGE.CPO` does not support protecting claimed files.
-pub const TOO_OLD: &str = "STORAGE.CPO is too old for this file. Update it or eject the disks first.";
+pub const TOO_OLD: &str =
+    "STORAGE.CPO is too old for this file. Update it or eject the disks first.";
 
 const RELEASE: u32 = 0;
 const CLAIM: u32 = 1;
 
-/// Somebody waits for an answer of the service.
 static ASKING: AtomicBool = AtomicBool::new(false);
 
 pub struct FileClaim {
@@ -61,7 +65,7 @@ impl FileClaim {
     ) -> Result<Self, &'static str> {
         let find = || LEASES.lock().file_map_by_vol(vol_name);
         let (partition, map) = find().ok_or("the partition of the file is unknown")?;
-        let mut name = String::new();
+        let mut name = String::with_capacity(partition.vol_name.len() + 1 + rel_path.len());
         join_volume_path_into(&partition.vol_name, rel_path, &mut name);
         if LEASES.lock().has_file(&name) {
             return Err("the file is already in use");
@@ -79,9 +83,15 @@ impl FileClaim {
         if find().is_none_or(|(_, now)| now != map) {
             return Err(LATER);
         }
-        let id = LEASES.lock().claim_file(partition.disk_idx, &name, extents.clone())?;
+        let id = LEASES
+            .lock()
+            .claim_file(partition.disk_idx, &name, extents.clone())?;
         question.claimed = true;
-        Ok(Self { id, disk: partition.disk_idx, extents })
+        Ok(Self {
+            id,
+            disk: partition.disk_idx,
+            extents,
+        })
     }
 
     /// Claims the first `bytes` of a file, like `vol0:/cranos/snapshots.img`.
@@ -89,7 +99,7 @@ impl FileClaim {
         let (disk, start, real) = read_later(|| ext4::locate(path)).await?;
         let find = || LEASES.lock().file_map(disk, start);
         let (partition, map) = find().ok_or("the partition of the file is unknown")?;
-        let mut name = String::new();
+        let mut name = String::with_capacity(partition.vol_name.len() + 1 + real.len());
         join_volume_path_into(&partition.vol_name, &real, &mut name);
         if LEASES.lock().has_file(&name) {
             return Err("the file is already in use");
@@ -105,7 +115,9 @@ impl FileClaim {
                         _ => closed.why().unwrap_or(READ_ONLY),
                     });
                 }
-                let found = read_later(|| ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)).await?.2;
+                let found = read_later(|| ext4::OpenFile::open(path)?.verified_nvme_extents(bytes))
+                    .await?
+                    .2;
                 // The service can start while the disk works.
                 if find().is_none_or(|(_, now)| now != map) {
                     return Err(LATER);
@@ -135,7 +147,9 @@ impl Drop for FileClaim {
         // `release` needs the lock again, so it must end before the condition.
         let released = {
             let mut leases = LEASES.lock();
-            leases.release_file(self.id).and_then(|path| Some((leases.protector_of(&path)?, path)))
+            leases
+                .release_file(self.id)
+                .and_then(|path| Some((leases.protector_of(&path)?, path)))
         };
         if let Some((generation, path)) = released {
             release(generation, &path);
@@ -143,7 +157,6 @@ impl Drop for FileClaim {
     }
 }
 
-/// Ends the protection by one start of the service. A later start has its own claims.
 fn release(generation: u64, path: &str) {
     let protects = LEASES.lock().protects_files(generation);
     if protects {
@@ -153,11 +166,16 @@ fn release(generation: u64, path: &str) {
 
 fn message(path: &str, bytes: u64, step: u32, parts: &[u8]) -> VfsMessage {
     let payload = build_claim_payload(path, parts);
-    VfsMessage { status: STATUS_OK, arg0: bytes, arg1: step, aux0: path.len() as u32, aux1: 0, payload }
+    VfsMessage {
+        status: STATUS_OK,
+        arg0: bytes,
+        arg1: step,
+        aux0: path.len() as u32,
+        aux1: 0,
+        payload,
+    }
 }
 
-/// The service protects a file from the question on. Without a claim here it must stop. A second
-/// question for the same file would make this unclear, so there is one question at a time.
 struct Question<'a> {
     generation: u64,
     path: &'a str,
@@ -172,16 +190,36 @@ impl<'a> Question<'a> {
         if ASKING.swap(true, Ordering::AcqRel) {
             return Err(LATER);
         }
-        Ok(Self { generation, path, claimed: false })
+        Ok(Self {
+            generation,
+            path,
+            claimed: false,
+        })
     }
 
-    async fn ask(&self, partition: &PartitionDesc, bytes: u64) -> Result<Vec<PhysicalExtent>, &'static str> {
+    async fn ask(
+        &self,
+        partition: &PartitionDesc,
+        bytes: u64,
+    ) -> Result<Vec<PhysicalExtent>, &'static str> {
         let question = message(self.path, bytes, CLAIM, &[]);
         let (vol, len, name) = (&partition.vol_name, question.aux0, question.payload);
-        let reply =
-            storage_bridge::execute_vfs2_rpc_async(vol, true, OP_CLAIM_FILE, bytes, CLAIM, len, 0, name).await;
+        let reply = storage_bridge::execute_vfs2_rpc_async(
+            vol,
+            true,
+            OP_CLAIM_FILE,
+            bytes,
+            CLAIM,
+            len,
+            0,
+            name,
+        )
+        .await;
         // A lost request has an error of this kernel. The service sends its own error in a reply.
-        match reply.map_or_else(|status| (status, Vec::new()), |reply| (reply.status, reply.payload)) {
+        match reply.map_or_else(
+            |status| (status, Vec::new()),
+            |reply| (reply.status, reply.payload),
+        ) {
             (STATUS_OK, parts) => parts_from_bytes(partition, bytes, &parts).ok_or(UNSUITABLE),
             // Somebody still reads the file, or the service gives no answer.
             (STATUS_EBUSY | STATUS_EIO, _) => Err(LATER),
@@ -205,9 +243,7 @@ impl Drop for Question<'_> {
 /// each open claim and its blocks. Without a good answer nobody writes to the volume of the claim.
 pub struct Opening {
     generation: u64,
-    /// The name of each volume. The second value is true for a writable one.
     volumes: Vec<(String, bool)>,
-    /// The claims without an answer.
     claims: Vec<(RpcTicket, String)>,
 }
 
@@ -223,7 +259,9 @@ impl Opening {
         if protects_files {
             LEASES.lock().add_protector(generation);
         } else {
-            crate::kprintln!("[storage] STORAGE.CPO is too old. A disk with a home in a file is read-only for programs.");
+            crate::kprintln!(
+                "[storage] STORAGE.CPO is too old. A disk with a home in a file is read-only for programs."
+            );
         }
         let mut files = LEASES.lock().files_of_service(generation);
         // The service changes nothing on a volume for reading, so a claim there has no use.
@@ -246,7 +284,12 @@ impl Opening {
                 opening.close(&path);
                 continue;
             }
-            match broker.enqueue(generation, OP_CLAIM_FILE, message(&path, bytes, CLAIM, &parts), deadline) {
+            match broker.enqueue(
+                generation,
+                OP_CLAIM_FILE,
+                message(&path, bytes, CLAIM, &parts),
+                deadline,
+            ) {
                 Ok(ticket) => opening.claims.push((ticket, path)),
                 Err(_) => opening.fault(&path),
             }
@@ -256,13 +299,19 @@ impl Opening {
 
     fn close(&mut self, path: &str) {
         let vol = claim_path_volume(path);
-        for (_, writable) in self.volumes.iter_mut().filter(|(name, _)| Some(name.as_str()) == vol) {
+        for (_, writable) in self
+            .volumes
+            .iter_mut()
+            .filter(|(name, _)| Some(name.as_str()) == vol)
+        {
             *writable = false;
         }
     }
 
     fn fault(&mut self, path: &str) {
-        crate::kprintln!("[storage] fault: the storage service does not protect {path}. Its disk is read-only now.");
+        crate::kprintln!(
+            "[storage] fault: the storage service does not protect {path}. Its disk is read-only now."
+        );
         self.close(path);
     }
 

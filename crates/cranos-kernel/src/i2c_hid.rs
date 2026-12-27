@@ -97,7 +97,10 @@ fn transfer(prefix: &[u8], response: &mut [u8]) -> bool {
         }
         if sent < total && rd(STATUS) & 2 != 0 && sent < prefix.len() + recv + 4 {
             let write_byte = prefix.get(sent).copied().unwrap_or(0);
-            wr(DATA, encode_dw_i2c_cmd_word(sent, prefix.len(), total, write_byte));
+            wr(
+                DATA,
+                encode_dw_i2c_cmd_word(sent, prefix.len(), total, write_byte),
+            );
             sent += 1;
         }
         sent == total && recv == response.len() && flags & STOP != 0
@@ -254,10 +257,7 @@ pub fn poll() {
                     if emitted {
                         device.usable_inputs += 1;
                         if device.usable_inputs == 1 {
-                            kprintln!(
-                                "[i2c-hid] first usable input boot_us={}",
-                                emit_ns / 1000
-                            );
+                            kprintln!("[i2c-hid] first usable input boot_us={}", emit_ns / 1000);
                         }
                     }
                     return;

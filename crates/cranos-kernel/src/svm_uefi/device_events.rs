@@ -37,11 +37,8 @@ pub(super) fn forward_e1000_tx_frame(
     now_ns: u64,
 ) -> bool {
     let mut lease_lost = false;
-    let tcp_ev = eth_bridge.handle_tx_frame_with_tcp(
-        frame,
-        agent_host.tcp_opt_mut(),
-        now_ns,
-        |ip_pkt| {
+    let tcp_ev =
+        eth_bridge.handle_tx_frame_with_tcp(frame, agent_host.tcp_opt_mut(), now_ns, |ip_pkt| {
             let Some(lease) = net_lease.as_ref() else {
                 return false;
             };
@@ -52,8 +49,7 @@ pub(super) fn forward_e1000_tx_frame(
                     false
                 }
             }
-        },
-    );
+        });
     agent_host.on_tcp_event(tcp_ev, win_binding);
     if lease_lost {
         let _ = net_lease.take();
@@ -142,8 +138,7 @@ pub(super) fn pump_e1000_rx<M: NvmeGuestMem>(
     if poll_host_net {
         let mut delivered_count = 0usize;
         while delivered_count < NET_RX_BURST_MAX && e1000.can_receive_frame() {
-            let Some(binding) = net_lease.as_ref().map(crate::net::guest::Lease::binding)
-            else {
+            let Some(binding) = net_lease.as_ref().map(crate::net::guest::Lease::binding) else {
                 break;
             };
             match crate::net::guest::transfer(binding, rx_ip_scratch, false) {
@@ -180,7 +175,11 @@ pub(super) struct NvmeIrqCtx<'a> {
     pub(super) exits: u64,
 }
 impl NvmeIrqCtx<'_> {
-    pub(super) fn apply_update_gsi(&mut self, gsi: u8, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
+    pub(super) fn apply_update_gsi(
+        &mut self,
+        gsi: u8,
+        upd: cranos_runtime::virtual_pci::NvmeIrqUpdate,
+    ) {
         if let Some(deliv) = self.ioapic.set_irq(gsi, upd.ioapic_level) {
             self.apics.from_ioapic(deliv);
             if gsi == 11 {
@@ -213,18 +212,26 @@ impl NvmeIrqCtx<'_> {
     pub(super) fn apply_xhci_update(&mut self, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
         self.apply_update_gsi(10, upd);
     }
-    pub(super) fn write_nvme_dword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
+    pub(super) fn write_nvme_dword<
+        M: cranos_runtime::virtual_nvme::NvmeGuestMem,
+        B: cranos_runtime::virtual_nvme::NvmeBackend,
+    >(
         &mut self,
         off: u64,
         val: u32,
         nvme_mem: &mut M,
         disk: &mut B,
     ) {
-        let upd = self.pci.nvme_mmio_write32(self.nvme, off, val, nvme_mem, disk);
+        let upd = self
+            .pci
+            .nvme_mmio_write32(self.nvme, off, val, nvme_mem, disk);
         trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val, self.nvme);
         self.apply_update(upd);
     }
-    pub(super) fn go_on_nvme<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
+    pub(super) fn go_on_nvme<
+        M: cranos_runtime::virtual_nvme::NvmeGuestMem,
+        B: cranos_runtime::virtual_nvme::NvmeBackend,
+    >(
         &mut self,
         nvme_mem: &mut M,
         disk: &mut B,
@@ -232,14 +239,19 @@ impl NvmeIrqCtx<'_> {
         let upd = self.pci.nvme_go_on(self.nvme, nvme_mem, disk);
         self.apply_update(upd);
     }
-    pub(super) fn write_nvme_qword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
+    pub(super) fn write_nvme_qword<
+        M: cranos_runtime::virtual_nvme::NvmeGuestMem,
+        B: cranos_runtime::virtual_nvme::NvmeBackend,
+    >(
         &mut self,
         off: u64,
         val: u64,
         nvme_mem: &mut M,
         disk: &mut B,
     ) {
-        let [u0, u1] = self.pci.nvme_mmio_write64(self.nvme, off, val, nvme_mem, disk);
+        let [u0, u1] = self
+            .pci
+            .nvme_mmio_write64(self.nvme, off, val, nvme_mem, disk);
         trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val as u32, self.nvme);
         self.apply_update(u0);
         trace_nvme_mmio_write(

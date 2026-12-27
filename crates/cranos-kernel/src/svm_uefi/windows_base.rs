@@ -23,38 +23,26 @@ use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::is_normal_uefi_shutdown_re
 type Load = Pin<Box<dyn Future<Output = Result<(), Missing>> + Send>>;
 
 const LOOK_NS: u64 = 250_000_000;
-/// The desktop and the programs of a person start first.
 const FIRST_NS: u64 = 20_000_000_000;
-/// A failed preparation starts again after this time, or at once after a click.
 const AGAIN_NS: u64 = 600_000_000_000;
 const STOP_LOOK_NS: u64 = 10_000_000;
-/// A container without a window and without a waiting program ends after this time.
 const EMPTY_NS: u64 = 60_000_000_000;
 pub(super) const STANDS_STILL: &str = "Windows stands still";
 
 struct Base {
     next_look_ns: u64,
     next_try_ns: u64,
-    /// The container for the programs that wait in the queue of the agent.
     wanted: Option<UefiVmLaunchConfig>,
-    /// The last container. An early copy came from its Windows.
     last: Option<UefiVmLaunchConfig>,
     ended: Option<(Role, Result<(), String>)>,
-    /// The copy did not fit the wanted container, for example after a change of its disk.
     refused: bool,
-    /// The last preparation stood still.
     stood_still: bool,
-    /// The disk had its turn, and it gave no copy. CranOS prepares Windows now.
     disk_asked: bool,
     next_load_ns: u64,
     empty_since_ns: Option<u64>,
-    /// The number of processors of the last preparation.
     prepared_for: usize,
-    /// How this preparation ended.
     last_end: String,
-    /// `(wanted, guest_aps)` pair already logged for fewer processors than chosen.
     too_few_key: Option<(usize, usize)>,
-    /// Why Windows programs cannot open.
     problem: String,
 }
 
@@ -75,11 +63,11 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     problem: String::new(),
 });
 
-/// The copy on its way from the disk.
 static LOAD: SpinMutex<Option<Load>> = SpinMutex::new(None);
+static HAS_LOAD: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn is_loading() -> bool {
-    LOAD.lock().is_some()
+    HAS_LOAD.load(Ordering::Acquire)
 }
 
 /// What a person can know about the Windows of all programs.
@@ -115,7 +103,6 @@ pub fn state() -> State {
     }
 }
 
-/// Borrows the last preparation end string without allocating when read directly.
 #[inline]
 pub(super) fn with_last_end<R>(f: impl FnOnce(&str) -> R) -> R {
     f(&BASE.lock().last_end)
@@ -129,7 +116,9 @@ pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
     // The answer of an earlier guest belongs to the programs that waited for it, not to this click.
     base.take_end(cpu::now_nanos());
     match (
-        base.wanted.as_ref().and_then(|cfg| cfg.backing_override.as_ref()),
+        base.wanted
+            .as_ref()
+            .and_then(|cfg| cfg.backing_override.as_ref()),
         container.backing_override.as_ref(),
     ) {
         (Some(waiting), Some(new)) => {
@@ -158,14 +147,20 @@ pub(super) fn ended(role: Role, result: Result<(), String>) {
     BASE.lock().ended = Some((role, result));
 }
 
-/// Goes on with the copy from the disk.
 fn step_load() {
+    if !HAS_LOAD.load(Ordering::Acquire) {
+        return;
+    }
     // The load looks at the programs that wait and at the memory, so it runs without a lock.
-    let Some(mut load) = LOAD.lock().take() else { return };
+    let Some(mut load) = LOAD.lock().take() else {
+        HAS_LOAD.store(false, Ordering::Release);
+        return;
+    };
     let Poll::Ready(result) = load.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
         *LOAD.lock() = Some(load);
         return;
     };
+    HAS_LOAD.store(false, Ordering::Release);
     let mut base = BASE.lock();
     base.next_look_ns = 0;
     let Err(why) = result else { return };
@@ -228,7 +223,9 @@ pub fn poll() {
         return;
     }
     match (crate::win_agent_host::is_waited_for(), &base.wanted) {
-        (true, None) => crate::win_agent_host::drop_waiting("no Windows 11 VM is currently running"),
+        (true, None) => {
+            crate::win_agent_host::drop_waiting("no Windows 11 VM is currently running")
+        }
         (false, Some(_)) => base.wanted = None,
         _ => {}
     }
@@ -241,7 +238,9 @@ pub fn poll() {
     }
     if !stored::is_there() && !base.disk_asked && store_key::can_save(Kind::Systems) {
         // The programs of the person come first after a power-on.
-        if base.wanted.is_none() && (now < base.next_load_ns || !crate::vm_snapshot_store::prefetch_is_done()) {
+        if base.wanted.is_none()
+            && (now < base.next_load_ns || !crate::vm_snapshot_store::prefetch_is_done())
+        {
             return;
         }
         let candidate = base
@@ -254,6 +253,7 @@ pub fn poll() {
             Some(prep) => {
                 base.disk_asked = true;
                 *LOAD.lock() = Some(Box::pin(stored::disk::load(prep)));
+                HAS_LOAD.store(true, Ordering::Release);
             }
             None => base.next_load_ns = now + FIRST_NS,
         }
@@ -287,8 +287,6 @@ pub fn poll() {
     }
 }
 
-/// The same Windows before it has a program. It has the network card of the container and reaches only
-/// CranOS, so the copy holds no open connection.
 fn into_preparation(mut container: UefiVmLaunchConfig) -> UefiVmLaunchConfig {
     container.role = Role::Preparation;
     container.network = GuestNetwork::AgentOnly;
@@ -301,8 +299,12 @@ fn preparation(container: &UefiVmLaunchConfig) -> UefiVmLaunchConfig {
     into_preparation(container.clone())
 }
 
-/// The desktop has messages of its own for these errors of the disk layer.
-const DISK_ERRORS: [&str; 4] = ["cow_overlay_full", "host_memory_low", "alloc_failed", "cow_write_failed"];
+const DISK_ERRORS: [&str; 4] = [
+    "cow_overlay_full",
+    "host_memory_low",
+    "alloc_failed",
+    "cow_write_failed",
+];
 
 fn error_of_last_guest() -> Option<String> {
     let st = UEFI_STATUS.lock();
@@ -319,7 +321,9 @@ impl Base {
     fn after(&mut self, role: Role, result: Result<(), String>, now: u64) {
         self.empty_since_ns = None;
         // The programs wait for one more start. A second one that stands still is a fault.
-        let still = role == Role::Preparation && result.is_ok() && UEFI_STATUS.lock().shutdown_reason == STANDS_STILL;
+        let still = role == Role::Preparation
+            && result.is_ok()
+            && UEFI_STATUS.lock().shutdown_reason == STANDS_STILL;
         let again = still && !self.stood_still && !stored::is_there();
         self.stood_still = again;
         if again {
@@ -330,10 +334,14 @@ impl Base {
         let why = match (role, result) {
             (Role::Preparation, result) if stored::is_there() => {
                 // Without a better copy the early one stays, so a person hears nothing about it.
-                let end = result.err().unwrap_or_else(|| UEFI_STATUS.lock().shutdown_reason.clone());
+                let end = result
+                    .err()
+                    .unwrap_or_else(|| UEFI_STATUS.lock().shutdown_reason.clone());
                 let kind = if stored::is_quiet() { "quiet" } else { "early" };
                 let count = stored::processors().unwrap_or_default();
-                kprintln!("[windows-base] the stored Windows is {kind} with {count} processors, the preparation ended: {end}");
+                kprintln!(
+                    "[windows-base] the stored Windows is {kind} with {count} processors, the preparation ended: {end}"
+                );
                 self.problem.clear();
                 let soon = end == "stored" || self.prepared_for != processors::poll_core_policy().2;
                 self.next_try_ns = now + if soon { FIRST_NS } else { AGAIN_NS };
@@ -344,14 +352,17 @@ impl Base {
                 self.refused = false;
                 self.next_try_ns = now + FIRST_NS;
                 // A program can wait already, because its click came near the end of the container.
-                let Some(why) = error_of_last_guest() else { return };
+                let Some(why) = error_of_last_guest() else {
+                    return;
+                };
                 kprintln!("[windows-base] the container ended: {why}");
                 // The next container could end in the same way, so CranOS waits for the next click.
                 if crate::win_agent_host::is_waited_for() {
                     let msg = format_windows_ended_before_ready(&why);
                     crate::win_agent_host::drop_waiting(&msg);
                 } else if !DISK_ERRORS.contains(&why.as_str()) {
-                    *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
+                    *UEFI_PENDING_TOAST_ERR.lock() =
+                        Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
                 }
                 return;
             }
@@ -366,7 +377,10 @@ impl Base {
             (Role::Preparation, Ok(())) => {
                 let st = UEFI_STATUS.lock();
                 let words = [&st.stop_error, &st.last_error, &st.shutdown_reason];
-                let why = words.into_iter().find(|why| !why.is_empty()).map_or("", String::as_str);
+                let why = words
+                    .into_iter()
+                    .find(|why| !why.is_empty())
+                    .map_or("", String::as_str);
                 format_windows_ended_before_ready(why)
             }
             _ => return,
@@ -379,8 +393,6 @@ impl Base {
         self.problem = why;
     }
 
-    /// The changes of a container live as long as the container. Its last program is closed, so nobody
-    /// needs them.
     fn end_when_empty(&mut self, now: u64) {
         if crate::win_agent_host::has_work() {
             self.empty_since_ns = None;

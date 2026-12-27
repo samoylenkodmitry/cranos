@@ -28,33 +28,26 @@ use crate::ui::UiAction;
 use crate::{app_installer, file_ops, storage_bridge, svm_uefi, tools, zygote_bridge};
 
 static STATE: SpinMutex<SessionEnd> = SpinMutex::new(SessionEnd::new());
-/// Copies of the state for a caller that holds other locks.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
 static QUITS: SpinMutex<Vec<Quit>> = SpinMutex::new(Vec::new());
-/// The program that comes to the front in the next pass of the desktop.
+static HAS_QUITS: AtomicBool = AtomicBool::new(false);
 static SHOW: SpinMutex<Option<u64>> = SpinMutex::new(None);
-/// The surfaces of the programs that start fresh the next time.
 static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 static STEPS_SCRATCH: SpinMutex<Vec<Step>> = SpinMutex::new(Vec::new());
 static QUIT_STEPS_SCRATCH: SpinMutex<Vec<Step>> = SpinMutex::new(Vec::new());
 
-/// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
 const READ_NS: u64 = 5_000_000_000;
 
-/// The surface of a guest is the number of its program. These have no surface.
 const COMPILER: u64 = u64::MAX;
 const WINDOWS: u64 = u64::MAX - 1;
 const FILES: u64 = u64::MAX - 2;
 const INSTALL: u64 = 1 << 63;
-/// This bit and the numbers of the surface and of the launch: one program of a shared guest.
 const ONE_OF: u64 = 1 << 62;
-/// This bit and the time of its close: a program that waits with its graphics card.
 const KEPT: u64 = 1 << 61;
-/// This bit and the number of the surface: the panel about a program that does not answer.
 const SILENT: u64 = 1 << 60;
 /// The number of the panel for the whole session. No surface has it.
 pub const SESSION: u64 = 0;
@@ -102,7 +95,7 @@ pub fn panels() -> Vec<(u64, View)> {
     if let Some(view) = STATE.lock().view(now) {
         out.push((SESSION, view));
     }
-    {
+    if HAS_QUITS.load(Ordering::Acquire) {
         let quits = QUITS.lock();
         for quit in quits.iter() {
             if let Some(view) = quit.end.view(now) {
@@ -122,7 +115,10 @@ pub fn show(panel: u64) {
         STATE.lock().show_next()
     } else {
         let mut quits = QUITS.lock();
-        quits.iter_mut().find(|quit| quit.id == panel).and_then(|quit| quit.end.show_next())
+        quits
+            .iter_mut()
+            .find(|quit| quit.id == panel)
+            .and_then(|quit| quit.end.show_next())
     };
     if next.is_some() {
         *SHOW.lock() = next;
@@ -133,20 +129,41 @@ pub fn show(panel: u64) {
 pub fn take_show() -> Option<UiAction> {
     let id = SHOW.lock().take()?;
     let (binding, window) = window_of(id)?;
-    let launch = QUITS.lock().iter().find(|quit| quit.id == id).and_then(|quit| quit.one_of).map(|(_, launch)| launch);
-    Some(window.map_or(UiAction::ShowGuest { binding, launch, dock: false }, UiAction::FocusV2Window))
+    let launch = QUITS
+        .lock()
+        .iter()
+        .find(|quit| quit.id == id)
+        .and_then(|quit| quit.one_of)
+        .map(|(_, launch)| launch);
+    Some(window.map_or(
+        UiAction::ShowGuest {
+            binding,
+            launch,
+            dock: false,
+        },
+        UiAction::FocusV2Window,
+    ))
 }
 
-/// The guest of a program and the window for its question. A program without own windows has none.
 fn window_of(id: u64) -> Option<(Binding, Option<HostWindowId>)> {
     if id == WINDOWS {
         let (guest, _, _) = live_window::fixed_mode_guest()?;
         return Some((guest, live_window::front_window(guest, None)));
     }
-    let one_of = QUITS.lock().iter().find(|quit| quit.id == id).and_then(|quit| quit.one_of);
+    let one_of = QUITS
+        .lock()
+        .iter()
+        .find(|quit| quit.id == id)
+        .and_then(|quit| quit.one_of);
     let (guest, launch) = match one_of {
         Some((guest, launch)) => (guest, Some(launch)),
-        None => (live_window::running().into_iter().find(|guest| guest.id.surface == id)?.id, None),
+        None => (
+            live_window::running()
+                .into_iter()
+                .find(|guest| guest.id.surface == id)?
+                .id,
+            None,
+        ),
     };
     Some((guest, live_window::front_window(guest, launch)))
 }
@@ -155,20 +172,17 @@ fn window_of(id: u64) -> Option<(Binding, Option<HostWindowId>)> {
 pub fn question_place(common: Option<Area>) -> Option<Area> {
     let front = STATE.lock().front();
     let front = front.or_else(|| QUITS.lock().iter().find_map(|quit| quit.end.front()))?;
-    let Some(window) = window_of(front)?.1 else { return common };
+    let Some(window) = window_of(front)?.1 else {
+        return common;
+    };
     live_window::window_place(window).map(|[x, y, w, h]| Area { x, y, w, h })
 }
 
-/// A program that a person quits.
 struct Quit {
-    /// The number of its panel.
     id: u64,
-    /// The guest and the launch, when other programs of the guest go on.
     one_of: Option<(Binding, u32)>,
     end: SessionEnd,
-    /// The entry of the catalog that starts after the end.
     relaunch: Option<usize>,
-    /// The person knows that the program does not answer.
     force: bool,
 }
 
@@ -213,7 +227,14 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
     }
     let mut end = SessionEnd::new();
     if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
-        quits.push(Quit { id, one_of, end, relaunch, force: false });
+        quits.push(Quit {
+            id,
+            one_of,
+            end,
+            relaunch,
+            force: false,
+        });
+        HAS_QUITS.store(true, Ordering::Release);
         if one_of.is_none() && id != WINDOWS {
             FRESH.lock().push(id);
         }
@@ -223,10 +244,11 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
 /// Returns true when the person ends this guest, or this launch in it.
 pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
     is_active()
-        || QUITS.lock().iter().any(|quit| match quit.one_of {
-            Some(one) => Some(one) == launch.map(|launch| (guest, launch)),
-            None => quit.id == guest.surface,
-        })
+        || (HAS_QUITS.load(Ordering::Acquire)
+            && QUITS.lock().iter().any(|quit| match quit.one_of {
+                Some(one) => Some(one) == launch.map(|launch| (guest, launch)),
+                None => quit.id == guest.surface,
+            }))
 }
 
 /// Starts a program that does not run without its kept memory. Returns the answer of
@@ -254,19 +276,31 @@ pub fn memory_name(entry: &Entry) -> String {
 /// profiles and the catalog do not change at the same moment.
 pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> + use<> {
     let host = entry.group_host().filter(|host| host.home_dir.is_some());
-    [Some(own_name(entry)), host.map(|host| own_name(&host))].into_iter().flatten()
+    [Some(own_name(entry)), host.map(|host| own_name(&host))]
+        .into_iter()
+        .flatten()
 }
 
 /// The name of one program, also when it shares its guest with others.
 pub fn own_name(entry: &Entry) -> String {
-    use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
-    let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
-    let home = home.and_then(|path| path.service_path()).map(|(volume, path)| {
-        let mut s = String::with_capacity(1 + volume.len() + path.len());
-        write_service_home_path_into(&mut s, &volume, &path);
-        s
-    });
-    let group = entry.share_group.as_deref().filter(|_| entry.program() == "zygote");
+    use cranos_runtime::{
+        system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot,
+    };
+    let home = entry
+        .home_dir
+        .as_deref()
+        .and_then(|path| parse_host_path(path).ok());
+    let home = home
+        .and_then(|path| path.service_path())
+        .map(|(volume, path)| {
+            let mut s = String::with_capacity(1 + volume.len() + path.len());
+            write_service_home_path_into(&mut s, &volume, &path);
+            s
+        });
+    let group = entry
+        .share_group
+        .as_deref()
+        .filter(|_| entry.program() == "zygote");
     let key = match group {
         None => container_key(entry),
         Some(group) => {
@@ -295,7 +329,11 @@ pub fn delete_memory(name: &str) {
 }
 
 pub fn poll_quits() {
+    if !HAS_QUITS.load(Ordering::Acquire) {
+        return;
+    }
     if QUITS.lock().is_empty() {
+        HAS_QUITS.store(false, Ordering::Release);
         return;
     }
     let running = programs(false);
@@ -350,7 +388,7 @@ pub fn poll_quits() {
             Some((guest, launch)) => {
                 ends_of_one.extend(quit_steps.drain(..).map(|step| (guest, launch, step)));
             }
-            None => steps.extend(quit_steps.drain(..)),
+            None => steps.append(&mut quit_steps),
         }
         if ended {
             starts.extend(quit.relaunch);
@@ -359,6 +397,9 @@ pub fn poll_quits() {
         }
         !ended && quit.end.is_active()
     });
+    if QUITS.lock().is_empty() {
+        HAS_QUITS.store(false, Ordering::Release);
+    }
     run(&steps);
     steps.clear();
     *STEPS_SCRATCH.lock() = steps;
@@ -374,13 +415,22 @@ pub fn poll_quits() {
     }
 }
 
-/// The state of one program in a guest with several programs.
 fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
     let own = |program: &(u32, String, Option<usize>)| program.0 == launch;
-    let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
+    let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest)
+        .into_iter()
+        .find(own)?;
     let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
     let picture = Some(live_window::program_picture(guest, launch));
-    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, ignores_end: false, picture })
+    Some(Program {
+        id,
+        name,
+        way: Way::Request,
+        alive_ns: now_nanos(),
+        open,
+        ignores_end: false,
+        picture,
+    })
 }
 
 fn end_one_of(guest: Binding, launch: u32, step: Step) {
@@ -407,7 +457,6 @@ fn end_one_of(guest: Binding, launch: u32, step: Step) {
     }
 }
 
-/// The program goes on, so a later close can keep its memory again.
 fn stays(id: u64) {
     FRESH.lock().retain(|fresh| *fresh != id);
 }
@@ -420,7 +469,10 @@ pub struct KeptMemory {
 
 impl KeptMemory {
     pub fn new(surface: u64, name: &str) -> Self {
-        Self { surface, name: name.into() }
+        Self {
+            surface,
+            name: name.into(),
+        }
     }
 }
 
@@ -445,7 +497,13 @@ pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
     }
     state.request(goal, origin, now)?;
     ACTIVE.store(true, Ordering::Release);
-    for quit in core::mem::take(&mut *QUITS.lock()) {
+    let dropped_quits = {
+        let mut quits = QUITS.lock();
+        let taken = core::mem::take(&mut *quits);
+        HAS_QUITS.store(false, Ordering::Release);
+        taken
+    };
+    for quit in dropped_quits {
         stays(quit.id);
     }
     crate::kprintln!("[session] {} for {origin:?}", goal.verb());
@@ -459,7 +517,12 @@ pub fn cancel(panel: u64) {
         return;
     }
     if panel != SESSION {
-        QUITS.lock().retain(|quit| quit.id != panel);
+        let mut quits = QUITS.lock();
+        quits.retain(|quit| quit.id != panel);
+        if quits.is_empty() {
+            HAS_QUITS.store(false, Ordering::Release);
+        }
+        drop(quits);
         stays(panel);
         return;
     }
@@ -483,9 +546,10 @@ pub fn anyway(panel: u64) {
     }
 }
 
-/// Ends a program that does not answer. Its kept memory goes too, so the next start is fresh.
 fn end_silent(surface: u64) {
-    let Some((why, app)) = live_window::decide_silent(surface) else { return };
+    let Some((why, app)) = live_window::decide_silent(surface) else {
+        return;
+    };
     end_program(surface, None, app.filter(|_| why == Why::Start));
     if let Some(quit) = QUITS.lock().iter_mut().find(|quit| quit.id == surface) {
         quit.force = true;
@@ -532,7 +596,6 @@ pub fn poll(rests_ns: u64) -> Option<Goal> {
     FINISH.lock().take_if(|_| answered)
 }
 
-/// The state forgets a request after a cancel or without an answer in time.
 fn leave() {
     if STATE.lock().is_active() || !ACTIVE.swap(false, Ordering::AcqRel) {
         return;
@@ -596,7 +659,10 @@ fn run(steps: &[Step]) {
 }
 
 fn with_guest(id: u64, act: impl FnOnce(Binding)) {
-    if let Some(guest) = live_window::running().into_iter().find(|guest| guest.id.surface == id) {
+    if let Some(guest) = live_window::running()
+        .into_iter()
+        .find(|guest| guest.id.surface == id)
+    {
         act(guest.id);
     }
 }
@@ -620,23 +686,34 @@ fn stop(id: u64) {
             }
         }
         id => {
-            if let Some(guest) = live_window::running().iter().find(|guest| guest.id.surface == id) {
+            if let Some(guest) = live_window::running()
+                .iter()
+                .find(|guest| guest.id.surface == id)
+            {
                 tools::close_guest(guest.id.instance, guest.app);
             }
         }
     }
 }
 
-/// `keeps`: a program can come back from its memory. A program that a person quits starts new.
 fn programs(keeps: bool) -> Vec<Program> {
     let now = now_nanos();
-    let without_window =
-        |id, name, way| Program { id, name, way, alive_ns: now, open: true, ignores_end: false, picture: None };
-    let mut out: Vec<Program> = live_window::running()
-        .into_iter()
-        .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
-        .map(|guest| program(guest, keeps))
-        .collect();
+    let without_window = |id, name, way| Program {
+        id,
+        name,
+        way,
+        alive_ns: now,
+        open: true,
+        ignores_end: false,
+        picture: None,
+    };
+    let running = live_window::running();
+    let mut out: Vec<Program> = Vec::with_capacity(running.len() + 4);
+    for guest in running {
+        if app_installer::builder_job_for_session(guest.id.instance) == 0 {
+            out.push(program(guest, keeps));
+        }
+    }
     for (closed_ns, name) in crate::kept_cards::asleep() {
         out.push(without_window(KEPT | closed_ns, name, Way::Nothing));
     }
@@ -646,9 +723,15 @@ fn programs(keeps: bool) -> Vec<Program> {
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
     if svm_uefi::is_running() && !svm_uefi::is_preparing() {
-        let way = if svm_uefi::accepts_graceful_shutdown() { Way::Request } else { Way::Nothing };
-        let (name, picture) = live_window::fixed_mode_guest()
-            .map_or_else(|| (String::from("Windows"), None), |(_, name, frames)| (name, Some(frames)));
+        let way = if svm_uefi::accepts_graceful_shutdown() {
+            Way::Request
+        } else {
+            Way::Nothing
+        };
+        let (name, picture) = live_window::fixed_mode_guest().map_or_else(
+            || (String::from("Windows"), None),
+            |(_, name, frames)| (name, Some(frames)),
+        );
         out.push(Program {
             id: WINDOWS,
             name,
@@ -660,10 +743,18 @@ fn programs(keeps: bool) -> Vec<Program> {
         });
     }
     if file_ops::is_busy() {
-        out.push(without_window(FILES, "The change in Files".into(), Way::Nothing));
+        out.push(without_window(
+            FILES,
+            "The change in Files".into(),
+            Way::Nothing,
+        ));
     }
     if tools::is_building() && out.iter().all(|program| program.id != COMPILER) {
-        out.push(without_window(COMPILER, "The compiler".into(), Way::Nothing));
+        out.push(without_window(
+            COMPILER,
+            "The compiler".into(),
+            Way::Nothing,
+        ));
     }
     out
 }
@@ -671,7 +762,10 @@ fn programs(keeps: bool) -> Vec<Program> {
 fn program(mut guest: Running, keeps: bool) -> Program {
     let wakes = crate::kept_cards::is_waking(guest.id.surface);
     guest.open |= wakes;
-    let copies = || crate::home_mark::can_keep_over_restart(guest.id.surface) && crate::vm_snapshot_store::is_open();
+    let copies = || {
+        crate::home_mark::can_keep_over_restart(guest.id.surface)
+            && crate::vm_snapshot_store::is_open()
+    };
     let way = if !guest.app || wakes {
         Way::Nothing
     } else if !guest.open {
@@ -688,14 +782,29 @@ fn program(mut guest: Running, keeps: bool) -> Program {
         Way::Snapshot { kept: false }
     };
     // The window of a build belongs to the compiler.
-    let id = if guest.app { guest.id.surface } else { COMPILER };
+    let id = if guest.app {
+        guest.id.surface
+    } else {
+        COMPILER
+    };
     let name = shared_name(guest.id).unwrap_or(guest.name);
     let picture = guest.app.then_some(guest.picture);
-    let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
-    Program { id, name, way, alive_ns, open: guest.open, ignores_end: guest.ignores_end, picture }
+    let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) {
+        now_nanos()
+    } else {
+        guest.alive_ns
+    };
+    Program {
+        id,
+        name,
+        way,
+        alive_ns,
+        open: guest.open,
+        ignores_end: guest.ignores_end,
+        picture,
+    }
 }
 
-/// Names all programs of a shared guest, because they end together.
 fn shared_name(guest: Binding) -> Option<String> {
     let mut names: Vec<String> = Vec::new();
     for (_, name, _) in zygote_bridge::programs_of(&live_window::catalog(), guest) {
@@ -725,7 +834,11 @@ pub fn remote(wish: RemoteEnd) -> String {
         cancel(SESSION);
         return status_json();
     }
-    let names = programs(true).into_iter().map(|program| program.name).collect();
+    let open = programs(true);
+    let mut names = Vec::with_capacity(open.len());
+    for program in open {
+        names.push(program.name);
+    }
     let (goal, begun) = match wish {
         RemoteEnd::Cancel => unreachable!(),
         RemoteEnd::Begin(goal) => (goal, request(goal, Origin::Remote)),

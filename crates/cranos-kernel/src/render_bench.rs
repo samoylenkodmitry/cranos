@@ -41,10 +41,12 @@ struct KeyBenchReport {
     direct_0xc597: BenchLegStats,
 }
 
+type PhaseHandle = Rc<Cell<Option<MutableState<f32>>>>;
+
 fn build_key_grid_host(
     keys: usize,
     read_phase_in_layer: bool,
-) -> Result<(CranposeWgpuHost, Rc<Cell<Option<MutableState<f32>>>>), String> {
+) -> Result<(CranposeWgpuHost, PhaseHandle), String> {
     let phase_cell = Rc::new(Cell::new(None::<MutableState<f32>>));
     let phase_ref = Rc::clone(&phase_cell);
     let cols = 10usize;
@@ -52,7 +54,11 @@ fn build_key_grid_host(
     let host = CranposeWgpuHost::new(800, 320, 1.0, SystemTheme::Dark, &[], move || {
         let phase = cranpose::rememberMutableStateOf(|| 0.0f32);
         phase_ref.set(Some(phase));
-        let root_phase = if read_phase_in_layer { 0.0 } else { phase.get() };
+        let root_phase = if read_phase_in_layer {
+            0.0
+        } else {
+            phase.get()
+        };
         Column(
             Modifier::empty()
                 .fill_max_size()
@@ -213,7 +219,7 @@ impl KeyBenchReport {
 
 pub fn run_json(keys: usize, frames: usize) -> Result<String, String> {
     let r = run(keys, frames)?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     write_render_bench_report_json_into(&r.to_runtime_report(), &mut out);
     Ok(out)
 }
@@ -221,7 +227,7 @@ pub fn run_json(keys: usize, frames: usize) -> Result<String, String> {
 pub fn log_default() {
     match run(40, 8) {
         Ok(r) => {
-            let mut line = String::new();
+            let mut line = String::with_capacity(256);
             write_render_bench_log_line_into(&r.to_runtime_report(), &mut line);
             crate::kprintln!("{line}");
         }

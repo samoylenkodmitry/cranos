@@ -125,15 +125,11 @@ pub(crate) fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
     }
 }
 
-/// Clears PCI Bus Master Enable (`bit 2`) and sets Interrupt Disable (`bit 10`)
-/// without writing `1` to upper-16 W1C PCI Status bits.
 pub(crate) fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
     let cmd = pci_read16(bus, dev, func, 0x04);
     pci_write16(bus, dev, func, 0x04, pci_cmd_disable_bus_master(cmd));
 }
 
-/// Walks the PCI Capabilities List for `(bus, dev, func)` and returns the configuration space
-/// byte offset of the first capability matching `cap_id`, if present.
 pub(crate) fn find_capability(bus: u8, dev: u8, func: u8, cap_id: u8) -> Option<u8> {
     if !pci_status_has_capabilities(pci_read16(bus, dev, func, 0x06)) {
         return None;
@@ -151,9 +147,6 @@ pub(crate) fn find_capability(bus: u8, dev: u8, func: u8, cap_id: u8) -> Option<
     None
 }
 
-/// Programs single-vector physical-destination PCI MSI on `(bus, dev, func)` targeting
-/// `dest_apic_id` and IDT `vector`, clearing MSI-X Enable if present and setting PCI INTx Disable.
-/// Returns `None` when the device has no MSI capability or parameters fail validation.
 pub(crate) fn enable_msi(
     bus: u8,
     dev: u8,
@@ -222,7 +215,6 @@ pub(crate) fn enable_msi(
     })
 }
 
-/// Disables PCI MSI delivery on `(bus, dev, func)` if an MSI capability is present.
 pub(crate) fn disable_msi(bus: u8, dev: u8, func: u8) {
     use cranos_runtime::net_irq::{PCI_CAP_ID_MSI, PciMsiLayout};
 
@@ -238,9 +230,6 @@ pub(crate) fn disable_msi(bus: u8, dev: u8, func: u8) {
     }
 }
 
-/// The inventory lives for the entire boot. Keep the lock only for publication
-/// and lookup. No driver holds it while accessing a device. An empty scan is
-/// also a completed scan.
 pub(crate) fn devices() -> &'static [Device] {
     discover(None).0
 }

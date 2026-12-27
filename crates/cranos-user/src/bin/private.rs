@@ -52,8 +52,9 @@ unsafe extern "C" fn _start(
         return 0;
     }
     COLOR.store(color, Ordering::Relaxed);
-    for p in buf.chunks_exact_mut(4) {
-        p.copy_from_slice(&color.to_le_bytes());
+    let bytes = color.to_le_bytes();
+    for p in buf.as_chunks_mut::<4>().0 {
+        *p = bytes;
     }
     frame_reply(256, 128)
 }

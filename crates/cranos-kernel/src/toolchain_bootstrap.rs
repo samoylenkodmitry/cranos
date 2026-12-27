@@ -121,19 +121,21 @@ fn bootstrap_err_http(err: &BootstrapError) -> (u16, String) {
     err_json(code, err.code(), msg)
 }
 
-fn commit_staged(
-    staged: &mut ToolchainBootstrapStore,
+fn commit_staged<R>(
+    mut staged: ToolchainBootstrapStore,
     prev_gen: u64,
     active_bank: Option<usize>,
-) -> Result<(usize, u64), (u16, String)> {
+    on_committed: impl FnOnce(&ToolchainBootstrapStore, usize, u64) -> R,
+) -> Result<R, (u16, String)> {
     let io = Fat32BootstrapStoreIo;
-    match commit_store_to(&io, staged, prev_gen, active_bank) {
+    match commit_store_to(&io, &staged, prev_gen, active_bank) {
         Ok((new_bank, new_gen)) => {
             staged.set_ledger_generation(new_gen);
+            let res = on_committed(&staged, new_bank, new_gen);
             let mut st = BOOTSTRAP_STATE.lock();
-            st.store = staged.clone();
+            st.store = staged;
             st.active_bank = Some(new_bank);
-            Ok((new_bank, new_gen))
+            Ok(res)
         }
         Err(BootstrapPersistError::AbortedClean(err)) => {
             kprintln!("[bootstrap] Ledger commit aborted cleanly: {err}");
@@ -141,12 +143,9 @@ fn commit_staged(
         }
         Err(BootstrapPersistError::Ambiguous(err)) => {
             kprintln!("[bootstrap] Ledger commit AMBIGUOUS — suspending store fail-closed: {err}");
-            BOOTSTRAP_STATE.lock().store_unavailable = Some(err.clone());
-            Err(err_json(
-                503,
-                "store_unavailable",
-                format_bootstrap_store_unavailable(&err),
-            ))
+            let msg = format_bootstrap_store_unavailable(&err);
+            BOOTSTRAP_STATE.lock().store_unavailable = Some(err);
+            Err(err_json(503, "store_unavailable", msg))
         }
     }
 }
@@ -218,17 +217,18 @@ pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
             .initialize_recovery(rec, now)
             .map_err(|e| bootstrap_err_http(&e))?
             .id;
-        let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
-        let mut out = String::with_capacity(1024);
-        write_bootstrap_init_recovery_json(&staged, receipt_id, bank, ledger_gen, &mut out);
-        return Ok(out);
+        return commit_staged(staged, prev_gen, active_bank, |store, bank, ledger_gen| {
+            let mut out = String::with_capacity(1024);
+            write_bootstrap_init_recovery_json(store, receipt_id, bank, ledger_gen, &mut out);
+            out
+        });
     };
     let recovery_seed = parsed.recovery;
 
     let _persist = persist_lock();
-    let (base_store, prev_gen, active_bank) = snapshot_for_commit()?;
+    let (mut staged, prev_gen, active_bank) = snapshot_for_commit()?;
+    let had_recovery = staged.recovery().is_some();
 
-    let mut staged = base_store.clone();
     if let Some(seed) = recovery_seed {
         let rec = ToolchainRecord::from_recovery_seed(&seed).map_err(|e| bootstrap_err_http(&e))?;
         staged
@@ -239,21 +239,24 @@ pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
     match staged.verify_and_stage_candidate(&chain, now) {
         Ok((verdict, receipt)) => {
             let receipt_id = receipt.id;
-            let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
-            let mut out = String::with_capacity(2048);
-            write_bootstrap_verify_json(&staged, &verdict, receipt_id, bank, ledger_gen, &mut out);
-            Ok(out)
+            commit_staged(staged, prev_gen, active_bank, |store, bank, ledger_gen| {
+                let mut out = String::with_capacity(2048);
+                write_bootstrap_verify_json(
+                    store, &verdict, receipt_id, bank, ledger_gen, &mut out,
+                );
+                out
+            })
         }
         Err(err) => {
-            if base_store.recovery().is_some() {
-                let mut audit = base_store;
+            if had_recovery {
+                let mut audit = BOOTSTRAP_STATE.lock().store.clone();
                 audit.record_failed_verification(
                     Some(chain.chain_provenance_hash()),
                     Some(chain.stage_c.compiler_sha256),
                     &err,
                     now,
                 );
-                let _ = commit_staged(&mut audit, prev_gen, active_bank);
+                let _ = commit_staged(audit, prev_gen, active_bank, |_, _, _| ());
             }
             Err(bootstrap_err_http(&err))
         }
@@ -273,14 +276,18 @@ pub fn promote_json(body: &str) -> Result<String, (u16, String)> {
         .promote_candidate(expected_hash, now)
         .map_err(|e| bootstrap_err_http(&e))?;
     let receipt_id = receipt.id;
-    let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
-
-    let Some(promoted) = staged.stable() else {
-        return Err(err_json(500, "internal_error", "promoted stable record missing"));
-    };
-    let mut out = String::with_capacity(2048);
-    write_bootstrap_promote_json(&staged, promoted, receipt_id, bank, ledger_gen, &mut out);
-    Ok(out)
+    commit_staged(staged, prev_gen, active_bank, |store, bank, ledger_gen| {
+        let Some(promoted) = store.stable() else {
+            return Err(err_json(
+                500,
+                "internal_error",
+                "promoted stable record missing",
+            ));
+        };
+        let mut out = String::with_capacity(2048);
+        write_bootstrap_promote_json(store, promoted, receipt_id, bank, ledger_gen, &mut out);
+        Ok(out)
+    })?
 }
 
 /// Performs atomic rollback (`Candidate -> Stable -> Recovery`) or explicit `Stable` invalidation
@@ -298,9 +305,9 @@ pub fn rollback_json(body: &str) -> Result<String, (u16, String)> {
     }
     .map_err(|e| bootstrap_err_http(&e))?;
     let receipt_id = receipt.id;
-    let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
-
-    let mut out = String::with_capacity(2048);
-    write_bootstrap_rollback_json(&staged, new_slot, receipt_id, bank, ledger_gen, &mut out);
-    Ok(out)
+    commit_staged(staged, prev_gen, active_bank, |store, bank, ledger_gen| {
+        let mut out = String::with_capacity(2048);
+        write_bootstrap_rollback_json(store, new_slot, receipt_id, bank, ledger_gen, &mut out);
+        out
+    })
 }

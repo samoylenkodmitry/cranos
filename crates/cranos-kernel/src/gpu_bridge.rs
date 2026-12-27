@@ -35,11 +35,11 @@ use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
     GpuServiceActiveHeaderView, GpuServiceActiveMetricsView, write_gpu_service_active_metrics_into,
     write_gpu_service_active_prefix_into, write_gpu_service_fence_tail_into,
 };
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
 use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
     gpu_bridge_is_vr_keyframe, gpu_bridge_parked_age_secs, gpu_bridge_resident_idle,
     gpu_bridge_resolve_vr_eye_dims, gpu_bridge_should_pump_wait, gpu_bridge_wait_deadline_ns,
 };
-use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
 use cranos_runtime::live_surface_batch::{
     Bar1ConsoleJsonFields, DisplayClientJsonRow, FenceClientJsonRow, GpuTelemetryJsonRow,
     MAX_RETAINED_SG_RANGES, ParkedCardJsonRow, ScatterGatherIndex, write_bar1_fields_json,
@@ -51,8 +51,8 @@ use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::service_log::ServiceSerialRing;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::venus_bridge::{
-    CancelHit, CardToken, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
-    VenusBridge,
+    CancelHit, CardToken, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS,
+    RendererDrain, VenusBridge,
 };
 use cranos_runtime::vr_bus::{
     AudioFormat as BusAudioFormat, Codec as BusCodec, GameAttach as BusGameAttach,
@@ -262,7 +262,7 @@ struct ActiveService {
     client_bindings: Vec<(Binding, ClientGrant)>,
     client_slots: [Option<ClientGrant>; MAX_VENUS_CLIENTS],
     client_slots_overflow: bool,
-    /// The guests that end now and leave their card for the next start.
+    // The guests that end now and leave their card for the next start.
     keeping: Vec<(ClientGrant, CardToken)>,
     last_unmap_cancel: Option<(Binding, RevocationId)>,
     last_display_cancel: Option<DisplayCancel>,
@@ -360,10 +360,16 @@ fn refill_service_tx_buf(svc: &mut ActiveService) {
     {
         return;
     }
-    if svc.host_nvenc.write_next_service_tx_to_deque(&mut svc.service_tx_buf) {
+    if svc
+        .host_nvenc
+        .write_next_service_tx_to_deque(&mut svc.service_tx_buf)
+    {
         return;
     }
-    if svc.nvenc.write_next_service_tx_to_deque(&mut svc.service_tx_buf) {
+    if svc
+        .nvenc
+        .write_next_service_tx_to_deque(&mut svc.service_tx_buf)
+    {
         return;
     }
     if let Some(frame) = svc.telemetry.tx_frame.take() {
@@ -422,13 +428,15 @@ static GUEST_VR_BUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
 static VR_BUS_CLIENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static GUEST_HINTS_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static FENCE_POLL_QUIET_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+type DirectBar1Range = Option<(Range<u64>, u64)>;
+
 static DIRECT_GPU_OWNER: SpinMutex<Option<Binding>> = SpinMutex::new(None);
-static PENDING_DIRECT_BAR1: SpinMutex<Option<Option<(Range<u64>, u64)>>> = SpinMutex::new(None);
+static PENDING_DIRECT_BAR1: SpinMutex<Option<DirectBar1Range>> = SpinMutex::new(None);
 static PENDING_DIRECT_BAR1_HINT: AtomicBool = AtomicBool::new(false);
 static HOST_SLOT_ACTIVE_WRITERS: AtomicU32 = AtomicU32::new(0);
 
-/// Write guard over [`GPU_SERVICE`] that unconditionally refreshes all lock-free atomic hints
-/// under the spinlock before releasing it, preventing hint drift by construction.
+// Write guard over [`GPU_SERVICE`] that unconditionally refreshes all lock-free atomic hints
+// under the spinlock before releasing it, preventing hint drift by construction.
 struct ServiceWriteGuard(SpinMutexGuard<'static, ServiceState>);
 
 impl Deref for ServiceWriteGuard {
@@ -553,9 +561,17 @@ fn sync_atomic_hints(state: &ServiceState) {
             if sgen == 0 {
                 store_u64_if_changed(&SERVICE_GEN_HINT, 0, Ordering::Release);
             }
-            store_bool_if_changed(&GUEST_HINTS_OVERFLOW, svc.client_slots_overflow, Ordering::Release);
+            store_bool_if_changed(
+                &GUEST_HINTS_OVERFLOW,
+                svc.client_slots_overflow,
+                Ordering::Release,
+            );
             store_bool_if_changed(&SERVICE_READY_HINT, ready, Ordering::Release);
-            store_bool_if_changed(&SERVICE_WAITING_FENCES_HINT, waiting_fences, Ordering::Release);
+            store_bool_if_changed(
+                &SERVICE_WAITING_FENCES_HINT,
+                waiting_fences,
+                Ordering::Release,
+            );
             store_bool_if_changed(
                 &PENDING_FB_UPDATES_HINT,
                 svc.pending_bar1_changed.is_some() || svc.pending_bar1_verify.is_some(),
@@ -566,7 +582,9 @@ fn sync_atomic_hints(state: &ServiceState) {
             // A parked client asks for nothing, though its renderer worker still retains VRAM.
             let parked = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
             let venus_clients = if svc.service_vm_alive && !svc.stopping {
-                svc.bridge.as_ref().map_or(0, VenusBridge::active_client_count)
+                svc.bridge
+                    .as_ref()
+                    .map_or(0, VenusBridge::active_client_count)
             } else {
                 0
             };
@@ -698,8 +716,8 @@ fn wake_smp_client_slot(i: usize, apic: u32) {
     }
 }
 
-/// Wakes ONLY SMP Venus containers whose client generation currently has ready completions/replies,
-/// eliminating cross-container broadcast IPI storms when multiple Linux containers run concurrently.
+// Wakes ONLY SMP Venus containers whose client generation currently has ready completions/replies,
+// eliminating cross-container broadcast IPI storms when multiple Linux containers run concurrently.
 #[inline]
 fn notify_smp_clients_with_ready_work() {
     for (i, slot) in SMP_CLIENT_WAKE_APICS.iter().enumerate() {
@@ -1139,11 +1157,9 @@ pub async fn acquire_venus_client(
         grant: None,
     };
 
-    if need_spawn {
-        if let Err(err) = crate::tools::start_gpu_service_vm() {
-            notify_service_vm_exited(Some(err.clone()));
-            return Err(err);
-        }
+    if need_spawn && let Err(err) = crate::tools::start_gpu_service_vm() {
+        notify_service_vm_exited(Some(err.clone()));
+        return Err(err);
     }
 
     // Wait cooperatively for the GPU-service VM to finish OP_HELLO.
@@ -1158,10 +1174,14 @@ pub async fn acquire_venus_client(
                     if !svc.service_vm_alive {
                         return Err(String::from("GPU-service micro-VM exited before handshake"));
                     }
-                    svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
+                    svc.bridge
+                        .as_ref()
+                        .is_some_and(VenusBridge::is_service_ready)
                 }
                 ServiceState::Idle => {
-                    return Err(String::from("GPU-service micro-VM became idle during startup"));
+                    return Err(String::from(
+                        "GPU-service micro-VM became idle during startup",
+                    ));
                 }
             }
         };
@@ -1183,11 +1203,9 @@ pub async fn acquire_venus_client(
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
                 let grant =
                     bridge.register_client(shm, VENUS_CLIENT_QUOTA_BYTES, scanout_w, scanout_h)?;
-                if nvenc {
-                    if let Err(err) = svc.nvenc.register_client(grant) {
-                        let _ = bridge.close_client(grant);
-                        return Err(err);
-                    }
+                if nvenc && let Err(err) = svc.nvenc.register_client(grant) {
+                    let _ = bridge.close_client(grant);
+                    return Err(err);
                 }
                 if vrbus {
                     if let Err(err) = svc.vr_bus.register_client(grant) {
@@ -1224,13 +1242,17 @@ pub async fn acquire_venus_client(
                         return Err(err.clone());
                     }
                     if !svc.service_vm_alive {
-                        return Err(String::from("GPU-service micro-VM exited during client open"));
+                        return Err(String::from(
+                            "GPU-service micro-VM exited during client open",
+                        ));
                     }
                     let Some(bridge) = svc.bridge.as_ref() else {
                         return Err(String::from("GPU-service bridge missing"));
                     };
                     if bridge.is_client_dead(grant) {
-                        return Err(String::from("GPU-service Venus worker failed to initialize"));
+                        return Err(String::from(
+                            "GPU-service Venus worker failed to initialize",
+                        ));
                     }
                     bridge.is_client_ready(grant)
                 }
@@ -1287,7 +1309,8 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
             match &mut *guard {
                 ServiceState::Active(svc)
                     if (svc.stopping && svc.service_vm_alive)
-                        || (svc.host_nvenc.is_draining() && svc.host_nvenc.has_any_live_state()) =>
+                        || (svc.host_nvenc.is_draining()
+                            && svc.host_nvenc.has_any_live_state()) =>
                 {
                     None
                 }
@@ -1332,11 +1355,9 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
     }
     let mut rollback = HostAcquireRollback { active: true };
 
-    if need_spawn {
-        if let Err(err) = crate::tools::start_gpu_service_vm() {
-            notify_service_vm_exited(Some(err.clone()));
-            return Err(err);
-        }
+    if need_spawn && let Err(err) = crate::tools::start_gpu_service_vm() {
+        notify_service_vm_exited(Some(err.clone()));
+        return Err(err);
     }
 
     loop {
@@ -1350,7 +1371,11 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
                     if !svc.service_vm_alive {
                         return Err(String::from("GPU-service micro-VM exited before handshake"));
                     }
-                    if svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready) {
+                    if svc
+                        .bridge
+                        .as_ref()
+                        .is_some_and(VenusBridge::is_service_ready)
+                    {
                         if !svc.host_nvenc.is_nvenc_available() {
                             return Err(String::from(
                                 "GPU-service micro-VM reported hardware NVENC unavailable",
@@ -1362,7 +1387,9 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
                     }
                 }
                 ServiceState::Idle => {
-                    return Err(String::from("GPU-service micro-VM became idle during startup"));
+                    return Err(String::from(
+                        "GPU-service micro-VM became idle during startup",
+                    ));
                 }
             }
         };
@@ -1402,11 +1429,7 @@ pub fn host_nvenc_init(channel: usize, req: NvencInitReq) -> Result<(), String> 
 }
 
 /// Requests a long-term pinned shrink-sealed host-RAM pixel slot (`0` or `1`) on `channel`.
-pub fn host_nvenc_alloc_slot(
-    channel: usize,
-    slot_id: u32,
-    pitch_bytes: u32,
-) -> Result<(), String> {
+pub fn host_nvenc_alloc_slot(channel: usize, slot_id: u32, pitch_bytes: u32) -> Result<(), String> {
     let mut wake = false;
     let res = {
         let mut guard = lock_state();
@@ -1448,7 +1471,11 @@ pub fn host_nvenc_write_slot_rows(
                 HOST_SLOT_ACTIVE_WRITERS.fetch_add(1, Ordering::SeqCst);
                 mapping
             }
-            _ => return Err(String::from("GPU-service micro-VM unavailable for host slot write")),
+            _ => {
+                return Err(String::from(
+                    "GPU-service micro-VM unavailable for host slot write",
+                ));
+            }
         }
     };
 
@@ -1664,7 +1691,8 @@ pub fn attach_service_backing(
         ServiceState::Active(svc) => {
             svc.console_geom = console_geom;
             svc.raw_bar1 = gpu_bar1;
-            svc.host_nvenc.attach_backing(host_regions, service_generation);
+            svc.host_nvenc
+                .attach_backing(host_regions, service_generation);
             svc.card_link.attach(card_regions);
             svc.bridge = Some(bridge);
             crate::nvgpu_card::clear_shared_card_unsupported();
@@ -1849,7 +1877,9 @@ pub fn service_port_ready() -> bool {
     let Some(bridge) = svc.bridge.as_mut() else {
         return false;
     };
-    if svc.service_vm_alive && !svc.stopping && is_service_dedicated_ap()
+    if svc.service_vm_alive
+        && !svc.stopping
+        && is_service_dedicated_ap()
         && bridge.has_waiting_fences()
     {
         let ready = bridge
@@ -1942,20 +1972,31 @@ struct DisplayCancel {
 /// The guest cannot nominate another instance or supply a grant.
 pub fn arm_cancel_probe(binding: Binding, display: bool) -> bool {
     let mut guard = lock_state();
-    let ServiceState::Active(svc) = &mut *guard else { return false };
+    let ServiceState::Active(svc) = &mut *guard else {
+        return false;
+    };
     let Some(&(_, grant)) = svc.client_bindings.iter().find(|&&(b, _)| b == binding) else {
         return false;
     };
     svc.bridge.as_mut().is_some_and(|b| {
-        if display { b.arm_display_probe(grant) } else { b.arm_unmap_probe(grant) }
+        if display {
+            b.arm_display_probe(grant)
+        } else {
+            b.arm_unmap_probe(grant)
+        }
     })
 }
 
 /// Return a snapshot. Dropping the guest re-enters this lock to close the client.
 pub fn pending_cancel_probe(instance: u64) -> Option<(Binding, ClientGrant, CancelHit)> {
     let guard = lock_state_ro();
-    let ServiceState::Active(svc) = &*guard else { return None };
-    let &(id, grant) = svc.client_bindings.iter().find(|&&(id, _)| id.instance == instance)?;
+    let ServiceState::Active(svc) = &*guard else {
+        return None;
+    };
+    let &(id, grant) = svc
+        .client_bindings
+        .iter()
+        .find(|&&(id, _)| id.instance == instance)?;
     Some((id, grant, svc.bridge.as_ref()?.pending_probe(grant)?))
 }
 
@@ -1963,9 +2004,17 @@ pub fn record_probe_cancel((id, grant, hit): (Binding, ClientGrant, CancelHit)) 
     if let ServiceState::Active(svc) = &mut *lock_state() {
         match hit {
             CancelHit::Unmap(rev) => svc.last_unmap_cancel = Some((id, rev)),
-            CancelHit::Display { seq, copies, renderer_pending } => {
+            CancelHit::Display {
+                seq,
+                copies,
+                renderer_pending,
+            } => {
                 svc.last_display_cancel = Some(DisplayCancel {
-                    id, generation: grant.client_generation, seq, copies, renderer_pending,
+                    id,
+                    generation: grant.client_generation,
+                    seq,
+                    copies,
+                    renderer_pending,
                 });
             }
         }
@@ -1998,7 +2047,9 @@ pub fn is_service_stopping() -> bool {
     }
     let now_ns = crate::cpu::now_nanos();
     let mut guard = lock_state();
-    let ServiceState::Active(svc) = &mut *guard else { return false };
+    let ServiceState::Active(svc) = &mut *guard else {
+        return false;
+    };
     if !svc.stopping {
         return false;
     }
@@ -2040,7 +2091,10 @@ pub fn service_needs_poll() -> bool {
                 || svc.host_nvenc.has_pending_ops()
                 || svc.nvenc.has_pending_service_ops()
                 || (!svc.stopping && svc.telemetry.has_pending())
-                || svc.bridge.as_ref().is_none_or(VenusBridge::needs_service_poll)
+                || svc
+                    .bridge
+                    .as_ref()
+                    .is_none_or(VenusBridge::needs_service_poll)
         }
         _ => false,
     }
@@ -2230,9 +2284,12 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
                         slot_generation,
                         host_ranges,
                     } => match bridge.as_mut() {
-                        Some(b) => {
-                            b.reserve_host_slot_spans(channel, slot_id, slot_generation, host_ranges)
-                        }
+                        Some(b) => b.reserve_host_slot_spans(
+                            channel,
+                            slot_id,
+                            slot_generation,
+                            host_ranges,
+                        ),
                         None => Err(String::from("GPU-service bridge missing for host slot pin")),
                     },
                     HostPageOp::Release {
@@ -2271,7 +2328,9 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
                 return Ok(());
             }
             if frame.header.opcode == Opcode::GpuTelemetry && frame.header.client_generation == 0 {
-                if let Err(err) = svc.telemetry.handle_reply_ref(frame, crate::cpu::now_nanos())
+                if let Err(err) = svc
+                    .telemetry
+                    .handle_reply_ref(frame, crate::cpu::now_nanos())
                     && first_err.is_none()
                 {
                     first_err = Some(err);
@@ -2553,8 +2612,7 @@ impl VrBusPumpScratch {
     }
 }
 
-static VR_BUS_PUMP_SCRATCH: SpinMutex<VrBusPumpScratch> =
-    SpinMutex::new(VrBusPumpScratch::new());
+static VR_BUS_PUMP_SCRATCH: SpinMutex<VrBusPumpScratch> = SpinMutex::new(VrBusPumpScratch::new());
 
 /// Pumps the opt-in `0xD000_6000` `"CVRB"` VR session bus and drains zero-detour `CNVG` op 7
 /// RTX 2070 stereo eye frames directly into `vr_runtime`.
@@ -2617,9 +2675,8 @@ pub fn pump_vr_bus(now_ns: u64) {
                 while let Some(ev) = svc.vr_bus.pop_event(grant) {
                     match ev {
                         BusGuestEvent::Hello => {
-                            let busy_other = svc
-                                .vr_bus_attached
-                                .is_some_and(|active| active != grant);
+                            let busy_other =
+                                svc.vr_bus_attached.is_some_and(|active| active != grant);
                             let peer = &mut svc.vr_bus_peers[peer_idx];
                             peer.hello_seen = true;
                             peer.last_session_epoch = snap.session_epoch;
@@ -2668,9 +2725,8 @@ pub fn pump_vr_bus(now_ns: u64) {
                             }
                         }
                         BusGuestEvent::GameAttach(attach) => {
-                            let busy_other = svc
-                                .vr_bus_attached
-                                .is_some_and(|active| active != grant);
+                            let busy_other =
+                                svc.vr_bus_attached.is_some_and(|active| active != grant);
                             if snap.connected && !busy_other {
                                 if svc.nvenc.set_vr_bus_enabled(grant, true).is_ok() {
                                     svc.vr_bus_attached = Some(grant);
@@ -2693,7 +2749,9 @@ pub fn pump_vr_bus(now_ns: u64) {
                                         .iter()
                                         .find(|(_, g)| *g == grant)
                                         .map(|(b, _)| *b);
-                                    scratch.actions.push(HostVrAction::GameAttach(attach, owner));
+                                    scratch
+                                        .actions
+                                        .push(HostVrAction::GameAttach(attach, owner));
                                 } else {
                                     let _ = svc.vr_bus.send(
                                         grant,
@@ -2750,8 +2808,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                             sequence: _,
                             data,
                         } => {
-                            if svc.vr_bus_attached == Some(grant)
-                                && format == BusAudioFormat::Pcm16
+                            if svc.vr_bus_attached == Some(grant) && format == BusAudioFormat::Pcm16
                             {
                                 scratch.actions.push(HostVrAction::GameAudio(data));
                             }
@@ -2806,9 +2863,7 @@ pub fn pump_vr_bus(now_ns: u64) {
             // across all peers so a GameDetach in pass 1 wakes waiting peers on the same poll.
             for peer_idx in 0..svc.vr_bus_peers.len() {
                 let grant = svc.vr_bus_peers[peer_idx].grant;
-                let busy_other = svc
-                    .vr_bus_attached
-                    .is_some_and(|active| active != grant);
+                let busy_other = svc.vr_bus_attached.is_some_and(|active| active != grant);
                 let peer = &mut svc.vr_bus_peers[peer_idx];
                 if peer.hello_seen {
                     if peer.last_session_epoch != snap.session_epoch {
@@ -2948,10 +3003,12 @@ pub fn pump_vr_bus(now_ns: u64) {
                         eye_poses,
                         slices: alloc::vec![cranvr_proto::wire::Rect { x: 0, y: 0, w, h }],
                     };
-                    scratch.actions.push(HostVrAction::EyeFrame(SubmittedEyeFrame {
-                        meta,
-                        bitstream: frame.bitstream,
-                    }));
+                    scratch
+                        .actions
+                        .push(HostVrAction::EyeFrame(SubmittedEyeFrame {
+                            meta,
+                            bitstream: frame.bitstream,
+                        }));
                 }
             }
             if svc.vr_bus.has_any_guest_tx() && (!had_tx_before || pushed_any_tx) {
@@ -3015,11 +3072,17 @@ pub fn copy_frame(
     translate: impl FnMut(u64) -> Option<(u64, u64)>,
 ) -> bool {
     let guard = lock_state_ro();
-    let ServiceState::Active(svc) = &*guard else { return false };
+    let ServiceState::Active(svc) = &*guard else {
+        return false;
+    };
     if !svc.service_vm_alive || svc.stopping {
         return false;
     }
-    let Some(ranges) = svc.bridge.as_ref().and_then(|b| b.mapped_ram(grant, address, output.len(), translate)) else {
+    let Some(ranges) = svc
+        .bridge
+        .as_ref()
+        .and_then(|b| b.mapped_ram(grant, address, output.len(), translate))
+    else {
         return false;
     };
     let mut remaining = output;
@@ -3148,7 +3211,8 @@ pub fn quarantine_guest_npt_unmap(rev_id: RevocationId) {
 /// Returns an owned snapshot of the GPU service's physical DRM display connectors, if active.
 ///
 /// Callers cache this snapshot on explicit refresh/open rather than invoking it during UI repaints.
-pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displays::DisplayInventory> {
+pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displays::DisplayInventory>
+{
     let guard = lock_state_ro();
     match &*guard {
         ServiceState::Active(svc) => svc
@@ -3282,8 +3346,8 @@ pub fn request_display_mode(
 }
 
 /// Drains the completed `OP_DISPLAY_SET_MODE` reply from the GPU service, if ready.
-pub fn take_display_mode_result(
-) -> Option<Result<Option<cranos_runtime::gpu_protocol::displays::DisplayInventory>, String>> {
+pub fn take_display_mode_result()
+-> Option<Result<Option<cranos_runtime::gpu_protocol::displays::DisplayInventory>, String>> {
     let res = match &mut *lock_state() {
         ServiceState::Active(svc) => svc.bridge.as_mut()?.take_display_modeset_result(),
         ServiceState::Idle => None,
@@ -3368,7 +3432,11 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
                 // SAFETY: `validate_host_slot_pfn_runs` verified every range lies in WB
                 // GPU-service RAM and `_writer_guard` prevents VM RAM reclamation during copy.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(chunk.as_ptr(), phys_addr as *mut u8, chunk.len());
+                    core::ptr::copy_nonoverlapping(
+                        chunk.as_ptr(),
+                        phys_addr as *mut u8,
+                        chunk.len(),
+                    );
                 }
             },
         )
@@ -3452,24 +3520,39 @@ pub fn status_json() -> String {
                 out.push('}');
             }
             ServiceState::Active(svc) => {
-                let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
-                let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
+                let notifications = svc
+                    .bridge
+                    .as_ref()
+                    .map_or(0, VenusBridge::fence_notifications);
+                let service_polls = svc
+                    .bridge
+                    .as_ref()
+                    .map_or(0, VenusBridge::service_fence_polls);
                 let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
-                let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
-                    match svc.bridge.as_ref() {
-                        Some(b) => (
-                            b.is_service_ready(),
-                            b.active_client_count(),
-                            b.active_page_span_count(),
-                            b.pending_unmap_span_count(),
-                            b.has_waiting_fences(),
-                            b.inflight_op_count(),
-                            b.queued_cmd_count(),
-                            b.service_tx_len() + svc.service_tx_buf.len(),
-                            b.ready_completion_count(),
-                        ),
-                        None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
-                    };
+                let (
+                    ready,
+                    clients,
+                    spans,
+                    unmaps,
+                    waiting_fences,
+                    inflight,
+                    queued,
+                    tx_bytes,
+                    ready_completions,
+                ) = match svc.bridge.as_ref() {
+                    Some(b) => (
+                        b.is_service_ready(),
+                        b.active_client_count(),
+                        b.active_page_span_count(),
+                        b.pending_unmap_span_count(),
+                        b.has_waiting_fences(),
+                        b.inflight_op_count(),
+                        b.queued_cmd_count(),
+                        b.service_tx_len() + svc.service_tx_buf.len(),
+                        b.ready_completion_count(),
+                    ),
+                    None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
+                };
                 let host_nvenc_pins = svc.host_nvenc.pinned_span_count();
                 let host_nvenc_frames = svc.host_nvenc.total_completed_frames();
                 let card_open = !svc.card_link.is_closed();
@@ -3477,7 +3560,10 @@ pub fn status_json() -> String {
                 let resident_idle =
                     gpu_bridge_resident_idle(svc.service_vm_alive, svc.stopping, svc.refcount);
                 let now = crate::cpu::now_nanos();
-                if svc.service_vm_alive && !svc.stopping && ready && svc.telemetry.maybe_enqueue(now)
+                if svc.service_vm_alive
+                    && !svc.stopping
+                    && ready
+                    && svc.telemetry.maybe_enqueue(now)
                 {
                     svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
                     wake_service = true;
@@ -3718,7 +3804,7 @@ pub fn stop_idle_service(force: bool) -> Result<bool, String> {
             ServiceState::Idle => return Ok(false),
             ServiceState::Active(svc) => {
                 let kept = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
-                if svc.refcount as usize > kept {
+                if svc.refcount > kept {
                     return Err(String::from(
                         "GPU service has active clients; close them first",
                     ));
@@ -3894,7 +3980,10 @@ pub fn card_open_start() -> Result<(), CardError> {
         };
         if !svc.service_vm_alive
             || svc.stopping
-            || !svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
+            || !svc
+                .bridge
+                .as_ref()
+                .is_some_and(VenusBridge::is_service_ready)
         {
             return Err(CardError::Lost);
         }

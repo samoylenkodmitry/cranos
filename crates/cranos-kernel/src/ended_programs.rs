@@ -3,6 +3,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::ended_program::{End, Notice, Panel, Panels, is_clean};
 use cranos_runtime::kernel_policy_tail_hotpath::{
@@ -18,33 +19,46 @@ use crate::sync::SpinMutex;
 use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
 
 static PANELS: SpinMutex<Panels<Entry>> = SpinMutex::new(Panels::new());
+static HAS_PANELS: AtomicBool = AtomicBool::new(false);
 
-/// A guest that stands still, because CranOS has no memory for it.
 struct Waiting {
     guest: Binding,
     name: String,
-    /// The person closed the panel.
     seen: bool,
 }
 
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
-/// The panels of [`WAITING`] have the numbers from here on. A panel of [`PANELS`] never has one.
+static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 const WAITING_ID: u64 = 1 << 63;
 
-/// The last program that did not start, because the memory belongs to the open programs.
 static REFUSED: SpinMutex<Option<Shown>> = SpinMutex::new(None);
+static HAS_REFUSED: AtomicBool = AtomicBool::new(false);
 const REFUSED_ID: u64 = 1 << 62;
 
 /// Shows a panel in place of this message when it is a refusal because of the memory.
 pub fn refused(message: &str) -> bool {
-    let Some((title, text)) = memory_refusal(message) else { return false };
-    *REFUSED.lock() = Some(Shown { id: REFUSED_ID, title, text, button: Some("Show Open Programs") });
+    let Some((title, text)) = memory_refusal(message) else {
+        return false;
+    };
+    let mut refused = REFUSED.lock();
+    *refused = Some(Shown {
+        id: REFUSED_ID,
+        title,
+        text,
+        button: Some("Show Open Programs"),
+    });
+    HAS_REFUSED.store(true, Ordering::Release);
     true
 }
 
 /// A program started, so the old refusal says nothing any more.
 pub fn forget_refusal() {
-    REFUSED.lock().take();
+    if !HAS_REFUSED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut refused = REFUSED.lock();
+    refused.take();
+    HAS_REFUSED.store(false, Ordering::Release);
 }
 
 /// The button of this panel shows the open programs.
@@ -57,14 +71,22 @@ pub struct MemoryQuestion(Binding);
 
 impl MemoryQuestion {
     pub fn new(guest: Binding, name: &str) -> Self {
-        WAITING.lock().push(Waiting { guest, name: name.into(), seen: false });
+        let mut waiting = WAITING.lock();
+        waiting.push(Waiting {
+            guest,
+            name: name.into(),
+            seen: false,
+        });
+        HAS_WAITING.store(true, Ordering::Release);
         Self(guest)
     }
 }
 
 impl Drop for MemoryQuestion {
     fn drop(&mut self) {
-        WAITING.lock().retain(|one| one.guest != self.0);
+        let mut waiting = WAITING.lock();
+        waiting.retain(|one| one.guest != self.0);
+        HAS_WAITING.store(!waiting.is_empty(), Ordering::Release);
     }
 }
 
@@ -83,32 +105,48 @@ pub struct Shown {
 }
 
 pub fn panels() -> Vec<Shown> {
+    let has_panels = HAS_PANELS.load(Ordering::Acquire);
+    let has_waiting = HAS_WAITING.load(Ordering::Acquire);
+    let has_refused = HAS_REFUSED.load(Ordering::Acquire);
+    if !has_panels && !has_waiting && !has_refused {
+        return Vec::new();
+    }
     let shown = |panel: &Panel<Entry>| {
-        let mut title = String::new();
+        let mut title = String::with_capacity(panel.name.len() + 32);
         let (text, button) = match &panel.closed_home {
             Some(why) => {
                 home_closed_into(&panel.name, &mut title);
-                let mut text = String::new();
+                let mut text = String::with_capacity(128);
                 write_closed_home_text_into(why, &mut text);
                 (text, "Open Temporary")
             }
             None => {
                 app_ended_into(&panel.name, &mut title);
-                (String::from("Changes that it did not save are lost."), "Open Again")
+                (
+                    String::from("Changes that it did not save are lost."),
+                    "Open Again",
+                )
             }
         };
-        Shown { id: panel.id, title, text, button: panel.program.is_some().then_some(button) }
+        Shown {
+            id: panel.id,
+            title,
+            text,
+            button: panel.program.is_some().then_some(button),
+        }
     };
-    let mut panels: Vec<Shown> = {
+    let mut panels: Vec<Shown> = if has_panels {
         let guard = PANELS.lock();
         let mut out = Vec::with_capacity(guard.iter().count() + 1);
         out.extend(guard.iter().map(shown));
         out
+    } else {
+        Vec::with_capacity(usize::from(has_waiting) + usize::from(has_refused))
     };
-    {
+    if has_waiting {
         let waiting = WAITING.lock();
         for one in waiting.iter().filter(|one| !one.seen) {
-            let mut title = String::new();
+            let mut title = String::with_capacity(one.name.len() + 32);
             write_waiting_title_into(&one.name, &mut title);
             panels.push(Shown {
                 id: waiting_id(one.guest),
@@ -118,35 +156,64 @@ pub fn panels() -> Vec<Shown> {
             });
         }
     }
-    if let Some(refused) = REFUSED.lock().as_ref() {
+    if has_refused && let Some(refused) = REFUSED.lock().as_ref() {
         panels.push(refused.clone());
     }
     panels
 }
 
 pub fn close(id: u64) {
-    REFUSED.lock().take_if(|refused| refused.id == id);
-    PANELS.lock().take(id);
-    WAITING.lock().iter_mut().filter(|one| waiting_id(one.guest) == id).for_each(|one| one.seen = true);
+    if id == REFUSED_ID {
+        if HAS_REFUSED.load(Ordering::Acquire) {
+            let mut refused = REFUSED.lock();
+            refused.take_if(|refused| refused.id == id);
+            HAS_REFUSED.store(refused.is_some(), Ordering::Release);
+        }
+        return;
+    }
+    if (id & WAITING_ID) != 0 {
+        if HAS_WAITING.load(Ordering::Acquire) {
+            WAITING
+                .lock()
+                .iter_mut()
+                .filter(|one| waiting_id(one.guest) == id)
+                .for_each(|one| one.seen = true);
+        }
+        return;
+    }
+    if HAS_PANELS.load(Ordering::Acquire) {
+        let mut panels = PANELS.lock();
+        panels.take(id);
+        HAS_PANELS.store(panels.iter().next().is_some(), Ordering::Release);
+    }
 }
 
-/// The place of a program in the catalog of now. The entry can have other settings than at its start.
-/// A temporary start of a program with a home has no place, because a new start would use the home.
 fn place_of(entry: &Entry) -> Option<usize> {
     live_window::catalog().iter().position(|other| {
-        other.image() == entry.image() && other.program() == entry.program() && other.home_dir == entry.home_dir
+        other.image() == entry.image()
+            && other.program() == entry.program()
+            && other.home_dir == entry.home_dir
     })
 }
 
 fn add(name: String, entry: Option<Entry>) {
     let entry = entry.filter(|entry| place_of(entry).is_some());
-    PANELS.lock().add(name, entry, None);
+    let mut panels = PANELS.lock();
+    panels.add(name, entry, None);
+    HAS_PANELS.store(true, Ordering::Release);
 }
 
-/// Adds a panel when the service only reads on the volume with the home of this program.
 fn add_closed_home(name: &str, entry: &Entry) -> bool {
-    let Some(why) = entry.home_dir.as_deref().and_then(storage_bridge::why_home_is_closed) else { return false };
-    PANELS.lock().add(name.into(), Some(entry.clone()), Some(why));
+    let Some(why) = entry
+        .home_dir
+        .as_deref()
+        .and_then(storage_bridge::why_home_is_closed)
+    else {
+        return false;
+    };
+    let mut panels = PANELS.lock();
+    panels.add(name.into(), Some(entry.clone()), Some(why));
+    HAS_PANELS.store(true, Ordering::Release);
     true
 }
 
@@ -154,18 +221,41 @@ fn add_closed_home(name: &str, entry: &Entry) -> bool {
 /// memory of a program that ended can hold the same fault, so the program starts without it. Other
 /// programs of a shared guest go on.
 pub fn open_again(id: u64) -> Result<(), String> {
-    if WAITING.lock().iter().any(|one| waiting_id(one.guest) == id) {
+    if (id & WAITING_ID) != 0
+        && HAS_WAITING.load(Ordering::Acquire)
+        && WAITING.lock().iter().any(|one| waiting_id(one.guest) == id)
+    {
         crate::svm_uefi::request_stop();
         return Ok(());
     }
-    let Some(panel) = PANELS.lock().take(id) else { return Ok(()) };
-    let Some(entry) = panel.program else { return Ok(()) };
+    if !HAS_PANELS.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let panel = {
+        let mut panels = PANELS.lock();
+        let panel = panels.take(id);
+        HAS_PANELS.store(panels.iter().next().is_some(), Ordering::Release);
+        panel
+    };
+    let Some(panel) = panel else { return Ok(()) };
+    let Some(entry) = panel.program else {
+        return Ok(());
+    };
     let answer = match place_of(&entry) {
         Some(app) if panel.closed_home.is_some() => tools::start_guest(Some(app), true),
         // A program of a profile has no place in the catalog.
-        None if panel.closed_home.is_some() => tools::start_custom_guest_entry_for_profile(entry.clone(), true, None, None),
-        None => return Err(app_launch_failure(&entry.label, "unknown linux application")),
-        Some(app) if zygote_bridge::find_home_host(&entry).is_some() => tools::start_guest(Some(app), false),
+        None if panel.closed_home.is_some() => {
+            tools::start_custom_guest_entry_for_profile(entry.clone(), true, None, None)
+        }
+        None => {
+            return Err(app_launch_failure(
+                &entry.label,
+                "unknown linux application",
+            ));
+        }
+        Some(app) if zygote_bridge::find_home_host(&entry).is_some() => {
+            tools::start_guest(Some(app), false)
+        }
         Some(app) => session_end::start_fresh(app),
     };
     match answer.strip_prefix("error:") {
@@ -174,7 +264,6 @@ pub fn open_again(id: u64) -> Result<(), String> {
     }
 }
 
-/// A person has closed this guest, or the session ends.
 fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
     session_end::is_wanted(guest, launch) || live_window::is_closing(guest)
 }
@@ -182,13 +271,21 @@ fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
 /// Writes the error of a guest into the log. The processes of a closed program can end with an error too. This
 /// is no failure.
 pub fn log_error(guest: Binding, name: &str, reason: &str) {
-    let what = if is_wanted(guest, None) { "ended after its close" } else { "failed" };
+    let what = if is_wanted(guest, None) {
+        "ended after its close"
+    } else {
+        "failed"
+    };
     crate::kprintln!("[guest-app] '{name}' {what}: {reason}");
 }
 
 /// A guest ended with an error. `programs` ran in it: the name and the catalog entry. Returns the
 /// text for a guest that never had a window.
-pub fn guest_ended(guest: Binding, programs: Vec<(String, Option<Entry>)>, reason: &str) -> Option<String> {
+pub fn guest_ended(
+    guest: Binding,
+    programs: Vec<(String, Option<Entry>)>,
+    reason: &str,
+) -> Option<String> {
     let end = End {
         shown: live_window::has_shown(guest, None),
         wanted: is_wanted(guest, None),
@@ -196,7 +293,11 @@ pub fn guest_ended(guest: Binding, programs: Vec<(String, Option<Entry>)>, reaso
     match end.notice() {
         Notice::None => None,
         Notice::CouldNotStart => {
-            let closed = programs.iter().filter(|(name, entry)| entry.as_ref().is_some_and(|entry| add_closed_home(name, entry)));
+            let closed = programs.iter().filter(|(name, entry)| {
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| add_closed_home(name, entry))
+            });
             if closed.count() > 0 {
                 return None;
             }
@@ -204,7 +305,9 @@ pub fn guest_ended(guest: Binding, programs: Vec<(String, Option<Entry>)>, reaso
             Some(app_launch_failure(name, reason))
         }
         Notice::Ended => {
-            programs.into_iter().for_each(|(name, entry)| add(name, entry));
+            programs
+                .into_iter()
+                .for_each(|(name, entry)| add(name, entry));
             None
         }
     }
@@ -225,13 +328,15 @@ pub fn launch_ended(guest: Binding, launch: u32, exit_code: i32) {
     }
     let catalog = live_window::catalog();
     let programs = zygote_bridge::programs_of(&catalog, guest);
-    let Some((_, name, app)) = programs.into_iter().find(|program| program.0 == launch) else { return };
+    let Some((_, name, app)) = programs.into_iter().find(|program| program.0 == launch) else {
+        return;
+    };
     if notice == Notice::Ended {
         add(name, app.and_then(|app| catalog.get(app).cloned()));
     } else {
-        let mut reason = String::new();
+        let mut reason = String::with_capacity(name.len() + 64);
         write_container_early_exit_reason_into(&name, &mut reason);
-        let mut notice = String::new();
+        let mut notice = String::with_capacity(name.len() + reason.len() + 32);
         app_launch_failure_into(&name, &reason, &mut notice);
         zygote_bridge::set_notice(notice);
     }

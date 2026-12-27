@@ -36,8 +36,8 @@ fn play(out: &mut [u8], key: u8, frames: usize) -> u64 {
     for chunk in out[..frames * 4].chunks_mut(samples.len() * 2) {
         let n = chunk.len() / 2;
         let _ = renderer.render(&mut samples[..n]);
-        for (dst, sample) in chunk.chunks_exact_mut(2).zip(&samples[..n]) {
-            dst.copy_from_slice(&((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+        for (dst, sample) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(&samples[..n]) {
+            *dst = ((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes();
         }
     }
     audio::PLAY | frames as u64
@@ -109,8 +109,9 @@ unsafe extern "C" fn _start(
         }
         _ => {}
     }
-    for pixel in buf[..256 * 128 * 4].chunks_exact_mut(4) {
-        pixel.copy_from_slice(&COLOR.load(Relaxed).to_le_bytes());
+    let color = COLOR.load(Relaxed).to_le_bytes();
+    for pixel in buf[..256 * 128 * 4].as_chunks_mut::<4>().0 {
+        *pixel = color;
     }
     frame_reply(256, 128)
 }

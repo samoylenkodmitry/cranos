@@ -21,17 +21,19 @@ use crate::shell_ui::Shared;
 use crate::sync::SpinMutex;
 use crate::{files_ui, live_window, storage_bridge, zygote_bridge};
 
-/// The time between two looks while programs write.
 const LOOK_NS: u64 = 5_000_000_000;
-/// Failed saves that wait for the desktop.
 const MAX_FAILED: usize = 8;
 
-/// `true` at the start, so CranOS looks once when the disks are ready.
 static WRITTEN: AtomicBool = AtomicBool::new(true);
 static HAS_FAILED: AtomicBool = AtomicBool::new(false);
 static LOOK_BUSY: AtomicBool = AtomicBool::new(false);
 static FAILED: SpinMutex<Vec<(Binding, String)>> = SpinMutex::new(Vec::new());
-static LOOK: SpinMutex<Look> = SpinMutex::new(Look { space: DiskSpace::new(), next_ns: 0, open: None, left: Vec::new() });
+static LOOK: SpinMutex<Look> = SpinMutex::new(Look {
+    space: DiskSpace::new(),
+    next_ns: 0,
+    open: None,
+    left: Vec::new(),
+});
 
 struct Look {
     space: DiskSpace,
@@ -78,7 +80,9 @@ pub fn poll(shared: &Shared) -> bool {
     } else {
         now_nanos()
     };
-    let Some((vol, free, total)) = look(now) else { return changed };
+    let Some((vol, free, total)) = look(now) else {
+        return changed;
+    };
     if !LOOK.lock().space.is_news(&vol, free, total) {
         return changed;
     }
@@ -96,12 +100,13 @@ pub(crate) fn tell(shared: &Shared, vol: &str, title: String, text: impl Fn(&str
     let (disk, folder) = files_ui::disk_of(files_ui::disks(&s), vol);
     let text = text(&disk);
     crate::kprintln!("[disk] {title}: {text}");
-    s.desktop.notices.list.add_disk(title, text, folder, now_nanos());
+    s.desktop
+        .notices
+        .list
+        .add_disk(title, text, folder, now_nanos());
     s.notify();
 }
 
-/// The guest names no program in a request, so a shared guest with several programs has the name of
-/// the group.
 pub(crate) fn name_of(guest: Binding) -> String {
     match zygote_bridge::programs_of(&live_window::catalog(), guest).as_slice() {
         [(launch, ..)] => live_window::trusted_label(guest, *launch),
@@ -109,7 +114,6 @@ pub(crate) fn name_of(guest: Binding) -> String {
     }
 }
 
-/// Asks the storage service for the free space of one disk after the other. Returns one answer.
 fn look(now: u64) -> Option<(String, u64, u64)> {
     let mut look = LOOK.lock();
     let result = if let Some((vol, ticket)) = look.open.take() {
@@ -143,11 +147,17 @@ fn look(now: u64) -> Option<(String, u64, u64)> {
         }
         None
     };
-    LOOK_BUSY.store(look.open.is_some() || !look.left.is_empty(), Ordering::Release);
+    LOOK_BUSY.store(
+        look.open.is_some() || !look.left.is_empty(),
+        Ordering::Release,
+    );
     result
 }
 
 fn space(reply: &VfsMessage) -> Option<(u64, u64)> {
     let disk = VfsStatFs::from_le_bytes(&reply.payload).filter(|_| reply.status == STATUS_OK)?;
-    Some((disk.bavail.saturating_mul(disk.bsize), disk.blocks.saturating_mul(disk.bsize)))
+    Some((
+        disk.bavail.saturating_mul(disk.bsize),
+        disk.blocks.saturating_mul(disk.bsize),
+    ))
 }

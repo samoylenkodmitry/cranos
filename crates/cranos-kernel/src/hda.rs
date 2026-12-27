@@ -154,7 +154,6 @@ struct HdaController {
     mic_pin_nids: InlineCopyVec<u8, 16>,
     mic_channels: u8,
     mic_fmt: u16,
-    /// The answered settings of the output and input paths. A controller reset clears them.
     setup: HdaSetupVerbBuf,
     corb_phys: u64,
     rirb_phys: u64,
@@ -176,10 +175,8 @@ static HDA_READY: AtomicBool = AtomicBool::new(false);
 static HDA_MIC_READY: AtomicBool = AtomicBool::new(false);
 static MIC_RUNNING: AtomicBool = AtomicBool::new(false);
 static MIC_RING: SpinMutex<HdaMicRing> = SpinMutex::new(HdaMicRing::new());
-/// The end of the current clip, or zero.
 static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static DEVICE: SpinMutex<Option<HdaController>> = SpinMutex::new(None);
-/// The PCI address `bus << 16 | dev << 8 | func` of the claimed controller.
 static LOCATION: AtomicU32 = AtomicU32::new(u32::MAX);
 static LOST: AtomicBool = AtomicBool::new(false);
 static RESTARTS: AtomicU64 = AtomicU64::new(0);
@@ -225,7 +222,6 @@ fn configure_ring_size(reg_val: u8) -> (u8, usize) {
     }
 }
 
-/// Reset the controller and its link. Return the codecs that answer.
 fn reset_link(bar0: u64) -> Option<u16> {
     for run in [0, 1] {
         mmio_w32(bar0, REG_GCTL, run);
@@ -243,7 +239,6 @@ fn reset_link(bar0: u64) -> Option<u16> {
     Some(mmio_r16(bar0, REG_STATESTS))
 }
 
-/// Start both verb rings from entry zero. Return their lengths.
 fn start_rings(bar0: u64, corb_phys: u64, rirb_phys: u64) -> (usize, usize) {
     // Stop CORB & RIRB DMA before configuring
     mmio_w8(bar0, REG_CORBCTL, 0);
@@ -315,7 +310,9 @@ impl HdaController {
     fn send_verb_corb(&mut self, cmd: u32) -> Option<u32> {
         let next_wp = (self.corb_wp + 1) % self.corb_entries;
         unsafe {
-            (self.corb_phys as *mut u32).add(next_wp).write_volatile(cmd);
+            (self.corb_phys as *mut u32)
+                .add(next_wp)
+                .write_volatile(cmd);
         }
         fence(Ordering::SeqCst);
         self.corb_wp = next_wp;
@@ -433,14 +430,18 @@ impl HdaController {
         None
     }
 
-    /// Send a setting and keep it for the restoration of the codec.
     fn set(&mut self, nid: u8, payload: u32) {
         if self.verb(nid, payload).is_some() {
             self.setup.push(nid, payload);
         }
     }
 
-    fn configure_output_path(&mut self, pin_nid: u8, pincap: u32, path: &[(u8, u8)]) -> Option<(u8, u32)> {
+    fn configure_output_path(
+        &mut self,
+        pin_nid: u8,
+        pincap: u32,
+        path: &[(u8, u8)],
+    ) -> Option<(u8, u32)> {
         // Power pin to D0
         self.set(pin_nid, 0x70500);
         if let Some(&(_, first_idx)) = path.first() {
@@ -564,7 +565,11 @@ impl HdaController {
             return 0;
         }
         let param = if is_input { 0x0D } else { 0x12 };
-        let cap_nid = if (wcaps & (1 << 7)) != 0 { nid } else { afg_nid };
+        let cap_nid = if (wcaps & (1 << 7)) != 0 {
+            nid
+        } else {
+            afg_nid
+        };
         let amp_cap = self.get_param(cap_nid, param);
         hda_amp_gain_step_from_cap(amp_cap, prefer_mid)
     }
@@ -851,8 +856,6 @@ impl HdaController {
         true
     }
 
-    /// Give up the device until the next restoration. A device that still reads
-    /// the DMA buffer finds silence there.
     fn lose(&mut self, reason: &str) {
         unsafe { (self.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
         stream::RUNNING.store(false, Ordering::Release);
@@ -864,7 +867,6 @@ impl HdaController {
         }
     }
 
-    /// Program a returned controller and its codec again. Use the same DMA memory.
     fn restore(&mut self) -> Attempt {
         let (bus, dev, func) = self.pci_loc;
         if pci_read32(bus, dev, func, 0) as u16 != self.vendor {
@@ -915,7 +917,6 @@ impl HdaController {
         Attempt::Restored
     }
 
-    /// Program the output amplifiers of all configured DACs.
     fn set_volume(&mut self, config: cranos_runtime::audio::AudioConfig) {
         let vol = u32::from(config.effective_speakers_volume_pct());
         for i in 0..self.dac_amps.len() {
@@ -929,7 +930,6 @@ impl HdaController {
         }
     }
 
-    /// The stream position in frames, or None for a stopped or dead device.
     fn position(&self) -> Option<usize> {
         let control = mmio_r32(self.sd_out_base, SD_CTL);
         cranos_runtime::audio::player::position(control, self.read_lpib())
@@ -990,25 +990,50 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
 
     let gcap = mmio_r16(bar0, REG_GCAP);
     if gcap == 0 || gcap == 0xFFFF {
-        kprintln!("[hda] {:02x}:{:02x}.{} invalid GCAP={:#x} @ BAR0={:#x}", dev.bus, dev.dev, dev.func, gcap, bar0);
+        kprintln!(
+            "[hda] {:02x}:{:02x}.{} invalid GCAP={:#x} @ BAR0={:#x}",
+            dev.bus,
+            dev.dev,
+            dev.func,
+            gcap,
+            bar0
+        );
         return None;
     }
     let iss = ((gcap >> 8) & 0xF) as u64;
     let oss = ((gcap >> 12) & 0xF) as u64;
     if oss == 0 {
-        kprintln!("[hda] {:02x}:{:02x}.{} oss=0 GCAP={:#x}", dev.bus, dev.dev, dev.func, gcap);
+        kprintln!(
+            "[hda] {:02x}:{:02x}.{} oss=0 GCAP={:#x}",
+            dev.bus,
+            dev.dev,
+            dev.func,
+            gcap
+        );
         return None;
     }
     let sd_in_base = (iss > 0).then_some(bar0 + 0x80);
     let sd_out_base = bar0 + 0x80 + iss * 0x20;
 
     let Some(statests) = reset_link(bar0) else {
-        kprintln!("[hda] {:02x}:{:02x}.{} CRST timeout", dev.bus, dev.dev, dev.func);
+        kprintln!(
+            "[hda] {:02x}:{:02x}.{} CRST timeout",
+            dev.bus,
+            dev.dev,
+            dev.func
+        );
         return None;
     };
     kprintln!(
         "[hda] Probe {:02x}:{:02x}.{} {:04x}:{:04x} BAR0={:#x} GCAP={:#x} STATESTS={:#x}",
-        dev.bus, dev.dev, dev.func, dev.vendor, dev.device, bar0, gcap, statests
+        dev.bus,
+        dev.dev,
+        dev.func,
+        dev.vendor,
+        dev.device,
+        bar0,
+        gcap,
+        statests
     );
     if statests == 0 {
         return None;
@@ -1068,7 +1093,12 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
                 match ctrl.verb(0, 0xF0000) {
                     Some(v) if v != 0 && v != 0xFFFF_FFFF => v,
                     imm_res => {
-                        kprintln!("[hda] cad={} vendor probe failed corb={:?} imm={:?}", cad, corb_res, imm_res);
+                        kprintln!(
+                            "[hda] cad={} vendor probe failed corb={:?} imm={:?}",
+                            cad,
+                            corb_res,
+                            imm_res
+                        );
                         continue;
                     }
                 }
@@ -1089,7 +1119,12 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             }
         }
         let Some(afg) = afg_nid else {
-            kprintln!("[hda] cad={} vendor={:#x} no AFG (root_nodes={:#x})", cad, vendor_id, root_nodes);
+            kprintln!(
+                "[hda] cad={} vendor={:#x} no AFG (root_nodes={:#x})",
+                cad,
+                vendor_id,
+                root_nodes
+            );
             continue;
         };
 
@@ -1170,7 +1205,10 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         } else {
             kprintln!(
                 "[hda] cad={} vendor={:#x} afg={} sub={:#x} found 0 DAC paths",
-                cad, vendor_id, afg, sub
+                cad,
+                vendor_id,
+                afg,
+                sub
             );
         }
     }
@@ -1205,9 +1243,8 @@ pub fn init(pml4_phys: u64) -> bool {
         let d = &all[pci_idx[slot]];
         if let Some(ctrl) = try_init_controller(pml4_phys, d) {
             let (bus, dev, func) = ctrl.pci_loc;
-            let mic_ready = ctrl.sd_in_base.is_some()
-                && !ctrl.adc_nids.is_empty()
-                && ctrl.mic_pcm_phys != 0;
+            let mic_ready =
+                ctrl.sd_in_base.is_some() && !ctrl.adc_nids.is_empty() && ctrl.mic_pcm_phys != 0;
             LOCATION.store(u32::from_be_bytes([0, bus, dev, func]), Ordering::Release);
             *DEVICE.lock() = Some(ctrl);
             HDA_READY.store(true, Ordering::Release);
@@ -1217,7 +1254,10 @@ pub fn init(pml4_phys: u64) -> bool {
             return true;
         }
     }
-    kprintln!("[hda] Found {} HDA device(s), none exposed an analog output codec", dev_count);
+    kprintln!(
+        "[hda] Found {} HDA device(s), none exposed an analog output codec",
+        dev_count
+    );
     false
 }
 
@@ -1290,7 +1330,8 @@ pub fn poll_mic() {
             let frame_bytes = usize::from(channels) * 2;
             let lpib = mmio_r32(sd, SD_LPIB) as usize;
             let rp = c.mic_read_pos;
-            let raw_take = plan_hda_capture_chunk(lpib, rp, MIC_BUF_BYTES, frame_bytes, MIC_CHUNK_BYTES);
+            let raw_take =
+                plan_hda_capture_chunk(lpib, rp, MIC_BUF_BYTES, frame_bytes, MIC_CHUNK_BYTES);
             if raw_take == 0 {
                 break;
             }
@@ -1341,7 +1382,8 @@ pub fn restarts() -> u64 {
 }
 
 pub fn is_playing() -> bool {
-    is_usable() && (stream::RUNNING.load(Ordering::Acquire) || ASYNC_STOP_NS.load(Ordering::Acquire) != 0)
+    is_usable()
+        && (stream::RUNNING.load(Ordering::Acquire) || ASYNC_STOP_NS.load(Ordering::Acquire) != 0)
 }
 
 pub fn state() -> &'static str {
@@ -1349,7 +1391,11 @@ pub fn state() -> &'static str {
 }
 
 pub fn summary_line() -> String {
-    let stream::Status { underruns, dropped_frames, .. } = stream::status();
+    let stream::Status {
+        underruns,
+        dropped_frames,
+        ..
+    } = stream::status();
     match DEVICE.lock().as_ref().filter(|_| is_ready()) {
         Some(c) => {
             let view = HdaSummaryView {
@@ -1585,12 +1631,14 @@ impl Output {
         if !is_ready() || self.0 == 0 {
             return Err(OutputError::Unavailable);
         }
-        if pcm.is_empty() || pcm.len() % FRAME_BYTES != 0 || pcm.len() > PCM_BUF_BYTES / 2 {
+        if pcm.is_empty() || !pcm.len().is_multiple_of(FRAME_BYTES) || pcm.len() > PCM_BUF_BYTES / 2
+        {
             return Err(OutputError::Invalid);
         }
         poll();
         if stream::RUNNING.load(Ordering::Acquire)
-            || (ASYNC_STOP_NS.load(Ordering::Acquire) != 0 && OWNER.load(Ordering::Acquire) != self.0)
+            || (ASYNC_STOP_NS.load(Ordering::Acquire) != 0
+                && OWNER.load(Ordering::Acquire) != self.0)
         {
             return Err(OutputError::Busy);
         }
@@ -1608,7 +1656,6 @@ fn scale_s16le(src: &[u8], dst: &mut [u8], vol_pct: u8) {
     scale_s16le_exact(src, dst, vol_pct);
 }
 
-/// Play one clip on the selected outputs. A muted or lost output plays nothing.
 fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
     let cfg = crate::audio::config();
     let (to_speakers, to_headset) = cfg.sink_route(crate::vr_runtime::is_connected(), is_usable());
@@ -1616,7 +1663,10 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
     if to_speakers {
         let spk_vol = cfg.effective_speakers_volume_pct();
         let mut device = DEVICE.lock();
-        let c = device.as_mut().filter(|c| c.dma_verified).ok_or(OutputError::Unavailable)?;
+        let c = device
+            .as_mut()
+            .filter(|c| c.dma_verified)
+            .ok_or(OutputError::Unavailable)?;
         if !c.stop_dma(false) {
             return Err(OutputError::Timeout);
         }
@@ -1624,7 +1674,9 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
         // clip from looping immediately if the desktop misses its deadline.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(c.pcm_phys as *mut u8, PCM_BUF_BYTES);
-            let (sound, tail) = dst.split_at_mut_checked(pcm.len()).ok_or(OutputError::Invalid)?;
+            let (sound, tail) = dst
+                .split_at_mut_checked(pcm.len())
+                .ok_or(OutputError::Invalid)?;
             scale_s16le(pcm, sound, spk_vol);
             tail.fill(0);
         }
@@ -1765,7 +1817,13 @@ fn play_events_blocking(events: &[HdaSynthStep]) -> Result<(usize, u64), &'stati
             xhci::poll_transfers_only();
             input::poll_serial();
             while let Some(ev) = input::pop() {
-                if matches!(ev, InputEvent::KeyDown { key: KeyCode::Escape, .. }) {
+                if matches!(
+                    ev,
+                    InputEvent::KeyDown {
+                        key: KeyCode::Escape,
+                        ..
+                    }
+                ) {
                     aborted = true;
                 }
             }
@@ -1840,7 +1898,9 @@ pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &
         }
     }
     if event_count == 0 {
-        return Err("melody contained no valid notes/chords/drums (example: 'K+C3:150 H+E4:150 S+G4+C5:250')");
+        return Err(
+            "melody contained no valid notes/chords/drums (example: 'K+C3:150 H+E4:150 S+G4+C5:250')",
+        );
     }
     play_events_blocking(&events[..event_count])
 }

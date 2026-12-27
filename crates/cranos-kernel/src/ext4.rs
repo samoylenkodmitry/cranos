@@ -22,13 +22,12 @@ use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::{
 use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     ModelSourcePrefix, for_each_ext4_dir_entry, write_ext4_home_subpath_into,
     write_ext4_joined_path_into, write_ext4_openfile_stamp_into, write_ext4_read_err_into,
-    write_ext4_rebuilt_symlink_into, write_ext4_size_limit_err_into,
-    write_model_display_path_into,
+    write_ext4_rebuilt_symlink_into, write_ext4_size_limit_err_into, write_model_display_path_into,
 };
 use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
     ext4_is_gguf_filename, ext4_is_skipped_search_dir, ext4_is_valid_container_ident,
-    ext4_parse_label_str, ext4_truncate_utf8_at_max, ext4_write_joined_components_into,
-    ext4_write_joined_path_into, write_ext4_grep_hit_line_into, write_ext4_grep_hits_summary_into,
+    ext4_parse_label_str, ext4_truncate_utf8_at_max, ext4_write_joined_path_into,
+    write_ext4_grep_hit_line_into, write_ext4_grep_hits_summary_into,
     write_ext4_grep_zero_summary_into,
 };
 use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
@@ -124,7 +123,11 @@ struct Inode {
 impl Inode {
     fn parse(raw: &[u8; 256]) -> Self {
         let mode = le16(raw, 0x00);
-        let size_hi = if (mode & 0xF000) == 0x8000 { le32(raw, 0x6C) as u64 } else { 0 };
+        let size_hi = if (mode & 0xF000) == 0x8000 {
+            le32(raw, 0x6C) as u64
+        } else {
+            0
+        };
         let mut block_data = [0u8; 60];
         block_data.copy_from_slice(&raw[0x28..0x64]);
         Self {
@@ -497,7 +500,13 @@ impl Ext4Volume {
             0,
             on_progress,
         )?;
-        zero_gap(dst_phys, &mut done, actual_len as u64, actual_len as u64, on_progress)?;
+        zero_gap(
+            dst_phys,
+            &mut done,
+            actual_len as u64,
+            actual_len as u64,
+            on_progress,
+        )?;
         Ok(actual_len)
     }
 
@@ -650,7 +659,12 @@ impl Ext4Volume {
         Ok(String::from(s))
     }
 
-    fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<(u32, Vec<String>), &'static str> {
+    fn resolve_canonical_into(
+        &self,
+        path: &str,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<u32, &'static str> {
         if depth > 8 {
             return Err("symlink loop");
         }
@@ -670,11 +684,22 @@ impl Ext4Volume {
                     &stack[idx + 1..],
                     &mut rebuilt,
                 );
-                return self.resolve_path_depth(&rebuilt, depth + 1);
+                return self.resolve_canonical_into(&rebuilt, depth + 1, out);
             }
             cur_ino = next_ino;
         }
-        Ok((cur_ino, stack.iter().copied().map(String::from).collect()))
+        out.clear();
+        if stack.is_empty() {
+            out.push('/');
+        } else {
+            let total_len: usize = stack.iter().map(|s| 1 + s.len()).sum();
+            out.reserve(total_len);
+            for part in stack {
+                out.push('/');
+                out.push_str(part);
+            }
+        }
+        Ok(cur_ino)
     }
 
     fn resolve_path_only(&self, path: &str, depth: usize) -> Result<u32, &'static str> {
@@ -732,7 +757,13 @@ fn parse_super(sb: &[u8; 1024]) -> Option<Ext4Super> {
     } else {
         32
     };
-    Some(Ext4Super { block_size, inodes_per_group, inode_size, desc_size, is_64bit })
+    Some(Ext4Super {
+        block_size,
+        inodes_per_group,
+        inode_size,
+        desc_size,
+        is_64bit,
+    })
 }
 
 fn label(sb: &[u8; 1024]) -> String {
@@ -750,7 +781,10 @@ fn peek_gguf_metadata_with_scratch(
     inode: &Inode,
     hdr_scratch: &mut Vec<u8>,
 ) -> (String, String) {
-    if vol.read_inode_prefix_into(inode, 32 * 1024, hdr_scratch).is_err() {
+    if vol
+        .read_inode_prefix_into(inode, 32 * 1024, hdr_scratch)
+        .is_err()
+    {
         return (String::new(), String::new());
     }
     peek_gguf_metadata_bytes(hdr_scratch)
@@ -758,12 +792,33 @@ fn peek_gguf_metadata_with_scratch(
 
 static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
 
+#[inline]
+fn volumes() -> &'static [Ext4Volume] {
+    let ptr = &raw const EXT4_VOLUMES;
+    unsafe { &*ptr }
+}
+
+#[inline]
+fn drafters() -> &'static [DiscoveredModel] {
+    let ptr = &raw const DFLASH_DRAFTERS;
+    unsafe { &*ptr }
+}
+
 fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
-    let Ext4Part { number, disk, part, superblock } = found;
+    let Ext4Part {
+        number,
+        disk,
+        part,
+        superblock,
+    } = found;
     let (sb, label) = (parse_super(&superblock)?, label(&superblock));
     let name = block::disk_info(disk)?.name;
     let gib = part.byte_len / (1024 * 1024 * 1024);
-    kprintln!("[ext4] Mounted vol{number} ({name}p{}, {gib} GiB, bs={}, label='{label}')", part.part_num, sb.block_size);
+    kprintln!(
+        "[ext4] Mounted vol{number} ({name}p{}, {gib} GiB, bs={}, label='{label}')",
+        part.part_num,
+        sb.block_size
+    );
     Some(Ext4Volume {
         vol_idx: number,
         disk_idx: disk,
@@ -776,7 +831,12 @@ fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
 /// Takes the ext4 volumes of the first look at the disks. They have the numbers of their names in the table of the
 /// storage service, so this reader makes no scan of its own.
 pub fn init(found: Vec<Ext4Part>) -> usize {
-    let vols: Vec<_> = found.into_iter().filter_map(open_volume).collect();
+    let mut vols = Vec::with_capacity(found.len());
+    for part in found {
+        if let Some(vol) = open_volume(part) {
+            vols.push(vol);
+        }
+    }
     let count = vols.len();
     unsafe {
         EXT4_VOLUMES = vols;
@@ -786,22 +846,37 @@ pub fn init(found: Vec<Ext4Part>) -> usize {
 
 /// Appends the ext4 volumes of disks that came later, for example USB storage. The first one gets this number.
 pub fn scan_additional_disks(start_disk: usize, mut number: usize) {
-    let vols = unsafe { &mut *(&raw mut EXT4_VOLUMES) };
+    let vols_ptr = &raw mut EXT4_VOLUMES;
+    let vols = unsafe { &mut *vols_ptr };
     for disk in start_disk..block::disk_count() {
         let Some(info) = block::disk_info(disk) else {
             continue;
         };
         let mut parts = block::disk_partitions(disk);
         if parts.is_empty() {
-            parts.push((0, 0, info.total_sectors.saturating_mul(info.sector_size as u64)));
+            parts.push((
+                0,
+                0,
+                info.total_sectors.saturating_mul(info.sector_size as u64),
+            ));
         }
         for (part_num, byte_start, byte_len) in parts {
             let mut superblock = [0; 1024];
             if block::read_bytes(disk, byte_start + 1024, &mut superblock).is_err() {
                 continue;
             }
-            let part = DiskPartition { part_num, byte_start, byte_len, is_esp: false };
-            if let Some(volume) = open_volume(Ext4Part { number, disk, part, superblock }) {
+            let part = DiskPartition {
+                part_num,
+                byte_start,
+                byte_len,
+                is_esp: false,
+            };
+            if let Some(volume) = open_volume(Ext4Part {
+                number,
+                disk,
+                part,
+                superblock,
+            }) {
                 vols.push(volume);
                 number += 1;
             }
@@ -811,12 +886,14 @@ pub fn scan_additional_disks(start_disk: usize, mut number: usize) {
 
 /// Each volume has a smaller number. A number can be without a volume that the kernel can read.
 pub fn volume_count() -> usize {
-    unsafe { (*(&raw const EXT4_VOLUMES)).last().map_or(0, |vol| vol.vol_idx + 1) }
+    volumes().last().map_or(0, |vol| vol.vol_idx + 1)
 }
 
 fn volume(number: usize) -> Result<&'static Ext4Volume, &'static str> {
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
-    vols.iter().find(|vol| vol.vol_idx == number).ok_or("invalid ext4 volume")
+    volumes()
+        .iter()
+        .find(|vol| vol.vol_idx == number)
+        .ok_or("invalid ext4 volume")
 }
 
 fn scan_dir_for_gguf(
@@ -854,7 +931,7 @@ fn scan_dir_for_gguf(
             }
             return true;
         }
-        let mut full_path = String::new();
+        let mut full_path = String::with_capacity(dir_path.len() + 1 + name.len());
         write_ext4_joined_path_into(dir_path, name, &mut full_path);
         let (title, arch) = peek_gguf_metadata_with_scratch(vol, &inode, hdr_scratch);
         out.push(DiscoveredModel {
@@ -875,7 +952,7 @@ fn discover_models_raw() -> (Vec<DiscoveredModel>, Vec<DiscoveredModel>) {
     let mut found = Vec::new();
     let mut hdr_scratch = Vec::new();
     let mut home_path = String::with_capacity(64);
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    let vols = volumes();
     for vol in vols {
         for base in ["/cranos", "/models", "/"] {
             scan_dir_for_gguf(vol, base, &mut hdr_scratch, &mut found);
@@ -916,12 +993,16 @@ fn discover_models_raw() -> (Vec<DiscoveredModel>, Vec<DiscoveredModel>) {
     (chat_models, drafters)
 }
 
-fn commit_discovered_models(chat_models: Vec<DiscoveredModel>, drafters: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+fn commit_discovered_models(
+    chat_models: Vec<DiscoveredModel>,
+    drafters_in: Vec<DiscoveredModel>,
+) -> Vec<DiscoveredModel> {
+    let vols = volumes();
+    let d_ptr = &raw mut DFLASH_DRAFTERS;
     unsafe {
-        *(&raw mut DFLASH_DRAFTERS) = drafters;
+        *d_ptr = drafters_in;
     }
-    let d_ref = unsafe { &*(&raw const DFLASH_DRAFTERS) };
+    let d_ref = drafters();
     kprintln!(
         "[ext4] Discovered {} .gguf model(s) + {} drafter(s) across {} volume(s)",
         chat_models.len(),
@@ -973,7 +1054,9 @@ pub struct ModelExtentMap {
 /// Resolves a discovered `.gguf` model's on-disk extents (`Ext4` or `Exfat`).
 /// Returns `Ok(None)` for file-backed ISOs that stream via chunked `iso9660` reads.
 /// Safe to invoke inside `read_later::read_later`.
-pub fn collect_model_extents(model: &DiscoveredModel) -> Result<Option<ModelExtentMap>, &'static str> {
+pub fn collect_model_extents(
+    model: &DiscoveredModel,
+) -> Result<Option<ModelExtentMap>, &'static str> {
     match model.source {
         ModelSource::Ext4 => {
             let vol = volume(model.vol_idx)?;
@@ -1008,11 +1091,11 @@ pub fn collect_model_extents(model: &DiscoveredModel) -> Result<Option<ModelExte
 static mut DFLASH_DRAFTERS: Vec<DiscoveredModel> = Vec::new();
 
 pub fn discovered_drafters() -> Vec<DiscoveredModel> {
-    unsafe { (*(&raw const DFLASH_DRAFTERS)).clone() }
+    drafters().to_vec()
 }
 
 fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &'static str> {
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    let vols = volumes();
     if vols.is_empty() {
         return Err("no ext4 NVMe volumes mounted");
     }
@@ -1034,7 +1117,7 @@ fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &
 }
 
 fn resolve_vol_and_inode(raw_path: &str) -> Result<(&'static Ext4Volume, &str, u32), &'static str> {
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    let vols = volumes();
     if vols.is_empty() {
         return Err("no ext4 NVMe volumes mounted");
     }
@@ -1059,20 +1142,50 @@ fn resolve_vol_and_inode(raw_path: &str) -> Result<(&'static Ext4Volume, &str, u
 
 /// Returns true when the links in `path` lead out of `folder`. Both name a volume, like `vol0:/data`.
 pub fn leaves(path: &str, folder: &str) -> bool {
-    let real = |path| {
-        let (vol, rel) = resolve_vol_and_path(path).ok()?;
-        Some(vol.resolve_path_depth(rel, 0).ok()?.1)
+    let Ok((vol_p, rel_p)) = resolve_vol_and_path(path) else {
+        return false;
     };
-    // A missing file leaves no folder. The caller reports it.
-    real(path).is_some_and(|path| !real(folder).is_some_and(|folder| path.starts_with(&folder)))
+    let mut path_canon = String::with_capacity(rel_p.len().max(1));
+    if vol_p
+        .resolve_canonical_into(rel_p, 0, &mut path_canon)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok((vol_f, rel_f)) = resolve_vol_and_path(folder) else {
+        return true;
+    };
+    let mut folder_canon = String::with_capacity(rel_f.len().max(1));
+    if vol_f
+        .resolve_canonical_into(rel_f, 0, &mut folder_canon)
+        .is_err()
+    {
+        return true;
+    }
+    if folder_canon == "/" {
+        return false;
+    }
+    let within = path_canon == folder_canon
+        || (path_canon.starts_with(folder_canon.as_str())
+            && path_canon.as_bytes().get(folder_canon.len()) == Some(&b'/'));
+    !within
 }
 
 /// Target of a link as the disk stores it. The path names a volume, like `vol0:/etc/localtime`.
 pub fn link_target(path: &str) -> Option<String> {
     let (vol, rel) = resolve_vol_and_path(path).ok()?;
     let (folder, name) = rel.rsplit_once('/')?;
-    let inode = vol.read_inode(vol.find_child_inode(vol.resolve_path(folder).ok()?, name).ok()?).ok()?;
-    if inode.is_symlink() { vol.read_symlink_target(&inode).ok() } else { None }
+    let inode = vol
+        .read_inode(
+            vol.find_child_inode(vol.resolve_path(folder).ok()?, name)
+                .ok()?,
+        )
+        .ok()?;
+    if inode.is_symlink() {
+        vol.read_symlink_target(&inode).ok()
+    } else {
+        None
+    }
 }
 
 pub fn list_dir(path: &str) -> Result<Vec<FsDirEntry>, &'static str> {
@@ -1117,7 +1230,8 @@ pub fn read_text_file(
             &mut noop,
         )?;
     }
-    let text = core::str::from_utf8(data_buf.as_slice()).map_err(|_| "file is binary or invalid UTF-8")?;
+    let text =
+        core::str::from_utf8(data_buf.as_slice()).map_err(|_| "file is binary or invalid UTF-8")?;
     let mut out = String::with_capacity(max_bytes.min(4096));
     write_numbered_text_lines_into(
         text,
@@ -1152,7 +1266,8 @@ pub fn read_file_range(
     let take = ((inode.size - offset) as usize).min(cap);
     let mut buf = vec![0u8; take];
     let mut noop = |_, _| Ok(());
-    let got = vol.read_inode_range_phys(&inode, offset, take, buf.as_mut_ptr() as u64, &mut noop)?;
+    let got =
+        vol.read_inode_range_phys(&inode, offset, take, buf.as_mut_ptr() as u64, &mut noop)?;
     buf.truncate(got);
     Ok((buf, inode.size))
 }
@@ -1187,7 +1302,11 @@ pub fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<String>, &'static str> {
+pub fn search_files(
+    dir: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<String>, &'static str> {
     let (vol, rel, start_ino) = resolve_vol_and_inode(dir)?;
     if query.is_empty() {
         return Err("empty search query");
@@ -1216,7 +1335,12 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
                 return true;
             }
             let mut full = String::with_capacity(cur_path.len() + name.len() + 2);
-            ext4_write_joined_path_into(&cur_path, name, matched && !push_child && is_dir, &mut full);
+            ext4_write_joined_path_into(
+                &cur_path,
+                name,
+                matched && !push_child && is_dir,
+                &mut full,
+            );
             if matched {
                 if push_child {
                     let mut hit = String::with_capacity(cur_path.len() + name.len() + 2);
@@ -1287,7 +1411,10 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             }
             files_scanned += 1;
             let cap = (inode.size as usize).min(128 * 1024);
-            if vol.read_inode_prefix_into(&inode, cap, &mut file_scratch).is_err() {
+            if vol
+                .read_inode_prefix_into(&inode, cap, &mut file_scratch)
+                .is_err()
+            {
                 return true;
             }
             let data = file_scratch.as_slice();
@@ -1406,7 +1533,11 @@ impl OpenFile {
         Ok(cache[cache.len() - 1].1.as_slice())
     }
 
-    fn lookup_extent(&mut self, vol: &Ext4Volume, pos: u64) -> Result<(u64, u64, u64, bool), &'static str> {
+    fn lookup_extent(
+        &mut self,
+        vol: &Ext4Volume,
+        pos: u64,
+    ) -> Result<(u64, u64, u64, bool), &'static str> {
         if let Some(e) = self.last_ext
             && pos >= e.0
             && pos < e.1
@@ -1460,9 +1591,10 @@ impl OpenFile {
 
     /// The disk of the file repairs itself. The same read can work soon.
     pub fn is_recovering(&self) -> bool {
-        let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+        let vols = volumes();
         // An index past the NVMe disks belongs to another driver.
-        vols.get(self.vol_idx).is_some_and(|vol| crate::nvme::is_recovering(vol.disk_idx))
+        vols.get(self.vol_idx)
+            .is_some_and(|vol| crate::nvme::is_recovering(vol.disk_idx))
     }
 
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
@@ -1494,7 +1626,12 @@ impl OpenFile {
         Ok(done)
     }
 
-    fn next_place(&mut self, vol: &Ext4Volume, at: u64, len: usize) -> Result<(Option<u64>, usize), &'static str> {
+    fn next_place(
+        &mut self,
+        vol: &Ext4Volume,
+        at: u64,
+        len: usize,
+    ) -> Result<(Option<u64>, usize), &'static str> {
         let (start, end, phys, unwritten) = self.lookup_extent(vol, at)?;
         let take = ((end - at) as usize).min(len).max(1);
         Ok(((!unwritten).then(|| phys + (at - start)), take))
@@ -1524,7 +1661,14 @@ impl OpenFile {
     pub fn verified_nvme_extents(
         &mut self,
         required_bytes: u64,
-    ) -> Result<(usize, usize, Vec<cranos_runtime::block_volume::PhysicalExtent>), &'static str> {
+    ) -> Result<
+        (
+            usize,
+            usize,
+            Vec<cranos_runtime::block_volume::PhysicalExtent>,
+        ),
+        &'static str,
+    > {
         const MAX_HOME_EXTENTS: usize = 4096;
         if required_bytes == 0 || !required_bytes.is_multiple_of(4096) {
             return Err("home image size not 4 KiB-aligned");
@@ -1556,7 +1700,9 @@ impl OpenFile {
                 return Err("home image extent not 4 KiB-aligned");
             }
             let inner = pos - es;
-            let rel_phys = phys_rel.checked_add(inner).ok_or("extent offset overflow")?;
+            let rel_phys = phys_rel
+                .checked_add(inner)
+                .ok_or("extent offset overflow")?;
             let rel_end = rel_phys.checked_add(take).ok_or("extent end overflow")?;
             if rel_end > vol.part_bytes {
                 return Err("home image extent escapes ext4 partition");
@@ -1592,9 +1738,8 @@ impl OpenFile {
 /// `/cranos/snapshots.img`.
 pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
     let (vol, rel) = resolve_vol_and_path(path)?;
-    let names = vol.resolve_path_depth(rel, 0)?.1;
-    let mut joined = String::new();
-    ext4_write_joined_components_into(&names, &mut joined);
+    let mut joined = String::with_capacity(rel.len().max(1));
+    vol.resolve_canonical_into(rel, 0, &mut joined)?;
     Ok((vol.disk_idx, vol.part_byte_start, joined))
 }
 
@@ -1602,17 +1747,22 @@ pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
 pub fn is_settled(disk_idx: usize, part_byte_start: u64) -> Result<bool, &'static str> {
     let mut superblock = [0u8; 1024];
     block::read_bytes(disk_idx, part_byte_start + 1024, &mut superblock)?;
-    Ok(cranos_runtime::storage_service::ext4_is_settled(&superblock))
+    Ok(cranos_runtime::storage_service::ext4_is_settled(
+        &superblock,
+    ))
 }
 
 /// Returns ext4 volume indices backed by writable bare-metal NVMe disks.
 pub fn nvme_vol_indices() -> Vec<usize> {
     let n_nvme = crate::nvme::disk_count();
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
-    vols.iter()
-        .filter(|v| v.disk_idx < n_nvme)
-        .map(|v| v.vol_idx)
-        .collect()
+    let vols = volumes();
+    let mut out = Vec::with_capacity(vols.len());
+    for v in vols {
+        if v.disk_idx < n_nvme {
+            out.push(v.vol_idx);
+        }
+    }
+    out
 }
 
 /// Metadata discovered from an installed read-only ext4 container image under `vol0:/cranos/*.img`.
@@ -1640,7 +1790,11 @@ fn nested_parse_super(file: &mut crate::svm_mmio::GuestDiskFile) -> Option<Ext4S
     (file.read_at(1024, &mut sb).ok()? == sb.len()).then(|| parse_super(&sb))?
 }
 
-fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, ino: u32) -> Option<Inode> {
+fn nested_read_inode(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    ino: u32,
+) -> Option<Inode> {
     if ino == 0 {
         return None;
     }
@@ -1656,8 +1810,11 @@ fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     if file.read_at(desc_off, &mut desc[..want_d]).ok()? != want_d {
         return None;
     }
-    let inode_table_blk = ext4_parse_bgdt_inode_table_blk(&desc[..want_d], sb.is_64bit, sb.desc_size)?;
-    let inode_off = inode_table_blk.checked_mul(sb.block_size)?.checked_add(ino_in_table)?;
+    let inode_table_blk =
+        ext4_parse_bgdt_inode_table_blk(&desc[..want_d], sb.is_64bit, sb.desc_size)?;
+    let inode_off = inode_table_blk
+        .checked_mul(sb.block_size)?
+        .checked_add(ino_in_table)?;
     let mut raw = [0u8; 256];
     let to_read = (sb.inode_size as usize).min(256);
     if file.read_at(inode_off, &mut raw[..to_read]).ok()? != to_read {
@@ -1746,7 +1903,12 @@ pub fn inspect_installed_image(image: &str) -> Result<Option<DiscoveredContainer
     let path = image_disk(image);
     let file = crate::svm_mmio::GuestDiskFile::look(&path)?;
     let size = file.size();
-    Ok(inspect_container_image(file, String::from(image), path, size))
+    Ok(inspect_container_image(
+        file,
+        String::from(image),
+        path,
+        size,
+    ))
 }
 
 fn inspect_container_image(
@@ -1756,7 +1918,7 @@ fn inspect_container_image(
     size_bytes: u64,
 ) -> Option<DiscoveredContainerImage> {
     let sb = nested_parse_super(&mut file)?;
-    let mut dir_scratch = Vec::new();
+    let mut dir_scratch = Vec::with_capacity(sb.block_size as usize);
     nested_read_dir_bytes_into(&mut file, &sb, ROOT_INO, &mut dir_scratch)?;
     let root = scan_ext4_root_markers(&dir_scratch, sb.block_size as usize);
 
@@ -1789,7 +1951,11 @@ fn inspect_container_image(
                         Ok(text) => program_types.push(ProgramTypes::new(&image, stem, Some(text))),
                         Err(_) => {
                             let lossy = String::from_utf8_lossy(&open_buf);
-                            program_types.push(ProgramTypes::new(&image, stem, Some(lossy.as_ref())));
+                            program_types.push(ProgramTypes::new(
+                                &image,
+                                stem,
+                                Some(lossy.as_ref()),
+                            ));
                         }
                     }
                 } else {
@@ -1832,17 +1998,18 @@ pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
 
 /// Reads the text file `file_name` in the root directory of a container image. Returns `None` for an
 /// image without this file. The text has at most 256 KiB.
-pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Option<String>, String> {
+pub fn read_container_root_file(
+    disk_path: &str,
+    file_name: &str,
+) -> Result<Option<String>, String> {
     let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path)?;
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
-    let mut scratch = Vec::new();
+    let mut scratch = Vec::with_capacity(sb.block_size as usize);
     nested_read_dir_bytes_into(&mut file, &sb, ROOT_INO, &mut scratch).ok_or_else(broken)?;
-    let Some(ino) = find_ext4_dir_entry_multi_block(
-        &scratch,
-        sb.block_size as usize,
-        file_name.as_bytes(),
-    ) else {
+    let Some(ino) =
+        find_ext4_dir_entry_multi_block(&scratch, sb.block_size as usize, file_name.as_bytes())
+    else {
         return Ok(None);
     };
     let inode = nested_read_inode(&mut file, &sb, ino)
@@ -1857,7 +2024,7 @@ pub fn container_folder(disk_path: &str, folder: &str) -> Option<Vec<String>> {
     let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path).ok()?;
     let sb = nested_parse_super(&mut file)?;
     let mut ino = ROOT_INO;
-    let mut scratch = Vec::new();
+    let mut scratch = Vec::with_capacity(sb.block_size as usize);
     for part in folder.split('/') {
         ino = nested_find_child_with_buf(&mut file, &sb, ino, part.as_bytes(), &mut scratch)?;
     }
@@ -1887,8 +2054,12 @@ pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     if nested_read_bytes_slice(&mut file, &sb, &inode, dir_buf.as_mut_slice()).is_none() {
         return false;
     }
-    find_ext4_dir_entry_multi_block(dir_buf.as_slice(), sb.block_size as usize, file_name.as_bytes())
-        .is_some()
+    find_ext4_dir_entry_multi_block(
+        dir_buf.as_slice(),
+        sb.block_size as usize,
+        file_name.as_bytes(),
+    )
+    .is_some()
 }
 
 /// Scans `vol0:/cranos/*.img` for installed CranOS Linux container ext4 images and inspects
@@ -1928,7 +2099,7 @@ pub fn read_container_app_file(disk_path: &str, name: &str) -> Result<Option<Vec
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
     let mut ino = ROOT_INO;
-    let mut scratch = Vec::new();
+    let mut scratch = Vec::with_capacity(sb.block_size as usize);
     for part in ["apps", name] {
         nested_read_dir_bytes_into(&mut file, &sb, ino, &mut scratch).ok_or_else(broken)?;
         let Some(found) =
@@ -1938,7 +2109,9 @@ pub fn read_container_app_file(disk_path: &str, name: &str) -> Result<Option<Vec
         };
         ino = found;
     }
-    let inode = nested_read_inode(&mut file, &sb, ino).filter(Inode::is_regular).ok_or_else(broken)?;
+    let inode = nested_read_inode(&mut file, &sb, ino)
+        .filter(Inode::is_regular)
+        .ok_or_else(broken)?;
     nested_read_bytes_into(&mut file, &sb, &inode, &mut scratch).ok_or_else(broken)?;
     Ok(Some(scratch))
 }

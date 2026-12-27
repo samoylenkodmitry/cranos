@@ -11,6 +11,9 @@ use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     ui_chat_pinned_to_bottom, ui_cranvr_subtitle, ui_discovered_label_capacity, ui_scroll_moved,
     ui_scroll_needs_advance,
 };
+use cranos_runtime::kernel_ui_sys_appviews_crandesk_hotpath::{
+    CachedRcSnapshot, CachedString, UiFingerprint, UiFingerprintHasher, str_char_count_fast,
+};
 use cranos_runtime::session_end::Goal;
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     write_discovered_label_into, write_kiwix_subtitle_into, write_suffixed_str_into,
@@ -437,7 +440,7 @@ impl core::fmt::Debug for WifiUiState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WifiUiState")
             .field("ssid_input", &self.ssid_input)
-            .field("passphrase_len", &self.passphrase_input.chars().count())
+            .field("passphrase_len", &str_char_count_fast(&self.passphrase_input))
             .field("open_network", &self.open_network)
             .field("save_profile", &self.save_profile)
             .field("auto_connect", &self.auto_connect)
@@ -466,7 +469,7 @@ impl WifiUiState {
     pub fn redacted_snapshot(&self) -> WifiUiSnapshot {
         WifiUiSnapshot {
             ssid_input: self.ssid_input.clone(),
-            passphrase_len: self.passphrase_input.chars().count(),
+            passphrase_len: str_char_count_fast(&self.passphrase_input),
             open_network: self.open_network,
             save_profile: self.save_profile,
             auto_connect: self.auto_connect,
@@ -774,10 +777,356 @@ fn empty_wifi_info() -> crate::wifi::WifiInterfaceInfo {
     }
 }
 
+struct UiFrameSnapshotCache {
+    chat: Option<(UiFingerprint, Option<TextEdit>, Rc<ChatState>)>,
+    kiwix: CachedRcSnapshot<KiwixUiState>,
+    web: CachedRcSnapshot<WebUiState>,
+    terminal: CachedRcSnapshot<TerminalUiState>,
+    editor: CachedRcSnapshot<EditorUiState>,
+    models: CachedRcSnapshot<ModelsState>,
+    storage: CachedRcSnapshot<crate::system_config::StorageSnapshot>,
+    container_editor: CachedRcSnapshot<ContainerEditorDraft>,
+    triage_report: CachedRcSnapshot<str>,
+    sys: CachedRcSnapshot<SystemSummary>,
+    empty_storage: Rc<crate::system_config::StorageSnapshot>,
+    empty_sys: Rc<SystemSummary>,
+    empty_str: Rc<str>,
+    kiwix_subtitle: CachedString,
+    editor_subtitle: CachedString,
+}
+
+impl UiFrameSnapshotCache {
+    fn new() -> Self {
+        Self {
+            chat: None,
+            kiwix: CachedRcSnapshot::new(),
+            web: CachedRcSnapshot::new(),
+            terminal: CachedRcSnapshot::new(),
+            editor: CachedRcSnapshot::new(),
+            models: CachedRcSnapshot::new(),
+            storage: CachedRcSnapshot::new(),
+            container_editor: CachedRcSnapshot::new(),
+            triage_report: CachedRcSnapshot::new(),
+            sys: CachedRcSnapshot::new(),
+            empty_storage: Rc::new(crate::system_config::StorageSnapshot::default()),
+            empty_sys: Rc::new(SystemSummary::default()),
+            empty_str: Rc::from(""),
+            kiwix_subtitle: CachedString::with_capacity(32),
+            editor_subtitle: CachedString::with_capacity(48),
+        }
+    }
+}
+
+fn hash_sys_summary(h: &mut UiFingerprintHasher, sys: &SystemSummary) {
+    h.write_str(&sys.cpu_brand);
+    h.write_usize(sys.logical_cores);
+    h.write_usize(sys.physical_cores);
+    h.write_usize(sys.ram_mib);
+    h.write_usize(sys.arena_mib);
+    h.write_str(&sys.simd_label);
+    h.write_bool(sys.huge_pages_1g);
+    h.write_u64(sys.barrier_ns);
+    h.write_str(&sys.gop_res);
+    h.write_str(&sys.input_summary);
+    h.write_str(&sys.storage_summary);
+    h.write_str(&sys.audio_summary);
+    h.write_str(&sys.net_summary);
+    match &sys.link {
+        Some(link) => {
+            h.write_u64(1);
+            h.write_bool(link.wireless);
+            h.write_bool(link.up);
+            match link.address {
+                Some(ip) => {
+                    h.write_u64(1);
+                    h.write_bytes(&ip);
+                }
+                None => h.write_u64(0),
+            }
+        }
+        None => h.write_u64(0),
+    }
+    h.write_str(&sys.model_name);
+    h.write_str(&sys.model_detail);
+    h.write_bool(sys.has_model);
+    h.write_bool(sys.is_looped);
+    h.write_bool(sys.has_routecrack);
+    h.write_bool(sys.has_tools);
+    h.write_u64(sys.boot_ms);
+}
+
+fn fp_sys(sys: &SystemSummary) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    hash_sys_summary(&mut h, sys);
+    h.finish()
+}
+
+fn fp_str(s: &str) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_str(s);
+    h.finish()
+}
+
+fn fp_chat(s: &UiShared) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_usize(s.messages.len());
+    for m in &s.messages {
+        h.write_bool(m.is_user);
+        h.write_str(&m.text);
+        h.write_str(&m.meta);
+    }
+    h.write_usize(s.ai_scripts.len());
+    for p in &s.ai_scripts {
+        h.write_str(p);
+    }
+    h.write_str(&s.draft);
+    match s.phase {
+        SessionPhase::Idle => h.write_u64(0),
+        SessionPhase::Prefilling {
+            done,
+            total,
+            kv_base,
+            is_tool,
+        } => {
+            h.write_u64(1);
+            h.write_usize(done);
+            h.write_usize(total);
+            h.write_usize(kv_base);
+            h.write_bool(is_tool);
+        }
+        SessionPhase::Generating => h.write_u64(2),
+    }
+    h.write_bool(s.thinking);
+    h.write_bool(s.tools_enabled);
+    h.write_str(s.loopcd_label);
+    hash_sys_summary(&mut h, &s.sys);
+    h.finish()
+}
+
+fn fp_kiwix(kw: &KiwixUiState) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_usize(kw.catalog.len());
+    for z in &kw.catalog {
+        h.write_str(&z.filename);
+        h.write_u64(z.size_bytes);
+    }
+    h.write_str(&kw.selected_archive);
+    h.write_str(&kw.mode);
+    h.write_str(&kw.query);
+    h.write_str(&kw.status);
+    h.write_usize(kw.hits.len());
+    for hit in &kw.hits {
+        h.write_str(&hit.archive);
+        h.write_str(&hit.path);
+        h.write_str(&hit.title);
+        h.write_str(hit.source);
+    }
+    h.write_str(&kw.article_title);
+    h.write_str(&kw.article_archive);
+    h.write_str(&kw.article_path);
+    h.write_str(&kw.article_text);
+    h.write_usize(kw.article_offset);
+    h.write_usize(kw.article_total);
+    h.write_usize(kw.history.len());
+    h.finish()
+}
+
+fn fp_web(wb: &WebUiState) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_str(&wb.engine);
+    h.write_str(&wb.query);
+    h.write_str(&wb.status);
+    h.write_str(&wb.page_url);
+    h.write_str(&wb.page_text);
+    match &wb.failure {
+        Some(f) => {
+            h.write_u64(1);
+            h.write_str(f.text);
+            h.write_bool(f.offline);
+            h.write_str(&f.cause);
+        }
+        None => h.write_u64(0),
+    }
+    h.write_usize(wb.results.len());
+    for r in &wb.results {
+        h.write_str(&r.title);
+        h.write_str(&r.url);
+        h.write_str(&r.snippet);
+        h.write_str(r.source);
+    }
+    h.finish()
+}
+
+fn fp_terminal(tm: &TerminalUiState) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_str(&tm.input);
+    h.write_bool(tm.input_overflow);
+    h.write_usize(tm.lines.len());
+    for line in &tm.lines {
+        h.write_u64(u64::from(line.kind));
+        h.write_str(&line.text);
+    }
+    h.finish()
+}
+
+fn fp_editor(ed: &EditorUiState) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_str(&ed.filename);
+    h.write_str(&ed.source);
+    h.write_bool(ed.is_asm);
+    h.write_bool(ed.dirty);
+    h.write_str(&ed.output);
+    h.write_bool(ed.output_ok);
+    h.write_str(&ed.last_error);
+    h.write_str(&ed.status);
+    h.write_usize(ed.ram_files.len());
+    for (p, n) in &ed.ram_files {
+        h.write_str(p);
+        h.write_usize(*n);
+    }
+    h.finish()
+}
+
+fn fp_models(s: &UiShared) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_usize(s.discovered_models.len());
+    for m in &s.discovered_models {
+        h.write_usize(m.vol_idx);
+        h.write_u64(u64::from(m.inode));
+        h.write_str(&m.path);
+        h.write_str(&m.filename);
+        h.write_u64(m.size_bytes);
+        h.write_str(&m.arch);
+        h.write_str(&m.title);
+    }
+    h.write_opt_usize(s.active_model_idx);
+    h.write_bool(s.gpu_ready);
+    h.write_str(&s.gpu_status);
+    match &s.loading_progress {
+        Some(lp) => {
+            h.write_u64(1);
+            h.write_str(&lp.title);
+            h.write_str(&lp.path);
+            h.write_u64(lp.done_bytes);
+            h.write_u64(lp.total_bytes);
+            h.write_u64(lp.mb_per_sec);
+            h.write_str(&lp.stage);
+        }
+        None => h.write_u64(0),
+    }
+    h.write_opt_str(s.load_error.as_deref());
+    h.write_bool(s.models_scanned);
+    h.finish()
+}
+
+fn fp_storage(st: &crate::system_config::StorageSnapshot) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_usize(st.disks.len());
+    for d in &st.disks {
+        h.write_usize(d.disk_idx);
+        h.write_str(&d.model);
+        h.write_u64(u64::from(d.nsid));
+        h.write_usize(d.sector_size);
+        h.write_u64(d.size_mib);
+        h.write_bytes(&[d.pci_loc.0, d.pci_loc.1, d.pci_loc.2]);
+    }
+    h.write_usize(st.volumes.len());
+    for v in &st.volumes {
+        h.write_str(&v.id_hex);
+        h.write_str(v.kind);
+        h.write_usize(v.disk_idx);
+        h.write_opt_usize(v.gpt_part);
+        h.write_opt_str(v.file_path.as_deref());
+        h.write_str(&v.location);
+        h.write_str(&v.short_name);
+        h.write_u64(v.size_mib);
+        h.write_bool(v.duplicate);
+        h.write_usize(v.bound_apps.len());
+        for app in &v.bound_apps {
+            h.write_str(app);
+        }
+    }
+    h.write_usize(st.discovered_images.len());
+    for img in &st.discovered_images {
+        h.write_str(&img.image);
+        h.write_str(&img.path);
+        h.write_u64(img.size_mib);
+        h.write_bool(img.has_home);
+        h.write_bool(img.has_audio);
+        h.write_bool(img.has_vfs_ro);
+        h.write_bool(img.has_venus_core);
+        h.write_bool(img.has_vr_audio);
+        h.write_usize(img.programs.len());
+        for p in &img.programs {
+            h.write_str(p);
+        }
+    }
+    h.write_usize(st.writable_volumes.len());
+    for w in &st.writable_volumes {
+        h.write_str(&w.mount);
+        h.write_str(&w.label);
+        h.write_usize(w.disk_idx);
+        h.write_usize(w.part_num);
+        h.write_u64(w.free_bytes);
+        h.write_u64(w.total_bytes);
+        h.write_bool(w.is_esp);
+    }
+    h.write_opt_u64(st.esp_free_mib);
+    h.write_opt_u64(st.esp_total_mib);
+    h.write_opt_str(st.captures_root.as_deref());
+    h.write_usize(st.shares.len());
+    for sh in &st.shares {
+        h.write_str(&sh.host_path);
+        h.write_str(&sh.alias);
+        h.write_u64(sh.mode as u64);
+    }
+    h.finish()
+}
+
+fn fp_container_editor(d: &ContainerEditorDraft) -> UiFingerprint {
+    let mut h = UiFingerprintHasher::new();
+    h.write_opt_usize(d.index);
+    h.write_str(&d.image);
+    h.write_str(&d.program);
+    h.write_str(&d.label);
+    h.write_usize(d.memory_mib);
+    h.write_usize(d.vcpus);
+    h.write_opt_u64(d.render.map(|r| r as u64));
+    h.write_bool(d.web);
+    h.write_bool(d.audio);
+    h.write_bool(d.vfs_ro);
+    h.write_bool(d.allow_grants);
+    h.write_u64(d.clipboard_policy as u64);
+    h.write_usize(d.mounts.len());
+    for m in &d.mounts {
+        h.write_str(&m.host_path);
+        h.write_str(&m.alias);
+        h.write_u64(m.mode as u64);
+    }
+    h.write_opt_str(d.share_group.as_deref());
+    h.write_bool(d.nvenc);
+    h.write_bool(d.vrbus);
+    h.write_opt_u64(d.openvr.map(|r| r as u64));
+    match d.home {
+        Some(id) => {
+            h.write_u64(1);
+            let hex = id.to_hex_buf();
+            h.write_bytes(&hex);
+        }
+        None => h.write_u64(0),
+    }
+    h.write_opt_str(d.home_dir.as_deref());
+    h.write_bool(d.extra.is_some());
+    h.write_bool(d.vr_grant.is_some());
+    h.write_bool(d.keep_memory);
+    h.finish()
+}
+
 fn build_system_view_props(
     sh_b: &UiShared,
     active_input: InputTarget,
     cursor: TextEdit,
+    cache: &mut UiFrameSnapshotCache,
 ) -> crate::system_ui::SystemViewProps {
     use crate::system_ui::SystemTab;
     let tab = sh_b.system_tab;
@@ -807,12 +1156,20 @@ fn build_system_view_props(
             cranos_runtime::system_config::SystemConfig::default()
         },
         storage: if needs_storage {
-            sh_b.storage_snapshot.clone()
+            cache
+                .storage
+                .get_or_build(fp_storage(&sh_b.storage_snapshot), || {
+                    sh_b.storage_snapshot.clone()
+                })
         } else {
-            crate::system_config::StorageSnapshot::default()
+            Rc::clone(&cache.empty_storage)
         },
         container_editor: if needs_storage {
-            sh_b.container_editor.clone()
+            sh_b.container_editor.as_ref().map(|d| {
+                cache
+                    .container_editor
+                    .get_or_build(fp_container_editor(d), || d.clone())
+            })
         } else {
             None
         },
@@ -827,9 +1184,13 @@ fn build_system_view_props(
             crate::app_installer::empty_snapshot()
         }),
         report: if needs_triage {
-            sh_b.triage_report.clone()
+            cache
+                .triage_report
+                .get_or_build_rc(fp_str(&sh_b.triage_report), || {
+                    Rc::from(sh_b.triage_report.as_str())
+                })
         } else {
-            String::new()
+            Rc::clone(&cache.empty_str)
         },
         memory: if needs_triage {
             crate::memory_check::report()
@@ -838,9 +1199,11 @@ fn build_system_view_props(
         },
         has_model: sh_b.sys.has_model,
         sys: if needs_sys {
-            sh_b.sys.clone()
+            cache
+                .sys
+                .get_or_build(fp_sys(&sh_b.sys), || sh_b.sys.clone())
         } else {
-            SystemSummary::default()
+            Rc::clone(&cache.empty_sys)
         },
         power_label: if tab == SystemTab::General {
             sh_b.power_label.clone()
@@ -901,6 +1264,8 @@ pub fn CranosApp(handle: UiHandle) {
     let rev = rememberMutableStateOf(|| 0u64);
     let rects_scratch =
         remember(|| Rc::new(RefCell::new(Vec::with_capacity(APP_COUNT)))).with(|r| Rc::clone(r));
+    let snap_cache =
+        remember(|| Rc::new(RefCell::new(UiFrameSnapshotCache::new()))).with(|c| Rc::clone(c));
     // Unconditional fixed slot order for per-window ScrollStates
     let sc0 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc1 = remember(|| ScrollState::new(0.0)).with(|s| *s);
@@ -957,6 +1322,7 @@ pub fn CranosApp(handle: UiHandle) {
             let shared = Rc::clone(&shared);
             let bar = handle.clone();
             let rects_col = Rc::clone(&rects_scratch);
+            let snap_col = Rc::clone(&snap_cache);
             Column(
                 Modifier::empty().fill_max_size(),
                 ColumnSpec::default(),
@@ -967,6 +1333,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let s_ws = Rc::clone(&shared);
                     let s_bg = Rc::clone(&s_ws);
                     let rects_ws = Rc::clone(&rects_col);
+                    let snap_ws = Rc::clone(&snap_col);
                     Box(
                         Modifier::empty()
                             .fill_max_width()
@@ -1061,9 +1428,15 @@ pub fn CranosApp(handle: UiHandle) {
                                         let count = s.kiwix.catalog.len();
                                         let total_bytes: u64 =
                                             s.kiwix.catalog.iter().map(|z| z.size_bytes).sum();
-                                        let mut out = String::with_capacity(32);
-                                        write_kiwix_subtitle_into(&mut out, count, total_bytes);
-                                        (None, out)
+                                        let mut h = UiFingerprintHasher::new();
+                                        h.write_usize(count);
+                                        h.write_u64(total_bytes);
+                                        let mut cache = snap_ws.borrow_mut();
+                                        let text = cache.kiwix_subtitle.get_or_write(
+                                            h.finish(),
+                                            |out| write_kiwix_subtitle_into(out, count, total_bytes),
+                                        );
+                                        (None, String::from(text))
                                     }
                                     AppId::Files => {
                                         let s = s_ws.borrow();
@@ -1073,20 +1446,25 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Editor => {
                                         let s = s_ws.borrow();
-                                        let title = if s.editor.dirty {
-                                            let mut out = String::with_capacity(
-                                                s.editor.filename.len() + 10,
-                                            );
-                                            write_suffixed_str_into(
-                                                &mut out,
-                                                &s.editor.filename,
-                                                " (changed)",
-                                            );
-                                            out
-                                        } else {
-                                            s.editor.filename.clone()
-                                        };
-                                        (None, title)
+                                        let mut h = UiFingerprintHasher::new();
+                                        h.write_str(&s.editor.filename);
+                                        h.write_bool(s.editor.dirty);
+                                        let mut cache = snap_ws.borrow_mut();
+                                        let title = cache.editor_subtitle.get_or_write(
+                                            h.finish(),
+                                            |out| {
+                                                if s.editor.dirty {
+                                                    write_suffixed_str_into(
+                                                        out,
+                                                        &s.editor.filename,
+                                                        " (changed)",
+                                                    );
+                                                } else {
+                                                    out.push_str(&s.editor.filename);
+                                                }
+                                            },
+                                        );
+                                        (None, String::from(title))
                                     }
                                     AppId::Guest => (None, crate::live_window::subtitle()),
                                     AppId::ComposeApp => {
@@ -1118,6 +1496,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Chat => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1129,16 +1508,29 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let state = {
                                                     let s = sh.borrow();
-                                                    ChatState {
-                                                        messages: s.messages.clone(),
-                                                        scripts: s.ai_scripts.clone(),
-                                                        draft: s.draft.clone(),
-                                                        phase: s.phase,
-                                                        thinking: s.thinking,
-                                                        tools_enabled: s.tools_enabled,
-                                                        loop_label: s.loopcd_label,
-                                                        sys: s.sys.clone(),
-                                                        cursor: typing(InputTarget::ChatDraft),
+                                                    let fp = fp_chat(&s);
+                                                    let cur = typing(InputTarget::ChatDraft);
+                                                    let mut cache = sc_cache.borrow_mut();
+                                                    if let Some((c_fp, c_cur, ref rc)) = cache.chat
+                                                        && c_fp == fp
+                                                        && c_cur == cur
+                                                    {
+                                                        Rc::clone(rc)
+                                                    } else {
+                                                        let built = Rc::new(ChatState {
+                                                            messages: s.messages.clone(),
+                                                            scripts: s.ai_scripts.clone(),
+                                                            draft: s.draft.clone(),
+                                                            phase: s.phase,
+                                                            thinking: s.thinking,
+                                                            tools_enabled: s.tools_enabled,
+                                                            loop_label: s.loopcd_label,
+                                                            sys: s.sys.clone(),
+                                                            cursor: cur,
+                                                        });
+                                                        cache.chat =
+                                                            Some((fp, cur, Rc::clone(&built)));
+                                                        built
                                                     }
                                                 };
                                                 ChatView(state, sc, Rc::clone(&sh));
@@ -1147,6 +1539,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Kiwix => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1158,7 +1551,13 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let (kw, hm) = {
                                                     let s = sh.borrow();
-                                                    (s.kiwix.clone(), s.sys.has_model)
+                                                    let kw = sc_cache
+                                                        .borrow_mut()
+                                                        .kiwix
+                                                        .get_or_build(fp_kiwix(&s.kiwix), || {
+                                                            s.kiwix.clone()
+                                                        });
+                                                    (kw, s.sys.has_model)
                                                 };
                                                 KiwixView(
                                                     kw,
@@ -1203,6 +1602,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Editor => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1214,11 +1614,13 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let (ed, caret_visible, hm) = {
                                                     let s = sh.borrow();
-                                                    (
-                                                        s.editor.clone(),
-                                                        s.caret_visible,
-                                                        s.sys.has_model,
-                                                    )
+                                                    let ed = sc_cache
+                                                        .borrow_mut()
+                                                        .editor
+                                                        .get_or_build(fp_editor(&s.editor), || {
+                                                            s.editor.clone()
+                                                        });
+                                                    (ed, s.caret_visible, s.sys.has_model)
                                                 };
                                                 EditorView(
                                                     ed,
@@ -1234,6 +1636,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Web => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1245,7 +1648,13 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let (wb, hm) = {
                                                     let s = sh.borrow();
-                                                    (s.web.clone(), s.sys.has_model)
+                                                    let wb = sc_cache
+                                                        .borrow_mut()
+                                                        .web
+                                                        .get_or_build(fp_web(&s.web), || {
+                                                            s.web.clone()
+                                                        });
+                                                    (wb, s.sys.has_model)
                                                 };
                                                 WebView(
                                                     wb,
@@ -1259,6 +1668,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Models => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1270,15 +1680,18 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let state = {
                                                     let s = sh.borrow();
-                                                    ModelsState {
-                                                        models: s.discovered_models.clone(),
-                                                        active: s.active_model_idx,
-                                                        gpu_ready: s.gpu_ready,
-                                                        gpu_status: s.gpu_status.clone(),
-                                                        loading: s.loading_progress.clone(),
-                                                        error: s.load_error.clone(),
-                                                        scanned: s.models_scanned,
-                                                    }
+                                                    sc_cache.borrow_mut().models.get_or_build(
+                                                        fp_models(&s),
+                                                        || ModelsState {
+                                                            models: s.discovered_models.clone(),
+                                                            active: s.active_model_idx,
+                                                            gpu_ready: s.gpu_ready,
+                                                            gpu_status: s.gpu_status.clone(),
+                                                            loading: s.loading_progress.clone(),
+                                                            error: s.load_error.clone(),
+                                                            scanned: s.models_scanned,
+                                                        },
+                                                    )
                                                 };
                                                 ModelsView(state, sc, Rc::clone(&sh));
                                             },
@@ -1286,6 +1699,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Triage => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1297,11 +1711,13 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let props = {
                                                     let sh_b = sh.borrow();
-                                                    build_system_view_props(
+                                                    let mut cache = sc_cache.borrow_mut();
+                                                    Rc::new(build_system_view_props(
                                                         &sh_b,
                                                         active_input,
                                                         cursor,
-                                                    )
+                                                        &mut cache,
+                                                    ))
                                                 };
                                                 crate::system_ui::SystemWindowView(
                                                     props,
@@ -1313,6 +1729,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                     AppId::Terminal => {
                                         let sh = Rc::clone(&s_ws);
+                                        let sc_cache = Rc::clone(&snap_ws);
                                         WindowFrame(
                                             id,
                                             rect,
@@ -1322,7 +1739,13 @@ pub fn CranosApp(handle: UiHandle) {
                                             is_max,
                                             s_win,
                                             move || {
-                                                let tm = sh.borrow().terminal.clone();
+                                                let tm = {
+                                                    let s = sh.borrow();
+                                                    sc_cache.borrow_mut().terminal.get_or_build(
+                                                        fp_terminal(&s.terminal),
+                                                        || s.terminal.clone(),
+                                                    )
+                                                };
                                                 TerminalView(
                                                     tm,
                                                     typing(InputTarget::TerminalCmd),

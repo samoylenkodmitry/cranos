@@ -4,6 +4,9 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_ui_sys_appviews_crandesk_hotpath::{
+    app_views_chat_prompt_tag, app_views_terminal_action_tag, str_char_count_fast,
+};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     write_article_range_into, write_coming_back_label_into, write_counted_header_into,
@@ -31,9 +34,7 @@ use crate::ui::{ChatMessage, ModelLoadProgress, SystemSummary, UiAction, UiShare
 use crate::vm_snapshot_host::ClosedProgram;
 use crate::ui_kit::{NetworkHelp, PopUp, Shared, act, choice, edit, type_into};
 
-/// Characters of an article that one page shows.
 const PAGE: usize = 6000;
-/// Characters of a text that go to the model.
 const EXCERPT: usize = 2400;
 
 fn excerpt(value: &str) -> String {
@@ -59,7 +60,6 @@ fn window(content: impl Fn() + 'static) {
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), content);
 }
 
-/// Page that scrolls. `scroll` belongs to the window, so the keys can move it.
 fn page(modifier: Modifier, fill: Color, scroll: ScrollState, gap: f32, content: impl Fn() + 'static) {
     Column(
         modifier.background(fill).vertical_scroll(scroll, false).padding(space::L),
@@ -68,7 +68,6 @@ fn page(modifier: Modifier, fill: Color, scroll: ScrollState, gap: f32, content:
     );
 }
 
-/// Text of an article, a page or an answer. Its code cards run or open in the editor.
 fn document(source: String, shared: &Shared) {
     let (run, open) = (Rc::clone(shared), Rc::clone(shared));
     let actions = CodeActions {
@@ -90,23 +89,19 @@ fn document(source: String, shared: &Shared) {
 
 /// Offline archives in the sidebar, with a search and a reader.
 #[composable(no_skip)]
-pub fn KiwixView(state: KiwixUiState, typing: Option<TextEdit>, has_model: bool, scroll: ScrollState, shared: Shared) {
-    let state = Rc::new(state);
+pub fn KiwixView(state: Rc<KiwixUiState>, typing: Option<TextEdit>, has_model: bool, scroll: ScrollState, shared: Shared) {
     split_window(state, shared, move |state, shared| archives(state, shared), move |state, shared| {
         let reading = !state.article_text.is_empty();
+        let has_history = reading && !state.history.is_empty();
         let (st, sh) = (Rc::clone(state), Rc::clone(shared));
         Toolbar(move || {
-            let back = if reading && !st.history.is_empty() {
-                Some(UiAction::KiwixHistoryBack)
-            } else {
-                None
-            };
             let sh2 = Rc::clone(&sh);
             IconButton("library:back".into(), "Back".into(), Symbol::Left, false, reading, move || {
                 let mut s = sh2.borrow_mut();
-                match &back {
-                    Some(back) => s.actions.push(back.clone()),
-                    None => s.kiwix.article_text.clear(),
+                if has_history {
+                    s.actions.push(UiAction::KiwixHistoryBack);
+                } else {
+                    s.kiwix.article_text.clear();
                 }
                 s.notify();
             });
@@ -156,7 +151,6 @@ pub fn KiwixView(state: KiwixUiState, typing: Option<TextEdit>, has_model: bool,
     });
 }
 
-/// Sidebar at the left, a column at the right.
 fn split_window<T: 'static>(
     state: Rc<T>,
     shared: Shared,
@@ -201,12 +195,11 @@ fn archives(state: &Rc<KiwixUiState>, shared: &Shared) {
     }
 }
 
-/// Bar above an article: its name, its parts and the way to the results.
 fn article(state: &Rc<KiwixUiState>, has_model: bool, shared: &Shared) {
     let (st, sh) = (Rc::clone(state), Rc::clone(shared));
     ContentBar(st.article_title.clone(), move || {
         if st.article_total > PAGE {
-            let end = (st.article_offset + st.article_text.chars().count()).min(st.article_total);
+            let end = (st.article_offset + str_char_count_fast(&st.article_text)).min(st.article_total);
             let mut shown = String::with_capacity(32);
             write_article_range_into(&mut shown, st.article_offset + 1, end, st.article_total);
             Text(shown, Modifier::empty(), text(palette().label_secondary, size::CAPTION));
@@ -242,8 +235,7 @@ fn article(state: &Rc<KiwixUiState>, has_model: bool, shared: &Shared) {
 
 /// Web search and page reader.
 #[composable(no_skip)]
-pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scroll: ScrollState, shared: Shared) {
-    let state = Rc::new(state);
+pub fn WebView(state: Rc<WebUiState>, typing: Option<TextEdit>, has_model: bool, scroll: ScrollState, shared: Shared) {
     window(move || {
         let reading = !state.page_text.is_empty();
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
@@ -327,15 +319,20 @@ fn run_command(s: &mut UiShared) {
 
 /// Shell of CranOS: commands, scripts and small programs in Ring 3.
 #[composable(no_skip)]
-pub fn TerminalView(state: TerminalUiState, typing: Option<TextEdit>, scroll: ScrollState, shared: Shared) {
-    let state = Rc::new(state);
+pub fn TerminalView(state: Rc<TerminalUiState>, typing: Option<TextEdit>, scroll: ScrollState, shared: Shared) {
     window(move || {
         let sh = Rc::clone(&shared);
         Toolbar(move || {
             for (label, command) in [("Help", "help"), ("System", "sys"), ("Disk Health", "smart")] {
                 let run = edit(&sh, move |s| s.actions.push(UiAction::TerminalExec(String::from(command))));
-                let mut tag = String::with_capacity(9 + command.len());
-                write_prefixed_str_into(&mut tag, "terminal:", command);
+                let tag = match app_views_terminal_action_tag(command) {
+                    Some(s) => String::from(s),
+                    None => {
+                        let mut tag = String::with_capacity(9 + command.len());
+                        write_prefixed_str_into(&mut tag, "terminal:", command);
+                        tag
+                    }
+                };
                 PushButton(tag, label.into(), ButtonKind::Normal, true, run);
             }
             Spacer(Modifier::empty().weight(1.0));
@@ -371,7 +368,7 @@ pub fn TerminalView(state: TerminalUiState, typing: Option<TextEdit>, scroll: Sc
 /// Editor for scripts and x86 programs that run in Ring 3.
 #[composable(no_skip)]
 pub fn EditorView(
-    state: EditorUiState,
+    state: Rc<EditorUiState>,
     typing_name: Option<TextEdit>,
     typing_body: Option<TextEdit>,
     caret_visible: bool,
@@ -379,7 +376,6 @@ pub fn EditorView(
     scroll: ScrollState,
     shared: Shared,
 ) {
-    let state = Rc::new(state);
     split_window(state, shared, |state, shared| scripts(state, shared), move |state, shared| {
         let (st, sh) = (Rc::clone(state), Rc::clone(shared));
         Toolbar(move || {
@@ -489,7 +485,6 @@ pub struct ChatState {
     pub cursor: Option<TextEdit>,
 }
 
-/// Prompts for an empty chat.
 const PROMPTS: [(&str, &str); 4] = [
     (
         "Search the offline library",
@@ -502,8 +497,7 @@ const PROMPTS: [(&str, &str); 4] = [
 
 /// Chat with the local model.
 #[composable(no_skip)]
-pub fn ChatView(state: ChatState, scroll: ScrollState, shared: Shared) {
-    let state = Rc::new(state);
+pub fn ChatView(state: Rc<ChatState>, scroll: ScrollState, shared: Shared) {
     window(move || {
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
         Toolbar(move || {
@@ -564,15 +558,20 @@ fn suggestions(state: &Rc<ChatState>, shared: &Shared) {
             let sh = Rc::clone(&sh);
             GroupRow(name.into(), prompt.into(), move || {
                 let send = edit(&sh, move |s| s.actions.push(UiAction::SendPrompt(String::from(prompt))));
-                let mut tag = String::with_capacity(16);
-                write_prefixed_u64_into(&mut tag, "chat:prompt:", index as u64);
+                let tag = match app_views_chat_prompt_tag(index) {
+                    Some(s) => String::from(s),
+                    None => {
+                        let mut tag = String::with_capacity(16);
+                        write_prefixed_u64_into(&mut tag, "chat:prompt:", index as u64);
+                        tag
+                    }
+                };
                 PushButton(tag, "Send".into(), ButtonKind::Normal, true, send);
             });
         }
     });
 }
 
-/// One message. The user stands at the right in the accent color.
 fn bubble(state: &Rc<ChatState>, index: usize, shared: &Shared) {
     let Some(message) = state.messages.get(index) else {
         return;
@@ -680,8 +679,7 @@ pub struct ModelsState {
 
 /// Models on the disks. The page Diagnostics has the facts about the computer that runs them.
 #[composable(no_skip)]
-pub fn ModelsView(state: ModelsState, scroll: ScrollState, shared: Shared) {
-    let state = Rc::new(state);
+pub fn ModelsView(state: Rc<ModelsState>, scroll: ScrollState, shared: Shared) {
     page(Modifier::empty().fill_max_size(), palette().window, scroll, space::XS, move || {
         let p = palette();
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));

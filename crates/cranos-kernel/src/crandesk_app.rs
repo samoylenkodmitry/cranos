@@ -10,11 +10,14 @@
 //! bare-metal xHCI USB ADB Variant 2 launcher via [`crate::adb`]), and iOS (ReplayKit `Tiles`
 //! + Bluetooth HID bridge).
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,6 +45,10 @@ use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     write_crandesk_found_hosts_status_into, write_crandesk_prefixed_status_into,
     write_crandesk_streaming_status_into, write_crandesk_usb_active_status_into,
     write_crandesk_usb_label_into, write_crandesk_usb_started_status_into,
+};
+use cranos_runtime::kernel_ui_sys_appviews_crandesk_hotpath::{
+    CachedString, UiFingerprintHasher, crandesk_fit_rect, crandesk_input_modifiers,
+    crandesk_pointer_norm,
 };
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::assign_str_reusing_capacity;
 use cranos_runtime::net_iface::{IfaceId, UdpDatagram, UdpSubId};
@@ -99,6 +106,7 @@ enum PendingAction {
 }
 
 type ConnectFut = Pin<Box<dyn Future<Output = Result<AsyncTcpStream, String>> + Send>>;
+type DiscoveryReply = (Option<IfaceId>, [u8; 4], Option<[u8; 6]>, u16, Vec<u8>);
 
 enum SessionPhase {
     Connecting,
@@ -162,12 +170,14 @@ struct CranDeskState {
     gossip_nonce: u64,
     last_queries_answered: u64,
     peers: Vec<DiscoveredPeer>,
+    peers_arc: Option<Arc<[DiscoveredPeer]>>,
     status: String,
     pending_actions: VecDeque<PendingAction>,
     pending_inputs: VecDeque<(InputAction, bool)>,
     pending_tcp_tx: VecDeque<Vec<u8>>,
     pending_udp_tx: Vec<Vec<u8>>,
     udp_rx_scratch: Vec<UdpDatagram>,
+    disc_replies_scratch: Vec<DiscoveryReply>,
     pkt_pool: ByteBufPool,
     wire_scratch: Vec<u8>,
     pbuf: Option<PacketBuf>,
@@ -191,12 +201,14 @@ impl CranDeskState {
             gossip_nonce: 0,
             last_queries_answered: 0,
             peers: Vec::new(),
+            peers_arc: None,
             status: String::new(),
             pending_actions: VecDeque::new(),
             pending_inputs: VecDeque::new(),
             pending_tcp_tx: VecDeque::new(),
             pending_udp_tx: Vec::new(),
             udp_rx_scratch: Vec::new(),
+            disc_replies_scratch: Vec::new(),
             pkt_pool: ByteBufPool::new(128, 8192),
             wire_scratch: Vec::new(),
             pbuf: None,
@@ -268,7 +280,10 @@ pub fn register() {
 
 fn on_init() {
     let mut st = STATE.lock();
-    st.status = String::from("Ready for direct LAN discovery & USB Android host");
+    assign_str_reusing_capacity(
+        &mut st.status,
+        "Ready for direct LAN discovery & USB Android host",
+    );
 }
 
 fn on_launch() {
@@ -293,11 +308,12 @@ fn toggle_sharing() {
     {
         let mut st = STATE.lock();
         st.sharing = !st.sharing;
-        st.status = if st.sharing {
-            String::from("Sharing discovery active on UDP 9970")
+        let msg = if st.sharing {
+            "Sharing discovery active on UDP 9970"
         } else {
-            String::from("Discovery paused")
+            "Discovery paused"
         };
+        assign_str_reusing_capacity(&mut st.status, msg);
     }
     bump_rev();
 }
@@ -345,27 +361,30 @@ pub fn launch_usb_android() {
 fn execute_scan() {
     let nonce = cpu::now_nanos() | 1;
     let gossip_nonce = nonce.wrapping_add(0x101) | 1;
-    let query = encode_discovery_query(nonce).to_vec();
+    let query_arr = encode_discovery_query(nonce);
+    let query = STATE.lock().pkt_pool.take_copy(&query_arr);
     let sent = net::udp_send_batch(
         None,
         [255, 255, 255, 255],
         Some([0xff; 6]),
         CRANDESK_PORT,
         CRANDESK_PORT,
-        &[query],
+        core::slice::from_ref(&query),
     );
     let mut st = STATE.lock();
+    st.pkt_pool.recycle(query);
     st.scan_nonce = nonce;
     st.gossip_nonce = gossip_nonce;
-    st.status = if sent > 0 {
-        String::from("Scanning LAN & peer gossip for CranDesk hosts...")
+    let msg = if sent > 0 {
+        "Scanning LAN & peer gossip for CranDesk hosts..."
     } else {
-        String::from("Waiting for network interface...")
+        "Waiting for network interface..."
     };
+    assign_str_reusing_capacity(&mut st.status, msg);
     bump_rev();
 }
 
-fn tear_down_session(status_msg: Option<String>) {
+fn tear_down_session(status_msg: Option<Cow<'static, str>>) {
     let old_sub = {
         let mut st = STATE.lock();
         let st = &mut *st;
@@ -396,7 +415,7 @@ fn tear_down_session(status_msg: Option<String>) {
             }
         }
         if let Some(msg) = status_msg {
-            st.status = msg;
+            assign_str_reusing_capacity(&mut st.status, &msg);
         }
         old_sub
     };
@@ -490,6 +509,7 @@ fn execute_launch_usb_android() {
                             last_seen_ns: now,
                         });
                     }
+                    st.peers_arc = Some(Arc::from(st.peers.as_slice()));
                     write_crandesk_usb_active_status_into(
                         &mut st.status,
                         &model,
@@ -594,7 +614,7 @@ pub fn poll() {
         match action {
             PendingAction::Scan => execute_scan(),
             PendingAction::Connect { ip, port, name } => start_connect(ip, port, name),
-            PendingAction::Disconnect => tear_down_session(Some(String::from("Disconnected"))),
+            PendingAction::Disconnect => tear_down_session(Some(Cow::Borrowed("Disconnected"))),
             PendingAction::RequestKeyframe => {
                 let mut st = STATE.lock();
                 let CranDeskState {
@@ -655,7 +675,7 @@ fn poll_discovery() {
     let now = cpu::now_nanos();
     let self_fp = self_fingerprint();
     let local_ip = net::primary_ipv4().unwrap_or([0; 4]);
-    let mut replies: Vec<(Option<IfaceId>, [u8; 4], Option<[u8; 6]>, u16, Vec<u8>)> = Vec::new();
+    let mut replies: Vec<DiscoveryReply>;
     let mut changed = false;
 
     {
@@ -666,15 +686,20 @@ fn poll_discovery() {
             gossip_nonce,
             last_queries_answered,
             peers,
+            peers_arc,
             status,
             session,
             udp_rx_scratch,
+            disc_replies_scratch,
             pkt_pool,
             wire_scratch,
             disc_ans_scratch,
             disc_hints_scratch,
             ..
         } = &mut *guard;
+        replies = core::mem::take(disc_replies_scratch);
+        replies.clear();
+        let mut peers_changed = false;
         let scan_nonce = *scan_nonce;
         let gossip_nonce = *gossip_nonce;
         let ans = disc_ans_scratch.get_or_insert_with(|| DiscoveryAnswer {
@@ -746,6 +771,7 @@ fn poll_discovery() {
                             existing.fingerprint = ans.fingerprint;
                             existing.path_kind = best_kind;
                             existing.last_seen_ns = now;
+                            peers_changed = true;
                         } else if peers.len() < MAX_PEERS {
                             peers.push(DiscoveredPeer {
                                 name: ans.name.clone(),
@@ -755,6 +781,7 @@ fn poll_discovery() {
                                 path_kind: best_kind,
                                 last_seen_ns: now,
                             });
+                            peers_changed = true;
                         }
                         // Ask LAN-discovered hosts for cross-subnet/Tailscale peer hints via gossip.
                         if is_new_lan_host && gossip_nonce != 0 {
@@ -793,6 +820,9 @@ fn poll_discovery() {
                 _ => {}
             }
         }
+        if peers_changed {
+            *peers_arc = Some(Arc::from(peers.as_slice()));
+        }
         *udp_rx_scratch = incoming;
     }
 
@@ -808,9 +838,12 @@ fn poll_discovery() {
             );
         }
         let mut guard = STATE.lock();
-        for (_, _, _, _, payload) in replies {
+        for (_, _, _, _, payload) in replies.drain(..) {
             guard.pkt_pool.recycle(payload);
         }
+        guard.disc_replies_scratch = replies;
+    } else {
+        STATE.lock().disc_replies_scratch = replies;
     }
     if changed {
         bump_rev();
@@ -828,9 +861,9 @@ fn poll_session() {
                 return;
             }
             Poll::Ready(Err(err)) => {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(16 + err.len());
                 write_crandesk_prefixed_status_into(&mut msg, "Connect failed: ", &err);
-                tear_down_session(Some(msg));
+                tear_down_session(Some(Cow::Owned(msg)));
                 return;
             }
             Poll::Ready(Ok(stream)) => {
@@ -887,27 +920,27 @@ fn poll_session() {
     let now = cpu::now_nanos();
     let mut ui_dirty = false;
     let mut new_status: Option<String> = None;
-    let mut fatal_err: Option<String> = None;
+    let mut fatal_err: Option<Cow<'static, str>> = None;
 
     match &mut sess.phase {
         SessionPhase::Connecting => {}
         SessionPhase::HandshakePreamble { stream, rx_buf } => {
             if let Err(e) = flush_tcp_tx(stream, &mut pending_tcp, &mut pkt_pool) {
-                fatal_err = Some(String::from(e));
+                fatal_err = Some(Cow::Borrowed(e));
             } else {
                 let mut tmp = [0u8; 64];
                 match stream.try_read_nonblocking(&mut tmp) {
-                    Ok(Some(0)) => fatal_err = Some(String::from("peer closed during preamble")),
+                    Ok(Some(0)) => fatal_err = Some(Cow::Borrowed("peer closed during preamble")),
                     Ok(Some(n)) => rx_buf.extend_from_slice(&tmp[..n]),
                     Ok(None) => {}
-                    Err(e) => fatal_err = Some(String::from(e)),
+                    Err(e) => fatal_err = Some(Cow::Borrowed(e)),
                 }
                 if fatal_err.is_none() && rx_buf.len() >= PREAMBLE_LEN {
                     let mut peer_preamble = [0u8; PREAMBLE_LEN];
                     peer_preamble.copy_from_slice(&rx_buf[..PREAMBLE_LEN]);
                     rx_buf.drain(..PREAMBLE_LEN);
                     if let Err(e) = validate_preamble(&peer_preamble) {
-                        fatal_err = Some(String::from(e));
+                        fatal_err = Some(Cow::Borrowed(e));
                     } else if let Ok(eph) = Ephemeral::new() {
                         let pub_eph = eph.public();
                         let mut pkt = pkt_pool.take_empty();
@@ -930,7 +963,7 @@ fn poll_session() {
                             };
                         }
                     } else {
-                        fatal_err = Some(String::from("X25519 key generation failed"));
+                        fatal_err = Some(Cow::Borrowed("X25519 key generation failed"));
                     }
                 }
             }
@@ -943,25 +976,25 @@ fn poll_session() {
             rx_buf,
         } => {
             if let Err(e) = flush_tcp_tx(stream, &mut pending_tcp, &mut pkt_pool) {
-                fatal_err = Some(String::from(e));
+                fatal_err = Some(Cow::Borrowed(e));
             } else {
                 let mut tmp = [0u8; 512];
                 loop {
                     match stream.try_read_nonblocking(&mut tmp) {
                         Ok(Some(0)) => {
-                            fatal_err = Some(String::from("peer closed during handshake"));
+                            fatal_err = Some(Cow::Borrowed("peer closed during handshake"));
                             break;
                         }
                         Ok(Some(n)) => {
                             rx_buf.extend_from_slice(&tmp[..n]);
                             if rx_buf.len() > MAX_HANDSHAKE_LEN + 4 {
-                                fatal_err = Some(String::from("oversized handshake packet"));
+                                fatal_err = Some(Cow::Borrowed("oversized handshake packet"));
                                 break;
                             }
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            fatal_err = Some(String::from(e));
+                            fatal_err = Some(Cow::Borrowed(e));
                             break;
                         }
                     }
@@ -970,102 +1003,105 @@ fn poll_session() {
                     let pkt_len =
                         u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]) as usize;
                     if pkt_len == 0 || pkt_len > MAX_HANDSHAKE_LEN {
-                        fatal_err = Some(String::from("invalid handshake length"));
+                        fatal_err = Some(Cow::Borrowed("invalid handshake length"));
                     } else if rx_buf.len() >= 4 + pkt_len {
-                        let body = rx_buf[4..4 + pkt_len].to_vec();
+                        let parsed = {
+                            let body = &rx_buf[4..4 + pkt_len];
+                            if body.first().copied() != Some(KIND_HANDSHAKE) {
+                                Err("missing HostHello")
+                            } else {
+                                HostHello::parse(&body[1..]).map_err(|_| "malformed HostHello")
+                            }
+                        };
                         rx_buf.drain(..4 + pkt_len);
-                        if body.first().copied() != Some(KIND_HANDSHAKE) {
-                            fatal_err = Some(String::from("missing HostHello"));
-                        } else {
-                            match HostHello::parse(&body[1..]) {
-                                Err(_) => fatal_err = Some(String::from("malformed HostHello")),
-                                Ok(host_hello) => {
-                                    let transcript = secure::transcript_hash(
-                                        my_preamble,
-                                        peer_preamble,
-                                        &eph.public(),
-                                        &host_hello.ephemeral,
-                                        &host_hello.key,
-                                    );
-                                    if !secure::verify_host(
-                                        &host_hello.key,
-                                        &transcript,
-                                        &host_hello.signature,
-                                    ) {
-                                        fatal_err = Some(String::from("invalid host signature"));
-                                    } else {
-                                        match eph.agree(&host_hello.ephemeral) {
-                                            Err(_) => {
-                                                fatal_err =
-                                                    Some(String::from("X25519 agreement failed"))
+                        match parsed {
+                            Err(msg) => fatal_err = Some(Cow::Borrowed(msg)),
+                            Ok(host_hello) => {
+                                let transcript = secure::transcript_hash(
+                                    my_preamble,
+                                    peer_preamble,
+                                    &eph.public(),
+                                    &host_hello.ephemeral,
+                                    &host_hello.key,
+                                );
+                                if !secure::verify_host(
+                                    &host_hello.key,
+                                    &transcript,
+                                    &host_hello.signature,
+                                ) {
+                                    fatal_err = Some(Cow::Borrowed("invalid host signature"));
+                                } else {
+                                    match eph.agree(&host_hello.ephemeral) {
+                                        Err(_) => {
+                                            fatal_err =
+                                                Some(Cow::Borrowed("X25519 agreement failed"))
+                                        }
+                                        Ok(shared) => {
+                                            let identity = ensure_identity();
+                                            let mut ch = secure::derive(
+                                                Role::Client,
+                                                &shared,
+                                                &transcript,
+                                            );
+                                            // Flight 3: Sealed ClientAuth.
+                                            let sig =
+                                                secure::sign_as_client(&identity, &transcript);
+                                            let ab = pbuf.begin(KIND_HANDSHAKE);
+                                            ab.extend_from_slice(&identity.public_key());
+                                            ab.extend_from_slice(&sig);
+                                            if let Ok(framed) = ch.tcp_tx.seal(&mut pbuf) {
+                                                pending_tcp.push_back(pkt_pool.take_copy(framed));
                                             }
-                                            Ok(shared) => {
-                                                let identity = ensure_identity();
-                                                let mut ch = secure::derive(
-                                                    Role::Client,
-                                                    &shared,
-                                                    &transcript,
-                                                );
-                                                // Flight 3: Sealed ClientAuth.
-                                                let sig =
-                                                    secure::sign_as_client(&identity, &transcript);
-                                                let ab = pbuf.begin(KIND_HANDSHAKE);
-                                                ab.extend_from_slice(&identity.public_key());
-                                                ab.extend_from_slice(&sig);
-                                                if let Ok(framed) = ch.tcp_tx.seal(&mut pbuf) {
-                                                    pending_tcp.push_back(pkt_pool.take_copy(framed));
-                                                }
-                                                // ControlMsg::ClientHello requesting CodecMode::Tiles.
-                                                let local_ip = net::primary_ipv4().unwrap_or([0; 4]);
-                                                let cand_arr = [CandidateV4 {
-                                                    ip: local_ip,
-                                                    port: sess.media_udp_port,
-                                                    kind: PathKind::Lan,
-                                                }];
-                                                let cands: &[CandidateV4] = if local_ip != [0; 4] {
-                                                    &cand_arr
-                                                } else {
-                                                    &[]
-                                                };
-                                                let nonce = random_nonce_32();
-                                                encode_client_hello_into(
-                                                    "CranOS",
-                                                    cranos_runtime::crandesk_wire::CRANOS_CAPS,
-                                                    cands,
-                                                    CodecMode::Tiles,
-                                                    60,
-                                                    30_000_000,
-                                                    &nonce,
-                                                    &mut wire_scratch,
-                                                );
-                                                enqueue_sealed_control(
-                                                    &mut pbuf,
-                                                    &mut ch.tcp_tx,
-                                                    &mut pending_tcp,
-                                                    &mut pkt_pool,
-                                                    &wire_scratch,
-                                                );
-                                                let leftover = core::mem::take(rx_buf);
-                                                let dummy = core::mem::replace(
-                                                    &mut sess.phase,
-                                                    SessionPhase::Connecting,
-                                                );
-                                                if let SessionPhase::HandshakeHostHello {
+                                            // ControlMsg::ClientHello requesting CodecMode::Tiles.
+                                            let local_ip = net::primary_ipv4().unwrap_or([0; 4]);
+                                            let cand_arr = [CandidateV4 {
+                                                ip: local_ip,
+                                                port: sess.media_udp_port,
+                                                kind: PathKind::Lan,
+                                            }];
+                                            let cands: &[CandidateV4] = if local_ip != [0; 4] {
+                                                &cand_arr
+                                            } else {
+                                                &[]
+                                            };
+                                            let nonce = random_nonce_32();
+                                            encode_client_hello_into(
+                                                "CranOS",
+                                                cranos_runtime::crandesk_wire::CRANOS_CAPS,
+                                                cands,
+                                                CodecMode::Tiles,
+                                                60,
+                                                30_000_000,
+                                                &nonce,
+                                                &mut wire_scratch,
+                                            );
+                                            enqueue_sealed_control(
+                                                &mut pbuf,
+                                                &mut ch.tcp_tx,
+                                                &mut pending_tcp,
+                                                &mut pkt_pool,
+                                                &wire_scratch,
+                                            );
+                                            let leftover = core::mem::take(rx_buf);
+                                            let dummy = core::mem::replace(
+                                                &mut sess.phase,
+                                                SessionPhase::Connecting,
+                                            );
+                                            if let SessionPhase::HandshakeHostHello {
+                                                stream,
+                                                ..
+                                            } = dummy
+                                            {
+                                                sess.phase = SessionPhase::Active {
                                                     stream,
-                                                    ..
-                                                } = dummy
-                                                {
-                                                    sess.phase = SessionPhase::Active {
-                                                        stream,
-                                                        tcp_tx: ch.tcp_tx,
-                                                        tcp_rx: ch.tcp_rx,
-                                                        udp_tx: ch.udp_tx,
-                                                        udp_rx: ch.udp_rx,
-                                                        rx_buf: leftover,
-                                                        ready: false,
-                                                        awaiting_approval: false,
-                                                    };
-                                                }
+                                                    tcp_tx: ch.tcp_tx,
+                                                    tcp_rx: ch.tcp_rx,
+                                                    udp_tx: ch.udp_tx,
+                                                    udp_rx: ch.udp_rx,
+                                                    rx_buf: leftover,
+                                                    ready: false,
+                                                    awaiting_approval: false,
+                                                };
                                             }
                                         }
                                     }
@@ -1091,13 +1127,13 @@ fn poll_session() {
             for _ in 0..8 {
                 match stream.try_read_nonblocking(&mut tmp) {
                     Ok(Some(0)) => {
-                        fatal_err = Some(String::from("host closed connection"));
+                        fatal_err = Some(Cow::Borrowed("host closed connection"));
                         break;
                     }
                     Ok(Some(n)) => rx_buf.extend_from_slice(&tmp[..n]),
                     Ok(None) => break,
                     Err(e) => {
-                        fatal_err = Some(String::from(e));
+                        fatal_err = Some(Cow::Borrowed(e));
                         break;
                     }
                 }
@@ -1113,7 +1149,7 @@ fn poll_session() {
                     rx_buf[cursor + 3],
                 ]) as usize;
                 if frame_len == 0 || frame_len > MAX_CONTROL_LEN {
-                    fatal_err = Some(String::from("invalid control packet length"));
+                    fatal_err = Some(Cow::Borrowed("invalid control packet length"));
                     break;
                 }
                 if rx_buf.len().saturating_sub(cursor + 4) < frame_len {
@@ -1123,7 +1159,7 @@ fn poll_session() {
                 cursor += 4 + frame_len;
                 match tcp_rx.open(record) {
                     Err(_) => {
-                        fatal_err = Some(String::from("control channel decrypt error"));
+                        fatal_err = Some(Cow::Borrowed("control channel decrypt error"));
                         break;
                     }
                     Ok(content) => {
@@ -1149,7 +1185,7 @@ fn poll_session() {
                                         sess.display_h = d.height.max(1);
                                     }
                                     *awaiting_approval = requires_approval;
-                                    let mut msg = String::new();
+                                    let mut msg = String::with_capacity(host_name.len() + 36);
                                     if requires_approval {
                                         write_crandesk_approve_status_into(&mut msg, &host_name);
                                     } else {
@@ -1161,7 +1197,7 @@ fn poll_session() {
                                 HostControlEvent::SessionReady { .. } => {
                                     *ready = true;
                                     *awaiting_approval = false;
-                                    let mut msg = String::new();
+                                    let mut msg = String::with_capacity(sess.host_name.len() + 24);
                                     write_crandesk_streaming_status_into(&mut msg, &sess.host_name);
                                     new_status = Some(msg);
                                     // Immediately probe host UDP endpoint and request keyframe + viewport size.
@@ -1200,13 +1236,13 @@ fn poll_session() {
                                     ui_dirty = true;
                                 }
                                 HostControlEvent::Rejected { reason } => {
-                                    let mut msg = String::new();
+                                    let mut msg = String::with_capacity(reason.len() + 28);
                                     write_crandesk_prefixed_status_into(
                                         &mut msg,
                                         "Host rejected connection: ",
                                         &reason,
                                     );
-                                    fatal_err = Some(msg);
+                                    fatal_err = Some(Cow::Owned(msg));
                                     break;
                                 }
                                 HostControlEvent::Displays(displays) => {
@@ -1227,7 +1263,7 @@ fn poll_session() {
                                     );
                                 }
                                 HostControlEvent::Bye => {
-                                    fatal_err = Some(String::from("Host ended session"));
+                                    fatal_err = Some(Cow::Borrowed("Host ended session"));
                                     break;
                                 }
                                 HostControlEvent::Other(_) => {}
@@ -1382,7 +1418,7 @@ fn poll_session() {
             if fatal_err.is_none()
                 && let Err(e) = flush_tcp_tx(stream, &mut pending_tcp, &mut pkt_pool)
             {
-                fatal_err = Some(String::from(e));
+                fatal_err = Some(Cow::Borrowed(e));
             }
         }
     }
@@ -1407,7 +1443,7 @@ fn poll_session() {
             let _ = net::unsubscribe_udp(sub);
         }
         let mut st = STATE.lock();
-        st.status = err;
+        assign_str_reusing_capacity(&mut st.status, &err);
         st.pending_inputs.clear();
         while let Some(buf) = st.pending_tcp_tx.pop_front() {
             pkt_pool.recycle(buf);
@@ -1446,18 +1482,6 @@ fn poll_session() {
     if ui_dirty {
         bump_rev();
     }
-}
-
-fn fit_rect(canvas_w: f32, canvas_h: f32, frame_w: u32, frame_h: u32) -> (f32, f32, f32, f32) {
-    if canvas_w <= 1.0 || canvas_h <= 1.0 || frame_w == 0 || frame_h == 0 {
-        return (0.0, 0.0, canvas_w.max(1.0), canvas_h.max(1.0));
-    }
-    let scale = (canvas_w / frame_w as f32).min(canvas_h / frame_h as f32);
-    let draw_w = (frame_w as f32 * scale).max(1.0);
-    let draw_h = (frame_h as f32 * scale).max(1.0);
-    let ox = ((canvas_w - draw_w) * 0.5).max(0.0);
-    let oy = ((canvas_h - draw_h) * 0.5).max(0.0);
-    (ox, oy, draw_w, draw_h)
 }
 
 fn map_mouse_button(btn: PointerButton) -> MouseButton {
@@ -1528,30 +1552,28 @@ fn map_key(key: Key) -> Option<WireKey> {
 
 fn forward_key_event(ev: &KeyEvent) -> bool {
     let m = ev.modifiers();
-    let mods = (m.shift as u8)
-        | ((m.ctrl as u8) << 1)
-        | ((m.alt as u8) << 2)
-        | ((m.meta as u8) << 3);
+    let mods = crandesk_input_modifiers(m.shift, m.ctrl, m.alt, m.meta);
     let pressed = ev.is_key_down();
     let text = ev.text();
+    let mapped = map_key(ev.key());
     if pressed && !text.is_empty() && !m.ctrl && !m.alt && !m.meta {
         let mut chars = text.chars();
         if let Some(ch) = chars.next()
             && chars.next().is_none()
             && !ch.is_control()
         {
-            if ch.is_ascii() && map_key(ev.key()).is_some() {
-                if let Some(wk) = map_key(ev.key()) {
-                    queue_input(
-                        InputAction::Key {
-                            key: wk,
-                            pressed: true,
-                            modifiers: mods,
-                        },
-                        true,
-                    );
-                    return true;
-                }
+            if ch.is_ascii()
+                && let Some(wk) = mapped
+            {
+                queue_input(
+                    InputAction::Key {
+                        key: wk,
+                        pressed: true,
+                        modifiers: mods,
+                    },
+                    true,
+                );
+                return true;
             }
             queue_input(
                 InputAction::Text {
@@ -1562,7 +1584,7 @@ fn forward_key_event(ev: &KeyEvent) -> bool {
             return true;
         }
     }
-    if let Some(wk) = map_key(ev.key()) {
+    if let Some(wk) = mapped {
         queue_input(
             InputAction::Key {
                 key: wk,
@@ -1604,6 +1626,14 @@ struct ViewerSnapshot {
     rtt_us: Option<u32>,
 }
 
+#[derive(Default)]
+struct CranDeskMountCache {
+    detail: CachedString,
+    hud_line: CachedString,
+    lan_sub: CachedString,
+    usb_label: CachedString,
+}
+
 fn mount() {
     let _rev = REVISION.load(Ordering::Acquire);
     let (sharing, peers, status, answered, win_w, win_h, viewer) = {
@@ -1627,9 +1657,9 @@ fn mount() {
             rtt_us: s.rtt_us,
         });
         let peers = if viewer.is_none() {
-            st.peers.clone()
+            st.peers_arc.as_ref().map(Arc::clone)
         } else {
-            Vec::new()
+            None
         };
         let status = if viewer.as_ref().is_none_or(|v| v.bitmap.is_none()) {
             st.status.clone()
@@ -1652,9 +1682,6 @@ fn mount() {
     } else {
         (String::new(), None)
     };
-    let ip: Rc<str> = Rc::from(ip);
-    let status: Rc<str> = Rc::from(status);
-    let peers: Rc<Vec<DiscoveredPeer>> = Rc::new(peers);
     let card_bg = Color::rgba(0.11, 0.125, 0.16, 1.0);
     let green = Color::rgba(0.16, 0.72, 0.42, 1.0);
     let blue = Color::rgba(0.20, 0.48, 0.92, 1.0);
@@ -1665,17 +1692,30 @@ fn mount() {
     cranpose::key(0x4352_444b_0000_0001u64, move || {
         let win_state = rememberWindowStateAt(120.0, 72.0, 960.0, 640.0);
         let focus = remember(FocusRequester::new).with(Clone::clone);
+        let cache = remember(|| Rc::new(RefCell::new(CranDeskMountCache::default())))
+            .with(|c| Rc::clone(c));
         let has_viewer = viewer.is_some();
-        let detail = match &viewer {
-            Some(v) => {
-                let mut s = String::with_capacity(v.host_name.len() + 28);
-                write_crandesk_detail_into(&mut s, &v.host_name, v.ip, v.port);
-                s
-            }
-            None => {
-                let mut s = String::with_capacity(ip.len() + 8);
-                write_crandesk_host_port_into(&mut s, &ip, CRANDESK_PORT);
-                s
+        let detail = {
+            let mut c = cache.borrow_mut();
+            let mut h = UiFingerprintHasher::new();
+            match &viewer {
+                Some(v) => {
+                    h.write_u64(1);
+                    h.write_str(&v.host_name);
+                    h.write_bytes(&v.ip);
+                    h.write_u64(u64::from(v.port));
+                    String::from(c.detail.get_or_write(h.finish(), |buf| {
+                        write_crandesk_detail_into(buf, &v.host_name, v.ip, v.port);
+                    }))
+                }
+                None => {
+                    h.write_u64(0);
+                    h.write_str(&ip);
+                    h.write_u64(u64::from(CRANDESK_PORT));
+                    String::from(c.detail.get_or_write(h.finish(), |buf| {
+                        write_crandesk_host_port_into(buf, &ip, CRANDESK_PORT);
+                    }))
+                }
             }
         };
         let win = AppWindow {
@@ -1704,6 +1744,7 @@ fn mount() {
                 false
             }
         });
+        let status = Rc::new(status);
         AppWindow(
             win,
             key_mod,
@@ -1714,9 +1755,26 @@ fn mount() {
                         crandesk_canvas_size(win_w, win_h, HEADER_H, VIEWER_HEADER_H);
                     let fw = if v.frame_w > 0 { v.frame_w } else { v.display_w };
                     let fh = if v.frame_h > 0 { v.frame_h } else { v.display_h };
-                    let mut hud_buf = String::with_capacity(v.host_name.len() + 64);
-                    write_crandesk_hud_line_into(&mut hud_buf, &v.host_name, fw, fh, v.fps, v.rtt_us);
-                    let hud_line: Rc<str> = Rc::from(hud_buf);
+                    let hud_cache = Rc::clone(&cache);
+                    {
+                        let mut c = hud_cache.borrow_mut();
+                        let mut h = UiFingerprintHasher::new();
+                        h.write_str(&v.host_name);
+                        h.write_u64(u64::from(fw));
+                        h.write_u64(u64::from(fh));
+                        h.write_u64(u64::from(v.fps));
+                        h.write_opt_u64(v.rtt_us.map(u64::from));
+                        c.hud_line.get_or_write(h.finish(), |buf| {
+                            write_crandesk_hud_line_into(
+                                buf,
+                                &v.host_name,
+                                fw,
+                                fh,
+                                v.fps,
+                                v.rtt_us,
+                            );
+                        });
+                    }
                     let bmp_outer = v.bitmap.clone();
                     let waiting = bmp_outer.is_none();
                     let cur_vis = v.cursor_visible;
@@ -1733,7 +1791,7 @@ fn mount() {
                             .vertical_arrangement(LinearArrangement::spaced_by(0.0))
                             .horizontal_alignment(HorizontalAlignment::Start),
                         move || {
-                            let hud_line = Rc::clone(&hud_line);
+                            let hud_cache = Rc::clone(&hud_cache);
                             Row(
                                 Modifier::empty()
                                     .fill_max_width()
@@ -1745,7 +1803,7 @@ fn mount() {
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
                                     Text(
-                                        String::from(&*hud_line),
+                                        String::from(hud_cache.borrow().hud_line.as_str()),
                                         Modifier::empty(),
                                         style(12.0, Color::WHITE, false),
                                     );
@@ -1812,7 +1870,7 @@ fn mount() {
                                     .background(Color::BLACK)
                                     .draw_behind(move |scope| {
                                         if let Some(ref img) = bmp {
-                                            let (ox, oy, dw, dh) = fit_rect(
+                                            let (ox, oy, dw, dh) = crandesk_fit_rect(
                                                 scope.size().width,
                                                 scope.size().height,
                                                 img.width(),
@@ -1866,12 +1924,14 @@ fn mount() {
                                                 .await_pointer_event_scope(|events| async move {
                                                     loop {
                                                         let ev = events.await_pointer_event().await;
-                                                        let (ox, oy, dw, dh) =
-                                                            fit_rect(canvas_w, canvas_h, fw, fh);
-                                                        let nx = ((ev.position.x - ox) / dw)
-                                                            .clamp(0.0, 1.0);
-                                                        let ny = ((ev.position.y - oy) / dh)
-                                                            .clamp(0.0, 1.0);
+                                                        let (nx, ny) = crandesk_pointer_norm(
+                                                            ev.position.x,
+                                                            ev.position.y,
+                                                            canvas_w,
+                                                            canvas_h,
+                                                            fw,
+                                                            fh,
+                                                        );
                                                         match ev.kind {
                                                             PointerEventKind::Move => {
                                                                 queue_input(
@@ -1953,7 +2013,7 @@ fn mount() {
                                 move || {
                                     if waiting {
                                         Text(
-                                            String::from(&*status_wait),
+                                            String::from(status_wait.as_str()),
                                             Modifier::empty(),
                                             style(14.0, muted, false),
                                         );
@@ -1966,16 +2026,31 @@ fn mount() {
                 }
 
                 // Lobby view (discovery + USB Android ADB launcher).
-                let (usb_static, usb_owned): (&'static str, Option<Rc<str>>) =
+                let has_usb_serial = {
+                    let mut c = cache.borrow_mut();
+                    let mut h_lan = UiFingerprintHasher::new();
+                    h_lan.write_str(&ip);
+                    h_lan.write_u64(u64::from(CRANDESK_PORT));
+                    h_lan.write_u64(answered);
+                    c.lan_sub.get_or_write(h_lan.finish(), |buf| {
+                        write_crandesk_lan_subtitle_into(buf, &ip, CRANDESK_PORT, answered);
+                    });
                     match &usb_adb_attached {
                         Some(info) if !info.serial.is_empty() => {
-                            let mut buf = String::new();
-                            write_crandesk_usb_label_into(&mut buf, Some(&info.serial));
-                            ("", Some(Rc::<str>::from(buf)))
+                            let mut h_usb = UiFingerprintHasher::new();
+                            h_usb.write_str(&info.serial);
+                            c.usb_label.get_or_write(h_usb.finish(), |buf| {
+                                write_crandesk_usb_label_into(buf, Some(&info.serial));
+                            });
+                            true
                         }
-                        Some(_) => ("USB Android (Ready)", None),
-                        None => ("USB Android", None),
-                    };
+                        _ => false,
+                    }
+                };
+                let usb_static: &'static str = match &usb_adb_attached {
+                    Some(_) => "USB Android (Ready)",
+                    None => "USB Android",
+                };
                 let usb_bg = if usb_adb_attached.is_some() {
                     blue
                 } else {
@@ -1991,9 +2066,9 @@ fn mount() {
                         .vertical_arrangement(LinearArrangement::spaced_by(12.0))
                         .horizontal_alignment(HorizontalAlignment::Start),
                     {
-                        let ip = Rc::clone(&ip);
+                        let cache_col = Rc::clone(&cache);
                         let status = Rc::clone(&status);
-                        let peers = Rc::clone(&peers);
+                        let peers = peers.clone();
                         move || {
                             Row(
                                 Modifier::empty().fill_max_width(),
@@ -2001,8 +2076,7 @@ fn mount() {
                                     .horizontal_arrangement(LinearArrangement::SpaceBetween)
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 {
-                                    let ip = Rc::clone(&ip);
-                                    let usb_owned = usb_owned.clone();
+                                    let cache_row = Rc::clone(&cache_col);
                                     move || {
                                         Column(
                                             Modifier::empty(),
@@ -2012,22 +2086,17 @@ fn mount() {
                                                 )
                                                 .horizontal_alignment(HorizontalAlignment::Start),
                                             {
-                                                let ip = Rc::clone(&ip);
+                                                let cache_lan = Rc::clone(&cache_row);
                                                 move || {
                                                     Text(
                                                         "CranDesk (Native)",
                                                         Modifier::empty(),
                                                         style(18.0, Color::WHITE, true),
                                                     );
-                                                    let mut lan_sub = String::with_capacity(ip.len() + 48);
-                                                    write_crandesk_lan_subtitle_into(
-                                                        &mut lan_sub,
-                                                        &ip,
-                                                        CRANDESK_PORT,
-                                                        answered,
-                                                    );
                                                     Text(
-                                                        lan_sub,
+                                                        String::from(
+                                                            cache_lan.borrow().lan_sub.as_str(),
+                                                        ),
                                                         Modifier::empty(),
                                                         style(12.0, muted, false),
                                                     );
@@ -2044,7 +2113,7 @@ fn mount() {
                                                     VerticalAlignment::CenterVertically,
                                                 ),
                                             {
-                                                let usb_owned = usb_owned.clone();
+                                                let cache_usb = Rc::clone(&cache_row);
                                                 move || {
                                                     Box(
                                                         Modifier::empty()
@@ -2055,11 +2124,16 @@ fn mount() {
                                                         BoxSpec::new()
                                                             .content_alignment(Alignment::CENTER),
                                                         {
-                                                            let usb_owned = usb_owned.clone();
+                                                            let cache_usb = Rc::clone(&cache_usb);
                                                             move || {
-                                                                if let Some(ref owned) = usb_owned {
+                                                                if has_usb_serial {
                                                                     Text(
-                                                                        String::from(&**owned),
+                                                                        String::from(
+                                                                            cache_usb
+                                                                                .borrow()
+                                                                                .usb_label
+                                                                                .as_str(),
+                                                                        ),
                                                                         Modifier::empty(),
                                                                         style(
                                                                             12.0,
@@ -2126,59 +2200,64 @@ fn mount() {
                                 },
                             );
 
-                            Text(String::from(&*status), Modifier::empty(), style(12.0, muted, false));
+                            Text(String::from(status.as_str()), Modifier::empty(), style(12.0, muted, false));
 
-                            for peer in peers.iter() {
-                                let p_ip = peer.ip;
-                                let p_port = peer.port;
-                                let p_name: Rc<str> = Rc::from(peer.name.as_str());
-                                let badge = peer.path_kind.label();
-                                let mut label =
-                                    String::with_capacity(badge.len() + peer.name.len() + 32);
-                                write_crandesk_peer_label_into(
-                                    &mut label,
-                                    badge,
-                                    &peer.name,
-                                    peer.ip,
-                                    peer.port,
-                                );
-                                let row_label: Rc<str> = Rc::from(label);
-                                Box(
-                                    Modifier::empty()
-                                        .fill_max_width()
-                                        .background(card_bg)
-                                        .rounded_corners(8.0)
-                                        .padding(10.0)
-                                        .clickable(move |_| {
-                                            connect_peer(p_ip, p_port, String::from(&*p_name))
-                                        }),
-                                    BoxSpec::new().content_alignment(Alignment::CENTER_START),
-                                    move || {
-                                        let row_label = Rc::clone(&row_label);
-                                        Row(
-                                            Modifier::empty().fill_max_width(),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(
-                                                    LinearArrangement::SpaceBetween,
-                                                )
-                                                .vertical_alignment(
-                                                    VerticalAlignment::CenterVertically,
-                                                ),
-                                            move || {
-                                                Text(
-                                                    String::from(&*row_label),
-                                                    Modifier::empty(),
-                                                    style(13.0, Color::WHITE, false),
-                                                );
-                                                Text(
-                                                    "Connect →",
-                                                    Modifier::empty(),
-                                                    style(12.0, green, true),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
+                            if let Some(ref peer_list) = peers {
+                                for idx in 0..peer_list.len() {
+                                    let peers_click = Arc::clone(peer_list);
+                                    let peers_row = Arc::clone(peer_list);
+                                    Box(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(card_bg)
+                                            .rounded_corners(8.0)
+                                            .padding(10.0)
+                                            .clickable(move |_| {
+                                                if let Some(p) = peers_click.get(idx) {
+                                                    connect_peer(p.ip, p.port, p.name.clone());
+                                                }
+                                            }),
+                                        BoxSpec::new().content_alignment(Alignment::CENTER_START),
+                                        move || {
+                                            let peers_row = Arc::clone(&peers_row);
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::new()
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
+                                                    ),
+                                                move || {
+                                                    if let Some(p) = peers_row.get(idx) {
+                                                        let badge = p.path_kind.label();
+                                                        let mut label = String::with_capacity(
+                                                            badge.len() + p.name.len() + 32,
+                                                        );
+                                                        write_crandesk_peer_label_into(
+                                                            &mut label,
+                                                            badge,
+                                                            &p.name,
+                                                            p.ip,
+                                                            p.port,
+                                                        );
+                                                        Text(
+                                                            label,
+                                                            Modifier::empty(),
+                                                            style(13.0, Color::WHITE, false),
+                                                        );
+                                                    }
+                                                    Text(
+                                                        "Connect →",
+                                                        Modifier::empty(),
+                                                        style(12.0, green, true),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
                             }
                         }
                     },

@@ -303,10 +303,10 @@ def main() -> None:
                             str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
         image, esp, data, store = tmp / "probe.img", tmp / "esp.img", tmp / "data.img", tmp / "empty.img"
         build_image(str(guest), str(image), None)
-        if args.two:
-            with open(image, "r+b") as file:
-                file.seek((BLOCK + 1) * 512)
-                file.write(b"WORK".ljust(8, b"\0") + b"TWO".ljust(8, b"\0"))
+        with open(image, "r+b") as file:
+            file.seek((BLOCK + 1) * 512)
+            # A container must live for 30 s.
+            file.write(b"WORK".ljust(8, b"\0") + b"TWO".ljust(8, b"\0") if args.two else b"LONG")
         build_image(str(args.efi), str(esp), None)
         older = args.older_efi and tmp / "older.img"
         if older:

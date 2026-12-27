@@ -609,17 +609,25 @@ fn pinned_compiler_id_matches_build_script_and_json_formatters_reuse_buffers() {
             crnv_bytes: 256,
         },
         handle_id: 9001,
-        guest_backend: "vtx",
+        guest_backend: "ring3_nak",
         guest_reclaimed: true,
         guest_arena_before: 0,
         guest_arena_after: 0,
         active_builders_after: 0,
+        linux_guest_boots: 0,
+        ring3_bytes_before: 0,
+        ring3_bytes_after: 0,
+        crnv_fnv1a64: 0x1234_5678_9ABC_DEF0,
+        crnp_fnv1a64: 0x0FED_CBA9_8765_4321,
     };
     write_wgsl_session_response_into(&mut buf, &resp_view);
     assert!(buf.contains("\"handle_id\":9001"));
-    assert!(buf.contains("\"guest_backend\":\"vtx\""));
+    assert!(buf.contains("\"guest_backend\":\"ring3_nak\""));
     assert!(buf.contains("\"guest_reclaimed\":true"));
     assert!(buf.contains("\"active_builders_after\":0"));
+    assert!(buf.contains("\"linux_guest_boots\":0"));
+    assert!(buf.contains("\"crnv_fnv1a64\":\"0x123456789abcdef0\""));
+    assert!(buf.contains("\"crnp_fnv1a64\":\"0x0fedcba987654321\""));
 
     let render_view = SessionShaderRenderJsonView {
         app: "unseen_demo",

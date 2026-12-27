@@ -7,7 +7,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use cranos_runtime::kernel_driver_build_intents_hotpath::{
     MacroWorkerExecErrView, NativeLinkerOutputErrKind, NativeRustcUnitErrView,
     append_archive_budget_provenance_into, format_errno_err, format_macro_worker_err,
@@ -58,12 +58,14 @@ pub const DEFAULT_LINUX_MAX_EXITS: u32 = 6_000_000;
 
 static BUILDS: Mutex<Builds> = Mutex::new(Builds::new());
 static ACTIVE_LINUX_BUILDERS: AtomicUsize = AtomicUsize::new(0);
+static LINUX_GUEST_BOOTS: AtomicU64 = AtomicU64::new(0);
 
 struct ActiveLinuxBuilderGuard;
 
 impl ActiveLinuxBuilderGuard {
     fn enter() -> Self {
         ACTIVE_LINUX_BUILDERS.fetch_add(1, Ordering::AcqRel);
+        LINUX_GUEST_BOOTS.fetch_add(1, Ordering::AcqRel);
         Self
     }
 }
@@ -78,6 +80,11 @@ impl Drop for ActiveLinuxBuilderGuard {
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn active_linux_builders() -> usize {
     ACTIVE_LINUX_BUILDERS.load(Ordering::Acquire)
+}
+
+// Returns the cumulative number of ephemeral Linux builder guest VMs booted since power-on.
+pub fn linux_guest_boots() -> u64 {
+    LINUX_GUEST_BOOTS.load(Ordering::Acquire)
 }
 
 // Returns the active hardware virtualization backend name for ephemeral Linux builder guests.

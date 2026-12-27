@@ -14,9 +14,13 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use crate::gpu_protocol::{
+    push_bdf_hex, push_hex_u8_0x2, push_hex_u16_lower4, push_hex_u64_prefixed,
+};
+use crate::openai_sse::push_u64_dec;
 
 /// 4 KiB AMD-Vi v1 Level-1 leaf page size (used by per-driver PCI DMA domains).
 pub const PAGE_SIZE_4K: usize = 4096;
@@ -161,6 +165,91 @@ pub struct TeardownOutcome {
     pub flr_outcomes: Vec<FuncFlrOutcome>,
 }
 
+#[cold]
+fn err_pci_bdf_msg(prefix: &str, bus: u8, dev: u8, func: u8, suffix: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + 12 + suffix.len());
+    s.push_str(prefix);
+    push_bdf_hex(&mut s, bus, dev, func);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+fn err_hex_range_msg(prefix: &str, a: u64, mid: &str, b: u64, suffix: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + mid.len() + suffix.len() + 40);
+    s.push_str(prefix);
+    push_hex_u64_prefixed(&mut s, a);
+    s.push_str(mid);
+    push_hex_u64_prefixed(&mut s, b);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+fn err_pci_isolation_refusal(target: PciDeviceTarget, reason: &str) -> String {
+    let mut s = String::with_capacity(56 + reason.len());
+    s.push_str("refusing driver PCI isolation on ");
+    push_bdf_hex(&mut s, target.bus, target.dev, target.func);
+    s.push_str(" (");
+    push_hex_u16_lower4(&mut s, target.vendor);
+    s.push(':');
+    push_hex_u16_lower4(&mut s, target.device);
+    s.push_str("): ");
+    s.push_str(reason);
+    s
+}
+
+#[cold]
+fn err_virtio_gpu_refusal_hex(
+    target: PciDeviceTarget,
+    detail: &str,
+    a: u64,
+    mid: &str,
+    b: Option<(u64, &str, u64)>,
+) -> String {
+    let mut s = String::with_capacity(96 + detail.len());
+    s.push_str("refusing secondary virtio-gpu ");
+    push_bdf_hex(&mut s, target.bus, target.dev, target.func);
+    s.push_str(": ");
+    s.push_str(detail);
+    push_hex_u64_prefixed(&mut s, a);
+    s.push_str(mid);
+    if let Some((x, sep, y)) = b {
+        push_hex_u64_prefixed(&mut s, x);
+        s.push_str(sep);
+        push_hex_u64_prefixed(&mut s, y);
+    }
+    s
+}
+
+#[cold]
+fn err_invalid_apic_id(target_apic_id: u32) -> String {
+    let mut s = String::with_capacity(80);
+    s.push_str("target LAPIC ID ");
+    push_u64_dec(&mut s, u64::from(target_apic_id));
+    s.push_str(" is outside valid physical xAPIC destinations (0..=254)");
+    s
+}
+
+#[cold]
+fn err_invalid_msi_vector(kind: &str, vector: u8) -> String {
+    let mut s = String::with_capacity(48);
+    s.push_str("invalid host ");
+    s.push_str(kind);
+    s.push_str(" IDT vector ");
+    push_hex_u8_0x2(&mut s, vector);
+    s
+}
+
+#[cold]
+fn err_invalid_host_addr_width(host_addr_width: u8) -> String {
+    let mut s = String::with_capacity(80);
+    s.push_str("Intel VT-d host address width ");
+    push_u64_dec(&mut s, u64::from(host_addr_width));
+    s.push_str(" outside supported 39..=64 range");
+    s
+}
+
 /// Computes the DMA-silenced PCI Command value while keeping Memory/IO decode intact.
 pub const fn quiesce_pci_command(current: u16) -> u16 {
     (current & !PCI_CMD_BUS_MASTER) | PCI_CMD_INTX_DISABLE
@@ -175,9 +264,12 @@ pub fn primary_flr_passthrough_func(slot_funcs: &[PciFuncInfo]) -> Result<PciFun
         ));
     };
     if !primary.flr_supported {
-        return Err(format!(
-            "primary GPU {:02x}:{:02x}.{} does not advertise PCIe FLReset+",
-            primary.bus, primary.dev, primary.func
+        return Err(err_pci_bdf_msg(
+            "primary GPU ",
+            primary.bus,
+            primary.dev,
+            primary.func,
+            " does not advertise PCIe FLReset+",
         ));
     }
     Ok(primary)
@@ -320,35 +412,59 @@ pub const fn is_io_page_fault_for_device(
 /// Returns the number of 4 KiB pages to map starting at [`DRIVER_DMA_IOVA_BASE`].
 pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize, String> {
     if (dma_hpa & 0xFFF) != 0 || dma_bytes < PAGE_SIZE_4K || (dma_bytes & 0xFFF) != 0 {
-        return Err(format!(
-            "driver DMA span {dma_hpa:#x} ({dma_bytes:#x} B) must be 4 KiB aligned"
+        return Err(err_hex_range_msg(
+            "driver DMA span ",
+            dma_hpa,
+            " (",
+            dma_bytes as u64,
+            " B) must be 4 KiB aligned",
         ));
     }
     if dma_bytes > MAX_DRIVER_IOPT_BYTES {
-        return Err(format!(
-            "driver DMA span {dma_bytes:#x} B exceeds per-driver IO page-table limit {MAX_DRIVER_IOPT_BYTES:#x} B"
+        return Err(err_hex_range_msg(
+            "driver DMA span ",
+            dma_bytes as u64,
+            " B exceeds per-driver IO page-table limit ",
+            MAX_DRIVER_IOPT_BYTES as u64,
+            " B",
         ));
     }
     let Some(end_hpa) = dma_hpa.checked_add(dma_bytes as u64) else {
-        return Err(format!(
-            "driver DMA span {dma_hpa:#x} + {dma_bytes:#x} overflows 64-bit address"
+        return Err(err_hex_range_msg(
+            "driver DMA span ",
+            dma_hpa,
+            " + ",
+            dma_bytes as u64,
+            " overflows 64-bit address",
         ));
     };
     let max_hpa_end = ADDR_MASK_4K + (PAGE_SIZE_4K as u64);
     if end_hpa > max_hpa_end {
-        return Err(format!(
-            "driver DMA physical end {end_hpa:#x} exceeds IOMMU 52-bit descriptor mask ({max_hpa_end:#x})"
+        return Err(err_hex_range_msg(
+            "driver DMA physical end ",
+            end_hpa,
+            " exceeds IOMMU 52-bit descriptor mask (",
+            max_hpa_end,
+            ")",
         ));
     }
     let Some(end_iova) = DRIVER_DMA_IOVA_BASE.checked_add(dma_bytes as u64) else {
-        return Err(format!(
-            "driver DMA IOVA {DRIVER_DMA_IOVA_BASE:#x} + {dma_bytes:#x} overflows 64-bit address"
+        return Err(err_hex_range_msg(
+            "driver DMA IOVA ",
+            DRIVER_DMA_IOVA_BASE,
+            " + ",
+            dma_bytes as u64,
+            " overflows 64-bit address",
         ));
     };
     let max_iova = (MAX_DRIVER_IOPT_PT_PAGES as u64) * 512 * (PAGE_SIZE_4K as u64);
     if end_iova > max_iova {
-        return Err(format!(
-            "driver DMA IOVA end {end_iova:#x} exceeds 4 KiB page-table window {max_iova:#x}"
+        return Err(err_hex_range_msg(
+            "driver DMA IOVA end ",
+            end_iova,
+            " exceeds 4 KiB page-table window ",
+            max_iova,
+            "",
         ));
     }
     Ok(dma_bytes >> 12)
@@ -358,8 +474,12 @@ pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize,
 /// PCI drivers so Bus Master can emit MSI writes to `0xFEE0_0000` while zero host RAM is mapped.
 pub fn validate_driver_zero_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize, String> {
     if dma_hpa != 0 || dma_bytes != 0 {
-        return Err(format!(
-            "zero-DMA driver domain requires dma_hpa=0 and dma_bytes=0 (got {dma_hpa:#x}, {dma_bytes:#x})"
+        return Err(err_hex_range_msg(
+            "zero-DMA driver domain requires dma_hpa=0 and dma_bytes=0 (got ",
+            dma_hpa,
+            ", ",
+            dma_bytes as u64,
+            ")",
         ));
     }
     Ok(0)
@@ -398,22 +518,31 @@ fn validate_pci_target_prefix(
     claimed_host_bdfs: &[(u8, u8, u8)],
 ) -> Result<(), String> {
     if target.dev >= 32 || target.func >= 8 {
-        return Err(format!(
-            "invalid PCI BDF {:02x}:{:02x}.{}",
-            target.bus, target.dev, target.func
+        return Err(err_pci_bdf_msg(
+            "invalid PCI BDF ",
+            target.bus,
+            target.dev,
+            target.func,
+            "",
         ));
     }
     if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF
     {
-        return Err(format!(
-            "no present PCI function at {:02x}:{:02x}.{}",
-            target.bus, target.dev, target.func
+        return Err(err_pci_bdf_msg(
+            "no present PCI function at ",
+            target.bus,
+            target.dev,
+            target.func,
+            "",
         ));
     }
     if claimed_host_bdfs.contains(&(target.bus, target.dev, target.func)) {
-        return Err(format!(
-            "PCI {:02x}:{:02x}.{} is already owned by a kernel driver",
-            target.bus, target.dev, target.func
+        return Err(err_pci_bdf_msg(
+            "PCI ",
+            target.bus,
+            target.dev,
+            target.func,
+            " is already owned by a kernel driver",
         ));
     }
     Ok(())
@@ -427,9 +556,9 @@ pub fn validate_driver_pci_target(
 ) -> Result<(), String> {
     validate_pci_target_prefix(target, claimed_host_bdfs)?;
     if target.vendor == 0x8086 && target.device == 0x25AB {
-        return Err(format!(
-            "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): hardware watchdog controller",
-            target.bus, target.dev, target.func, target.vendor, target.device
+        return Err(err_pci_isolation_refusal(
+            target,
+            "hardware watchdog controller",
         ));
     }
     let forbidden = match (target.class_code, target.subclass) {
@@ -443,10 +572,7 @@ pub fn validate_driver_pci_target(
         _ => None,
     };
     if let Some(reason) = forbidden {
-        return Err(format!(
-            "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): {reason}",
-            target.bus, target.dev, target.func, target.vendor, target.device
-        ));
+        return Err(err_pci_isolation_refusal(target, reason));
     }
     Ok(())
 }
@@ -499,21 +625,27 @@ pub fn validate_driver_pci_target_with_boot_display(
         && target.vendor == VIRTIO_VENDOR_ID
         && target.device == VIRTIO_GPU_DEVICE_ID)
     {
-        return Err(format!(
-            "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): display/GPU controller (managed by GPU arbiter)",
-            target.bus, target.dev, target.func, target.vendor, target.device
+        return Err(err_pci_isolation_refusal(
+            target,
+            "display/GPU controller (managed by GPU arbiter)",
         ));
     }
     if boot_display.gop_fb_phys == 0 || boot_display.gop_fb_bytes == 0 {
-        return Err(format!(
-            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: missing UEFI GOP framebuffer info to prove boot display separation",
-            target.bus, target.dev, target.func
+        return Err(err_pci_bdf_msg(
+            "refusing secondary virtio-gpu ",
+            target.bus,
+            target.dev,
+            target.func,
+            ": missing UEFI GOP framebuffer info to prove boot display separation",
         ));
     }
     if boot_display.gop_in_ram {
-        return Err(format!(
-            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: UEFI GOP framebuffer resides in system RAM (cannot prove separation from virtio-gpu boot scanout)",
-            target.bus, target.dev, target.func
+        return Err(err_pci_bdf_msg(
+            "refusing secondary virtio-gpu ",
+            target.bus,
+            target.dev,
+            target.func,
+            ": UEFI GOP framebuffer resides in system RAM (cannot prove separation from virtio-gpu boot scanout)",
         ));
     }
     let Some(fb_end) = boot_display.gop_fb_phys.checked_add(boot_display.gop_fb_bytes) else {
@@ -536,15 +668,21 @@ pub fn validate_driver_pci_target_with_boot_display(
         }
     }
     if best_base == 0 {
-        return Err(format!(
-            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: no active PCI display BAR found covering UEFI GOP framebuffer {:#x}",
-            target.bus, target.dev, target.func, boot_display.gop_fb_phys
+        return Err(err_virtio_gpu_refusal_hex(
+            target,
+            "no active PCI display BAR found covering UEFI GOP framebuffer ",
+            boot_display.gop_fb_phys,
+            "",
+            None,
         ));
     }
     if min_above_gop < fb_end {
-        return Err(format!(
-            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: intervening PCI BAR splits GOP framebuffer {:#x}..{:#x} from nearest lower BAR {:#x}",
-            target.bus, target.dev, target.func, boot_display.gop_fb_phys, fb_end, best_base
+        return Err(err_virtio_gpu_refusal_hex(
+            target,
+            "intervening PCI BAR splits GOP framebuffer ",
+            boot_display.gop_fb_phys,
+            "..",
+            Some((fb_end, " from nearest lower BAR ", best_base)),
         ));
     }
 
@@ -556,9 +694,12 @@ pub fn validate_driver_pci_target_with_boot_display(
         }
         let owner_bdf = (b.bus, b.dev, b.func);
         if !b.is_display || !b.mem_enabled || owner_bdf == target_bdf {
-            return Err(format!(
-                "refusing secondary virtio-gpu {:02x}:{:02x}.{}: nearest GOP BAR {:#x} does not belong exclusively to a distinct active boot display",
-                target.bus, target.dev, target.func, best_base
+            return Err(err_virtio_gpu_refusal_hex(
+                target,
+                "nearest GOP BAR ",
+                best_base,
+                " does not belong exclusively to a distinct active boot display",
+                None,
             ));
         }
         let covers_gop = match b.bar_size {
@@ -572,16 +713,22 @@ pub fn validate_driver_pci_target_with_boot_display(
             None => b.bar_base == boot_display.gop_fb_phys && (b.is_64 || fb_end <= 0x1_0000_0000),
         };
         if !covers_gop {
-            return Err(format!(
-                "refusing secondary virtio-gpu {:02x}:{:02x}.{}: boot display BAR {:#x} lacks verified extent covering GOP framebuffer {:#x}..{:#x}",
-                target.bus, target.dev, target.func, best_base, boot_display.gop_fb_phys, fb_end
+            return Err(err_virtio_gpu_refusal_hex(
+                target,
+                "boot display BAR ",
+                best_base,
+                " lacks verified extent covering GOP framebuffer ",
+                Some((boot_display.gop_fb_phys, "..", fb_end)),
             ));
         }
         if let Some(prev) = distinct_display_owner {
             if prev != owner_bdf {
-                return Err(format!(
-                    "refusing secondary virtio-gpu {:02x}:{:02x}.{}: ambiguous PCI BAR {:#x} shared by multiple displays",
-                    target.bus, target.dev, target.func, best_base
+                return Err(err_virtio_gpu_refusal_hex(
+                    target,
+                    "ambiguous PCI BAR ",
+                    best_base,
+                    " shared by multiple displays",
+                    None,
                 ));
             }
         } else {
@@ -589,9 +736,12 @@ pub fn validate_driver_pci_target_with_boot_display(
         }
     }
     if distinct_display_owner.is_none() {
-        return Err(format!(
-            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: could not prove distinct boot display ownership",
-            target.bus, target.dev, target.func
+        return Err(err_pci_bdf_msg(
+            "refusing secondary virtio-gpu ",
+            target.bus,
+            target.dev,
+            target.func,
+            ": could not prove distinct boot display ownership",
         ));
     }
     Ok(())
@@ -627,15 +777,21 @@ impl PciFunctionReservationTable {
     ) -> Result<(), String> {
         let key = pack_bdf(bdf);
         if global_iommu_quarantined || self.quarantined.binary_search(&key).is_ok() {
-            return Err(format!(
-                "PCI {:02x}:{:02x}.{} is quarantined after a prior IOMMU/DMA failure; reboot required",
-                bdf.0, bdf.1, bdf.2
+            return Err(err_pci_bdf_msg(
+                "PCI ",
+                bdf.0,
+                bdf.1,
+                bdf.2,
+                " is quarantined after a prior IOMMU/DMA failure; reboot required",
             ));
         }
         match self.active.binary_search(&key) {
-            Ok(_) => Err(format!(
-                "PCI {:02x}:{:02x}.{} is already reserved by an active driver or IOMMU probe",
-                bdf.0, bdf.1, bdf.2
+            Ok(_) => Err(err_pci_bdf_msg(
+                "PCI ",
+                bdf.0,
+                bdf.1,
+                bdf.2,
+                " is already reserved by an active driver or IOMMU probe",
             )),
             Err(pos) => {
                 self.active.insert(pos, key);
@@ -832,9 +988,11 @@ fn parse_pci_interrupt_capabilities(
             break;
         }
         if ptr < 0x40 {
-            return Err(format!(
-                "invalid PCI capability pointer {ptr:#04x} inside standard config header"
-            ));
+            let mut s = String::with_capacity(64);
+            s.push_str("invalid PCI capability pointer ");
+            push_hex_u8_0x2(&mut s, ptr);
+            s.push_str(" inside standard config header");
+            return Err(s);
         }
         let bit = 1u64 << usize::from(ptr >> 2);
         if (visited & bit) != 0 {
@@ -843,7 +1001,10 @@ fn parse_pci_interrupt_capabilities(
         visited |= bit;
         let off = usize::from(ptr);
         if off + 4 > 256 {
-            return Err(format!("truncated PCI capability header at +{ptr:#04x}"));
+            let mut s = String::with_capacity(40);
+            s.push_str("truncated PCI capability header at +");
+            push_hex_u8_0x2(&mut s, ptr);
+            return Err(s);
         }
         let id = cfg[off];
         let next = cfg[off + 1] & 0xFC;
@@ -864,10 +1025,13 @@ fn parse_pci_interrupt_capabilities(
                 max_vectors_log2: ((ctrl >> 1) & 0x07) as u8,
             };
             if off + cap.struct_len() > 256 {
-                return Err(format!(
-                    "PCI MSI capability at +{ptr:#04x} ({} B) exceeds 256-byte config header",
-                    cap.struct_len()
-                ));
+                let mut s = String::with_capacity(72);
+                s.push_str("PCI MSI capability at +");
+                push_hex_u8_0x2(&mut s, ptr);
+                s.push_str(" (");
+                push_u64_dec(&mut s, cap.struct_len() as u64);
+                s.push_str(" B) exceeds 256-byte config header");
+                return Err(s);
             }
             found_msi = Some(cap);
         } else if id == PCI_CAP_ID_MSIX {
@@ -877,9 +1041,10 @@ fn parse_pci_interrupt_capabilities(
                 ));
             }
             if off + 12 > 256 {
-                return Err(format!(
-                    "truncated PCI MSI-X capability at +{ptr:#04x}"
-                ));
+                let mut s = String::with_capacity(44);
+                s.push_str("truncated PCI MSI-X capability at +");
+                push_hex_u8_0x2(&mut s, ptr);
+                return Err(s);
             }
             let ctrl = rd_le16(cfg, off + 2);
             if (ctrl & MSIX_CTRL_ENABLE) != 0 {
@@ -891,9 +1056,13 @@ fn parse_pci_interrupt_capabilities(
             let table_bir = (table_raw & 0x7) as u8;
             let pba_bir = (pba_raw & 0x7) as u8;
             if table_bir > 5 || pba_bir > 5 {
-                return Err(format!(
-                    "invalid PCI MSI-X BIR (table_bir={table_bir}, pba_bir={pba_bir})"
-                ));
+                let mut s = String::with_capacity(48);
+                s.push_str("invalid PCI MSI-X BIR (table_bir=");
+                push_u64_dec(&mut s, u64::from(table_bir));
+                s.push_str(", pba_bir=");
+                push_u64_dec(&mut s, u64::from(pba_bir));
+                s.push(')');
+                return Err(s);
             }
             let table_offset = table_raw & !0x7;
             let pba_offset = pba_raw & !0x7;
@@ -975,12 +1144,10 @@ pub fn build_pci_msi_program(
     vector: u8,
 ) -> Result<PciMsiProgram, String> {
     if target_apic_id >= 0xFF {
-        return Err(format!(
-            "target LAPIC ID {target_apic_id} is outside valid physical xAPIC destinations (0..=254)"
-        ));
+        return Err(err_invalid_apic_id(target_apic_id));
     }
     if vector < 0x20 || vector == 0xFF {
-        return Err(format!("invalid host MSI IDT vector {vector:#04x}"));
+        return Err(err_invalid_msi_vector("MSI", vector));
     }
     Ok(PciMsiProgram {
         cap,
@@ -1135,10 +1302,22 @@ pub fn attach_and_verify_pci_msi<IO: PciMsiConfigIo>(
         return Ok((cap, slot, vector));
     }
 
-    let detail = format!(
-        "PCI {:02x}:{:02x}.{} MSI readback verification failed (live={live} addr={rb_addr_hi:#x}:{rb_addr_lo:#x} data={rb_data:#x} ctrl={rb_ctrl:#x} mask_ok={rb_mask_ok})",
-        bdf.0, bdf.1, bdf.2
-    );
+    let mut detail = String::with_capacity(144);
+    detail.push_str("PCI ");
+    push_bdf_hex(&mut detail, bdf.0, bdf.1, bdf.2);
+    detail.push_str(" MSI readback verification failed (live=");
+    detail.push_str(if live { "true" } else { "false" });
+    detail.push_str(" addr=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_addr_hi));
+    detail.push(':');
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_addr_lo));
+    detail.push_str(" data=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_data));
+    detail.push_str(" ctrl=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_ctrl));
+    detail.push_str(" mask_ok=");
+    detail.push_str(if rb_mask_ok { "true" } else { "false" });
+    detail.push(')');
     let silenced = disable_and_verify_pci_msi(io, cap);
     io.clear_slot_counter(slot);
     if silenced {
@@ -1146,9 +1325,8 @@ pub fn attach_and_verify_pci_msi<IO: PciMsiConfigIo>(
         Err(MsiAttachError::FailedClean(detail))
     } else {
         slots.quarantine(slot, bdf);
-        Err(MsiAttachError::FailedQuarantined(format!(
-            "{detail}; MSI disable readback failed, vector slot quarantined"
-        )))
+        detail.push_str("; MSI disable readback failed, vector slot quarantined");
+        Err(MsiAttachError::FailedQuarantined(detail))
     }
 }
 
@@ -1198,9 +1376,7 @@ pub fn attach_and_verify_pci_msix<IO: PciMsixTableIo>(
     vector_base: u8,
 ) -> Result<(usize, u8), MsiAttachError> {
     if target_apic_id >= 0xFF {
-        return Err(MsiAttachError::FailedClean(format!(
-            "target LAPIC ID {target_apic_id} is outside valid physical xAPIC destinations (0..=254)"
-        )));
+        return Err(MsiAttachError::FailedClean(err_invalid_apic_id(target_apic_id)));
     }
     let slot = slots
         .try_allocate(bdf)
@@ -1213,8 +1389,8 @@ pub fn attach_and_verify_pci_msix<IO: PciMsixTableIo>(
     };
     if vector < 0x20 || vector == 0xFF {
         slots.release(slot, bdf);
-        return Err(MsiAttachError::FailedClean(format!(
-            "invalid host MSI-X IDT vector {vector:#04x}"
+        return Err(MsiAttachError::FailedClean(err_invalid_msi_vector(
+            "MSI-X", vector,
         )));
     }
     let addr_lo = 0xFEE0_0000u32 | (target_apic_id << 12);
@@ -1297,10 +1473,26 @@ pub fn attach_and_verify_pci_msix<IO: PciMsixTableIo>(
         return Ok((slot, vector));
     }
 
-    let detail = format!(
-        "PCI {:02x}:{:02x}.{} MSI-X readback verification failed (live={live} pre_ok={pre_verified} others_masked={others_masked} addr={rb_addr_hi:#x}:{rb_addr_lo:#x} data={rb_data:#x} vec_ctrl={rb_vec_ctrl:#x} ctrl={rb_ctrl:#x})",
-        bdf.0, bdf.1, bdf.2
-    );
+    let mut detail = String::with_capacity(192);
+    detail.push_str("PCI ");
+    push_bdf_hex(&mut detail, bdf.0, bdf.1, bdf.2);
+    detail.push_str(" MSI-X readback verification failed (live=");
+    detail.push_str(if live { "true" } else { "false" });
+    detail.push_str(" pre_ok=");
+    detail.push_str(if pre_verified { "true" } else { "false" });
+    detail.push_str(" others_masked=");
+    detail.push_str(if others_masked { "true" } else { "false" });
+    detail.push_str(" addr=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_addr_hi));
+    detail.push(':');
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_addr_lo));
+    detail.push_str(" data=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_data));
+    detail.push_str(" vec_ctrl=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_vec_ctrl));
+    detail.push_str(" ctrl=");
+    push_hex_u64_prefixed(&mut detail, u64::from(rb_ctrl));
+    detail.push(')');
     let silenced = disable_and_verify_pci_msix(io, cap);
     io.clear_slot_counter(slot);
     if silenced {
@@ -1308,9 +1500,8 @@ pub fn attach_and_verify_pci_msix<IO: PciMsixTableIo>(
         Err(MsiAttachError::FailedClean(detail))
     } else {
         slots.quarantine(slot, bdf);
-        Err(MsiAttachError::FailedQuarantined(format!(
-            "{detail}; MSI-X disable readback failed, vector slot quarantined"
-        )))
+        detail.push_str("; MSI-X disable readback failed, vector slot quarantined");
+        Err(MsiAttachError::FailedQuarantined(detail))
     }
 }
 
@@ -1349,9 +1540,12 @@ impl DriverMsiSlotTable {
                 MsiSlotState::Allocated(existing) | MsiSlotState::Quarantined(existing) if existing == bdf
             )
         }) {
-            return Err(format!(
-                "PCI {:02x}:{:02x}.{} already owns or quarantined an MSI slot",
-                bdf.0, bdf.1, bdf.2
+            return Err(err_pci_bdf_msg(
+                "PCI ",
+                bdf.0,
+                bdf.1,
+                bdf.2,
+                " already owns or quarantined an MSI slot",
             ));
         }
         let Some(slot) = self.slots.iter().position(|s| *s == MsiSlotState::Free) else {
@@ -1677,6 +1871,25 @@ pub struct VtdDriverUnitConfig {
     pub drd: bool,
 }
 
+#[cold]
+fn err_vtd_range_msg(kind: &str, start: u64, end: u64, mid: &str, a: u64, b: Option<u64>, end_paren: bool) -> String {
+    let mut s = String::with_capacity(96);
+    s.push_str(kind);
+    push_hex_u64_prefixed(&mut s, start);
+    s.push_str("..");
+    push_hex_u64_prefixed(&mut s, end);
+    s.push_str(mid);
+    push_hex_u64_prefixed(&mut s, a);
+    if let Some(v) = b {
+        s.push_str("..");
+        push_hex_u64_prefixed(&mut s, v);
+    }
+    if end_paren {
+        s.push(')');
+    }
+    s
+}
+
 /// Validates that one Intel VT-d DRHD unit and its live MMIO snapshot satisfy every safety
 /// requirement for fail-closed 4 KiB per-driver isolation with pass-through for host devices.
 pub fn validate_vtd_unit_for_driver_isolation(
@@ -1685,10 +1898,11 @@ pub fn validate_vtd_unit_for_driver_isolation(
     host_addr_width: u8,
 ) -> Result<VtdDriverUnitConfig, String> {
     if drhd.segment != 0 {
-        return Err(format!(
-            "Intel VT-d DRHD segment {} unsupported for per-driver isolation",
-            drhd.segment
-        ));
+        let mut s = String::with_capacity(64);
+        s.push_str("Intel VT-d DRHD segment ");
+        push_u64_dec(&mut s, u64::from(drhd.segment));
+        s.push_str(" unsupported for per-driver isolation");
+        return Err(s);
     }
     if regs.ver == 0 || regs.ver == u32::MAX || regs.cap == u64::MAX || regs.ecap == u64::MAX {
         return Err(String::from("Intel VT-d DRHD MMIO registers unreadable"));
@@ -1712,16 +1926,15 @@ pub fn validate_vtd_unit_for_driver_isolation(
         ));
     }
     if regs.ndoms() <= u32::from(DRIVER_PCI_DOMID) {
-        return Err(format!(
-            "Intel VT-d DRHD domain count {} too small for driver domain {}",
-            regs.ndoms(),
-            DRIVER_PCI_DOMID
-        ));
+        let mut s = String::with_capacity(64);
+        s.push_str("Intel VT-d DRHD domain count ");
+        push_u64_dec(&mut s, u64::from(regs.ndoms()));
+        s.push_str(" too small for driver domain ");
+        push_u64_dec(&mut s, u64::from(DRIVER_PCI_DOMID));
+        return Err(s);
     }
     if !(39..=64).contains(&host_addr_width) {
-        return Err(format!(
-            "Intel VT-d host address width {host_addr_width} outside supported 39..=64 range"
-        ));
+        return Err(err_invalid_host_addr_width(host_addr_width));
     }
     let sagaw = regs.sagaw();
     let (aw, slpt_levels) = if (sagaw & (1 << 2)) != 0 {
@@ -1729,9 +1942,11 @@ pub fn validate_vtd_unit_for_driver_isolation(
     } else if (sagaw & (1 << 1)) != 0 {
         (VTD_AW_39BIT, 3)
     } else {
-        return Err(format!(
-            "Intel VT-d DRHD SAGAW {sagaw:#x} lacks 39-bit or 48-bit page-table support"
-        ));
+        let mut s = String::with_capacity(72);
+        s.push_str("Intel VT-d DRHD SAGAW ");
+        push_hex_u64_prefixed(&mut s, u64::from(sagaw));
+        s.push_str(" lacks 39-bit or 48-bit page-table support");
+        return Err(s);
     };
     let mapped_window = drhd.size_bytes.min(64 * 1024);
     let fro_bytes = regs.fro_bytes();
@@ -1740,8 +1955,14 @@ pub fn validate_vtd_unit_for_driver_isolation(
         .checked_add((nfr_count as u64) * 16)
         .ok_or_else(|| String::from("Intel VT-d FRO/NFR register range overflow"))?;
     if fro_bytes < 0x40 || frcd_end > mapped_window {
-        return Err(format!(
-            "Intel VT-d fault register range {fro_bytes:#x}..{frcd_end:#x} outside DRHD window ({mapped_window:#x})"
+        return Err(err_vtd_range_msg(
+            "Intel VT-d fault register range ",
+            fro_bytes,
+            frcd_end,
+            " outside DRHD window (",
+            mapped_window,
+            None,
+            true,
         ));
     }
     let iro_bytes = regs.iro_bytes();
@@ -1749,13 +1970,25 @@ pub fn validate_vtd_unit_for_driver_isolation(
         .checked_add(16)
         .ok_or_else(|| String::from("Intel VT-d IRO register range overflow"))?;
     if iro_bytes < 0x40 || iro_end > mapped_window {
-        return Err(format!(
-            "Intel VT-d IOTLB register range {iro_bytes:#x}..{iro_end:#x} outside DRHD window ({mapped_window:#x})"
+        return Err(err_vtd_range_msg(
+            "Intel VT-d IOTLB register range ",
+            iro_bytes,
+            iro_end,
+            " outside DRHD window (",
+            mapped_window,
+            None,
+            true,
         ));
     }
     if fro_bytes < iro_end && iro_bytes < frcd_end {
-        return Err(format!(
-            "Intel VT-d fault register range {fro_bytes:#x}..{frcd_end:#x} overlaps IOTLB range {iro_bytes:#x}..{iro_end:#x}"
+        return Err(err_vtd_range_msg(
+            "Intel VT-d fault register range ",
+            fro_bytes,
+            frcd_end,
+            " overlaps IOTLB range ",
+            iro_bytes,
+            Some(iro_end),
+            false,
         ));
     }
     Ok(VtdDriverUnitConfig {
@@ -1943,8 +2176,12 @@ pub fn select_vtd_drhd_index_for_bdf_with_bridges(
     read_bridge: impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
 ) -> Result<usize, String> {
     if dmar_rmrr_conflicts_bdf_with_bridges(table, bus, dev, func, &read_bridge) {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} is covered by a firmware Intel VT-d RMRR region"
+        return Err(err_pci_bdf_msg(
+            "PCI ",
+            bus,
+            dev,
+            func,
+            " is covered by a firmware Intel VT-d RMRR region",
         ));
     }
     let mut explicit: Option<usize> = None;
@@ -1968,16 +2205,24 @@ pub fn select_vtd_drhd_index_for_bdf_with_bridges(
                 DmarScopeMatch::Matched => matched = true,
                 DmarScopeMatch::NotMatched => {}
                 DmarScopeMatch::Unresolvable => {
-                    return Err(format!(
-                        "PCI {bus:02x}:{dev:02x}.{func} falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection"
+                    return Err(err_pci_bdf_msg(
+                        "PCI ",
+                        bus,
+                        dev,
+                        func,
+                        " falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection",
                     ));
                 }
             }
         }
         if matched {
             if explicit.is_some() {
-                return Err(format!(
-                    "ambiguous Intel VT-d DRHD scope for PCI {bus:02x}:{dev:02x}.{func}"
+                return Err(err_pci_bdf_msg(
+                    "ambiguous Intel VT-d DRHD scope for PCI ",
+                    bus,
+                    dev,
+                    func,
+                    "",
                 ));
             }
             explicit = Some(idx);
@@ -1988,8 +2233,12 @@ pub fn select_vtd_drhd_index_for_bdf_with_bridges(
     } else if let Some(idx) = catch_all {
         Ok(idx)
     } else {
-        Err(format!(
-            "no segment-0 Intel VT-d DRHD covers PCI {bus:02x}:{dev:02x}.{func}"
+        Err(err_pci_bdf_msg(
+            "no segment-0 Intel VT-d DRHD covers PCI ",
+            bus,
+            dev,
+            func,
+            "",
         ))
     }
 }
@@ -2013,9 +2262,7 @@ pub fn validate_vtd_driver_dma_hpa_width(
     host_addr_width: u8,
 ) -> Result<(), String> {
     if !(39..=64).contains(&host_addr_width) {
-        return Err(format!(
-            "Intel VT-d host address width {host_addr_width} outside supported 39..=64 range"
-        ));
+        return Err(err_invalid_host_addr_width(host_addr_width));
     }
     if dma_bytes == 0 {
         return Ok(());
@@ -2026,9 +2273,15 @@ pub fn validate_vtd_driver_dma_hpa_width(
     let effective_bits = host_addr_width.min(52);
     let limit = 1u64 << u32::from(effective_bits);
     if end_hpa > limit {
-        return Err(format!(
-            "driver DMA physical end {end_hpa:#x} exceeds Intel VT-d {effective_bits}-bit descriptor/HAW limit ({limit:#x})"
-        ));
+        let mut s = String::with_capacity(96);
+        s.push_str("driver DMA physical end ");
+        push_hex_u64_prefixed(&mut s, end_hpa);
+        s.push_str(" exceeds Intel VT-d ");
+        push_u64_dec(&mut s, u64::from(effective_bits));
+        s.push_str("-bit descriptor/HAW limit (");
+        push_hex_u64_prefixed(&mut s, limit);
+        s.push(')');
+        return Err(s);
     }
     Ok(())
 }
@@ -2066,17 +2319,24 @@ fn visit_dmar_scopes(
         let scope_type = raw[pos];
         let scope_len = usize::from(raw[pos + 1]);
         if scope_len < 6 || (scope_len - 6) % 2 != 0 || pos + scope_len > raw.len() {
-            return Err(format!(
-                "invalid Intel VT-d DMAR device scope length {scope_len} at +{pos}"
-            ));
+            let mut s = String::with_capacity(64);
+            s.push_str("invalid Intel VT-d DMAR device scope length ");
+            push_u64_dec(&mut s, scope_len as u64);
+            s.push_str(" at +");
+            push_u64_dec(&mut s, pos as u64);
+            return Err(s);
         }
         let enum_id = raw[pos + 4];
         let start_bus = raw[pos + 5];
         let pairs = raw[pos + 6..pos + scope_len].as_chunks::<2>().0;
         for &[dev, func] in pairs {
             if dev >= 32 || func >= 8 {
-                return Err(format!(
-                    "invalid Intel VT-d DMAR device scope path ({dev:#x}, {func:#x})"
+                return Err(err_hex_range_msg(
+                    "invalid Intel VT-d DMAR device scope path (",
+                    u64::from(dev),
+                    ", ",
+                    u64::from(func),
+                    ")",
                 ));
             }
         }
@@ -2106,29 +2366,45 @@ fn parse_dmar_scopes(raw: &[u8]) -> Result<Vec<DmarDeviceScope>, String> {
 
 fn validate_dmar_header(bytes: &[u8]) -> Result<(usize, u8, bool, bool), String> {
     if bytes.len() < 48 {
-        return Err(format!("ACPI DMAR table truncated ({} B)", bytes.len()));
+        let mut s = String::with_capacity(40);
+        s.push_str("ACPI DMAR table truncated (");
+        push_u64_dec(&mut s, bytes.len() as u64);
+        s.push_str(" B)");
+        return Err(s);
     }
     if &bytes[0..4] != b"DMAR" {
         return Err(String::from("ACPI table signature is not DMAR"));
     }
     let declared_len = rd_le32(bytes, 4) as usize;
     if declared_len < 48 || declared_len > bytes.len() {
-        return Err(format!(
-            "ACPI DMAR declared length {declared_len} out of bounds ({} B)",
-            bytes.len()
-        ));
+        let mut s = String::with_capacity(64);
+        s.push_str("ACPI DMAR declared length ");
+        push_u64_dec(&mut s, declared_len as u64);
+        s.push_str(" out of bounds (");
+        push_u64_dec(&mut s, bytes.len() as u64);
+        s.push_str(" B)");
+        return Err(s);
     }
     let mut sum = 0u8;
     for &b in &bytes[..declared_len] {
         sum = sum.wrapping_add(b);
     }
     if sum != 0 {
-        return Err(format!("ACPI DMAR checksum mismatch ({sum:#04x})"));
+        let mut s = String::with_capacity(36);
+        s.push_str("ACPI DMAR checksum mismatch (");
+        push_hex_u8_0x2(&mut s, sum);
+        s.push(')');
+        return Err(s);
     }
     let host_addr_width = bytes[36]
         .checked_add(1)
         .filter(|&w| (32..=64).contains(&w))
-        .ok_or_else(|| format!("invalid ACPI DMAR host address width {}", bytes[36]))?;
+        .ok_or_else(|| {
+            let mut s = String::with_capacity(44);
+            s.push_str("invalid ACPI DMAR host address width ");
+            push_u64_dec(&mut s, u64::from(bytes[36]));
+            s
+        })?;
     let flags = bytes[37];
     Ok((
         declared_len,
@@ -2136,6 +2412,85 @@ fn validate_dmar_header(bytes: &[u8]) -> Result<(usize, u8, bool, bool), String>
         (flags & (1 << 0)) != 0,
         (flags & (1 << 1)) != 0,
     ))
+}
+
+fn parse_dmar_remapping_hdr(
+    bytes: &[u8],
+    off: usize,
+    declared_len: usize,
+) -> Result<(u16, usize), String> {
+    if off + 4 > declared_len {
+        let mut s = String::with_capacity(56);
+        s.push_str("truncated ACPI DMAR remapping header at +");
+        push_u64_dec(&mut s, off as u64);
+        return Err(s);
+    }
+    let stype = rd_le16(bytes, off);
+    let slen = usize::from(rd_le16(bytes, off + 2));
+    if slen < 4 || off + slen > declared_len {
+        let mut s = String::with_capacity(64);
+        s.push_str("invalid ACPI DMAR structure type=");
+        push_u64_dec(&mut s, u64::from(stype));
+        s.push_str(" len=");
+        push_u64_dec(&mut s, slen as u64);
+        s.push_str(" at +");
+        push_u64_dec(&mut s, off as u64);
+        return Err(s);
+    }
+    Ok((stype, slen))
+}
+
+fn parse_dmar_drhd_fields(
+    bytes: &[u8],
+    off: usize,
+    slen: usize,
+) -> Result<(u8, u64, u16, u64), String> {
+    if slen < 16 {
+        let mut s = String::with_capacity(44);
+        s.push_str("truncated ACPI DMAR DRHD entry (");
+        push_u64_dec(&mut s, slen as u64);
+        s.push_str(" B)");
+        return Err(s);
+    }
+    let dflags = bytes[off + 4];
+    let size_log2 = bytes[off + 5] & 0x0F;
+    let size_bytes = 4096u64 << u32::from(size_log2);
+    let segment = rd_le16(bytes, off + 6);
+    let register_base = rd_le64(bytes, off + 8);
+    if register_base == 0 || (register_base & 0xFFF) != 0 {
+        let mut s = String::with_capacity(56);
+        s.push_str("invalid Intel VT-d DRHD register base ");
+        push_hex_u64_prefixed(&mut s, register_base);
+        return Err(s);
+    }
+    Ok((dflags, size_bytes, segment, register_base))
+}
+
+fn parse_dmar_rmrr_fields(
+    bytes: &[u8],
+    off: usize,
+    slen: usize,
+) -> Result<(u16, u64, u64), String> {
+    if slen < 24 {
+        let mut s = String::with_capacity(44);
+        s.push_str("truncated ACPI DMAR RMRR entry (");
+        push_u64_dec(&mut s, slen as u64);
+        s.push_str(" B)");
+        return Err(s);
+    }
+    let segment = rd_le16(bytes, off + 6);
+    let base_addr = rd_le64(bytes, off + 8);
+    let limit_addr = rd_le64(bytes, off + 16);
+    if limit_addr < base_addr {
+        return Err(err_hex_range_msg(
+            "invalid Intel VT-d RMRR range ",
+            base_addr,
+            "..",
+            limit_addr,
+            "",
+        ));
+    }
+    Ok((segment, base_addr, limit_addr))
 }
 
 /// Validates raw ACPI `DMAR` bytes and selects the unique segment-0 DRHD unit for `(bus, dev, func)`
@@ -2158,31 +2513,11 @@ pub fn select_vtd_drhd_from_raw_dmar(
 
     let mut off = 48usize;
     while off < declared_len {
-        if off + 4 > declared_len {
-            return Err(format!("truncated ACPI DMAR remapping header at +{off}"));
-        }
-        let stype = rd_le16(bytes, off);
-        let slen = usize::from(rd_le16(bytes, off + 2));
-        if slen < 4 || off + slen > declared_len {
-            return Err(format!(
-                "invalid ACPI DMAR structure type={stype} len={slen} at +{off}"
-            ));
-        }
+        let (stype, slen) = parse_dmar_remapping_hdr(bytes, off, declared_len)?;
         match stype {
             DMAR_TYPE_DRHD => {
-                if slen < 16 {
-                    return Err(format!("truncated ACPI DMAR DRHD entry ({slen} B)"));
-                }
-                let dflags = bytes[off + 4];
-                let size_log2 = bytes[off + 5] & 0x0F;
-                let size_bytes = 4096u64 << u32::from(size_log2);
-                let segment = rd_le16(bytes, off + 6);
-                let register_base = rd_le64(bytes, off + 8);
-                if register_base == 0 || (register_base & 0xFFF) != 0 {
-                    return Err(format!(
-                        "invalid Intel VT-d DRHD register base {register_base:#x}"
-                    ));
-                }
+                let (dflags, size_bytes, segment, register_base) =
+                    parse_dmar_drhd_fields(bytes, off, slen)?;
                 let idx = drhd_count;
                 drhd_count += 1;
                 let include_pci_all = (dflags & 1) != 0;
@@ -2230,17 +2565,8 @@ pub fn select_vtd_drhd_from_raw_dmar(
                 }
             }
             DMAR_TYPE_RMRR => {
-                if slen < 24 {
-                    return Err(format!("truncated ACPI DMAR RMRR entry ({slen} B)"));
-                }
-                let segment = rd_le16(bytes, off + 6);
-                let base_addr = rd_le64(bytes, off + 8);
-                let limit_addr = rd_le64(bytes, off + 16);
-                if limit_addr < base_addr {
-                    return Err(format!(
-                        "invalid Intel VT-d RMRR range {base_addr:#x}..{limit_addr:#x}"
-                    ));
-                }
+                let (segment, _base_addr, _limit_addr) =
+                    parse_dmar_rmrr_fields(bytes, off, slen)?;
                 visit_dmar_scopes(&bytes[off + 24..off + slen], |st, _eid, sb, pairs| {
                     if segment == 0 && !rmrr_conflict {
                         match match_dmar_scope_hops(
@@ -2268,8 +2594,12 @@ pub fn select_vtd_drhd_from_raw_dmar(
         return Err(String::from("ACPI DMAR contains no DRHD remapping units"));
     }
     if rmrr_conflict {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} is covered by a firmware Intel VT-d RMRR region"
+        return Err(err_pci_bdf_msg(
+            "PCI ",
+            bus,
+            dev,
+            func,
+            " is covered by a firmware Intel VT-d RMRR region",
         ));
     }
     if dup_catch_all {
@@ -2278,17 +2608,31 @@ pub fn select_vtd_drhd_from_raw_dmar(
         ));
     }
     if unresolvable {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection"
+        return Err(err_pci_bdf_msg(
+            "PCI ",
+            bus,
+            dev,
+            func,
+            " falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection",
         ));
     }
     if dup_explicit {
-        return Err(format!(
-            "ambiguous Intel VT-d DRHD scope for PCI {bus:02x}:{dev:02x}.{func}"
+        return Err(err_pci_bdf_msg(
+            "ambiguous Intel VT-d DRHD scope for PCI ",
+            bus,
+            dev,
+            func,
+            "",
         ));
     }
     explicit.or(catch_all).ok_or_else(|| {
-        format!("no segment-0 Intel VT-d DRHD covers PCI {bus:02x}:{dev:02x}.{func}")
+        err_pci_bdf_msg(
+            "no segment-0 Intel VT-d DRHD covers PCI ",
+            bus,
+            dev,
+            func,
+            "",
+        )
     })
 }
 
@@ -2302,31 +2646,11 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
     let mut other_structures = 0usize;
     let mut off = 48usize;
     while off < declared_len {
-        if off + 4 > declared_len {
-            return Err(format!("truncated ACPI DMAR remapping header at +{off}"));
-        }
-        let stype = rd_le16(bytes, off);
-        let slen = usize::from(rd_le16(bytes, off + 2));
-        if slen < 4 || off + slen > declared_len {
-            return Err(format!(
-                "invalid ACPI DMAR structure type={stype} len={slen} at +{off}"
-            ));
-        }
+        let (stype, slen) = parse_dmar_remapping_hdr(bytes, off, declared_len)?;
         match stype {
             DMAR_TYPE_DRHD => {
-                if slen < 16 {
-                    return Err(format!("truncated ACPI DMAR DRHD entry ({slen} B)"));
-                }
-                let dflags = bytes[off + 4];
-                let size_log2 = bytes[off + 5] & 0x0F;
-                let size_bytes = 4096u64 << u32::from(size_log2);
-                let segment = rd_le16(bytes, off + 6);
-                let register_base = rd_le64(bytes, off + 8);
-                if register_base == 0 || (register_base & 0xFFF) != 0 {
-                    return Err(format!(
-                        "invalid Intel VT-d DRHD register base {register_base:#x}"
-                    ));
-                }
+                let (dflags, size_bytes, segment, register_base) =
+                    parse_dmar_drhd_fields(bytes, off, slen)?;
                 let scopes = parse_dmar_scopes(&bytes[off + 16..off + slen])?;
                 drhds.push(DmarDrhd {
                     flags: dflags,
@@ -2338,17 +2662,8 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
                 });
             }
             DMAR_TYPE_RMRR => {
-                if slen < 24 {
-                    return Err(format!("truncated ACPI DMAR RMRR entry ({slen} B)"));
-                }
-                let segment = rd_le16(bytes, off + 6);
-                let base_addr = rd_le64(bytes, off + 8);
-                let limit_addr = rd_le64(bytes, off + 16);
-                if limit_addr < base_addr {
-                    return Err(format!(
-                        "invalid Intel VT-d RMRR range {base_addr:#x}..{limit_addr:#x}"
-                    ));
-                }
+                let (segment, base_addr, limit_addr) =
+                    parse_dmar_rmrr_fields(bytes, off, slen)?;
                 let scopes = parse_dmar_scopes(&bytes[off + 24..off + slen])?;
                 rmrrs.push(DmarRmrr {
                     segment,
@@ -2385,18 +2700,30 @@ pub fn validate_guest_span(guest_hpa: u64, guest_bytes: usize) -> Result<usize, 
         || guest_bytes < PAGE_SIZE_2M
         || (guest_bytes & 0x1F_FFFF) != 0
     {
-        return Err(format!(
-            "guest RAM {guest_hpa:#x} ({guest_bytes:#x} B) must be 2 MiB aligned"
+        return Err(err_hex_range_msg(
+            "guest RAM ",
+            guest_hpa,
+            " (",
+            guest_bytes as u64,
+            " B) must be 2 MiB aligned",
         ));
     }
     if guest_bytes > MAX_IOPT_BYTES {
-        return Err(format!(
-            "guest RAM {guest_bytes:#x} B exceeds AMD-Vi IO page-table limit {MAX_IOPT_BYTES:#x} B"
+        return Err(err_hex_range_msg(
+            "guest RAM ",
+            guest_bytes as u64,
+            " B exceeds AMD-Vi IO page-table limit ",
+            MAX_IOPT_BYTES as u64,
+            " B",
         ));
     }
     if guest_hpa.checked_add(guest_bytes as u64).is_none() {
-        return Err(format!(
-            "guest RAM {guest_hpa:#x} + {guest_bytes:#x} overflows 64-bit physical address"
+        return Err(err_hex_range_msg(
+            "guest RAM ",
+            guest_hpa,
+            " + ",
+            guest_bytes as u64,
+            " overflows 64-bit physical address",
         ));
     }
     Ok(guest_bytes >> 21)
@@ -2585,9 +2912,12 @@ impl<H: IommuHardware> IsolationSession<H> {
                     hw.write_pci_command(prev_func, prev_cmd);
                 }
                 hw.release_busy_lock();
-                return Err(format!(
-                    "PCI {:02x}:{:02x}.{} did not drain DMA transactions before IOMMU attach",
-                    func.bus, func.dev, func.func
+                return Err(err_pci_bdf_msg(
+                    "PCI ",
+                    func.bus,
+                    func.dev,
+                    func.func,
+                    " did not drain DMA transactions before IOMMU attach",
                 ));
             }
             saved_funcs.push((func, saved_cmd));

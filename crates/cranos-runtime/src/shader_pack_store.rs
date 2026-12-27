@@ -8,17 +8,19 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::gpu_protocol::push_hex_u64_0x16;
+use crate::openai_sse::push_u64_dec;
 use crate::shader_handles::{CrnpStageKey, crnp_header, fnv1a64};
 use crate::wgsl_pipeline::{
-    MAX_ENTRY_POINT_LEN, ShaderStage, json_escape_into, validate_entry_identifier,
+    MAX_ENTRY_POINT_LEN, ShaderStage, WgslPipelineError, json_escape_into,
+    validate_entry_identifier,
 };
 
 /// Magic bytes identifying a persistent shader provenance store bank (`"CRNSHD01"`).
@@ -175,6 +177,84 @@ fn stage_key_hash(key: CrnpStageKey) -> usize {
     (h ^ (h >> 32)) as usize
 }
 
+#[cold]
+fn err_duplicate_stage_key_msg(entry_point: &str, prefix_manifest: bool) -> String {
+    let mut s = String::with_capacity(64 + entry_point.len());
+    if prefix_manifest {
+        s.push_str("invalid shader pack manifest: ");
+    }
+    s.push_str("duplicate CRNP stage key for '");
+    s.push_str(entry_point);
+    s.push('\'');
+    s
+}
+
+#[cold]
+fn err_entry_id_msg(entry: &str, err: WgslPipelineError, prefix_manifest: bool) -> String {
+    let mut s = String::with_capacity(96 + entry.len());
+    if prefix_manifest {
+        s.push_str("invalid shader pack manifest: ");
+    }
+    match err {
+        WgslPipelineError::InvalidEntryIdentifier(raw) => {
+            s.push_str("entry '");
+            s.push_str(&raw);
+            s.push_str("' must be a valid non-empty ASCII identifier");
+        }
+        other => {
+            s.push_str(other.code());
+        }
+    }
+    s
+}
+
+#[cold]
+fn err_entry_hash_mismatch_msg(entry: &str, prefix_manifest: bool) -> String {
+    let mut s = String::with_capacity(64 + entry.len());
+    if prefix_manifest {
+        s.push_str("invalid shader pack manifest: ");
+    }
+    s.push_str("entry_hash mismatch for '");
+    s.push_str(entry);
+    s.push('\'');
+    s
+}
+
+#[cold]
+fn err_corrupt_crnv_msg(entry: &str) -> String {
+    let mut s = String::with_capacity(24 + entry.len());
+    s.push_str("corrupt CRNV blob for '");
+    s.push_str(entry);
+    s.push('\'');
+    s
+}
+
+#[cold]
+fn err_crnv_stage_mismatch_msg(stage: u32, entry: &str, expected: Option<u32>) -> String {
+    let mut s = String::with_capacity(64 + entry.len());
+    s.push_str("CRNV stage ");
+    push_u64_dec(&mut s, u64::from(stage));
+    s.push_str(" mismatch for '");
+    s.push_str(entry);
+    s.push('\'');
+    if let Some(exp) = expected {
+        s.push_str(" (expected ");
+        push_u64_dec(&mut s, u64::from(exp));
+        s.push(')');
+    }
+    s
+}
+
+#[cold]
+fn err_range_pair_msg(prefix: &str, a: u64, mid: &str, b: u64) -> String {
+    let mut s = String::with_capacity(prefix.len() + mid.len() + 40);
+    s.push_str(prefix);
+    push_u64_dec(&mut s, a);
+    s.push_str(mid);
+    push_u64_dec(&mut s, b);
+    s
+}
+
 fn check_unique_keys_direct(
     entries: &[ShaderProvenanceEntry],
 ) -> Result<(), ShaderPackStoreError> {
@@ -182,10 +262,9 @@ fn check_unique_keys_direct(
         for (i, entry) in entries.iter().enumerate() {
             let key = entry.stage_key();
             if entries[..i].iter().any(|prev| prev.stage_key() == key) {
-                return Err(ShaderPackStoreError::InvalidManifest(format!(
-                    "duplicate CRNP stage key for '{}'",
-                    entry.entry_point
-                )));
+                return Err(ShaderPackStoreError::InvalidManifest(
+                    err_duplicate_stage_key_msg(&entry.entry_point, false),
+                ));
             }
         }
         return Ok(());
@@ -201,10 +280,9 @@ fn check_unique_keys_direct(
                 break;
             }
             if entries[usize::from(existing - 1)].stage_key() == key {
-                return Err(ShaderPackStoreError::InvalidManifest(format!(
-                    "duplicate CRNP stage key for '{}'",
-                    entry.entry_point
-                )));
+                return Err(ShaderPackStoreError::InvalidManifest(
+                    err_duplicate_stage_key_msg(&entry.entry_point, false),
+                ));
             }
             slot_idx = (slot_idx + 1) & 511;
         }
@@ -228,26 +306,30 @@ impl ShaderPackManifest {
             return Err(ShaderPackStoreError::LinuxDependencyPresent);
         }
         if self.entries.is_empty() || self.entries.len() > MAX_MANIFEST_ENTRIES {
-            return Err(ShaderPackStoreError::InvalidManifest(format!(
-                "manifest entry count {} outside 1..={MAX_MANIFEST_ENTRIES}",
-                self.entries.len()
-            )));
+            let mut msg = err_range_pair_msg(
+                "manifest entry count ",
+                self.entries.len() as u64,
+                " outside 1..=",
+                MAX_MANIFEST_ENTRIES as u64,
+            );
+            msg.shrink_to_fit();
+            return Err(ShaderPackStoreError::InvalidManifest(msg));
         }
         if self.entry_count as usize != self.entries.len() {
-            return Err(ShaderPackStoreError::InvalidManifest(format!(
-                "manifest entry_count {} != entries.len() {}",
-                self.entry_count,
-                self.entries.len()
+            return Err(ShaderPackStoreError::InvalidManifest(err_range_pair_msg(
+                "manifest entry_count ",
+                u64::from(self.entry_count),
+                " != entries.len() ",
+                self.entries.len() as u64,
             )));
         }
         for entry in &self.entries {
             validate_entry_identifier(&entry.entry_point)
-                .map_err(|e| ShaderPackStoreError::InvalidManifest(format!("{e}")))?;
+                .map_err(|e| ShaderPackStoreError::InvalidManifest(err_entry_id_msg(&entry.entry_point, e, false)))?;
             if entry.entry_hash != fnv1a64(entry.entry_point.as_bytes()) {
-                return Err(ShaderPackStoreError::InvalidManifest(format!(
-                    "entry_hash mismatch for '{}'",
-                    entry.entry_point
-                )));
+                return Err(ShaderPackStoreError::InvalidManifest(
+                    err_entry_hash_mismatch_msg(&entry.entry_point, false),
+                ));
             }
         }
         check_unique_keys_direct(&self.entries)
@@ -323,87 +405,206 @@ pub enum ReproducibilityMismatch {
     },
 }
 
-impl fmt::Display for ReproducibilityMismatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+trait ErrSink {
+    fn write_str(&mut self, s: &str) -> fmt::Result;
+
+    fn write_u64(&mut self, mut v: u64) -> fmt::Result {
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+            self.write_str(s)?;
+        }
+        Ok(())
+    }
+
+    fn write_hex_u8_0x2(&mut self, v: u8) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let buf = [b'0', b'x', HEX[(v >> 4) as usize], HEX[(v & 0x0F) as usize]];
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            self.write_str(s)?;
+        }
+        Ok(())
+    }
+
+    fn write_hex_u64_0x16(&mut self, v: u64) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 18];
+        buf[0] = b'0';
+        buf[1] = b'x';
+        for i in 0..16 {
+            buf[2 + i] = HEX[((v >> ((15 - i) * 4)) & 0xF) as usize];
+        }
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            self.write_str(s)?;
+        }
+        Ok(())
+    }
+}
+
+impl ErrSink for String {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+
+    fn write_u64(&mut self, v: u64) -> fmt::Result {
+        push_u64_dec(self, v);
+        Ok(())
+    }
+
+    fn write_hex_u64_0x16(&mut self, v: u64) -> fmt::Result {
+        push_hex_u64_0x16(self, v);
+        Ok(())
+    }
+}
+
+impl ErrSink for fmt::Formatter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        fmt::Formatter::write_str(self, s)
+    }
+}
+
+impl ReproducibilityMismatch {
+    fn write_to_sink<S: ErrSink + ?Sized>(&self, sink: &mut S) -> fmt::Result {
         match self {
             Self::InvalidBuildCount { expected, got } => {
-                write!(
-                    f,
-                    "expected {expected} independent build captures, got {got}"
-                )
+                sink.write_str("expected ")?;
+                sink.write_u64(*expected as u64)?;
+                sink.write_str(" independent build captures, got ")?;
+                sink.write_u64(*got as u64)
             }
             Self::PackVerificationFailed {
                 build_index,
                 reason,
-            } => write!(f, "build {build_index} failed provenance check: {reason}"),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" failed provenance check: ")?;
+                sink.write_str(reason)
+            }
             Self::CompilerIdDrift {
                 build_index,
                 expected,
                 got,
-            } => write!(
-                f,
-                "build {build_index} compiler_id drifted ({got:#018x} != {expected:#018x})"
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" compiler_id drifted (")?;
+                sink.write_hex_u64_0x16(*got)?;
+                sink.write_str(" != ")?;
+                sink.write_hex_u64_0x16(*expected)?;
+                sink.write_str(")")
+            }
             Self::ToolchainDrift { build_index, .. } => {
-                write!(f, "build {build_index} toolchain_sha256 drifted")
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" toolchain_sha256 drifted")
             }
             Self::SmDrift {
                 build_index,
                 expected,
                 got,
-            } => write!(
-                f,
-                "build {build_index} SM drifted ({} != {})",
-                got.name(),
-                expected.name()
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" SM drifted (")?;
+                sink.write_str(got.name())?;
+                sink.write_str(" != ")?;
+                sink.write_str(expected.name())?;
+                sink.write_str(")")
+            }
             Self::EntryCountDrift {
                 build_index,
                 expected,
                 got,
-            } => write!(
-                f,
-                "build {build_index} entry count drifted ({got} != {expected})"
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" entry count drifted (")?;
+                sink.write_u64(*got as u64)?;
+                sink.write_str(" != ")?;
+                sink.write_u64(*expected as u64)?;
+                sink.write_str(")")
+            }
             Self::EntryOrderDrift {
                 build_index,
                 index,
                 expected_entry,
                 got_entry,
-            } => write!(
-                f,
-                "build {build_index} entry order drifted at index {index} ('{got_entry}' != '{expected_entry}')"
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" entry order drifted at index ")?;
+                sink.write_u64(*index as u64)?;
+                sink.write_str(" ('")?;
+                sink.write_str(got_entry)?;
+                sink.write_str("' != '")?;
+                sink.write_str(expected_entry)?;
+                sink.write_str("')")
+            }
             Self::InputProvenanceDrift {
                 build_index,
                 index,
                 entry_point,
-            } => write!(
-                f,
-                "build {build_index} input provenance drifted at index {index} ('{entry_point}')"
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" input provenance drifted at index ")?;
+                sink.write_u64(*index as u64)?;
+                sink.write_str(" ('")?;
+                sink.write_str(entry_point)?;
+                sink.write_str("')")
+            }
             Self::SassDigestDrift {
                 build_index,
                 index,
                 entry_point,
                 ..
-            } => write!(
-                f,
-                "build {build_index} SASS digest drifted at index {index} ('{entry_point}')"
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" SASS digest drifted at index ")?;
+                sink.write_u64(*index as u64)?;
+                sink.write_str(" ('")?;
+                sink.write_str(entry_point)?;
+                sink.write_str("')")
+            }
             Self::PackDigestDrift { build_index, .. } => {
-                write!(f, "build {build_index} CRNP v2 pack SHA-256 drifted")
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" CRNP v2 pack SHA-256 drifted")
             }
             Self::ArchiveByteDrift {
                 build_index,
                 first_diff_offset,
                 expected_byte,
                 got_byte,
-            } => write!(
-                f,
-                "build {build_index} archive byte drift at offset {first_diff_offset} ({got_byte:#04x} != {expected_byte:#04x})"
-            ),
+            } => {
+                sink.write_str("build ")?;
+                sink.write_u64(*build_index as u64)?;
+                sink.write_str(" archive byte drift at offset ")?;
+                sink.write_u64(*first_diff_offset as u64)?;
+                sink.write_str(" (")?;
+                sink.write_hex_u8_0x2(*got_byte)?;
+                sink.write_str(" != ")?;
+                sink.write_hex_u8_0x2(*expected_byte)?;
+                sink.write_str(")")
+            }
         }
+    }
+}
+
+impl fmt::Display for ReproducibilityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_to_sink(f)
     }
 }
 
@@ -482,61 +683,97 @@ impl From<ReproducibilityMismatch> for ShaderPackStoreError {
     }
 }
 
-impl fmt::Display for ShaderPackStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ShaderPackStoreError {
+    fn write_to_sink<S: ErrSink + ?Sized>(&self, sink: &mut S) -> fmt::Result {
         match self {
-            Self::UnsupportedSm(sm) => write!(f, "unsupported NVIDIA SM target sm_{sm}"),
+            Self::UnsupportedSm(sm) => {
+                sink.write_str("unsupported NVIDIA SM target sm_")?;
+                sink.write_u64(u64::from(*sm))
+            }
             Self::SmMismatch { expected, got } => {
-                write!(f, "SM mismatch: expected sm_{expected}, got sm_{got}")
+                sink.write_str("SM mismatch: expected sm_")?;
+                sink.write_u64(u64::from(*expected))?;
+                sink.write_str(", got sm_")?;
+                sink.write_u64(u64::from(*got))
             }
             Self::CompilerIdUnpinnedOrZero => {
-                f.write_str("pinned non-zero Mesa NAK compiler_id is required")
+                sink.write_str("pinned non-zero Mesa NAK compiler_id is required")
             }
-            Self::CompilerIdMismatch { expected, got } => write!(
-                f,
-                "compiler_id mismatch: expected {expected:#018x}, got {got:#018x}"
-            ),
+            Self::CompilerIdMismatch { expected, got } => {
+                sink.write_str("compiler_id mismatch: expected ")?;
+                sink.write_hex_u64_0x16(*expected)?;
+                sink.write_str(", got ")?;
+                sink.write_hex_u64_0x16(*got)
+            }
             Self::InvalidFormatVersion { expected, got } => {
-                write!(f, "CRNP format version must be v{expected}, got v{got}")
+                sink.write_str("CRNP format version must be v")?;
+                sink.write_u64(u64::from(*expected))?;
+                sink.write_str(", got v")?;
+                sink.write_u64(u64::from(*got))
             }
             Self::LinuxDependencyPresent => {
-                f.write_str("shader pack lacks offline_linux_free=true closure attestation")
+                sink.write_str("shader pack lacks offline_linux_free=true closure attestation")
             }
-            Self::InvalidManifest(msg) => write!(f, "invalid shader pack manifest: {msg}"),
+            Self::InvalidManifest(msg) => {
+                sink.write_str("invalid shader pack manifest: ")?;
+                sink.write_str(msg)
+            }
             Self::ArchiveDigestMismatch => {
-                f.write_str("CRNP v2 archive SHA-256 does not match manifest pack_sha256")
+                sink.write_str("CRNP v2 archive SHA-256 does not match manifest pack_sha256")
             }
-            Self::InvalidCrnpArchive(msg) => write!(f, "invalid CRNP v2 archive: {msg}"),
+            Self::InvalidCrnpArchive(msg) => {
+                sink.write_str("invalid CRNP v2 archive: ")?;
+                sink.write_str(msg)
+            }
             Self::MissingArchiveEntry {
                 entry_point,
                 source_hash,
-            } => write!(
-                f,
-                "CRNP v2 archive missing provenance entry '{entry_point}' ({source_hash:#018x})"
-            ),
+            } => {
+                sink.write_str("CRNP v2 archive missing provenance entry '")?;
+                sink.write_str(entry_point)?;
+                sink.write_str("' (")?;
+                sink.write_hex_u64_0x16(*source_hash)?;
+                sink.write_str(")")
+            }
             Self::SassDigestMismatch { entry_point } => {
-                write!(f, "CRNV SASS SHA-256 mismatch for entry '{entry_point}'")
+                sink.write_str("CRNV SASS SHA-256 mismatch for entry '")?;
+                sink.write_str(entry_point)?;
+                sink.write_str("'")
             }
             Self::RecoveryAlreadyPinned(sm) => {
-                write!(
-                    f,
-                    "immutable Recovery baseline is already pinned for {}",
-                    sm.name()
-                )
+                sink.write_str("immutable Recovery baseline is already pinned for ")?;
+                sink.write_str(sm.name())
             }
             Self::NoCandidateStaged(sm) => {
-                write!(f, "no Candidate shader pack staged for {}", sm.name())
+                sink.write_str("no Candidate shader pack staged for ")?;
+                sink.write_str(sm.name())
             }
             Self::NoRollbackTarget(sm) => {
-                write!(
-                    f,
-                    "no verified Stable or Recovery rollback target for {}",
-                    sm.name()
-                )
+                sink.write_str("no verified Stable or Recovery rollback target for ")?;
+                sink.write_str(sm.name())
             }
-            Self::Reproducibility(err) => write!(f, "reproducibility verification failed: {err}"),
-            Self::Persist(err) => write!(f, "two-bank persistence error: {}", err.message()),
+            Self::Reproducibility(err) => {
+                sink.write_str("reproducibility verification failed: ")?;
+                err.write_to_sink(sink)
+            }
+            Self::Persist(err) => {
+                sink.write_str("two-bank persistence error: ")?;
+                sink.write_str(err.message())
+            }
         }
+    }
+
+    #[cold]
+    fn to_error_string(&self) -> String {
+        let mut s = String::with_capacity(96);
+        let _ = self.write_to_sink(&mut s);
+        s
+    }
+}
+
+impl fmt::Display for ShaderPackStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_to_sink(f)
     }
 }
 
@@ -570,9 +807,11 @@ pub fn build_provenance_manifest(
         return Err(ShaderPackStoreError::LinuxDependencyPresent);
     }
     if inputs.is_empty() || inputs.len() > MAX_MANIFEST_ENTRIES {
-        return Err(ShaderPackStoreError::InvalidManifest(format!(
-            "input count {} outside 1..={MAX_MANIFEST_ENTRIES}",
-            inputs.len()
+        return Err(ShaderPackStoreError::InvalidManifest(err_range_pair_msg(
+            "input count ",
+            inputs.len() as u64,
+            " outside 1..=",
+            MAX_MANIFEST_ENTRIES as u64,
         )));
     }
     let hdr = crnp_header(pack_bytes).ok_or_else(|| {
@@ -597,10 +836,11 @@ pub fn build_provenance_manifest(
         });
     }
     if hdr.entry_count != inputs.len() {
-        return Err(ShaderPackStoreError::InvalidManifest(format!(
-            "CRNP archive entry_count {} != inputs len {}",
-            hdr.entry_count,
-            inputs.len()
+        return Err(ShaderPackStoreError::InvalidManifest(err_range_pair_msg(
+            "CRNP archive entry_count ",
+            hdr.entry_count as u64,
+            " != inputs len ",
+            inputs.len() as u64,
         )));
     }
     let table_end = 24usize
@@ -614,7 +854,7 @@ pub fn build_provenance_manifest(
     let mut entries = Vec::with_capacity(inputs.len());
     for input in inputs {
         validate_entry_identifier(input.entry_point)
-            .map_err(|e| ShaderPackStoreError::InvalidManifest(format!("{e}")))?;
+            .map_err(|e| ShaderPackStoreError::InvalidManifest(err_entry_id_msg(input.entry_point, e, false)))?;
         let entry_hash = fnv1a64(input.entry_point.as_bytes());
         let key = CrnpStageKey {
             source_hash: input.source_hash,
@@ -628,25 +868,19 @@ pub fn build_provenance_manifest(
                     source_hash: input.source_hash,
                 }
             })?;
-        let blob = parse_crnv(raw_crnv).ok_or_else(|| {
-            ShaderPackStoreError::InvalidCrnpArchive(format!(
-                "corrupt CRNV blob for '{}'",
-                input.entry_point
-            ))
-        })?;
+        let blob = parse_crnv(raw_crnv)
+            .ok_or_else(|| ShaderPackStoreError::InvalidCrnpArchive(err_corrupt_crnv_msg(input.entry_point)))?;
         if blob.sm != target_sm.as_u32() {
             return Err(ShaderPackStoreError::SmMismatch {
                 expected: target_sm.as_u32(),
                 got: blob.sm,
             });
         }
-        if blob.stage != mesa_stage_for(input.stage) {
-            return Err(ShaderPackStoreError::InvalidCrnpArchive(format!(
-                "CRNV stage {} mismatch for '{}' (expected {})",
-                blob.stage,
-                input.entry_point,
-                mesa_stage_for(input.stage)
-            )));
+        let expected_stage = mesa_stage_for(input.stage);
+        if blob.stage != expected_stage {
+            return Err(ShaderPackStoreError::InvalidCrnpArchive(
+                err_crnv_stage_mismatch_msg(blob.stage, input.entry_point, Some(expected_stage)),
+            ));
         }
         entries.push(ShaderProvenanceEntry {
             wgsl_sha256: input.wgsl_sha256,
@@ -735,9 +969,11 @@ where
         });
     }
     if hdr.entry_count != entry_count {
-        return Err(ShaderPackStoreError::InvalidManifest(format!(
-            "archive entry count {} != manifest entries {}",
-            hdr.entry_count, entry_count
+        return Err(ShaderPackStoreError::InvalidManifest(err_range_pair_msg(
+            "archive entry count ",
+            hdr.entry_count as u64,
+            " != manifest entries ",
+            entry_count as u64,
         )));
     }
     let table_end = 24usize
@@ -753,11 +989,8 @@ where
                 entry_point: String::from(entry_point),
                 source_hash,
             })?;
-        let blob = parse_crnv(raw_crnv).ok_or_else(|| {
-            ShaderPackStoreError::InvalidCrnpArchive(format!(
-                "corrupt CRNV blob for '{entry_point}'"
-            ))
-        })?;
+        let blob = parse_crnv(raw_crnv)
+            .ok_or_else(|| ShaderPackStoreError::InvalidCrnpArchive(err_corrupt_crnv_msg(entry_point)))?;
         if blob.sm != target_sm.as_u32() {
             return Err(ShaderPackStoreError::SmMismatch {
                 expected: target_sm.as_u32(),
@@ -765,10 +998,9 @@ where
             });
         }
         if blob.stage != mesa_stage_for(stage) {
-            return Err(ShaderPackStoreError::InvalidCrnpArchive(format!(
-                "CRNV stage {} mismatch for '{entry_point}'",
-                blob.stage
-            )));
+            return Err(ShaderPackStoreError::InvalidCrnpArchive(
+                err_crnv_stage_mismatch_msg(blob.stage, entry_point, None),
+            ));
         }
         if sha256_bytes(raw_crnv) != sass_sha256 {
             return Err(ShaderPackStoreError::SassDigestMismatch {
@@ -820,7 +1052,7 @@ pub fn verify_reproducible_pack_builds(
         verify_pack_manifest_and_archive(cap.manifest, cap.pack_bytes).map_err(|err| {
             ReproducibilityMismatch::PackVerificationFailed {
                 build_index: idx,
-                reason: format!("{err}"),
+                reason: err.to_error_string(),
             }
         })?;
     }
@@ -1021,26 +1253,28 @@ impl ShaderPackStore {
         out: &mut String,
     ) {
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"magic\":\"CRNSHD01\",\"version\":{},\"generation\":{},\"pinned_compiler_id\":\"{:#018x}\",\"promotions\":{},\"rollbacks\":{},\"total_provenance_entries\":{},\"active_bank\":",
-            SHADER_STORE_VERSION,
-            self.generation,
-            self.pinned_compiler_id,
-            self.promotions,
-            self.rollbacks,
-            self.total_provenance_entries(),
-        );
+        out.push_str("{\"magic\":\"CRNSHD01\",\"version\":");
+        push_u64_dec(out, u64::from(SHADER_STORE_VERSION));
+        out.push_str(",\"generation\":");
+        push_u64_dec(out, self.generation);
+        out.push_str(",\"pinned_compiler_id\":\"");
+        push_hex_u64_0x16(out, self.pinned_compiler_id);
+        out.push_str("\",\"promotions\":");
+        push_u64_dec(out, self.promotions);
+        out.push_str(",\"rollbacks\":");
+        push_u64_dec(out, self.rollbacks);
+        out.push_str(",\"total_provenance_entries\":");
+        push_u64_dec(out, self.total_provenance_entries() as u64);
+        out.push_str(",\"active_bank\":");
         match active_bank {
-            Some(bank) => {
-                let _ = write!(out, "{bank}");
-            }
+            Some(bank) => push_u64_dec(out, bank as u64),
             None => out.push_str("null"),
         }
-        let _ = write!(
-            out,
-            ",\"unreadable_banks\":{unreadable_banks},\"corrupt_banks\":{corrupt_banks},\"store_unavailable\":",
-        );
+        out.push_str(",\"unreadable_banks\":");
+        push_u64_dec(out, unreadable_banks as u64);
+        out.push_str(",\"corrupt_banks\":");
+        push_u64_dec(out, corrupt_banks as u64);
+        out.push_str(",\"store_unavailable\":");
         match store_unavailable {
             Some(msg) => {
                 out.push('"');
@@ -1063,13 +1297,13 @@ impl ShaderPackStore {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"sm\":{},\"arch\":\"{}\",\"active_slot\":\"{}\",\"recovery\":",
-                slot.sm.as_u32(),
-                slot.sm.name(),
-                slot.active_slot.as_str(),
-            );
+            out.push_str("{\"sm\":");
+            push_u64_dec(out, u64::from(slot.sm.as_u32()));
+            out.push_str(",\"arch\":\"");
+            out.push_str(slot.sm.name());
+            out.push_str("\",\"active_slot\":\"");
+            out.push_str(slot.active_slot.as_str());
+            out.push_str("\",\"recovery\":");
             write_manifest_summary_json(slot.recovery.as_ref(), out);
             out.push_str(",\"stable\":");
             write_manifest_summary_json(slot.stable.as_ref(), out);
@@ -1114,14 +1348,19 @@ impl ShaderPackStore {
     ) -> Result<(), String> {
         let total_len = store_encoded_len(self)?;
         if total_len > MAX_SHADER_STORE_BYTES {
-            return Err(format!(
-                "encoded shader pack store ({total_len} B) exceeds {MAX_SHADER_STORE_BYTES} B limit",
-            ));
+            let mut s = err_range_pair_msg(
+                "encoded shader pack store (",
+                total_len as u64,
+                " B) exceeds ",
+                MAX_SHADER_STORE_BYTES as u64,
+            );
+            s.push_str(" B limit");
+            return Err(s);
         }
         for slot in &self.slots {
             for opt in [&slot.recovery, &slot.stable, &slot.candidate] {
                 if let Some(man) = opt.as_ref() {
-                    man.validate_invariants().map_err(|e| format!("{e}"))?;
+                    man.validate_invariants().map_err(|e| e.to_error_string())?;
                 }
             }
         }
@@ -1513,11 +1752,15 @@ fn write_manifest_summary_json(m: Option<&ShaderPackManifest>, out: &mut String)
     write_hex_32_into(&man.pack_sha256, out);
     out.push_str("\",\"toolchain_sha256\":\"");
     write_hex_32_into(&man.toolchain_sha256, out);
-    let _ = write!(
-        out,
-        "\",\"compiler_id\":\"{:#018x}\",\"format_version\":{},\"entries\":{},\"offline_linux_free\":{}}}",
-        man.compiler_id, man.format_version, man.entry_count, man.offline_linux_free,
-    );
+    out.push_str("\",\"compiler_id\":\"");
+    push_hex_u64_0x16(out, man.compiler_id);
+    out.push_str("\",\"format_version\":");
+    push_u64_dec(out, u64::from(man.format_version));
+    out.push_str(",\"entries\":");
+    push_u64_dec(out, u64::from(man.entry_count));
+    out.push_str(",\"offline_linux_free\":");
+    out.push_str(if man.offline_linux_free { "true" } else { "false" });
+    out.push('}');
 }
 
 fn encode_opt_manifest(out: &mut Vec<u8>, m: Option<&ShaderPackManifest>) {
@@ -1551,7 +1794,12 @@ fn read_stage_u8(byte: u8) -> Result<ShaderStage, String> {
         MESA_STAGE_VERTEX => Ok(ShaderStage::Vertex),
         MESA_STAGE_FRAGMENT => Ok(ShaderStage::Fragment),
         MESA_STAGE_COMPUTE => Ok(ShaderStage::Compute),
-        other => Err(format!("invalid shader stage byte {other}")),
+        other => {
+            let mut s = String::with_capacity(32);
+            s.push_str("invalid shader stage byte ");
+            push_u64_dec(&mut s, u64::from(other));
+            Err(s)
+        }
     }
 }
 
@@ -1601,12 +1849,7 @@ fn check_unique_keys_ref(
         .iter()
         .any(|&off| read_stage_key_at(buf, off as usize) == new_key)
     {
-        return Err(format!(
-            "{}",
-            ShaderPackStoreError::InvalidManifest(format!(
-                "duplicate CRNP stage key for '{new_entry_point}'"
-            ))
-        ));
+        return Err(err_duplicate_stage_key_msg(new_entry_point, true));
     }
     Ok(())
 }
@@ -1650,11 +1893,12 @@ fn validate_manifest_ref_coherence(
         ActivePackSlot::Candidate => candidate.is_some(),
     };
     if !active_ok {
-        return Err(ShaderPackStoreError::InvalidManifest(format!(
-            "active_slot '{}' points to absent manifest for {}",
-            active_slot.as_str(),
-            sm.name()
-        )));
+        let mut msg = String::with_capacity(56);
+        msg.push_str("active_slot '");
+        msg.push_str(active_slot.as_str());
+        msg.push_str("' points to absent manifest for ");
+        msg.push_str(sm.name());
+        return Err(ShaderPackStoreError::InvalidManifest(msg));
     }
     Ok(())
 }
@@ -1692,12 +1936,7 @@ fn check_unique_keys_ref_large(
             }
             let prev_off = offsets[usize::from(existing - 1)] as usize;
             if read_stage_key_at(entries_slice, prev_off) == key {
-                return Err(format!(
-                    "{}",
-                    ShaderPackStoreError::InvalidManifest(format!(
-                        "duplicate CRNP stage key for '{entry_point}'"
-                    ))
-                ));
+                return Err(err_duplicate_stage_key_msg(entry_point, true));
             }
             slot_idx = (slot_idx + 1) & 511;
         }
@@ -1712,30 +1951,32 @@ fn decode_opt_manifest_ref<'a>(
         0 => Ok(None),
         1 => {
             let pack_sha256 = cur.hash32()?;
-            let target_sm = ShaderSmArch::from_u32(cur.u32()?).map_err(|e| format!("{e}"))?;
+            let target_sm = ShaderSmArch::from_u32(cur.u32()?).map_err(|e| e.to_error_string())?;
             let compiler_id = cur.u64()?;
             let toolchain_sha256 = cur.hash32()?;
             let format_version = cur.u32()?;
             let entry_count = cur.u32()?;
             let count = entry_count as usize;
             if count == 0 || count > MAX_MANIFEST_ENTRIES {
-                return Err(format!("manifest entry count {count} out of range"));
+                let mut s = String::with_capacity(40);
+                s.push_str("manifest entry count ");
+                push_u64_dec(&mut s, count as u64);
+                s.push_str(" out of range");
+                return Err(s);
             }
             let offline_linux_free = cur.bool()?;
             if format_version != 2 {
-                return Err(format!(
-                    "{}",
-                    ShaderPackStoreError::InvalidFormatVersion {
-                        expected: 2,
-                        got: format_version,
-                    }
-                ));
+                return Err(ShaderPackStoreError::InvalidFormatVersion {
+                    expected: 2,
+                    got: format_version,
+                }
+                .to_error_string());
             }
             if compiler_id == 0 {
-                return Err(format!("{}", ShaderPackStoreError::CompilerIdUnpinnedOrZero));
+                return Err(ShaderPackStoreError::CompilerIdUnpinnedOrZero.to_error_string());
             }
             if !offline_linux_free {
-                return Err(format!("{}", ShaderPackStoreError::LinuxDependencyPresent));
+                return Err(ShaderPackStoreError::LinuxDependencyPresent.to_error_string());
             }
 
             let entries_start = cur.pos;
@@ -1752,16 +1993,10 @@ fn decode_opt_manifest_ref<'a>(
                 let entry_point = cur.str_slice(MAX_ENTRY_POINT_LEN)?;
                 let entry_hash = cur.u64()?;
 
-                validate_entry_identifier(entry_point).map_err(|e| {
-                    format!("{}", ShaderPackStoreError::InvalidManifest(format!("{e}")))
-                })?;
+                validate_entry_identifier(entry_point)
+                    .map_err(|e| err_entry_id_msg(entry_point, e, true))?;
                 if entry_hash != fnv1a64(entry_point.as_bytes()) {
-                    return Err(format!(
-                        "{}",
-                        ShaderPackStoreError::InvalidManifest(format!(
-                            "entry_hash mismatch for '{entry_point}'"
-                        ))
-                    ));
+                    return Err(err_entry_hash_mismatch_msg(entry_point, true));
                 }
                 if count <= 24 {
                     let key = CrnpStageKey {
@@ -1794,7 +2029,12 @@ fn decode_opt_manifest_ref<'a>(
                 entries_bytes,
             }))
         }
-        other => Err(format!("invalid optional manifest tag {other}")),
+        other => {
+            let mut s = String::with_capacity(36);
+            s.push_str("invalid optional manifest tag ");
+            push_u64_dec(&mut s, u64::from(other));
+            Err(s)
+        }
     }
 }
 
@@ -1814,7 +2054,10 @@ fn decode_store_ref_inner(raw: &[u8]) -> Result<ShaderPackStoreRef<'_>, String> 
     }
     let version = cur.u32()?;
     if version != SHADER_STORE_VERSION {
-        return Err(format!("unsupported shader store version {version}"));
+        let mut s = String::with_capacity(40);
+        s.push_str("unsupported shader store version ");
+        push_u64_dec(&mut s, u64::from(version));
+        return Err(s);
     }
     let generation = cur.u64()?;
     let pinned_compiler_id = cur.u64()?;
@@ -1822,7 +2065,10 @@ fn decode_store_ref_inner(raw: &[u8]) -> Result<ShaderPackStoreRef<'_>, String> 
     let rollbacks = cur.u64()?;
     let slot_count = cur.u32()? as usize;
     if slot_count != 3 {
-        return Err(format!("expected 3 SM matrix slots, got {slot_count}"));
+        let mut s = String::with_capacity(40);
+        s.push_str("expected 3 SM matrix slots, got ");
+        push_u64_dec(&mut s, slot_count as u64);
+        return Err(s);
     }
 
     let empty_slot = |sm| SmPackSlotsRef {
@@ -1840,10 +2086,13 @@ fn decode_store_ref_inner(raw: &[u8]) -> Result<ShaderPackStoreRef<'_>, String> 
     let mut seen = [false; 3];
     for _ in 0..slot_count {
         let sm_raw = cur.u32()?;
-        let sm = ShaderSmArch::from_u32(sm_raw).map_err(|e| format!("{e}"))?;
+        let sm = ShaderSmArch::from_u32(sm_raw).map_err(|e| e.to_error_string())?;
         let idx = sm.matrix_index();
         if seen[idx] {
-            return Err(format!("duplicate SM matrix slot {}", sm.name()));
+            let mut s = String::with_capacity(32);
+            s.push_str("duplicate SM matrix slot ");
+            s.push_str(sm.name());
+            return Err(s);
         }
         seen[idx] = true;
         let active_slot = ActivePackSlot::from_u8(cur.u8()?)
@@ -1859,7 +2108,7 @@ fn decode_store_ref_inner(raw: &[u8]) -> Result<ShaderPackStoreRef<'_>, String> 
             stable,
             candidate,
         )
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_error_string())?;
         slots[idx] = SmPackSlotsRef {
             sm,
             recovery,
@@ -1932,7 +2181,12 @@ impl<'a> StoreCursor<'a> {
     fn str_slice(&mut self, max_len: usize) -> Result<&'a str, String> {
         let len = usize::from(u16::from_le_bytes(self.take(2)?.try_into().unwrap()));
         if len > max_len {
-            return Err(format!("shader store string len {len} > {max_len}"));
+            return Err(err_range_pair_msg(
+                "shader store string len ",
+                len as u64,
+                " > ",
+                max_len as u64,
+            ));
         }
         let bytes = self.take(len)?;
         core::str::from_utf8(bytes).map_err(|_| String::from("non-UTF-8 string in shader store"))
@@ -1964,6 +2218,18 @@ impl RestoredShaderStore {
     }
 }
 
+#[cold]
+fn warn_bank_header(bank: usize, path: &str, suffix: &str) -> String {
+    let mut s = String::with_capacity(48 + path.len() + suffix.len());
+    s.push_str("bank ");
+    push_u64_dec(&mut s, bank as u64);
+    s.push_str(" (");
+    s.push_str(path);
+    s.push_str(") ");
+    s.push_str(suffix);
+    s
+}
+
 /// Loads `/esp/CRANSHD0.DAT` and `/esp/CRANSHD1.DAT`, verifies `CRNSHD01` headers, CRC32s, and
 /// manifest coherence, and returns the highest-generation valid bank (automatically surviving a
 /// single torn-write or corrupt bank).
@@ -1984,10 +2250,11 @@ pub fn restore_store_from<IO: ShaderStoreIo>(
                         && store.pinned_compiler_id != fallback_compiler_id
                     {
                         corrupt_banks += 1;
-                        warnings.push(format!(
-                            "bank {bank} ({path}) compiler_id {:#018x} != pinned {:#018x}",
-                            store.pinned_compiler_id, fallback_compiler_id
-                        ));
+                        let mut w = warn_bank_header(bank, path, "compiler_id ");
+                        push_hex_u64_0x16(&mut w, store.pinned_compiler_id);
+                        w.push_str(" != pinned ");
+                        push_hex_u64_0x16(&mut w, fallback_compiler_id);
+                        warnings.push(w);
                         continue;
                     }
                     let take = match &best {
@@ -2000,13 +2267,17 @@ pub fn restore_store_from<IO: ShaderStoreIo>(
                 }
                 Err(err) => {
                     corrupt_banks += 1;
-                    warnings.push(format!("bank {bank} ({path}) invalid: {err}"));
+                    let mut w = warn_bank_header(bank, path, "invalid: ");
+                    w.push_str(&err);
+                    warnings.push(w);
                 }
             },
             Ok(None) => {}
             Err(err) => {
                 unreadable_banks += 1;
-                warnings.push(format!("bank {bank} ({path}) read failed: {err}"));
+                let mut w = warn_bank_header(bank, path, "read failed: ");
+                w.push_str(&err);
+                warnings.push(w);
             }
         }
     }
@@ -2038,6 +2309,34 @@ struct WriteAttempt<'a> {
     recover_if_committed: bool,
 }
 
+#[cold]
+fn err_reconcile_msg(cause: &str, prefix: &str, bank: usize, mid: &str, tail_num: Option<u64>, extra: Option<&str>) -> String {
+    let mut s = String::with_capacity(cause.len() + prefix.len() + mid.len() + 48);
+    s.push_str(cause);
+    s.push_str(prefix);
+    push_u64_dec(&mut s, bank as u64);
+    s.push_str(mid);
+    if let Some(n) = tail_num {
+        push_u64_dec(&mut s, n);
+    }
+    if let Some(ex) = extra {
+        s.push_str(ex);
+    }
+    s
+}
+
+#[cold]
+fn err_dest_bank_msg(target_name: &str, prefix: &str, mid: &str, err_detail: Option<&str>) -> String {
+    let mut s = String::with_capacity(prefix.len() + target_name.len() + mid.len() + err_detail.map_or(0, str::len));
+    s.push_str(prefix);
+    s.push_str(target_name);
+    s.push_str(mid);
+    if let Some(d) = err_detail {
+        s.push_str(d);
+    }
+    s
+}
+
 fn reconcile_after_write<IO: ShaderStoreIo>(
     io: &IO,
     attempt: &WriteAttempt<'_>,
@@ -2056,9 +2355,13 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
             return Ok((target_bank, attempt.expected_next_gen));
         }
         if parsed.generation > attempt.expected_prev_gen {
-            return Err(ShaderStorePersistError::Ambiguous(format!(
-                "{cause}; destination bank {target_bank} holds unconfirmed generation {}",
-                parsed.generation
+            return Err(ShaderStorePersistError::Ambiguous(err_reconcile_msg(
+                &cause,
+                "; destination bank ",
+                target_bank,
+                " holds unconfirmed generation ",
+                Some(parsed.generation),
+                None,
             )));
         }
     }
@@ -2072,8 +2375,13 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
         Err(_) => false,
     };
     if !target_not_committed {
-        return Err(ShaderStorePersistError::Ambiguous(format!(
-            "{cause}; reconciliation could not verify target bank {target_bank}"
+        return Err(ShaderStorePersistError::Ambiguous(err_reconcile_msg(
+            &cause,
+            "; reconciliation could not verify target bank ",
+            target_bank,
+            "",
+            None,
+            None,
         )));
     }
 
@@ -2085,19 +2393,46 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
                     Ok(parsed) if parsed.generation == attempt.expected_prev_gen => {
                         Err(ShaderStorePersistError::AbortedClean(cause))
                     }
-                    Ok(parsed) => Err(ShaderStorePersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} generation {} != expected {}",
-                        parsed.generation, attempt.expected_prev_gen
-                    ))),
-                    Err(err) => Err(ShaderStorePersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} invalid during reconciliation: {err}"
-                    ))),
+                    Ok(parsed) => {
+                        let mut s = err_reconcile_msg(
+                            &cause,
+                            "; prior bank ",
+                            prev_bank,
+                            " generation ",
+                            Some(parsed.generation),
+                            Some(" != expected "),
+                        );
+                        push_u64_dec(&mut s, attempt.expected_prev_gen);
+                        Err(ShaderStorePersistError::Ambiguous(s))
+                    }
+                    Err(err) => {
+                        let mut s = err_reconcile_msg(
+                            &cause,
+                            "; prior bank ",
+                            prev_bank,
+                            " invalid during reconciliation: ",
+                            None,
+                            None,
+                        );
+                        s.push_str(&err);
+                        Err(ShaderStorePersistError::Ambiguous(s))
+                    }
                 },
-                Ok(None) => Err(ShaderStorePersistError::Ambiguous(format!(
-                    "{cause}; prior bank {prev_bank} missing during reconciliation"
+                Ok(None) => Err(ShaderStorePersistError::Ambiguous(err_reconcile_msg(
+                    &cause,
+                    "; prior bank ",
+                    prev_bank,
+                    " missing during reconciliation",
+                    None,
+                    None,
                 ))),
-                Err(err) => Err(ShaderStorePersistError::Ambiguous(format!(
-                    "{cause}; prior bank {prev_bank} unreadable during reconciliation: {err}"
+                Err(err) => Err(ShaderStorePersistError::Ambiguous(err_reconcile_msg(
+                    &cause,
+                    "; prior bank ",
+                    prev_bank,
+                    " unreadable during reconciliation: ",
+                    None,
+                    Some(&err),
                 ))),
             }
         }
@@ -2110,13 +2445,22 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
                     Ok(parsed) if parsed.generation <= attempt.expected_prev_gen => {
                         Err(ShaderStorePersistError::AbortedClean(cause))
                     }
-                    Ok(parsed) => Err(ShaderStorePersistError::Ambiguous(format!(
-                        "{cause}; sibling bank {other_bank} holds unexpected generation {}",
-                        parsed.generation
+                    Ok(parsed) => Err(ShaderStorePersistError::Ambiguous(err_reconcile_msg(
+                        &cause,
+                        "; sibling bank ",
+                        other_bank,
+                        " holds unexpected generation ",
+                        Some(parsed.generation),
+                        None,
                     ))),
                 },
-                Err(err) => Err(ShaderStorePersistError::Ambiguous(format!(
-                    "{cause}; sibling bank {other_bank} unreadable during reconciliation: {err}"
+                Err(err) => Err(ShaderStorePersistError::Ambiguous(err_reconcile_msg(
+                    &cause,
+                    "; sibling bank ",
+                    other_bank,
+                    " unreadable during reconciliation: ",
+                    None,
+                    Some(&err),
                 ))),
             }
         }
@@ -2141,17 +2485,24 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
             if let Ok(parsed) = ShaderPackStore::decode_ref(&existing)
                 && parsed.generation > expected_prev_gen
             {
-                return Err(ShaderStorePersistError::AbortedClean(format!(
-                    "destination bank {target_bank} holds newer generation {} > {}",
-                    parsed.generation, expected_prev_gen
-                )));
+                let mut s = String::with_capacity(64);
+                s.push_str("destination bank ");
+                push_u64_dec(&mut s, target_bank as u64);
+                s.push_str(" holds newer generation ");
+                push_u64_dec(&mut s, parsed.generation);
+                s.push_str(" > ");
+                push_u64_dec(&mut s, expected_prev_gen);
+                return Err(ShaderStorePersistError::AbortedClean(s));
             }
         }
         Ok(None) => {}
         Err(err) => {
-            return Err(ShaderStorePersistError::AbortedClean(format!(
-                "destination bank {target_bank} preflight read failed: {err}"
-            )));
+            let mut s = String::with_capacity(64 + err.len());
+            s.push_str("destination bank ");
+            push_u64_dec(&mut s, target_bank as u64);
+            s.push_str(" preflight read failed: ");
+            s.push_str(&err);
+            return Err(ShaderStorePersistError::AbortedClean(s));
         }
     }
 
@@ -2177,7 +2528,7 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
         return reconcile_after_write(
             io,
             &attempt,
-            format!("write to {target_name} failed: {write_err}"),
+            err_dest_bank_msg(target_name, "write to ", " failed: ", Some(&write_err)),
         );
     }
 
@@ -2188,7 +2539,7 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
             reconcile_after_write(
                 io,
                 &attempt,
-                format!("destination bank {target_name} readback mismatch"),
+                err_dest_bank_msg(target_name, "destination bank ", " readback mismatch", None),
             )
         }
         Ok(None) => {
@@ -2196,13 +2547,23 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
             reconcile_after_write(
                 io,
                 &attempt,
-                format!("destination bank {target_name} missing on readback"),
+                err_dest_bank_msg(
+                    target_name,
+                    "destination bank ",
+                    " missing on readback",
+                    None,
+                ),
             )
         }
         Err(read_err) => reconcile_after_write(
             io,
             &attempt,
-            format!("destination bank {target_name} readback failed: {read_err}"),
+            err_dest_bank_msg(
+                target_name,
+                "destination bank ",
+                " readback failed: ",
+                Some(&read_err),
+            ),
         ),
     }
 }
@@ -2304,11 +2665,12 @@ pub fn promote_candidate_tx<IO: ShaderStoreIo>(
     let candidate = store
         .slot(sm)
         .candidate
-        .clone()
+        .as_ref()
         .ok_or(ShaderPackStoreError::NoCandidateStaged(sm))?;
+    let candidate_pack_sha256 = candidate.pack_sha256;
 
     let verify_res = (|| -> Result<(), ShaderPackStoreError> {
-        verify_pack_admission(store, sm, &candidate, pack_bytes)?;
+        verify_pack_admission(store, sm, candidate, pack_bytes)?;
         if let Some(captures) = reproducible_builds {
             let report = verify_reproducible_pack_builds(captures)?;
             if report.target_sm != sm {
@@ -2317,7 +2679,7 @@ pub fn promote_candidate_tx<IO: ShaderStoreIo>(
                     got: report.target_sm.as_u32(),
                 });
             }
-            if report.pack_sha256 != candidate.pack_sha256 {
+            if report.pack_sha256 != candidate_pack_sha256 {
                 return Err(ShaderPackStoreError::ArchiveDigestMismatch);
             }
         }

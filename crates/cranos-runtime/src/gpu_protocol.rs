@@ -22,7 +22,6 @@
 pub mod displays;
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -31,6 +30,88 @@ use crate::gpu_service::{
     BlobCacheMode, ClientGrant, HOST_CARD_GEN, RevocationId, is_host_nvenc_generation,
 };
 use crate::npt_plan::{MAX_PHYS_ADDR, NptMemoryType, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
+use crate::openai_sse::push_u64_dec;
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+pub(crate) fn push_hex_u8(out: &mut String, v: u8) {
+    let buf = [HEX_LOWER[(v >> 4) as usize], HEX_LOWER[(v & 0x0F) as usize]];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+pub(crate) fn push_hex_u8_0x2(out: &mut String, v: u8) {
+    out.push_str("0x");
+    push_hex_u8(out, v);
+}
+
+#[inline]
+pub(crate) fn push_hex_u16_lower4(out: &mut String, v: u16) {
+    let buf = [
+        HEX_LOWER[((v >> 12) & 0xF) as usize],
+        HEX_LOWER[((v >> 8) & 0xF) as usize],
+        HEX_LOWER[((v >> 4) & 0xF) as usize],
+        HEX_LOWER[(v & 0xF) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+pub(crate) fn push_hex_u32_0x8(out: &mut String, v: u32) {
+    out.push_str("0x");
+    let mut buf = [0u8; 8];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = HEX_LOWER[((v >> ((7 - i) * 4)) & 0xF) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+pub(crate) fn push_hex_u64_0x16(out: &mut String, v: u64) {
+    out.push_str("0x");
+    let mut buf = [0u8; 16];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = HEX_LOWER[((v >> ((15 - i) * 4)) & 0xF) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+pub(crate) fn push_hex_u64_prefixed(out: &mut String, mut v: u64) {
+    out.push_str("0x");
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = HEX_LOWER[(v & 0xF) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+pub(crate) fn push_bdf_hex(out: &mut String, bus: u8, dev: u8, func: u8) {
+    push_hex_u8(out, bus);
+    out.push(':');
+    push_hex_u8(out, dev);
+    out.push('.');
+    push_u64_dec(out, u64::from(func));
+}
 
 /// Wire magic `"CGPU"` (`0x4347_5055`).
 pub const WIRE_MAGIC: u32 = 0x4347_5055;
@@ -148,6 +229,51 @@ impl Opcode {
             _ => None,
         }
     }
+
+    pub(crate) const fn debug_name(self) -> &'static str {
+        match self {
+            Self::Hello => "Hello",
+            Self::ClientOpen => "ClientOpen",
+            Self::ClientClose => "ClientClose",
+            Self::GetCapset => "GetCapset",
+            Self::CtxCreate => "CtxCreate",
+            Self::CtxDestroy => "CtxDestroy",
+            Self::SubmitCmd => "SubmitCmd",
+            Self::CreateBlob => "CreateBlob",
+            Self::MapBlob => "MapBlob",
+            Self::UnmapBlob => "UnmapBlob",
+            Self::UnrefResource => "UnrefResource",
+            Self::CreateFence => "CreateFence",
+            Self::PollFences => "PollFences",
+            Self::ExportBlobInfo => "ExportBlobInfo",
+            Self::PingWorker => "PingWorker",
+            Self::ConfirmRevocation => "ConfirmRevocation",
+            Self::CtxAttachResource => "CtxAttachResource",
+            Self::CtxDetachResource => "CtxDetachResource",
+            Self::NvencInit => "NvencInit",
+            Self::NvencBindResource => "NvencBindResource",
+            Self::NvencEncodeSlot => "NvencEncodeSlot",
+            Self::NvencUnbindSlot => "NvencUnbindSlot",
+            Self::NvencShutdown => "NvencShutdown",
+            Self::NvencReadChunk => "NvencReadChunk",
+            Self::RendererDrain => "RendererDrain",
+            Self::DisplayCopy => "DisplayCopy",
+            Self::FenceReady => "FenceReady",
+            Self::SubmitFenced => "SubmitFenced",
+            Self::NvencAllocHostSlot => "NvencAllocHostSlot",
+            Self::NvencEncodeHostSlot => "NvencEncodeHostSlot",
+            Self::NvencFreeHostSlot => "NvencFreeHostSlot",
+            Self::DisplaySetMode => "DisplaySetMode",
+            Self::DisplayScanoutSetup => "DisplayScanoutSetup",
+            Self::DisplayScanoutBlit => "DisplayScanoutBlit",
+            Self::CardOpen => "CardOpen",
+            Self::CardTake => "CardTake",
+            Self::CardGive => "CardGive",
+            Self::CardClose => "CardClose",
+            Self::CardLost => "CardLost",
+            Self::GpuTelemetry => "GpuTelemetry",
+        }
+    }
 }
 
 /// Wire status code matching `enum cranos_gpu_status` in `scripts/gpu_service/protocol.h`.
@@ -178,6 +304,19 @@ impl WireStatus {
             _ => None,
         }
     }
+
+    pub(crate) const fn debug_name(self) -> &'static str {
+        match self {
+            Self::Ok => "Ok",
+            Self::Invalid => "Invalid",
+            Self::UnknownClient => "UnknownClient",
+            Self::Capacity => "Capacity",
+            Self::Duplicate => "Duplicate",
+            Self::WorkerDead => "WorkerDead",
+            Self::Renderer => "Renderer",
+            Self::Unsupported => "Unsupported",
+        }
+    }
 }
 
 /// Fixed 32-byte wire frame header matching `struct cranos_gpu_msg_hdr`.
@@ -199,9 +338,12 @@ impl FrameHeader {
         payload_len: usize,
     ) -> Result<Self, String> {
         if payload_len > MAX_PAYLOAD {
-            return Err(format!(
-                "request payload {payload_len} exceeds limit {MAX_PAYLOAD}"
-            ));
+            let mut msg = String::with_capacity(64);
+            msg.push_str("request payload ");
+            push_u64_dec(&mut msg, payload_len as u64);
+            msg.push_str(" exceeds limit ");
+            push_u64_dec(&mut msg, MAX_PAYLOAD as u64);
+            return Err(msg);
         }
         Ok(Self {
             opcode,
@@ -244,32 +386,55 @@ impl FrameHeader {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let hdr: &[u8; HEADER_BYTES] = bytes
-            .get(..HEADER_BYTES)
-            .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| format!("truncated frame header ({} < {HEADER_BYTES})", bytes.len()))?;
+        let Some(hdr): Option<&[u8; HEADER_BYTES]> =
+            bytes.get(..HEADER_BYTES).and_then(|s| s.try_into().ok())
+        else {
+            let mut msg = String::with_capacity(48);
+            msg.push_str("truncated frame header (");
+            push_u64_dec(&mut msg, bytes.len() as u64);
+            msg.push_str(" < ");
+            push_u64_dec(&mut msg, HEADER_BYTES as u64);
+            msg.push(')');
+            return Err(msg);
+        };
         let magic = read_u32(hdr, 0);
         if magic != WIRE_MAGIC {
-            return Err(format!("invalid GPU wire magic {magic:#010x}"));
+            let mut msg = String::with_capacity(40);
+            msg.push_str("invalid GPU wire magic ");
+            push_hex_u32_0x8(&mut msg, magic);
+            return Err(msg);
         }
         let version = read_u16(hdr, 4);
         if version != WIRE_VERSION {
-            return Err(format!("unsupported GPU wire version {version}"));
+            let mut msg = String::with_capacity(40);
+            msg.push_str("unsupported GPU wire version ");
+            push_u64_dec(&mut msg, u64::from(version));
+            return Err(msg);
         }
         let raw_op = read_u16(hdr, 6);
-        let opcode = Opcode::from_u16(raw_op)
-            .ok_or_else(|| format!("unknown GPU wire opcode {raw_op}"))?;
+        let Some(opcode) = Opcode::from_u16(raw_op) else {
+            let mut msg = String::with_capacity(32);
+            msg.push_str("unknown GPU wire opcode ");
+            push_u64_dec(&mut msg, u64::from(raw_op));
+            return Err(msg);
+        };
         let status_or_flags = read_u32(hdr, 8);
         let payload_len = read_u32(hdr, 12);
         if (payload_len as usize) > MAX_PAYLOAD {
-            return Err(format!(
-                "GPU wire payload {payload_len} exceeds limit {MAX_PAYLOAD}"
-            ));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("GPU wire payload ");
+            push_u64_dec(&mut msg, u64::from(payload_len));
+            msg.push_str(" exceeds limit ");
+            push_u64_dec(&mut msg, MAX_PAYLOAD as u64);
+            return Err(msg);
         }
         let client_generation = read_u32(hdr, 16);
         let reserved = read_u32(hdr, 20);
         if reserved != 0 {
-            return Err(format!("non-zero GPU wire header reserved field {reserved:#x}"));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("non-zero GPU wire header reserved field ");
+            push_hex_u64_prefixed(&mut msg, u64::from(reserved));
+            return Err(msg);
         }
         let seq = read_u64(hdr, 24);
         Ok(Self {
@@ -628,16 +793,39 @@ pub(crate) fn pack_pair_u32(first: u32, second: u32) -> [u8; 8] {
     out
 }
 
+#[cold]
+fn err_nvenc_slot_exceeds(prefix: &str, slot_id: u32, max_slots: u32) -> String {
+    let mut msg = String::with_capacity(48);
+    msg.push_str(prefix);
+    push_u64_dec(&mut msg, u64::from(slot_id));
+    msg.push_str(" exceeds max ");
+    push_u64_dec(&mut msg, u64::from(max_slots));
+    msg
+}
+
+#[cold]
+fn err_resp_exact_len(label: &str, got: usize, expected: usize) -> String {
+    let mut msg = String::with_capacity(48);
+    msg.push_str(label);
+    msg.push_str(" response length ");
+    push_u64_dec(&mut msg, got as u64);
+    msg.push_str(" != ");
+    push_u64_dec(&mut msg, expected as u64);
+    msg
+}
+
 pub(crate) fn pack_ctx_create_hdr(
     ctx_id: u32,
     ctx_flags: u32,
     name: &str,
 ) -> Result<[u8; 16], String> {
     if name.len() > MAX_CTX_NAME_BYTES {
-        return Err(format!(
-            "context name length {} exceeds limit {MAX_CTX_NAME_BYTES}",
-            name.len()
-        ));
+        let mut msg = String::with_capacity(48);
+        msg.push_str("context name length ");
+        push_u64_dec(&mut msg, name.len() as u64);
+        msg.push_str(" exceeds limit ");
+        push_u64_dec(&mut msg, MAX_CTX_NAME_BYTES as u64);
+        return Err(msg);
     }
     let mut out = [0u8; 16];
     out[0..4].copy_from_slice(&ctx_id.to_le_bytes());
@@ -648,17 +836,19 @@ pub(crate) fn pack_ctx_create_hdr(
 
 pub(crate) fn pack_submit_cmd_hdr(ctx_id: u32, cmd_bytes: &[u8]) -> Result<[u8; 8], String> {
     if !cmd_bytes.len().is_multiple_of(4) {
-        return Err(format!(
-            "Venus command stream length {} must be 4-byte aligned",
-            cmd_bytes.len()
-        ));
+        let mut msg = String::with_capacity(56);
+        msg.push_str("Venus command stream length ");
+        push_u64_dec(&mut msg, cmd_bytes.len() as u64);
+        msg.push_str(" must be 4-byte aligned");
+        return Err(msg);
     }
     if cmd_bytes.len() > MAX_PAYLOAD - 8 {
-        return Err(format!(
-            "Venus command stream length {} exceeds wire limit {}",
-            cmd_bytes.len(),
-            MAX_PAYLOAD - 8
-        ));
+        let mut msg = String::with_capacity(64);
+        msg.push_str("Venus command stream length ");
+        push_u64_dec(&mut msg, cmd_bytes.len() as u64);
+        msg.push_str(" exceeds wire limit ");
+        push_u64_dec(&mut msg, (MAX_PAYLOAD - 8) as u64);
+        return Err(msg);
     }
     let ndw = (cmd_bytes.len() / 4) as u32;
     Ok(pack_pair_u32(ctx_id, ndw))
@@ -666,10 +856,11 @@ pub(crate) fn pack_submit_cmd_hdr(ctx_id: u32, cmd_bytes: &[u8]) -> Result<[u8; 
 
 pub(crate) fn pack_create_blob(req: CreateBlobReq) -> Result<[u8; 32], String> {
     if req.size == 0 || !req.size.is_multiple_of(PAGE_4K) {
-        return Err(format!(
-            "blob size {:#x} must be non-zero and 4 KiB aligned",
-            req.size
-        ));
+        let mut msg = String::with_capacity(64);
+        msg.push_str("blob size ");
+        push_hex_u64_prefixed(&mut msg, req.size);
+        msg.push_str(" must be non-zero and 4 KiB aligned");
+        return Err(msg);
     }
     let mut out = [0u8; 32];
     out[0..4].copy_from_slice(&req.res_handle.to_le_bytes());
@@ -781,7 +972,7 @@ pub(crate) fn pack_nvenc_bind_resource(
 ) -> Result<InlineWireFrame, String> {
     validate_user_client_gen(client_generation)?;
     if req.slot_id >= MAX_NVENC_SLOTS {
-        return Err(format!("NVENC slot {} exceeds max {MAX_NVENC_SLOTS}", req.slot_id));
+        return Err(err_nvenc_slot_exceeds("NVENC slot ", req.slot_id, MAX_NVENC_SLOTS));
     }
     if req.mem_size == 0 || req.offset >= req.mem_size {
         return Err(String::from("NVENC bind mem_size/offset out of range"));
@@ -804,7 +995,7 @@ pub(crate) fn pack_nvenc_encode_slot(
 ) -> Result<InlineWireFrame, String> {
     validate_user_client_gen(client_generation)?;
     if slot_id >= MAX_NVENC_SLOTS {
-        return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
+        return Err(err_nvenc_slot_exceeds("NVENC slot ", slot_id, MAX_NVENC_SLOTS));
     }
     let mut payload = [0u8; 16];
     payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
@@ -820,7 +1011,7 @@ pub(crate) fn pack_nvenc_unbind_slot(
 ) -> Result<InlineWireFrame, String> {
     validate_user_client_gen(client_generation)?;
     if slot_id >= MAX_NVENC_SLOTS {
-        return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
+        return Err(err_nvenc_slot_exceeds("NVENC slot ", slot_id, MAX_NVENC_SLOTS));
     }
     let payload = pack_pair_u32(slot_id, 0);
     InlineWireFrame::new(Opcode::NvencUnbindSlot, client_generation, seq, &payload)
@@ -868,14 +1059,14 @@ pub(crate) fn pack_nvenc_alloc_host_slot(
         return Err(String::from("ALLOC_HOST_SLOT seq must be non-zero"));
     }
     if slot_id >= MAX_HOST_NVENC_SLOTS {
-        return Err(format!(
-            "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
-        ));
+        return Err(err_nvenc_slot_exceeds("host NVENC slot ", slot_id, MAX_HOST_NVENC_SLOTS));
     }
     if pitch_bytes == 0 || !pitch_bytes.is_multiple_of(4) {
-        return Err(format!(
-            "host NVENC pitch {pitch_bytes} must be non-zero and 4-byte aligned"
-        ));
+        let mut msg = String::with_capacity(56);
+        msg.push_str("host NVENC pitch ");
+        push_u64_dec(&mut msg, u64::from(pitch_bytes));
+        msg.push_str(" must be non-zero and 4-byte aligned");
+        return Err(msg);
     }
     let payload = pack_pair_u32(slot_id, pitch_bytes);
     InlineWireFrame::new(Opcode::NvencAllocHostSlot, client_generation, seq, &payload)
@@ -898,12 +1089,13 @@ pub(crate) fn pack_nvenc_encode_host_slot(
         return Err(String::from("ENCODE_HOST_SLOT seq must be non-zero"));
     }
     if slot_id >= MAX_HOST_NVENC_SLOTS {
-        return Err(format!(
-            "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
-        ));
+        return Err(err_nvenc_slot_exceeds("host NVENC slot ", slot_id, MAX_HOST_NVENC_SLOTS));
     }
     if (flags & !1u32) != 0 {
-        return Err(format!("invalid host NVENC encode flags {flags:#x}"));
+        let mut msg = String::with_capacity(40);
+        msg.push_str("invalid host NVENC encode flags ");
+        push_hex_u64_prefixed(&mut msg, u64::from(flags));
+        return Err(msg);
     }
     if slot_generation == 0 {
         return Err(String::from("ENCODE_HOST_SLOT slot_generation must be non-zero"));
@@ -931,9 +1123,7 @@ pub(crate) fn pack_nvenc_free_host_slot(
         return Err(String::from("FREE_HOST_SLOT seq must be non-zero"));
     }
     if slot_id >= MAX_HOST_NVENC_SLOTS {
-        return Err(format!(
-            "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
-        ));
+        return Err(err_nvenc_slot_exceeds("host NVENC slot ", slot_id, MAX_HOST_NVENC_SLOTS));
     }
     if slot_generation == 0 {
         return Err(String::from("FREE_HOST_SLOT slot_generation must be non-zero"));
@@ -1445,7 +1635,7 @@ pub struct HelloResp {
 impl HelloResp {
     pub fn decode(payload: &[u8]) -> Result<Self, String> {
         if payload.len() != 16 {
-            return Err(format!("HELLO response length {} != 16", payload.len()));
+            return Err(err_resp_exact_len("HELLO", payload.len(), 16));
         }
         Ok(Self {
             max_clients: read_u32(payload, 0),
@@ -1492,6 +1682,29 @@ pub struct GpuTelemetry {
     pub vram: Option<GpuVramTelemetry>,
 }
 
+#[cold]
+fn err_telem_limit(field: &str, val: u32, max_val: u32) -> String {
+    let mut msg = String::with_capacity(48);
+    msg.push_str("GPU_TELEMETRY ");
+    msg.push_str(field);
+    msg.push(' ');
+    push_u64_dec(&mut msg, u64::from(val));
+    msg.push_str(" exceeds ");
+    push_u64_dec(&mut msg, u64::from(max_val));
+    msg
+}
+
+#[cold]
+fn err_telem_util(gpu_pct: u32, mem_pct: u32) -> String {
+    let mut msg = String::with_capacity(48);
+    msg.push_str("GPU_TELEMETRY util (");
+    push_u64_dec(&mut msg, u64::from(gpu_pct));
+    msg.push_str(", ");
+    push_u64_dec(&mut msg, u64::from(mem_pct));
+    msg.push_str(") exceeds 100%");
+    msg
+}
+
 impl GpuTelemetry {
     pub fn encode(self) -> Result<[u8; GPU_TELEMETRY_BYTES], String> {
         let mut flags = 0u32;
@@ -1500,7 +1713,7 @@ impl GpuTelemetry {
                 flags |= TELEM_PSTATE;
                 ps
             }
-            Some(ps) => return Err(format!("GPU_TELEMETRY pstate {ps} exceeds 15")),
+            Some(ps) => return Err(err_telem_limit("pstate", ps, 15)),
             None => 0,
         };
         let power_mw = match self.power_mw {
@@ -1515,7 +1728,7 @@ impl GpuTelemetry {
                 flags |= TELEM_TEMP_C;
                 tc
             }
-            Some(tc) => return Err(format!("GPU_TELEMETRY temp_c {tc} exceeds 255")),
+            Some(tc) => return Err(err_telem_limit("temp_c", tc, 255)),
             None => 0,
         };
         let (gpu_util_pct, mem_util_pct) = match self.util {
@@ -1523,12 +1736,7 @@ impl GpuTelemetry {
                 flags |= TELEM_UTIL;
                 (u.gpu_pct, u.mem_pct)
             }
-            Some(u) => {
-                return Err(format!(
-                    "GPU_TELEMETRY util ({}, {}) exceeds 100%",
-                    u.gpu_pct, u.mem_pct
-                ));
-            }
+            Some(u) => return Err(err_telem_util(u.gpu_pct, u.mem_pct)),
             None => (0, 0),
         };
         let (vram_used_bytes, vram_free_bytes, vram_total_bytes) = match self.vram {
@@ -1557,9 +1765,10 @@ impl GpuTelemetry {
 
     pub fn decode(payload: &[u8]) -> Result<Self, String> {
         if payload.len() != GPU_TELEMETRY_BYTES {
-            return Err(format!(
-                "GPU_TELEMETRY response length {} != {GPU_TELEMETRY_BYTES}",
-                payload.len()
+            return Err(err_resp_exact_len(
+                "GPU_TELEMETRY",
+                payload.len(),
+                GPU_TELEMETRY_BYTES,
             ));
         }
         let valid_flags = read_u32(payload, 0);
@@ -1567,14 +1776,15 @@ impl GpuTelemetry {
             return Err(String::from("GPU_TELEMETRY response has no valid metrics"));
         }
         if (valid_flags & !TELEM_VALID_MASK) != 0 {
-            return Err(format!(
-                "GPU_TELEMETRY response has unknown flag bits {valid_flags:#x}"
-            ));
+            let mut msg = String::with_capacity(64);
+            msg.push_str("GPU_TELEMETRY response has unknown flag bits ");
+            push_hex_u64_prefixed(&mut msg, u64::from(valid_flags));
+            return Err(msg);
         }
         let pstate = if (valid_flags & TELEM_PSTATE) != 0 {
             let ps = read_u32(payload, 4);
             if ps > 15 {
-                return Err(format!("GPU_TELEMETRY pstate {ps} exceeds 15"));
+                return Err(err_telem_limit("pstate", ps, 15));
             }
             Some(ps)
         } else {
@@ -1588,7 +1798,7 @@ impl GpuTelemetry {
         let temp_c = if (valid_flags & TELEM_TEMP_C) != 0 {
             let tc = read_u32(payload, 12);
             if tc > 255 {
-                return Err(format!("GPU_TELEMETRY temp_c {tc} exceeds 255"));
+                return Err(err_telem_limit("temp_c", tc, 255));
             }
             Some(tc)
         } else {
@@ -1598,9 +1808,7 @@ impl GpuTelemetry {
             let gpu_pct = read_u32(payload, 16);
             let mem_pct = read_u32(payload, 20);
             if gpu_pct > 100 || mem_pct > 100 {
-                return Err(format!(
-                    "GPU_TELEMETRY util ({gpu_pct}, {mem_pct}) exceeds 100%"
-                ));
+                return Err(err_telem_util(gpu_pct, mem_pct));
             }
             Some(GpuUtilTelemetry { gpu_pct, mem_pct })
         } else {
@@ -1653,10 +1861,7 @@ pub struct ClientOpenResp {
 impl ClientOpenResp {
     pub fn decode(payload: &[u8]) -> Result<Self, String> {
         if payload.len() != 16 {
-            return Err(format!(
-                "CLIENT_OPEN response length {} != 16",
-                payload.len()
-            ));
+            return Err(err_resp_exact_len("CLIENT_OPEN", payload.len(), 16));
         }
         Ok(Self {
             worker_pid: read_u32(payload, 0),
@@ -1676,14 +1881,14 @@ pub struct CreateBlobResp {
 impl CreateBlobResp {
     pub fn decode(payload: &[u8]) -> Result<Self, String> {
         if payload.len() != 8 {
-            return Err(format!(
-                "CREATE_BLOB response length {} != 8",
-                payload.len()
-            ));
+            return Err(err_resp_exact_len("CREATE_BLOB", payload.len(), 8));
         }
         let reserved = read_u32(payload, 4);
         if reserved != 0 {
-            return Err(format!("CREATE_BLOB non-zero reserved field {reserved:#x}"));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("CREATE_BLOB non-zero reserved field ");
+            push_hex_u64_prefixed(&mut msg, u64::from(reserved));
+            return Err(msg);
         }
         Ok(Self {
             map_info: read_u32(payload, 0),
@@ -1715,10 +1920,11 @@ impl<'a> NvencEncodeRespRef<'a> {
     /// Parses an NVENC encode reply payload in place without copying chunk bytes.
     pub fn decode(payload: &'a [u8]) -> Result<Self, String> {
         if payload.len() < 24 {
-            return Err(format!(
-                "NVENC_ENCODE_SLOT response too short ({})",
-                payload.len()
-            ));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("NVENC_ENCODE_SLOT response too short (");
+            push_u64_dec(&mut msg, payload.len() as u64);
+            msg.push(')');
+            return Err(msg);
         }
         let frame_index = read_u64(payload, 0);
         let total_bitstream_bytes = read_u32(payload, 8);
@@ -1729,16 +1935,20 @@ impl<'a> NvencEncodeRespRef<'a> {
             return Err(String::from("NVENC_ENCODE_SLOT empty bitstream"));
         }
         if chunk_bytes > total_bitstream_bytes as usize {
-            return Err(format!(
-                "NVENC_ENCODE_SLOT chunk_bytes {chunk_bytes} > total {total_bitstream_bytes}"
-            ));
+            let mut msg = String::with_capacity(64);
+            msg.push_str("NVENC_ENCODE_SLOT chunk_bytes ");
+            push_u64_dec(&mut msg, chunk_bytes as u64);
+            msg.push_str(" > total ");
+            push_u64_dec(&mut msg, u64::from(total_bitstream_bytes));
+            return Err(msg);
         }
         if payload.len() != 24 + chunk_bytes {
-            return Err(format!(
-                "NVENC_ENCODE_SLOT payload length {} != {}",
-                payload.len(),
-                24 + chunk_bytes
-            ));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("NVENC_ENCODE_SLOT payload length ");
+            push_u64_dec(&mut msg, payload.len() as u64);
+            msg.push_str(" != ");
+            push_u64_dec(&mut msg, (24 + chunk_bytes) as u64);
+            return Err(msg);
         }
         Ok(Self {
             frame_index,
@@ -1773,10 +1983,7 @@ pub struct ExportBlobResp {
 impl ExportBlobResp {
     pub fn decode(payload: &[u8]) -> Result<Self, String> {
         if payload.len() != 8 {
-            return Err(format!(
-                "EXPORT_BLOB_INFO response length {} != 8",
-                payload.len()
-            ));
+            return Err(err_resp_exact_len("EXPORT_BLOB_INFO", payload.len(), 8));
         }
         Ok(Self {
             fd_type: read_u32(payload, 0),
@@ -1804,35 +2011,51 @@ impl<'a> MapBlobRespRef<'a> {
     /// Decodes `payload` without allocating `Vec<PfnRun>`.
     pub fn decode(payload: &'a [u8]) -> Result<Self, String> {
         if payload.len() < 16 {
-            return Err(format!("MAP_BLOB response too short ({})", payload.len()));
+            let mut msg = String::with_capacity(40);
+            msg.push_str("MAP_BLOB response too short (");
+            push_u64_dec(&mut msg, payload.len() as u64);
+            msg.push(')');
+            return Err(msg);
         }
         let mapped_size = read_u64(payload, 0);
         if mapped_size == 0 || !mapped_size.is_multiple_of(PAGE_4K) {
-            return Err(format!(
-                "MAP_BLOB mapped_size {mapped_size:#x} must be non-zero and 4 KiB aligned"
-            ));
+            let mut msg = String::with_capacity(64);
+            msg.push_str("MAP_BLOB mapped_size ");
+            push_hex_u64_prefixed(&mut msg, mapped_size);
+            msg.push_str(" must be non-zero and 4 KiB aligned");
+            return Err(msg);
         }
         let map_info = read_u32(payload, 8);
         let count = read_u32(payload, 12) as usize;
         if count > MAX_PFN_RUNS {
-            return Err(format!(
-                "MAP_BLOB pfn_run_count {count} exceeds limit {MAX_PFN_RUNS}"
-            ));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("MAP_BLOB pfn_run_count ");
+            push_u64_dec(&mut msg, count as u64);
+            msg.push_str(" exceeds limit ");
+            push_u64_dec(&mut msg, MAX_PFN_RUNS as u64);
+            return Err(msg);
         }
         let expected_len = 16usize
             .checked_add(count.checked_mul(16).ok_or("PFN run byte length overflow")?)
             .ok_or("MAP_BLOB payload length overflow")?;
         if payload.len() != expected_len {
-            return Err(format!(
-                "MAP_BLOB payload length {} != expected {expected_len}",
-                payload.len()
-            ));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("MAP_BLOB payload length ");
+            push_u64_dec(&mut msg, payload.len() as u64);
+            msg.push_str(" != expected ");
+            push_u64_dec(&mut msg, expected_len as u64);
+            return Err(msg);
         }
         let cache_mode = match map_info & 0x0F {
             1 => BlobCacheMode::Cached,
             2 => BlobCacheMode::Uncached,
             3 => BlobCacheMode::WriteCombining,
-            other => return Err(format!("invalid virgl map_info cache mode {other}")),
+            other => {
+                let mut msg = String::with_capacity(40);
+                msg.push_str("invalid virgl map_info cache mode ");
+                push_u64_dec(&mut msg, u64::from(other));
+                return Err(msg);
+            }
         };
         let run_chunks = payload[16..].as_chunks::<16>().0;
         Ok(Self {
@@ -1894,10 +2117,11 @@ impl<'a> AllocHostSlotRespRef<'a> {
     /// Decodes `payload` without allocating intermediate `Vec<PfnRun>`.
     pub fn decode(payload: &'a [u8]) -> Result<Self, String> {
         if payload.len() < 24 {
-            return Err(format!(
-                "ALLOC_HOST_SLOT response too short ({} < 24)",
-                payload.len()
-            ));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("ALLOC_HOST_SLOT response too short (");
+            push_u64_dec(&mut msg, payload.len() as u64);
+            msg.push_str(" < 24)");
+            return Err(msg);
         }
         let slot_generation = read_u64(payload, 0);
         if slot_generation == 0 {
@@ -1905,19 +2129,22 @@ impl<'a> AllocHostSlotRespRef<'a> {
         }
         let raw_map_info = read_u32(payload, 16);
         if raw_map_info != BlobCacheMode::Cached as u32 {
-            return Err(format!(
-                "ALLOC_HOST_SLOT requires exact WB map_info=1, got {raw_map_info:#x}"
-            ));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("ALLOC_HOST_SLOT requires exact WB map_info=1, got ");
+            push_hex_u64_prefixed(&mut msg, u64::from(raw_map_info));
+            return Err(msg);
         }
         let map = MapBlobRespRef::decode(&payload[8..])?;
         if map.cache_mode != BlobCacheMode::Cached {
             return Err(String::from("ALLOC_HOST_SLOT cache_mode must be WriteBack"));
         }
         if map.mapped_size > MAX_HOST_NVENC_SLOT_BYTES {
-            return Err(format!(
-                "ALLOC_HOST_SLOT mapped_size {:#x} exceeds limit {MAX_HOST_NVENC_SLOT_BYTES:#x}",
-                map.mapped_size
-            ));
+            let mut msg = String::with_capacity(72);
+            msg.push_str("ALLOC_HOST_SLOT mapped_size ");
+            push_hex_u64_prefixed(&mut msg, map.mapped_size);
+            msg.push_str(" exceeds limit ");
+            push_hex_u64_prefixed(&mut msg, MAX_HOST_NVENC_SLOT_BYTES);
+            return Err(msg);
         }
         Ok(Self {
             slot_generation,
@@ -1966,10 +2193,11 @@ impl FenceEvent {
     pub(crate) fn validate_chunks(payload: &[u8]) -> Result<&[[u8; 16]], String> {
         let (chunks, rem) = payload.as_chunks::<16>();
         if !rem.is_empty() {
-            return Err(format!(
-                "fence event list length {} not multiple of 16",
-                payload.len()
-            ));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("fence event list length ");
+            push_u64_dec(&mut msg, payload.len() as u64);
+            msg.push_str(" not multiple of 16");
+            return Err(msg);
         }
         Ok(chunks)
     }
@@ -2055,6 +2283,70 @@ fn validate_backing_regions(regions: &ServiceBackingRegions) -> Result<(), Strin
     Ok(())
 }
 
+#[cold]
+fn err_invalid_pfn_run_count(run_count: usize) -> String {
+    let mut msg = String::with_capacity(32);
+    msg.push_str("invalid PFN run count ");
+    push_u64_dec(&mut msg, run_count as u64);
+    msg
+}
+
+#[cold]
+fn err_pfn_outside_backing(svc_gpa: u64, svc_end: u64) -> String {
+    let mut msg = String::with_capacity(88);
+    msg.push_str("PFN run service GPA ");
+    push_hex_u64_prefixed(&mut msg, svc_gpa);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, svc_end);
+    msg.push_str(" lies outside GPU-service RAM and BAR1");
+    msg
+}
+
+#[cold]
+fn err_host_hpa_52bit(host_hpa: u64, run_bytes: u64) -> String {
+    let mut msg = String::with_capacity(64);
+    msg.push_str("translated host HPA ");
+    push_hex_u64_prefixed(&mut msg, host_hpa);
+    msg.push_str(" + ");
+    push_hex_u64_prefixed(&mut msg, run_bytes);
+    msg.push_str(" exceeds 52-bit limit");
+    msg
+}
+
+#[cold]
+fn err_pfn_total_exceeds(total_bytes: u64, expected_size: u64) -> String {
+    let mut msg = String::with_capacity(64);
+    msg.push_str("PFN runs total ");
+    push_hex_u64_prefixed(&mut msg, total_bytes);
+    msg.push_str(" exceeds expected blob size ");
+    push_hex_u64_prefixed(&mut msg, expected_size);
+    msg
+}
+
+#[cold]
+fn err_pfn_total_mismatch(total_bytes: u64, expected_size: u64) -> String {
+    let mut msg = String::with_capacity(64);
+    msg.push_str("PFN runs covered ");
+    push_hex_u64_prefixed(&mut msg, total_bytes);
+    msg.push_str(" bytes != expected ");
+    push_hex_u64_prefixed(&mut msg, expected_size);
+    msg
+}
+
+#[cold]
+fn err_pfn_alias_host(s0: u64, e0: u64, s1: u64, e1: u64) -> String {
+    let mut msg = String::with_capacity(88);
+    msg.push_str("PFN run aliases host physical pages ");
+    push_hex_u64_prefixed(&mut msg, s1);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, e1);
+    msg.push_str(" with ");
+    push_hex_u64_prefixed(&mut msg, s0);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, e0);
+    msg
+}
+
 fn validate_pfn_iter_into(
     regions: &ServiceBackingRegions,
     app_guest_gpa: u64,
@@ -2081,7 +2373,7 @@ fn validate_pfn_iter_into(
         ));
     }
     if run_count == 0 || run_count > MAX_PFN_RUNS {
-        return Err(format!("invalid PFN run count {run_count}"));
+        return Err(err_invalid_pfn_run_count(run_count));
     }
 
     let memory_type = match cache_mode {
@@ -2125,26 +2417,26 @@ fn validate_pfn_iter_into(
             && svc_end <= bar1_gpa.end
         {
             if cache_mode == BlobCacheMode::Cached {
-                return Err(format!(
-                    "BAR1 VRAM PFN run {svc_gpa:#x}..{svc_end:#x} cannot be mapped WriteBack"
-                ));
+                let mut msg = String::with_capacity(80);
+                msg.push_str("BAR1 VRAM PFN run ");
+                push_hex_u64_prefixed(&mut msg, svc_gpa);
+                msg.push_str("..");
+                push_hex_u64_prefixed(&mut msg, svc_end);
+                msg.push_str(" cannot be mapped WriteBack");
+                return Err(msg);
             }
             bar1_hpa
                 .checked_add(svc_gpa - bar1_gpa.start)
                 .ok_or_else(|| String::from("GPU BAR1 HPA translation wraps u64"))?
         } else {
-            return Err(format!(
-                "PFN run service GPA {svc_gpa:#x}..{svc_end:#x} lies outside GPU-service RAM and BAR1"
-            ));
+            return Err(err_pfn_outside_backing(svc_gpa, svc_end));
         };
 
         let host_end = host_hpa
             .checked_add(run_bytes)
             .ok_or_else(|| String::from("translated host HPA range wraps u64"))?;
         if host_end > MAX_PHYS_ADDR {
-            return Err(format!(
-                "translated host HPA {host_hpa:#x} + {run_bytes:#x} exceeds 52-bit limit"
-            ));
+            return Err(err_host_hpa_52bit(host_hpa, run_bytes));
         }
 
         if host_hpa < prev_host_end {
@@ -2156,9 +2448,7 @@ fn validate_pfn_iter_into(
             .checked_add(run_bytes)
             .ok_or_else(|| String::from("total PFN run bytes overflow u64"))?;
         if total_bytes > expected_size {
-            return Err(format!(
-                "PFN runs total {total_bytes:#x} exceeds expected blob size {expected_size:#x}"
-            ));
+            return Err(err_pfn_total_exceeds(total_bytes, expected_size));
         }
 
         if cur_app_gpa.is_multiple_of(PAGE_2M)
@@ -2187,9 +2477,7 @@ fn validate_pfn_iter_into(
     }
 
     if total_bytes != expected_size {
-        return Err(format!(
-            "PFN runs covered {total_bytes:#x} bytes != expected {expected_size:#x}"
-        ));
+        return Err(err_pfn_total_mismatch(total_bytes, expected_size));
     }
 
     if !in_order_disjoint {
@@ -2205,9 +2493,7 @@ fn validate_pfn_iter_into(
             let (s0, e0) = pair[0];
             let (s1, e1) = pair[1];
             if s1 < e0 {
-                return Err(format!(
-                    "PFN run aliases host physical pages {s1:#x}..{e1:#x} with {s0:#x}..{e0:#x}"
-                ));
+                return Err(err_pfn_alias_host(s0, e0, s1, e1));
             }
         }
     }
@@ -2287,6 +2573,38 @@ pub fn validate_pfn_runs_to_spans(
     Ok(spans)
 }
 
+fn validate_host_slot_header(
+    expected_size: u64,
+    slot_generation: u64,
+    cache_mode: BlobCacheMode,
+    mapped_size: u64,
+) -> Result<(), String> {
+    if expected_size == 0
+        || expected_size > MAX_HOST_NVENC_SLOT_BYTES
+        || !expected_size.is_multiple_of(PAGE_4K)
+    {
+        let mut msg = String::with_capacity(48);
+        msg.push_str("invalid host slot expected size ");
+        push_hex_u64_prefixed(&mut msg, expected_size);
+        return Err(msg);
+    }
+    if slot_generation == 0 {
+        return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
+    }
+    if cache_mode != BlobCacheMode::Cached {
+        return Err(String::from("host NVENC slot must use WriteBack cache mode"));
+    }
+    if mapped_size != expected_size {
+        let mut msg = String::with_capacity(64);
+        msg.push_str("host NVENC slot mapped_size ");
+        push_hex_u64_prefixed(&mut msg, mapped_size);
+        msg.push_str(" != expected ");
+        push_hex_u64_prefixed(&mut msg, expected_size);
+        return Err(msg);
+    }
+    Ok(())
+}
+
 /// Validates borrowed `ALLOC_HOST_SLOT` PFN chunks against GPU-service RAM ONLY (`gpu_bar1 = None`)
 /// without allocating intermediate `Vec<PfnRun>` or `Vec<NptSpan>`.
 pub fn validate_host_slot_pfn_chunks(
@@ -2294,26 +2612,12 @@ pub fn validate_host_slot_pfn_chunks(
     expected_size: u64,
     resp: &AllocHostSlotRespRef<'_>,
 ) -> Result<Vec<Range<u64>>, String> {
-    if expected_size == 0
-        || expected_size > MAX_HOST_NVENC_SLOT_BYTES
-        || !expected_size.is_multiple_of(PAGE_4K)
-    {
-        return Err(format!(
-            "invalid host slot expected size {expected_size:#x}"
-        ));
-    }
-    if resp.slot_generation == 0 {
-        return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
-    }
-    if resp.map.cache_mode != BlobCacheMode::Cached {
-        return Err(String::from("host NVENC slot must use WriteBack cache mode"));
-    }
-    if resp.map.mapped_size != expected_size {
-        return Err(format!(
-            "host NVENC slot mapped_size {:#x} != expected {expected_size:#x}",
-            resp.map.mapped_size
-        ));
-    }
+    validate_host_slot_header(
+        expected_size,
+        resp.slot_generation,
+        resp.map.cache_mode,
+        resp.map.mapped_size,
+    )?;
     let ram_only = ServiceBackingRegions {
         service_ram_hpa: regions.service_ram_hpa,
         service_ram_bytes: regions.service_ram_bytes,
@@ -2333,6 +2637,33 @@ pub fn validate_host_slot_pfn_chunks(
     Ok(ranges)
 }
 
+fn check_ranges_disjoint_out_of_order(
+    ranges: &[Range<u64>],
+    on_alias: impl FnOnce(u64, u64, u64, u64) -> String,
+) -> Result<(), String> {
+    let mut stack = [(0u64, 0u64); 16];
+    let mut heap = Vec::new();
+    let slice: &mut [(u64, u64)] = if ranges.len() <= stack.len() {
+        for (dst, r) in stack.iter_mut().zip(ranges.iter()) {
+            *dst = (r.start, r.end);
+        }
+        &mut stack[..ranges.len()]
+    } else {
+        heap.reserve(ranges.len());
+        for r in ranges {
+            heap.push((r.start, r.end));
+        }
+        &mut heap
+    };
+    slice.sort_unstable_by_key(|&(start, _)| start);
+    for pair in slice.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(on_alias(pair[0].0, pair[0].1, pair[1].0, pair[1].1));
+        }
+    }
+    Ok(())
+}
+
 fn validate_host_slot_iter_into(
     ram_only: &ServiceBackingRegions,
     expected_size: u64,
@@ -2342,7 +2673,7 @@ fn validate_host_slot_iter_into(
 ) -> Result<(), String> {
     validate_backing_regions(ram_only)?;
     if run_count == 0 || run_count > MAX_PFN_RUNS {
-        return Err(format!("invalid PFN run count {run_count}"));
+        return Err(err_invalid_pfn_run_count(run_count));
     }
     ranges_out.clear();
     if ranges_out.capacity() < run_count {
@@ -2367,9 +2698,7 @@ fn validate_host_slot_iter_into(
             .checked_add(run_bytes)
             .ok_or_else(|| String::from("GPU-service GPA run wraps u64"))?;
         if svc_end > ram_only.service_ram_bytes {
-            return Err(format!(
-                "PFN run service GPA {svc_gpa:#x}..{svc_end:#x} lies outside GPU-service RAM and BAR1"
-            ));
+            return Err(err_pfn_outside_backing(svc_gpa, svc_end));
         }
         let host_hpa = ram_only
             .service_ram_hpa
@@ -2379,9 +2708,7 @@ fn validate_host_slot_iter_into(
             .checked_add(run_bytes)
             .ok_or_else(|| String::from("translated host HPA range wraps u64"))?;
         if host_end > MAX_PHYS_ADDR {
-            return Err(format!(
-                "translated host HPA {host_hpa:#x} + {run_bytes:#x} exceeds 52-bit limit"
-            ));
+            return Err(err_host_hpa_52bit(host_hpa, run_bytes));
         }
         if host_hpa < prev_host_end {
             in_order_disjoint = false;
@@ -2391,31 +2718,15 @@ fn validate_host_slot_iter_into(
             .checked_add(run_bytes)
             .ok_or_else(|| String::from("total PFN run bytes overflow u64"))?;
         if total_bytes > expected_size {
-            return Err(format!(
-                "PFN runs total {total_bytes:#x} exceeds expected blob size {expected_size:#x}"
-            ));
+            return Err(err_pfn_total_exceeds(total_bytes, expected_size));
         }
         ranges_out.push(host_hpa..host_end);
     }
     if total_bytes != expected_size {
-        return Err(format!(
-            "PFN runs covered {total_bytes:#x} bytes != expected {expected_size:#x}"
-        ));
+        return Err(err_pfn_total_mismatch(total_bytes, expected_size));
     }
     if !in_order_disjoint {
-        let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(ranges_out.len());
-        for r in ranges_out.iter() {
-            sorted.push((r.start, r.end));
-        }
-        sorted.sort_unstable_by_key(|&(start, _)| start);
-        for pair in sorted.windows(2) {
-            if pair[1].0 < pair[0].1 {
-                return Err(format!(
-                    "PFN run aliases host physical pages {:#x}..{:#x} with {:#x}..{:#x}",
-                    pair[1].0, pair[1].1, pair[0].0, pair[0].1
-                ));
-            }
-        }
+        check_ranges_disjoint_out_of_order(ranges_out, err_pfn_alias_host)?;
     }
     Ok(())
 }
@@ -2428,26 +2739,12 @@ pub fn validate_host_slot_pfn_runs(
     expected_size: u64,
     resp: &AllocHostSlotResp,
 ) -> Result<Vec<Range<u64>>, String> {
-    if expected_size == 0
-        || expected_size > MAX_HOST_NVENC_SLOT_BYTES
-        || !expected_size.is_multiple_of(PAGE_4K)
-    {
-        return Err(format!(
-            "invalid host slot expected size {expected_size:#x}"
-        ));
-    }
-    if resp.slot_generation == 0 {
-        return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
-    }
-    if resp.map.cache_mode != BlobCacheMode::Cached {
-        return Err(String::from("host NVENC slot must use WriteBack cache mode"));
-    }
-    if resp.map.mapped_size != expected_size {
-        return Err(format!(
-            "host NVENC slot mapped_size {:#x} != expected {expected_size:#x}",
-            resp.map.mapped_size
-        ));
-    }
+    validate_host_slot_header(
+        expected_size,
+        resp.slot_generation,
+        resp.map.cache_mode,
+        resp.map.mapped_size,
+    )?;
     let ram_only = ServiceBackingRegions {
         service_ram_hpa: regions.service_ram_hpa,
         service_ram_bytes: regions.service_ram_bytes,
@@ -2488,6 +2785,43 @@ struct GrantedPageSpan {
 #[derive(Clone, Debug, Default)]
 pub struct GrantedBlobPageTable {
     entries: BTreeMap<u64, GrantedPageSpan>,
+}
+
+#[cold]
+fn err_table_limit() -> String {
+    let mut msg = String::with_capacity(56);
+    msg.push_str("granted host page span table limit (");
+    push_u64_dec(&mut msg, MAX_GRANTED_PAGE_SPANS as u64);
+    msg.push_str(") reached");
+    msg
+}
+
+#[cold]
+fn err_overlap_existing(prefix: &str, start: u64, end: u64, ex_start: u64, ex_end: u64) -> String {
+    let mut msg = String::with_capacity(prefix.len() + 96);
+    msg.push_str(prefix);
+    push_hex_u64_prefixed(&mut msg, start);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, end);
+    msg.push_str(" overlaps already-granted range ");
+    push_hex_u64_prefixed(&mut msg, ex_start);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, ex_end);
+    msg
+}
+
+#[cold]
+fn err_host_nvenc_internal_alias(s0: u64, e0: u64, s1: u64, e1: u64) -> String {
+    let mut msg = String::with_capacity(88);
+    msg.push_str("host NVENC spans alias internally ");
+    push_hex_u64_prefixed(&mut msg, s0);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, e0);
+    msg.push_str(" and ");
+    push_hex_u64_prefixed(&mut msg, s1);
+    msg.push_str("..");
+    push_hex_u64_prefixed(&mut msg, e1);
+    msg
 }
 
 impl GrantedBlobPageTable {
@@ -2534,26 +2868,33 @@ impl GrantedBlobPageTable {
             runs,
         )?;
         if self.entries.len().saturating_add(spans.len()) > MAX_GRANTED_PAGE_SPANS {
-            return Err(format!(
-                "granted host page span table limit ({MAX_GRANTED_PAGE_SPANS}) reached"
-            ));
+            return Err(err_table_limit());
         }
         for span in &spans {
             let host_end = span.host_hpa + span.byte_len();
             if span.host_hpa < trusted_backing_bounds.start
                 || host_end > trusted_backing_bounds.end
             {
-                return Err(format!(
-                    "blob host range {:#x}..{host_end:#x} escapes trusted allocation bounds {:#x}..{:#x}",
-                    span.host_hpa, trusted_backing_bounds.start, trusted_backing_bounds.end
-                ));
+                let mut msg = String::with_capacity(112);
+                msg.push_str("blob host range ");
+                push_hex_u64_prefixed(&mut msg, span.host_hpa);
+                msg.push_str("..");
+                push_hex_u64_prefixed(&mut msg, host_end);
+                msg.push_str(" escapes trusted allocation bounds ");
+                push_hex_u64_prefixed(&mut msg, trusted_backing_bounds.start);
+                msg.push_str("..");
+                push_hex_u64_prefixed(&mut msg, trusted_backing_bounds.end);
+                return Err(msg);
             }
             if let Some((_, existing)) = self.entries.range(..host_end).next_back()
                 && existing.host_range.end > span.host_hpa
             {
-                return Err(format!(
-                    "blob host range {:#x}..{host_end:#x} overlaps already-granted range {:#x}..{:#x}",
-                    span.host_hpa, existing.host_range.start, existing.host_range.end
+                return Err(err_overlap_existing(
+                    "blob host range ",
+                    span.host_hpa,
+                    host_end,
+                    existing.host_range.start,
+                    existing.host_range.end,
                 ));
             }
         }
@@ -2601,9 +2942,7 @@ impl GrantedBlobPageTable {
             ));
         }
         if self.entries.len().saturating_add(host_ranges.len()) > MAX_GRANTED_PAGE_SPANS {
-            return Err(format!(
-                "granted host page span table limit ({MAX_GRANTED_PAGE_SPANS}) reached"
-            ));
+            return Err(err_table_limit());
         }
         let mut in_order_disjoint = true;
         let mut prev_end = 0u64;
@@ -2613,17 +2952,22 @@ impl GrantedBlobPageTable {
                 || !range.end.is_multiple_of(PAGE_4K)
                 || range.end > MAX_PHYS_ADDR
             {
-                return Err(format!(
-                    "invalid host NVENC span {:#x}..{:#x}",
-                    range.start, range.end
-                ));
+                let mut msg = String::with_capacity(56);
+                msg.push_str("invalid host NVENC span ");
+                push_hex_u64_prefixed(&mut msg, range.start);
+                msg.push_str("..");
+                push_hex_u64_prefixed(&mut msg, range.end);
+                return Err(msg);
             }
             if let Some((_, existing)) = self.entries.range(..range.end).next_back()
                 && existing.host_range.end > range.start
             {
-                return Err(format!(
-                    "host NVENC span {:#x}..{:#x} overlaps already-granted range {:#x}..{:#x}",
-                    range.start, range.end, existing.host_range.start, existing.host_range.end
+                return Err(err_overlap_existing(
+                    "host NVENC span ",
+                    range.start,
+                    range.end,
+                    existing.host_range.start,
+                    existing.host_range.end,
                 ));
             }
             if range.start < prev_end {
@@ -2632,19 +2976,7 @@ impl GrantedBlobPageTable {
             prev_end = range.end;
         }
         if !in_order_disjoint {
-            let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(host_ranges.len());
-            for range in host_ranges {
-                sorted.push((range.start, range.end));
-            }
-            sorted.sort_unstable_by_key(|&(start, _)| start);
-            for pair in sorted.windows(2) {
-                if pair[1].0 < pair[0].1 {
-                    return Err(format!(
-                        "host NVENC spans alias internally {:#x}..{:#x} and {:#x}..{:#x}",
-                        pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                    ));
-                }
-            }
+            check_ranges_disjoint_out_of_order(host_ranges, err_host_nvenc_internal_alias)?;
         }
         let resource_id = slot_id.checked_add(1).ok_or_else(|| String::from("slot_id overflow"))?;
         for range in host_ranges {
@@ -2882,9 +3214,11 @@ impl FenceSubmissionLedger {
         }
         let client_count = self.inflight.iter().filter(|f| f.grant == grant).count();
         if client_count >= MAX_INFLIGHT_FENCES_PER_CLIENT {
-            return Err(format!(
-                "client in-flight fence limit ({MAX_INFLIGHT_FENCES_PER_CLIENT}) reached"
-            ));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("client in-flight fence limit (");
+            push_u64_dec(&mut msg, MAX_INFLIGHT_FENCES_PER_CLIENT as u64);
+            msg.push_str(") reached");
+            return Err(msg);
         }
 
         // Check existing queue monotonicity or queue capacity BEFORE allocating any context slot
@@ -2906,14 +3240,23 @@ impl FenceSubmissionLedger {
         if let Some(idx) = existing_wm_idx {
             let last = self.watermarks[idx].last_submitted_fence;
             if guest_fence_id <= last {
-                return Err(format!(
-                    "non-monotonic fence {guest_fence_id} <= {last} on ctx={ctx_id} ring={ring_idx}"
-                ));
+                let mut msg = String::with_capacity(64);
+                msg.push_str("non-monotonic fence ");
+                push_u64_dec(&mut msg, guest_fence_id);
+                msg.push_str(" <= ");
+                push_u64_dec(&mut msg, last);
+                msg.push_str(" on ctx=");
+                push_u64_dec(&mut msg, u64::from(ctx_id));
+                msg.push_str(" ring=");
+                push_u64_dec(&mut msg, u64::from(ring_idx));
+                return Err(msg);
             }
         } else if queue_count >= MAX_QUEUES_PER_CLIENT {
-            return Err(format!(
-                "client fence queue limit ({MAX_QUEUES_PER_CLIENT}) reached"
-            ));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("client fence queue limit (");
+            push_u64_dec(&mut msg, MAX_QUEUES_PER_CLIENT as u64);
+            msg.push_str(") reached");
+            return Err(msg);
         }
 
         let service_fence_id = self.next_service_fence_id.max(1);
@@ -3055,7 +3398,11 @@ impl FenceSubmissionLedger {
             ));
         }
         let Some(ctx_generation) = self.active_ctx_generation(grant, ctx_id) else {
-            return Err(format!("context {ctx_id} is not active"));
+            let mut msg = String::with_capacity(32);
+            msg.push_str("context ");
+            push_u64_dec(&mut msg, u64::from(ctx_id));
+            msg.push_str(" is not active");
+            return Err(msg);
         };
         let matched = self
             .completed
@@ -3074,9 +3421,18 @@ impl FenceSubmissionLedger {
         if matched {
             Ok(())
         } else {
-            Err(format!(
-                "exact fence {guest_fence_id} not completed on ctx={ctx_id} ring={ring_idx} for resource {resource_id} mapping_generation {current_mapping_generation}"
-            ))
+            let mut msg = String::with_capacity(112);
+            msg.push_str("exact fence ");
+            push_u64_dec(&mut msg, guest_fence_id);
+            msg.push_str(" not completed on ctx=");
+            push_u64_dec(&mut msg, u64::from(ctx_id));
+            msg.push_str(" ring=");
+            push_u64_dec(&mut msg, u64::from(ring_idx));
+            msg.push_str(" for resource ");
+            push_u64_dec(&mut msg, u64::from(resource_id));
+            msg.push_str(" mapping_generation ");
+            push_u64_dec(&mut msg, current_mapping_generation);
+            Err(msg)
         }
     }
 

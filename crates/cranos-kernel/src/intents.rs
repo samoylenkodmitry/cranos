@@ -2,7 +2,6 @@
 //! MIME/verb bindings in `/esp/CRANCFG.DAT`, and single-file capability handoffs
 //! to isolated Linux containers.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
@@ -13,6 +12,10 @@ use cranos_runtime::desktop_services_hotpath::{
 use cranos_runtime::intent::{
     IntentBinding, IntentResolution, IntentTarget, IntentVerb, MAX_INTENT_FILE_BYTES, MediaType,
     NativeHandler, describe_binary_preview, resolve_intent_for_kind, sanitize_open_filename,
+};
+use cranos_runtime::kernel_driver_build_intents_hotpath::{
+    assign_str_reusing_capacity, format_intent_launched_grant, format_intent_launched_tmp,
+    format_intent_legacy_cap_err, format_intent_opened_grant, format_intent_opened_tmp,
 };
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     IntentDefaultTarget, join2, join3, parse_intent_default_json, parse_intent_dispatch_json,
@@ -123,7 +126,7 @@ pub fn poll_kept_opens(shared: &Rc<RefCell<UiShared>>) -> bool {
         return false;
     };
     let mut s = shared.borrow_mut();
-    s.files.status = text.clone();
+    s.files.status.clone_from(&text);
     s.desktop.show_toast(text, now);
     s.notify();
     true
@@ -217,16 +220,18 @@ fn dispatch(
     check_path(p)?;
 
     let res = resolve_for_path(p, explicit_verb);
+    let media = res.media;
+    let verb = res.verb;
     let target = explicit_target.unwrap_or_else(|| res.default.clone());
     {
         let mut s = shared.borrow_mut();
-        s.files.selected_path = String::from(p);
-        s.files.intent_resolution = Some(res.clone());
+        assign_str_reusing_capacity(&mut s.files.selected_path, p);
+        s.files.intent_resolution = Some(res);
     }
 
     let detail = match &target {
         IntentTarget::Native(NativeHandler::FilesPreview) => {
-            if res.media == MediaType::Directory {
+            if media == MediaType::Directory {
                 let entries = desktop::list_any_dir(p)?;
                 let mut s = shared.borrow_mut();
                 s.files.enter(String::from(p), entries);
@@ -234,9 +239,9 @@ fn dispatch(
                 s.notify();
                 join3("opened directory ", p, " in Files")
             } else {
-                let text = preview_text(p, res.media)?;
-                show_preview(p, res.media, text, &mut shared.borrow_mut());
-                join3("previewed ", res.media.mime(), " in Files")
+                let text = preview_text(p, media)?;
+                show_preview(p, media, text, &mut shared.borrow_mut());
+                join3("previewed ", media.mime(), " in Files")
             }
         }
         IntentTarget::Native(NativeHandler::CodeEditor) => {
@@ -299,18 +304,19 @@ fn dispatch(
                 .find(|(_, e)| container_key_eq(e, key))
                 .ok_or_else(|| join3("container '", key, "' is not installed in LINUX.CFG"))?;
             if !entry.allow_grants {
-                return Err(format!(
-                    "container '{}' has Files open grants disabled in policy",
-                    entry.label
+                return Err(join3(
+                    "container '",
+                    &entry.label,
+                    "' has Files open grants disabled in policy",
                 ));
             }
-            let is_dir = res.media == MediaType::Directory;
+            let is_dir = media == MediaType::Directory;
             let host_target = parse_host_path(p).ok();
             let host_grantable = host_target.is_some();
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             let image = open_wait::image(idx, entry, waited);
             let access = match host_target {
-                Some(host) if res.media.is_editable() && image == Image::Readable => {
+                Some(host) if media.is_editable() && image == Image::Readable => {
                     documents::access(entry, &host, live_window::grant_binding(idx), waited)
                 }
                 _ => Access::Read(String::new()),
@@ -319,9 +325,9 @@ fn dispatch(
                 let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
                 let detail = open_wait::hold(entry, open, base)?;
                 let mut s = shared.borrow_mut();
-                s.files.status = detail.clone();
+                s.files.status.clone_from(&detail);
                 s.notify();
-                return Ok(DispatchOutcome { media: res.media, verb: res.verb, target, detail });
+                return Ok(DispatchOutcome { media, verb, target, detail });
             }
             let grant = PendingGrant {
                 host_path: String::from(p),
@@ -338,11 +344,11 @@ fn dispatch(
             {
                 live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
-                s.files.status = status.clone();
+                s.files.status.clone_from(&status);
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
-                format!("opened {grant_path} (zero-copy grant) in running {}. {status}", entry.label)
+                format_intent_opened_grant(&grant_path, &entry.label, &status)
             } else if host_grantable
                 && !live_window::is_app_running(idx)
                 && (image == Image::Unreadable || crate::ext4::container_image_has_vfs_ro(&entry.disk()))
@@ -354,16 +360,17 @@ fn dispatch(
                     return Err(String::from(err));
                 }
                 let mut s = shared.borrow_mut();
-                s.files.status = status.clone();
+                s.files.status.clone_from(&status);
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
-                format!("launched {} ({launch}) with live zero-copy grant for {p}. {status}", entry.label)
+                format_intent_launched_grant(&entry.label, &launch, p, &status)
             } else if is_dir {
                 check_not_running(idx, entry)?;
-                return Err(format!(
-                    "opening directories in '{}' requires /mnt/vfs_ro in the container image",
-                    entry.label
+                return Err(join3(
+                    "opening directories in '",
+                    &entry.label,
+                    "' requires /mnt/vfs_ro in the container image",
                 ));
             } else {
                 // 3. Legacy fallback for older container images lacking /mnt/vfs_ro.
@@ -371,10 +378,7 @@ fn dispatch(
                 let (bytes, total) = desktop::read_any_bytes(p, MAX_INTENT_FILE_BYTES + 1)?;
                 if total as usize > MAX_INTENT_FILE_BYTES || bytes.len() > MAX_INTENT_FILE_BYTES {
                     check_not_running(idx, entry)?;
-                    return Err(format!(
-                        "file exceeds {} MiB legacy handoff cap (update container image with /mnt/vfs_ro for unlimited zero-copy opens)",
-                        MAX_INTENT_FILE_BYTES >> 20
-                    ));
+                    return Err(format_intent_legacy_cap_err(MAX_INTENT_FILE_BYTES >> 20));
                 }
                 match live_window::deliver_open_file_to_running(idx, &rel, bytes) {
                     Ok(_binding) => {
@@ -384,7 +388,7 @@ fn dispatch(
                         s.desktop.open_or_focus(AppId::Guest);
                         s.actions.push(UiAction::WinOpen(AppId::Guest));
                         s.notify();
-                        format!("opened /tmp/{rel} in running {}", entry.label)
+                        format_intent_opened_tmp(&rel, &entry.label)
                     }
                     Err(bytes) => {
                         check_not_running(idx, entry)?;
@@ -402,7 +406,7 @@ fn dispatch(
                         s.desktop.open_or_focus(AppId::Guest);
                         s.actions.push(UiAction::WinOpen(AppId::Guest));
                         s.notify();
-                        format!("launched {} ({launch}) with /tmp/{rel}", entry.label)
+                        format_intent_launched_tmp(&entry.label, &launch, &rel)
                     }
                 }
             }
@@ -410,8 +414,8 @@ fn dispatch(
     };
 
     Ok(DispatchOutcome {
-        media: res.media,
-        verb: res.verb,
+        media,
+        verb,
         target,
         detail,
     })

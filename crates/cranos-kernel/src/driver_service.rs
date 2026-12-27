@@ -17,7 +17,6 @@
 
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    format,
     string::String,
     vec,
     vec::Vec,
@@ -27,11 +26,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
     DriverLaunchMode, DriverManifest, GrantTable, MAX_INSTALLED_DRIVERS, MAX_RECEIPT_DETAIL_BYTES,
-    driver_elf_filename, truncate_utf8_bytes,
+    truncate_utf8_bytes,
 };
 use cranos_runtime::driver_service::{
     MAX_DRIVER_SERVICES, MAX_SERVICE_RESTARTS, SVC_MAX_COMPLETED_REPLIES, SVC_MAX_PAYLOAD_LEN,
     ServiceChannel, ServiceReply, ServiceRestartPolicy, ServiceRunState, decode_hex_bytes_into,
+};
+use cranos_runtime::kernel_driver_build_intents_hotpath::{
+    format_driver_service_not_running_state, format_driver_service_restarted_detail,
+    format_driver_service_terminated_reason, format_max_driver_services_err,
+    format_path_status_err, format_prefixed_debug, format_usb_iface_claimed_err,
+    parse_driver_service_start_request,
 };
 use cranos_runtime::kernel_services_hotpath::{
     DriverServiceStatusView, DriverServiceStopView, write_driver_service_call_ok_json,
@@ -40,12 +45,14 @@ use cranos_runtime::kernel_services_hotpath::{
     write_driver_service_status_item_json, write_driver_service_stop_ok_json,
     write_driver_service_unknown_reply_json,
 };
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
     format_driver_iommu_quarantine_detail, format_driver_service_fault_detail,
     format_driver_service_stop_detail, format_service_instance_detail,
     parse_driver_service_call_request, parse_driver_service_cancel_request,
     parse_named_driver_request,
 };
+use cranos_runtime::ui_apps_drvhost_hotpath::write_driver_elf_path_from_sha_into;
 use cranos_runtime::worker::{DEFAULT_MEMORY_LIMIT, Workspace};
 
 use crate::driver_host::{
@@ -67,7 +74,7 @@ struct BootServiceTarget {
     elf_sha256: [u8; 32],
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ServiceTeardownSnapshot {
     exit_code: i32,
     fault_vector: Option<u64>,
@@ -226,7 +233,7 @@ impl ManagedService {
             .finish_driver_service(effective_exit, fault_vector, fault_rip);
         drop(run.usb_quiesce);
         let snap = ServiceTeardownSnapshot::from_outcome(&outcome);
-        self.last_teardown = snap.clone();
+        self.last_teardown = snap;
         Some(snap)
     }
 }
@@ -234,18 +241,18 @@ impl ManagedService {
 fn validate_can_start(sup: &ServiceSupervisor, name: &str) -> Result<(), String> {
     if let Some(existing) = sup.services.get(name) {
         if existing.running.is_some() {
-            return Err(format!("driver service '{name}' is already running"));
+            return Err(join3("driver service '", name, "' is already running"));
         }
         if existing.policy.state == ServiceRunState::Quarantined {
-            return Err(format!(
-                "driver service '{name}' is hardware-quarantined until reboot"
+            return Err(join3(
+                "driver service '",
+                name,
+                "' is hardware-quarantined until reboot",
             ));
         }
     }
     if sup.active_or_reserved_count(Some(name)) >= MAX_DRIVER_SERVICES {
-        return Err(format!(
-            "maximum persistent driver services ({MAX_DRIVER_SERVICES}) reached"
-        ));
+        return Err(format_max_driver_services_err(MAX_DRIVER_SERVICES));
     }
     Ok(())
 }
@@ -371,9 +378,7 @@ impl ServiceSupervisor {
             };
             for &(inst, iface) in requested {
                 if run.pinned_usb.contains(&(inst, iface)) {
-                    return Err(format!(
-                        "USB interface (instance={inst}, iface={iface}) already claimed by active driver service '{name}'"
-                    ));
+                    return Err(format_usb_iface_claimed_err(inst, iface, Some(name)));
                 }
             }
         }
@@ -402,15 +407,13 @@ fn load_verified_service_elf(manifest: &DriverManifest) -> Result<Vec<u8>, Strin
     let iommu_ok = driver_host::iommu_pci_isolatable();
     manifest
         .validate(iommu_ok)
-        .map_err(|e| format!("service manifest policy rejected: {e:?}"))?;
-    let elf_path = format!(
-        "/esp/EFI/cranos/{}",
-        driver_elf_filename(&manifest.elf_sha256)
-    );
+        .map_err(|e| format_prefixed_debug("service manifest policy rejected: ", &e))?;
+    let mut elf_path = String::with_capacity(28);
+    write_driver_elf_path_from_sha_into(&mut elf_path, &manifest.elf_sha256);
     let elf = fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES)
-        .map_err(|e| format!("service driver binary {elf_path} unreadable: {e}"))?;
+        .map_err(|e| format_path_status_err("service driver binary ", &elf_path, " unreadable: ", e))?;
     if sha256(&elf) != manifest.elf_sha256 {
-        return Err(format!("SHA-256 mismatch on {elf_path}"));
+        return Err(join2("SHA-256 mismatch on ", &elf_path));
     }
     Ok(elf)
 }
@@ -420,17 +423,21 @@ fn load_verified_service_manifest_and_elf(
     expected_identity: Option<(u32, [u8; 32])>,
 ) -> Result<(DriverManifest, Vec<u8>), String> {
     let manifest = driver_host::installed_manifest_for_service(name)
-        .ok_or_else(|| format!("driver '{name}' is not installed"))?;
+        .ok_or_else(|| join3("driver '", name, "' is not installed"))?;
     if manifest.launch_mode != DriverLaunchMode::Service {
-        return Err(format!(
-            "driver '{name}' is not installed with launch_mode='service'"
+        return Err(join3(
+            "driver '",
+            name,
+            "' is not installed with launch_mode='service'",
         ));
     }
     if let Some((exp_rev, exp_sha)) = expected_identity
         && (manifest.revision != exp_rev || manifest.elf_sha256 != exp_sha)
     {
-        return Err(format!(
-            "installed identity for '{name}' changed before service start"
+        return Err(join3(
+            "installed identity for '",
+            name,
+            "' changed before service start",
         ));
     }
     let elf = load_verified_service_elf(&manifest)?;
@@ -561,7 +568,7 @@ pub(crate) fn poll() -> bool {
             let entry = sup
                 .services
                 .entry(manifest.name.clone())
-                .or_insert_with(|| ManagedService::new(&manifest, args.clone()));
+                .or_insert_with(|| ManagedService::new(&manifest, Vec::new()));
             entry.revision = manifest.revision;
             entry.elf_sha256 = manifest.elf_sha256;
             entry.args = args;
@@ -589,7 +596,6 @@ pub(crate) fn poll() -> bool {
                     }
                 }
                 Err(err) => {
-                    entry.last_error = Some(err.clone());
                     if entry.policy.state != ServiceRunState::Quarantined {
                         entry.policy.state = ServiceRunState::Faulted;
                     }
@@ -605,6 +611,7 @@ pub(crate) fn poll() -> bool {
                         None,
                         truncate_utf8_bytes(&err, MAX_RECEIPT_DETAIL_BYTES),
                     );
+                    entry.last_error = Some(err);
                 }
             }
         }
@@ -632,7 +639,7 @@ pub(crate) fn poll() -> bool {
             };
             let launch_res = load_verified_service_manifest_and_elf(&name, Some((rev, sha)))
                 .and_then(|(manifest, elf)| {
-                    let run = spawn_service_process(&sup, &manifest, &elf, args.clone())?;
+                    let run = spawn_service_process(&sup, &manifest, &elf, args)?;
                     Ok((manifest, run))
                 });
             if let Some(svc) = sup.services.get_mut(&name) {
@@ -655,15 +662,15 @@ pub(crate) fn poll() -> bool {
                             &manifest,
                             true,
                             None,
-                            format!(
-                                "restarted attempt {}/{} (instance={inst})",
-                                svc.policy.restarts, svc.policy.max_restarts
+                            format_driver_service_restarted_detail(
+                                svc.policy.restarts,
+                                svc.policy.max_restarts,
+                                inst,
                             ),
                         );
                         busy = true;
                     }
                     Err(err) => {
-                        svc.last_error = Some(err.clone());
                         let dec = svc.policy.on_restart_failed(now_ns, false);
                         kprintln!(
                             "[driver] service '{}' restart failed: {} -> {:?}",
@@ -671,6 +678,7 @@ pub(crate) fn poll() -> bool {
                             err,
                             dec
                         );
+                        svc.last_error = Some(err);
                     }
                 }
             }
@@ -741,10 +749,7 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
             fault_vector,
             fault_rip,
         }) => {
-            let reason = match fault_vector {
-                Some(v) => format!("service crashed (fault vector {v})"),
-                None => format!("service exited (code {exit_code})"),
-            };
+            let reason = format_driver_service_terminated_reason(exit_code, fault_vector);
             // CRITICAL: teardown_running revokes every grant, tears down PCI/IOMMU/MSI,
             // quiesces USB, and frees all Ring-3 pages BEFORE restart policy runs.
             let snap = svc
@@ -752,7 +757,6 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
                 .unwrap_or_default();
             let hw_quarantined = snap.hardware_quarantined();
             let dec = svc.policy.on_unexpected_exit(now_ns, hw_quarantined);
-            svc.last_error = Some(reason.clone());
             kprintln!(
                 "[driver] service '{}' terminated exit={} fault={:?} revoked={} active_grants_after={} leaked={} hw_quarantined={} -> {:?}",
                 name,
@@ -779,6 +783,7 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
                     ),
                 );
             }
+            svc.last_error = Some(reason);
         }
         Err(err) => {
             let snap = svc.teardown_running(-1, None, 0, &err).unwrap_or_default();
@@ -792,14 +797,10 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
 
 /// Starts a persistent Ring-3 driver service for an installed `launch_mode == Service` driver.
 pub fn start_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid service_start JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("service_start payload must be a JSON object"));
-    }
-    let name = driver_host::req_str(&parsed, "name")?;
-    let explicit_args = driver_host::opt_string_array(&parsed, "args")?;
-    let args = explicit_args.unwrap_or_else(|| default_service_args(name));
+    let mut scratch = String::new();
+    let req = parse_driver_service_start_request(body, &mut scratch)?;
+    let name = req.name;
+    let args = req.args.unwrap_or_else(|| default_service_args(name));
 
     validate_can_start(&supervisor(), name)?;
     let (manifest, elf) = load_verified_service_manifest_and_elf(name, None)?;
@@ -813,7 +814,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let entry = sup
         .services
         .entry(manifest.name.clone())
-        .or_insert_with(|| ManagedService::new(&manifest, args.clone()));
+        .or_insert_with(|| ManagedService::new(&manifest, Vec::new()));
     entry.policy.on_manual_start()?;
     entry.revision = manifest.revision;
     entry.elf_sha256 = manifest.elf_sha256;
@@ -888,7 +889,7 @@ pub fn stop_json(body: &str) -> Result<String, String> {
                 0,
             )
         } else {
-            return Err(format!("driver service '{name}' is not registered"));
+            return Err(join3("driver service '", name, "' is not registered"));
         };
     drop(sup);
 
@@ -967,12 +968,12 @@ pub fn call_json(body: &str) -> Result<String, String> {
     };
 
     let Some(svc) = sup.services.get_mut(name) else {
-        return Err(format!("driver service '{name}' is not running"));
+        return Err(join3("driver service '", name, "' is not running"));
     };
     let Some(run) = svc.running.as_mut() else {
-        return Err(format!(
-            "driver service '{name}' is not running (state={})",
-            svc.policy.state.as_str()
+        return Err(format_driver_service_not_running_state(
+            name,
+            svc.policy.state.as_str(),
         ));
     };
     let req_id = NEXT_SERVICE_REQ_ID.fetch_add(1, Ordering::Relaxed);

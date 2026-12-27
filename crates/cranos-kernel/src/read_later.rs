@@ -40,6 +40,14 @@ pub(crate) fn ask(request: impl FnOnce() -> Request) -> Option<Result<VfsMessage
     Some(ANSWERS.lock().as_mut()?.ask(request()))
 }
 
+/// The number of errors of this look so far, see [`Answers::failures`]. `None`: no look runs.
+pub(crate) fn failures() -> Option<usize> {
+    if !READING.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(ANSWERS.lock().as_ref()?.failures())
+}
+
 pub(crate) fn is_reading() -> bool {
     READING.load(Ordering::Acquire)
 }

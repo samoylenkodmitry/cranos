@@ -5,6 +5,7 @@
 //!   and high-speed DMA streaming directly into the 2 MiB-aligned Model Arena.
 //! - Read-only LLM file exploration tools (`list_files`, `read_file`, `search_files`).
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -37,6 +38,7 @@ use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{
     MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_TYPES_BYTES, Opens, ProgramTypes, described_by_entries,
 };
+use cranos_runtime::read_later::Kept;
 use cranos_runtime::storage_fs_hotpath::{
     Ext4DirEntryIter, PathComponents, TextPreviewWindow, ascii_contains_ignore_case,
     find_ext4_dir_entry_multi_block, peek_gguf_metadata_borrowed, scan_ext4_etc_markers,
@@ -46,6 +48,7 @@ use cranos_runtime::storage_service::Ext4Part;
 
 use crate::block;
 use crate::kprintln;
+use crate::sync::SpinMutex;
 
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
@@ -1813,9 +1816,12 @@ fn valid_ident(s: &str) -> bool {
     ext4_is_valid_container_ident(s)
 }
 
+/// The superblock has this size and also starts at this byte.
+const SUPERBLOCK: usize = 1024;
+
 fn nested_parse_super(file: &mut crate::svm_mmio::GuestDiskFile) -> Option<Ext4Super> {
-    let mut sb = [0u8; 1024];
-    (file.read_at(1024, &mut sb).ok()? == sb.len()).then(|| parse_super(&sb))?
+    let mut sb = [0u8; SUPERBLOCK];
+    (file.read_at(SUPERBLOCK as u64, &mut sb).ok()? == sb.len()).then(|| parse_super(&sb))?
 }
 
 fn nested_read_inode(
@@ -2155,6 +2161,34 @@ pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     .is_some()
 }
 
+/// The content of an image: the stamp of its file and the superblock inside. Linux changes the superblock when
+/// it writes to a mounted image. A guest writes to the image without a change of the file times.
+type ImageMark = (String, Box<[u8; SUPERBLOCK]>);
+
+static LOOKED: SpinMutex<Kept<ImageMark, Option<DiscoveredContainerImage>>> = SpinMutex::new(Kept::new());
+
+/// Reads an image once for each content of it.
+fn look_into_image(image: &str, path: String, size: u64) -> Option<DiscoveredContainerImage> {
+    let file = OpenFile::open(&path).ok()?;
+    let stamp = file.stamp().ok()?;
+    let mut file = crate::svm_mmio::GuestDiskFile::ext4(file);
+    let mut superblock = Box::new([0; SUPERBLOCK]);
+    if file.read_at(SUPERBLOCK as u64, &mut superblock[..]).ok()? != SUPERBLOCK {
+        return None;
+    }
+    let mark = (stamp, superblock);
+    if let Some(found) = LOOKED.lock().get(&path, &mark) {
+        return found.clone();
+    }
+    let failures = crate::read_later::failures();
+    let found = inspect_container_image(file, String::from(image), path.clone(), size);
+    // A part of the data can be missing, and the look comes again.
+    if failures.is_some() && failures == crate::read_later::failures() {
+        LOOKED.lock().put(&path, mark, found.clone());
+    }
+    found
+}
+
 /// Scans `vol0:/cranos/*.img` for installed CranOS Linux container ext4 images and inspects
 /// their `/apps/*.sh` entrypoints and `/etc/cran-*` capability markers read-only.
 pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
@@ -2173,11 +2207,7 @@ pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
             continue;
         }
         let path = image_disk(stem);
-        let Ok(file) = OpenFile::open(&path) else {
-            continue;
-        };
-        let file = crate::svm_mmio::GuestDiskFile::ext4(file);
-        if let Some(info) = inspect_container_image(file, String::from(stem), path, entry.size) {
+        if let Some(info) = look_into_image(stem, path, entry.size) {
             out.push(info);
         }
     }

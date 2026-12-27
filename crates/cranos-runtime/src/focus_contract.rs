@@ -1125,21 +1125,32 @@ pub fn window_group_into(
     let Some(target) = windows.iter().find(|w| w.host_id == target) else {
         return;
     };
-    let mut visited = SmallHostIdBuf::new();
-    let mut chain = SmallHostIdBuf::new();
     let same_program =
         |w: &V2WindowEntry| w.session_id == target.session_id && w.run_id == target.run_id;
     let blocked = windows
         .iter()
         .any(|w| same_program(w) && w.modal_scope == ModalScope::Run(target.run_id));
+    let any_owned = windows.iter().any(|w| direct_owner_of(w).is_some());
+    if !any_owned {
+        for w in windows {
+            if (blocked && same_program(w)) || w.host_id == target.host_id {
+                out.push(w.host_id);
+            }
+        }
+        return;
+    }
+    let mut visited = SmallHostIdBuf::new();
+    let mut chain = SmallHostIdBuf::new();
     let owner = if direct_owner_of(target).is_none() {
         target.host_id
     } else {
         top_owner_of(windows, target.host_id, &mut visited, &mut chain)
     };
-    for w in windows {
+    for (idx, w) in windows.iter().enumerate() {
         let in_group = (blocked && same_program(w))
-            || if direct_owner_of(w).is_none() {
+            || if direct_owner_of(w).is_none()
+                && !windows[..idx].iter().any(|p| p.host_id == w.host_id)
+            {
                 w.host_id == owner
             } else {
                 top_owner_of(windows, w.host_id, &mut visited, &mut chain) == owner

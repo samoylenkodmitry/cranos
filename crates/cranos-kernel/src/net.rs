@@ -4326,6 +4326,17 @@ impl NetStack {
                 }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
+        } else if method == "GET" && path_base == "/ring3_ui/status" {
+            let body = crate::ring3_ui_host::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/ring3_ui/exec_elf" {
+            let (ok, body) = crate::ring3_ui_host::exec_ring3_ui_elf_json(body_part);
+            let status = if ok {
+                "200 OK"
+            } else {
+                "422 Unprocessable Entity"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/toolchain/differential/status" {
             let body = crate::compiler_differential::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -187,6 +187,7 @@ mod remote_window;
 mod render_bench;
 mod resource_quota;
 mod ring0;
+mod ring3_ui_host;
 mod s3_device_policy;
 mod s3_sleep;
 mod sandbox;

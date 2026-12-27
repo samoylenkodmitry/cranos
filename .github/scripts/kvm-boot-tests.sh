@@ -265,6 +265,7 @@ toolchain() {
 programs() {
   queue_boot launch "${efi[@]}" --app dist/cranos-user.elf --clock dist/cadence.elf --capture "$tmp/launch"
   queue_boot input "${efi[@]}" --app dist/input.elf --capture "$tmp/input"
+  queue_boot ring3_ui_elf "${efi[@]}" --liquid-app dist/liquid-ui.elf --cranscript-app dist/cranscript-ui.elf --capture "$tmp/ring3-ui"
   drain_parallel 2
   boot frame "${efi[@]}" --app dist/cadence.elf --stalled dist/stalled.elf --store dist/private.elf \
     --capture "$tmp/frames"

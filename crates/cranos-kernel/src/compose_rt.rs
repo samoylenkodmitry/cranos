@@ -18,7 +18,9 @@ use std::sync::Mutex;
 
 use cranpose::{
     BasicTextField, CornerRadii, DrawScope, GraphicsLayer, Stroke, TextFieldState, WindowConfig,
-    WindowModifierExt, WindowResizeDirection, prelude::*, rememberMutableStateOf,
+    WindowModifierExt, WindowResizeDirection,
+    prelude::*,
+    rememberMutableStateOf,
     text::{FontWeight, TextUnit},
 };
 
@@ -38,6 +40,12 @@ use cranos_runtime::compose_shell_files_hotpath::{
     write_compose_spawn_json_into, write_compose_undo_ok_into, write_prefixed_str_into,
     write_quoted_field_error_into,
 };
+use cranos_runtime::generated_app::{
+    AppEvaluator, AppHost, AppRegistry, AppRights, AppStateSnapshot, CandidateSpec, EvaluatedFrame,
+    FakeClock, InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic, PreviewInteraction,
+    PreviewServices, RecordedTelemetry, StateValue, authorize_intrinsic,
+};
+use cranos_runtime::kernel_60hz_pass3_compose_vr_livewin_hotpath::format_compose_cell_key_stack;
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     ComposeSlotIndex, compose_eval_easing, compose_hsv_to_rgba, compose_ink_is_dark,
     compose_next_node_key, parse_compose_hex_color, push_i64_dec, validate_compose_app_name,
@@ -51,7 +59,6 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_compose_unknown_ns_method_into, write_compose_unknown_sensor_into,
     write_scoped_i64_key_into,
 };
-use cranos_runtime::kernel_60hz_pass3_compose_vr_livewin_hotpath::format_compose_cell_key_stack;
 use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
     ComposeSnapshotHasher, collect_unique_app_tabs_into, str_slice_differs,
 };
@@ -60,11 +67,6 @@ use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     write_compose_tab_tag_into,
 };
 use cranos_runtime::kernel_ui_registry_launcher_hotpath::StackOrSpillList;
-use cranos_runtime::generated_app::{
-    AppEvaluator, AppHost, AppRegistry, AppRights, AppStateSnapshot, CandidateSpec,
-    EvaluatedFrame, FakeClock, InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic,
-    PreviewInteraction, PreviewServices, RecordedTelemetry, StateValue, authorize_intrinsic,
-};
 use cranos_runtime::lifecycle::{ActionId, Command, InstanceId};
 use cranos_runtime::tasks::{ActionCaller, Sensor};
 use cranos_runtime::ui_frame_hotpath::{
@@ -72,7 +74,7 @@ use cranos_runtime::ui_frame_hotpath::{
 };
 use cranos_shell::controls::{Action as Click, ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::{self, palette, radius, size, space, text};
-use cranpose::{rememberWindowStateAt};
+use cranpose::rememberWindowStateAt;
 
 const APP_DIR_PREFIX: &str = "/ram/apps/";
 const APP_EXT: &str = ".cp.cs";
@@ -212,14 +214,27 @@ pub fn list_saved_apps() -> Vec<String> {
     names
 }
 
-/// Check direct control names before publishing a new revision or writing RAM.
-/// Include user functions and callbacks, without invoking their bodies in preview.
 fn parse_app(code: &str) -> Result<Rc<ScriptProgram>, String> {
     let program = parse_program(code)?;
     program.check_constructors(&[
-        "Modifier", "TextStyle", "Column", "Row", "Box", "Card", "Surface",
-        "Spacer", "Divider", "Text", "Button", "TextField", "ProgressBar",
-        "Slider", "Switch", "Checkbox", "Canvas", "LazyColumn",
+        "Modifier",
+        "TextStyle",
+        "Column",
+        "Row",
+        "Box",
+        "Card",
+        "Surface",
+        "Spacer",
+        "Divider",
+        "Text",
+        "Button",
+        "TextField",
+        "ProgressBar",
+        "Slider",
+        "Switch",
+        "Checkbox",
+        "Canvas",
+        "LazyColumn",
     ])?;
     Ok(program)
 }
@@ -239,16 +254,17 @@ fn ensure_app_registered(mgr: &mut ComposeManager, target: &str) -> Result<Strin
     if mgr.registry.app(&clean).is_some() {
         return Ok(clean);
     }
-    let (code, persist_ram) = if clean == "showcase" && cranscript::ram_read(&app_ram_path("showcase")).is_none() {
-        (String::from(STARTER_SHOWCASE), false)
-    } else {
-        let raw = cranscript::ram_read(&app_ram_path(&clean)).ok_or_else(|| {
-            let mut err = String::with_capacity(24 + clean.len());
-            write_compose_app_not_found_into(&mut err, &clean);
-            err
-        })?;
-        (raw, true)
-    };
+    let (code, persist_ram) =
+        if clean == "showcase" && cranscript::ram_read(&app_ram_path("showcase")).is_none() {
+            (String::from(STARTER_SHOWCASE), false)
+        } else {
+            let raw = cranscript::ram_read(&app_ram_path(&clean)).ok_or_else(|| {
+                let mut err = String::with_capacity(24 + clean.len());
+                write_compose_app_not_found_into(&mut err, &clean);
+                err
+            })?;
+            (raw, true)
+        };
     let mut evaluator = KernelComposeEvaluator::default();
     let mut services = PreviewServices::new(
         AppRights::standard_ui(),
@@ -274,7 +290,11 @@ fn ensure_app_registered(mgr: &mut ComposeManager, target: &str) -> Result<Strin
     mgr.registry
         .commit_candidate(
             verified,
-            if persist_ram { persist_to_ram } else { persist_noop },
+            if persist_ram {
+                persist_to_ram
+            } else {
+                persist_noop
+            },
         )
         .map_err(|d| preview_diagnostic_string(&d))?;
     mgr.set_last_eval(&clean, frame);
@@ -291,7 +311,10 @@ impl ComposeManager {
     }
 
     fn last_eval(&self, name: &str) -> Option<&EvaluatedFrame> {
-        self.last_evals.iter().find(|(n, _)| n == name).map(|(_, f)| f)
+        self.last_evals
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, f)| f)
     }
 }
 
@@ -308,7 +331,9 @@ pub fn select_app(name: &str) -> Result<(), String> {
 
 fn reset_app_state(name: &str) {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = mgr.registry.update_live_state(name, AppStateSnapshot::new(1));
+    let _ = mgr
+        .registry
+        .update_live_state(name, AppStateSnapshot::new(1));
     mgr.state_gen = mgr.state_gen.saturating_add(1);
     SOURCE_REV.fetch_add(1, Ordering::AcqRel);
     NEEDS_RECOMPOSE.store(true, Ordering::Release);
@@ -321,16 +346,26 @@ fn sync_live_snapshot(name: &str, snap: AppStateSnapshot) {
 
 fn sync_instance_snapshot(instance_id: u64, snap: AppStateSnapshot) {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = mgr.registry.update_instance_state(InstanceId(instance_id), snap);
+    let _ = mgr
+        .registry
+        .update_instance_state(InstanceId(instance_id), snap);
 }
 
 fn undo_app(name: &str) -> Result<String, String> {
     let clean = sanitize_name(name)?;
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    let persist_ram = !(clean == "showcase" && cranscript::ram_read(&app_ram_path("showcase")).is_none());
+    let persist_ram =
+        !(clean == "showcase" && cranscript::ram_read(&app_ram_path("showcase")).is_none());
     let receipt = mgr
         .registry
-        .undo(&clean, if persist_ram { persist_to_ram } else { persist_noop })
+        .undo(
+            &clean,
+            if persist_ram {
+                persist_to_ram
+            } else {
+                persist_noop
+            },
+        )
         .map_err(|d| preview_diagnostic_string(&d))?;
     mgr.active_name = Some(clean.clone());
     mgr.state_gen = mgr.state_gen.saturating_add(1);
@@ -608,19 +643,19 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     FakeClock::new(now_ms()),
                     RecordedTelemetry::default(),
                 );
-                let frame = match evaluator.invoke_control(
-                    &code,
-                    ctrl,
-                    input,
-                    &mut state,
-                    &mut services,
-                ) {
-                    Ok(f) => f,
-                    Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
-                };
+                let frame =
+                    match evaluator.invoke_control(&code, ctrl, input, &mut state, &mut services) {
+                        Ok(f) => f,
+                        Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
+                    };
                 let _ = mgr.registry.update_live_state(&target, state);
                 let mut out = String::with_capacity(96 + target.len() + frame.texts.len() * 24);
-                write_compose_invoke_app_json_into(&target, frame.node_count, &frame.texts, &mut out);
+                write_compose_invoke_app_json_into(
+                    &target,
+                    frame.node_count,
+                    &frame.texts,
+                    &mut out,
+                );
                 mgr.set_last_eval(&target, frame);
                 mgr.state_gen = mgr.state_gen.saturating_add(1);
                 SOURCE_REV.fetch_add(1, Ordering::AcqRel);
@@ -1098,7 +1133,8 @@ impl PersistentStore {
         self.effect_index.clear();
         for i in 0..self.effects.len() {
             let effects = &self.effects;
-            self.effect_index.insert_index(i, |idx| effects[idx].0.as_str());
+            self.effect_index
+                .insert_index(i, |idx| effects[idx].0.as_str());
         }
         self.states.clear();
         self.anims.clear();
@@ -1171,7 +1207,8 @@ impl PersistentStore {
         let idx = self.remembers.len();
         self.remembers.push((key, val));
         let remembers = &self.remembers;
-        self.remember_index.insert_index(idx, |i| remembers[i].0.as_str());
+        self.remember_index
+            .insert_index(idx, |i| remembers[i].0.as_str());
     }
 
     fn find_remember(&self, key: &str) -> Option<Val> {
@@ -1183,7 +1220,10 @@ impl PersistentStore {
 
     fn put_remember(&mut self, key: String, val: Val) {
         let remembers = &self.remembers;
-        if let Some(idx) = self.remember_index.lookup(&key, |i| remembers[i].0.as_str()) {
+        if let Some(idx) = self
+            .remember_index
+            .lookup(&key, |i| remembers[i].0.as_str())
+        {
             self.remembers[idx].1 = val;
         } else {
             self.push_remember_indexed(key, val);
@@ -1232,7 +1272,10 @@ impl FrameArena {
     }
 
     fn push_key_index(&mut self, index: usize) {
-        let mut seg = self.key_seg_pool.pop().unwrap_or_else(|| String::with_capacity(12));
+        let mut seg = self
+            .key_seg_pool
+            .pop()
+            .unwrap_or_else(|| String::with_capacity(12));
         seg.clear();
         cranos_runtime::openai_sse::push_u64_dec(&mut seg, index as u64);
         self.key_prefix.push(seg);
@@ -1288,14 +1331,20 @@ impl FrameArena {
     }
 
     fn push_key_str(&mut self, raw: &str) {
-        let mut seg = self.key_seg_pool.pop().unwrap_or_else(|| String::with_capacity(raw.len()));
+        let mut seg = self
+            .key_seg_pool
+            .pop()
+            .unwrap_or_else(|| String::with_capacity(raw.len()));
         seg.clear();
         seg.push_str(raw);
         self.key_prefix.push(seg);
     }
 
     fn push_key_i64(&mut self, value: i64) {
-        let mut seg = self.key_seg_pool.pop().unwrap_or_else(|| String::with_capacity(12));
+        let mut seg = self
+            .key_seg_pool
+            .pop()
+            .unwrap_or_else(|| String::with_capacity(12));
         seg.clear();
         push_i64_dec(&mut seg, value);
         self.key_prefix.push(seg);
@@ -1372,7 +1421,10 @@ impl FrameArena {
         if (id & TAG_MASK) == TAG_BRUSH {
             self.brushes.get((id & IDX_MASK) as usize).cloned()
         } else if (id & TAG_MASK) == TAG_COLOR {
-            self.colors.get((id & IDX_MASK) as usize).copied().map(Brush::solid)
+            self.colors
+                .get((id & IDX_MASK) as usize)
+                .copied()
+                .map(Brush::solid)
         } else {
             None
         }
@@ -1746,9 +1798,13 @@ impl<'h> ComposeHost<'h> {
 
     fn invoke_content_closure(&self, cl: ScriptClosure) {
         let mut child = self.live_child();
-        if let Err(err) =
-            invoke_closure_hosted(&cl, Vec::new(), FRAME_STEP_LIMIT, Rc::clone(&self.steps), &mut child)
-        {
+        if let Err(err) = invoke_closure_hosted(
+            &cl,
+            Vec::new(),
+            FRAME_STEP_LIMIT,
+            Rc::clone(&self.steps),
+            &mut child,
+        ) {
             self.arena.borrow_mut().record_error(err);
         }
     }
@@ -2029,7 +2085,11 @@ impl<'h> ComposeHost<'h> {
                     let idx = (id & IDX_MASK) as usize;
                     let mut cell_key = String::with_capacity(7 + k.len());
                     write_compose_cell_key_into(&k, &mut cell_key);
-                    let sv = h.cells.get(idx).map(|(_, s)| s.clone()).unwrap_or(StateValue::Null);
+                    let sv = h
+                        .cells
+                        .get(idx)
+                        .map(|(_, s)| s.clone())
+                        .unwrap_or(StateValue::Null);
                     if let Some(slot) = h.cells.get_mut(idx) {
                         slot.0 = cell_key.clone();
                     }
@@ -2108,7 +2168,12 @@ impl<'h> ComposeHost<'h> {
     fn parse_container_args(
         &self,
         args: &[Val],
-    ) -> (Modifier, LinearArrangement, Alignment, Option<ScriptClosure>) {
+    ) -> (
+        Modifier,
+        LinearArrangement,
+        Alignment,
+        Option<ScriptClosure>,
+    ) {
         let a = self.arena.borrow();
         let mut modifier = Modifier::empty();
         let mut arr = LinearArrangement::Start;
@@ -2131,15 +2196,33 @@ impl<'h> ComposeHost<'h> {
     fn eval_color_method(&self, name: &str, args: Vec<Val>) -> Result<Val, String> {
         let c = match name {
             "rgb" => color_rgba(
-                args.first().ok_or("Color.rgb(r,g,b)")?.as_i64()?.clamp(0, 255) as u8,
-                args.get(1).ok_or("Color.rgb(r,g,b)")?.as_i64()?.clamp(0, 255) as u8,
-                args.get(2).ok_or("Color.rgb(r,g,b)")?.as_i64()?.clamp(0, 255) as u8,
+                args.first()
+                    .ok_or("Color.rgb(r,g,b)")?
+                    .as_i64()?
+                    .clamp(0, 255) as u8,
+                args.get(1)
+                    .ok_or("Color.rgb(r,g,b)")?
+                    .as_i64()?
+                    .clamp(0, 255) as u8,
+                args.get(2)
+                    .ok_or("Color.rgb(r,g,b)")?
+                    .as_i64()?
+                    .clamp(0, 255) as u8,
                 1.0,
             ),
             "rgba" => color_rgba(
-                args.first().ok_or("Color.rgba(r,g,b,a)")?.as_i64()?.clamp(0, 255) as u8,
-                args.get(1).ok_or("Color.rgba(r,g,b,a)")?.as_i64()?.clamp(0, 255) as u8,
-                args.get(2).ok_or("Color.rgba(r,g,b,a)")?.as_i64()?.clamp(0, 255) as u8,
+                args.first()
+                    .ok_or("Color.rgba(r,g,b,a)")?
+                    .as_i64()?
+                    .clamp(0, 255) as u8,
+                args.get(1)
+                    .ok_or("Color.rgba(r,g,b,a)")?
+                    .as_i64()?
+                    .clamp(0, 255) as u8,
+                args.get(2)
+                    .ok_or("Color.rgba(r,g,b,a)")?
+                    .as_i64()?
+                    .clamp(0, 255) as u8,
                 args.get(3).ok_or("Color.rgba(r,g,b,a)")?.as_f32()?,
             ),
             "hex" => {
@@ -2160,15 +2243,31 @@ impl<'h> ComposeHost<'h> {
                 args.get(3).and_then(|v| v.as_f32().ok()).unwrap_or(1.0),
             ),
             "alpha" => {
-                let base = self.arena.borrow().get_color(args.first().ok_or("Color.alpha(c,a)")?)
+                let base = self
+                    .arena
+                    .borrow()
+                    .get_color(args.first().ok_or("Color.alpha(c,a)")?)
                     .ok_or("first arg must be Color")?;
-                base.with_alpha(args.get(1).ok_or("Color.alpha(c,a)")?.as_f32()?.clamp(0.0, 1.0))
+                base.with_alpha(
+                    args.get(1)
+                        .ok_or("Color.alpha(c,a)")?
+                        .as_f32()?
+                        .clamp(0.0, 1.0),
+                )
             }
             "lerp" => {
                 let arena = self.arena.borrow();
-                let c1 = arena.get_color(args.first().ok_or("Color.lerp(a,b,t)")?).ok_or("expected Color")?;
-                let c2 = arena.get_color(args.get(1).ok_or("Color.lerp(a,b,t)")?).ok_or("expected Color")?;
-                let t = args.get(2).ok_or("Color.lerp(a,b,t)")?.as_f32()?.clamp(0.0, 1.0);
+                let c1 = arena
+                    .get_color(args.first().ok_or("Color.lerp(a,b,t)")?)
+                    .ok_or("expected Color")?;
+                let c2 = arena
+                    .get_color(args.get(1).ok_or("Color.lerp(a,b,t)")?)
+                    .ok_or("expected Color")?;
+                let t = args
+                    .get(2)
+                    .ok_or("Color.lerp(a,b,t)")?
+                    .as_f32()?
+                    .clamp(0.0, 1.0);
                 Color::rgba(
                     c1.r() + (c2.r() - c1.r()) * t,
                     c1.g() + (c2.g() - c1.g()) * t,
@@ -2188,30 +2287,54 @@ impl<'h> ComposeHost<'h> {
     fn eval_brush_method(&self, name: &str, args: Vec<Val>) -> Result<Val, String> {
         let brush = match name {
             "solid" => {
-                let c = self.arena.borrow().get_color(args.first().ok_or("Brush.solid(color)")?)
+                let c = self
+                    .arena
+                    .borrow()
+                    .get_color(args.first().ok_or("Brush.solid(color)")?)
                     .ok_or("expected Color")?;
                 Brush::solid(c)
             }
-            "linear" => Brush::linear_gradient(self.arena.borrow().get_color_list(args.first().ok_or("Brush.linear(colors)")?)?),
+            "linear" => Brush::linear_gradient(
+                self.arena
+                    .borrow()
+                    .get_color_list(args.first().ok_or("Brush.linear(colors)")?)?,
+            ),
             "linear_range" => {
-                let colors = self.arena.borrow().get_color_list(args.first().ok_or("Brush.linear_range(colors,x0,y0,x1,y1)")?)?;
+                let colors = self.arena.borrow().get_color_list(
+                    args.first()
+                        .ok_or("Brush.linear_range(colors,x0,y0,x1,y1)")?,
+                )?;
                 let x0 = args.get(1).ok_or("missing x0")?.as_f32()?;
                 let y0 = args.get(2).ok_or("missing y0")?.as_f32()?;
                 let x1 = args.get(3).ok_or("missing x1")?.as_f32()?;
                 let y1 = args.get(4).ok_or("missing y1")?.as_f32()?;
                 Brush::linear_gradient_range(colors, Point::new(x0, y0), Point::new(x1, y1))
             }
-            "vertical" => Brush::vertical_gradient_default(self.arena.borrow().get_color_list(args.first().ok_or("Brush.vertical(colors)")?)?),
-            "horizontal" => Brush::horizontal_gradient_default(self.arena.borrow().get_color_list(args.first().ok_or("Brush.horizontal(colors)")?)?),
+            "vertical" => Brush::vertical_gradient_default(
+                self.arena
+                    .borrow()
+                    .get_color_list(args.first().ok_or("Brush.vertical(colors)")?)?,
+            ),
+            "horizontal" => Brush::horizontal_gradient_default(
+                self.arena
+                    .borrow()
+                    .get_color_list(args.first().ok_or("Brush.horizontal(colors)")?)?,
+            ),
             "radial" => {
-                let colors = self.arena.borrow().get_color_list(args.first().ok_or("Brush.radial(colors,cx,cy,r)")?)?;
+                let colors = self
+                    .arena
+                    .borrow()
+                    .get_color_list(args.first().ok_or("Brush.radial(colors,cx,cy,r)")?)?;
                 let cx = args.get(1).and_then(|v| v.as_f32().ok()).unwrap_or(0.0);
                 let cy = args.get(2).and_then(|v| v.as_f32().ok()).unwrap_or(0.0);
                 let r = args.get(3).and_then(|v| v.as_f32().ok()).unwrap_or(100.0);
                 Brush::radial_gradient(colors, Point::new(cx, cy), r)
             }
             "sweep" => {
-                let colors = self.arena.borrow().get_color_list(args.first().ok_or("Brush.sweep(colors,cx,cy)")?)?;
+                let colors = self
+                    .arena
+                    .borrow()
+                    .get_color_list(args.first().ok_or("Brush.sweep(colors,cx,cy)")?)?;
                 let cx = args.get(1).and_then(|v| v.as_f32().ok()).unwrap_or(0.0);
                 let cy = args.get(2).and_then(|v| v.as_f32().ok()).unwrap_or(0.0);
                 Brush::sweep_gradient(colors, Point::new(cx, cy))
@@ -2225,7 +2348,12 @@ impl<'h> ComposeHost<'h> {
         Ok(self.arena.borrow_mut().push_brush(brush))
     }
 
-    fn apply_modifier(&mut self, base: Modifier, name: &str, mut args: Vec<Val>) -> Result<Val, String> {
+    fn apply_modifier(
+        &mut self,
+        base: Modifier,
+        name: &str,
+        mut args: Vec<Val>,
+    ) -> Result<Val, String> {
         let f = |i: usize, def: f32| args.get(i).and_then(|v| v.as_f32().ok()).unwrap_or(def);
         let req_f = |i: usize| {
             args.get(i)
@@ -2261,7 +2389,9 @@ impl<'h> ComposeHost<'h> {
             "width_in" => base.width_in(req_f(0)?, req_f(1)?),
             "height_in" => base.height_in(req_f(0)?, req_f(1)?),
             "weight" => base.weight(req_f(0)?),
-            "weight_fill" => base.weight_with_fill(req_f(0)?, args.get(1).is_none_or(Val::is_truthy)),
+            "weight_fill" => {
+                base.weight_with_fill(req_f(0)?, args.get(1).is_none_or(Val::is_truthy))
+            }
             "padding" => match args.len() {
                 1 => base.padding(req_f(0)?),
                 2 => base.padding_symmetric(req_f(0)?, req_f(1)?),
@@ -2285,8 +2415,14 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "background_brush" => {
-                let v = args.first().ok_or("Modifier.background_brush(brush, radius?)")?;
-                let b = self.arena.borrow().get_brush(v).ok_or("expected Brush or Color")?;
+                let v = args
+                    .first()
+                    .ok_or("Modifier.background_brush(brush, radius?)")?;
+                let b = self
+                    .arena
+                    .borrow()
+                    .get_brush(v)
+                    .ok_or("expected Brush or Color")?;
                 let rad = f(1, 0.0);
                 base.draw_behind(move |scope| {
                     if rad > 0.0 {
@@ -2297,13 +2433,22 @@ impl<'h> ComposeHost<'h> {
                 })
             }
             "rounded_corners" => base.rounded_corners(req_f(0)?),
-            "rounded_corner_shape" => {
-                base.rounded_corner_shape(RoundedCornerShape::new(req_f(0)?, req_f(1)?, req_f(2)?, req_f(3)?))
-            }
+            "rounded_corner_shape" => base.rounded_corner_shape(RoundedCornerShape::new(
+                req_f(0)?,
+                req_f(1)?,
+                req_f(2)?,
+                req_f(3)?,
+            )),
             "border" => {
                 let w = req_f(0)?;
-                let v = args.get(1).ok_or("Modifier.border(width, color_or_brush, radius?)")?;
-                let b = self.arena.borrow().get_brush(v).ok_or("border expects Color or Brush")?;
+                let v = args
+                    .get(1)
+                    .ok_or("Modifier.border(width, color_or_brush, radius?)")?;
+                let b = self
+                    .arena
+                    .borrow()
+                    .get_brush(v)
+                    .ok_or("border expects Color or Brush")?;
                 let rad = f(2, 0.0);
                 base.border(w, b, RoundedCornerShape::uniform(rad))
             }
@@ -2328,7 +2473,10 @@ impl<'h> ComposeHost<'h> {
                 ..GraphicsLayer::default()
             }),
             "clickable" => {
-                let cl = args.first().and_then(Val::as_closure).ok_or("clickable expects closure")?;
+                let cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("clickable expects closure")?;
                 if self.is_headless() {
                     let lbl = self.arena.borrow_mut().next_auto_key("click");
                     self.record_headless_control(lbl, HeadlessControlKind::Clickable(cl));
@@ -2339,25 +2487,36 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "clickable_xy" => {
-                let cl = args.first().and_then(Val::as_closure).ok_or("clickable_xy expects |x, y| closure")?;
+                let cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("clickable_xy expects |x, y| closure")?;
                 if self.is_headless() {
                     let lbl = self.arena.borrow_mut().next_auto_key("click_xy");
                     self.record_headless_control(lbl, HeadlessControlKind::Clickable(cl));
                     base
                 } else {
                     let cb = self.make_event_callback(cl);
-                    base.clickable(move |pt| cb(vec![Val::Float(pt.x as f64), Val::Float(pt.y as f64)]))
+                    base.clickable(move |pt| {
+                        cb(vec![Val::Float(pt.x as f64), Val::Float(pt.y as f64)])
+                    })
                 }
             }
             "clickable_on_press" => {
-                let cl = args.first().and_then(Val::as_closure).ok_or("clickable_on_press expects closure")?;
+                let cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("clickable_on_press expects closure")?;
                 if self.is_headless() {
                     let lbl = self.arena.borrow_mut().next_auto_key("press");
                     self.record_headless_control(lbl, HeadlessControlKind::Clickable(cl));
                     base
                 } else {
                     let cb = self.make_event_callback(cl);
-                    let cb_click = args.get(1).and_then(Val::as_closure).map(|c| self.make_event_callback(c));
+                    let cb_click = args
+                        .get(1)
+                        .and_then(Val::as_closure)
+                        .map(|c| self.make_event_callback(c));
                     base.clickable_on_press(
                         move |_| cb(Vec::new()),
                         move |_| {
@@ -2369,14 +2528,23 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "vertical_scroll" => {
-                let id = args.first().and_then(Val::as_opaque).ok_or("vertical_scroll expects ScrollState")?;
+                let id = args
+                    .first()
+                    .and_then(Val::as_opaque)
+                    .ok_or("vertical_scroll expects ScrollState")?;
                 if (id & TAG_MASK) != TAG_SCROLL {
                     return Err(String::from("expected ScrollState"));
                 }
                 let idx = (id & IDX_MASK) as usize;
                 match &self.backend {
                     HostBackend::Live(live) => {
-                        let st = live.store.borrow().scrolls.get(idx).cloned().ok_or("invalid ScrollState")?;
+                        let st = live
+                            .store
+                            .borrow()
+                            .scrolls
+                            .get(idx)
+                            .cloned()
+                            .ok_or("invalid ScrollState")?;
                         base.vertical_scroll(st, false)
                     }
                     HostBackend::Headless(h) => {
@@ -2388,14 +2556,23 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "horizontal_scroll" => {
-                let id = args.first().and_then(Val::as_opaque).ok_or("horizontal_scroll expects ScrollState")?;
+                let id = args
+                    .first()
+                    .and_then(Val::as_opaque)
+                    .ok_or("horizontal_scroll expects ScrollState")?;
                 if (id & TAG_MASK) != TAG_SCROLL {
                     return Err(String::from("expected ScrollState"));
                 }
                 let idx = (id & IDX_MASK) as usize;
                 match &self.backend {
                     HostBackend::Live(live) => {
-                        let st = live.store.borrow().scrolls.get(idx).cloned().ok_or("invalid ScrollState")?;
+                        let st = live
+                            .store
+                            .borrow()
+                            .scrolls
+                            .get(idx)
+                            .cloned()
+                            .ok_or("invalid ScrollState")?;
                         base.horizontal_scroll(st, false)
                     }
                     HostBackend::Headless(h) => {
@@ -2407,7 +2584,10 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "draw_behind" => {
-                let cl = args.first().and_then(Val::as_closure).ok_or("draw_behind expects |c| closure")?;
+                let cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("draw_behind expects |c| closure")?;
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.draws.push((Size::new(320.0, 140.0), cl));
                     base
@@ -2417,7 +2597,10 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "draw_with_content" => {
-                let cl = args.first().and_then(Val::as_closure).ok_or("draw_with_content expects |c| closure")?;
+                let cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("draw_with_content expects |c| closure")?;
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.draws.push((Size::new(320.0, 140.0), cl));
                     base
@@ -2430,8 +2613,8 @@ impl<'h> ComposeHost<'h> {
                 let w = req_f(1)?;
                 let h = req_f(2)?;
                 let decorated = args.get(3).is_none_or(Val::is_truthy);
-                let title = take_arg_display(&mut args, 0)
-                    .unwrap_or_else(|| String::from("Window"));
+                let title =
+                    take_arg_display(&mut args, 0).unwrap_or_else(|| String::from("Window"));
                 let cfg = if decorated {
                     WindowConfig::new(title, w, h)
                 } else {
@@ -2464,10 +2647,16 @@ impl<'h> ComposeHost<'h> {
                 base.window_resize_area(dir)
             }
             "on_hover" => {
-                let cl = args.first().and_then(Val::as_closure).ok_or("on_hover expects |hovered| closure")?;
+                let cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("on_hover expects |hovered| closure")?;
                 if self.is_headless() {
                     let lbl = self.arena.borrow_mut().next_auto_key("hover");
-                    self.record_headless_control(lbl, HeadlessControlKind::Toggle { cl, next: true });
+                    self.record_headless_control(
+                        lbl,
+                        HeadlessControlKind::Toggle { cl, next: true },
+                    );
                     base
                 } else {
                     let cb = self.make_event_callback(cl);
@@ -2490,7 +2679,10 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "on_scroll" => {
-                let _cl = args.first().and_then(Val::as_closure).ok_or("on_scroll expects |dx, dy| closure")?;
+                let _cl = args
+                    .first()
+                    .and_then(Val::as_closure)
+                    .ok_or("on_scroll expects |dx, dy| closure")?;
                 if self.is_headless() {
                     base
                 } else {
@@ -2526,7 +2718,9 @@ impl<'h> ComposeHost<'h> {
 
     fn eval_draw_method(&self, name: &str, args: Vec<Val>) -> Result<Val, String> {
         if self.phase != EvalPhase::Draw {
-            return Err(String::from("Canvas draw handle is only valid inside Canvas/draw_behind"));
+            return Err(String::from(
+                "Canvas draw handle is only valid inside Canvas/draw_behind",
+            ));
         }
         let req_f = |i: usize| {
             args.get(i)
@@ -2543,14 +2737,20 @@ impl<'h> ComposeHost<'h> {
                 write_compose_missing_brush_arg_into(&mut err, name);
                 err
             })?;
-            self.arena.borrow().get_brush(v).ok_or_else(|| String::from("expected Color or Brush"))
+            self.arena
+                .borrow()
+                .get_brush(v)
+                .ok_or_else(|| String::from("expected Color or Brush"))
         };
         match name {
             "width" => return Ok(Val::Float(self.arena.borrow().draw_size.width as f64)),
             "height" => return Ok(Val::Float(self.arena.borrow().draw_size.height as f64)),
             "draw_content" => self.arena.borrow_mut().draw_ops.push(ScriptDrawOp::Content),
             "rect" => {
-                let op = ScriptDrawOp::Rect(rect_xywh(req_f(0)?, req_f(1)?, req_f(2)?, req_f(3)?), req_b(4)?);
+                let op = ScriptDrawOp::Rect(
+                    rect_xywh(req_f(0)?, req_f(1)?, req_f(2)?, req_f(3)?),
+                    req_b(4)?,
+                );
                 self.arena.borrow_mut().draw_ops.push(op);
             }
             "round_rect" => {
@@ -2579,11 +2779,17 @@ impl<'h> ComposeHost<'h> {
                 self.arena.borrow_mut().draw_ops.push(op);
             }
             "circle" => {
-                let op = ScriptDrawOp::Circle(Point::new(req_f(0)?, req_f(1)?), req_f(2)?, req_b(3)?);
+                let op =
+                    ScriptDrawOp::Circle(Point::new(req_f(0)?, req_f(1)?), req_f(2)?, req_b(3)?);
                 self.arena.borrow_mut().draw_ops.push(op);
             }
             "stroke_circle" => {
-                let op = ScriptDrawOp::StrokeCircle(Point::new(req_f(0)?, req_f(1)?), req_f(2)?, req_f(3)?, req_b(4)?);
+                let op = ScriptDrawOp::StrokeCircle(
+                    Point::new(req_f(0)?, req_f(1)?),
+                    req_f(2)?,
+                    req_f(3)?,
+                    req_b(4)?,
+                );
                 self.arena.borrow_mut().draw_ops.push(op);
             }
             "line" => {
@@ -2614,7 +2820,10 @@ impl<'h> ComposeHost<'h> {
             let k = match &args[0] {
                 Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
                 Val::Int(i) => self.arena.borrow_mut().take_scoped_i64_key_scratch(*i),
-                other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
+                other => self
+                    .arena
+                    .borrow_mut()
+                    .take_scoped_key_scratch(&other.to_display()),
             };
             (k, &args[1..])
         } else {
@@ -2650,7 +2859,9 @@ impl ScriptHost for ComposeHost<'_> {
             err
         })?;
         match id {
-            NS_MODIFIER if name == "empty" => Ok(self.arena.borrow_mut().push_mod(Modifier::empty())),
+            NS_MODIFIER if name == "empty" => {
+                Ok(self.arena.borrow_mut().push_mod(Modifier::empty()))
+            }
             NS_COLOR => {
                 let c = match name {
                     "white" => Color::from_rgb_u8(255, 255, 255),
@@ -2707,15 +2918,19 @@ impl ScriptHost for ComposeHost<'_> {
                     "bottom_center" => Alignment::BOTTOM_CENTER,
                     "bottom_end" => Alignment::BOTTOM_END,
                     "start" => Alignment::new(HorizontalAlignment::Start, VerticalAlignment::Top),
-                    "center_horizontally" => {
-                        Alignment::new(HorizontalAlignment::CenterHorizontally, VerticalAlignment::Top)
-                    }
+                    "center_horizontally" => Alignment::new(
+                        HorizontalAlignment::CenterHorizontally,
+                        VerticalAlignment::Top,
+                    ),
                     "end" => Alignment::new(HorizontalAlignment::End, VerticalAlignment::Top),
                     "top" => Alignment::new(HorizontalAlignment::Start, VerticalAlignment::Top),
-                    "center_vertically" => {
-                        Alignment::new(HorizontalAlignment::Start, VerticalAlignment::CenterVertically)
+                    "center_vertically" => Alignment::new(
+                        HorizontalAlignment::Start,
+                        VerticalAlignment::CenterVertically,
+                    ),
+                    "bottom" => {
+                        Alignment::new(HorizontalAlignment::Start, VerticalAlignment::Bottom)
                     }
-                    "bottom" => Alignment::new(HorizontalAlignment::Start, VerticalAlignment::Bottom),
                     _ => {
                         let mut err = String::with_capacity(24 + name.len());
                         write_compose_unknown_ns_field_into(&mut err, "Alignment", name);
@@ -2756,15 +2971,30 @@ impl ScriptHost for ComposeHost<'_> {
             NS_BRUSH => self.eval_brush_method(name, args),
             NS_ARRANGEMENT if name == "spaced_by" => {
                 let dp = args.first().ok_or("Arrangement.spaced_by(dp)")?.as_f32()?;
-                Ok(self.arena.borrow_mut().push_arr(LinearArrangement::SpacedBy(dp)))
+                Ok(self
+                    .arena
+                    .borrow_mut()
+                    .push_arr(LinearArrangement::SpacedBy(dp)))
             }
             x if (x & TAG_MASK) == TAG_MODIFIER => {
-                let base = self.arena.borrow().get_mod(&recv).ok_or("invalid Modifier")?;
+                let base = self
+                    .arena
+                    .borrow()
+                    .get_mod(&recv)
+                    .ok_or("invalid Modifier")?;
                 self.apply_modifier(base, name, args)
             }
             x if (x & TAG_MASK) == TAG_COLOR && name == "alpha" => {
-                let c = self.arena.borrow().get_color(&recv).ok_or("invalid Color")?;
-                let a = args.first().ok_or("color.alpha(a)")?.as_f32()?.clamp(0.0, 1.0);
+                let c = self
+                    .arena
+                    .borrow()
+                    .get_color(&recv)
+                    .ok_or("invalid Color")?;
+                let a = args
+                    .first()
+                    .ok_or("color.alpha(a)")?
+                    .as_f32()?
+                    .clamp(0.0, 1.0);
                 Ok(self.arena.borrow_mut().push_color(c.with_alpha(a)))
             }
             x if (x & TAG_MASK) == TAG_STATE => {
@@ -2795,7 +3025,10 @@ impl ScriptHost for ComposeHost<'_> {
                         Ok(Val::Null)
                     }
                     "animate_to" => {
-                        let target = args.first().ok_or("animatable.animate_to(target, spec?)")?.as_f32()?;
+                        let target = args
+                            .first()
+                            .ok_or("animatable.animate_to(target, spec?)")?
+                            .as_f32()?;
                         let spec = args
                             .get(1)
                             .and_then(|v| self.arena.borrow().get_spec(v))
@@ -2882,38 +3115,34 @@ impl ScriptHost for ComposeHost<'_> {
             "frame_time_secs" => Ok(Val::Float(self.frame_time_s() as f64)),
             "now_ms" => Ok(Val::Int(self.now_ms_host())),
             "now_us" => Ok(Val::Int(self.now_ms_host().saturating_mul(1000))),
-            "task_value" => {
-                match (args.first(), args.get(1)) {
-                    (Some(n_val), Some(f_val)) => {
-                        let mut n_buf = String::new();
-                        let mut f_buf = String::new();
-                        let n = val_display_str(n_val, &mut n_buf);
-                        let f = val_display_str(f_val, &mut f_buf);
-                        self.read_task_host(n, f)
-                    }
-                    (None, _) => Err(String::from("task_value(name, field)")),
-                    (_, None) => Err(String::from("expected peak or latest")),
+            "task_value" => match (args.first(), args.get(1)) {
+                (Some(n_val), Some(f_val)) => {
+                    let mut n_buf = String::new();
+                    let mut f_buf = String::new();
+                    let n = val_display_str(n_val, &mut n_buf);
+                    let f = val_display_str(f_val, &mut f_buf);
+                    self.read_task_host(n, f)
                 }
-            }
-            "sensor_value" => {
-                match args.first() {
-                    Some(k_val) => {
-                        let mut k_buf = self.arena.borrow_mut().take_dep_scratch();
-                        let k = val_display_str(k_val, &mut k_buf);
-                        let res = match parse_sensor_key(k) {
-                            Some(sensor) => self.read_sensor_host(sensor),
-                            None => {
-                                let mut err = String::with_capacity(20 + k.len());
-                                write_compose_unknown_sensor_into(&mut err, k);
-                                Err(err)
-                            }
-                        };
-                        self.arena.borrow_mut().restore_dep_scratch(k_buf);
-                        res
-                    }
-                    None => Err(String::from("sensor_value(key)")),
+                (None, _) => Err(String::from("task_value(name, field)")),
+                (_, None) => Err(String::from("expected peak or latest")),
+            },
+            "sensor_value" => match args.first() {
+                Some(k_val) => {
+                    let mut k_buf = self.arena.borrow_mut().take_dep_scratch();
+                    let k = val_display_str(k_val, &mut k_buf);
+                    let res = match parse_sensor_key(k) {
+                        Some(sensor) => self.read_sensor_host(sensor),
+                        None => {
+                            let mut err = String::with_capacity(20 + k.len());
+                            write_compose_unknown_sensor_into(&mut err, k);
+                            Err(err)
+                        }
+                    };
+                    self.arena.borrow_mut().restore_dep_scratch(k_buf);
+                    res
                 }
-            }
+                None => Err(String::from("sensor_value(key)")),
+            },
             "temp_cpu" => self.read_sensor_host(Sensor::Cpu),
             "temp_gpu" => self.read_sensor_host(Sensor::Gpu),
             "fan_cpu" => self.read_sensor_host(Sensor::CpuFan),
@@ -2923,7 +3152,10 @@ impl ScriptHost for ComposeHost<'_> {
                 let id_res = args
                     .first()
                     .ok_or("invoke_action(action_id)")
-                    .and_then(|v| v.as_i64().map_err(|_| "invoke_action expects integer ActionId"));
+                    .and_then(|v| {
+                        v.as_i64()
+                            .map_err(|_| "invoke_action expects integer ActionId")
+                    });
                 match id_res {
                     Ok(raw) if raw > 0 => {
                         let id = ActionId(raw as u64);
@@ -2940,9 +3172,13 @@ impl ScriptHost for ComposeHost<'_> {
                                     Err(preview_diagnostic_string(&PreviewDiagnostic::rights(msg)))
                                 } else {
                                     let inst = InstanceId(live.meta.sync_instance.unwrap_or(0));
-                                    crate::tasks::invoke_action(id, ActionCaller::GeneratedApp(inst), false)
-                                        .map(|launch| Val::Int(launch.instance.0 as i64))
-                                        .map_err(String::from)
+                                    crate::tasks::invoke_action(
+                                        id,
+                                        ActionCaller::GeneratedApp(inst),
+                                        false,
+                                    )
+                                    .map(|launch| Val::Int(launch.instance.0 as i64))
+                                    .map_err(String::from)
                                 }
                             }
                         }
@@ -2953,7 +3189,10 @@ impl ScriptHost for ComposeHost<'_> {
             }
             "query_set" => {
                 let key = take_arg_display(&mut args, 0).unwrap_or_default();
-                let val = args.get(1).and_then(val_to_state).unwrap_or(StateValue::Null);
+                let val = args
+                    .get(1)
+                    .and_then(val_to_state)
+                    .unwrap_or(StateValue::Null);
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.snap.set_query(key, val);
                 }
@@ -3000,7 +3239,10 @@ impl ScriptHost for ComposeHost<'_> {
                     }
                     HostBackend::Headless(h) => {
                         let idx = h.cells.len();
-                        h.cells.push((String::new(), val_to_state(&init).unwrap_or(StateValue::Null)));
+                        h.cells.push((
+                            String::new(),
+                            val_to_state(&init).unwrap_or(StateValue::Null),
+                        ));
                         tag_id(TAG_STATE, idx)
                     }
                 };
@@ -3080,9 +3322,16 @@ impl ScriptHost for ComposeHost<'_> {
                     let k = match &args[0] {
                         Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
                         Val::Int(i) => self.arena.borrow_mut().take_scoped_i64_key_scratch(*i),
-                        other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
+                        other => self
+                            .arena
+                            .borrow_mut()
+                            .take_scoped_key_scratch(&other.to_display()),
                     };
-                    (k, val_display_str(&args[1], &mut dep_buf), args[2].as_closure())
+                    (
+                        k,
+                        val_display_str(&args[1], &mut dep_buf),
+                        args[2].as_closure(),
+                    )
                 } else if args.len() == 2 {
                     (
                         self.arena.borrow_mut().take_auto_key_scratch("eff"),
@@ -3115,15 +3364,19 @@ impl ScriptHost for ComposeHost<'_> {
                                 .push((String::from(slot_k.as_str()), String::from(dep_val_ref)));
                             let st_ref = &mut *st;
                             let effects = &st_ref.effects;
-                            st_ref.effect_index.insert_index(idx, |i| effects[i].0.as_str());
+                            st_ref
+                                .effect_index
+                                .insert_index(idx, |i| effects[i].0.as_str());
                             true
                         }
                     }
                     HostBackend::Headless(h) => {
                         let differs = h.snap.effect(&slot_k) != Some(dep_val_ref);
                         if differs {
-                            h.snap
-                                .set_effect(String::from(slot_k.as_str()), String::from(dep_val_ref));
+                            h.snap.set_effect(
+                                String::from(slot_k.as_str()),
+                                String::from(dep_val_ref),
+                            );
                         }
                         differs
                     }
@@ -3150,7 +3403,10 @@ impl ScriptHost for ComposeHost<'_> {
             "remember_scroll_state" => {
                 let k_buf = match args.first() {
                     Some(Val::Str(s)) => self.arena.borrow_mut().take_scoped_key_scratch(s),
-                    Some(v) => self.arena.borrow_mut().take_scoped_key_scratch(&v.to_display()),
+                    Some(v) => self
+                        .arena
+                        .borrow_mut()
+                        .take_scoped_key_scratch(&v.to_display()),
                     None => self.arena.borrow_mut().take_auto_key_scratch("scr"),
                 };
                 if let Some(existing) = self.lookup_remember(&k_buf) {
@@ -3188,7 +3444,10 @@ impl ScriptHost for ComposeHost<'_> {
                 let k_buf = if has_explicit_key {
                     match &args[0] {
                         Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
-                        other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
+                        other => self
+                            .arena
+                            .borrow_mut()
+                            .take_scoped_key_scratch(&other.to_display()),
                     }
                 } else {
                     self.arena.borrow_mut().take_auto_key_scratch("txt")
@@ -3227,9 +3486,15 @@ impl ScriptHost for ComposeHost<'_> {
             }
             "animate_float" => {
                 let (k_buf, rest) = if let Some(Val::Str(s)) = args.first() {
-                    (self.arena.borrow_mut().take_scoped_key_scratch(s), &args[1..])
+                    (
+                        self.arena.borrow_mut().take_scoped_key_scratch(s),
+                        &args[1..],
+                    )
                 } else {
-                    (self.arena.borrow_mut().take_auto_key_scratch("af"), args.as_slice())
+                    (
+                        self.arena.borrow_mut().take_auto_key_scratch("af"),
+                        args.as_slice(),
+                    )
                 };
                 let target = match rest
                     .first()
@@ -3264,12 +3529,15 @@ impl ScriptHost for ComposeHost<'_> {
                         (a.value, a.running)
                     }
                     HostBackend::Headless(h) => {
-                        let idx = if let Some((_, existing)) = h.remembers.iter().find(|(rk, _)| rk == &k_buf) {
+                        let idx = if let Some((_, existing)) =
+                            h.remembers.iter().find(|(rk, _)| rk == &k_buf)
+                        {
                             (existing.as_opaque().unwrap_or(0) & IDX_MASK) as usize
                         } else {
                             let idx = h.anims.len();
                             h.anims.push(AnimTrack::new(target));
-                            h.remembers.push((String::from(k_buf.as_str()), tag_id(TAG_ANIM, idx)));
+                            h.remembers
+                                .push((String::from(k_buf.as_str()), tag_id(TAG_ANIM, idx)));
                             idx
                         };
                         let a = &mut h.anims[idx];
@@ -3290,11 +3558,18 @@ impl ScriptHost for ComposeHost<'_> {
             }
             "animate_color" => {
                 let (k_buf, rest) = if let Some(Val::Str(s)) = args.first() {
-                    (self.arena.borrow_mut().take_scoped_key_scratch(s), &args[1..])
+                    (
+                        self.arena.borrow_mut().take_scoped_key_scratch(s),
+                        &args[1..],
+                    )
                 } else {
-                    (self.arena.borrow_mut().take_auto_key_scratch("ac"), args.as_slice())
+                    (
+                        self.arena.borrow_mut().take_auto_key_scratch("ac"),
+                        args.as_slice(),
+                    )
                 };
-                let Some(target) = rest.first().and_then(|v| self.arena.borrow().get_color(v)) else {
+                let Some(target) = rest.first().and_then(|v| self.arena.borrow().get_color(v))
+                else {
                     self.arena.borrow_mut().restore_key_scratch(k_buf);
                     return Some(Err(String::from("animate_color(color, spec?)")));
                 };
@@ -3312,7 +3587,8 @@ impl ScriptHost for ComposeHost<'_> {
                         let mut st = live.store.borrow_mut();
                         let pos = {
                             let color_anims = &st.color_anims;
-                            st.color_anim_index.lookup(&k_buf, |i| color_anims[i].0.as_str())
+                            st.color_anim_index
+                                .lookup(&k_buf, |i| color_anims[i].0.as_str())
                         };
                         let entry = if let Some(pos) = pos {
                             &mut st.color_anims[pos].1
@@ -3346,7 +3622,9 @@ impl ScriptHost for ComposeHost<'_> {
                         )
                     }
                     HostBackend::Headless(h) => {
-                        let entry = if let Some(pos) = h.color_anims.iter().position(|(ek, _)| ek == &k_buf) {
+                        let entry = if let Some(pos) =
+                            h.color_anims.iter().position(|(ek, _)| ek == &k_buf)
+                        {
                             &mut h.color_anims[pos].1
                         } else {
                             h.color_anims.push((
@@ -3400,7 +3678,8 @@ impl ScriptHost for ComposeHost<'_> {
                     None => self.arena.borrow_mut().push_key_str(""),
                 }
                 let out = if self.is_headless() {
-                    self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT).map(|_| Val::Null)
+                    self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
+                        .map(|_| Val::Null)
                 } else {
                     let nk = self.arena.borrow_mut().next_node_key();
                     let host = self.live_child();
@@ -3420,7 +3699,8 @@ impl ScriptHost for ComposeHost<'_> {
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT).map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
+                            .map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3449,7 +3729,8 @@ impl ScriptHost for ComposeHost<'_> {
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT).map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
+                            .map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3478,7 +3759,8 @@ impl ScriptHost for ComposeHost<'_> {
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT).map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
+                            .map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3532,7 +3814,8 @@ impl ScriptHost for ComposeHost<'_> {
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT).map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
+                            .map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3696,7 +3979,8 @@ impl ScriptHost for ComposeHost<'_> {
                         });
                     }
                     if let Some(ref cl) = content_cl {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT).map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
+                            .map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3740,10 +4024,17 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("TextField") {
                     return Some(Err(e));
                 }
-                let id = args.first().and_then(Val::as_opaque).ok_or("TextField expects TextFieldState");
+                let id = args
+                    .first()
+                    .and_then(Val::as_opaque)
+                    .ok_or("TextField expects TextFieldState");
                 let id = match id {
                     Ok(v) if (v & TAG_MASK) == TAG_TEXT_STATE => v,
-                    _ => return Some(Err(String::from("TextField expects remember_text_state(...)"))),
+                    _ => {
+                        return Some(Err(String::from(
+                            "TextField expects remember_text_state(...)",
+                        )));
+                    }
                 };
                 let idx = (id & IDX_MASK) as usize;
                 let modifier = args
@@ -3790,7 +4081,11 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("ProgressBar") {
                     return Some(Err(e));
                 }
-                let progress = args.first().and_then(|v| v.as_f32().ok()).unwrap_or(0.0).clamp(0.0, 1.0);
+                let progress = args
+                    .first()
+                    .and_then(|v| v.as_f32().ok())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
                 let (modifier, accent, track, height) = {
                     let a = self.arena.borrow();
                     let mut m = Modifier::empty().fill_max_width();
@@ -3831,11 +4126,18 @@ impl ScriptHost for ComposeHost<'_> {
                                     Brush::solid(track),
                                     CornerRadii::uniform(rad),
                                 );
-                                let fw = (sz.width * progress).max(if progress > 0.0 { rad } else { 0.0 });
+                                let fw = (sz.width * progress).max(if progress > 0.0 {
+                                    rad
+                                } else {
+                                    0.0
+                                });
                                 if fw > 0.0 {
                                     scope.draw_round_rect_at(
                                         rect_xywh(0.0, 0.0, fw, sz.height),
-                                        Brush::horizontal_gradient_default(vec![accent.with_alpha(0.8), accent]),
+                                        Brush::horizontal_gradient_default(vec![
+                                            accent.with_alpha(0.8),
+                                            accent,
+                                        ]),
                                         CornerRadii::uniform(rad),
                                     );
                                 }
@@ -3914,14 +4216,27 @@ impl ScriptHost for ComposeHost<'_> {
                                         Brush::solid(track),
                                         CornerRadii::uniform(3.0),
                                     );
-                                    let tx = (sz.width * frac).clamp(8.0, (sz.width - 8.0).max(8.0));
+                                    let tx =
+                                        (sz.width * frac).clamp(8.0, (sz.width - 8.0).max(8.0));
                                     scope.draw_round_rect_at(
                                         rect_xywh(0.0, cy - track_h * 0.5, tx, track_h),
-                                        Brush::horizontal_gradient_default(vec![accent.with_alpha(0.75), accent]),
+                                        Brush::horizontal_gradient_default(vec![
+                                            accent.with_alpha(0.75),
+                                            accent,
+                                        ]),
                                         CornerRadii::uniform(3.0),
                                     );
-                                    scope.draw_circle(Brush::solid(Color::from_rgb_u8(248, 250, 252)), Point::new(tx, cy), 8.5);
-                                    scope.draw_circle_stroked(Brush::solid(accent), Point::new(tx, cy), 8.5, Stroke::new(2.0));
+                                    scope.draw_circle(
+                                        Brush::solid(Color::from_rgb_u8(248, 250, 252)),
+                                        Point::new(tx, cy),
+                                        8.5,
+                                    );
+                                    scope.draw_circle_stroked(
+                                        Brush::solid(accent),
+                                        Point::new(tx, cy),
+                                        8.5,
+                                        Stroke::new(2.0),
+                                    );
                                 }),
                             BoxSpec::default(),
                             || {},
@@ -3959,7 +4274,11 @@ impl ScriptHost for ComposeHost<'_> {
                     let nk = self.arena.borrow_mut().next_node_key();
                     cranpose::key(nk, move || {
                         let cb = on_change.clone();
-                        let bg = if checked { accent } else { palette().control_pressed };
+                        let bg = if checked {
+                            accent
+                        } else {
+                            palette().control_pressed
+                        };
                         let knob_x = if checked { 32.0 } else { 12.0 };
                         Box(
                             extra_mod
@@ -4046,23 +4365,52 @@ impl ScriptHost for ComposeHost<'_> {
                             },
                             move || {
                                 Box(
-                                    Modifier::empty().size_points(20.0, 20.0).draw_behind(move |scope| {
-                                        let r = rect_xywh(0.0, 0.0, 20.0, 20.0);
-                                        if checked {
-                                            scope.draw_round_rect_at(r, Brush::solid(accent), CornerRadii::uniform(5.0));
-                                            let w = Brush::solid(ink_on(accent));
-                                            scope.draw_line(w.clone(), Point::new(4.5, 10.5), Point::new(8.5, 14.5), Stroke::new(2.2));
-                                            scope.draw_line(w, Point::new(8.5, 14.5), Point::new(15.5, 5.5), Stroke::new(2.2));
-                                        } else {
-                                            scope.draw_round_rect_at(r, Brush::solid(field), CornerRadii::uniform(5.0));
-                                            scope.draw_round_rect_at_stroked(r, Brush::solid(edge), CornerRadii::uniform(5.0), Stroke::new(1.5));
-                                        }
-                                    }),
+                                    Modifier::empty().size_points(20.0, 20.0).draw_behind(
+                                        move |scope| {
+                                            let r = rect_xywh(0.0, 0.0, 20.0, 20.0);
+                                            if checked {
+                                                scope.draw_round_rect_at(
+                                                    r,
+                                                    Brush::solid(accent),
+                                                    CornerRadii::uniform(5.0),
+                                                );
+                                                let w = Brush::solid(ink_on(accent));
+                                                scope.draw_line(
+                                                    w.clone(),
+                                                    Point::new(4.5, 10.5),
+                                                    Point::new(8.5, 14.5),
+                                                    Stroke::new(2.2),
+                                                );
+                                                scope.draw_line(
+                                                    w,
+                                                    Point::new(8.5, 14.5),
+                                                    Point::new(15.5, 5.5),
+                                                    Stroke::new(2.2),
+                                                );
+                                            } else {
+                                                scope.draw_round_rect_at(
+                                                    r,
+                                                    Brush::solid(field),
+                                                    CornerRadii::uniform(5.0),
+                                                );
+                                                scope.draw_round_rect_at_stroked(
+                                                    r,
+                                                    Brush::solid(edge),
+                                                    CornerRadii::uniform(5.0),
+                                                    Stroke::new(1.5),
+                                                );
+                                            }
+                                        },
+                                    ),
                                     BoxSpec::default(),
                                     || {},
                                 );
                                 if let Some(ref s) = lbl {
-                                    Text(s.clone(), Modifier::empty(), text(palette().label, size::BODY));
+                                    Text(
+                                        s.clone(),
+                                        Modifier::empty(),
+                                        text(palette().label, size::BODY),
+                                    );
                                 }
                             },
                         );
@@ -4089,7 +4437,11 @@ impl ScriptHost for ComposeHost<'_> {
                     let nk = self.arena.borrow_mut().next_node_key();
                     cranpose::key(nk, move || {
                         let draw = cb.clone();
-                        Box(modifier.clone().draw_behind(move |scope| draw(scope)), BoxSpec::default(), || {});
+                        Box(
+                            modifier.clone().draw_behind(move |scope| draw(scope)),
+                            BoxSpec::default(),
+                            || {},
+                        );
                     });
                 }
                 Ok(Val::Null)
@@ -4098,7 +4450,11 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("LazyColumn") {
                     return Some(Err(e));
                 }
-                let count = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(0).clamp(0, 500) as usize;
+                let count = args
+                    .first()
+                    .and_then(|v| v.as_i64().ok())
+                    .unwrap_or(0)
+                    .clamp(0, 500) as usize;
                 let modifier = args
                     .iter()
                     .find_map(|v| self.arena.borrow().get_mod(v))
@@ -4109,7 +4465,9 @@ impl ScriptHost for ComposeHost<'_> {
                     .find_map(|v| v.as_f32().ok())
                     .unwrap_or(6.0);
                 let Some(cl) = args.iter().find_map(Val::as_closure) else {
-                    return Some(Err(String::from("LazyColumn(count, modifier?, spacing?, |i| { ... })")));
+                    return Some(Err(String::from(
+                        "LazyColumn(count, modifier?, spacing?, |i| { ... })",
+                    )));
                 };
                 let sk = self.arena.borrow_mut().take_auto_key_scratch("lazy_scr");
                 if let HostBackend::Headless(h) = &mut self.backend {
@@ -4257,8 +4615,13 @@ impl AppEvaluator for KernelComposeEvaluator {
             steps: Rc::clone(&steps),
             phase: EvalPhase::Compose,
         };
-        exec_program_hosted(&prog, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut compose_host)
-            .map_err(format_preview_err)?;
+        exec_program_hosted(
+            &prog,
+            FRAME_STEP_LIMIT,
+            Rc::clone(&steps),
+            &mut compose_host,
+        )
+        .map_err(format_preview_err)?;
 
         if let Some(err) = arena.borrow_mut().first_error.take() {
             return Err(format_preview_err(err));
@@ -4316,8 +4679,13 @@ impl AppEvaluator for KernelComposeEvaluator {
             steps: Rc::clone(&steps),
             phase: EvalPhase::Compose,
         };
-        exec_program_hosted(&prog, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut compose_host)
-            .map_err(format_preview_err)?;
+        exec_program_hosted(
+            &prog,
+            FRAME_STEP_LIMIT,
+            Rc::clone(&steps),
+            &mut compose_host,
+        )
+        .map_err(format_preview_err)?;
 
         let controls = match &mut compose_host.backend {
             HostBackend::Headless(h) => core::mem::take(&mut h.controls),
@@ -4351,9 +4719,7 @@ impl AppEvaluator for KernelComposeEvaluator {
                 .map_err(|e| map_interaction_err(control, e))?;
             }
             HeadlessControlKind::Slider { cl, value } => {
-                let parsed = input
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(value);
+                let parsed = input.and_then(|s| s.parse::<f64>().ok()).unwrap_or(value);
                 invoke_closure_hosted(
                     &cl,
                     vec![Val::Float(parsed)],
@@ -4424,12 +4790,8 @@ pub fn ComposeAppsView(host_rev: u64) {
     let store = remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
     let frame_arena =
         remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
-    let meta_cache = remember(|| {
-        Rc::new(RefCell::new(
-            None::<(u64, u64, Rc<LiveBackendMeta>)>,
-        ))
-    })
-    .with(|r| Rc::clone(r));
+    let meta_cache = remember(|| Rc::new(RefCell::new(None::<(u64, u64, Rc<LiveBackendMeta>)>)))
+        .with(|r| Rc::clone(r));
     let rev_state = rememberMutableStateOf(|| 0u64);
     let _rev_tick = rev_state.get();
 
@@ -4578,18 +4940,30 @@ pub fn ComposeAppsView(host_rev: u64) {
                         move || {
                             if undo_ready {
                                 let target = Rc::clone(&u_meta);
-                                PushButton("compose:undo".into(), "Undo".into(), ButtonKind::Normal, true, move || {
-                                    let _ = undo_app(&target.sync_name);
-                                    rev_state.set(rev_state.get().wrapping_add(1));
-                                });
+                                PushButton(
+                                    "compose:undo".into(),
+                                    "Undo".into(),
+                                    ButtonKind::Normal,
+                                    true,
+                                    move || {
+                                        let _ = undo_app(&target.sync_name);
+                                        rev_state.set(rev_state.get().wrapping_add(1));
+                                    },
+                                );
                             }
                             let sr = Rc::clone(&sr);
                             let reset_meta = Rc::clone(&u_meta);
-                            PushButton("compose:reset".into(), "Reset State".into(), ButtonKind::Normal, true, move || {
-                                sr.borrow_mut().revision = 0;
-                                reset_app_state(&reset_meta.sync_name);
-                                rev_state.set(rev_state.get().wrapping_add(1));
-                            });
+                            PushButton(
+                                "compose:reset".into(),
+                                "Reset State".into(),
+                                ButtonKind::Normal,
+                                true,
+                                move || {
+                                    sr.borrow_mut().revision = 0;
+                                    reset_app_state(&reset_meta.sync_name);
+                                    rev_state.set(rev_state.get().wrapping_add(1));
+                                },
+                            );
                         },
                     );
                 },
@@ -4635,7 +5009,13 @@ pub fn ComposeAppsView(host_rev: u64) {
                                 steps: Rc::clone(&steps),
                                 phase: EvalPhase::Compose,
                             };
-                            let err = exec_program_hosted(&prog_c, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut host).err();
+                            let err = exec_program_hosted(
+                                &prog_c,
+                                FRAME_STEP_LIMIT,
+                                Rc::clone(&steps),
+                                &mut host,
+                            )
+                            .err();
                             *tec.borrow_mut() = err;
                         });
                         if !needs_hydrate
@@ -4659,7 +5039,11 @@ pub fn ComposeAppsView(host_rev: u64) {
                                 .fill_max_width()
                                 .background(palette().panel)
                                 .rounded_corners(radius::ROW)
-                                .border(1.0, palette().red, RoundedCornerShape::uniform(radius::ROW))
+                                .border(
+                                    1.0,
+                                    palette().red,
+                                    RoundedCornerShape::uniform(radius::ROW),
+                                )
                                 .padding(space::M),
                             BoxSpec::default(),
                             move || {
@@ -4722,12 +5106,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             } else {
                 active_spill.push(surface);
             }
-            list.push((
-                surface,
-                run,
-                inst.title.clone(),
-                inst.current_revision.id.0,
-            ));
+            list.push((surface, run, inst.title.clone(), inst.current_revision.id.0));
         }
         mgr.window_states
             .retain(|(s, _)| active_surfaces[..active_len].contains(s) || active_spill.contains(s));
@@ -4742,10 +5121,9 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
             let frame_arena =
                 remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
-            let meta_cache = remember(|| {
-                Rc::new(RefCell::new(None::<(u64, u64, Rc<LiveBackendMeta>)>))
-            })
-            .with(|r| Rc::clone(r));
+            let meta_cache =
+                remember(|| Rc::new(RefCell::new(None::<(u64, u64, Rc<LiveBackendMeta>)>)))
+                    .with(|r| Rc::clone(r));
             let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
             let rev_tick = rememberMutableStateOf(|| 0u64);
             let _t = rev_tick.get();
@@ -4848,7 +5226,13 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                             steps: Rc::clone(&steps),
                             phase: EvalPhase::Compose,
                         };
-                        let top = exec_program_hosted(prog, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut host).err();
+                        let top = exec_program_hosted(
+                            prog,
+                            FRAME_STEP_LIMIT,
+                            Rc::clone(&steps),
+                            &mut host,
+                        )
+                        .err();
                         if let Some(snap) = store_box.borrow_mut().export_snapshot_if_dirty(1) {
                             sync_instance_snapshot(run, snap);
                         }
@@ -4867,9 +5251,12 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
     }
 }
 
-/// White or black, whichever a person reads better on `fill`.
 fn ink_on(fill: Color) -> Color {
-    if compose_ink_is_dark(fill.0, fill.1, fill.2) { Color::BLACK } else { Color::WHITE }
+    if compose_ink_is_dark(fill.0, fill.1, fill.2) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
 }
 
 const STARTER_SHOWCASE: &str = r##"

@@ -1,19 +1,24 @@
 //! Independent Linux sessions share a foreground viewport. Only the desktop thread
 //! consumes pixels. Dropping the producer retires its input and pending frame.
-use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
-use crate::app_window::on_double_press;
 use crate::app_views::{Container, ContainersState, ContainersView, Session};
-use crate::ui_kit::Shared;
-use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
-use cranos_shell::theme::space;
+use crate::app_window::on_double_press;
+use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
 use crate::sync::{SpinMutex, SpinMutexGuard};
+use crate::ui_kit::Shared;
 use crate::{cpu, ui::UiShared};
+use alloc::rc::Rc;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode, RunId,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     decide_targeted_window_button, is_v2_focus_eligible, put_windows_away,
     resolve_global_bar_app_label_str,
 };
+use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
+use cranos_runtime::guest_request::{Link, link_page};
+use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
     LiveWindowStatusTailView, resolve_v2_display_title_into, write_live_window_status_tail_into,
 };
@@ -21,44 +26,44 @@ use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::refresh_cached
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     V2FocusNode, assign_str_reuse, capture_focused_owner_chain_nodes_into, format_display_err,
     is_dock_eligible_node, is_last_window_nodes, join_comma_strs_into,
-    purge_v2_session_windows_nodes, resolve_blocking_modal_nodes, resolve_v2_focus_after_sync_nodes,
-    small_batch_contains, topmost_v2_window_nodes, window_group_nodes_small,
-    window_of_session_nodes, write_u64_dec_into,
+    purge_v2_session_windows_nodes, resolve_blocking_modal_nodes,
+    resolve_v2_focus_after_sync_nodes, small_batch_contains, topmost_v2_window_nodes,
+    window_group_nodes_small, window_of_session_nodes, write_u64_dec_into,
 };
-use cranos_runtime::close_wait::{CloseWait, Step};
-use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
-use cranos_runtime::guest_request::{Link, link_page};
-use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::live_surface_batch::{
     LiveRenderJson, LiveSessionJsonRow, LiveTimingJson, SmallCopyBatch, V2WindowJsonRow,
     write_live_session_json, write_v2_window_json,
+};
+use cranos_runtime::render::{Backend, Stats};
+use cranos_runtime::session_end::View;
+use cranos_runtime::silence::{self, Next, Questions, Seen, Why};
+use cranos_runtime::surface::{
+    BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, SHOW, WHEEL,
 };
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
     V2DockTaskJsonView, V2ModalScopeView, V2WindowJsonView, write_guest_session_tag_into,
     write_guest_subtitle_into, write_next_window_label_into, write_numbered_label_into,
     write_still_saving_notice_into, write_v2_dock_task_json_into, write_v2_window_json_into,
 };
-use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::session_end::View;
-use cranos_runtime::silence::{self, Next, Questions, Seen, Why};
-use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, SHOW, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PING,
-    PLACE, POINTER_LEAVE,
-    Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
-    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
+    CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect,
+    META_FLAG_HAS_FRAME, MetaResultV2, PING, PLACE, POINTER_LEAVE, Placeholder, PollEventV2,
+    PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN, STATE_MAXIMIZED,
+    WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
 };
-use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
+use cranos_shell::chrome::{
+    Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface,
+};
 use cranos_shell::controls::Action;
+use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::palette;
-use alloc::rc::Rc;
-use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cranos_shell::theme::space;
 
 static NEXT_V2_HOST_WINDOW_ID: AtomicU64 = AtomicU64::new(1000);
-static DEDICATED_GUEST_WINDOW_STATE: SpinMutex<Option<cranpose::WindowState>> = SpinMutex::new(None);
+static DEDICATED_GUEST_WINDOW_STATE: SpinMutex<Option<cranpose::WindowState>> =
+    SpinMutex::new(None);
 static LAST_RECOVERY_UI_REV: AtomicU64 = AtomicU64::new(0);
 static PENDING_GUEST_RAISE: AtomicBool = AtomicBool::new(false);
 
@@ -80,7 +85,9 @@ pub fn is_dedicated_guest_window(state: cranpose::WindowState) -> bool {
 pub fn bind_v2_window_state(host_id: HostWindowId, state: cranpose::WindowState) {
     let mut st = V2_HOST_WINDOWS.lock();
     let st = &mut *st;
-    let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) else { return };
+    let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
+        return;
+    };
     let is_new = hw.window_state.replace(state) != Some(state);
     // Cranpose puts each new window in front. The window with the focus goes back above it.
     if is_new && is_v2_focus_eligible(hw.kind) && st.pending_raise.is_none() {
@@ -121,11 +128,11 @@ pub fn v2_window_state(host_id: HostWindowId) -> Option<cranpose::WindowState> {
 
 /// Height of the compact active-windows switcher shown ONLY when 2+ guest windows/sessions are active.
 pub const ACTIVE_STRIP_H: f32 = 28.0;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
 use cranpose_ui::{ImageBitmap, ImageSampling};
-use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 
 static CATALOG: SpinMutex<Option<Arc<[linux_app::Entry]>>> = SpinMutex::new(None);
 static EMPTY_CATALOG: std::sync::OnceLock<Arc<[linux_app::Entry]>> = std::sync::OnceLock::new();
@@ -202,7 +209,8 @@ pub fn is_app_running(index: usize) -> bool {
 pub fn is_program_running(index: usize) -> bool {
     is_app_running(index)
         || catalog().get(index).is_some_and(|entry| {
-            crate::zygote_bridge::is_member_running(entry) || crate::last_save::is_saving(&entry.label)
+            crate::zygote_bridge::is_member_running(entry)
+                || crate::last_save::is_saving(&entry.label)
         })
 }
 
@@ -248,9 +256,7 @@ pub fn running_binding_for_app_and_profile(
         .find(|w| {
             w.app == Some(index)
                 && w.saved == saved
-                && w.profile_id
-                    .as_deref()
-                    .is_none_or(|pid| pid == profile_id)
+                && w.profile_id.as_deref().is_none_or(|pid| pid == profile_id)
         })
         .map(|w| w.channel.id)
 }
@@ -277,14 +283,12 @@ pub fn running_binding_for_profile(
 /// Sentinel `total_len` returned over `HC_OPEN_INBOX_POLL` for zero-copy live VFS grant paths.
 pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 
-/// The guest takes the clicks on its messages.
 const INBOX_NOTICES: u64 = 4;
 
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
     Link(String),
-    /// The number of the message that the person opened.
     Notice(String),
 }
 
@@ -321,7 +325,11 @@ pub fn trusted_label(id: Binding, launch_id: u32) -> String {
 
 /// The containers of the programs that can have this number. A guest can claim a wrong one.
 pub fn containers_of(id: Binding, launch_id: u32) -> Vec<String> {
-    let app = windows().items.iter().find(|w| w.channel.id == id).and_then(|w| w.app);
+    let app = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id == id)
+        .and_then(|w| w.app);
     let catalog = catalog();
     let key = |e: &linux_app::Entry| cranos_runtime::system_config::container_key(e);
     if let Some(entry) = app.and_then(|app| catalog.get(app)) {
@@ -329,11 +337,15 @@ pub fn containers_of(id: Binding, launch_id: u32) -> Vec<String> {
     }
     let programs = crate::zygote_bridge::programs_of(&catalog, id);
     let named = programs.iter().any(|(launch, _, _)| *launch == launch_id);
-    let entries = programs.iter().filter(|(launch, _, _)| !named || *launch == launch_id);
-    entries.filter_map(|(_, _, entry)| catalog.get((*entry)?)).map(key).collect()
+    let entries = programs
+        .iter()
+        .filter(|(launch, _, _)| !named || *launch == launch_id);
+    entries
+        .filter_map(|(_, _, entry)| catalog.get((*entry)?))
+        .map(key)
+        .collect()
 }
 
-/// An event for a guest waits. A guest without work finds it now.
 fn wake_guests() {
     crate::gpu_bridge::wake_smp_client_vcpu();
     crate::svm_uefi::wake();
@@ -358,8 +370,15 @@ pub fn open_notice(id: Binding, launch_id: u32, number: u32) -> bool {
     let own = {
         let st = V2_HOST_WINDOWS.lock();
         let of_guest = |w: &&V2HostWindow| w.binding == id && matches!(w.kind, WindowKind::Normal);
-        let of_program = st.windows.iter().rev().filter(of_guest).find(|w| w.launch_id == launch_id);
-        of_program.or_else(|| st.windows.iter().rev().find(of_guest)).map(|w| w.host_id)
+        let of_program = st
+            .windows
+            .iter()
+            .rev()
+            .filter(of_guest)
+            .find(|w| w.launch_id == launch_id);
+        of_program
+            .or_else(|| st.windows.iter().rev().find(of_guest))
+            .map(|w| w.host_id)
     };
     match own {
         Some(host_id) => {
@@ -391,7 +410,10 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     {
         // An older guest takes no links. Its browser can open a page with the link.
         let page = link_page(&Link::parse(address).ok()?);
-        *item = OpenInboxItem::Copied { name: "link.html".into(), bytes: page.into_bytes() };
+        *item = OpenInboxItem::Copied {
+            name: "link.html".into(),
+            bytes: page.into_bytes(),
+        };
     }
     let found = match item {
         OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
@@ -411,9 +433,10 @@ pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &s
     let item = match handoff {
         OpenHandoff::LiveGrant(_) => OpenInboxItem::DirectPath(path.into()),
         OpenHandoff::Link(address) => OpenInboxItem::Link(address.clone()),
-        OpenHandoff::CopiedFile(_, bytes) => {
-            OpenInboxItem::Copied { name: file_name(path).into(), bytes: bytes.clone() }
-        }
+        OpenHandoff::CopiedFile(_, bytes) => OpenInboxItem::Copied {
+            name: file_name(path).into(),
+            bytes: bytes.clone(),
+        },
     };
     if let Some(w) = windows().find(id) {
         w.kept_open = kept_open_of(&item);
@@ -425,7 +448,6 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// A click on a message is no file. Nobody needs a text when the program does not take it.
 fn kept_open_of(item: &OpenInboxItem) -> Option<KeptOpen> {
     match item {
         OpenInboxItem::Copied { name, .. } => Some(KeptOpen::file(name)),
@@ -467,20 +489,30 @@ pub fn note_alive(id: Binding) {
 /// next item gets the same time, so the person reads about each file.
 pub fn take_lost_open(now_ns: u64) -> Option<String> {
     let mut slot = windows();
-    let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
+    let w = slot.items.iter_mut().find(|w| {
+        w.kept_open
+            .as_ref()
+            .is_some_and(|open| open.is_lost(now_ns))
+    })?;
     let open = w.kept_open.take()?;
     w.open_inbox.pop_front();
     w.kept_open = w.open_inbox.front().and_then(kept_open_of);
     if let Some(next) = &mut w.kept_open {
         next.wake(now_ns);
     }
-    let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
+    let program = w
+        .app
+        .and_then(|app| catalog().get(app).map(|e| e.label.clone()));
     Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
 
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
 /// or when `offset == usize::MAX` (guest abort, direct-path ack, or 0-byte acknowledgement).
-pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Option<(Vec<u8>, bool)> {
+pub fn read_open_inbox_chunk(
+    id: Binding,
+    offset: usize,
+    max_len: usize,
+) -> Option<(Vec<u8>, bool)> {
     let mut slot = windows();
     let w = slot.find(id)?;
     if offset == usize::MAX {
@@ -542,9 +574,14 @@ pub fn deliver_open_grant_to_running(
     app_index: usize,
     grant: &crate::vfs_ro::PendingGrant,
 ) -> Result<(Binding, String), String> {
-    let binding = grant_binding(app_index).ok_or_else(|| String::from("no running live-grant container"))?;
+    let binding =
+        grant_binding(app_index).ok_or_else(|| String::from("no running live-grant container"))?;
     let grant_path = crate::vfs_ro::add_live_grant(binding, grant)?;
-    match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
+    match push_inbox_item(
+        app_index,
+        |w| w.live_grants_supported,
+        OpenInboxItem::DirectPath(grant_path.clone()),
+    ) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),
     }
@@ -559,7 +596,12 @@ pub fn grant_binding(app_index: usize) -> Option<Binding> {
             && w.live_grants_supported
             && w.open_inbox.len() < 4
     };
-    windows().items.iter().rev().find(takes).map(|w| w.channel.id)
+    windows()
+        .items
+        .iter()
+        .rev()
+        .find(takes)
+        .map(|w| w.channel.id)
 }
 
 /// Delivers an open-file payload directly to an already-running inbox-capable container for
@@ -590,35 +632,39 @@ pub fn deliver_open_file_to_running(
 /// Gives an address to a program that already runs. Returns `false` when its guest takes no links
 /// or still has older items to open.
 pub fn deliver_link_to_running(app_index: usize, address: &str) -> bool {
-    push_inbox_item(app_index, |w| w.links_supported, OpenInboxItem::Link(String::from(address))).is_ok()
+    push_inbox_item(
+        app_index,
+        |w| w.links_supported,
+        OpenInboxItem::Link(String::from(address)),
+    )
+    .is_ok()
 }
 
 struct Windows {
-    /// All guests, the last used one at the end. The common window shows the last one without
-    /// windows of its own. The other channels keep only their last displayed image and the newest
-    /// pending frame.
     items: Vec<Window>,
-    /// Guests that CranOS started without a person. Only the guest itself and [`crate::prepare`] know
-    /// them. A click brings such a guest into `items`.
     hidden: Vec<Window>,
-    /// The common window shows the page with all containers in place of a guest.
     menu: bool,
-    /// The guest in the common window at the last [`sync`].
     shown: Option<Binding>,
     closed: Option<String>,
     last_tick: u64,
 }
 
-/// The surfaces of the hidden guests. Zero is no surface. The sound and the network of a guest look here.
-static HIDDEN: [AtomicU64; crate::tools::APP_SLOTS] = [const { AtomicU64::new(0) }; crate::tools::APP_SLOTS];
+static HIDDEN: [AtomicU64; crate::tools::APP_SLOTS] =
+    [const { AtomicU64::new(0) }; crate::tools::APP_SLOTS];
 
 /// No person has seen this guest yet.
 pub fn is_hidden(surface: u64) -> bool {
-    surface != 0 && HIDDEN.iter().any(|hidden| hidden.load(Ordering::Acquire) == surface)
+    surface != 0
+        && HIDDEN
+            .iter()
+            .any(|hidden| hidden.load(Ordering::Acquire) == surface)
 }
 
 pub fn is_hidden_instance(instance: u64) -> bool {
-    windows().hidden.iter().any(|w| w.channel.id.instance == instance)
+    windows()
+        .hidden
+        .iter()
+        .any(|w| w.channel.id.instance == instance)
 }
 
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
@@ -641,7 +687,6 @@ struct Window {
     viewport: (u32, u32),
     viewport_ns: u64,
     opening: bool,
-    /// A person closed the guest. It is behind all others until its end, or until it is brought back.
     leaves: bool,
     origin: Option<(u32, u32)>,
     focused: bool,
@@ -654,7 +699,6 @@ struct Window {
     input_ns: Option<u64>,
     latency_us: u64,
     input_frames: u64,
-    /// The longest time between two steps of the desktop while this window was in front.
     max_tick_us: u64,
     gpu_imports: u64,
     cpu_imports: u64,
@@ -665,8 +709,6 @@ struct Window {
     inbox_supported: bool,
     live_grants_supported: bool,
     active_windows: u32,
-    /// The program in front of the picture that the programs of the guest share, see
-    /// [`crate::zygote_bridge::launches_of`]. 0: the guest does not tell it.
     front_launch: u32,
     pending_move_drag: bool,
     meta_dirty: bool,
@@ -674,7 +716,6 @@ struct Window {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
-    /// See [`Lease::fixed_mode_group`].
     hides_screen: bool,
     fixed_fit: FixedGuestFit,
     pressed_buttons: u8,
@@ -684,45 +725,28 @@ struct Window {
     notices_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
-    /// The launches that had a window. A window outside a shared guest has the launch 0.
     shown_launches: Vec<u32>,
     pending_v2_move: Option<HostWindowId>,
-    /// Requests of the programs for the dock or for a new size, the newest last.
     pending_v2_state: Vec<MetaResultV2>,
     v2_keys: GuestKeyboard,
-    /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
-    /// The display program has shown a window since its last poll. More windows can follow.
     adds_windows: bool,
     asks: Asks,
-    /// See [`SURFACE_META_RESTORES`].
     restores: bool,
-    /// See [`SURFACE_META_PINGS`].
     pings: bool,
-    /// See [`SURFACE_META_ANSWERED`].
     answered: bool,
-    /// See [`SURFACE_META_BARE`].
     bare: bool,
-    /// The time of the last [`SURFACE_META_WOKE`].
     woke_ns: Option<u64>,
-    /// The display program ends at its next poll.
     ending: bool,
-    /// The X11 bridge of the session knows the event `CLOSE`.
     bridge_closes: bool,
-    /// The X11 bridge of an older image goes on after the order to end.
     ignores_end: bool,
-    /// The number of new pictures of its own windows.
     pictures: u64,
 }
 
-/// The way of a close request to the windows of a guest.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asks {
-    /// The display program knows no close request.
     Nothing,
-    /// The display program sends each window on its own.
     EachWindow,
-    /// One picture has all windows. The display program counts them and passes the request on.
     AllAtOnce { windows: u32 },
 }
 
@@ -735,7 +759,6 @@ struct V2HostWindow {
     launch_id: u32,
     kind: WindowKind,
     modal_scope: ModalScope,
-    /// The picture has the title bar of Windows, so the desktop draws none.
     has_frame: bool,
     resizable: bool,
     min_size: (u32, u32),
@@ -754,17 +777,13 @@ struct V2HostWindow {
     fullscreen: bool,
     pre_fullscreen_rect: Option<WinRect>,
     pre_fullscreen_maximized: bool,
-    /// In the dock only. The window keeps its place and takes no new picture.
     minimized: bool,
     bitmap: Option<ImageBitmap>,
-    /// The number of the picture on the screen.
     bitmap_seq: u64,
-    /// The number of the picture in the scene of the desktop. A copy to the screen leaves an older one there.
     scene_seq: u64,
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
-    /// Place of the picture and size of the work area that the program knows.
     told_place: Option<((i32, i32), (u32, u32))>,
     window_state: Option<cranpose::WindowState>,
 }
@@ -774,12 +793,14 @@ impl V2HostWindow {
         matches!(self.kind, WindowKind::Popup | WindowKind::Tooltip)
     }
 
-    /// Height of the title bar that the desktop draws.
     fn bar(&self) -> f32 {
-        if self.has_frame || self.is_overlay() || self.fullscreen { 0.0 } else { TITLE_BAR_H + 1.0 }
+        if self.has_frame || self.is_overlay() || self.fullscreen {
+            0.0
+        } else {
+            TITLE_BAR_H + 1.0
+        }
     }
 
-    /// Screen-space top-left origin of this window. Full-screen windows start at `(0, 0)` over the menu bar.
     fn screen_pos(&self) -> (f32, f32) {
         if self.fullscreen {
             (0.0, 0.0)
@@ -788,24 +809,22 @@ impl V2HostWindow {
         }
     }
 
-    /// Place of the picture of the program in the work area. The program counts the place of a menu
-    /// from here.
     fn picture_pos(&self) -> (f32, f32) {
         let (x, y) = self.screen_pos();
         (x, y - TOP_BAR_H + self.bar())
     }
 
-    /// Smallest size of the window. The three lights and a short title fit into the title bar.
     fn least(&self) -> (f32, f32) {
         if self.is_overlay() {
             return (16.0, 16.0);
         }
         let (w, h) = (self.min_size.0 as f32, self.min_size.1 as f32);
-        (w.max(if self.has_frame { 64.0 } else { 160.0 }), h.max(64.0) + self.bar())
+        (
+            w.max(if self.has_frame { 64.0 } else { 160.0 }),
+            h.max(64.0) + self.bar(),
+        )
     }
 
-    /// Makes the window as large as its program needs. A program can name its smallest size late, and
-    /// the window can come back with an older size. Returns true for a window that was too small.
     fn grow_to_least(&mut self) -> bool {
         let (w, h) = self.least();
         let grows = !self.is_overlay()
@@ -818,16 +837,19 @@ impl V2HostWindow {
         grows
     }
 
-    /// Takes the smallest size that the program named, up to the size of the work area.
     fn set_min_size(&mut self, (w, h): (u32, u32), work_w: f32, work_h: f32) {
         self.min_size = (w.min(work_w as u32), h.min((work_h - self.bar()) as u32));
     }
 
-    /// Gives a new window its size and moves it into the work area. A dialog opens in the upper
-    /// middle of its owner.
     fn place(&mut self, owner: Option<WinRect>, picture: (u32, u32), work_w: f32, work_h: f32) {
-        let is_main = matches!(self.kind, WindowKind::Normal) && self.parent_host_id.is_none() && self.resizable;
-        let size = if is_main { opening_size(picture, self.min_size, USUAL_SIZE) } else { picture };
+        let is_main = matches!(self.kind, WindowKind::Normal)
+            && self.parent_host_id.is_none()
+            && self.resizable;
+        let size = if is_main {
+            opening_size(picture, self.min_size, USUAL_SIZE)
+        } else {
+            picture
+        };
         self.fit(size, work_w, work_h);
         let r = &mut self.rect;
         if let (WindowKind::Dialog, Some(owner)) = (self.kind, owner) {
@@ -838,14 +860,12 @@ impl V2HostWindow {
         r.y = r.y.min(work_h - r.h).max(0.0);
     }
 
-    /// Gives the window the size of a picture. A large picture gets the size of the work area.
     fn fit(&mut self, picture: (u32, u32), work_w: f32, work_h: f32) {
         let least = self.least();
         self.rect.w = (picture.0 as f32).max(least.0).min(work_w);
         self.rect.h = (picture.1 as f32 + self.bar()).max(least.1).min(work_h);
     }
 
-    /// Size of the picture that fills the window.
     fn body(&self) -> (u32, u32) {
         (
             (self.rect.w as u32).clamp(64, 3840),
@@ -868,12 +888,10 @@ impl V2HostWindow {
     }
 }
 
-/// A window gets this size when its program names none.
 const USUAL_SIZE: (u32, u32) = (960, 680);
 
 struct V2HostWindowsState {
     windows: Vec<V2HostWindow>,
-    /// Windows of closed guests. They come back when the program has to ask a question.
     away: Vec<V2HostWindow>,
     focused: Option<HostWindowId>,
     saved_recovery_focus: Option<HostWindowId>,
@@ -893,7 +911,11 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
 });
 
 pub fn has_v2_windows(binding: Binding) -> bool {
-    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.binding == binding)
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.binding == binding)
 }
 
 /// Returns the non-zero `launch_id`s of currently mapped v2 windows belonging strictly to `binding`.
@@ -1046,7 +1068,6 @@ pub struct V2WindowSnapshot {
     pub front: Option<Arc<FrameV2>>,
 }
 
-/// A guest chooses the numbers of its launches, so the list has a limit.
 const MAX_SHOWN_LAUNCHES: usize = 256;
 
 /// Processes a parsed [`WindowMetaV2`] descriptor for session `id` and returns the detailed
@@ -1144,7 +1165,9 @@ pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32
 
 /// An event waits for this guest.
 pub fn has_events(id: Binding) -> bool {
-    windows().find(id).is_some_and(|w| w.channel.queued() > 0 || w.v2.has_pending_events())
+    windows()
+        .find(id)
+        .is_some_and(|w| w.channel.queued() > 0 || w.v2.has_pending_events())
 }
 
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
@@ -1156,7 +1179,10 @@ pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     w.adds_windows = false;
     w.asks = Asks::EachWindow;
     if w.ending && !w.v2.has_pending_events() {
-        return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
+        return Some(PollEventV2 {
+            rax: u64::MAX,
+            ..PollEventV2::EMPTY
+        });
     }
     Some(w.v2.poll_event())
 }
@@ -1360,7 +1386,10 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
 
 /// Captures the immutable front `Arc<FrameV2>` of a specific v2 [`HostWindowId`] if newer than
 /// `after_seq`. Returns `Ok(Some(frame))`, `Ok(None)` when unchanged, or `Err(())` if missing.
-pub fn capture_v2_window(host_id: HostWindowId, after_seq: u64) -> Result<Option<Arc<FrameV2>>, ()> {
+pub fn capture_v2_window(
+    host_id: HostWindowId,
+    after_seq: u64,
+) -> Result<Option<Arc<FrameV2>>, ()> {
     let mut slot = windows();
     for w in &mut slot.items {
         if w.v2.by_host_id(host_id).is_some() {
@@ -1379,7 +1408,11 @@ pub fn capture_v2_window(host_id: HostWindowId, after_seq: u64) -> Result<Option
 /// Focuses the owning guest session and pushes `POLL_V2(FOCUS)` directly to `host_id`.
 pub fn focus_v2_window(host_id: HostWindowId) -> bool {
     let mut slot = windows();
-    let Some(pos) = slot.items.iter().position(|w| w.v2.by_host_id(host_id).is_some()) else {
+    let Some(pos) = slot
+        .items
+        .iter()
+        .position(|w| w.v2.by_host_id(host_id).is_some())
+    else {
         return false;
     };
     let last = slot.items.len().saturating_sub(1);
@@ -1424,7 +1457,8 @@ pub fn push_v2_event_by_host_id(
             if (kind, a) == (FOCUS, 0) {
                 w.v2_keys.blur();
             }
-            let ok = w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
+            let ok =
+                w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
             drop(slot);
             if ok {
                 wake_guests();
@@ -1480,7 +1514,10 @@ pub fn purge_v2_binding(binding: Binding) -> bool {
 /// The last used guest has windows of its own. The common window has nothing to show for it.
 pub fn last_guest_has_own_windows() -> bool {
     let recovery = crate::win_agent_host::recovery_desktop_binding();
-    windows().items.last().is_some_and(|w| !w.uses_common_window(recovery))
+    windows()
+        .items
+        .last()
+        .is_some_and(|w| !w.uses_common_window(recovery))
 }
 
 /// The common window shows a guest, not the page with all containers.
@@ -1547,16 +1584,23 @@ pub fn common_guests() -> Vec<CommonGuest> {
             });
             continue;
         }
-        let front = members.iter().map(|member| member.0).find(|&launch| launch == front);
+        let front = members
+            .iter()
+            .map(|member| member.0)
+            .find(|&launch| launch == front);
         let hides = front.is_some() || members.len() == 1;
-        programs.extend(members.into_iter().map(|(launch, label, entry)| CommonGuest {
-            binding,
-            launch: Some(launch),
-            label,
-            entry,
-            shown: shown && front.is_none_or(|front| front == launch),
-            hides,
-        }));
+        programs.extend(
+            members
+                .into_iter()
+                .map(|(launch, label, entry)| CommonGuest {
+                    binding,
+                    launch: Some(launch),
+                    label,
+                    entry,
+                    shown: shown && front.is_none_or(|front| front == launch),
+                    hides,
+                }),
+        );
     }
     programs
 }
@@ -1594,7 +1638,6 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
     None
 }
 
-/// Does what the programs asked with the buttons of their own title bars.
 fn apply_v2_state_requests(s: &mut UiShared) -> bool {
     let has_any = windows()
         .items
@@ -1629,36 +1672,34 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
         });
     }
     let mut changed = false;
-    requests.for_each(|request| {
-        match request {
-            MetaResultV2::Minimize(host_id) => {
-                minimize_v2_windows(Some(host_id));
-                changed = true;
-            }
-            MetaResultV2::SetMaximized { host_id, on } => {
-                if is_v2_window_fullscreen(host_id) {
-                    changed |= set_v2_window_fullscreen(host_id, false, screen_w, screen_h);
-                }
-                let differs = V2_HOST_WINDOWS
-                    .lock()
-                    .windows
-                    .iter()
-                    .any(|w| w.host_id == host_id && w.maximized != on);
-                if differs {
-                    toggle_v2_window_maximize(host_id, work_w, work_h);
-                    changed = true;
-                }
-            }
-            MetaResultV2::SetFullscreen { host_id, on }
-                if set_v2_window_fullscreen(host_id, on, screen_w, screen_h) =>
-            {
-                if on {
-                    s.desktop.close_popovers();
-                }
-                changed = true;
-            }
-            _ => {}
+    requests.for_each(|request| match request {
+        MetaResultV2::Minimize(host_id) => {
+            minimize_v2_windows(Some(host_id));
+            changed = true;
         }
+        MetaResultV2::SetMaximized { host_id, on } => {
+            if is_v2_window_fullscreen(host_id) {
+                changed |= set_v2_window_fullscreen(host_id, false, screen_w, screen_h);
+            }
+            let differs = V2_HOST_WINDOWS
+                .lock()
+                .windows
+                .iter()
+                .any(|w| w.host_id == host_id && w.maximized != on);
+            if differs {
+                toggle_v2_window_maximize(host_id, work_w, work_h);
+                changed = true;
+            }
+        }
+        MetaResultV2::SetFullscreen { host_id, on }
+            if set_v2_window_fullscreen(host_id, on, screen_w, screen_h) =>
+        {
+            if on {
+                s.desktop.close_popovers();
+            }
+            changed = true;
+        }
+        _ => {}
     });
     changed
 }
@@ -1671,19 +1712,27 @@ fn resolve_v2_window_app_label_into(
 ) {
     let launch_lbl = crate::zygote_bridge::app_label_for_launch(binding, launch_id)
         .or_else(|| crate::win_agent_host::app_label_for_launch(binding, launch_id));
-    if let Some(lbl) = launch_lbl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(lbl) = launch_lbl
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         assign_str_reuse(out, lbl);
         return;
     }
     let cat = catalog();
     let slot = windows();
-    let session_lbl = slot.items.iter().find(|w| w.channel.id == binding).and_then(|w| {
-        if let Some(idx) = w.app {
-            cat.get(idx).map(|e| e.label.as_str())
-        } else {
-            w.shared_title.as_deref()
-        }
-    });
+    let session_lbl = slot
+        .items
+        .iter()
+        .find(|w| w.channel.id == binding)
+        .and_then(|w| {
+            if let Some(idx) = w.app {
+                cat.get(idx).map(|e| e.label.as_str())
+            } else {
+                w.shared_title.as_deref()
+            }
+        });
     let chosen = resolve_global_bar_app_label_str(None, session_lbl, Some(wayland_app_id));
     assign_str_reuse(out, chosen);
 }
@@ -1719,7 +1768,10 @@ pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
         Some(s) => s,
         None => core::str::from_utf8(&app_id_stack[..app_id_len]).unwrap_or(""),
     };
-    Some((resolve_v2_window_app_label(binding, launch_id, app_id), binding))
+    Some((
+        resolve_v2_window_app_label(binding, launch_id, app_id),
+        binding,
+    ))
 }
 
 fn v2_program_windows_with_mode_nodes() -> SmallCopyBatch<(HostWindowId, usize, bool, bool), 32> {
@@ -1913,7 +1965,6 @@ pub fn raise_program(label: &str) {
     }
 }
 
-/// Puts `host_id` with its owners and their windows back on the desktop.
 fn restore_v2_windows_locked(st: &mut V2HostWindowsState, host_id: HostWindowId) {
     let back = with_v2_focus_nodes(&st.windows, None, |nodes| {
         window_group_nodes_small::<32>(nodes, host_id)
@@ -1964,7 +2015,9 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
         st.pending_raise = None;
         st.layout_rev = st.layout_rev.wrapping_add(1);
         (
-            st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id)),
+            st.windows
+                .iter()
+                .any(|w| w.minimized && focused == Some(w.host_id)),
             exited,
         )
     };
@@ -1979,7 +2032,11 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
 /// Guest windows that are in the dock only.
 pub fn v2_minimized() -> Vec<HostWindowId> {
     let st = V2_HOST_WINDOWS.lock();
-    st.windows.iter().filter(|w| w.minimized).map(|w| w.host_id).collect()
+    st.windows
+        .iter()
+        .filter(|w| w.minimized)
+        .map(|w| w.host_id)
+        .collect()
 }
 
 /// Consumes a pending programmatic Cranpose raise once the target window has a bound state.
@@ -2350,15 +2407,22 @@ pub fn closes_program(host_id: HostWindowId) -> Option<Binding> {
     let id = {
         let st = V2_HOST_WINDOWS.lock();
         let own = st.windows.iter().find(|w| w.host_id == host_id)?.binding;
-        with_v2_focus_nodes(&st.windows, None, |nodes| is_last_window_nodes(nodes, host_id))
-            .then_some(own)?
+        with_v2_focus_nodes(&st.windows, None, |nodes| {
+            is_last_window_nodes(nodes, host_id)
+        })
+        .then_some(own)?
     };
     crate::home_mark::can_keep(id.surface).then_some(id)
 }
 
 /// CranOS can keep the memory of the program with this window now.
 pub fn can_keep_program(host_id: HostWindowId) -> bool {
-    let id = V2_HOST_WINDOWS.lock().windows.iter().find(|w| w.host_id == host_id).map(|w| w.binding);
+    let id = V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .find(|w| w.host_id == host_id)
+        .map(|w| w.binding);
     id.is_some_and(|id| crate::home_mark::can_keep(id.surface))
 }
 
@@ -2369,7 +2433,11 @@ pub fn request_v2_window_close(host_id: HostWindowId) {
 
 /// False for a window with a fixed size.
 pub fn can_zoom(host_id: HostWindowId) -> bool {
-    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.host_id == host_id && w.resizable)
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.host_id == host_id && w.resizable)
 }
 
 /// Toggles maximized state of a single v2 window and sends targeted `POLL_V2(RESIZE)`.
@@ -2458,9 +2526,10 @@ pub fn intercept_grabbing_popup_mouse_button(button: u8, pressed: bool, lx: f32,
         }
         (any, inside)
     };
-    let outcome = GRAB_DISMISS_GATE
-        .lock()
-        .on_button(button.min(15), pressed, has_grab, inside_grab);
+    let outcome =
+        GRAB_DISMISS_GATE
+            .lock()
+            .on_button(button.min(15), pressed, has_grab, inside_grab);
     match outcome {
         GrabDismissOutcome::Dispatch => false,
         GrabDismissOutcome::DismissAndConsumePress => {
@@ -2480,12 +2549,13 @@ pub fn has_grabbing_v2_popup() -> bool {
         .any(|w| matches!(w.kind, WindowKind::Popup) && w.grab_input)
 }
 
-/// The point in the picture of a program for a point in its window. The panel in the headset shows only
-/// the picture, without the title bar, and stretches it over the whole window.
 fn map_v2_targeted_coords(host_id: HostWindowId, local_x: i32, local_y: i32) -> Option<(u32, u32)> {
     let st = V2_HOST_WINDOWS.lock();
     // A headset can still point at a window that went to the dock.
-    let w = st.windows.iter().find(|w| w.host_id == host_id && !w.minimized)?;
+    let w = st
+        .windows
+        .iter()
+        .find(|w| w.host_id == host_id && !w.minimized)?;
     let (vw, vh) = (w.rect.w.max(1.0), w.rect.h.max(1.0));
     let fw = w.frame_geom_w.max(1);
     let fh = w.frame_geom_h.max(1);
@@ -2504,20 +2574,17 @@ pub fn pointer_v2_targeted_motion(host_id: HostWindowId, local_x: i32, local_y: 
 /// Delivers a targeted pointer button edge to v2 window `host_id`, enforcing the exact same
 /// grabbing-popup dismissal and modal-redirection contract as host-level `pointer_v2`.
 /// Returns `true` when the button edge was delivered to `host_id`.
-pub fn pointer_v2_targeted_button(
-    host_id: HostWindowId,
-    button: u8,
-    pressed: bool,
-) -> bool {
+pub fn pointer_v2_targeted_button(host_id: HostWindowId, button: u8, pressed: bool) -> bool {
     let (has_grab, target_is_grab, hidden, blocking_modal) = {
         let st = V2_HOST_WINDOWS.lock();
         let any = st
             .windows
             .iter()
             .any(|w| matches!(w.kind, WindowKind::Popup) && w.grab_input);
-        let inside = st.windows.iter().any(|w| {
-            w.host_id == host_id && matches!(w.kind, WindowKind::Popup) && w.grab_input
-        });
+        let inside = st
+            .windows
+            .iter()
+            .any(|w| w.host_id == host_id && matches!(w.kind, WindowKind::Popup) && w.grab_input);
         let eff = with_v2_focus_nodes(&st.windows, None, |nodes| {
             resolve_blocking_modal_nodes(nodes, host_id)
         });
@@ -2557,13 +2624,7 @@ pub fn pointer_v2_targeted_button(
             if focus_target {
                 set_v2_focus(Some(host_id));
             }
-            let _ = push_v2_event_by_host_id(
-                host_id,
-                BUTTON,
-                linux_code,
-                u32::from(pressed),
-                0,
-            );
+            let _ = push_v2_event_by_host_id(host_id, BUTTON, linux_code, u32::from(pressed), 0);
             true
         }
     }
@@ -2593,7 +2654,11 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
                 resolve_blocking_modal_nodes(nodes, hid)
             }))
         });
-        if st.windows.iter().any(|w| resolved == Some(w.host_id) && w.minimized) {
+        if st
+            .windows
+            .iter()
+            .any(|w| resolved == Some(w.host_id) && w.minimized)
+        {
             return;
         }
         if st.focused == resolved {
@@ -2623,9 +2688,10 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
         } else {
             st.focused = None;
         }
-        let touched_fs = st.windows.iter().any(|w| {
-            w.fullscreen && (Some(w.host_id) == old || Some(w.host_id) == st.focused)
-        });
+        let touched_fs = st
+            .windows
+            .iter()
+            .any(|w| w.fullscreen && (Some(w.host_id) == old || Some(w.host_id) == st.focused));
         if touched_fs {
             st.layout_rev = st.layout_rev.wrapping_add(1);
         }
@@ -2651,9 +2717,17 @@ pub fn press_v2_key(host_id: HostWindowId, key: &GuestKey) -> bool {
     v2_key(host_id, true, |keys| keys.press(key))
 }
 
-fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+fn v2_key(
+    host_id: HostWindowId,
+    pressed: bool,
+    change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>,
+) -> bool {
     let mut slot = windows();
-    let Some(w) = slot.items.iter_mut().find(|w| w.v2.by_host_id(host_id).is_some()) else {
+    let Some(w) = slot
+        .items
+        .iter_mut()
+        .find(|w| w.v2.by_host_id(host_id).is_some())
+    else {
         return false;
     };
     if pressed {
@@ -2691,7 +2765,10 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
     let mut modal_redirect: Option<HostWindowId> = None;
     let dims = {
         let mut st = V2_HOST_WINDOWS.lock();
-        if matches!(kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_)) {
+        if matches!(
+            kind,
+            PointerEventKind::Down | PointerEventKind::ButtonDown(_)
+        ) {
             let eff = with_v2_focus_nodes(&st.windows, None, |nodes| {
                 resolve_blocking_modal_nodes(nodes, host_id)
             });
@@ -2700,18 +2777,15 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
                 st.pending_raise = Some(eff);
             }
         }
-        st.windows
-            .iter()
-            .find(|w| w.host_id == host_id)
-            .map(|w| {
-                let chrome = w.bar();
-                (
-                    w.rect.w.max(1.0),
-                    (w.rect.h - chrome).max(1.0),
-                    w.frame_geom_w.max(1),
-                    w.frame_geom_h.max(1),
-                )
-            })
+        st.windows.iter().find(|w| w.host_id == host_id).map(|w| {
+            let chrome = w.bar();
+            (
+                w.rect.w.max(1.0),
+                (w.rect.h - chrome).max(1.0),
+                w.frame_geom_w.max(1),
+                w.frame_geom_h.max(1),
+            )
+        })
     };
     if let Some(modal_child) = modal_redirect {
         set_v2_focus(Some(modal_child));
@@ -2788,7 +2862,9 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
     };
     let needs_modifiers = kind == PointerEventKind::Scroll || matches!(button, Some((_, 1)));
     if needs_modifiers && V2_HOST_WINDOWS.lock().focused == Some(host_id) {
-        v2_key(host_id, false, |keys| keys.hold(crate::input::held_modifiers(), true));
+        v2_key(host_id, false, |keys| {
+            keys.hold(crate::input::held_modifiers(), true)
+        });
     }
     let _ = push_v2_event_by_host_id(host_id, MOTION, x, y, 0);
     if kind == PointerEventKind::Scroll {
@@ -2818,7 +2894,10 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
             let mut st = V2_HOST_WINDOWS.lock();
             let mut blurred = None;
             if let Some(foc) = st.focused
-                && st.windows.iter().any(|w| w.host_id == foc && w.binding == rb)
+                && st
+                    .windows
+                    .iter()
+                    .any(|w| w.host_id == foc && w.binding == rb)
             {
                 if st.saved_recovery_focus.is_none() {
                     st.saved_recovery_focus = Some(foc);
@@ -2827,7 +2906,10 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
                 blurred = Some(foc);
             }
             if let Some(pr) = st.pending_raise
-                && st.windows.iter().any(|w| w.host_id == pr && w.binding == rb)
+                && st
+                    .windows
+                    .iter()
+                    .any(|w| w.host_id == pr && w.binding == rb)
             {
                 st.pending_raise = None;
             }
@@ -2973,7 +3055,9 @@ fn sync_v2_windows(
         let old_len = st.windows.len();
         let V2HostWindowsState { windows, away, .. } = &mut *st;
         let is_shown = |hw: &V2HostWindow| scratch.snaps.iter().any(|sn| sn.host_id == hw.host_id);
-        let back = put_windows_away(windows, away, is_shown, |hw| scratch.closed.contains(&hw.binding));
+        let back = put_windows_away(windows, away, is_shown, |hw| {
+            scratch.closed.contains(&hw.binding)
+        });
         if st.windows.len() != old_len || back != 0 {
             changed = true;
         }
@@ -3016,9 +3100,7 @@ fn sync_v2_windows(
                 hw.set_min_size(sn.min_size, work_w, work_h);
                 let grew = hw.grow_to_least();
                 hw.grab_input = sn.grab_input;
-                if is_overlay
-                    && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
-                {
+                if is_overlay && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor) {
                     let clamped = LogicalRect {
                         x: px as i32 + anc.x,
                         y: py as i32 + anc.y,
@@ -3048,12 +3130,16 @@ fn sync_v2_windows(
                 }
             } else {
                 let step = (st.windows.len() % 6) as f32;
-                let (fw, fh) = sn.front.as_ref().map_or(USUAL_SIZE, |f| (f.geom_w, f.geom_h));
+                let (fw, fh) = sn
+                    .front
+                    .as_ref()
+                    .map_or(USUAL_SIZE, |f| (f.geom_w, f.geom_h));
                 if let Some(Placeholder { size, since_ns }) = sn.placeholder {
                     let ms = cpu::now_nanos().saturating_sub(since_ns) / 1_000_000;
                     crate::kprintln!(
                         "[window] {app_label}: the first picture had {}x{}, after {ms} ms it has {fw}x{fh}",
-                        size.0, size.1,
+                        size.0,
+                        size.1,
                     );
                 }
                 let mut hw = V2HostWindow {
@@ -3076,7 +3162,12 @@ fn sync_v2_windows(
                     cached_title_src: String::new(),
                     cached_app_id_src: String::new(),
                     cached_local_win_id: 0,
-                    rect: WinRect { x: 64.0 + step * 38.0, y: 20.0 + step * 30.0, w: 0.0, h: 0.0 },
+                    rect: WinRect {
+                        x: 64.0 + step * 38.0,
+                        y: 20.0 + step * 30.0,
+                        w: 0.0,
+                        h: 0.0,
+                    },
                     saved_rect: None,
                     maximized: false,
                     fullscreen: false,
@@ -3093,9 +3184,7 @@ fn sync_v2_windows(
                     window_state: None,
                 };
                 hw.set_min_size(sn.min_size, work_w, work_h);
-                if is_overlay
-                    && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
-                {
+                if is_overlay && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor) {
                     let clamped = LogicalRect {
                         x: px as i32 + anc.x,
                         y: py as i32 + anc.y,
@@ -3187,9 +3276,7 @@ fn sync_v2_windows(
             let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
         }
         let _ = focus_v2_window(new_foc);
-    } else if focus_cleared
-        && let Some(old_foc) = focused_before
-    {
+    } else if focus_cleared && let Some(old_foc) = focused_before {
         let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
     }
 
@@ -3234,7 +3321,11 @@ fn sync_v2_windows(
             }
             let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
-            let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };
+            let activated = if st.focused == Some(hid) {
+                STATE_ACTIVATED
+            } else {
+                0
+            };
             let rect_of = |id| st.windows.iter().find(|w| w.host_id == id).map(|w| w.rect);
             let owner = st
                 .windows
@@ -3258,7 +3349,8 @@ fn sync_v2_windows(
                     if !hw.is_overlay() {
                         // The window can be smaller or larger than the program wants.
                         hw.last_sent_resize = hw.body();
-                        answer = Some(hw.last_sent_resize).filter(|&body| body != (gw, gh) && !is_placeholder((gw, gh)));
+                        answer = Some(hw.last_sent_resize)
+                            .filter(|&body| body != (gw, gh) && !is_placeholder((gw, gh)));
                     }
                     if first || before != (hw.rect.w, hw.rect.h) {
                         st.layout_rev = st.layout_rev.wrapping_add(1);
@@ -3278,8 +3370,6 @@ fn sync_v2_windows(
     changed
 }
 
-/// Tells each program the new places of its windows. A program without them opens a menu of a large
-/// window at a wrong place. Windows places its menus itself and ignores this event.
 fn tell_v2_places(work: (u32, u32)) {
     let mut moved: SmallCopyBatch<(HostWindowId, (u32, u32, u64)), 16> = SmallCopyBatch::new();
     for w in &mut V2_HOST_WINDOWS.lock().windows {
@@ -3423,7 +3513,9 @@ fn V2GuestWindowFrame(
             });
         if is_overlay {
             // A menu can have clear corners.
-            config.with_transparent(true).with_level(WindowLevel::AlwaysOnTop)
+            config
+                .with_transparent(true)
+                .with_level(WindowLevel::AlwaysOnTop)
         } else {
             config
         }
@@ -3490,11 +3582,14 @@ fn V2GuestWindowFrame(
             ResizeEdges(win_state);
         }
     });
-    WindowSurface(String::from(win.display_title.as_ref()), win_state, setup, body);
+    WindowSurface(
+        String::from(win.display_title.as_ref()),
+        win_state,
+        setup,
+        body,
+    );
 }
 
-/// The place of a guest picture in a window of `size` points. A picture with the pixels of the screen
-/// lies on them. A program that knows no scale gives a smaller picture, which the desktop enlarges.
 fn picture_place(size: Size, pixels: (u32, u32)) -> (Rect, ImageSampling) {
     let scale = crate::fb::scale_120() as f32 / 120.0;
     let fits = |points: f32, pixels: u32| libm::fabsf(points * scale - pixels as f32) < 1.0;
@@ -3505,12 +3600,10 @@ fn picture_place(size: Size, pixels: (u32, u32)) -> (Rect, ImageSampling) {
     (Rect::from_size(size), ImageSampling::Linear)
 }
 
-/// The pictures of a program get more memory on a screen with more pixels.
 fn picture_budget(scale_120: u64) -> usize {
     DEFAULT_SESSION_BYTE_BUDGET * (scale_120 * scale_120) as usize / (120 * 120)
 }
 
-/// Last frame of a guest window. The pointer input over it goes to the guest.
 #[allow(non_snake_case)]
 #[composable(no_skip)]
 fn GuestPicture(hid: HostWindowId, bitmap: Option<ImageBitmap>) {
@@ -3564,7 +3657,9 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_l
             }
         }
         if (flags & SURFACE_META_ASKS) != 0 {
-            w.asks = Asks::AllAtOnce { windows: active_windows };
+            w.asks = Asks::AllAtOnce {
+                windows: active_windows,
+            };
             w.bridge_closes = true;
         }
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
@@ -3586,16 +3681,26 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_l
 /// The switch "Keep programs after a close" of the container of this guest. A person can change it while
 /// the program runs.
 pub fn keeps_memory(surface: u64) -> bool {
-    let app = windows().items.iter().find(|w| w.channel.id.surface == surface).and_then(|w| w.app);
+    let app = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id.surface == surface)
+        .and_then(|w| w.app);
     let catalog = catalog();
-    let entry = app.and_then(|app| catalog.get(app)).or_else(|| crate::zygote_bridge::member(&catalog, surface));
+    let entry = app
+        .and_then(|app| catalog.get(app))
+        .or_else(|| crate::zygote_bridge::member(&catalog, surface));
     entry.is_none_or(|entry| entry.keep_memory)
 }
 
 /// False for a guest whose own windows come back twice from saved memory.
 pub fn comes_back_whole(surface: u64) -> bool {
     let slots = windows();
-    let window = slots.items.iter().chain(&slots.hidden).find(|w| w.channel.id.surface == surface);
+    let window = slots
+        .items
+        .iter()
+        .chain(&slots.hidden)
+        .find(|w| w.channel.id.surface == surface);
     window.is_some_and(|w| w.restores || w.asks != Asks::EachWindow)
 }
 
@@ -3617,7 +3722,10 @@ pub fn take_move_drag_request() -> bool {
 pub fn container_info(window: Option<HostWindowId>) -> Option<FocusedContainerInfo> {
     let slot = windows();
     let w = match window {
-        Some(host_id) => slot.items.iter().find(|w| w.v2.by_host_id(host_id).is_some()),
+        Some(host_id) => slot
+            .items
+            .iter()
+            .find(|w| w.v2.by_host_id(host_id).is_some()),
         None => slot.shown_guest(),
     }?;
     let cat = catalog();
@@ -3639,7 +3747,11 @@ impl Window {
         }
         self.shared_title
             .clone()
-            .or_else(|| self.app.and_then(|idx| catalog.get(idx)).map(|e| e.label.clone()))
+            .or_else(|| {
+                self.app
+                    .and_then(|idx| catalog.get(idx))
+                    .map(|e| e.label.clone())
+            })
             .unwrap_or_else(|| {
                 let mut s = String::with_capacity(24);
                 write_numbered_label_into(&mut s, "Container #", self.channel.id.surface);
@@ -3655,7 +3767,6 @@ impl Window {
         self.channel.frames > 0 || self.asked_windows().next().is_some()
     }
 
-    /// The program has a window for the person.
     fn is_open(&self) -> bool {
         match self.asks {
             Asks::Nothing => self.channel.frames > 0,
@@ -3667,13 +3778,16 @@ impl Window {
     fn sight(&self) -> silence::Sight {
         silence::Sight {
             counted: self.asks != Asks::Nothing,
-            open: self.is_open() || self.bare || self.v2.windows().iter().any(|window| window.is_open()),
+            open: self.is_open()
+                || self.bare
+                || self.v2.windows().iter().any(|window| window.is_open()),
             drew: self.pictures_drawn() > 0,
-            back_ns: self.woke_ns.map(|woke| cpu::now_nanos().saturating_sub(woke)),
+            back_ns: self
+                .woke_ns
+                .map(|woke| cpu::now_nanos().saturating_sub(woke)),
         }
     }
 
-    /// The windows that take a request. A popup closes with its window.
     fn asked_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ {
         self.v2
             .windows()
@@ -3732,8 +3846,11 @@ pub fn running() -> Vec<Running> {
         .collect()
 }
 
-/// The windows of a guest or of one of its programs that take a request, the last used one last.
-fn windows_of(st: &V2HostWindowsState, id: Binding, launch: Option<u32>) -> impl Iterator<Item = &V2HostWindow> {
+fn windows_of(
+    st: &V2HostWindowsState,
+    id: Binding,
+    launch: Option<u32>,
+) -> impl Iterator<Item = &V2HostWindow> {
     st.windows
         .iter()
         .filter(move |w| w.binding == id && launch.is_none_or(|launch| w.launch_id == launch))
@@ -3742,14 +3859,18 @@ fn windows_of(st: &V2HostWindowsState, id: Binding, launch: Option<u32>) -> impl
 
 /// A number that changes with each new window and each new picture of one program.
 pub fn program_picture(id: Binding, launch: u32) -> u64 {
-    windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id.0 + w.bitmap_seq).sum()
+    windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch))
+        .map(|w| w.host_id.0 + w.bitmap_seq)
+        .sum()
 }
 
 /// The window with the question of a program: its last dialog, otherwise its last used window.
 /// `None`: the program uses the common window.
 pub fn front_window(id: Binding, launch: Option<u32>) -> Option<HostWindowId> {
     let st = V2_HOST_WINDOWS.lock();
-    windows_of(&st, id, launch).max_by_key(|w| w.kind == WindowKind::Dialog).map(|w| w.host_id)
+    windows_of(&st, id, launch)
+        .max_by_key(|w| w.kind == WindowKind::Dialog)
+        .map(|w| w.host_id)
 }
 
 /// The place of a window with its title bar on the screen: left, top, width and height.
@@ -3798,7 +3919,11 @@ pub fn end_display(id: Binding) -> bool {
 /// Lists all currently active running container sessions `(surface_id, label, is_foreground)`.
 pub fn active_sessions_info() -> Vec<(u64, String)> {
     let cat = catalog();
-    windows().items.iter().map(|w| (w.channel.id.surface, w.label(&cat))).collect()
+    windows()
+        .items
+        .iter()
+        .map(|w| (w.channel.id.surface, w.label(&cat)))
+        .collect()
 }
 
 fn windows() -> SpinMutexGuard<'static, Windows> {
@@ -3806,10 +3931,13 @@ fn windows() -> SpinMutexGuard<'static, Windows> {
 }
 
 impl Windows {
-    /// `shares`: the new guest accepts other guests beside it. Nobody sees a `hidden` one.
     fn place(&self, shares: bool, hidden: bool) -> Result<(), &'static str> {
         let alone = !hidden && self.items.iter().any(|w| !w.is_app_window() || !shares);
-        cranos_runtime::guest_room::window_place(self.items.len() + self.hidden.len(), crate::tools::APP_SLOTS, alone)
+        cranos_runtime::guest_room::window_place(
+            self.items.len() + self.hidden.len(),
+            crate::tools::APP_SLOTS,
+            alone,
+        )
     }
 }
 
@@ -3823,20 +3951,26 @@ impl Window {
         self.app.is_some() || self.shared_title.is_some()
     }
 
-    /// The guest has no open windows of its own, or a person asked for its whole desktop.
     fn uses_common_window(&self, recovery: Option<Binding>) -> bool {
-        let without_window = !self.hides_screen && !self.v2.windows().iter().any(|window| window.is_open());
+        let without_window =
+            !self.hides_screen && !self.v2.windows().iter().any(|window| window.is_open());
         without_window || recovery == Some(self.channel.id)
     }
 
-    /// Remembers a click or a key of the person. `window` is the host window that got it.
     fn note_person(&mut self, window: Option<HostWindowId>) {
-        let launch_id = window.and_then(|w| self.v2.by_host_id(w)).map_or(0, |w| w.launch_id);
-        self.person_input = Some(PersonInput { at_ns: cpu::now_nanos(), launch_id });
+        let launch_id = window
+            .and_then(|w| self.v2.by_host_id(w))
+            .map_or(0, |w| w.launch_id);
+        self.person_input = Some(PersonInput {
+            at_ns: cpu::now_nanos(),
+            launch_id,
+        });
     }
 
     fn focus(&mut self, focused: bool, now: u64) {
-        if self.focused == focused { return; }
+        if self.focused == focused {
+            return;
+        }
         self.focused = focused;
         if focused {
             self.show_layouts(now);
@@ -3850,7 +3984,6 @@ impl Window {
         }
     }
 
-    /// Sends the keyboard layouts before the focus and the keys.
     fn show_layouts(&mut self, now: u64) {
         let id = self.channel.id;
         if id.instance != 0
@@ -3860,8 +3993,6 @@ impl Window {
         }
     }
 
-    /// Gives Shift, Ctrl and Alt to the common window, see [`GuestKeyboard::hold`]. Returns true when the
-    /// guest gets an event.
     fn hold_modifiers(&mut self, pointer: bool) -> bool {
         let (id, now) = (self.channel.id, cpu::now_nanos());
         let events = self.keys.hold(crate::input::held_modifiers(), pointer);
@@ -3881,15 +4012,20 @@ impl Window {
 impl Windows {
     fn publish_hidden(&self) {
         for (i, hidden) in HIDDEN.iter().enumerate() {
-            hidden.store(self.hidden.get(i).map_or(0, |w| w.channel.id.surface), Ordering::Release);
+            hidden.store(
+                self.hidden.get(i).map_or(0, |w| w.channel.id.surface),
+                Ordering::Release,
+            );
         }
     }
 
     fn find(&mut self, id: Binding) -> Option<&mut Window> {
-        self.items.iter_mut().chain(&mut self.hidden).find(|w| w.channel.id == id)
+        self.items
+            .iter_mut()
+            .chain(&mut self.hidden)
+            .find(|w| w.channel.id == id)
     }
 
-    /// Gives the keys of the common window to this guest only.
     fn focus_only(&mut self, id: Option<Binding>) {
         let now = cpu::now_nanos();
         for w in &mut self.items {
@@ -3901,7 +4037,6 @@ impl Windows {
         self.focus_only(None);
     }
 
-    /// Makes this guest the last used one.
     fn use_guest(&mut self, id: Binding) {
         if let Some(at) = self.items.iter().position(|w| w.channel.id == id) {
             let used = self.items.remove(at);
@@ -3909,8 +4044,6 @@ impl Windows {
         }
     }
 
-    /// Shows this guest, also after a close. The common window opens for a guest without windows of
-    /// its own.
     fn bring_to_front(&mut self, at: usize) {
         let mut next = self.items.remove(at);
         self.blur();
@@ -3922,13 +4055,13 @@ impl Windows {
         self.items.push(next);
     }
 
-    /// Guests for the common window, the last used one at the end. A closed guest is not one of them.
     fn commons(&self) -> impl DoubleEndedIterator<Item = &Window> {
         let recovery = crate::win_agent_host::recovery_desktop_binding();
-        self.items.iter().filter(move |w| w.uses_common_window(recovery) && !w.leaves)
+        self.items
+            .iter()
+            .filter(move |w| w.uses_common_window(recovery) && !w.leaves)
     }
 
-    /// The guest that the common window shows. The page with all containers can cover it.
     fn common(&self) -> Option<&Window> {
         self.commons().next_back()
     }
@@ -3938,7 +4071,6 @@ impl Windows {
         self.find(id)
     }
 
-    /// The guest that a person sees in the common window.
     fn shown_guest(&self) -> Option<&Window> {
         self.common().filter(|_| !self.menu)
     }
@@ -3961,7 +4093,11 @@ pub fn select(from: u64, to: u64) -> bool {
             slots.menu = !slots.menu;
             return true;
         }
-        slots.items.iter().find(|w| w.channel.id.surface == to).map(|w| w.channel.id)
+        slots
+            .items
+            .iter()
+            .find(|w| w.channel.id.surface == to)
+            .map(|w| w.channel.id)
     };
     target.is_some_and(focus_live_surface)
 }
@@ -3981,7 +4117,11 @@ pub fn has_common_app() -> bool {
 /// one that a person closed.
 pub fn focus_surface(target_surface: u64) -> bool {
     let mut slots = windows();
-    let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == target_surface) else {
+    let Some(i) = slots
+        .items
+        .iter()
+        .position(|w| w.channel.id.surface == target_surface)
+    else {
         return false;
     };
     slots.bring_to_front(i);
@@ -4017,16 +4157,23 @@ pub fn continue_with(binding: Binding, launch: u32) {
 /// Asks a guest to bring one of its programs to the front of the picture that they share.
 pub fn show_in_guest(binding: Binding, launch: u32) {
     // The process is not known before the program starts. Its first window comes to the front itself.
-    let Some(process) = crate::zygote_bridge::process_of(binding, launch) else { return };
+    let Some(process) = crate::zygote_bridge::process_of(binding, launch) else {
+        return;
+    };
     if let Some(w) = windows().find(binding) {
-        w.channel.push(binding, SHOW, process, launch, cpu::now_nanos());
+        w.channel
+            .push(binding, SHOW, process, launch, cpu::now_nanos());
     }
     wake_guests();
 }
 
 /// Shows the guest of this surface. See [`focus_live_surface`].
 pub fn focus_session(surface: u64) -> bool {
-    let binding = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+    let binding = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id.surface == surface)
+        .map(|w| w.channel.id);
     binding.is_some_and(focus_live_surface)
 }
 
@@ -4059,7 +4206,11 @@ pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
     if slot.items.is_empty() {
         return Vec::new();
     }
-    let cat = slot.items.iter().any(|w| w.channel.id.instance != 0).then(catalog);
+    let cat = slot
+        .items
+        .iter()
+        .any(|w| w.channel.id.instance != 0)
+        .then(catalog);
     slot.items
         .iter()
         .rev()
@@ -4182,7 +4333,6 @@ struct OpenSpec {
     profile_program: Option<String>,
     fixed_mode: bool,
     hides_screen: bool,
-    /// No person asked for it.
     hidden: bool,
 }
 
@@ -4241,7 +4391,11 @@ impl Lease {
     /// Opens a shared guest window for a fixed-mode scanout guest (such as UEFI Bochs VBE)
     /// that cannot resize to match the host viewport and auto-fits `AppId::Guest` 1:1 instead.
     /// With `hides_screen` a person sees only the windows of its programs, and the screen for a repair.
-    pub fn fixed_mode_group(instance: u64, title: String, hides_screen: bool) -> Result<Self, &'static str> {
+    pub fn fixed_mode_group(
+        instance: u64,
+        title: String,
+        hides_screen: bool,
+    ) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
@@ -4279,7 +4433,12 @@ impl Lease {
 
     /// Opens a guest that no person asked for. See [`reveal`].
     /// `title`: the name of a shared container. It is no catalog entry.
-    pub fn hidden(instance: u64, index: usize, saved: bool, title: Option<String>) -> Result<Self, &'static str> {
+    pub fn hidden(
+        instance: u64,
+        index: usize,
+        saved: bool,
+        title: Option<String>,
+    ) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
@@ -4334,7 +4493,12 @@ impl Lease {
         let (clip_label, clip_policy) = if let Some(idx) = app {
             let cat = catalog();
             cat.get(idx).map_or_else(
-                || (String::from("Container"), cranos_runtime::clipboard::ClipboardPolicy::Manual),
+                || {
+                    (
+                        String::from("Container"),
+                        cranos_runtime::clipboard::ClipboardPolicy::Manual,
+                    )
+                },
                 |e| (e.label.clone(), e.clipboard_policy),
             )
         } else {
@@ -4346,8 +4510,16 @@ impl Lease {
             )
         };
         // Windows and other systems with an own start have their own layout setting.
-        let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
-        let fixed_fit = if slots.common().is_some() { FixedGuestFit::in_place() } else { FixedGuestFit::new() };
+        let layouts = if fixed_mode {
+            GuestLayouts::Own
+        } else {
+            GuestLayouts::Us
+        };
+        let fixed_fit = if slots.common().is_some() {
+            FixedGuestFit::in_place()
+        } else {
+            FixedGuestFit::new()
+        };
         let window = Window {
             saved,
             app,
@@ -4464,7 +4636,9 @@ impl Drop for Lease {
         slots.hidden.retain(|w| w.channel.id != self.0);
         slots.publish_hidden();
         crate::prepare::look_again();
-        let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else { return };
+        let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else {
+            return;
+        };
         slots.items.remove(i);
         slots.closed = Some(self.1.take().unwrap_or_default());
         drop(slots);
@@ -4476,7 +4650,13 @@ impl Drop for Lease {
 /// A person wants a guest that started without one, for the program `entry`. Returns false when it ended before.
 pub fn reveal(surface: u64, entry: &linux_app::Entry) -> bool {
     let mut slots = windows();
-    let Some(at) = slots.hidden.iter().position(|w| w.channel.id.surface == surface) else { return false };
+    let Some(at) = slots
+        .hidden
+        .iter()
+        .position(|w| w.channel.id.surface == surface)
+    else {
+        return false;
+    };
     let mut window = slots.hidden.remove(at);
     slots.publish_hidden();
     window.alive_ns = cpu::now_nanos();
@@ -4494,19 +4674,33 @@ pub fn reveal(surface: u64, entry: &linux_app::Entry) -> bool {
 /// a person has it now.
 pub fn hidden_pictures(surface: u64) -> Option<u64> {
     let slots = windows();
-    let window = slots.hidden.iter().find(|w| w.channel.id.surface == surface)?;
-    Some(if window.is_open() { window.pictures_drawn() } else { 0 })
+    let window = slots
+        .hidden
+        .iter()
+        .find(|w| w.channel.id.surface == surface)?;
+    Some(if window.is_open() {
+        window.pictures_drawn()
+    } else {
+        0
+    })
 }
 
 /// Tells the program of a hidden guest to end. Returns false when it takes no such request.
 pub fn end_hidden(surface: u64) -> bool {
-    let id = windows().hidden.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+    let id = windows()
+        .hidden
+        .iter()
+        .find(|w| w.channel.id.surface == surface)
+        .map(|w| w.channel.id);
     id.is_some_and(|id| crate::zygote_bridge::request_shutdown(id) || end_display(id))
 }
 
 /// A program that a person started has no picture yet.
 pub fn is_starting() -> bool {
-    windows().items.iter().any(|w| w.is_app_window() && !w.fixed_mode && !w.leaves && !w.has_shown())
+    windows()
+        .items
+        .iter()
+        .any(|w| w.is_app_window() && !w.fixed_mode && !w.leaves && !w.has_shown())
 }
 
 /// The last used guest.
@@ -4531,29 +4725,34 @@ pub fn active_binding() -> Option<Binding> {
 struct PendingClose {
     id: Binding,
     wait: CloseWait,
-    /// The person has started the program again. This is its catalog entry.
     again: Option<usize>,
 }
 
-static PENDING_CLOSES: crate::sync::SpinMutex<Vec<PendingClose>> = crate::sync::SpinMutex::new(Vec::new());
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<PendingClose>> =
+    crate::sync::SpinMutex::new(Vec::new());
 
-/// The programs that have to show that they still answer.
 static QUESTIONS: SpinMutex<Questions<Binding>> = SpinMutex::new(Questions::new());
 
 /// The panels about programs that do not answer, with the surfaces of their guests.
 pub fn silent_programs() -> Vec<(u64, View)> {
     let silent: Vec<(Binding, Why)> = QUESTIONS.lock().silent().collect();
-    silent.into_iter().map(|(id, why)| (id.surface, silence::view(guest_label(id), why))).collect()
+    silent
+        .into_iter()
+        .map(|(id, why)| (id.surface, silence::view(guest_label(id), why)))
+        .collect()
 }
 
 /// The person has decided about a program that does not answer. Returns the reason of the question and
 /// the entry of the program in the catalog.
 pub fn decide_silent(surface: u64) -> Option<(Why, Option<usize>)> {
-    let (id, app) = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| (w.channel.id, w.app))?;
+    let (id, app) = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id.surface == surface)
+        .map(|w| (w.channel.id, w.app))?;
     QUESTIONS.lock().decide(id).map(|why| (why, app))
 }
 
-/// Sends the open questions. Closes the programs that have answered.
 fn poll_questions(now_ns: u64) {
     let look = |id| match windows().find(id) {
         None => Seen::Gone,
@@ -4570,7 +4769,6 @@ fn poll_questions(now_ns: u64) {
     }
 }
 
-/// The display program of this guest asks its programs if they still answer.
 fn ping(id: Binding) {
     let mut slot = windows();
     let Some(w) = slot.find(id) else { return };
@@ -4588,14 +4786,17 @@ fn ping(id: Binding) {
 /// Returns true after a person closed the window of this guest.
 pub fn is_closing(id: Binding) -> bool {
     QUESTIONS.lock().closes(id)
-        || PENDING_CLOSES.lock().iter().any(|close| close.id == id) || windows().find(id).is_some_and(|w| w.leaves)
+        || PENDING_CLOSES.lock().iter().any(|close| close.id == id)
+        || windows().find(id).is_some_and(|w| w.leaves)
 }
 
 /// A person starts a program that still saves its memory after a close. It starts again after its end
 /// and continues. After a Quit it starts new, because its kept memory goes first. Returns false when the
 /// program is not in this state, and for a temporary session beside the saved home of the program.
 pub fn open_after_close(app: usize, temporary: bool, profile_id: Option<&str>) -> bool {
-    let has_home = catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home);
+    let has_home = catalog()
+        .get(app)
+        .is_some_and(linux_app::Entry::has_persistent_home);
     if temporary && has_home {
         return false;
     }
@@ -4610,12 +4811,16 @@ pub fn open_after_close(app: usize, temporary: bool, profile_id: Option<&str>) -
                 && profile_id.is_none_or(|pid| w.profile_id.as_deref().is_none_or(|p| p == pid))
         })
         .map(|w| (w.channel.id, w.leaves, w.is_open()));
-    let Some((id, leaves, open)) = last else { return false };
+    let Some((id, leaves, open)) = last else {
+        return false;
+    };
     if !leaves {
         return !open && crate::session_end::start_after_quit(id.surface, app);
     }
     let mut closes = PENDING_CLOSES.lock();
-    let Some(close) = closes.iter_mut().find(|close| close.id == id) else { return false };
+    let Some(close) = closes.iter_mut().find(|close| close.id == id) else {
+        return false;
+    };
     close.again = Some(app);
     true
 }
@@ -4661,20 +4866,22 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
     );
     scratch.steps.clear();
     scratch.starts.clear();
-    PENDING_CLOSES.lock().retain_mut(|PendingClose { id, wait, again }| {
-        let Some(label) = windows().find(*id).map(|w| w.label(&cat)) else {
-            scratch.starts.extend(*again);
-            return false;
-        };
-        if cannot_save.contains(&id.surface) {
-            wait.cannot_save(now_ns);
-        }
-        let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
-        if step != Step::Wait {
-            scratch.steps.push((*id, step, label));
-        }
-        step != Step::Quit
-    });
+    PENDING_CLOSES
+        .lock()
+        .retain_mut(|PendingClose { id, wait, again }| {
+            let Some(label) = windows().find(*id).map(|w| w.label(&cat)) else {
+                scratch.starts.extend(*again);
+                return false;
+            };
+            if cannot_save.contains(&id.surface) {
+                wait.cannot_save(now_ns);
+            }
+            let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
+            if step != Step::Wait {
+                scratch.steps.push((*id, step, label));
+            }
+            step != Step::Quit
+        });
     let mut stay = Vec::new();
     for (id, step, label) in scratch.steps.drain(..) {
         crate::kprintln!("[close] {label}: {step:?}");
@@ -4692,7 +4899,9 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
         }
     }
     for app in scratch.starts.drain(..) {
-        let temporary = cat.get(app).is_some_and(crate::system_config::default_temporary);
+        let temporary = cat
+            .get(app)
+            .is_some_and(crate::system_config::default_temporary);
         let answer = crate::tools::start_guest(Some(app), temporary);
         if let Some(why) = answer.strip_prefix("error:") {
             crate::zygote_bridge::set_notice(why.trim().into());
@@ -4732,17 +4941,26 @@ fn close_now(surface: u64) -> bool {
         // The next program of a shared container starts in its memory, also without a window.
         let is_empty = !crate::zygote_bridge::is_zygote_host(id)
             && windows().find(id).is_some_and(|w| w.sight().is_empty());
-        let mut why = is_empty.then_some("it has no window").or_else(|| crate::home_mark::why_not(surface));
+        let mut why = is_empty
+            .then_some("it has no window")
+            .or_else(|| crate::home_mark::why_not(surface));
         let save = why.is_none() && crate::home_mark::save(surface, true);
         if !save {
             let why = why.get_or_insert("the order did not reach it");
-            crate::kprintln!("[close] {}: CranOS keeps no memory, because {why}", guest_label(id));
+            crate::kprintln!(
+                "[close] {}: CranOS keeps no memory, because {why}",
+                guest_label(id)
+            );
         }
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();
             if closes.iter().all(|old| old.id != id) {
-                closes.push(PendingClose { id, wait, again: None });
+                closes.push(PendingClose {
+                    id,
+                    wait,
+                    again: None,
+                });
             }
         }
         save
@@ -4752,20 +4970,30 @@ fn close_now(surface: u64) -> bool {
 /// See [`crate::session_end::quit`]. Returns true when the window can go away now.
 pub fn quit(surface: u64) -> bool {
     end_guest(surface, |id| {
-        crate::kprintln!("[close] {}: CranOS keeps no memory after Quit", guest_label(id));
+        crate::kprintln!(
+            "[close] {}: CranOS keeps no memory after Quit",
+            guest_label(id)
+        );
         false
     })
 }
 
 /// The name of the program or of the container in the log.
 pub fn guest_label(id: Binding) -> String {
-    windows().find(id).map_or_else(String::new, |w| w.label(&catalog()))
+    windows()
+        .find(id)
+        .map_or_else(String::new, |w| w.label(&catalog()))
 }
 
 /// Quits the programs of these windows in order. The other programs of a shared guest go on.
 pub fn quit_programs(hosts: &[HostWindowId]) {
     let mut programs: SmallCopyBatch<(Binding, u32), 16> = SmallCopyBatch::new();
-    for window in V2_HOST_WINDOWS.lock().windows.iter().filter(|w| hosts.contains(&w.host_id)) {
+    for window in V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .filter(|w| hosts.contains(&w.host_id))
+    {
         let program = (window.binding, window.launch_id);
         if !small_batch_contains(&programs, &program) {
             programs.push(program);
@@ -4776,7 +5004,10 @@ pub fn quit_programs(hosts: &[HostWindowId]) {
         if windows().find(id).is_none_or(|w| w.fixed_mode) {
             // A program of Windows.
             ask_program_to_close(id, launch);
-        } else if crate::zygote_bridge::programs_of(&catalog, id).iter().any(|other| other.0 != launch) {
+        } else if crate::zygote_bridge::programs_of(&catalog, id)
+            .iter()
+            .any(|other| other.0 != launch)
+        {
             crate::session_end::quit_one_of(id, launch);
         } else {
             quit(id.surface);
@@ -4793,14 +5024,15 @@ pub fn ask_program_to_close(id: Binding, launch: u32) {
     own.for_each(request_v2_window_close);
 }
 
-/// `closes`: tries another way than the ordinary end and returns true when it works.
 fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     let target = windows()
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
         .map(|w| (w.channel.id, w.is_app_window(), w.has_shown(), w.fixed_mode));
-    let Some((id, app, shown, fixed_mode)) = target else { return true };
+    let Some((id, app, shown, fixed_mode)) = target else {
+        return true;
+    };
     if id.instance == 0 {
         crate::remote_window::close_active(true);
     } else if fixed_mode {
@@ -4824,7 +5056,11 @@ pub fn close_and_show_next(surface: u64, close: fn(u64) -> bool) {
         return;
     }
     let mut slot = windows();
-    if let Some(at) = slot.items.iter().position(|w| w.channel.id.surface == surface) {
+    if let Some(at) = slot
+        .items
+        .iter()
+        .position(|w| w.channel.id.surface == surface)
+    {
         let mut closed = slot.items.remove(at);
         closed.leaves = true;
         closed.focus(false, cpu::now_nanos());
@@ -4857,12 +5093,11 @@ pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
     let start = cpu::now_nanos();
     let gpu = crate::nvgpu_ui::is_ready()
         && crate::vram_arbiter::can_submit_ui_gpu()
-        && crate::nvgpu_exec::with_compute(|st| {
-            st.import_xrgb(pixels, width, height, first_gpu)
-        }).unwrap_or_else(|err| {
-            crate::kprintln!("[surface] {err}, switching to CPU conversion");
-            false
-        });
+        && crate::nvgpu_exec::with_compute(|st| st.import_xrgb(pixels, width, height, first_gpu))
+            .unwrap_or_else(|err| {
+                crate::kprintln!("[surface] {err}, switching to CPU conversion");
+                false
+            });
     if !gpu {
         cranos_runtime::surface::convert_xrgb(pixels);
     }
@@ -4901,22 +5136,37 @@ fn publish_imported(
 }
 
 /// A direct Venus import still uses the CPU to snapshot the GPU output.
-pub fn publish_venus(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, start: u64) -> bool {
+pub fn publish_venus(
+    id: Binding,
+    width: u32,
+    height: u32,
+    pixels: &mut Vec<u8>,
+    start: u64,
+) -> bool {
     publish_imported(id, width, height, pixels, start, true)
 }
 
 /// Publishes an XRGB frame already converted to RGBA on a dedicated SMP AP core.
-pub fn publish_cpu_xrgb(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, start: u64) -> bool {
+pub fn publish_cpu_xrgb(
+    id: Binding,
+    width: u32,
+    height: u32,
+    pixels: &mut Vec<u8>,
+    start: u64,
+) -> bool {
     publish_imported(id, width, height, pixels, start, false)
 }
 
 pub fn publish(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {
-    windows().find(id)
-        .is_some_and(|w| w.channel.publish(id, width, height, pixels, cpu::now_nanos()))
+    windows().find(id).is_some_and(|w| {
+        w.channel
+            .publish(id, width, height, pixels, cpu::now_nanos())
+    })
 }
 
 pub fn mark(id: Binding, words: [u64; 3]) -> bool {
-    windows().find(id)
+    windows()
+        .find(id)
         .is_some_and(|w| w.channel.mark(id, words, cpu::now_nanos()))
 }
 
@@ -4944,9 +5194,8 @@ pub fn poll(id: Binding) -> Option<u64> {
     // Polling an empty input queue only means the bridge is idle. Give
     // the X server and client time to handle a delivered event on this
     // single vCPU. A normal scheduler checkpoint still occurs every poll.
-    w.idle_until = cranos_runtime::surface::poll_deadline(
-        &mut w.active_until, now, w.channel.frames, ev,
-    );
+    w.idle_until =
+        cranos_runtime::surface::poll_deadline(&mut w.active_until, now, w.channel.frames, ev);
     Some(ev)
 }
 
@@ -4979,8 +5228,6 @@ fn focused(d: &DesktopState) -> bool {
     d.is_focused(AppId::Guest) && !d.has_popover()
 }
 
-/// No other window is above the common window, and none is on its way there. The order of the
-/// built-in windows does not know the windows of the guests.
 fn in_front(ui: &crate::cranpose_host::CranposeHost) -> bool {
     let top = ui.top_normal_window().and_then(|(_, state)| state);
     top.is_some_and(is_dedicated_guest_window) && V2_HOST_WINDOWS.lock().pending_raise.is_none()
@@ -5041,7 +5288,9 @@ pub fn has_guest(layouts: GuestLayouts) -> bool {
 
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     let mut slot = windows();
-    if slot.menu { return; }
+    if slot.menu {
+        return;
+    }
     let Some(w) = slot.common_mut().filter(|w| w.channel.id == id) else {
         return;
     };
@@ -5149,8 +5398,6 @@ fn pointer_button_linux_code(btn: cranpose_foundation::PointerButton) -> u32 {
     }
 }
 
-/// The time for a guest to draw a frame with the size of its window. A guest that does not
-/// follow its window, for example an X11 display, gets a window with the size of its frame.
 const FOLLOW_NS: u64 = 700_000_000;
 
 fn guest_workspace(
@@ -5270,10 +5517,7 @@ pub fn sync(
         let show_strip = w.active_windows >= 2 || guests >= 2;
         let strip_h = if show_strip { ACTIVE_STRIP_H } else { 0.0 };
         top_chrome_px = TITLE_BAR_H + 1.0 + strip_h;
-        let size = (
-            rect.w as u32,
-            (rect.h - top_chrome_px).max(64.0) as u32,
-        );
+        let size = (rect.w as u32, (rect.h - top_chrome_px).max(64.0) as u32);
         if size != w.viewport {
             w.viewport = size;
             w.viewport_ns = now;
@@ -5608,11 +5852,7 @@ pub fn subtitle() -> String {
 
 #[allow(non_snake_case)]
 #[composable(no_skip)]
-pub fn GuestView(
-    revision: u64,
-    scroll: ScrollState,
-    shared: Shared,
-) {
+pub fn GuestView(revision: u64, scroll: ScrollState, shared: Shared) {
     let _ = revision;
     let (mut view, from, stale_raw) = {
         let slot = windows();
@@ -5621,7 +5861,11 @@ pub fn GuestView(
         let view = shown.map(|w| (w.channel.id, w.seq, w.front.clone()));
         let stale_raw = shown
             .filter(|w| w.seq > w.front_seq && w.size.0 > 0 && w.size.1 > 0)
-            .and_then(|w| w.raw_rgba.as_ref().map(|r| (w.channel.id, w.seq, w.size, r.clone())));
+            .and_then(|w| {
+                w.raw_rgba
+                    .as_ref()
+                    .map(|r| (w.channel.id, w.seq, w.size, r.clone()))
+            });
         (view, from, stale_raw)
     };
     if let Some((id, seq, (fw, fh), raw)) = stale_raw
@@ -5658,9 +5902,7 @@ pub fn GuestView(
             move || {
                 // Show an active-only window/session strip ONLY when 2+ windows or sessions are
                 // actually running — never list unlaunched installed apps inside container chrome.
-                if show_active_strip
-                    && let Some(ref sessions_rc) = active_sessions
-                {
+                if show_active_strip && let Some(ref sessions_rc) = active_sessions {
                     let sessions = Rc::clone(sessions_rc);
                     Row(
                         Modifier::empty()
@@ -5685,9 +5927,15 @@ pub fn GuestView(
                             if active_wins >= 2 {
                                 let mut next = String::with_capacity(24);
                                 write_next_window_label_into(&mut next, active_wins);
-                                PushButton("guest:next".into(), next, ButtonKind::Normal, true, move || {
-                                    send_container_ctl(id, 0, true);
-                                });
+                                PushButton(
+                                    "guest:next".into(),
+                                    next,
+                                    ButtonKind::Normal,
+                                    true,
+                                    move || {
+                                        send_container_ctl(id, 0, true);
+                                    },
+                                );
                             }
                         },
                     );
@@ -5734,13 +5982,24 @@ pub fn GuestView(
             let surface = id.surface;
             let programs = crate::zygote_bridge::programs_of(&entries, id);
             let name = if programs.is_empty() {
-                entries.get(index).map_or_else(|| "Linux".into(), |entry| entry.label.clone())
+                entries
+                    .get(index)
+                    .map_or_else(|| "Linux".into(), |entry| entry.label.clone())
             } else {
                 let mut joined = String::new();
-                join_comma_strs_into(&mut joined, programs.iter().map(|(_, pname, _)| pname.as_str()));
+                join_comma_strs_into(
+                    &mut joined,
+                    programs.iter().map(|(_, pname, _)| pname.as_str()),
+                );
                 joined
             };
-            Session { index, name, surface, saved, from }
+            Session {
+                index,
+                name,
+                surface,
+                saved,
+                from,
+            }
         })
         .collect();
     let free = running.len() < crate::tools::APP_SLOTS;
@@ -5761,14 +6020,26 @@ pub fn GuestView(
                 // A running session owns the saved home, also for the other GPU modes of the same
                 // installation. The list offers a fresh session until its writer closes.
                 home_taken: saved
-                    && running
-                        .iter()
-                        .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(&entries, app, index)),
+                    && running.iter().any(|&(app, _, owns)| {
+                        owns && linux_app::saved_home_conflict(&entries, app, index)
+                    }),
             }
         })
         .collect();
     let names = entries.iter().map(|entry| entry.label.clone()).collect();
     let loaded_percent = crate::vm_snapshot_store::load_percent();
     let closed = crate::vm_snapshot_host::closed_in_ram();
-    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, closed, containers }, scroll, shared);
+    ContainersView(
+        ContainersState {
+            busy,
+            loaded_percent,
+            free,
+            names,
+            sessions,
+            closed,
+            containers,
+        },
+        scroll,
+        shared,
+    );
 }

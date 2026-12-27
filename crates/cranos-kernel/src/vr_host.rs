@@ -10,7 +10,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,6 +25,13 @@ use cranos_runtime::host_desktop::{
     BridgeStatus, DesktopPixelFormat, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, TrackedWindow,
 };
 use cranos_runtime::host_nvenc::HostNvencEvent;
+use cranos_runtime::kernel_system_ui_vr_host_hotpath::{
+    StackOrSpillWriter, append_vr_floor_height_cm_notice_into, append_vr_lifted_slots_full_into,
+    append_vr_unsupported_eye_size_into, format_debug_wrapped, format_vr_approved_notice,
+    format_vr_recommend_ready, u8_dec_stack, with_display_prefixed, with_joined_pair_str,
+    write_vr_pair_toast_into,
+};
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
     VrRecommendPresetView, VrRecommendStateView, apply_vr_stream_config_json,
     assign_str_reusing_capacity, format_vr_floor_offset_notice, write_vr_ready_log_into,
@@ -1082,7 +1088,9 @@ impl VrHostState {
                 }
             }
             Err(err) => {
-                self.teardown_session(&format!("protocol error: {err}"), now_ns, outbox);
+                with_display_prefixed::<192, _, _>("protocol error: ", &err, |reason| {
+                    self.teardown_session(reason, now_ns, outbox);
+                });
             }
         }
     }
@@ -1249,7 +1257,9 @@ impl VrHostState {
             Err(err) => {
                 self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
                 self.reclaim_tcp_scratch(out_tcp);
-                self.teardown_session(&format!("accept failed: {err}"), now_ns, outbox);
+                with_display_prefixed::<192, _, _>("accept failed: ", &err, |reason| {
+                    self.teardown_session(reason, now_ns, outbox);
+                });
                 return;
             }
         };
@@ -1402,7 +1412,11 @@ impl VrHostState {
                     sess.caps = Some(caps);
                     if let Err(err) = sess.core.start_approval(HOST_DISPLAY_NAME, &mut out_tcp) {
                         self.reclaim_tcp_scratch(out_tcp);
-                        self.teardown_session(&format!("approval start failed: {err}"), now_ns, outbox);
+                        with_display_prefixed::<192, _, _>(
+                            "approval start failed: ",
+                            &err,
+                            |reason| self.teardown_session(reason, now_ns, outbox),
+                        );
                         return;
                     }
                     self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
@@ -1425,11 +1439,11 @@ impl VrHostState {
                         requested_ns: now_ns,
                     });
                 }
-                let toast = format!(
-                    "CranVR pair '{client_name}' code: {formatted} (POST /vr/pair/approve)"
-                );
-                kprintln!("[vr] {toast}");
-                desktop_bridge::show_host_toast(&toast);
+                let mut toast = StackOrSpillWriter::<192>::new();
+                write_vr_pair_toast_into(&mut toast, &client_name, &formatted);
+                let toast_str = toast.as_str();
+                kprintln!("[vr] {toast_str}");
+                desktop_bridge::show_host_toast(toast_str);
             }
             HostSessionEvent::MediaReady => {
                 self.on_media_ready(now_ns, outbox);
@@ -2011,10 +2025,9 @@ impl VrHostState {
             let Some(slot) = (0..max_slots).find(|&s| !sess.lifted.iter().any(|l| l.slot == s))
             else {
                 self.reclaim_tcp_scratch(out_tcp);
-                return Err(format!(
-                    "All {} lifted VR window slots are in use. Drop one first.",
-                    max_slots
-                ));
+                let mut msg = String::with_capacity(64);
+                append_vr_lifted_slots_full_into(&mut msg, max_slots);
+                return Err(msg);
             };
             sess.lifted.push(LiftedEntry {
                 slot,
@@ -2033,7 +2046,7 @@ impl VrHostState {
         let _ = sess.core.send_control(&msg, &mut out_tcp);
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         self.reclaim_tcp_scratch(out_tcp);
-        Ok(format!("Lifted {} into VR.", win.title))
+        Ok(join3("Lifted ", &win.title, " into VR."))
     }
 
     fn lift_window_by_id(
@@ -2143,7 +2156,7 @@ impl VrHostState {
                                 Then::Nothing,
                             )
                             .ok()
-                            .map(|name| format!("/vr/captures/{name}"));
+                            .map(|name| join2("/vr/captures/", &name));
                             CutoutImage {
                                 id: req.id,
                                 size_px: out.size_px,
@@ -2169,7 +2182,11 @@ impl VrHostState {
                     bounds_uv: [0.0; 4],
                     png: Vec::new(),
                     saved_path: None,
-                    error: Some(format!("Display snapshot unavailable ({status:?}).")),
+                    error: Some(format_debug_wrapped(
+                        "Display snapshot unavailable (",
+                        &status,
+                        ").",
+                    )),
                 },
             }
         };
@@ -2225,8 +2242,8 @@ impl VrHostState {
                             let name = pending.caps.name.clone();
                             let code_str = format_code(pending.code);
                             self.accept_authenticated_session(pending.caps, now_ns, outbox);
-                            notice = Some(format!("Approved '{name}' (code {code_str})"));
-                            self.push_menu_log(format!("Approved headset {name}"));
+                            notice = Some(format_vr_approved_notice(&name, &code_str));
+                            self.push_menu_log(join2("Approved headset ", &name));
                         }
                     } else if let Some(sess) = self.session.as_mut()
                         && sess.pending_approval.take().is_some()
@@ -2234,8 +2251,7 @@ impl VrHostState {
                         sess.core.reject(RejectReason::Denied, &mut out_tcp);
                         notice = Some(String::from("Denied headset pairing."));
                     }
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 "vr.play_game" => {
                     if let Some(app_id) = subject.as_deref() {
@@ -2243,8 +2259,7 @@ impl VrHostState {
                             Ok(m) | Err(m) => m,
                         });
                     }
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 "vr.play_game_ep" => {
                     if let Some(app_id) = subject.as_deref() {
@@ -2252,14 +2267,12 @@ impl VrHostState {
                             Ok(m) | Err(m) => m,
                         });
                     }
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 "vr.rescan_games" => {
                     crate::disk_look::start();
                     notice = Some(String::from("CranOS looks for VR games. The list shows them in a moment."));
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 "cranos.open" | "cranos.open_temp" | "cranos.close" | "cranos.focus" => {
                     if id == "cranos.open" || id == "cranos.open_temp" {
@@ -2272,10 +2285,9 @@ impl VrHostState {
                     };
                     notice = Some(match res {
                         Ok(msg) => msg,
-                        Err(err) => format!("Action failed ({err:?})."),
+                        Err(err) => format_debug_wrapped("Action failed (", &err, ")."),
                     });
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 _ => {}
             },
@@ -2286,13 +2298,12 @@ impl VrHostState {
                             match crate::system_config::apply_change(
                                 crate::system_config::ConfigChange::VrRuntime(rt),
                             ) {
-                                Ok(_) => format!("Preferred VR runtime: {}", rt.label()),
+                                Ok(_) => join2("Preferred VR runtime: ", rt.label()),
                                 Err(err) => err,
                             },
                         );
                     }
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 if id == "vr.floor_mm" {
                     if let Ok(mm) = value.parse::<i16>() {
@@ -2306,8 +2317,7 @@ impl VrHostState {
                             },
                         );
                     }
-                    self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-                    return notice;
+                    return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
             }
         }
@@ -2518,7 +2528,7 @@ impl VrHostState {
                         desktop_bridge::focus_local_window(win_id)
                     };
                     if let Err(err) = res {
-                        notice = Some(format!("Focus failed ({err:?})."));
+                        notice = Some(format_debug_wrapped("Focus failed (", &err, ")."));
                     }
                 }
                 Effect::ToggleDesktopLayout => {
@@ -2532,11 +2542,12 @@ impl VrHostState {
                     }
                 }
                 Effect::SwitchWorkspace(ws) => {
-                    let subj = format!("{ws}");
+                    let mut ws_buf = [0u8; 4];
+                    let subj = u8_dec_stack(ws, &mut ws_buf);
                     let res = if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
-                        desktop_bridge::run_catalog_action(grant, "cranos.workspace", Some(&subj))
+                        desktop_bridge::run_catalog_action(grant, "cranos.workspace", Some(subj))
                     } else {
-                        desktop_bridge::run_local_catalog_action("cranos.workspace", Some(&subj))
+                        desktop_bridge::run_local_catalog_action("cranos.workspace", Some(subj))
                     };
                     if let Ok(msg) = res {
                         notice = Some(msg);
@@ -2553,7 +2564,11 @@ impl VrHostState {
                                 vr_runtime::push_floor(vr_cfg.apply_floor_offset(raw_y));
                             }
                             notice = Some(match cm {
-                                Some(c) => format!("Floor height set to {:.2} m.", f32::from(c) / 100.0),
+                                Some(c) => {
+                                    let mut s = String::with_capacity(28);
+                                    append_vr_floor_height_cm_notice_into(&mut s, c);
+                                    s
+                                }
                                 None => String::from("Floor height set to headset stage floor (Auto)."),
                             });
                         }
@@ -2620,7 +2635,7 @@ impl VrHostState {
                 }
                 Effect::TellAudioOutput(output) => {
                     crate::audio::on_vr_audio_output_choice(output);
-                    notice = Some(format!("Audio output set to {}.", output.name()));
+                    notice = Some(join3("Audio output set to ", output.name(), "."));
                 }
                 Effect::TellConnection(_)
                 | Effect::SetHeadsetCounters(_)
@@ -2638,8 +2653,7 @@ impl VrHostState {
             }
         }
 
-        self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
-        notice
+        self.finish_menu_request(notice, out_tcp, now_ns, outbox)
     }
 
     fn finish_menu_request(
@@ -2648,13 +2662,13 @@ impl VrHostState {
         mut out_tcp: Vec<u8>,
         now_ns: u64,
         outbox: &mut Ipv4Outbox,
-    ) {
-        if notice.is_some() {
-            self.local_notice = notice.clone();
+    ) -> Option<String> {
+        if let Some(ref text) = notice {
+            assign_str_reusing_capacity(self.local_notice.get_or_insert_with(String::new), text);
         }
         if let Some(sess) = self.session.as_mut() {
-            if notice.is_some() {
-                sess.menu_notice = notice;
+            if let Some(ref text) = notice {
+                assign_str_reusing_capacity(sess.menu_notice.get_or_insert_with(String::new), text);
             }
             if sess.core.is_running() {
                 let menu = build_unified_menu_json(
@@ -2677,6 +2691,7 @@ impl VrHostState {
             self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         }
         self.reclaim_tcp_scratch(out_tcp);
+        notice
     }
 
     fn build_link_snapshot(&self) -> cranvr_host_core::recommend::LinkSnapshot {
@@ -2744,21 +2759,18 @@ impl VrHostState {
         match outcome {
             BenchOutcome::Running => {}
             BenchOutcome::Done(rec, report) => {
-                let msg = format!(
-                    "Recommended settings ready: {} | {}",
-                    rec.reaction.summary, rec.clarity.summary
-                );
+                let msg = format_vr_recommend_ready(&rec.reaction.summary, &rec.clarity.summary);
                 self.push_menu_log(msg.clone());
                 self.recommend = RecommendState::Ready(rec);
                 self.last_bench_report = Some(report);
                 self.recommend_bench = None;
-                self.finish_menu_request(Some(msg), Vec::new(), now_ns, outbox);
+                let _ = self.finish_menu_request(Some(msg), Vec::new(), now_ns, outbox);
             }
             BenchOutcome::Failed(err) => {
-                self.push_menu_log(format!("Recommended settings test failed: {err}"));
+                self.push_menu_log(join2("Recommended settings test failed: ", &err));
                 self.recommend = RecommendState::Failed(err.clone());
                 self.recommend_bench = None;
-                self.finish_menu_request(Some(err), Vec::new(), now_ns, outbox);
+                let _ = self.finish_menu_request(Some(err), Vec::new(), now_ns, outbox);
             }
         }
     }
@@ -2780,7 +2792,7 @@ impl VrHostState {
         };
         let is_cable = sess.transport.is_cable() || caps.cable;
         let new_stream = negotiate_stream(active_prefs, &caps, is_cable)
-            .map_err(|r| format!("Stream settings rejected: {r:?}"))?;
+            .map_err(|r| format_debug_wrapped("Stream settings rejected: ", &r, ""))?;
         let prev_refresh = sess.stream.as_ref().map(|s| s.refresh_hz);
         let prev_eye = sess.stream.as_ref().map(|s| s.eye_size);
         if prev_refresh.is_some_and(|r| (r - new_stream.refresh_hz).abs() > 0.5) {
@@ -3040,12 +3052,14 @@ impl VrHostState {
                 let then = Then::Headset(CaptureKind::Screenshot, "Saved");
                 save_capture("cranvr-screenshot", "png", "image/png", "screenshot", png, then)
             }),
-            Err(status) => Err(format!("Screenshot failed ({status:?}).")),
+            Err(status) => Err(format_debug_wrapped("Screenshot failed (", &status, ").")),
         };
         if let Some(sess) = self.session.as_mut() {
-            let failure = saves.err();
-            let text = failure.clone().unwrap_or_else(|| String::from(SAVES_SCREENSHOT));
-            sess.set_screenshot_note(failure.is_none(), Some(text));
+            let ok = saves.is_ok();
+            let text = saves
+                .err()
+                .unwrap_or_else(|| String::from(SAVES_SCREENSHOT));
+            sess.set_screenshot_note(ok, Some(text));
             let _ = sess.core.send_control(
                 &HostMsg::Screenshot(sess.screenshot_state.clone()),
                 out_tcp,
@@ -4542,8 +4556,9 @@ pub fn poll() {
                         .filter(|s| s.transport.matches_ipv4_conn(conn_id))
                         .map(|s| s.transport.label())
                     {
-                        let reason = format!("{label} TCP closed");
-                        st.teardown_session(&reason, now_ns, outbox);
+                        with_joined_pair_str::<64, _>(label, " TCP closed", |reason| {
+                            st.teardown_session(reason, now_ns, outbox);
+                        });
                     }
                 }
             }
@@ -4611,7 +4626,7 @@ pub fn approve_pending_pairing(expected_code: Option<u32>) -> Result<String, Str
         let code_str = format_code(pending.code);
         st.accept_authenticated_session(pending.caps, now_ns, &mut outbox);
         st.flush_usb_tx();
-        Ok(format!("Approved '{name}' (code {code_str})"))
+        Ok(format_vr_approved_notice(&name, &code_str))
     });
     // NOTE: when invoked from HTTP inside `NET_STATE`, the outbox flush must happen outside
     // `NET_STATE`, so `approve_pending_pairing` is invoked from `PendingHttpAction` on BSP!
@@ -5585,10 +5600,9 @@ fn negotiate_stream(
     };
     let mut stream = negotiate(&wishes, caps)?;
     if !cranos_runtime::vr_bus::is_valid_nvenc_eye_size(stream.eye_size) {
-        return Err(RejectReason::Other(format!(
-            "unsupported eye size {}x{} (NVENC requires even 64..=2048 x 64..=4096)",
-            stream.eye_size[0], stream.eye_size[1]
-        )));
+        let mut msg = String::with_capacity(80);
+        append_vr_unsupported_eye_size_into(&mut msg, stream.eye_size[0], stream.eye_size[1]);
+        return Err(RejectReason::Other(msg));
     }
     // `cranos-gpu-service` NVENC encodes upright BGRA eye surfaces; never claim flipped Y.
     stream.flip_y = false;

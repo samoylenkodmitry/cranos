@@ -5,7 +5,7 @@
 //! CranVR headset streaming, runtime, playspace, and capture controls live in the standalone
 //! `CranVR` app (`AppId::CranVr`) sharing `cranvr-menu-ui` with macOS.
 
-use alloc::format;
+use alloc::borrow::Cow;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -26,6 +26,16 @@ use cranos_runtime::home_volume::{HomeVolumePlan, plan_home_volumes, plan_ui_hom
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::installer::BuilderPresence;
 use cranos_runtime::intent::MediaType;
+use cranos_runtime::kernel_system_ui_vr_host_hotpath::{
+    WifiCountersView, append_after_minutes_into, append_audio_input_buffer_into,
+    append_audio_peak_level_into, append_container_summary_detail_into, append_cpu_triage_into,
+    append_disk_partition_into, append_home_dir_path_into, append_iface_detail_into,
+    append_iface_title_into, append_mem_triage_into, append_nvme_facts_into,
+    append_nvme_namespace_into, append_open_file_detail_into, append_partition_detail_into,
+    append_saved_as_label_into, append_saved_home_label_into, append_screen_dims_into,
+    append_u64_suffix_into, append_volume_choice_label_into, append_wifi_connected_detail_into,
+    append_wifi_counters_line_into, append_wifi_scan_detail_into, format_file_stop_tag_stack,
+};
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     collect_unique_zone_regions, format_bullets, format_paren_count, format_pct_space_stack,
@@ -33,6 +43,7 @@ use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
 };
 use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::render::Backend;
 use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::system_config::{
@@ -43,8 +54,8 @@ use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::time_zone::{ClockStyle, Zone};
 use cranos_runtime::ui_frame_hotpath::{
     ReportMarkKind, report_line_mark, write_cores_summary_into, write_display_mode_into,
-    write_drawing_stats_into, write_gigabytes_into, write_ipv4_into, write_mac_lower_into,
-    write_percent_into, write_prefixed_u64_into,
+    write_drawing_stats_into, write_gigabytes_into, write_ipv4_into, write_percent_into,
+    write_prefixed_u64_into,
 };
 use cranos_runtime::user_message::{InstallFailure, NetFailure, install_notice};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
@@ -240,7 +251,7 @@ fn is_narrow() -> bool {
     crate::fb::screen_dims().0 < 1000
 }
 
-fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiAction) {
+fn button(shared: &Shared, tag: impl Into<String>, label: &str, kind: ButtonKind, action: UiAction) {
     PushButton(tag.into(), label.into(), kind, true, act(shared, action));
 }
 
@@ -437,7 +448,14 @@ fn lock_page(shared: &Shared) {
         let sh2 = Rc::clone(&sh);
         rows.row("Turn the display off", "Sound and a full screen program keep it on. CranOS does not see a film without sound in a window.", move || {
             let choices = IdleConfig::MINUTES.into_iter().map(|display_minutes| {
-                let name = display_minutes.map_or_else(|| "Never".into(), |minutes| format!("After {minutes} minutes"));
+                let name = display_minutes.map_or_else(
+                    || String::from("Never"),
+                    |minutes| {
+                        let mut s = String::with_capacity(20);
+                        append_after_minutes_into(&mut s, u64::from(minutes));
+                        s
+                    },
+                );
                 choice(name, idle.display_minutes == display_minutes, act(&sh2, set(IdleConfig { display_minutes, ..idle })))
             });
             PopUp(&sh2, "idle:display", "Turn the display off", choices.collect());
@@ -469,9 +487,9 @@ fn lock_page(shared: &Shared) {
 fn old_memory_row(rows: &Rows, shared: &Shared) {
     use cranos_runtime::old_memory::{Answer, Question, names};
     let Some(programs) = crate::old_memory::programs().filter(|programs| !programs.is_empty()) else { return };
-    let (names, sh) = (names(programs.iter()), Rc::clone(shared));
+    let (names_text, sh) = (names(programs.iter()), Rc::clone(shared));
     let question = Question::about_all(programs);
-    let detail = format!("{names}. {}", question.text());
+    let detail = join3(&names_text, ". ", &question.text());
     rows.row("Memory that CranOS cannot open", detail, move || {
         let act = |answer| UiAction::OldMemory { question: question.clone(), answer };
         if question.has_password() {
@@ -514,7 +532,10 @@ fn zone_choices(shared: &Shared) -> Vec<Choice> {
     let chosen = crate::system_config::time().zone;
     let set = |zone| act(shared, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
     let found = crate::local_time::found_zone();
-    let none = found.map_or_else(|| "Not set, the clock shows UTC".into(), |zone| format!("Automatic ({})", zone.city()));
+    let none = found.map_or_else(
+        || String::from("Not set, the clock shows UTC"),
+        |zone| join3("Automatic (", &zone.city(), ")"),
+    );
     let mut lines = vec![choice(none, chosen.is_none(), set(None))];
     if let Some(zone) = chosen.filter(|zone| *zone != Zone::UTC) {
         lines.push(choice(zone.city(), true, || {}));
@@ -642,15 +663,19 @@ fn apps_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         let sh = Rc::clone(shared);
         Group(move || {
             let rows = Rows::default();
-            for file in files.clone() {
+            for file in &files {
                 let program = crate::live_window::trusted_label(file.guest, 0);
                 let right = if file.change { "can change this file" } else { "can only read this file" };
                 let sh = Rc::clone(&sh);
-                rows.row(file.name, format!("{program} {right}. {}", file.path), move || {
-                    if file.change {
-                        let stop = UiAction::StopFileChanges { guest: file.guest, grant: file.grant };
-                        let tag = format!("file:stop:{}:{}", file.guest.instance, file.grant);
-                        button(&sh, &tag, "Make Read-Only", ButtonKind::Normal, stop);
+                let mut detail = String::with_capacity(program.len() + right.len() + file.path.len() + 3);
+                append_open_file_detail_into(&mut detail, &program, right, &file.path);
+                let (guest, grant, change) = (file.guest, file.grant, file.change);
+                rows.row(file.name.clone(), detail, move || {
+                    if change {
+                        let stop = UiAction::StopFileChanges { guest, grant };
+                        let mut tag_buf = [0u8; 64];
+                        let tag = format_file_stop_tag_stack(guest.instance, grant, &mut tag_buf);
+                        button(&sh, tag, "Make Read-Only", ButtonKind::Normal, stop);
                     }
                 });
             }
@@ -673,7 +698,7 @@ fn apps_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                 let change = ConfigChange::SetBootOnStart { app: boot.clone(), enabled: !on };
                 hint("At startup");
                 Switch(join2("app:boot:", &app.id), "Open at startup".into(), on, act(&sh, UiAction::UpdateConfig(change)));
-                button(&sh, &join2("app:open:", &app.id), "Open", ButtonKind::Normal, UiAction::LaunchAppRecord(app.id.clone()));
+                button(&sh, join2("app:open:", &app.id), "Open", ButtonKind::Normal, UiAction::LaunchAppRecord(app.id.clone()));
             });
         }
     });
@@ -701,9 +726,9 @@ fn apps_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                     let label = if on_vm { "Use Linux + Wine" } else { "Use Windows 11" };
                     let next = other_backend(&app, &profs);
                     let action = UiAction::UpdateConfig(ConfigChange::UpsertApp(next));
-                    button(&sh, &join2("app:backend:", &app.id), label, ButtonKind::Normal, action);
+                    button(&sh, join2("app:backend:", &app.id), label, ButtonKind::Normal, action);
                 }
-                button(&sh, &join2("app:open:", &app.id), "Open", ButtonKind::Normal, UiAction::LaunchAppRecord(app.id.clone()));
+                button(&sh, join2("app:open:", &app.id), "Open", ButtonKind::Normal, UiAction::LaunchAppRecord(app.id.clone()));
             });
         }
     });
@@ -788,7 +813,7 @@ fn shortcut_row(rows: &Rows, hotkey: &HotkeyBinding, all: &[HotkeyBinding], reco
     let (sh, hotkey) = (Rc::clone(shared), hotkey.clone());
     let detail = match earlier_binding(all, &hotkey.id) {
         _ if active => "Press the new keys now. Escape keeps the old keys.".into(),
-        Some(first) => format!("These keys already belong to “{}”. Choose other keys.", first.action.label()),
+        Some(first) => join3("These keys already belong to “", &first.action.label(), "”. Choose other keys."),
         None => String::new(),
     };
     rows.row(hotkey.action.label(), detail, move || {
@@ -797,10 +822,10 @@ fn shortcut_row(rows: &Rows, hotkey: &HotkeyBinding, all: &[HotkeyBinding], reco
         let toggle = act(&sh, UiAction::HotkeyToggleGuest(id.clone()));
         Switch(join2("shortcut:guest:", id), "Also in Linux apps".into(), hotkey.intercept_in_guest, toggle);
         if active {
-            button(&sh, &join2("shortcut:cancel:", id), "Cancel", ButtonKind::Primary, UiAction::HotkeyCancelRecord);
+            button(&sh, join2("shortcut:cancel:", id), "Cancel", ButtonKind::Primary, UiAction::HotkeyCancelRecord);
         } else {
             let record = UiAction::HotkeyStartRecord(id.clone());
-            button(&sh, &join2("shortcut:record:", id), &hotkey.chord.display_label(), ButtonKind::Normal, record);
+            button(&sh, join2("shortcut:record:", id), &hotkey.chord.display_label(), ButtonKind::Normal, record);
         }
         let remove = act(&sh, UiAction::UpdateConfig(ConfigChange::RemoveHotkey(id.clone())));
         IconButton(join2("shortcut:remove:", id), "Remove the shortcut".into(), Symbol::Close, false, true, remove);
@@ -814,15 +839,21 @@ fn set_layouts(shared: &Shared, layouts: Vec<Layout>) -> impl Fn() + 'static {
 /// Keyboard layouts and the one that is active after a start.
 fn keyboard_page(props: &Rc<SystemViewProps>, shared: &Shared) {
     let layouts = crate::keyboard::layouts();
-    let more: Vec<_> = Layout::all().filter(|layout| !layouts.contains(layout)).collect();
-    let (sh, list, full) = (Rc::clone(shared), layouts.clone(), layouts.len() >= MAX_LAYOUTS);
+    let (sh, list_add, full) = (Rc::clone(shared), layouts.clone(), layouts.len() >= MAX_LAYOUTS);
     title(SystemTab::Keyboard, move || {
-        let choices = more.iter().map(|&layout| {
-            let next = list.iter().copied().chain([layout]).collect();
-            choice(layout.name(), false, set_layouts(&sh, next))
-        });
-        let (choices, menu): (Vec<_>, _) = (choices.collect(), Rc::clone(&sh));
-        let add = move || open_choices(&menu, choices.clone());
+        let (sh_add, list_click) = (Rc::clone(&sh), list_add.clone());
+        let add = move || {
+            let choices: Vec<_> = Layout::all()
+                .filter(|layout| !list_click.contains(layout))
+                .map(|layout| {
+                    let mut next = Vec::with_capacity(list_click.len() + 1);
+                    next.extend_from_slice(&list_click);
+                    next.push(layout);
+                    choice(layout.name(), false, set_layouts(&sh_add, next))
+                })
+                .collect();
+            open_choices(&sh_add, choices);
+        };
         PushButton("keyboard:add".into(), "Add Layout…".into(), ButtonKind::Normal, !full, add);
     });
     let (sh, list) = (Rc::clone(shared), layouts.clone());
@@ -887,7 +918,7 @@ fn shortcuts_page(props: &Rc<SystemViewProps>, shared: &Shared) {
     let (_, apps, _) = crate::app_registry::snapshot();
     let free: Vec<_> = apps
         .into_iter()
-        .filter(|a| !hotkeys.iter().any(|h| h.action == HotkeyAction::LaunchApp(a.id.clone())))
+        .filter(|a| !hotkeys.iter().any(|h| matches!(&h.action, HotkeyAction::LaunchApp(id) if *id == a.id)))
         .take(16)
         .collect();
     if free.is_empty() {
@@ -900,7 +931,7 @@ fn shortcuts_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         for app in &free {
             let (sh, id) = (Rc::clone(&sh), app.id.clone());
             rows.row(app.label.clone(), app.source.label(), move || {
-                button(&sh, &join2("shortcut:add:", &id), "Add Shortcut", ButtonKind::Normal, UiAction::HotkeyAddApp(id.clone()));
+                button(&sh, join2("shortcut:add:", &id), "Add Shortcut", ButtonKind::Normal, UiAction::HotkeyAddApp(id.clone()));
             });
         }
     });
@@ -966,21 +997,23 @@ fn storage_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         for w in &st.writable_volumes {
             let name = if w.label.is_empty() { volume_name("data") } else { w.label.as_str() };
             let free = join3(&gigabytes(w.free_bytes >> 20), " free of ", &gigabytes(w.total_bytes >> 20));
-            rows.row(name, format!("Disk {}, partition {}", w.disk_idx + 1, w.part_num), move || hint(&free));
+            let mut place = String::with_capacity(24);
+            append_disk_partition_into(&mut place, true, w.disk_idx, w.part_num);
+            rows.row(name, place, move || hint(&free));
         }
         // The row above has the boot volume in use.
         let home_plan = plan_home_volumes(&crate::system_config::home_volume_candidates(), 0);
         let shown = |p: &&LivePartitionStatus| !(p.vol == "esp0" && st.esp_free_mib.is_some());
         for p in service.partitions.iter().filter(shown) {
-            let (color, state) = match (p.rw, p.owner.as_ref()) {
+            let (color, state) = match (p.rw, p.owner) {
                 (true, "storage_service") => (palette().green, "Read and write"),
                 (true, _) => (palette().orange, "Read and write"),
                 (false, _) => (palette().gray, "Read only"),
             };
-            let place = format!("disk {}, partition {}", p.disk + 1, p.part);
-            let detail = if p.esp { place } else { format!("{place}, {}", p.fs) };
+            let mut detail = String::with_capacity(48 + p.fs.len());
+            append_partition_detail_into(&mut detail, p.mib, p.disk, p.part, p.esp, &p.fs);
             let name = numbered_name(&p.vol, &service.partitions);
-            rows.row(name, format!("{}, {detail}", gigabytes(p.mib as u64)), move || Badge(state.into(), color));
+            rows.row(name, detail, move || Badge(state.into(), color));
             if p.fs == "ntfs3"
                 && !p.rw
                 && let Some(why) = home_plan
@@ -1043,16 +1076,18 @@ fn storage_details(props: Rc<SystemViewProps>) {
             rows.value("Container list", "/esp/EFI/cranos/LINUX.CFG");
             for d in &st.disks {
                 let (bus, slot, function) = d.pci_loc;
-                let place = format!("nvme{} namespace {}", d.disk_idx, d.nsid);
-                let facts = format!("{}, {} byte sectors, PCI {bus:02x}:{slot:02x}.{function}", d.model.trim(), d.sector_size);
+                let mut place = String::with_capacity(24);
+                append_nvme_namespace_into(&mut place, d.disk_idx, d.nsid);
+                let mut facts = String::with_capacity(d.model.trim().len() + 44);
+                append_nvme_facts_into(&mut facts, d.model.trim(), d.sector_size, bus, slot, function);
                 rows.row(place, facts, || {});
             }
             for v in &st.volumes {
-                rows.row(v.location.clone(), format!("home volume {}", v.id_hex), || {});
+                rows.row(v.location.clone(), join2("home volume ", &v.id_hex), || {});
             }
             for entry in crate::live_window::catalog().iter() {
                 if let Some(dir) = &entry.home_dir {
-                    rows.row(dir.clone(), format!("home of {}", entry.label), || {});
+                    rows.row(dir.clone(), join2("home of ", &entry.label), || {});
                 }
             }
         });
@@ -1064,7 +1099,16 @@ fn numbered_name(vol: &str, partitions: &[LivePartitionStatus]) -> String {
     let kind = volume_name(vol);
     let alone = partitions.iter().filter(|other| volume_name(&other.vol) == kind).count() <= 1;
     let number = vol.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<usize>().ok().filter(|_| !alone);
-    number.map_or_else(|| kind.into(), |number| format!("{kind} {}", number + 1))
+    number.map_or_else(
+        || String::from(kind),
+        |number| {
+            let mut out = String::with_capacity(kind.len() + 8);
+            out.push_str(kind);
+            out.push(' ');
+            push_u64_dec(&mut out, (number + 1) as u64);
+            out
+        },
+    )
 }
 
 /// Folder in words of a person, like "anna on Linux Disk 2".
@@ -1074,7 +1118,7 @@ fn place_name(path: &str) -> String {
     let vol = numbered_name(vol.trim_end_matches(':'), &crate::storage_bridge::snapshot_status().partitions);
     match folder.rsplit('/').next() {
         // The folder of CranOS is no place that a person knows.
-        Some(name) if !name.is_empty() && !folder.eq_ignore_ascii_case("cranos") => format!("{name} on {vol}"),
+        Some(name) if !name.is_empty() && !folder.eq_ignore_ascii_case("cranos") => join3(name, " on ", &vol),
         _ => vol,
     }
 }
@@ -1088,7 +1132,7 @@ fn home_fs_tag(fs: FsKind) -> &'static str {
 }
 
 /// Name of the place that keeps the home of a container.
-fn home_name(entry: &Entry, store: &StorageSnapshot, home_plan: &HomeVolumePlan) -> String {
+fn home_name<'a>(entry: &Entry, store: &'a StorageSnapshot, home_plan: &HomeVolumePlan) -> Cow<'a, str> {
     if let Some(dir) = &entry.home_dir {
         let vol = volume_of_home_dir(dir);
         let read_only = vol
@@ -1101,19 +1145,21 @@ fn home_name(entry: &Entry, store: &StorageSnapshot, home_plan: &HomeVolumePlan)
                 .find(|r| r.vol == v)
                 .map_or_else(|| v.starts_with("ntfs"), |r| r.fs == FsKind::Ntfs)
         });
-        return match (on_ntfs, read_only) {
-            (true, true) => "saved home on NTFS (read-only)".into(),
-            (true, false) => "saved home on NTFS".into(),
-            (false, true) => "saved home (read-only)".into(),
-            (false, false) => "saved home".into(),
-        };
+        return Cow::Borrowed(match (on_ntfs, read_only) {
+            (true, true) => "saved home on NTFS (read-only)",
+            (true, false) => "saved home on NTFS",
+            (false, true) => "saved home (read-only)",
+            (false, false) => "saved home",
+        });
     }
     let Some(id) = entry.home else {
-        return "temporary home".into();
+        return Cow::Borrowed("temporary home");
     };
     let hex = id.to_hex();
     let found = store.volumes.iter().find(|v| v.id_hex == hex);
-    found.map_or_else(|| "home volume is missing".into(), |v| format!("home on {}", v.short_name))
+    found.map_or(Cow::Borrowed("home volume is missing"), |v| {
+        Cow::Owned(join2("home on ", &v.short_name))
+    })
 }
 
 /// The closed programs that keep a place on the graphics card.
@@ -1149,13 +1195,9 @@ fn container_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
         for (index, entry) in catalog.iter().enumerate().filter(|(_, e)| !is_demo_or_combo_entry(e)) {
             empty = false;
             let key = container_key(entry);
-            let memory = if entry.memory_mib == 0 { "Automatic memory".into() } else { gigabytes(entry.memory_mib as u64) };
-            let cores = match entry.vcpus {
-                0 => "automatic cores".into(),
-                1 => "1 core".into(),
-                n => format!("{n} cores"),
-            };
-            let detail = format!("{memory}, {cores}, {}", home_name(entry, st, &home_plan));
+            let home = home_name(entry, st, &home_plan);
+            let mut detail = String::with_capacity(48 + home.len());
+            append_container_summary_detail_into(&mut detail, entry.memory_mib as u32, entry.vcpus as u32, &home);
             let saved_home = entry.has_persistent_home();
             let temporary = cfg.default_temporary(entry);
             let changed = cfg.container_persistence(&key).is_some();
@@ -1183,7 +1225,7 @@ fn container_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
                 hint("Messages");
                 let toggle = config(ConfigChange::SetMuted { key: key.clone(), muted: !muted });
                 Switch(join_u64("container:notices:", index as u64), "Show messages".into(), !muted, toggle);
-                button(&sh, &join_u64("container:edit:", index as u64), "Edit", ButtonKind::Normal, UiAction::OpenContainerEditor(Some(index)));
+                button(&sh, join_u64("container:edit:", index as u64), "Edit", ButtonKind::Normal, UiAction::OpenContainerEditor(Some(index)));
             });
         }
         if empty {
@@ -1193,7 +1235,7 @@ fn container_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
         let known = |key: &str| catalog.iter().any(|e| container_key_eq(e, key));
         for pref in cfg.containers.iter().filter(|p| !known(&p.key)) {
             let clear = ConfigChange::ClearContainerPersistence { key: pref.key.clone() };
-            stale_row(&rows, &sh, &pref.key, &join3("Session setting (", pref.persistence.as_str(), ") without a container"), clear);
+            stale_row(&rows, &sh, &pref.key, join3("Session setting (", pref.persistence.as_str(), ") without a container"), clear);
         }
         for key in cfg.muted.iter().filter(|key| !known(key)) {
             let clear = ConfigChange::SetMuted { key: key.clone(), muted: false };
@@ -1210,7 +1252,7 @@ fn container_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
     });
 }
 
-fn stale_row(rows: &Rows, shared: &Shared, key: &str, detail: &str, clear: ConfigChange) {
+fn stale_row(rows: &Rows, shared: &Shared, key: &str, detail: impl Into<String>, clear: ConfigChange) {
     let sh = Rc::clone(shared);
     rows.row(key, detail, move || {
         button(&sh, "", "Clear", ButtonKind::Normal, UiAction::UpdateConfig(clear.clone()));
@@ -1250,7 +1292,7 @@ fn image_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
                 }
                 let label = if warm { "Prepare Again" } else { "Prepare Fast Start" };
                 let action = UiAction::WarmBaseContainer(image.image.clone());
-                button(&sh, &join2("image:warm:", &image.image), label, ButtonKind::Normal, action);
+                button(&sh, join2("image:warm:", &image.image), label, ButtonKind::Normal, action);
                 for program in image.programs.iter().filter(|p| !is_demo_or_combo_program(p)) {
                     let action = UiAction::StartAddContainer {
                         image: image.image.clone(),
@@ -1264,7 +1306,7 @@ fn image_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
                     tag.push_str(&image.image);
                     tag.push(':');
                     tag.push_str(program);
-                    button(&sh, &tag, &join2("Add ", program), ButtonKind::Normal, action);
+                    button(&sh, tag, &join2("Add ", program), ButtonKind::Normal, action);
                 }
             });
         }
@@ -1291,11 +1333,17 @@ fn container_page(d: &ContainerEditorDraft, props: &Rc<SystemViewProps>, shared:
             let focus = type_into(&sh2, InputTarget::ContainerLabel);
             TextField("container:label".into(), None, label.clone(), "Name in the launcher".into(), typing, Modifier::empty().width(280.0), focus);
         });
-        rows.value("Program", format!("{} in {}", dr.program, dr.image));
+        rows.value("Program", join3(&dr.program, " in ", &dr.image));
         let (sh2, now) = (Rc::clone(&sh), dr.memory_mib);
         rows.row("Memory", "", move || {
             let choices = [0usize, 512, 1344, 2048, 4096, 6144, 8192].map(|mib| {
-                let label = if mib == 0 { "Automatic".into() } else { format!("{mib} MB") };
+                let label = if mib == 0 {
+                    String::from("Automatic")
+                } else {
+                    let mut s = String::with_capacity(12);
+                    append_u64_suffix_into(&mut s, mib as u64, " MB");
+                    s
+                };
                 choice(label, now == mib, draft(&sh2, move |d| d.memory_mib = mib))
             });
             PopUp(&sh2, "container:memory", "Memory", choices.into());
@@ -1303,7 +1351,7 @@ fn container_page(d: &ContainerEditorDraft, props: &Rc<SystemViewProps>, shared:
         let (sh2, now) = (Rc::clone(&sh), dr.vcpus);
         rows.row("Processor cores", "", move || {
             let choices = [0usize, 1, 2, 4, 6, 8].map(|n| {
-                let label = if n == 0 { "Automatic".into() } else { format!("{n}") };
+                let label = if n == 0 { String::from("Automatic") } else { join_u64("", n as u64) };
                 choice(label, now == n, draft(&sh2, move |d| d.vcpus = n))
             });
             PopUp(&sh2, "container:cores", "Processor cores", choices.into());
@@ -1450,9 +1498,13 @@ fn container_page(d: &ContainerEditorDraft, props: &Rc<SystemViewProps>, shared:
             let mut choices = vec![choice("Temporary", dr_row.home.is_none() && dr_row.home_dir.is_none(), set(None, None))];
             let partitions = crate::storage_bridge::snapshot_status().partitions;
             for v in plan_for_row.ranked.iter().filter(|v| v.writable).take(6) {
-                let dir = format!("/{}/cranos/homes/{}", v.vol, dr_row.program);
+                let mut dir = String::with_capacity(15 + v.vol.len() + dr_row.program.len());
+                append_home_dir_path_into(&mut dir, &v.vol, &dr_row.program);
                 let on = dr_row.home_dir.as_deref() == Some(dir.as_str());
-                let label = format!("Saved on {} ({})", numbered_name(&v.vol, &partitions), home_fs_tag(v.fs));
+                let numbered = numbered_name(&v.vol, &partitions);
+                let fs_tag = home_fs_tag(v.fs);
+                let mut label = String::with_capacity(12 + numbered.len() + fs_tag.len());
+                append_saved_home_label_into(&mut label, &numbered, fs_tag);
                 choices.push(choice(label, on, set(None, Some(dir))));
             }
             if let Some(dir) = &dr_row.home_dir
@@ -1460,17 +1512,17 @@ fn container_page(d: &ContainerEditorDraft, props: &Rc<SystemViewProps>, shared:
             {
                 let ro = volume_of_home_dir(dir)
                     .is_some_and(|vol| plan_for_row.is_read_only_vol(&vol));
-                let label = if ro {
-                    format!("Saved as {} (read-only)", place_name(dir))
-                } else {
-                    format!("Saved as {}", place_name(dir))
-                };
+                let place = place_name(dir);
+                let mut label = String::with_capacity(24 + place.len());
+                append_saved_as_label_into(&mut label, &place, ro);
                 choices.push(choice(label, true, set(None, Some(dir.clone()))));
             }
             for v in p_vols.storage.volumes.iter().filter(|v| !v.duplicate) {
                 if let Some(id) = Id::parse(&v.id_hex) {
                     let on = dr_row.home == Some(id) && dr_row.home_dir.is_none();
-                    choices.push(choice(format!("{} ({}, {})", v.short_name, gigabytes(v.size_mib as u64), v.kind), on, set(Some(id), None)));
+                    let mut label = String::with_capacity(v.short_name.len() + 20 + v.kind.len());
+                    append_volume_choice_label_into(&mut label, &v.short_name, v.size_mib, v.kind);
+                    choices.push(choice(label, on, set(Some(id), None)));
                 }
             }
             PopUp(&sh, "container:home", "Home", choices);
@@ -1601,7 +1653,13 @@ fn sound_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                 write_percent_into(&mut pct, u64::from(s.gain_pct));
                 pct
             };
-            rows.row(format!("{} {}", s.kind, s.id), join_u64("", s.queued_frames as u64) + " frames wait", move || hint(&state));
+            let mut title = String::with_capacity(s.kind.len() + 22);
+            title.push_str(s.kind);
+            title.push(' ');
+            push_u64_dec(&mut title, s.id);
+            let mut wait = String::with_capacity(24);
+            append_u64_suffix_into(&mut wait, s.queued_frames as u64, " frames wait");
+            rows.row(title, wait, move || hint(&state));
         }
     });
 
@@ -1612,9 +1670,13 @@ fn sound_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         let rows = Rows::default();
         rows.value("Speakers", if audio.hda_ready { audio.hda_summary.as_str() } else { "No sound card was found" });
         rows.value("CranVR headset", if audio.headset_connected { "Connected" } else { "Not connected" });
-        rows.value("Peak level", format!("output {} %, input {} %", audio.out_peak_pct, audio.mic_peak_pct));
-        rows.value("Input buffer", format!("{} packets, {} bytes", audio.mic_packets, audio.mic_buffered_bytes));
-        rows.value("Gaps in the output", join_u64("", u64::from(audio.underruns)));
+        let mut peaks = String::with_capacity(28);
+        append_audio_peak_level_into(&mut peaks, audio.out_peak_pct, audio.mic_peak_pct);
+        rows.value("Peak level", peaks);
+        let mut buf_line = String::with_capacity(40);
+        append_audio_input_buffer_into(&mut buf_line, audio.mic_packets, audio.mic_buffered_bytes);
+        rows.value("Input buffer", buf_line);
+        rows.value("Gaps in the output", join_u64("", audio.underruns));
     });
 }
 
@@ -1630,14 +1692,10 @@ fn network_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         for iface in &p_if.interfaces {
             let p = palette();
             let (state, color) = if iface.link_up { ("Connected", p.green) } else { ("Not connected", p.gray) };
-            let detail = format!(
-                "Address {}, router {}, {} Mbit/s, {}, MAC {}",
-                iface.ip, iface.gw, iface.speed_mbps, iface.driver, iface.mac
-            );
-            let mut name = format!("{} ({})", iface.kind, iface.name);
-            if let Some(first) = name.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
+            let mut detail = String::with_capacity(iface.ip.len() + iface.gw.len() + iface.driver.len() + iface.mac.len() + 44);
+            append_iface_detail_into(&mut detail, &iface.ip, &iface.gw, iface.speed_mbps, &iface.driver, &iface.mac);
+            let mut name = String::with_capacity(iface.kind.len() + iface.name.len() + 3);
+            append_iface_title_into(&mut name, iface.kind, &iface.name);
             rows.row(name, detail, move || Badge(state.into(), color));
         }
     });
@@ -1668,12 +1726,14 @@ fn wifi_state(props: &Rc<SystemViewProps>, shared: &Shared) {
         let info = &p_st.wifi_info;
         let rows = Rows::default();
         let (name, detail) = match info.ssid.as_deref() {
-            Some(ssid) if info.data_port_open => (
-                String::from(ssid),
-                format!("Channel {}, {} MHz, {} dBm, {}", info.channel, info.freq_mhz, info.rssi_dbm, info.security.unwrap_or("unknown")),
-            ),
-            Some(ssid) => (join2("Joining ", ssid), join2("State: ", &info.state)),
-            None => ("Not connected".into(), join2("State: ", &info.state)),
+            Some(ssid) if info.data_port_open => {
+                let sec = info.security.unwrap_or("unknown");
+                let mut d = String::with_capacity(38 + sec.len());
+                append_wifi_connected_detail_into(&mut d, info.channel, info.freq_mhz, info.rssi_dbm, sec);
+                (String::from(ssid), d)
+            }
+            Some(ssid) => (join2("Joining ", ssid), join2("State: ", info.state)),
+            None => ("Not connected".into(), join2("State: ", info.state)),
         };
         let (sh, online, busy) = (Rc::clone(&sh), info.data_port_open, info.state != "idle");
         rows.row(name, detail, move || {
@@ -1690,12 +1750,20 @@ fn wifi_state(props: &Rc<SystemViewProps>, shared: &Shared) {
         if let Some(notice) = &notice {
             rows.note(notice.clone());
         }
-        let mut mac_str = String::with_capacity(17);
-        write_mac_lower_into(&mut mac_str, info.mac);
-        rows.note(format!(
-            "MAC {mac_str}, firmware {}, sent {}, received {}, errors {}, CCMP errors {}, replays {}",
-            info.fw_version, info.tx_packets, info.rx_packets, info.tx_errors, info.rx_ccmp_errors, info.rx_replays
-        ));
+        let mut stats_line = String::with_capacity(108 + info.fw_version.len());
+        append_wifi_counters_line_into(
+            &mut stats_line,
+            &WifiCountersView {
+                mac: info.mac,
+                fw_version: &info.fw_version,
+                tx_packets: info.tx_packets,
+                rx_packets: info.rx_packets,
+                tx_errors: info.tx_errors,
+                rx_ccmp_errors: info.rx_ccmp_errors,
+                rx_replays: info.rx_replays,
+            },
+        );
+        rows.note(stats_line);
     });
 }
 
@@ -1752,8 +1820,8 @@ fn wifi_networks(props: &Rc<SystemViewProps>, shared: &Shared) {
                 let detail = if profile.auto_connect { join2(profile.security, ", joins automatically") } else { String::from(profile.security) };
                 let (sh, ssid) = (Rc::clone(&sh), profile.ssid.clone());
                 rows.row(profile.ssid.clone(), detail, move || {
-                    button(&sh, &join2("wifi:forget:", &ssid), "Forget", ButtonKind::Destructive, UiAction::WifiForget(ssid.clone()));
-                    button(&sh, &join2("wifi:join:", &ssid), "Join", ButtonKind::Normal, UiAction::WifiConnectSaved(ssid.clone()));
+                    button(&sh, join2("wifi:forget:", &ssid), "Forget", ButtonKind::Destructive, UiAction::WifiForget(ssid.clone()));
+                    button(&sh, join2("wifi:join:", &ssid), "Join", ButtonKind::Normal, UiAction::WifiConnectSaved(ssid.clone()));
                 });
             }
         });
@@ -1766,8 +1834,8 @@ fn wifi_networks(props: &Rc<SystemViewProps>, shared: &Shared) {
         rows.row("Search for networks", "", move || button(&sh2, "wifi:scan", "Search", ButtonKind::Normal, UiAction::WifiScan));
         for entry in &p_scans.wifi_scans {
             let name = if entry.ssid.is_empty() { "Hidden network".into() } else { entry.ssid.clone() };
-            let band = if entry.freq_mhz >= 5000 { "5 GHz" } else { "2.4 GHz" };
-            let detail = format!("Channel {}, {band}, {} dBm, {}", entry.channel, entry.rssi_dbm, entry.security);
+            let mut detail = String::with_capacity(36 + entry.security.len());
+            append_wifi_scan_detail_into(&mut detail, entry.channel, entry.freq_mhz, entry.rssi_dbm, entry.security);
             let (ssid, open) = (entry.ssid.clone(), entry.security == "open");
             let joinable = entry.joinable && !entry.ssid.is_empty();
             let sh = Rc::clone(&sh);
@@ -2038,8 +2106,10 @@ fn displays_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         button(&sh, "displays:refresh", "Detect Displays", ButtonKind::Normal, UiAction::RefreshDisplays);
     });
     let (width, height) = crate::fb::screen_dims();
+    let mut main_dims = String::with_capacity(24);
+    append_screen_dims_into(&mut main_dims, width, height);
     Group(move || {
-        Rows::default().row("Main display", format!("{width} x {height}"), || {
+        Rows::default().row("Main display", main_dims.clone(), || {
             Badge("In use".into(), palette().green);
         });
     });
@@ -2093,7 +2163,11 @@ fn output_rows(rows: &Rows, output: &Connector, saved: Option<&DisplayOutputPref
             write_display_mode_into(&mut s, m.width, m.height, m.hz_rounded(), Some(output.mode_count as usize), false);
             s
         }
-        None => format!("{} modes", output.mode_count),
+        None => {
+            let mut s = String::with_capacity(16);
+            append_u64_suffix_into(&mut s, u64::from(output.mode_count), " modes");
+            s
+        }
     };
     let layout = saved.map_or(DisplayLayout::Mirror, |s| s.layout);
     // The present mode comes first, then the saved mode, then the mode that the display prefers.
@@ -2211,7 +2285,6 @@ fn diagnostics_page(props: &Rc<SystemViewProps>, shared: &Shared) {
 /// Facts about the computer for a technician.
 fn computer(sys: &SystemSummary) {
     let present = crate::fb::ui_present_stats();
-    let huge = if sys.huge_pages_1g { ", pages of 1 GiB" } else { "" };
     let mut drawing = String::with_capacity(112);
     write_drawing_stats_into(
         &mut drawing,
@@ -2222,20 +2295,25 @@ fn computer(sys: &SystemSummary) {
         present.cpu_blits,
         present.total_bytes,
     );
+    let mut proc_line = String::with_capacity(sys.cpu_brand.len() + sys.simd_label.len() + 36);
+    append_cpu_triage_into(&mut proc_line, &sys.cpu_brand, sys.logical_cores, sys.physical_cores, &sys.simd_label);
+    let mut handoff = String::with_capacity(24);
+    append_u64_suffix_into(&mut handoff, sys.barrier_ns, " ns");
+    let mut mem_line = String::with_capacity(56);
+    append_mem_triage_into(&mut mem_line, sys.ram_mib, sys.huge_pages_1g, sys.arena_mib);
+    let mut boot_line = String::with_capacity(24);
+    append_u64_suffix_into(&mut boot_line, sys.boot_ms, " ms");
     let facts = [
-        (
-            "Processor",
-            format!("{}, {} threads on {} cores, {}", sys.cpu_brand, sys.logical_cores, sys.physical_cores, sys.simd_label),
-        ),
-        ("Core handoff", format!("{} ns", sys.barrier_ns)),
-        ("Memory", format!("{} MiB{huge}, {} MiB for models", sys.ram_mib, sys.arena_mib)),
+        ("Processor", proc_line),
+        ("Core handoff", handoff),
+        ("Memory", mem_line),
         ("Storage", sys.storage_summary.clone()),
         ("Display", sys.gop_res.clone()),
         ("Drawing", drawing),
         ("Input", sys.input_summary.clone()),
         ("Network", sys.net_summary.clone()),
         ("Sound", sys.audio_summary.clone()),
-        ("Start", format!("{} ms", sys.boot_ms)),
+        ("Start", boot_line),
     ];
     Group(move || {
         let rows = Rows::default();

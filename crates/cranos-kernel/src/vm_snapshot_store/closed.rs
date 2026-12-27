@@ -57,19 +57,22 @@ pub(super) async fn look(number: u64) {
         (!store.looked).then(|| slots.cloned().collect::<Vec<_>>())
     };
     let Some(slots) = open_store(number, programs).flatten() else { return };
-    let (mut without, mut has_unread) = (Vec::new(), false);
+    let (mut copies, mut has_unread) = (Vec::new(), false);
     for slot in slots {
         match key_id(number, &slot).await {
-            Ok(Some(id)) => {
-                let found = store_key::find(&id);
-                if found != Found::Key(()) {
-                    without.push((slot, id, found));
-                }
-            }
+            Ok(Some(id)) => copies.push((slot, id)),
             Ok(None) => {}
             Err(()) => has_unread = true,
         }
     }
+    // A key can come during the reads. Nothing waits from here on.
+    let without: Vec<_> = copies
+        .into_iter()
+        .filter_map(|(slot, id)| {
+            let found = store_key::find(&id);
+            (found != Found::Key(())).then_some((slot, id, found))
+        })
+        .collect();
     let removed = open_store(number, |store| {
         if core::mem::replace(&mut store.looked, true) {
             return false;

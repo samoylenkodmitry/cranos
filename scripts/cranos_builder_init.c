@@ -113,6 +113,9 @@ static size_t slen(const char *s) {
     return n;
 }
 
+/* The kernel of a program guest prints only messages with this mark. */
+#define ALWAYS "<0>"
+
 static void puts_raw(const char *s) {
     sc3(SYS_write, 1, (long)s, (long)slen(s));
 }
@@ -456,7 +459,7 @@ static void send_all_writes(void) {
         if (unsent_kib() == 0) return;
         sleep_ms(5);
     }
-    puts_raw("FILES_LEFT\n");
+    puts_raw(ALWAYS "FILES_LEFT\n");
 }
 
 static void shutdown_vm(long code) {
@@ -589,6 +592,7 @@ void _start(void) {
     puts_raw(" ws="); puts_raw(ws_dev);
     puts_raw("\n");
     if (rc_mnt != 0) {
+        puts_raw(ALWAYS "MOUNT_ROOT_FAILED\n");
         sleep_ms(50);
         shutdown_vm(1);
     }
@@ -598,7 +602,7 @@ void _start(void) {
     sc2(SYS_symlink, (long)"/mnt/usr/lib", (long)"/lib64");
     sc2(SYS_symlink, (long)"/mnt/usr/bin", (long)"/bin");
     if (take_guest_tools() != 0) {
-        puts_raw("GUEST_TOOLS_FAILED\n");
+        puts_raw(ALWAYS "GUEST_TOOLS_FAILED\n");
         sleep_ms(50);
         shutdown_vm(1);
     }
@@ -627,7 +631,7 @@ void _start(void) {
         sc1(SYS_close, ws_fd);
         puts_raw("VM_WS_UNPACKED="); put_num(unpacked); puts_raw("\n");
         if (ws_count != (uint32_t)unpacked || sc1(SYS_chdir, (long)"/work") < 0) {
-            puts_raw("VM_WORKSPACE_INPUT_FAILED\n");
+            puts_raw(ALWAYS "VM_WORKSPACE_INPUT_FAILED\n");
             shutdown_vm(3);
             return;
         }

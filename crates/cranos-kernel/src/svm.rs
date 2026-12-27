@@ -6965,7 +6965,9 @@ async fn workspace_job_with_blk(
     // physical APIC IDs (`DM = 0`) without requiring an emulated IOMMU IRQ-remapping table.
     // Defer clock wait until immediately before emitting TSC/LPJ parameters or resuming a VM.
     crate::cpu::final_rate().await;
-    let is_app = matches!(window, Some(Window::Application(..)));
+    // Each program guest is a copy of the diskless one. Its kernel keeps this command line. Each letter of a
+    // message on the serial port is two exits of the guest.
+    let is_app = diskless || matches!(window, Some(Window::Application(..)));
     let calibrated_lpj = (crate::cpu::tsc_hz() / 250).clamp(1_000_000, 100_000_000);
     let base_cmd = if direct_gpu {
         GPU_SERVICE_LINUX_CMDLINE

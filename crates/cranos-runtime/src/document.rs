@@ -214,6 +214,12 @@ impl Document {
         out
     }
 
+    /// Moves pending waste paths into `out` (after clearing `out`), reusing `out` capacity.
+    pub fn take_waste_into(&mut self, out: &mut Vec<String>) {
+        out.clear();
+        out.append(&mut self.waste);
+    }
+
     /// Takes the hidden files that have no name in the guest any more. The caller deletes them.
     pub fn take_waste(&mut self) -> Vec<String> {
         core::mem::take(&mut self.waste)
@@ -297,14 +303,8 @@ impl Document {
         out: &mut Plan,
     ) -> Result<(), i16> {
         match request {
-            Vfs2Request::Create { flags, .. } => {
-                *out = self.create(name, *flags)?;
-                Ok(())
-            }
-            Vfs2Request::Unlink { .. } => {
-                *out = self.remove(name)?;
-                Ok(())
-            }
+            Vfs2Request::Create { flags, .. } => self.create_into(name, *flags, out),
+            Vfs2Request::Unlink { .. } => self.remove_into(name, out),
             Vfs2Request::Fsync { .. } if name == self.shown => match &self.name {
                 Name::New(hidden) => {
                     let hidden = hidden.clone();
@@ -452,12 +452,18 @@ impl Document {
         }
     }
 
-    fn create(&mut self, name: &str, flags: u32) -> Result<Plan, i16> {
+    fn create_into(&mut self, name: &str, flags: u32, out: &mut Plan) -> Result<(), i16> {
         match self.place_ref(name) {
             Some(_) if flags & O_EXCL != 0 => Err(STATUS_EEXIST),
             Some(PlaceRef::Document) if name != self.shown => Err(STATUS_EACCES),
-            Some(PlaceRef::Hidden(hidden)) => Ok(Plan::only(Step::Same(String::from(hidden)))),
-            Some(PlaceRef::Document) => Ok(Plan::only(Step::Same(self.real.clone()))),
+            Some(PlaceRef::Hidden(hidden)) => {
+                assign_plan_same(out, hidden);
+                Ok(())
+            }
+            Some(PlaceRef::Document) => {
+                assign_plan_same(out, &self.real);
+                Ok(())
+            }
             None => {
                 check_name(name)?;
                 if name != self.shown && self.files.len() >= MAX_FILES {
@@ -473,29 +479,36 @@ impl Document {
                     }
                 };
                 self.unconfirmed = Some(hidden.clone());
-                Ok(Plan {
-                    step: Step::Create(hidden),
-                    change,
-                })
+                out.step = Step::Create(hidden);
+                out.change = change;
+                Ok(())
             }
         }
     }
 
-    fn remove(&mut self, name: &str) -> Result<Plan, i16> {
+    fn remove_into(&mut self, name: &str, out: &mut Plan) -> Result<(), i16> {
         let place = self.place_ref(name).ok_or(STATUS_ENOENT)?;
-        let change = if name == self.shown {
-            Change::DocumentIs(NewName::Gone)
-        } else {
-            Change::Drop(String::from(name))
-        };
         match place {
-            PlaceRef::Hidden(hidden) => Ok(Plan {
-                step: Step::Remove(String::from(hidden)),
-                change,
-            }),
+            PlaceRef::Hidden(hidden) => {
+                let step = Step::Remove(String::from(hidden));
+                let change = if name == self.shown {
+                    Change::DocumentIs(NewName::Gone)
+                } else {
+                    Change::Drop(String::from(name))
+                };
+                out.step = step;
+                out.change = change;
+                Ok(())
+            }
             PlaceRef::Document => {
-                self.done(change, false);
-                Ok(Plan::only(Step::Nothing))
+                if name == self.shown {
+                    self.name = Name::Gone;
+                } else {
+                    self.files.retain(|f| f.name != name);
+                }
+                out.step = Step::Nothing;
+                out.change = Change::None;
+                Ok(())
             }
         }
     }

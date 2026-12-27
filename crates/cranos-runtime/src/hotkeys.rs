@@ -8,7 +8,6 @@
 //! or Windows app.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::system_config::BuiltinBootApp;
@@ -84,7 +83,7 @@ impl HotkeyChord {
     }
 
     pub fn encode(&self) -> Result<String, &'static str> {
-        let mut out = String::new();
+        let mut out = String::with_capacity(32);
         self.write_encoded_into(&mut out)?;
         Ok(out)
     }
@@ -114,7 +113,7 @@ impl HotkeyChord {
     }
 
     pub fn display_label(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(32);
         self.write_display_label_into(&mut out);
         out
     }
@@ -312,7 +311,7 @@ impl HotkeyAction {
     }
 
     pub fn encode(&self) -> Result<String, &'static str> {
-        let mut out = String::new();
+        let mut out = String::with_capacity(24);
         self.write_encoded_into(&mut out)?;
         Ok(out)
     }
@@ -364,7 +363,7 @@ impl HotkeyAction {
     }
 
     pub fn label(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(24);
         self.write_label_into(&mut out);
         out
     }
@@ -379,23 +378,66 @@ pub struct HotkeyBinding {
 }
 
 impl HotkeyBinding {
-    /// Streams `chord|action|on|off` directly into `out` without intermediate heap allocations.
-    pub fn write_encoded_value_into(&self, out: &mut String) -> Result<(), &'static str> {
+    /// Streams `chord|action|on|off` via `emit` with zero heap allocations.
+    pub fn write_encoded_value_with(&self, mut emit: impl FnMut(&str)) -> Result<(), &'static str> {
         if !valid_hotkey_ident(&self.id) {
             return Err("invalid hotkey binding id");
         }
+        let key = normalize_key_static(&self.chord.key)?;
+        if let HotkeyAction::LaunchApp(id) = &self.action
+            && !valid_hotkey_ident(id)
+        {
+            return Err("invalid hotkey app id");
+        }
+        let mut need_plus = false;
+        for (active, name) in [
+            (self.chord.mods.ctrl, "ctrl"),
+            (self.chord.mods.alt, "alt"),
+            (self.chord.mods.shift, "shift"),
+            (self.chord.mods.meta, "meta"),
+        ] {
+            if active {
+                if need_plus {
+                    emit("+");
+                }
+                emit(name);
+                need_plus = true;
+            }
+        }
+        if need_plus {
+            emit("+");
+        }
+        emit(key);
+        emit("|");
+        match &self.action {
+            HotkeyAction::Screenshot => emit("system:screenshot"),
+            HotkeyAction::OpenLauncher => emit("system:launcher"),
+            HotkeyAction::ToggleLayout => emit("system:layout"),
+            HotkeyAction::ToggleClipboard => emit("system:clipboard"),
+            HotkeyAction::SwitchKeyboard => emit("system:keyboard"),
+            HotkeyAction::LockScreen => emit("system:lock"),
+            HotkeyAction::OpenBuiltin(app) => {
+                emit("builtin:");
+                emit(app.id());
+            }
+            HotkeyAction::LaunchApp(id) => {
+                emit("app:");
+                emit(id);
+            }
+        }
+        emit("|");
+        emit(if self.intercept_in_guest { "on" } else { "off" });
+        Ok(())
+    }
+
+    /// Streams `chord|action|on|off` directly into `out` without intermediate heap allocations.
+    pub fn write_encoded_value_into(&self, out: &mut String) -> Result<(), &'static str> {
         let start_len = out.len();
-        if let Err(e) = self.chord.write_encoded_into(out) {
+        out.reserve(48);
+        if let Err(e) = self.write_encoded_value_with(|part| out.push_str(part)) {
             out.truncate(start_len);
             return Err(e);
         }
-        out.push('|');
-        if let Err(e) = self.action.write_encoded_into(out) {
-            out.truncate(start_len);
-            return Err(e);
-        }
-        out.push('|');
-        out.push_str(if self.intercept_in_guest { "on" } else { "off" });
         Ok(())
     }
 
@@ -511,24 +553,150 @@ pub enum KeyboardSwitch {
 }
 
 impl KeyboardSwitch {
-    pub fn binding(&self) -> Option<HotkeyBinding> {
+    /// Returns `true` when `(mods, key)` triggers this keyboard-switch binding without allocating.
+    pub fn matches(&self, mods: HotkeyModifiers, key: &str) -> bool {
         match self {
-            Self::Standard => Some(HotkeyBinding {
-                id: String::from(KEYBOARD_SWITCH),
-                chord: HotkeyChord {
-                    mods: HotkeyModifiers {
-                        meta: true,
-                        ..HotkeyModifiers::none()
-                    },
-                    key: String::from("space"),
-                },
-                action: HotkeyAction::SwitchKeyboard,
-                intercept_in_guest: true,
-            }),
-            Self::Off => None,
-            Self::Keys(binding) => Some(binding.clone()),
+            Self::Standard => {
+                mods == HotkeyModifiers {
+                    meta: true,
+                    ..HotkeyModifiers::none()
+                } && normalize_key_static(key).is_ok_and(|k| k == "space")
+            }
+            Self::Off => false,
+            Self::Keys(binding) => binding.chord.matches(mods, key),
         }
     }
+
+    /// Populates `out` in-place with the active keyboard-switch binding, reusing `String`
+    /// capacities (`0` heap allocs once sized). Returns `false` when `Self::Off`.
+    pub fn binding_into(&self, out: &mut HotkeyBinding) -> bool {
+        match self {
+            Self::Standard => {
+                out.id.clear();
+                out.id.push_str(KEYBOARD_SWITCH);
+                out.chord.mods = HotkeyModifiers {
+                    meta: true,
+                    ..HotkeyModifiers::none()
+                };
+                out.chord.key.clear();
+                out.chord.key.push_str("space");
+                out.action = HotkeyAction::SwitchKeyboard;
+                out.intercept_in_guest = true;
+                true
+            }
+            Self::Off => false,
+            Self::Keys(binding) => {
+                copy_binding_into(binding, out);
+                true
+            }
+        }
+    }
+
+    pub fn binding(&self) -> Option<HotkeyBinding> {
+        let mut out = HotkeyBinding {
+            id: String::new(),
+            chord: HotkeyChord {
+                mods: HotkeyModifiers::none(),
+                key: String::new(),
+            },
+            action: HotkeyAction::SwitchKeyboard,
+            intercept_in_guest: true,
+        };
+        self.binding_into(&mut out).then_some(out)
+    }
+}
+
+pub(crate) fn copy_binding_into(src: &HotkeyBinding, dst: &mut HotkeyBinding) {
+    dst.id.clear();
+    dst.id.push_str(&src.id);
+    dst.chord.mods = src.chord.mods;
+    dst.chord.key.clear();
+    dst.chord.key.push_str(&src.chord.key);
+    match (&src.action, &mut dst.action) {
+        (HotkeyAction::LaunchApp(src_id), HotkeyAction::LaunchApp(dst_id)) => {
+            dst_id.clear();
+            dst_id.push_str(src_id);
+        }
+        _ => dst.action = src.action.clone(),
+    }
+    dst.intercept_in_guest = src.intercept_in_guest;
+}
+
+struct DefaultHotkeySpec {
+    id: &'static str,
+    mods: HotkeyModifiers,
+    key: &'static str,
+    action: fn() -> HotkeyAction,
+    intercept_in_guest: bool,
+}
+
+const DEFAULT_HOTKEY_SPECS: [DefaultHotkeySpec; 5] = [
+    DefaultHotkeySpec {
+        id: "screenshot",
+        mods: HotkeyModifiers::none(),
+        key: "printscreen",
+        action: || HotkeyAction::Screenshot,
+        intercept_in_guest: true,
+    },
+    DefaultHotkeySpec {
+        id: "launcher",
+        mods: HotkeyModifiers {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            meta: false,
+        },
+        key: "space",
+        action: || HotkeyAction::OpenLauncher,
+        intercept_in_guest: true,
+    },
+    DefaultHotkeySpec {
+        id: "layout",
+        mods: HotkeyModifiers {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            meta: false,
+        },
+        key: "l",
+        action: || HotkeyAction::ToggleLayout,
+        intercept_in_guest: false,
+    },
+    DefaultHotkeySpec {
+        id: "clipboard",
+        mods: HotkeyModifiers {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            meta: false,
+        },
+        key: "v",
+        action: || HotkeyAction::ToggleClipboard,
+        intercept_in_guest: true,
+    },
+    DefaultHotkeySpec {
+        id: "lock",
+        mods: HotkeyModifiers {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: true,
+        },
+        key: "l",
+        action: || HotkeyAction::LockScreen,
+        intercept_in_guest: true,
+    },
+];
+
+/// Matches `(mods, key)` against the built-in default global shortcuts with zero heap allocations.
+pub fn match_default_hotkey(mods: HotkeyModifiers, key: &str) -> Option<(HotkeyAction, bool)> {
+    let norm = normalize_key_static(key).ok()?;
+    for spec in &DEFAULT_HOTKEY_SPECS {
+        if spec.mods == mods && spec.key == norm {
+            return Some(((spec.action)(), spec.intercept_in_guest));
+        }
+    }
+    None
 }
 
 /// The binding that gets the keys of `id`, when an earlier one in the list has the same keys.
@@ -538,68 +706,38 @@ pub fn earlier_binding<'a>(all: &'a [HotkeyBinding], id: &str) -> Option<&'a Hot
     all[..idx].iter().find(|first| first.chord == own.chord)
 }
 
+/// Reusable-buffer variant of [`default_hotkeys`] updating `out` and each entry's `String`
+/// buffers in place (`0` steady-state heap allocations).
+pub fn default_hotkeys_into(out: &mut Vec<HotkeyBinding>) {
+    out.truncate(DEFAULT_HOTKEY_SPECS.len());
+    for (idx, spec) in DEFAULT_HOTKEY_SPECS.iter().enumerate() {
+        if let Some(slot) = out.get_mut(idx) {
+            slot.id.clear();
+            slot.id.push_str(spec.id);
+            slot.chord.mods = spec.mods;
+            slot.chord.key.clear();
+            slot.chord.key.push_str(spec.key);
+            slot.action = (spec.action)();
+            slot.intercept_in_guest = spec.intercept_in_guest;
+        } else {
+            out.push(HotkeyBinding {
+                id: String::from(spec.id),
+                chord: HotkeyChord {
+                    mods: spec.mods,
+                    key: String::from(spec.key),
+                },
+                action: (spec.action)(),
+                intercept_in_guest: spec.intercept_in_guest,
+            });
+        }
+    }
+}
+
 /// Default global system shortcuts used until the user customizes bindings in Settings -> Shortcuts.
 pub fn default_hotkeys() -> Vec<HotkeyBinding> {
-    vec![
-        HotkeyBinding {
-            id: String::from("screenshot"),
-            chord: HotkeyChord {
-                mods: HotkeyModifiers::none(),
-                key: String::from("printscreen"),
-            },
-            action: HotkeyAction::Screenshot,
-            intercept_in_guest: true,
-        },
-        HotkeyBinding {
-            id: String::from("launcher"),
-            chord: HotkeyChord {
-                mods: HotkeyModifiers {
-                    alt: true,
-                    ..HotkeyModifiers::none()
-                },
-                key: String::from("space"),
-            },
-            action: HotkeyAction::OpenLauncher,
-            intercept_in_guest: true,
-        },
-        HotkeyBinding {
-            id: String::from("layout"),
-            chord: HotkeyChord {
-                mods: HotkeyModifiers {
-                    alt: true,
-                    ..HotkeyModifiers::none()
-                },
-                key: String::from("l"),
-            },
-            action: HotkeyAction::ToggleLayout,
-            intercept_in_guest: false,
-        },
-        HotkeyBinding {
-            id: String::from("clipboard"),
-            chord: HotkeyChord {
-                mods: HotkeyModifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..HotkeyModifiers::none()
-                },
-                key: String::from("v"),
-            },
-            action: HotkeyAction::ToggleClipboard,
-            intercept_in_guest: true,
-        },
-        HotkeyBinding {
-            id: String::from("lock"),
-            chord: HotkeyChord {
-                mods: HotkeyModifiers {
-                    meta: true,
-                    ..HotkeyModifiers::none()
-                },
-                key: String::from("l"),
-            },
-            action: HotkeyAction::LockScreen,
-            intercept_in_guest: true,
-        },
-    ]
+    let mut out = Vec::with_capacity(DEFAULT_HOTKEY_SPECS.len());
+    default_hotkeys_into(&mut out);
+    out
 }
 
 #[cfg(test)]

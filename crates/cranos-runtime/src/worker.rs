@@ -701,36 +701,79 @@ impl Workspace {
         if self.inputs.contains(path) {
             return Err(EACCES);
         }
+        if let Some(prev) = self.files.get_mut(path) {
+            let next_total = self
+                .total_bytes
+                .saturating_sub(prev.len())
+                .checked_add(data.len())
+                .ok_or(ENOSPC)?;
+            if next_total > self.max_bytes {
+                return Err(ENOSPC);
+            }
+            self.total_bytes = next_total;
+            *prev = data;
+            return Ok(());
+        }
         if self.is_dir(path) {
             return Err(EEXIST);
         }
-        let existing_len = if let Some(prev) = self.files.get(path) {
-            prev.len()
-        } else {
-            if self.files.len() >= self.max_files {
-                return Err(ENOSPC);
-            }
-            if self.has_file_descendant_excluding(path, None)
-                || self.has_ancestor_file_excluding(path, None)
-            {
-                return Err(EEXIST);
-            }
-            0
-        };
-        let next_total = self
-            .total_bytes
-            .saturating_sub(existing_len)
-            .checked_add(data.len())
-            .ok_or(ENOSPC)?;
+        if self.files.len() >= self.max_files {
+            return Err(ENOSPC);
+        }
+        if self.has_ancestor_file_excluding(path, None) {
+            return Err(EEXIST);
+        }
+        let next_total = self.total_bytes.checked_add(data.len()).ok_or(ENOSPC)?;
         if next_total > self.max_bytes {
             return Err(ENOSPC);
         }
         self.total_bytes = next_total;
-        if let Some(slot) = self.files.get_mut(path) {
-            *slot = data;
-        } else {
-            self.files.insert(String::from(path), data);
+        self.files.insert(String::from(path), data);
+        Ok(())
+    }
+
+    /// Inserts or replaces a file from borrowed `data`, reusing existing `Vec<u8>` storage with
+    /// zero heap allocations when overwriting an existing writable path.
+    pub fn insert_bytes(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        if !is_valid_rel_path(path) {
+            return Err(if path.len() > MAX_REL_PATH_BYTES {
+                ENAMETOOLONG
+            } else {
+                EINVAL
+            });
         }
+        if self.inputs.contains(path) {
+            return Err(EACCES);
+        }
+        if let Some(prev) = self.files.get_mut(path) {
+            let next_total = self
+                .total_bytes
+                .saturating_sub(prev.len())
+                .checked_add(data.len())
+                .ok_or(ENOSPC)?;
+            if next_total > self.max_bytes {
+                return Err(ENOSPC);
+            }
+            self.total_bytes = next_total;
+            prev.clear();
+            prev.extend_from_slice(data);
+            return Ok(());
+        }
+        if self.is_dir(path) {
+            return Err(EEXIST);
+        }
+        if self.files.len() >= self.max_files {
+            return Err(ENOSPC);
+        }
+        if self.has_ancestor_file_excluding(path, None) {
+            return Err(EEXIST);
+        }
+        let next_total = self.total_bytes.checked_add(data.len()).ok_or(ENOSPC)?;
+        if next_total > self.max_bytes {
+            return Err(ENOSPC);
+        }
+        self.total_bytes = next_total;
+        self.files.insert(String::from(path), data.to_vec());
         Ok(())
     }
 
@@ -849,10 +892,7 @@ impl Workspace {
         if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
             return Err(ENOTDIR);
         }
-        if !self.files.contains_key(to)
-            && (self.has_file_descendant_excluding(to, Some(from))
-                || self.has_ancestor_file_excluding(to, Some(from)))
-        {
+        if !self.files.contains_key(to) && self.has_ancestor_file_excluding(to, Some(from)) {
             return Err(EEXIST);
         }
         let data = self.files.remove(from).expect("checked present");
@@ -875,10 +915,7 @@ impl Workspace {
         if !dir.is_empty() && self.files.contains_key(dir) {
             return Err(ENOTDIR);
         }
-        if !self.is_dir(dir) {
-            return Err(ENOENT);
-        }
-        out.clear();
+        let explicit_dir = dir.is_empty() || self.dirs.contains(dir);
 
         let prefix = if dir.is_empty() {
             None
@@ -959,6 +996,11 @@ impl Workspace {
                 );
             }
         }
+
+        if !explicit_dir && stack_len == 0 && overflow.is_empty() {
+            return Err(ENOENT);
+        }
+        out.clear();
 
         let entries = if overflow.is_empty() {
             &mut stack_entries[..stack_len]

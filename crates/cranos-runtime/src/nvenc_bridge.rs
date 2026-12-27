@@ -296,6 +296,44 @@ impl PendingServiceOp {
 
 const GUEST_TX_COMPACT_CAP: usize = 131_072;
 
+struct DeferredUnbindQueue {
+    slots: [u32; MAX_NVENC_SLOTS as usize],
+    len: u8,
+}
+
+impl DeferredUnbindQueue {
+    const fn new() -> Self {
+        Self {
+            slots: [0; MAX_NVENC_SLOTS as usize],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn push_unique(&mut self, slot_id: u32) {
+        let n = usize::from(self.len);
+        if self.slots[..n].contains(&slot_id) || n >= self.slots.len() {
+            return;
+        }
+        self.slots[n] = slot_id;
+        self.len += 1;
+    }
+
+    fn pop_front(&mut self) -> Option<u32> {
+        let n = usize::from(self.len);
+        if n == 0 {
+            return None;
+        }
+        let first = self.slots[0];
+        self.slots.copy_within(1..n, 0);
+        self.len -= 1;
+        Some(first)
+    }
+}
+
 struct GuestNvencClient {
     grant: ClientGrant,
     rx_buf: ByteStream,
@@ -309,7 +347,7 @@ struct GuestNvencClient {
     bitstream_pool: BitstreamPool,
     slots: [Option<BoundSlot>; MAX_NVENC_SLOTS as usize],
     pending: Option<PendingServiceOp>,
-    deferred_unbinds: VecDeque<u32>,
+    deferred_unbinds: DeferredUnbindQueue,
 }
 
 impl GuestNvencClient {
@@ -327,7 +365,7 @@ impl GuestNvencClient {
             bitstream_pool: BitstreamPool::new(MAX_VR_FRAMES + 2),
             slots: [None; MAX_NVENC_SLOTS as usize],
             pending: None,
-            deferred_unbinds: VecDeque::new(),
+            deferred_unbinds: DeferredUnbindQueue::new(),
         }
     }
 
@@ -381,9 +419,7 @@ impl GuestNvencClient {
     }
 
     fn queue_deferred_unbind(&mut self, slot_id: u32) {
-        if !self.deferred_unbinds.contains(&slot_id) {
-            self.deferred_unbinds.push_back(slot_id);
-        }
+        self.deferred_unbinds.push_unique(slot_id);
     }
 }
 
@@ -647,21 +683,35 @@ impl NvencBridge {
         client.tx_buf.drain_into(dst)
     }
 
-    /// Drains up to `max_bytes` of `"CNVG"` reply bytes into `grant`'s `virtio-console` RX ring.
-    pub fn drain_guest_tx(&mut self, grant: ClientGrant, max_bytes: usize) -> Vec<u8> {
+    /// Drains up to `max_bytes` of `"CNVG"` reply bytes into caller-owned `out` (cleared first),
+    /// reusing `out` capacity with zero steady-state heap allocations.
+    pub fn drain_guest_tx_vec(
+        &mut self,
+        grant: ClientGrant,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> usize {
+        out.clear();
         if max_bytes == 0 {
-            return Vec::new();
+            return 0;
         }
         let Some(client) = self.clients.iter_mut().find(|c| c.grant == grant) else {
-            return Vec::new();
+            return 0;
         };
         let n = client.tx_buf.len().min(max_bytes);
         if n == 0 {
-            return Vec::new();
+            return 0;
         }
-        let mut out = alloc::vec![0u8; n];
-        let written = client.tx_buf.drain_into(&mut out);
+        out.resize(n, 0);
+        let written = client.tx_buf.drain_into(out);
         out.truncate(written);
+        written
+    }
+
+    /// Drains up to `max_bytes` of `"CNVG"` reply bytes into `grant`'s `virtio-console` RX ring.
+    pub fn drain_guest_tx(&mut self, grant: ClientGrant, max_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.drain_guest_tx_vec(grant, max_bytes, &mut out);
         out
     }
 

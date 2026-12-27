@@ -133,7 +133,8 @@ impl<K: HandleKey, V> FlatHandleMap<K, V> {
         let mask = new_cap - 1;
         let mut new_meta = alloc::vec![0u8; new_cap];
         let mut new_keys = alloc::vec![0u64; new_cap];
-        let mut new_vals: Vec<Option<V>> = (0..new_cap).map(|_| None).collect();
+        let mut new_vals: Vec<Option<V>> = Vec::with_capacity(new_cap);
+        new_vals.resize_with(new_cap, || None);
 
         let old_meta = core::mem::take(&mut self.meta);
         let old_keys = core::mem::take(&mut self.keys);
@@ -2314,15 +2315,43 @@ pub fn decode_venus_replies_ref_into<'a>(
 /// One decoded Venus reply packet `(cmd_type, VkResult, payload_words)`.
 pub type DecodedVenusReply = (u32, i32, Vec<u32>);
 
+/// Decodes all Venus reply packets into caller-owned `out`, reusing both `out` and each existing
+/// reply's payload `Vec<u32>` capacity (`0` steady-state heap allocations).
+pub fn decode_venus_replies_into(
+    bytes: &[u8],
+    out: &mut Vec<DecodedVenusReply>,
+) -> Result<usize, &'static str> {
+    let mut count = 0usize;
+    let res = decode_venus_replies_with(bytes, |rep| {
+        if let Some(slot) = out.get_mut(count) {
+            slot.0 = rep.cmd_type;
+            slot.1 = rep.result;
+            slot.2.clear();
+            slot.2.extend(rep.words());
+        } else {
+            let mut words = Vec::with_capacity(rep.word_count());
+            words.extend(rep.words());
+            out.push((rep.cmd_type, rep.result, words));
+        }
+        count += 1;
+        Ok(())
+    });
+    match res {
+        Ok(n) => {
+            out.truncate(count);
+            Ok(n)
+        }
+        Err(e) => {
+            out.clear();
+            Err(e)
+        }
+    }
+}
+
 /// Decodes all Venus reply packets produced by a native decoder pass.
 pub fn decode_venus_replies(bytes: &[u8]) -> Result<Vec<DecodedVenusReply>, &'static str> {
     let mut out = Vec::with_capacity(bytes.len() / 16);
-    decode_venus_replies_with(bytes, |rep| {
-        let mut words = Vec::with_capacity(rep.word_count());
-        words.extend(rep.words());
-        out.push((rep.cmd_type, rep.result, words));
-        Ok(())
-    })?;
+    decode_venus_replies_into(bytes, &mut out)?;
     Ok(out)
 }
 
@@ -2352,7 +2381,7 @@ pub struct VramSubAllocator {
 
 impl VramSubAllocator {
     pub fn new(capacity: u64) -> Self {
-        let mut free = Vec::new();
+        let mut free = Vec::with_capacity(usize::from(capacity > 0));
         if capacity > 0 {
             free.push((0, capacity));
         }

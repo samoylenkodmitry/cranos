@@ -1457,7 +1457,13 @@ impl CompositorScene {
     /// Returns `None` if `submission` belongs to another scene, is a stale retry handle, or was
     /// already queued (use `commit_present(sub, false)` for queued frames that miss presentation
     /// so the GPU slot remains protected until completion).
-    pub fn abort_frame(&mut self, submission: FrameSubmission) -> Option<AbortedFrame> {
+    /// Zero-allocation variant of [`Self::abort_frame`] draining newly freed retired backings into
+    /// caller-owned `freed_out` (cleared first), returning `(aborted_fence, fallback_fence)`.
+    pub fn abort_frame_into(
+        &mut self,
+        submission: FrameSubmission,
+        freed_out: &mut Vec<RetiredBacking>,
+    ) -> Option<(u64, u64)> {
         if submission.scene_id != self.scene_id {
             return None;
         }
@@ -1477,10 +1483,17 @@ impl CompositorScene {
                 r.retire_after_gpu_fence = fallback;
             }
         }
-        let freed_backings = self.drain_completed_retirements();
+        self.drain_completed_retirements_into(freed_out);
+        Some((submission.gpu_fence, fallback))
+    }
+
+    pub fn abort_frame(&mut self, submission: FrameSubmission) -> Option<AbortedFrame> {
+        let mut freed_backings = Vec::new();
+        let (aborted_fence, fallback_fence) =
+            self.abort_frame_into(submission, &mut freed_backings)?;
         Some(AbortedFrame {
-            aborted_fence: submission.gpu_fence,
-            fallback_fence: fallback,
+            aborted_fence,
+            fallback_fence,
             freed_backings,
         })
     }
@@ -1536,12 +1549,6 @@ impl CompositorScene {
                 i += 1;
             }
         }
-    }
-
-    fn drain_completed_retirements(&mut self) -> Vec<RetiredBacking> {
-        let mut freed = Vec::new();
-        self.drain_completed_retirements_into(&mut freed);
-        freed
     }
 
     /// Atomically commits or drops presentation for a **queued** `submission`.
@@ -3025,18 +3032,16 @@ impl SurfaceDamageTracker {
     pub fn sync_surfaces(&mut self, inputs: &[SurfaceLayerInput]) -> Option<PixelRect> {
         let (sw, sh) = (self.screen_w, self.screen_h);
         let mut frame_damage = None;
+        let use_bitmask = self.surfaces.len() <= 64;
+        let mut matched_mask = 0u64;
 
-        // 1. Removed surfaces damage their previous screen bounds.
-        for old in &self.surfaces {
-            if !inputs.iter().any(|n| n.id == old.id) {
-                frame_damage = union_opt_rect(frame_damage, old.screen_bounds(sw, sh));
-            }
-        }
-
-        // 2. Added, moved, resized, transparency-changed, or content-dirty surfaces.
+        // 1. Added, moved, resized, transparency-changed, or content-dirty surfaces.
         self.next_surfaces_scratch.clear();
         self.prev_indices_scratch.clear();
-        for input in inputs {
+        let mut any_z_reorder = false;
+        let mut max_seen_old: Option<usize> = None;
+
+        for (in_idx, input) in inputs.iter().enumerate() {
             let entry = TrackedSurfaceEntry {
                 id: input.id,
                 dst_x: input.dst_x,
@@ -3046,10 +3051,28 @@ impl SurfaceDamageTracker {
                 transparent: input.transparent,
             };
             let new_bounds = entry.screen_bounds(sw, sh);
-            let old_pos = self.surfaces.iter().position(|s| s.id == input.id);
+            // O(1) fast path when surface stays at the same z-index across frames (common 60 Hz case).
+            let old_pos = if self.surfaces.get(in_idx).is_some_and(|s| s.id == input.id) {
+                Some(in_idx)
+            } else {
+                self.surfaces.iter().position(|s| s.id == input.id)
+            };
             self.prev_indices_scratch.push(old_pos);
 
             if let Some(oi) = old_pos {
+                if use_bitmask {
+                    matched_mask |= 1u64 << oi;
+                }
+                if let Some(prev_max) = max_seen_old {
+                    if oi < prev_max {
+                        any_z_reorder = true;
+                    } else {
+                        max_seen_old = Some(oi);
+                    }
+                } else {
+                    max_seen_old = Some(oi);
+                }
+
                 let old = self.surfaces[oi];
                 let old_bounds = old.screen_bounds(sw, sh);
                 if old.dst_x != entry.dst_x
@@ -3088,22 +3111,47 @@ impl SurfaceDamageTracker {
             self.next_surfaces_scratch.push(entry);
         }
 
-        // 3. Z-order swaps among surviving surfaces damage only their overlapping intersection.
-        for i in 0..self.next_surfaces_scratch.len() {
-            let Some(oi) = self.prev_indices_scratch[i] else {
-                continue;
+        // 2. Removed surfaces damage their previous screen bounds (O(N) via bitmask for <= 64 surfaces).
+        if use_bitmask {
+            let all_mask = if self.surfaces.len() == 64 {
+                u64::MAX
+            } else {
+                (1u64 << self.surfaces.len()) - 1
             };
-            let Some(bi) = self.next_surfaces_scratch[i].screen_bounds(sw, sh) else {
-                continue;
-            };
-            for j in (i + 1)..self.next_surfaces_scratch.len() {
-                let Some(oj) = self.prev_indices_scratch[j] else {
+            let mut unmatched = all_mask & !matched_mask;
+            while unmatched != 0 {
+                let oi = unmatched.trailing_zeros() as usize;
+                frame_damage =
+                    union_opt_rect(frame_damage, self.surfaces[oi].screen_bounds(sw, sh));
+                unmatched &= unmatched - 1;
+            }
+        } else {
+            for old in &self.surfaces {
+                if !inputs.iter().any(|n| n.id == old.id) {
+                    frame_damage = union_opt_rect(frame_damage, old.screen_bounds(sw, sh));
+                }
+            }
+        }
+
+        // 3. Z-order swaps among surviving surfaces damage only their overlapping intersection
+        // (skipped completely on steady-state frames when z-order did not change).
+        if any_z_reorder {
+            for i in 0..self.next_surfaces_scratch.len() {
+                let Some(oi) = self.prev_indices_scratch[i] else {
                     continue;
                 };
-                if oi > oj
-                    && let Some(bj) = self.next_surfaces_scratch[j].screen_bounds(sw, sh)
-                {
-                    frame_damage = union_opt_rect(frame_damage, bi.intersect(bj));
+                let Some(bi) = self.next_surfaces_scratch[i].screen_bounds(sw, sh) else {
+                    continue;
+                };
+                for j in (i + 1)..self.next_surfaces_scratch.len() {
+                    let Some(oj) = self.prev_indices_scratch[j] else {
+                        continue;
+                    };
+                    if oi > oj
+                        && let Some(bj) = self.next_surfaces_scratch[j].screen_bounds(sw, sh)
+                    {
+                        frame_damage = union_opt_rect(frame_damage, bi.intersect(bj));
+                    }
                 }
             }
         }

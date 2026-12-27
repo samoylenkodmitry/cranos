@@ -7,16 +7,17 @@ use crate::app_model::{
     encode_profiles, valid_id,
 };
 use crate::audio::{AudioConfig, MicSource, OutputSink};
+use crate::block_volume::crc32_ieee;
 use crate::desktop_look::{Accent, Appearance, DesktopLook};
 use crate::dock::DockItems;
 use crate::gpu_startup_policy::GpuModePreference;
-use crate::block_volume::crc32_ieee;
 use crate::hotkeys::{
-    HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
+    HotkeyAction, HotkeyBinding, HotkeyChord, HotkeyModifiers, KEYBOARD_SWITCH, KeyboardSwitch,
+    MAX_HOTKEY_BINDINGS, copy_binding_into, default_hotkeys_into, match_default_hotkey,
 };
-use crate::keyboard::{Layout, MAX_LAYOUTS};
 use crate::idle::IdleConfig;
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
+use crate::keyboard::{Layout, MAX_LAYOUTS};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
 use crate::time_zone::{ClockStyle, TimeConfig, Zone};
@@ -25,7 +26,7 @@ use crate::vr_presentation::{
     BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
 };
 use crate::windows_container::{DEFAULT_PROCESSORS, MOST_PROCESSORS};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 trait ConfigSink {
     fn push_byte(&mut self, b: u8);
@@ -152,16 +153,21 @@ pub fn stream_save_outcome(applied_msg: &str, save: Result<(), &str>) -> StreamS
             persisted: true,
             warning: None,
         },
-        Err(err) => StreamSaveOutcome {
-            message: format!("{applied_msg} (session only: {err})"),
-            persisted: false,
-            warning: Some(String::from(err)),
-        },
+        Err(err) => {
+            let mut message = String::with_capacity(applied_msg.len() + 17 + err.len());
+            message.push_str(applied_msg);
+            message.push_str(" (session only: ");
+            message.push_str(err);
+            message.push(')');
+            StreamSaveOutcome {
+                message,
+                persisted: false,
+                warning: Some(String::from(err)),
+            }
+        }
     }
 }
 
-/// Shortcuts with an action that the first versions of the list do not know. Such a version refuses the
-/// whole file for an unknown action in `hotkey.`, but it keeps a line with an unknown key.
 const NEW_HOTKEY: &str = "hotkeys.new.";
 
 pub const STORE_PATH: &str = "/esp/CRANCFG.DAT";
@@ -312,18 +318,23 @@ impl BootApp {
     /// Writes the canonical `"<kind>:<id>"` boot app token directly into `out` without allocating.
     pub fn write_encoded(&self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
         match self {
-            Self::Builtin(app) => write!(out, "builtin:{}", app.id()).map_err(|_| "format error"),
+            Self::Builtin(app) => {
+                out.write_str("builtin:").map_err(|_| "format error")?;
+                out.write_str(app.id()).map_err(|_| "format error")
+            }
             Self::Container(key) => {
                 if !valid_container_key(key) {
                     return Err("invalid boot app container key");
                 }
-                write!(out, "container:{key}").map_err(|_| "format error")
+                out.write_str("container:").map_err(|_| "format error")?;
+                out.write_str(key).map_err(|_| "format error")
             }
             Self::App(id) => {
                 if !valid_id(id) {
                     return Err("invalid boot app id");
                 }
-                write!(out, "app:{id}").map_err(|_| "format error")
+                out.write_str("app:").map_err(|_| "format error")?;
+                out.write_str(id).map_err(|_| "format error")
             }
         }
     }
@@ -571,9 +582,9 @@ pub fn container_key(entry: &Entry) -> String {
 pub fn valid_container_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= MAX_KEY_BYTES
-        && key.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'_' | b'.')
-        })
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'_' | b'.'))
         && key.contains('/')
 }
 
@@ -657,7 +668,8 @@ impl SystemConfig {
             return Err("invalid container config key");
         }
         self.muted.retain(|k| k != key);
-        self.unknown.retain(|line| !starts_with_notices_key(line, key));
+        self.unknown
+            .retain(|line| !starts_with_notices_key(line, key));
         if muted {
             if self.muted.len() >= MAX_CONTAINER_PREFS {
                 return Err("too many container preferences");
@@ -712,22 +724,92 @@ impl SystemConfig {
     }
 
     pub fn container_boot_on_start(&self, entry: &Entry) -> bool {
-        self.boot_apps.iter().any(|existing| {
-            matches!(existing, BootApp::Container(key) if container_key_eq(entry, key))
-        })
+        self.boot_apps.iter().any(
+            |existing| matches!(existing, BootApp::Container(key) if container_key_eq(entry, key)),
+        )
     }
 
     /// The shortcuts in the order of their rank. The first one with the pressed keys runs, so the
     /// switch of the keyboard layout never takes the keys of another shortcut.
+    /// Populates `out` with the effective global hotkey list in place, reusing `out` and entry
+    /// `String` capacities (`0` steady-state heap allocations for non-`LaunchApp` entries).
+    pub fn effective_hotkeys_into(&self, out: &mut Vec<HotkeyBinding>) {
+        let base_len = if self.hotkeys_custom {
+            for (idx, src) in self.hotkeys.iter().enumerate() {
+                if let Some(slot) = out.get_mut(idx) {
+                    copy_binding_into(src, slot);
+                } else {
+                    out.push(src.clone());
+                }
+            }
+            self.hotkeys.len()
+        } else {
+            default_hotkeys_into(out);
+            out.len()
+        };
+        if matches!(self.keyboard_switch, KeyboardSwitch::Off) {
+            out.truncate(base_len);
+            return;
+        }
+        if let Some(slot) = out.get_mut(base_len) {
+            self.keyboard_switch.binding_into(slot);
+        } else {
+            let mut slot = HotkeyBinding {
+                id: String::new(),
+                chord: HotkeyChord {
+                    mods: HotkeyModifiers::none(),
+                    key: String::new(),
+                },
+                action: HotkeyAction::SwitchKeyboard,
+                intercept_in_guest: true,
+            };
+            if self.keyboard_switch.binding_into(&mut slot) {
+                out.push(slot);
+            }
+        }
+        out.truncate(base_len + 1);
+    }
+
+    /// Matches `(mods, key)` against the effective hotkey table (custom or default + keyboard
+    /// switch) with zero heap allocations for built-in actions.
+    pub fn match_hotkey(&self, mods: HotkeyModifiers, key: &str) -> Option<(HotkeyAction, bool)> {
+        if self.hotkeys_custom {
+            for binding in &self.hotkeys {
+                if binding.chord.matches(mods, key) {
+                    return Some((binding.action.clone(), binding.intercept_in_guest));
+                }
+            }
+        } else if let Some(hit) = match_default_hotkey(mods, key) {
+            return Some(hit);
+        }
+        if self.keyboard_switch.matches(mods, key) {
+            let intercept = match &self.keyboard_switch {
+                KeyboardSwitch::Standard => true,
+                KeyboardSwitch::Off => false,
+                KeyboardSwitch::Keys(b) => b.intercept_in_guest,
+            };
+            return Some((HotkeyAction::SwitchKeyboard, intercept));
+        }
+        None
+    }
+
     pub fn effective_hotkeys(&self) -> Vec<HotkeyBinding> {
-        let mut all = if self.hotkeys_custom { self.hotkeys.clone() } else { default_hotkeys() };
-        all.extend(self.keyboard_switch.binding());
+        let cap = if self.hotkeys_custom {
+            self.hotkeys.len() + 1
+        } else {
+            6
+        };
+        let mut all = Vec::with_capacity(cap);
+        self.effective_hotkeys_into(&mut all);
         all
     }
 
     pub fn set_hotkey(&mut self, binding: HotkeyBinding) -> Result<(), &'static str> {
         let _ = binding.encode_value()?;
-        match (binding.id == KEYBOARD_SWITCH, binding.action == HotkeyAction::SwitchKeyboard) {
+        match (
+            binding.id == KEYBOARD_SWITCH,
+            binding.action == HotkeyAction::SwitchKeyboard,
+        ) {
             (true, true) => {
                 self.set_keyboard_switch(KeyboardSwitch::Keys(binding));
                 return Ok(());
@@ -736,7 +818,7 @@ impl SystemConfig {
             _ => return Err("the shortcut keyboard only changes the layout"),
         }
         if !self.hotkeys_custom {
-            self.hotkeys = default_hotkeys();
+            default_hotkeys_into(&mut self.hotkeys);
             self.hotkeys_custom = true;
         }
         if let Some(existing) = self.hotkeys.iter_mut().find(|b| b.id == binding.id) {
@@ -756,7 +838,7 @@ impl SystemConfig {
             return true;
         }
         if !self.hotkeys_custom {
-            self.hotkeys = default_hotkeys();
+            default_hotkeys_into(&mut self.hotkeys);
             self.hotkeys_custom = true;
         }
         let before = self.hotkeys.len();
@@ -772,12 +854,14 @@ impl SystemConfig {
 
     fn set_keyboard_switch(&mut self, switch: KeyboardSwitch) {
         self.keyboard_switch = switch;
-        self.unknown.retain(|line| !line.trim_start().starts_with("keyboard.switch="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("keyboard.switch="));
     }
 
     pub fn set_keyboard_layouts(&mut self, layouts: Vec<Layout>) {
         self.keyboard_layouts = layouts;
-        self.unknown.retain(|line| !line.trim_start().starts_with("keyboard.layouts="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("keyboard.layouts="));
     }
 
     pub fn upsert_profile(&mut self, profile: ContainerProfile) -> Result<(), &'static str> {
@@ -825,11 +909,12 @@ impl SystemConfig {
         self.apps.len() != before
     }
 
-    /// A field that stays in the file would bring its removed record back.
     fn forget_unknown_fields(&mut self, table: &str, id: &str) {
         self.unknown.retain(|line| {
             let key = line.split('=').next().unwrap_or_default().trim();
-            let record = key.strip_prefix(table).and_then(|rest| rest.rsplit_once('.'));
+            let record = key
+                .strip_prefix(table)
+                .and_then(|rest| rest.rsplit_once('.'));
             record.is_none_or(|(owner, _)| owner != id)
         });
     }
@@ -837,27 +922,32 @@ impl SystemConfig {
     /// Sets the time zone. Without a zone the system looks for one on the disks.
     pub fn set_zone(&mut self, zone: Option<Zone>) {
         self.time.zone = zone;
-        self.unknown.retain(|line| !line.trim_start().starts_with("time.zone="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("time.zone="));
     }
 
     pub fn set_clock(&mut self, clock: ClockStyle) {
         self.time.clock = clock;
-        self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("time.clock="));
     }
 
     pub fn set_network_time(&mut self, on: bool) {
         self.time.network = on;
-        self.unknown.retain(|line| !line.trim_start().starts_with("time.network="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("time.network="));
     }
 
     pub fn set_idle(&mut self, idle: IdleConfig) {
         self.idle = idle;
-        self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("idle."));
     }
 
     pub fn set_gpu_mode(&mut self, mode: GpuModePreference) {
         self.gpu_mode = mode;
-        self.unknown.retain(|line| !line.trim_start().starts_with("gpu.mode="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("gpu.mode="));
     }
 
     /// `None` goes back to the default.
@@ -866,12 +956,14 @@ impl SystemConfig {
             return Err("unsupported windows_processors");
         }
         self.windows_processors = count;
-        self.unknown.retain(|line| !line.trim_start().starts_with("windows.processors="));
+        self.unknown
+            .retain(|line| !line.trim_start().starts_with("windows.processors="));
         Ok(())
     }
 
     pub fn windows_processors(&self) -> usize {
-        self.windows_processors.map_or(DEFAULT_PROCESSORS, usize::from)
+        self.windows_processors
+            .map_or(DEFAULT_PROCESSORS, usize::from)
     }
 
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
@@ -906,7 +998,10 @@ impl SystemConfig {
         if !valid_container_key(new) {
             return Err("invalid container config key");
         }
-        let (from, to) = (BootApp::Container(String::from(old)), BootApp::Container(String::from(new)));
+        let (from, to) = (
+            BootApp::Container(String::from(old)),
+            BootApp::Container(String::from(new)),
+        );
         self.dock.rename(&from, &to)?;
         if self.boot_on_start(&from) {
             self.set_boot_on_start(from, false)?;
@@ -946,7 +1041,9 @@ impl SystemConfig {
         if crate::gpu_protocol::displays::parse_connector_name(&pref.name).is_none() {
             return Err("invalid display connector name");
         }
-        if pref.enabled && (pref.width == 0 || pref.height == 0 || pref.width > 16384 || pref.height > 16384) {
+        if pref.enabled
+            && (pref.width == 0 || pref.height == 0 || pref.width > 16384 || pref.height > 16384)
+        {
             return Err("invalid display mode dimensions");
         }
         if let Some(existing) = self.displays.iter_mut().find(|d| d.name == pref.name) {
@@ -960,10 +1057,7 @@ impl SystemConfig {
         Ok(())
     }
 
-    fn write_preamble_and_settings<S: ConfigSink>(
-        &self,
-        w: &mut S,
-    ) -> Result<(), &'static str> {
+    fn write_preamble_and_settings<S: ConfigSink>(&self, w: &mut S) -> Result<(), &'static str> {
         push_kv_str(w, "vr.runtime", self.vr.runtime.as_str());
         push_kv_u32(w, "vr.scale_pct", u32::from(self.vr.stream.scale_pct));
         push_kv_u32(w, "vr.fps", self.vr.stream.refresh_hz);
@@ -1014,8 +1108,17 @@ impl SystemConfig {
         if self.look.accent != usual.accent {
             push_kv_str(w, "desktop.accent", self.look.accent.as_str());
         }
-        if let Some(items) = self.dock.encode() {
-            push_kv_str(w, "dock.items", &items);
+        if self.dock != DockItems::earlier() {
+            w.push_str("dock.items=");
+            let mut first = true;
+            self.dock.visit_items(|item| {
+                if !first {
+                    w.push_byte(b',');
+                }
+                first = false;
+                w.push_str(item);
+            });
+            w.push_byte(b'\n');
         }
         if let Some(zone) = self.time.zone {
             push_kv_str(w, "time.zone", zone.name());
@@ -1040,8 +1143,9 @@ impl SystemConfig {
             KeyboardSwitch::Standard => {}
             KeyboardSwitch::Off => w.push_str("keyboard.switch=off\n"),
             KeyboardSwitch::Keys(binding) => {
-                let encoded = binding.encode_value()?;
-                push_kv_str(w, "keyboard.switch", &encoded);
+                w.push_str("keyboard.switch=");
+                binding.write_encoded_value_with(|part| w.push_str(part))?;
+                w.push_byte(b'\n');
             }
         }
         if let Some(minutes) = self.idle.display_minutes {
@@ -1164,11 +1268,10 @@ impl SystemConfig {
                 } else {
                     "hotkey."
                 };
-                let encoded = hk.encode_value()?;
                 w.push_str(list);
                 w.push_str(&hk.id);
                 w.push_byte(b'=');
-                w.push_str(&encoded);
+                hk.write_encoded_value_with(|part| w.push_str(part))?;
                 w.push_byte(b'\n');
             }
         }
@@ -1254,8 +1357,7 @@ impl SystemConfig {
             return Err(err);
         }
         if !self.profiles.is_empty() || !self.apps.is_empty() {
-            let mut tail =
-                String::with_capacity(self.profiles.len() * 192 + self.apps.len() * 160);
+            let mut tail = String::with_capacity(self.profiles.len() * 192 + self.apps.len() * 160);
             if let Err(err) = encode_profiles(&self.profiles, &mut tail)
                 .and_then(|()| encode_apps(&self.apps, &mut tail))
             {
@@ -1382,8 +1484,7 @@ impl SystemConfig {
                     self.vr.runtime = VrRuntimePref::parse(value).ok_or("invalid vr.runtime")?;
                 }
                 "vr.scale_pct" => {
-                    self.vr.stream.scale_pct =
-                        value.parse().map_err(|_| "invalid vr.scale_pct")?;
+                    self.vr.stream.scale_pct = value.parse().map_err(|_| "invalid vr.scale_pct")?;
                 }
                 "vr.fps" => {
                     self.vr.stream.refresh_hz = value.parse().map_err(|_| "invalid vr.fps")?;
@@ -1511,8 +1612,9 @@ impl SystemConfig {
                         MicSource::parse(value).ok_or("invalid audio.mic_source")?;
                 }
                 "audio.speakers_volume_pct" => {
-                    self.audio.speakers_volume_pct =
-                        value.parse().map_err(|_| "invalid audio.speakers_volume_pct")?;
+                    self.audio.speakers_volume_pct = value
+                        .parse()
+                        .map_err(|_| "invalid audio.speakers_volume_pct")?;
                 }
                 "audio.speakers_muted" => {
                     self.audio.speakers_muted = match value {
@@ -1522,8 +1624,9 @@ impl SystemConfig {
                     };
                 }
                 "audio.headset_volume_pct" => {
-                    self.audio.headset_volume_pct =
-                        value.parse().map_err(|_| "invalid audio.headset_volume_pct")?;
+                    self.audio.headset_volume_pct = value
+                        .parse()
+                        .map_err(|_| "invalid audio.headset_volume_pct")?;
                 }
                 "audio.headset_muted" => {
                     self.audio.headset_muted = match value {
@@ -1539,7 +1642,10 @@ impl SystemConfig {
                     if !valid_container_key(ckey) {
                         return Err("invalid container config key");
                     }
-                    if self.containers[..n_containers].iter().any(|c| c.key == ckey) {
+                    if self.containers[..n_containers]
+                        .iter()
+                        .any(|c| c.key == ckey)
+                    {
                         return Err("duplicate container config key");
                     }
                     if n_containers >= MAX_CONTAINER_PREFS {
@@ -1648,8 +1754,9 @@ impl SystemConfig {
                         Container(&'a str),
                         App(&'a str),
                     }
-                    let parsed = if let Some(app) =
-                        rest.strip_prefix("builtin.").and_then(BuiltinBootApp::parse)
+                    let parsed = if let Some(app) = rest
+                        .strip_prefix("builtin.")
+                        .and_then(BuiltinBootApp::parse)
                     {
                         BootKind::Builtin(app)
                     } else if let Some(ckey) = rest.strip_prefix("container.") {
@@ -1669,11 +1776,13 @@ impl SystemConfig {
                     if value != "on" {
                         return Err("invalid boot_app value");
                     }
-                    let dup = self.boot_apps[..n_boot_apps].iter().any(|existing| match (existing, &parsed) {
-                        (BootApp::Builtin(a), BootKind::Builtin(b)) => a == b,
-                        (BootApp::Container(a), BootKind::Container(b)) => a == b,
-                        (BootApp::App(a), BootKind::App(b)) => a == b,
-                        _ => false,
+                    let dup = self.boot_apps[..n_boot_apps].iter().any(|existing| {
+                        match (existing, &parsed) {
+                            (BootApp::Builtin(a), BootKind::Builtin(b)) => a == b,
+                            (BootApp::Container(a), BootKind::Container(b)) => a == b,
+                            (BootApp::App(a), BootKind::App(b)) => a == b,
+                            _ => false,
+                        }
                     });
                     if dup {
                         return Err("duplicate boot-on-start app");
@@ -1723,11 +1832,15 @@ impl SystemConfig {
                     if parts.next().is_some() {
                         return Err("extra display config fields");
                     }
-                    let layout = DisplayLayout::parse(layout_str).ok_or("invalid display layout")?;
+                    let layout =
+                        DisplayLayout::parse(layout_str).ok_or("invalid display layout")?;
                     if enabled && (width == 0 || height == 0 || width > 16384 || height > 16384) {
                         return Err("invalid display mode dimensions");
                     }
-                    if let Some(existing) = self.displays[..n_displays].iter_mut().find(|d| d.name == name) {
+                    if let Some(existing) = self.displays[..n_displays]
+                        .iter_mut()
+                        .find(|d| d.name == name)
+                    {
                         existing.enabled = enabled;
                         existing.width = width;
                         existing.height = height;

@@ -190,6 +190,10 @@ def exercise(tmp, args, stored):
         desktop.client.delete("/vm/snapshots", {"name": name})
         code, text = check_running(port, tmp, "--need", "linux")
         assert code == 0, "the check of a running CranOS failed"
+        # Each new process of a guest asks for the abilities of the processor about 46 times. A start with
+        # 85 processes had 3959 of these questions.
+        questions = [int(count) for count in re.findall(r"reasons to leave the guest: .*?cpuid (\d+)", text)]
+        assert questions and max(questions) < 1500, f"a start of a program runs many processes: {questions}"
         # This program keeps its window while it has a text. The check must press the button of CranOS.
         code, text = check_running(port, tmp, "--linux", "Program with a question", "--need", "linux")
         assert code == 0, "the check did not end a program that asks about its text"

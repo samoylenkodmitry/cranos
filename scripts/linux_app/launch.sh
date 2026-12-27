@@ -16,7 +16,7 @@ commands=/mnt/cranos/commands
 # A guest first needs its root folder. cranos_root.c makes it and starts this script again, or cranos_init
 # when the session needs no shell.
 if [[ ${CRANOS_SKIP_BASE_INIT:-0} != 1 ]]; then
-    exec /mnt/cranos_root "$1"
+    exec /mnt/cranos_root "$1" "$0"
 fi
 if [[ $1 == base ]]; then
     exec /mnt/cranos_snap_wait --base-template

@@ -54,8 +54,12 @@ def build(root, args):
             for builder in (build_compositor, build_output):
                 binary = builder(Path(build_dir))
                 shutil.copy2(binary, root / binary.name)
-        for script in ("launch.sh", "session.sh"):
-            shutil.copyfile(SOURCES.parent / "linux_app" / script, root / script)
+        scripts = SOURCES.parent / "linux_app"
+        shutil.copyfile(scripts / "session.sh", root / "session.sh")
+        # The image can be older than this part of the start script.
+        subprocess.run([*cc, "-static", scripts / "cranos_root.c", "-o", root / "cranos_root"], check=True)
+        launch = (scripts / "launch.sh").read_text()
+        (root / "launch.sh").write_text(launch.replace("/mnt/cranos_root", "/cranos_root"))
     if args.queue_counts and not args.staged:
         layers = root / "layers"
         layers.mkdir()

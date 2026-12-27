@@ -1,8 +1,12 @@
 /* The first step of each Linux guest after its image is there: a root folder with /etc, /dev, /sys and the
- * environment of the programs. launch.sh starts it once. Then it starts the program that goes on.
+ * environment of the programs.
  *
- * One process does all of it. A shell needs a new process for each folder, link and mount, and each new
- * process costs the start of a program about 1 ms.
+ *     cranos_root PROGRAM SCRIPT
+ *
+ * launch.sh starts it once with its own path as SCRIPT. Then it starts the program that goes on.
+ *
+ * One process does all of it. A shell needs a new process for each folder, link and mount. Each new process
+ * costs a start 1 to 2 ms in the emulator.
  *
  * GTK starts bwrap for each image. The kernel rejects its pivot_root call on the initramfs root. bwrap also
  * needs a real /usr with the usual links to it. So the new root is a tmpfs over the old one, as
@@ -306,7 +310,7 @@ static void set_environment(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 64;
+    if (argc != 3) return 64;
     move_root();
     fill_etc();
     set_up_folders();
@@ -319,6 +323,6 @@ int main(int argc, char **argv) {
     const char *fork = getenv("CRANOS_LINUX_FORK");
     if (fork && !strcmp(fork, "1") && strcmp(argv[1], "base") && !access("/mnt/etc/cran-init-v1", F_OK))
         execl("/mnt/cranos_init", "/mnt/cranos_init", argv[1], (char *)NULL);
-    execl("/usr/bin/bash", "/usr/bin/bash", "/mnt/launch.sh", argv[1], (char *)NULL);
-    stop("start", "/mnt/launch.sh");
+    execl("/usr/bin/bash", "/usr/bin/bash", argv[2], argv[1], (char *)NULL);
+    stop("start", argv[2]);
 }

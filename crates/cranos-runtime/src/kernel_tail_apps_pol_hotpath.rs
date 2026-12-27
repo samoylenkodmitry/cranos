@@ -54,14 +54,6 @@ fn push_opt_json_str_strict(out: &mut String, v: Option<&str>) {
 }
 
 #[inline]
-fn push_hex_u8(out: &mut String, v: u8) {
-    let bytes = [HEX_LOWER[(v >> 4) as usize], HEX_LOWER[(v & 0x0F) as usize]];
-    if let Ok(s) = core::str::from_utf8(&bytes) {
-        out.push_str(s);
-    }
-}
-
-#[inline]
 fn push_hex_u16_fixed4(out: &mut String, v: u16) {
     let bytes = [
         HEX_LOWER[((v >> 12) & 0x0F) as usize],
@@ -243,7 +235,7 @@ fn write_print_selftest_obj(out: &mut String, r: &PrintSpoolSelftestReport) {
 /// into `out` with zero temporary heap trees.
 pub fn write_print_spool_policy_json(out: &mut String, v: &PrintSpoolKernelView<'_>) {
     let cfg = v.policy;
-    out.reserve(960);
+    out.reserve(960 + v.last_selftest.map_or(0, |r| r.detail.len()));
     out.push_str("{\"codec\":{\"generation\":");
     push_u64_dec(out, cfg.generation);
     out.push_str(",\"magic\":\"CRNPRN01\",\"version\":");
@@ -591,7 +583,7 @@ pub fn write_controller_selftest_json(out: &mut String, report: &ControllerInput
 // 5. net::usb CDC-NCM bridge status JSON streamer
 // ============================================================================
 
-/// Streams `net::usb::status_json` JSON directly into `out` with zero `format!` machinery.
+/// Streams `net::usb::status_json` JSON directly into `out`.
 pub fn write_usb_net_status_json(out: &mut String, s: &UsbNetStats) {
     out.reserve(256);
     out.push_str("{\"link_up\":");
@@ -601,11 +593,17 @@ pub fn write_usb_net_status_json(out: &mut String, s: &UsbNetStats) {
     out.push_str("\",\"product\":\"");
     push_hex_u16_fixed4(out, s.product);
     out.push_str("\",\"mac\":\"");
+    let mut mac_buf = [0u8; 17];
     for (i, &b) in s.mac.iter().enumerate() {
-        if i != 0 {
-            out.push(':');
+        let base = i * 3;
+        mac_buf[base] = HEX_LOWER[(b >> 4) as usize];
+        mac_buf[base + 1] = HEX_LOWER[(b & 0x0F) as usize];
+        if i < 5 {
+            mac_buf[base + 2] = b':';
         }
-        push_hex_u8(out, b);
+    }
+    if let Ok(mac_str) = core::str::from_utf8(&mac_buf) {
+        out.push_str(mac_str);
     }
     out.push_str("\",\"leased\":");
     push_bool(out, s.leased);
@@ -683,6 +681,8 @@ pub fn write_app_entries_list_json<'a>(
     out: &mut String,
     entries: impl Iterator<Item = AppEntryJsonView<'a>>,
 ) {
+    let (hint, _) = entries.size_hint();
+    out.reserve(2 + hint.saturating_mul(128));
     out.push('[');
     let mut first = true;
     for entry in entries {
@@ -720,8 +720,9 @@ pub fn write_kept_cards_text_into<'a>(
     let Some(first) = names.next() else {
         return false;
     };
+    let (hint, _) = names.size_hint();
     out.clear();
-    out.reserve(PREFIX.len() + first.len() + SUFFIX.len() + 32);
+    out.reserve(PREFIX.len() + first.len() + SUFFIX.len() + 32 + hint.saturating_mul(16));
     out.push_str(PREFIX);
     out.push_str(first);
     for name in names {
@@ -752,14 +753,20 @@ pub fn write_icon_filename_into(program: &str, out: &mut String) {
     out.push_str(".icon");
 }
 
-/// Formats `"{image}/{program}"` into `out` without `format!`.
+/// Appends `"{image}/{program}"` directly onto `out` without clearing.
 #[inline]
-pub fn write_program_icon_name_into(image: &str, program: &str, out: &mut String) {
-    out.clear();
+pub fn append_program_icon_name_into(image: &str, program: &str, out: &mut String) {
     out.reserve(image.len() + 1 + program.len());
     out.push_str(image);
     out.push('/');
     out.push_str(program);
+}
+
+/// Formats `"{image}/{program}"` into `out`.
+#[inline]
+pub fn write_program_icon_name_into(image: &str, program: &str, out: &mut String) {
+    out.clear();
+    append_program_icon_name_into(image, program, out);
 }
 
 /// Checks membership in a sorted `Key` slice via `binary_search` (`O(log K)`).
@@ -806,18 +813,24 @@ pub const fn resolve_block_target(
     }
 }
 
-/// Formats `nvme{unit}`, `sata{unit}`, or `usb{unit}` into `out` without `format!`.
+/// Appends `nvme{unit}`, `sata{unit}`, or `usb{unit}` directly onto `out` without clearing.
 #[inline]
-pub fn write_block_disk_name_into(kind: BlockBackendKind, unit_idx: usize, out: &mut String) {
+pub fn append_block_disk_name_into(kind: BlockBackendKind, unit_idx: usize, out: &mut String) {
     let prefix = match kind {
         BlockBackendKind::Nvme => "nvme",
         BlockBackendKind::Sata => "sata",
         BlockBackendKind::Usb => "usb",
     };
-    out.clear();
-    out.reserve(prefix.len() + 4);
+    out.reserve(prefix.len() + 20);
     out.push_str(prefix);
     push_u64_dec(out, unit_idx as u64);
+}
+
+/// Formats `nvme{unit}`, `sata{unit}`, or `usb{unit}` into `out`.
+#[inline]
+pub fn write_block_disk_name_into(kind: BlockBackendKind, unit_idx: usize, out: &mut String) {
+    out.clear();
+    append_block_disk_name_into(kind, unit_idx, out);
 }
 
 /// Computes the clamped byte `(offset, length)` for `read_raw_sectors` (capped at 4 MiB) or

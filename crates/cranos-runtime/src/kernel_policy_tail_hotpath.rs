@@ -1771,33 +1771,49 @@ pub fn write_dnd_policy_selftest_json(out: &mut String, runs: u64, summary: DndS
     out.push_str("}\n");
 }
 
-/// Formats the closed-home notice body for `ended_programs::panels` without `format!`.
-pub fn write_closed_home_text_into(why: &str, out: &mut String) {
+/// Appends the closed-home notice body for `ended_programs::panels` without clearing `out`.
+pub fn append_closed_home_text_into(why: &str, out: &mut String) {
     const SUFFIX: &str = " A temporary session opens without these files and keeps no changes.";
-    out.clear();
     out.reserve(why.len() + SUFFIX.len());
     out.push_str(why);
     out.push_str(SUFFIX);
 }
 
-/// Formats the waiting-for-memory title for `ended_programs::panels` without `format!`.
-pub fn write_waiting_title_into(name: &str, out: &mut String) {
-    const SUFFIX: &str = " stands still";
+/// Formats the closed-home notice body for `ended_programs::panels` without `core::fmt`.
+pub fn write_closed_home_text_into(why: &str, out: &mut String) {
     out.clear();
+    append_closed_home_text_into(why, out);
+}
+
+/// Appends the waiting-for-memory title for `ended_programs::panels` without clearing `out`.
+pub fn append_waiting_title_into(name: &str, out: &mut String) {
+    const SUFFIX: &str = " stands still";
     out.reserve(name.len() + SUFFIX.len());
     out.push_str(name);
     out.push_str(SUFFIX);
 }
 
-/// Formats the early-exit container reason for `ended_programs::launch_ended` without `format!`.
-pub fn write_container_early_exit_reason_into(name: &str, out: &mut String) {
+/// Formats the waiting-for-memory title for `ended_programs::panels` without `core::fmt`.
+pub fn write_waiting_title_into(name: &str, out: &mut String) {
+    out.clear();
+    append_waiting_title_into(name, out);
+}
+
+/// Appends the early-exit container reason for `ended_programs::launch_ended` without clearing
+/// `out`.
+pub fn append_container_early_exit_reason_into(name: &str, out: &mut String) {
     const PREFIX: &str = "Linux container '";
     const SUFFIX: &str = "' exited with status 14: ended before a frame";
-    out.clear();
     out.reserve(PREFIX.len() + name.len() + SUFFIX.len());
     out.push_str(PREFIX);
     out.push_str(name);
     out.push_str(SUFFIX);
+}
+
+/// Formats the early-exit container reason for `ended_programs::launch_ended` without `core::fmt`.
+pub fn write_container_early_exit_reason_into(name: &str, out: &mut String) {
+    out.clear();
+    append_container_early_exit_reason_into(name, out);
 }
 
 /// Failure returned by [`decode_hex_into`].

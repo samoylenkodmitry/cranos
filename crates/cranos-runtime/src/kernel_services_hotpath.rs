@@ -7,10 +7,8 @@
 //! zero heap allocations while preserving bit-exact wire and machine-code output.
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::application::Session;
 use crate::container_mount_policy::{
@@ -18,7 +16,7 @@ use crate::container_mount_policy::{
     MountPolicyError, PortalGrant, PortalScope, VisibleMountKind,
 };
 use crate::driver_service::ServiceReply;
-use crate::openai_sse::push_json_escape_loose;
+use crate::openai_sse::{push_i32_dec, push_json_escape_loose, push_u64_dec};
 use crate::tasks::{PublishedAction, Sensor, Task};
 use crate::toolchain_bootstrap::{
     BOOTSTRAP_STORE_BANKS, BootstrapReceipt, EquivalenceVerdict, ToolchainBootstrapStore,
@@ -27,6 +25,104 @@ use crate::toolchain_bootstrap::{
 use crate::vr_host_hotpath::write_json_str;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_usize_dec(out: &mut String, v: usize) {
+    push_u64_dec(out, v as u64);
+}
+
+#[inline]
+fn push_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+#[inline]
+fn push_hex_u8_2(out: &mut String, v: u8) {
+    let buf = [HEX_LOWER[(v >> 4) as usize], HEX_LOWER[(v & 0x0F) as usize]];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u16_4(out: &mut String, v: u16) {
+    let buf = [
+        HEX_LOWER[((v >> 12) & 0x0F) as usize],
+        HEX_LOWER[((v >> 8) & 0x0F) as usize],
+        HEX_LOWER[((v >> 4) & 0x0F) as usize],
+        HEX_LOWER[(v & 0x0F) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u32_0x8(out: &mut String, v: u32) {
+    let buf = [
+        b'0',
+        b'x',
+        HEX_LOWER[((v >> 28) & 0x0F) as usize],
+        HEX_LOWER[((v >> 24) & 0x0F) as usize],
+        HEX_LOWER[((v >> 20) & 0x0F) as usize],
+        HEX_LOWER[((v >> 16) & 0x0F) as usize],
+        HEX_LOWER[((v >> 12) & 0x0F) as usize],
+        HEX_LOWER[((v >> 8) & 0x0F) as usize],
+        HEX_LOWER[((v >> 4) & 0x0F) as usize],
+        HEX_LOWER[(v & 0x0F) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u64_prefixed(out: &mut String, mut v: u64) {
+    out.push_str("0x");
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = HEX_LOWER[(v & 0x0F) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn asm_line_msg(line_no: usize, msg: &str) -> String {
+    let mut out = String::with_capacity(28 + msg.len());
+    out.push_str("line ");
+    push_usize_dec(&mut out, line_no + 1);
+    out.push_str(": ");
+    out.push_str(msg);
+    out
+}
+
+fn asm_line_quoted(line_no: usize, prefix: &str, arg: &str) -> String {
+    let mut out = String::with_capacity(30 + prefix.len() + arg.len());
+    out.push_str("line ");
+    push_usize_dec(&mut out, line_no + 1);
+    out.push_str(": ");
+    out.push_str(prefix);
+    out.push('\'');
+    out.push_str(arg);
+    out.push('\'');
+    out
+}
+
+fn asm_undef_label(target: &str) -> String {
+    let mut out = String::with_capacity(18 + target.len());
+    out.push_str("undefined label '");
+    out.push_str(target);
+    out.push('\'');
+    out
+}
 
 fn write_loose_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -139,57 +235,81 @@ pub struct DriverServiceStatusView<'a> {
 
 /// Appends one driver service status JSON object directly into `out`.
 pub fn write_driver_service_status_item_json(view: &DriverServiceStatusView<'_>, out: &mut String) {
+    out.reserve(480 + view.name.len() + view.state.len() + view.last_error.map_or(0, str::len));
     out.push_str("{\"name\":");
     write_loose_json_str(out, view.name);
-    let _ = write!(
-        out,
-        ",\"revision\":{},\"state\":\"{}\",\"running\":{},\"instance_id\":{},\"restarts\":{},\"max_restarts\":{},\"faults\":{},\"requests_handled\":{},\"pending_requests\":{},\"active_grants\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"iommu_active\":{},\"process_bytes\":{},\"cpu_ns\":{},\"slices\":{},\"last_exit_code\":{},\"last_fault_vector\":",
-        view.revision,
-        view.state,
-        view.running,
-        view.instance_id,
-        view.restarts,
-        view.max_restarts,
-        view.faults,
-        view.requests_handled,
-        view.pending_requests,
-        view.active_grants,
-        view.granted_ops,
-        view.unauthorized_attempts,
-        view.iommu_active,
-        view.process_bytes,
-        view.cpu_ns,
-        view.slices,
-        view.last_exit_code,
-    );
+    out.push_str(",\"revision\":");
+    push_u64_dec(out, u64::from(view.revision));
+    out.push_str(",\"state\":\"");
+    out.push_str(view.state);
+    out.push_str("\",\"running\":");
+    push_bool(out, view.running);
+    out.push_str(",\"instance_id\":");
+    push_u64_dec(out, view.instance_id);
+    out.push_str(",\"restarts\":");
+    push_u64_dec(out, u64::from(view.restarts));
+    out.push_str(",\"max_restarts\":");
+    push_u64_dec(out, u64::from(view.max_restarts));
+    out.push_str(",\"faults\":");
+    push_u64_dec(out, u64::from(view.faults));
+    out.push_str(",\"requests_handled\":");
+    push_u64_dec(out, view.requests_handled);
+    out.push_str(",\"pending_requests\":");
+    push_usize_dec(out, view.pending_requests);
+    out.push_str(",\"active_grants\":");
+    push_usize_dec(out, view.active_grants);
+    out.push_str(",\"granted_ops\":");
+    push_u64_dec(out, view.granted_ops);
+    out.push_str(",\"unauthorized_attempts\":");
+    push_u64_dec(out, view.unauthorized_attempts);
+    out.push_str(",\"iommu_active\":");
+    push_bool(out, view.iommu_active);
+    out.push_str(",\"process_bytes\":");
+    push_usize_dec(out, view.process_bytes);
+    out.push_str(",\"cpu_ns\":");
+    push_u64_dec(out, view.cpu_ns);
+    out.push_str(",\"slices\":");
+    push_u64_dec(out, view.slices);
+    out.push_str(",\"last_exit_code\":");
+    push_i32_dec(out, view.last_exit_code);
+    out.push_str(",\"last_fault_vector\":");
     match view.last_fault_vector {
-        Some(v) => {
-            let _ = write!(out, "{v}");
-        }
+        Some(v) => push_u64_dec(out, v),
         None => out.push_str("null"),
     }
-    let _ = write!(
-        out,
-        ",\"last_revoked\":{},\"last_leaked_bytes\":{},\"last_iommu_quarantined\":{},\"last_flr_attempted\":{},\"last_flr_ok\":{},\"last_error\":",
-        view.last_revoked,
-        view.last_leaked_bytes,
-        view.last_iommu_quarantined,
-        view.last_flr_attempted,
-        view.last_flr_ok,
-    );
+    out.push_str(",\"last_revoked\":");
+    push_u64_dec(out, view.last_revoked);
+    out.push_str(",\"last_leaked_bytes\":");
+    push_usize_dec(out, view.last_leaked_bytes);
+    out.push_str(",\"last_iommu_quarantined\":");
+    push_bool(out, view.last_iommu_quarantined);
+    out.push_str(",\"last_flr_attempted\":");
+    push_usize_dec(out, view.last_flr_attempted);
+    out.push_str(",\"last_flr_ok\":");
+    push_bool(out, view.last_flr_ok);
+    out.push_str(",\"last_error\":");
     write_loose_json_opt_str(out, view.last_error);
     out.push('}');
 }
 
 /// Appends a completed driver service IPC reply JSON response (with trailing `\n`) into `out`.
 pub fn write_driver_service_reply_json(name: &str, rep: &ServiceReply, out: &mut String) {
-    let _ = write!(out, "{{\"ok\":{},\"pending\":false,\"name\":", rep.ok);
-    write_loose_json_str(out, name);
-    let _ = write!(
-        out,
-        ",\"req_id\":{},\"instance_id\":{},\"status\":{},\"payload\":",
-        rep.req_id, rep.instance_id, rep.status,
+    out.reserve(
+        160 + name.len()
+            + rep.payload.len().saturating_mul(3)
+            + rep.error.as_deref().map_or(0, str::len),
     );
+    out.push_str("{\"ok\":");
+    push_bool(out, rep.ok);
+    out.push_str(",\"pending\":false,\"name\":");
+    write_loose_json_str(out, name);
+    out.push_str(",\"req_id\":");
+    push_u64_dec(out, rep.req_id);
+    out.push_str(",\"instance_id\":");
+    push_u64_dec(out, rep.instance_id);
+    out.push_str(",\"status\":");
+    push_i32_dec(out, rep.status);
+    out.push_str(",\"payload\":");
     write_lossy_utf8_loose_json_str(out, &rep.payload);
     out.push_str(",\"payload_hex\":\"");
     push_hex_bytes(out, &rep.payload);
@@ -206,13 +326,16 @@ pub fn write_driver_service_pending_reply_json(
     state: &str,
     out: &mut String,
 ) {
+    out.reserve(96 + name.len() + state.len());
     out.push_str("{\"ok\":true,\"pending\":true,\"name\":");
     write_loose_json_str(out, name);
-    let _ = writeln!(
-        out,
-        ",\"req_id\":{},\"instance_id\":{},\"state\":\"{}\"}}",
-        req_id, instance_id, state
-    );
+    out.push_str(",\"req_id\":");
+    push_u64_dec(out, req_id);
+    out.push_str(",\"instance_id\":");
+    push_u64_dec(out, instance_id);
+    out.push_str(",\"state\":\"");
+    out.push_str(state);
+    out.push_str("\"}\n");
 }
 
 /// Appends an unknown-service or unknown-request reply JSON response (with trailing `\n`) into `out`.
@@ -222,14 +345,19 @@ pub fn write_driver_service_unknown_reply_json(
     known_service: bool,
     out: &mut String,
 ) {
+    out.reserve(96 + name.len());
     if !known_service {
         out.push_str("{\"ok\":false,\"pending\":false,\"error\":\"unknown driver service '");
         push_json_escape_loose(out, name);
-        let _ = writeln!(out, "'\",\"req_id\":{}}}", req_id);
+        out.push_str("'\",\"req_id\":");
+        push_u64_dec(out, req_id);
+        out.push_str("}\n");
     } else {
         out.push_str("{\"ok\":false,\"pending\":false,\"error\":\"unknown request id\",\"name\":");
         write_loose_json_str(out, name);
-        let _ = writeln!(out, ",\"req_id\":{}}}", req_id);
+        out.push_str(",\"req_id\":");
+        push_u64_dec(out, req_id);
+        out.push_str("}\n");
     }
 }
 
@@ -240,13 +368,14 @@ pub fn write_driver_service_call_ok_json(
     instance_id: u64,
     out: &mut String,
 ) {
+    out.reserve(80 + name.len());
     out.push_str("{\"ok\":true,\"name\":");
     write_loose_json_str(out, name);
-    let _ = writeln!(
-        out,
-        ",\"req_id\":{},\"instance_id\":{}}}",
-        req_id, instance_id
-    );
+    out.push_str(",\"req_id\":");
+    push_u64_dec(out, req_id);
+    out.push_str(",\"instance_id\":");
+    push_u64_dec(out, instance_id);
+    out.push_str("}\n");
 }
 
 /// Appends a `service_cancel_call` acknowledgement JSON response (with trailing `\n`) into `out`.
@@ -256,9 +385,14 @@ pub fn write_driver_service_cancel_ok_json(
     cancelled: bool,
     out: &mut String,
 ) {
+    out.reserve(72 + name.len());
     out.push_str("{\"ok\":true,\"name\":");
     write_loose_json_str(out, name);
-    let _ = writeln!(out, ",\"req_id\":{},\"cancelled\":{}}}", req_id, cancelled);
+    out.push_str(",\"req_id\":");
+    push_u64_dec(out, req_id);
+    out.push_str(",\"cancelled\":");
+    push_bool(out, cancelled);
+    out.push_str("}\n");
 }
 
 /// Appends a `service_start` acknowledgement JSON response (with trailing `\n`) into `out`.
@@ -270,13 +404,18 @@ pub fn write_driver_service_start_ok_json(
     allocated_bytes: usize,
     out: &mut String,
 ) {
+    out.reserve(128 + name.len());
     out.push_str("{\"ok\":true,\"name\":");
     write_loose_json_str(out, name);
-    let _ = writeln!(
-        out,
-        ",\"revision\":{},\"instance_id\":{},\"active_grants\":{},\"allocated_bytes\":{}}}",
-        revision, instance_id, active_grants, allocated_bytes
-    );
+    out.push_str(",\"revision\":");
+    push_u64_dec(out, u64::from(revision));
+    out.push_str(",\"instance_id\":");
+    push_u64_dec(out, instance_id);
+    out.push_str(",\"active_grants\":");
+    push_usize_dec(out, active_grants);
+    out.push_str(",\"allocated_bytes\":");
+    push_usize_dec(out, allocated_bytes);
+    out.push_str("}\n");
 }
 
 /// Borrowed fields for formatting a `service_stop` acknowledgement JSON response.
@@ -312,24 +451,34 @@ pub struct DriverServiceStopView<'a> {
 
 /// Appends a `service_stop` acknowledgement JSON response (with trailing `\n`) into `out`.
 pub fn write_driver_service_stop_ok_json(view: &DriverServiceStopView<'_>, out: &mut String) {
+    out.reserve(280 + view.name.len() + view.state.len());
     out.push_str("{\"ok\":true,\"name\":");
     write_loose_json_str(out, view.name);
-    let _ = writeln!(
-        out,
-        ",\"was_running\":{},\"cancelled_queued\":{},\"instance_id\":{},\"state\":\"{}\",\"exit_code\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"iommu_quarantined\":{},\"flr_attempted\":{},\"flr_ok\":{},\"allocated_bytes\":{}}}",
-        view.was_running,
-        view.cancelled_queued,
-        view.instance_id,
-        view.state,
-        view.exit_code,
-        view.total_revoked,
-        view.active_grants_after,
-        view.leaked_bytes,
-        view.iommu_quarantined,
-        view.flr_attempted,
-        view.flr_ok,
-        view.allocated_bytes,
-    );
+    out.push_str(",\"was_running\":");
+    push_bool(out, view.was_running);
+    out.push_str(",\"cancelled_queued\":");
+    push_bool(out, view.cancelled_queued);
+    out.push_str(",\"instance_id\":");
+    push_u64_dec(out, view.instance_id);
+    out.push_str(",\"state\":\"");
+    out.push_str(view.state);
+    out.push_str("\",\"exit_code\":");
+    push_i32_dec(out, view.exit_code);
+    out.push_str(",\"total_revoked\":");
+    push_u64_dec(out, view.total_revoked);
+    out.push_str(",\"active_grants_after\":");
+    push_usize_dec(out, view.active_grants_after);
+    out.push_str(",\"leaked_bytes\":");
+    push_usize_dec(out, view.leaked_bytes);
+    out.push_str(",\"iommu_quarantined\":");
+    push_bool(out, view.iommu_quarantined);
+    out.push_str(",\"flr_attempted\":");
+    push_usize_dec(out, view.flr_attempted);
+    out.push_str(",\"flr_ok\":");
+    push_bool(out, view.flr_ok);
+    out.push_str(",\"allocated_bytes\":");
+    push_usize_dec(out, view.allocated_bytes);
+    out.push_str("}\n");
 }
 
 // ============================================================================
@@ -416,20 +565,28 @@ pub fn write_container_visibility_json<'a>(
     }
     stable_sort_visible_mounts(scratch);
 
+    out.reserve(
+        220 + spec.container_id.as_str().len()
+            + spec.shared_group.as_deref().map_or(0, str::len)
+            + scratch.len().saturating_mul(160),
+    );
     out.push_str("{\"container\":");
     write_loose_json_str(out, spec.container_id.as_str());
     out.push_str(",\"shared_group\":");
     write_loose_json_opt_str(out, spec.shared_group.as_deref());
-    let _ = write!(
-        out,
-        ",\"allow_network\":{},\"allow_gpu\":{},\"allow_audio\":{},\"allow_usb\":{},\"persist_home\":{},\"hidden_rule_count\":{},\"visible_mounts\":[",
-        spec.allow_network,
-        spec.allow_gpu,
-        spec.allow_audio,
-        spec.allow_usb,
-        spec.persist_home,
-        hidden_count,
-    );
+    out.push_str(",\"allow_network\":");
+    push_bool(out, spec.allow_network);
+    out.push_str(",\"allow_gpu\":");
+    push_bool(out, spec.allow_gpu);
+    out.push_str(",\"allow_audio\":");
+    push_bool(out, spec.allow_audio);
+    out.push_str(",\"allow_usb\":");
+    push_bool(out, spec.allow_usb);
+    out.push_str(",\"persist_home\":");
+    push_bool(out, spec.persist_home);
+    out.push_str(",\"hidden_rule_count\":");
+    push_usize_dec(out, hidden_count);
+    out.push_str(",\"visible_mounts\":[");
     for (idx, m) in scratch.iter().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -444,17 +601,14 @@ pub fn write_container_visibility_json<'a>(
             VisibleMountKind::BindMount => "bind",
             VisibleMountKind::Portal(_) => "portal",
         };
-        let _ = write!(
-            out,
-            ",\"access\":\"{}\",\"kind\":\"{}\",\"portal_id\":",
-            m.access.as_str(),
-            kind,
-        );
+        out.push_str(",\"access\":\"");
+        out.push_str(m.access.as_str());
+        out.push_str("\",\"kind\":\"");
+        out.push_str(kind);
+        out.push_str("\",\"portal_id\":");
         match m.kind {
             VisibleMountKind::BindMount => out.push_str("null"),
-            VisibleMountKind::Portal(id) => {
-                let _ = write!(out, "{}", id.as_u64());
-            }
+            VisibleMountKind::Portal(id) => push_u64_dec(out, id.as_u64()),
         }
         out.push_str(",\"scope\":");
         match m.scope {
@@ -465,11 +619,9 @@ pub fn write_container_visibility_json<'a>(
             }
             None => out.push_str("null"),
         }
-        let _ = write!(
-            out,
-            ",\"follow_symlinks\":{}}}",
-            m.follow_symlinks_within_root
-        );
+        out.push_str(",\"follow_symlinks\":");
+        push_bool(out, m.follow_symlinks_within_root);
+        out.push('}');
     }
     out.push_str("]}");
 }
@@ -485,12 +637,12 @@ pub fn write_mount_status_single_json<'a>(
     let spec = broker
         .container_spec(container_id)
         .ok_or(MountPolicyError::UnknownContainer)?;
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"default_deny\":true,\"next_portal_id\":{},\"audit_entries\":{},\"container\":",
-        broker.next_portal_id(),
-        broker.audit_log().len(),
-    );
+    out.reserve(128);
+    out.push_str("{\"ok\":true,\"default_deny\":true,\"next_portal_id\":");
+    push_u64_dec(out, broker.next_portal_id());
+    out.push_str(",\"audit_entries\":");
+    push_usize_dec(out, broker.audit_log().len());
+    out.push_str(",\"container\":");
     write_container_visibility_json(spec, broker.portals(), now_ms, scratch, out);
     out.push_str("}\n");
     Ok(())
@@ -503,12 +655,12 @@ pub fn write_mount_status_all_json<'a>(
     scratch: &mut Vec<VisibleMountRef<'a>>,
     out: &mut String,
 ) {
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"default_deny\":true,\"next_portal_id\":{},\"audit_entries\":{},\"containers\":[",
-        broker.next_portal_id(),
-        broker.audit_log().len(),
-    );
+    out.reserve(128);
+    out.push_str("{\"ok\":true,\"default_deny\":true,\"next_portal_id\":");
+    push_u64_dec(out, broker.next_portal_id());
+    out.push_str(",\"audit_entries\":");
+    push_usize_dec(out, broker.audit_log().len());
+    out.push_str(",\"containers\":[");
     for (idx, spec) in broker.containers().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -520,6 +672,7 @@ pub fn write_mount_status_all_json<'a>(
 
 /// Appends a container mount policy error JSON payload (with trailing `\n`) into `out`.
 pub fn write_mount_error_json(msg: &str, out: &mut String) {
+    out.reserve(32 + msg.len());
     out.push_str("{\"ok\":false,\"error\":");
     write_loose_json_str(out, msg);
     out.push_str("}\n");
@@ -527,6 +680,12 @@ pub fn write_mount_error_json(msg: &str, out: &mut String) {
 
 /// Appends an allowed `POST /containers/mounts/check` JSON response (with trailing `\n`) into `out`.
 pub fn write_mount_check_allowed_json(target: &AuthorizedHostTarget, out: &mut String) {
+    out.reserve(
+        140 + target.container_id.as_str().len()
+            + target.volume.as_str().len()
+            + target.host_path.len()
+            + target.guest_path.len(),
+    );
     out.push_str("{\"ok\":true,\"allowed\":true,\"container\":");
     write_loose_json_str(out, target.container_id.as_str());
     out.push_str(",\"volume\":");
@@ -535,69 +694,111 @@ pub fn write_mount_check_allowed_json(target: &AuthorizedHostTarget, out: &mut S
     write_loose_json_str(out, &target.host_path);
     out.push_str(",\"guest_path\":");
     write_loose_json_str(out, &target.guest_path);
-    let _ = write!(
-        out,
-        ",\"access\":\"{}\",\"portal_id\":",
-        target.effective_access.as_str(),
-    );
+    out.push_str(",\"access\":\"");
+    out.push_str(target.effective_access.as_str());
+    out.push_str("\",\"portal_id\":");
     match target.via_portal_id {
-        Some(id) => {
-            let _ = write!(out, "{}", id.as_u64());
-        }
+        Some(id) => push_u64_dec(out, id.as_u64()),
         None => out.push_str("null"),
     }
     out.push_str("}\n");
 }
 
+fn push_mount_policy_error_loose_json(err: &MountPolicyError, out: &mut String) {
+    match err {
+        MountPolicyError::InvalidContainerId => out.push_str("invalid container id"),
+        MountPolicyError::InvalidVolumeId => out.push_str("invalid volume id"),
+        MountPolicyError::InvalidSharedGroup => out.push_str("invalid shared group"),
+        MountPolicyError::InvalidPortalId => out.push_str("invalid portal id"),
+        MountPolicyError::InvalidPath(reason) => {
+            out.push_str("invalid path: ");
+            push_json_escape_loose(out, reason);
+        }
+        MountPolicyError::PathTraversal => out.push_str("path traversal outside root"),
+        MountPolicyError::ReservedGuestPath => out.push_str("reserved guest mount path"),
+        MountPolicyError::OverlappingMount => out.push_str("overlapping or widening bind mount"),
+        MountPolicyError::TooManyMounts => out.push_str("too many mounts on container"),
+        MountPolicyError::TooManyPortals => out.push_str("too many active portals"),
+        MountPolicyError::UnknownContainer => out.push_str("unknown container"),
+        MountPolicyError::NotMountedOrHidden => out.push_str("path not mounted or hidden"),
+        MountPolicyError::AccessDenied { required, actual } => {
+            out.push_str("access denied: ");
+            out.push_str(required.as_str());
+            out.push_str(" requires write/higher, effective is ");
+            out.push_str(actual.as_str());
+        }
+        MountPolicyError::SymlinkEscape => out.push_str("symlink target escapes granted root"),
+        MountPolicyError::UnknownPortal => out.push_str("unknown portal grant"),
+        MountPolicyError::PortalContainerMismatch => {
+            out.push_str("portal belongs to another container");
+        }
+        MountPolicyError::PortalRevoked => out.push_str("portal grant revoked"),
+        MountPolicyError::PortalExpired => out.push_str("portal grant expired"),
+        MountPolicyError::OutsidePortalScope => out.push_str("guest path outside portal scope"),
+        MountPolicyError::InvalidPortalConfig(reason) => {
+            out.push_str("invalid portal config: ");
+            push_json_escape_loose(out, reason);
+        }
+        MountPolicyError::MalformedPolicy(reason) => {
+            out.push_str("malformed mount policy: ");
+            push_json_escape_loose(out, reason);
+        }
+    }
+}
+
 /// Appends a denied `POST /containers/mounts/check` JSON response (with trailing `\n`) into `out`.
 pub fn write_mount_check_denied_json(err: &MountPolicyError, out: &mut String) {
+    out.reserve(96);
     out.push_str("{\"ok\":false,\"allowed\":false,\"error\":\"");
-    // MountPolicyError Display strings are pure static/ASCII text without quotes or backslashes,
-    // streamed cleanly through a zero-alloc loose-escape fmt adapter.
-    let _ = write!(LooseJsonFmtWriter(out), "{err}");
+    push_mount_policy_error_loose_json(err, out);
     out.push_str("\"}\n");
 }
 
 /// Appends a container spec registration acknowledgement JSON response (with trailing `\n`).
 pub fn write_mount_grant_spec_ok_json(container: &str, registered_mounts: usize, out: &mut String) {
+    out.reserve(64 + container.len());
     out.push_str("{\"ok\":true,\"container\":");
     write_loose_json_str(out, container);
-    let _ = writeln!(out, ",\"registered_mounts\":{}}}", registered_mounts);
+    out.push_str(",\"registered_mounts\":");
+    push_usize_dec(out, registered_mounts);
+    out.push_str("}\n");
 }
 
 /// Appends a portal grant acknowledgement JSON response (with trailing `\n`) into `out`.
 pub fn write_mount_grant_portal_ok_json(grant: &PortalGrant, out: &mut String) {
+    out.reserve(
+        180 + grant.container_id.as_str().len()
+            + grant.volume.as_str().len()
+            + grant.canonical_host_path.len()
+            + grant.guest_portal_path.len(),
+    );
     out.push_str("{\"ok\":true,\"container\":");
     write_loose_json_str(out, grant.container_id.as_str());
-    let _ = write!(out, ",\"grant_id\":{},\"volume\":", grant.grant_id.as_u64());
+    out.push_str(",\"grant_id\":");
+    push_u64_dec(out, grant.grant_id.as_u64());
+    out.push_str(",\"volume\":");
     write_loose_json_str(out, grant.volume.as_str());
     out.push_str(",\"canonical_host_path\":");
     write_loose_json_str(out, &grant.canonical_host_path);
     out.push_str(",\"guest_portal_path\":");
     write_loose_json_str(out, &grant.guest_portal_path);
-    let _ = writeln!(
-        out,
-        ",\"scope\":\"{}\",\"access\":\"{}\",\"created_ms\":{}}}",
-        grant.scope.as_str(),
-        grant.access.as_str(),
-        grant.created_ms,
-    );
+    out.push_str(",\"scope\":\"");
+    out.push_str(grant.scope.as_str());
+    out.push_str("\",\"access\":\"");
+    out.push_str(grant.access.as_str());
+    out.push_str("\",\"created_ms\":");
+    push_u64_dec(out, grant.created_ms);
+    out.push_str("}\n");
 }
 
 /// Appends a container-exit portal revocation JSON response (with trailing `\n`) into `out`.
 pub fn write_mount_revoke_exit_ok_json(container: &str, revoked_count: usize, out: &mut String) {
+    out.reserve(64 + container.len());
     out.push_str("{\"ok\":true,\"container\":");
     write_loose_json_str(out, container);
-    let _ = writeln!(out, ",\"revoked_count\":{}}}", revoked_count);
-}
-
-struct LooseJsonFmtWriter<'a>(&'a mut String);
-
-impl core::fmt::Write for LooseJsonFmtWriter<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        push_json_escape_loose(self.0, s);
-        Ok(())
-    }
+    out.push_str(",\"revoked_count\":");
+    push_usize_dec(out, revoked_count);
+    out.push_str("}\n");
 }
 
 // ============================================================================
@@ -615,6 +816,7 @@ pub fn write_bootstrap_error_json(error_code: &str, message: &str, out: &mut Str
 
 /// Appends a serialized [`ToolchainRecord`] JSON object in alphabetical key order into `out`.
 pub fn write_toolchain_record_json(rec: &ToolchainRecord, out: &mut String) {
+    out.reserve(768 + rec.deterministic_flags.len() + rec.target_triple.len());
     out.push_str("{\"built_artifact_sha256\":");
     write_hex32_quoted(out, &rec.built_artifact_sha256);
     out.push_str(",\"built_kernel_sha256\":");
@@ -625,7 +827,9 @@ pub fn write_toolchain_record_json(rec: &ToolchainRecord, out: &mut String) {
     write_json_str(out, &rec.deterministic_flags);
     out.push_str(",\"differential_corpus_sha256\":");
     write_opt_hex32_json(out, rec.differential_corpus_sha256.as_ref());
-    let _ = write!(out, ",\"generation\":{},\"linker_sha256\":", rec.generation);
+    out.push_str(",\"generation\":");
+    push_u64_dec(out, rec.generation);
+    out.push_str(",\"linker_sha256\":");
     write_hex32_quoted(out, &rec.linker_sha256);
     out.push_str(",\"provenance_hash\":");
     write_hex32_quoted(out, &rec.provenance_hash);
@@ -635,11 +839,11 @@ pub fn write_toolchain_record_json(rec: &ToolchainRecord, out: &mut String) {
     write_hex32_quoted(out, &rec.sysroot_manifest_sha256);
     out.push_str(",\"target_triple\":");
     write_json_str(out, &rec.target_triple);
-    let _ = write!(
-        out,
-        ",\"verified_differential\":{},\"verified_equivalence\":{}}}",
-        rec.verified_differential, rec.verified_equivalence,
-    );
+    out.push_str(",\"verified_differential\":");
+    push_bool(out, rec.verified_differential);
+    out.push_str(",\"verified_equivalence\":");
+    push_bool(out, rec.verified_equivalence);
+    out.push('}');
 }
 
 fn write_opt_record_json(rec: Option<&ToolchainRecord>, out: &mut String) {
@@ -651,6 +855,7 @@ fn write_opt_record_json(rec: Option<&ToolchainRecord>, out: &mut String) {
 
 /// Appends a serialized [`BootstrapReceipt`] JSON object in alphabetical key order into `out`.
 pub fn write_bootstrap_receipt_json(rcpt: &BootstrapReceipt, out: &mut String) {
+    out.reserve(420 + rcpt.detail.len());
     out.push_str("{\"action\":");
     write_json_str(out, rcpt.action.as_str());
     out.push_str(",\"compiler_sha256\":");
@@ -659,13 +864,19 @@ pub fn write_bootstrap_receipt_json(rcpt: &BootstrapReceipt, out: &mut String) {
     write_json_str(out, &rcpt.detail);
     out.push_str(",\"entry_hash\":");
     write_hex32_quoted(out, &rcpt.entry_hash);
-    let _ = write!(out, ",\"id\":{},\"ok\":{},\"prev_hash\":", rcpt.id, rcpt.ok);
+    out.push_str(",\"id\":");
+    push_u64_dec(out, rcpt.id);
+    out.push_str(",\"ok\":");
+    push_bool(out, rcpt.ok);
+    out.push_str(",\"prev_hash\":");
     write_hex32_quoted(out, &rcpt.prev_hash);
     out.push_str(",\"provenance_hash\":");
     write_opt_hex32_json(out, rcpt.provenance_hash.as_ref());
     out.push_str(",\"resulting_slot\":");
     write_json_str(out, rcpt.resulting_slot.as_str());
-    let _ = write!(out, ",\"timestamp_ns\":{}}}", rcpt.timestamp_ns);
+    out.push_str(",\"timestamp_ns\":");
+    push_u64_dec(out, rcpt.timestamp_ns);
+    out.push('}');
 }
 
 /// Appends `GET /build/bootstrap/status` JSON (with trailing `\n`) directly into `out`.
@@ -675,13 +886,13 @@ pub fn write_bootstrap_status_json(
     store_error: Option<&str>,
     out: &mut String,
 ) {
+    let receipts = store.receipts();
+    out.reserve(1024 + receipts.len().saturating_mul(420) + store_error.map_or(0, str::len));
     out.push_str("{\"active\":");
     write_opt_record_json(store.active_record(), out);
     out.push_str(",\"active_bank\":");
     match active_bank {
-        Some(b) => {
-            let _ = write!(out, "{b}");
-        }
+        Some(b) => push_usize_dec(out, b),
         None => out.push_str("null"),
     }
     out.push_str(",\"active_slot\":");
@@ -695,14 +906,13 @@ pub fn write_bootstrap_status_json(
     }
     out.push_str("],\"candidate\":");
     write_opt_record_json(store.candidate(), out);
-    let _ = write!(
-        out,
-        ",\"ledger_generation\":{},\"ok\":true,\"previous_stable\":",
-        store.ledger_generation(),
-    );
+    out.push_str(",\"ledger_generation\":");
+    push_u64_dec(out, store.ledger_generation());
+    out.push_str(",\"ok\":true,\"previous_stable\":");
     write_opt_record_json(store.previous_stable(), out);
-    let receipts = store.receipts();
-    let _ = write!(out, ",\"receipt_count\":{},\"receipts\":[", receipts.len());
+    out.push_str(",\"receipt_count\":");
+    push_usize_dec(out, receipts.len());
+    out.push_str(",\"receipts\":[");
     for (idx, rcpt) in receipts.iter().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -713,20 +923,16 @@ pub fn write_bootstrap_status_json(
     write_opt_record_json(store.recovery(), out);
     out.push_str(",\"stable\":");
     write_opt_record_json(store.stable(), out);
-    let _ = write!(
-        out,
-        ",\"store_available\":{},\"store_error\":",
-        store_error.is_none(),
-    );
+    out.push_str(",\"store_available\":");
+    push_bool(out, store_error.is_none());
+    out.push_str(",\"store_error\":");
     match store_error {
         Some(err) => write_json_str(out, err),
         None => out.push_str("null"),
     }
-    let _ = writeln!(
-        out,
-        ",\"toolchain_generation\":{}}}",
-        store.toolchain_generation(),
-    );
+    out.push_str(",\"toolchain_generation\":");
+    push_u64_dec(out, store.toolchain_generation());
+    out.push_str("}\n");
 }
 
 /// Appends the `initialize_recovery` response JSON (with trailing `\n`) into `out`.
@@ -737,13 +943,16 @@ pub fn write_bootstrap_init_recovery_json(
     ledger_gen: u64,
     out: &mut String,
 ) {
+    out.reserve(256);
     out.push_str("{\"action\":\"initialize_recovery\",\"active_slot\":");
     write_json_str(out, store.active_slot().as_str());
-    let _ = write!(
-        out,
-        ",\"bank\":{},\"ledger_generation\":{},\"ok\":true,\"receipt_id\":{},\"recovery\":",
-        bank, ledger_gen, receipt_id,
-    );
+    out.push_str(",\"bank\":");
+    push_usize_dec(out, bank);
+    out.push_str(",\"ledger_generation\":");
+    push_u64_dec(out, ledger_gen);
+    out.push_str(",\"ok\":true,\"receipt_id\":");
+    push_u64_dec(out, receipt_id);
+    out.push_str(",\"recovery\":");
     write_opt_record_json(store.recovery(), out);
     out.push_str("}\n");
 }
@@ -757,9 +966,12 @@ pub fn write_bootstrap_verify_json(
     ledger_gen: u64,
     out: &mut String,
 ) {
+    out.reserve(1024);
     out.push_str("{\"active_slot\":");
     write_json_str(out, store.active_slot().as_str());
-    let _ = write!(out, ",\"bank\":{},\"built_artifact_sha256\":", bank);
+    out.push_str(",\"bank\":");
+    push_usize_dec(out, bank);
+    out.push_str(",\"built_artifact_sha256\":");
     write_hex32_quoted(out, &verdict.built_artifact_sha256);
     out.push_str(",\"built_kernel_sha256\":");
     write_opt_hex32_json(out, verdict.built_kernel_sha256.as_ref());
@@ -769,17 +981,15 @@ pub fn write_bootstrap_verify_json(
     write_hex32_quoted(out, &verdict.candidate_provenance_hash);
     out.push_str(",\"compiler_sha256\":");
     write_hex32_quoted(out, &verdict.compiler_sha256);
-    let _ = write!(
-        out,
-        ",\"differential_case_count\":{},\"differential_corpus_sha256\":",
-        verdict.differential_case_count,
-    );
+    out.push_str(",\"differential_case_count\":");
+    push_u64_dec(out, u64::from(verdict.differential_case_count));
+    out.push_str(",\"differential_corpus_sha256\":");
     write_hex32_quoted(out, &verdict.differential_corpus_sha256);
-    let _ = write!(
-        out,
-        ",\"ledger_generation\":{},\"ok\":true,\"receipt_id\":{},\"stage_a_hash\":",
-        ledger_gen, receipt_id,
-    );
+    out.push_str(",\"ledger_generation\":");
+    push_u64_dec(out, ledger_gen);
+    out.push_str(",\"ok\":true,\"receipt_id\":");
+    push_u64_dec(out, receipt_id);
+    out.push_str(",\"stage_a_hash\":");
     write_hex32_quoted(out, &verdict.stage_a_hash);
     out.push_str(",\"stage_b_hash\":");
     write_hex32_quoted(out, &verdict.stage_b_hash);
@@ -797,22 +1007,22 @@ pub fn write_bootstrap_promote_json(
     ledger_gen: u64,
     out: &mut String,
 ) {
+    out.reserve(1024);
     out.push_str("{\"active_slot\":");
     write_json_str(out, store.active_slot().as_str());
-    let _ = write!(
-        out,
-        ",\"bank\":{},\"ledger_generation\":{},\"ok\":true,\"previous_stable\":",
-        bank, ledger_gen,
-    );
+    out.push_str(",\"bank\":");
+    push_usize_dec(out, bank);
+    out.push_str(",\"ledger_generation\":");
+    push_u64_dec(out, ledger_gen);
+    out.push_str(",\"ok\":true,\"previous_stable\":");
     write_opt_record_json(store.previous_stable(), out);
     out.push_str(",\"promoted\":");
     write_toolchain_record_json(promoted, out);
-    let _ = writeln!(
-        out,
-        ",\"receipt_id\":{},\"toolchain_generation\":{}}}",
-        receipt_id,
-        store.toolchain_generation(),
-    );
+    out.push_str(",\"receipt_id\":");
+    push_u64_dec(out, receipt_id);
+    out.push_str(",\"toolchain_generation\":");
+    push_u64_dec(out, store.toolchain_generation());
+    out.push_str("}\n");
 }
 
 /// Appends the `POST /build/bootstrap/rollback` response JSON (with trailing `\n`) into `out`.
@@ -824,17 +1034,20 @@ pub fn write_bootstrap_rollback_json(
     ledger_gen: u64,
     out: &mut String,
 ) {
+    out.reserve(512);
     out.push_str("{\"active\":");
     write_opt_record_json(store.active_record(), out);
     out.push_str(",\"active_slot\":");
     write_json_str(out, new_slot.as_str());
-    let _ = write!(out, ",\"bank\":{},\"candidate\":", bank);
+    out.push_str(",\"bank\":");
+    push_usize_dec(out, bank);
+    out.push_str(",\"candidate\":");
     write_opt_record_json(store.candidate(), out);
-    let _ = write!(
-        out,
-        ",\"ledger_generation\":{},\"ok\":true,\"receipt_id\":{},\"stable\":",
-        ledger_gen, receipt_id,
-    );
+    out.push_str(",\"ledger_generation\":");
+    push_u64_dec(out, ledger_gen);
+    out.push_str(",\"ok\":true,\"receipt_id\":");
+    push_u64_dec(out, receipt_id);
+    out.push_str(",\"stable\":");
     write_opt_record_json(store.stable(), out);
     out.push_str("}\n");
 }
@@ -845,6 +1058,7 @@ pub fn write_bootstrap_rollback_json(
 
 /// Streams the 6 telemetry sensor source lines (`cpu=...`) directly into `out`.
 pub fn write_task_sources_into(readings: [(Sensor, Option<u32>); 6], out: &mut String) {
+    out.reserve(144);
     for (idx, (sensor, value)) in readings.into_iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -853,7 +1067,9 @@ pub fn write_task_sources_into(readings: [(Sensor, Option<u32>); 6], out: &mut S
         out.push('=');
         match value {
             Some(v) => {
-                let _ = write!(out, "{} {}", v, sensor.unit());
+                push_u64_dec(out, u64::from(v));
+                out.push(' ');
+                out.push_str(sensor.unit());
             }
             None => out.push_str("unavailable"),
         }
@@ -880,17 +1096,21 @@ pub fn write_task_actions_into(actions: &[PublishedAction], out: &mut String) {
         out.push_str("no published task actions");
         return;
     }
+    out.reserve(actions.len().saturating_mul(96));
     for (idx, action) in actions.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        let _ = write!(
-            out,
-            "action_id={} key={} task={} source='",
-            action.id.0, action.key, action.task_name,
-        );
+        out.push_str("action_id=");
+        push_u64_dec(out, action.id.0);
+        out.push_str(" key=");
+        out.push_str(&action.key);
+        out.push_str(" task=");
+        out.push_str(&action.task_name);
+        out.push_str(" source='");
         action.program.write_source_into(out);
-        let _ = write!(out, "' share_sampler={}", action.share_sampler);
+        out.push_str("' share_sampler=");
+        push_bool(out, action.share_sampler);
     }
 }
 
@@ -905,10 +1125,17 @@ pub fn write_task_window_numbers_into(
         out.push_str("Sensor unavailable");
         return;
     };
-    let _ = write!(out, "Raw {} {}     Peak ", v, unit);
+    out.reserve(36 + unit.len().saturating_mul(2));
+    out.push_str("Raw ");
+    push_u64_dec(out, u64::from(v));
+    out.push(' ');
+    out.push_str(unit);
+    out.push_str("     Peak ");
     match peak {
         Some(p) => {
-            let _ = write!(out, "{} {}", p, unit);
+            push_u64_dec(out, u64::from(p));
+            out.push(' ');
+            out.push_str(unit);
         }
         None => out.push('—'),
     }
@@ -956,13 +1183,18 @@ pub struct InteractiveAppReportView<'a> {
 
 /// Appends one interactive app JSON report object directly into `out` with zero intermediate strings.
 pub fn write_interactive_app_report_into(view: &InteractiveAppReportView<'_>, out: &mut String) {
+    out.reserve(220 + view.name.len() + view.metadata.len() + view.source.len());
     out.push_str("{\"name\":");
     write_loose_json_str(out, view.name);
-    let _ = write!(
-        out,
-        ",\"instance\":{},\"build_id\":{},\"surface\":{},\"draft\":{},",
-        view.instance, view.build_id, view.surface, view.draft,
-    );
+    out.push_str(",\"instance\":");
+    push_u64_dec(out, view.instance);
+    out.push_str(",\"build_id\":");
+    push_u64_dec(out, view.build_id);
+    out.push_str(",\"surface\":");
+    push_u64_dec(out, view.surface);
+    out.push_str(",\"draft\":");
+    push_bool(out, view.draft);
+    out.push(',');
     view.session.write_fields_into(
         view.now_ms,
         view.metadata,
@@ -971,11 +1203,13 @@ pub fn write_interactive_app_report_into(view: &InteractiveAppReportView<'_>, ou
     );
     out.push_str(",\"source\":");
     write_loose_json_str(out, view.source);
-    let _ = write!(
-        out,
-        ",\"fault\":{},\"saved\":{},\"undo_build_id\":{}}}",
-        view.fault, view.saved, view.undo_build_id,
-    );
+    out.push_str(",\"fault\":");
+    push_bool(out, view.fault);
+    out.push_str(",\"saved\":");
+    push_bool(out, view.saved);
+    out.push_str(",\"undo_build_id\":");
+    push_u64_dec(out, view.undo_build_id);
+    out.push('}');
 }
 
 // ============================================================================
@@ -1297,11 +1531,7 @@ pub fn assemble_x86_64_into(
             };
             let op_bytes = op_raw.as_bytes();
             if op_bytes.len() > 16 {
-                return Err(format!(
-                    "line {}: unsupported instruction '{}'",
-                    line_no + 1,
-                    line
-                ));
+                return Err(asm_line_quoted(line_no, "unsupported instruction ", line));
             }
             let mut op_buf = [0u8; 16];
             for (dst, &src_b) in op_buf.iter_mut().zip(op_bytes.iter()) {
@@ -1315,7 +1545,7 @@ pub fn assemble_x86_64_into(
                     for raw_arg in args_raw.split(',') {
                         let a = raw_arg.trim();
                         let v = parse_x86_imm_u64(a)
-                            .ok_or_else(|| format!("line {}: bad db byte '{}'", line_no + 1, a))?;
+                            .ok_or_else(|| asm_line_quoted(line_no, "bad db byte ", a))?;
                         out.push(v as u8);
                     }
                 }
@@ -1346,16 +1576,18 @@ pub fn assemble_x86_64_into(
                 b"sfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
                 b"pause" => out.extend_from_slice(&[0xF3, 0x90]),
                 b"int" if argc == 1 => {
-                    let v = parse_x86_imm_u64(arg0).ok_or_else(|| {
-                        format!("line {}: bad int vector '{}'", line_no + 1, arg0)
-                    })?;
+                    let v = parse_x86_imm_u64(arg0)
+                        .ok_or_else(|| asm_line_quoted(line_no, "bad int vector ", arg0))?;
                     out.push(0xCD);
                     out.push(v as u8);
                 }
                 b"div" | b"idiv" if argc == 1 => {
-                    let op_name = if op == b"div" { "div" } else { "idiv" };
-                    let (r, w) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad {} reg", line_no + 1, op_name))?;
+                    let msg = if op == b"div" {
+                        "bad div reg"
+                    } else {
+                        "bad idiv reg"
+                    };
+                    let (r, w) = parse_x86_reg64(arg0).ok_or_else(|| asm_line_msg(line_no, msg))?;
                     let ext = if op == b"div" { 6u8 } else { 7u8 };
                     emit_rex(out, w, 0, r);
                     out.push(0xF7);
@@ -1363,7 +1595,7 @@ pub fn assemble_x86_64_into(
                 }
                 b"push" if argc == 1 => {
                     let (r, _) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad push reg", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad push reg"))?;
                     if r >= 8 {
                         out.push(0x41);
                     }
@@ -1371,15 +1603,15 @@ pub fn assemble_x86_64_into(
                 }
                 b"pop" if argc == 1 => {
                     let (r, _) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad pop reg", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad pop reg"))?;
                     if r >= 8 {
                         out.push(0x41);
                     }
                     out.push(0x58 + (r & 7));
                 }
                 b"inc" | b"dec" | b"neg" | b"not" if argc == 1 => {
-                    let (r, w) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad reg", line_no + 1))?;
+                    let (r, w) =
+                        parse_x86_reg64(arg0).ok_or_else(|| asm_line_msg(line_no, "bad reg"))?;
                     emit_rex(out, w, 0, r);
                     match op {
                         b"inc" => {
@@ -1433,12 +1665,12 @@ pub fn assemble_x86_64_into(
                         out.push(0x89);
                         emit_modrm_mem(out, src, base);
                     } else {
-                        return Err(format!("line {}: unsupported mov '{}'", line_no + 1, line));
+                        return Err(asm_line_quoted(line_no, "unsupported mov ", line));
                     }
                 }
                 b"add" | b"sub" | b"xor" | b"and" | b"or" | b"cmp" if argc == 2 => {
                     let (dst, dw) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad dst reg", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad dst reg"))?;
                     if let Some((src, _)) = parse_x86_reg64(arg1) {
                         let opcode = match op {
                             b"add" => 0x01,
@@ -1467,23 +1699,23 @@ pub fn assemble_x86_64_into(
                         out.push(0xC0 | (ext << 3) | (dst & 7));
                         out.extend_from_slice(&(imm as i32).to_le_bytes());
                     } else {
-                        return Err(format!("line {}: bad operand '{}'", line_no + 1, arg1));
+                        return Err(asm_line_quoted(line_no, "bad operand ", arg1));
                     }
                 }
                 b"imul" if argc == 2 => {
                     let (dst, dw) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad imul dst", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad imul dst"))?;
                     let (src, _) = parse_x86_reg64(arg1)
-                        .ok_or_else(|| format!("line {}: bad imul src", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad imul src"))?;
                     emit_rex(out, dw, dst, src);
                     out.extend_from_slice(&[0x0F, 0xAF]);
                     out.push(0xC0 | ((dst & 7) << 3) | (src & 7));
                 }
                 b"shl" | b"shr" if argc == 2 => {
                     let (dst, dw) = parse_x86_reg64(arg0)
-                        .ok_or_else(|| format!("line {}: bad shift dst", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad shift dst"))?;
                     let imm = parse_x86_imm_u64(arg1)
-                        .ok_or_else(|| format!("line {}: bad shift imm", line_no + 1))?;
+                        .ok_or_else(|| asm_line_msg(line_no, "bad shift imm"))?;
                     let ext = if op == b"shl" { 4u8 } else { 5u8 };
                     emit_rex(out, dw, 0, dst);
                     out.push(0xC1);
@@ -1510,11 +1742,7 @@ pub fn assemble_x86_64_into(
                         .push((patch_at, arg_ranges[0].0, arg_ranges[0].1));
                 }
                 _ => {
-                    return Err(format!(
-                        "line {}: unsupported instruction '{}'",
-                        line_no + 1,
-                        line
-                    ));
+                    return Err(asm_line_quoted(line_no, "unsupported instruction ", line));
                 }
             }
         }
@@ -1530,7 +1758,7 @@ pub fn assemble_x86_64_into(
             .iter()
             .find(|&&(ls, le, _)| &source[ls..le] == target)
         else {
-            return Err(format!("undefined label '{}'", target));
+            return Err(asm_undef_label(target));
         };
         let rel = (dest as isize) - ((patch_at + 4) as isize);
         let bytes = (rel as i32).to_le_bytes();
@@ -1602,7 +1830,10 @@ pub fn write_ring0_gpu_report_into(gpus: &[Ring0GpuReportEntry<'_>], out: &mut S
         out.push_str("no PCI display/GPU devices detected");
         return;
     }
-    let _ = writeln!(out, "GPUs ({}):", gpus.len());
+    out.reserve(24 + gpus.len().saturating_mul(320));
+    out.push_str("GPUs (");
+    push_usize_dec(out, gpus.len());
+    out.push_str("):\n");
     for g in gpus {
         let vendor_name = match g.vendor {
             0x10DE => "NVIDIA",
@@ -1611,20 +1842,27 @@ pub fn write_ring0_gpu_report_into(gpus: &[Ring0GpuReportEntry<'_>], out: &mut S
             0x1234 => "QEMU Bochs VGA",
             _ => "Unknown",
         };
-        let _ = writeln!(
-            out,
-            "  {:02x}:{:02x}.{} {} {:04x}:{:04x} BAR0={:#x} (uc={}) BAR1={:#x} BAR3={:#x}",
-            g.bus,
-            g.dev,
-            g.func,
-            vendor_name,
-            g.vendor,
-            g.device,
-            g.bar0,
-            g.bar0_mapped_uc,
-            g.bar1,
-            g.bar3,
-        );
+        out.push_str("  ");
+        push_hex_u8_2(out, g.bus);
+        out.push(':');
+        push_hex_u8_2(out, g.dev);
+        out.push('.');
+        push_u64_dec(out, u64::from(g.func));
+        out.push(' ');
+        out.push_str(vendor_name);
+        out.push(' ');
+        push_hex_u16_4(out, g.vendor);
+        out.push(':');
+        push_hex_u16_4(out, g.device);
+        out.push_str(" BAR0=");
+        push_hex_u64_prefixed(out, g.bar0);
+        out.push_str(" (uc=");
+        push_bool(out, g.bar0_mapped_uc);
+        out.push_str(") BAR1=");
+        push_hex_u64_prefixed(out, g.bar1);
+        out.push_str(" BAR3=");
+        push_hex_u64_prefixed(out, g.bar3);
+        out.push('\n');
         if let Some(nv) = g.nvidia {
             if let Some(b0) = nv.boot0 {
                 let chip_id = (b0 >> 20) & 0x1FF;
@@ -1641,11 +1879,17 @@ pub fn write_ring0_gpu_report_into(gpus: &[Ring0GpuReportEntry<'_>], out: &mut S
                     0x192 => "AD102 (Ada)",
                     _ => "NVIDIA GPU",
                 };
-                let _ = writeln!(
-                    out,
-                    "    NV_PMC_BOOT_0={:#010x} ({} chip={:#x} rev={:#x}) PMC_ENABLE={:#010x}",
-                    b0, chip_name, chip_id, rev, nv.pmc_en,
-                );
+                out.push_str("    NV_PMC_BOOT_0=");
+                push_hex_u32_0x8(out, b0);
+                out.push_str(" (");
+                out.push_str(chip_name);
+                out.push_str(" chip=");
+                push_hex_u64_prefixed(out, u64::from(chip_id));
+                out.push_str(" rev=");
+                push_hex_u64_prefixed(out, u64::from(rev));
+                out.push_str(") PMC_ENABLE=");
+                push_hex_u32_0x8(out, nv.pmc_en);
+                out.push('\n');
             }
             if let Some(th) = nv.therm {
                 let lo = th & 0xFF;
@@ -1658,19 +1902,31 @@ pub fn write_ring0_gpu_report_into(gpus: &[Ring0GpuReportEntry<'_>], out: &mut S
                 } else {
                     (nv.pfb_cstatus >> 20) as u64
                 };
-                let _ = writeln!(
-                    out,
-                    "    NV_THERM={:#010x} ({} C) | VRAM~{} MiB (PFB_CSTATUS={:#010x} LOCAL_MEM={:#010x})",
-                    th, temp_c, vram_mib, nv.pfb_cstatus, nv.pfb_local,
-                );
+                out.push_str("    NV_THERM=");
+                push_hex_u32_0x8(out, th);
+                out.push_str(" (");
+                push_u64_dec(out, u64::from(temp_c));
+                out.push_str(" C) | VRAM~");
+                push_u64_dec(out, vram_mib);
+                out.push_str(" MiB (PFB_CSTATUS=");
+                push_hex_u32_0x8(out, nv.pfb_cstatus);
+                out.push_str(" LOCAL_MEM=");
+                push_hex_u32_0x8(out, nv.pfb_local);
+                out.push_str(")\n");
             }
-            let _ = writeln!(
-                out,
-                "    Falcons CPUCTL: PMU={:#010x} GSP={:#010x} SEC2={:#010x} FECS={:#010x}",
-                nv.pmu_ctl, nv.gsp_ctl, nv.sec2_ctl, nv.fecs_ctl,
-            );
+            out.push_str("    Falcons CPUCTL: PMU=");
+            push_hex_u32_0x8(out, nv.pmu_ctl);
+            out.push_str(" GSP=");
+            push_hex_u32_0x8(out, nv.gsp_ctl);
+            out.push_str(" SEC2=");
+            push_hex_u32_0x8(out, nv.sec2_ctl);
+            out.push_str(" FECS=");
+            push_hex_u32_0x8(out, nv.fecs_ctl);
+            out.push('\n');
             if let Some((image, versions)) = g.firmware {
-                let _ = write!(out, "    Firmware in {image}: [");
+                out.push_str("    Firmware in ");
+                out.push_str(image);
+                out.push_str(": [");
                 for (idx, ver) in versions.iter().enumerate() {
                     if idx > 0 {
                         out.push_str(", ");

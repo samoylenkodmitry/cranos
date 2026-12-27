@@ -2,8 +2,9 @@
 //! attestation, and PCR-bound unseal gating (`GET /security/attestation/status`,
 //! `POST /security/attestation/selftest`, `#173`, `#2`, `#602`).
 
-use alloc::format;
 use alloc::string::String;
+
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     MeasuredBootStatusView, write_measured_boot_selftest_json_into,
@@ -99,7 +100,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     let runs = {
         let mut guard = ATTESTATION_STATE.lock();
         let st = guard.get_or_insert_with(AttestationKernelState::new);

@@ -2,8 +2,9 @@
 //! thermal/Venus/VR co-existence pacer, and lossless speculative-draft parity gate
 //! (`GET /llm/policy/status`, `POST /llm/policy/selftest`, `#5` / `#1` / `#2`).
 
-use alloc::format;
 use alloc::string::String;
+
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     LlmPolicyStatusView, write_llm_policy_selftest_json_into, write_llm_policy_status_json_into,
@@ -87,7 +88,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     if !report.thermal_hysteresis_verified
         || !report.parity_fault_fail_closed_verified
         || report.max_graphics_step_budget_us > VENUS_MAX_STEP_BUDGET_US

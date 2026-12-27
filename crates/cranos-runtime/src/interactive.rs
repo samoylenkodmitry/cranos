@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! A button program runs only on input. The host owns time and the live data.
 //! Compilation and preview touch neither the clock nor the current revision.
-use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write as _;
+use alloc::{string::String, vec::Vec};
+
+use crate::openai_sse::push_u64_dec;
 
 const MAX_MS: u64 = (1 << 40) - 1;
 const MAX_COUNT: u64 = (1 << 20) - 1;
@@ -56,9 +57,8 @@ impl State {
         })
     }
 
-    /// Formats elapsed clock time (`HH:MM:SS.CC`) into `out`, reusing existing capacity.
-    pub fn format_time_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends elapsed clock time (`HH:MM:SS.CC`) into `out` without clearing `out`.
+    pub fn append_time_into(&self, out: &mut String) {
         let hours = self.ms / 3_600_000;
         let mins = (self.ms / 60_000) % 60;
         let secs = (self.ms / 1_000) % 60;
@@ -79,8 +79,27 @@ impl State {
             ];
             out.push_str(core::str::from_utf8(&buf).unwrap());
         } else {
-            let _ = write!(out, "{hours:02}:{mins:02}:{secs:02}.{centis:02}");
+            out.reserve(24);
+            push_u64_dec(out, hours);
+            let tail = [
+                b':',
+                b'0' + (mins / 10) as u8,
+                b'0' + (mins % 10) as u8,
+                b':',
+                b'0' + (secs / 10) as u8,
+                b'0' + (secs % 10) as u8,
+                b'.',
+                b'0' + (centis / 10) as u8,
+                b'0' + (centis % 10) as u8,
+            ];
+            out.push_str(core::str::from_utf8(&tail).unwrap());
         }
+    }
+
+    /// Formats elapsed clock time (`HH:MM:SS.CC`) into `out`, reusing existing capacity.
+    pub fn format_time_into(&self, out: &mut String) {
+        out.clear();
+        self.append_time_into(out);
     }
 
     pub fn time(&self) -> String {
@@ -191,21 +210,32 @@ impl Program {
         })
     }
 
-    /// Writes the generated compiler input source directly into `out`, reusing existing capacity.
-    pub fn write_rust_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends the generated compiler input source directly into `out` without clearing `out`.
+    pub fn append_rust_into(&self, out: &mut String) {
         out.reserve(320 + self.source.len());
         out.push_str(
             "#![no_std]\n#[unsafe(no_mangle)]\npub extern \"C\" fn _start(button: u64, mut ms: u64, mut count: u64, active: u64) -> u64 {\n    let mut running = active != 0;\n    #[forbid(unsafe_code)]\n    match button {\n        ",
         );
         for (i, line) in self.source.lines().enumerate() {
             let body = line.split_once(':').unwrap().1;
-            let _ = write!(out, "{} => {{ {body}\n}},\n", i + 1);
+            push_u64_dec(out, (i + 1) as u64);
+            out.push_str(" => { ");
+            out.push_str(body);
+            out.push_str("\n},\n");
         }
-        let _ = write!(
-            out,
-            "\n        _ => {{}}\n    }}\n    if ms > {MAX_MS} || count > {MAX_COUNT} {{ return 0; }}\n    {TAG}u64 | ((running as u64) << 60) | (count << 40) | ms\n}}\n"
-        );
+        out.push_str("\n        _ => {}\n    }\n    if ms > ");
+        push_u64_dec(out, MAX_MS);
+        out.push_str(" || count > ");
+        push_u64_dec(out, MAX_COUNT);
+        out.push_str(" { return 0; }\n    ");
+        push_u64_dec(out, TAG);
+        out.push_str("u64 | ((running as u64) << 60) | (count << 40) | ms\n}\n");
+    }
+
+    /// Writes the generated compiler input source directly into `out`, reusing existing capacity.
+    pub fn write_rust_into(&self, out: &mut String) {
+        out.clear();
+        self.append_rust_into(out);
     }
 
     /// The body is a compiler input file. It never becomes shell source.
@@ -244,7 +274,13 @@ impl Program {
         for (i, title) in self.labels.iter().enumerate() {
             let mut changed = false;
             for s in samples {
-                let next = step(i + 1, s).map_err(|e| format!("{title}: {e}"))?;
+                let next = step(i + 1, s).map_err(|e| {
+                    let mut msg = String::with_capacity(title.len() + 2 + e.len());
+                    msg.push_str(title);
+                    msg.push_str(": ");
+                    msg.push_str(&e);
+                    msg
+                })?;
                 // Reset is reserved for a full reset. Check nonzero data
                 // even before an edit adds the first counter button.
                 if title.eq_ignore_ascii_case("Reset") && next != State::default() {
@@ -252,11 +288,17 @@ impl Program {
                 }
                 changed |= next != s;
                 if step(0, next)? != next {
-                    return Err(format!("invalid view after {title}"));
+                    let mut msg = String::with_capacity(19 + title.len());
+                    msg.push_str("invalid view after ");
+                    msg.push_str(title);
+                    return Err(msg);
                 }
             }
             if !changed {
-                return Err(format!("{title} had no effect in preview"));
+                let mut msg = String::with_capacity(title.len() + 25);
+                msg.push_str(title);
+                msg.push_str(" had no effect in preview");
+                return Err(msg);
             }
         }
         Ok(())

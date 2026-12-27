@@ -3,7 +3,6 @@
 //! Ensures action feedback (`Connecting...`, `Scanning...`) clears automatically once
 //! the authoritative MLME state connects, finishes scanning, or reports an error.
 
-use alloc::format;
 use alloc::string::String;
 
 /// Authoritative live Wi-Fi snapshot needed to reconcile transient UI notices.
@@ -39,7 +38,10 @@ impl WifiUiNotice {
                     *self = Self::None;
                     None
                 } else if live.data_port_open && live.ssid == Some(target_ssid.as_str()) {
-                    let toast = format!("Connected to '{target_ssid}'");
+                    let mut toast = String::with_capacity(15 + target_ssid.len());
+                    toast.push_str("Connected to '");
+                    toast.push_str(target_ssid);
+                    toast.push('\'');
                     *self = Self::None;
                     Some(toast)
                 } else if live.last_error.is_some()
@@ -61,24 +63,58 @@ impl WifiUiNotice {
         }
     }
 
-    /// Formats the notice text to display alongside `live`, suppressing stale progress text.
-    pub fn display_text(&self, live: WifiLiveStatus<'_>) -> Option<String> {
+    /// Appends the notice text to display alongside `live` into `out` without clearing `out`.
+    ///
+    /// Returns `true` when notice text was appended and `false` when suppressed or empty.
+    pub fn append_display_text_into(&self, live: WifiLiveStatus<'_>, out: &mut String) -> bool {
         match self {
-            Self::None => None,
-            Self::Scanning => (live.available && live.state == "scanning")
-                .then(|| String::from("Scanning for Wi-Fi networks...")),
+            Self::None => false,
+            Self::Scanning => {
+                if live.available && live.state == "scanning" {
+                    out.push_str("Scanning for Wi-Fi networks...");
+                    true
+                } else {
+                    false
+                }
+            }
             Self::Connecting { target_ssid } => {
                 if !live.available
                     || (live.data_port_open && live.ssid == Some(target_ssid.as_str()))
                     || live.last_error.is_some()
                     || matches!(live.state, "idle" | "backoff" | "unavailable")
                 {
-                    None
+                    false
                 } else {
-                    Some(format!("Connecting to '{target_ssid}' ({})...", live.state))
+                    out.reserve(22 + target_ssid.len() + live.state.len());
+                    out.push_str("Connecting to '");
+                    out.push_str(target_ssid);
+                    out.push_str("' (");
+                    out.push_str(live.state);
+                    out.push_str(")...");
+                    true
                 }
             }
-            Self::Message(msg) => (!msg.is_empty()).then(|| msg.clone()),
+            Self::Message(msg) => {
+                if msg.is_empty() {
+                    false
+                } else {
+                    out.push_str(msg);
+                    true
+                }
+            }
         }
+    }
+
+    /// Clears `out` and writes the notice text to display alongside `live`.
+    #[inline]
+    pub fn write_display_text_into(&self, live: WifiLiveStatus<'_>, out: &mut String) -> bool {
+        out.clear();
+        self.append_display_text_into(live, out)
+    }
+
+    /// Formats the notice text to display alongside `live`, suppressing stale progress text.
+    pub fn display_text(&self, live: WifiLiveStatus<'_>) -> Option<String> {
+        let mut out = String::new();
+        self.append_display_text_into(live, &mut out).then_some(out)
     }
 }

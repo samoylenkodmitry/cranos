@@ -4,12 +4,12 @@
 //! sign-in. The agent lies on a small disk that CranOS makes itself, so it always fits this CranOS. The
 //! settings go into the changed blocks of the container. The installed Windows stays as it is.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 use crate::registry::{File, Registry, Value};
 
 /// What the person reads about the changes, on the page of the containers.
@@ -26,16 +26,43 @@ pub const DEFAULT_PROCESSORS: usize = 2;
 /// beside the model when the guests had two cores.
 pub const CORES_FOR_MORE: usize = 4;
 
+/// Appends the single-processor explanation into `out` without clearing `out`.
+///
+/// Returns `true` when `wanted > 1 && cores < CORES_FOR_MORE` and text was appended.
+pub fn append_too_few_cores_into(wanted: usize, cores: usize, out: &mut String) -> bool {
+    if !(wanted > 1 && cores < CORES_FOR_MORE) {
+        return false;
+    }
+    out.reserve(96);
+    out.push_str("this computer has ");
+    match cores {
+        0 => out.push_str("no core"),
+        1 => out.push_str("one core"),
+        n => {
+            push_u64_dec(out, n as u64);
+            out.push_str(" cores");
+        }
+    }
+    out.push_str(" for containers, so Windows gets one processor and not ");
+    push_u64_dec(out, wanted as u64);
+    true
+}
+
+/// Clears `out` and writes the single-processor explanation if applicable.
+#[inline]
+pub fn write_too_few_cores_into(wanted: usize, cores: usize, out: &mut String) -> bool {
+    out.clear();
+    append_too_few_cores_into(wanted, cores, out)
+}
+
 /// Why Windows gets one processor and not the `wanted` ones. `cores`: how many cores of this computer can run a guest.
 pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
-    (wanted > 1 && cores < CORES_FOR_MORE).then(|| {
-        let few = match cores {
-            0 => String::from("no core"),
-            1 => String::from("one core"),
-            cores => format!("{cores} cores"),
-        };
-        format!("this computer has {few} for containers, so Windows gets one processor and not {wanted}")
-    })
+    if !(wanted > 1 && cores < CORES_FOR_MORE) {
+        return None;
+    }
+    let mut out = String::with_capacity(96);
+    append_too_few_cores_into(wanted, cores, &mut out);
+    Some(out)
 }
 
 /// What the person reads about the number of processors, on the same page.
@@ -481,6 +508,9 @@ pub fn partitions(read: impl FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Result<Ve
     partitions_into(read, &mut found)?;
     Ok(found)
 }
+
+#[cfg(test)]
+use alloc::format;
 
 #[cfg(test)]
 #[path = "tests/windows_container_tests.rs"]

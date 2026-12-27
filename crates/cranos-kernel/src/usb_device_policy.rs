@@ -2,8 +2,9 @@
 //! privacy kill-switch, and container passthrough lease policy (`GET /usb/policy/status` and
 //! `POST /usb/policy/selftest`).
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::kernel_policy_tail_hotpath::{
     write_usb_policy_selftest_json, write_usb_policy_status_json,
 };
@@ -27,7 +28,7 @@ static USB_POLICY_REPORT: SpinMutex<UsbPolicyKernelReport> =
 // and the latest recorded `POST /usb/policy/selftest` telemetry.
 pub(crate) fn status_json() -> String {
     let report = *USB_POLICY_REPORT.lock();
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     write_usb_policy_status_json(&mut out, report.selftest_runs, report.last_summary);
     out
 }
@@ -35,14 +36,14 @@ pub(crate) fn status_json() -> String {
 // Runs [`cranos_runtime::usb_device_policy::run_selftest`] inside kernel space and returns
 // verified summary JSON for `POST /usb/policy/selftest`.
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let summary = run_selftest().map_err(|e| format!("{e}"))?;
+    let summary = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     let runs = {
         let mut guard = USB_POLICY_REPORT.lock();
         guard.selftest_runs = guard.selftest_runs.saturating_add(1);
         guard.last_summary = Some(summary);
         guard.selftest_runs
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_usb_policy_selftest_json(&mut out, runs, summary);
     Ok(out)
 }

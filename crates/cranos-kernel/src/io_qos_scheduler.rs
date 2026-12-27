@@ -1,12 +1,12 @@
 //! Kernel status and selftest endpoints for the NVMe & storage I/O QoS scheduler
 //! (`GET /storage/qos/status`, `POST /storage/qos/selftest`, `#7`, `#274`, `#1`).
 
-use alloc::format;
 use alloc::string::String;
 
 use cranos_runtime::io_qos_scheduler::{
     IoQosPolicy, IoQosScheduler, IoQosSelftestReport, run_selftest,
 };
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     write_io_qos_selftest_json_into, write_io_qos_status_json_into,
 };
@@ -50,7 +50,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     if !report.snapshot_p99_within_budget
         || !report.random_collapse_verified
         || !report.codec_verified

@@ -272,13 +272,15 @@ pub fn build_linux_workspace_cmdline(
 }
 
 /// Appends the storage-service Linux kernel command line including all partition `virtio_mmio.device`
-/// flags into a single pre-sized buffer without per-slot `format!` allocations.
+/// flags into a single pre-sized buffer without per-slot allocations.
 pub fn write_storage_service_cmdline_into(
     out: &mut String,
     tsc_khz: u64,
     mmio_bases: impl IntoIterator<Item = u64>,
 ) {
-    out.reserve(320);
+    let iter = mmio_bases.into_iter();
+    let (hint, _) = iter.size_hint();
+    out.reserve(320 + hint.saturating_mul(36));
     out.push_str(
         "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off \
          io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 \
@@ -286,7 +288,7 @@ pub fn write_storage_service_cmdline_into(
     );
     push_u64_dec(out, tsc_khz);
     out.push_str(" virtio_mmio.device=4K@0xd0007000:3 virtio_mmio.device=4K@0xd0005000:3");
-    for base in mmio_bases {
+    for base in iter {
         out.push_str(" virtio_mmio.device=4K@");
         push_hex_prefixed_u64(out, base);
         out.push_str(":3");
@@ -306,8 +308,102 @@ pub fn write_snapshot_capture_cmdline_into(out: &mut String, calibrated_lpj: u64
     push_u64_dec(out, tsc_khz);
 }
 
+/// Reusable caller-owned output buffers for [`build_guest_launch_scripts_into`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestLaunchScriptBuffers {
+    /// Final guest launch script buffer.
+    pub base: String,
+    /// Optional live-snapshot script buffer (populated when `has_live` is `true`).
+    pub live: String,
+    /// Optional snapshot-capture command buffer (populated when `has_capture` is `true`).
+    pub capture: String,
+}
+
+impl GuestLaunchScriptBuffers {
+    /// Creates empty launch script buffers without allocating.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            base: String::new(),
+            live: String::new(),
+            capture: String::new(),
+        }
+    }
+
+    /// Creates pre-sized launch script buffers reserving `cap` bytes for each output script.
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            base: String::with_capacity(cap),
+            live: String::with_capacity(cap),
+            capture: String::with_capacity(cap),
+        }
+    }
+}
+
+/// Writes `(final_script, live_snap_script, capture_command)` for guest application launches
+/// directly into `out` with zero steady-state heap allocations.
+///
+/// Returns `(has_live_snap_script, has_capture_command)`.
+pub fn build_guest_launch_scripts_into<'a, I>(
+    raw_script: &str,
+    common_fork: bool,
+    needs_live_snap: bool,
+    ctl_apps: Option<I>,
+    is_group: bool,
+    out: &mut GuestLaunchScriptBuffers,
+) -> (bool, bool)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    out.base.clear();
+    out.live.clear();
+    out.capture.clear();
+    if common_fork {
+        out.base.reserve(25 + raw_script.len());
+        out.base.push_str("export CRANOS_LINUX_FORK=1\n");
+        out.base.push_str(raw_script);
+    } else {
+        out.base.reserve(raw_script.len());
+        out.base.push_str(raw_script);
+    }
+
+    if needs_live_snap {
+        out.live.reserve(128 + out.base.len());
+        out.live.push_str("export CRANOS_KEEP_ALIVE=1\n");
+        if let Some(apps) = ctl_apps {
+            let mut wrote_any = false;
+            for app in apps {
+                if !wrote_any {
+                    out.live.push_str("export CRANOS_CTL_APPS='");
+                    wrote_any = true;
+                } else {
+                    out.live.push(',');
+                }
+                out.live.push_str(app);
+            }
+            if wrote_any {
+                out.live.push_str("'\n");
+            }
+        }
+        out.live.push_str(&out.base);
+
+        out.capture.reserve(25 + out.live.len());
+        out.capture.push_str("export CRANOS_LIVE_SNAP=1\n");
+        out.capture.push_str(&out.live);
+        (true, true)
+    } else if is_group {
+        out.capture.reserve(25 + out.base.len());
+        out.capture.push_str("export CRANOS_LIVE_SNAP=1\n");
+        out.capture.push_str(&out.base);
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
 /// Builds `(final_script, live_snap_script, capture_command)` for guest application launches
-/// without temporary `Vec<String>` collects, `.join()`, or chained `format!` allocations.
+/// without temporary `Vec<String>` collects, `.join()`, or chained formatting allocations.
 pub fn build_guest_launch_scripts<'a, I>(
     raw_script: &str,
     common_fork: bool,
@@ -318,47 +414,20 @@ pub fn build_guest_launch_scripts<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let base_script = if common_fork {
-        let mut s = String::with_capacity(24 + raw_script.len());
-        s.push_str("export CRANOS_LINUX_FORK=1\n");
-        s.push_str(raw_script);
-        s
-    } else {
-        String::from(raw_script)
-    };
-
-    if needs_live_snap {
-        let mut live = String::with_capacity(128 + base_script.len());
-        live.push_str("export CRANOS_KEEP_ALIVE=1\n");
-        if let Some(apps) = ctl_apps {
-            let mut wrote_any = false;
-            for app in apps {
-                if !wrote_any {
-                    live.push_str("export CRANOS_CTL_APPS='");
-                    wrote_any = true;
-                } else {
-                    live.push(',');
-                }
-                live.push_str(app);
-            }
-            if wrote_any {
-                live.push_str("'\n");
-            }
-        }
-        live.push_str(&base_script);
-
-        let mut capture = String::with_capacity(24 + live.len());
-        capture.push_str("export CRANOS_LIVE_SNAP=1\n");
-        capture.push_str(&live);
-        (base_script, Some(live), Some(capture))
-    } else if is_group {
-        let mut capture = String::with_capacity(24 + base_script.len());
-        capture.push_str("export CRANOS_LIVE_SNAP=1\n");
-        capture.push_str(&base_script);
-        (base_script, None, Some(capture))
-    } else {
-        (base_script, None, None)
-    }
+    let mut bufs = GuestLaunchScriptBuffers::new();
+    let (has_live, has_capture) = build_guest_launch_scripts_into(
+        raw_script,
+        common_fork,
+        needs_live_snap,
+        ctl_apps,
+        is_group,
+        &mut bufs,
+    );
+    (
+        bufs.base,
+        has_live.then_some(bufs.live),
+        has_capture.then_some(bufs.capture),
+    )
 }
 
 // ============================================================================
@@ -403,27 +472,24 @@ pub fn format_svm_tls_corrupt_err(
     out
 }
 
-/// Formats `workspace_files` failure reason cleanly without `format!`.
+/// Formats `workspace_files` failure reason in place, reusing `err`'s existing buffer capacity.
 pub fn format_workspace_decode_err(
-    err: String,
+    mut err: String,
     arena_after: usize,
     trimmed_serial: &str,
 ) -> String {
     if err.contains('\n') || trimmed_serial.is_empty() {
-        let mut out = String::with_capacity(err.len() + 36);
-        out.push_str(&err);
-        out.push_str(" arena_bytes_after=");
-        push_usize_dec(&mut out, arena_after);
-        out
+        err.reserve(40);
+        err.push_str(" arena_bytes_after=");
+        push_usize_dec(&mut err, arena_after);
     } else {
-        let mut out = String::with_capacity(err.len() + trimmed_serial.len() + 48);
-        out.push_str(&err);
-        out.push_str(" arena_bytes_after=");
-        push_usize_dec(&mut out, arena_after);
-        out.push_str("\nserial_tail:\n");
-        out.push_str(trimmed_serial);
-        out
+        err.reserve(trimmed_serial.len() + 54);
+        err.push_str(" arena_bytes_after=");
+        push_usize_dec(&mut err, arena_after);
+        err.push_str("\nserial_tail:\n");
+        err.push_str(trimmed_serial);
     }
+    err
 }
 
 /// Formats `run_candidate_kernel_guest` failure string cleanly without `format!`.
@@ -688,12 +754,26 @@ pub fn write_long_mode_probe_json_into(out: &mut String, v: &LongModeProbeJsonVi
     out.push_str(",\"io_exits\":");
     push_u64_dec(out, u64::from(v.io_exits));
     out.push_str(",\"serial\":\"");
-    for ch in v.serial.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '"' => out.push('\''),
-            c => out.push(c),
+    let serial_bytes = v.serial.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < serial_bytes.len() {
+        let rep = match serial_bytes[i] {
+            b'\n' => Some("\\n"),
+            b'"' => Some("'"),
+            _ => None,
+        };
+        if let Some(esc) = rep {
+            if start < i {
+                out.push_str(&v.serial[start..i]);
+            }
+            out.push_str(esc);
+            start = i + 1;
         }
+        i += 1;
+    }
+    if start < serial_bytes.len() {
+        out.push_str(&v.serial[start..]);
     }
     out.push_str("\",\"shared_px\":");
     push_rgba4_array(out, &v.shared_px);

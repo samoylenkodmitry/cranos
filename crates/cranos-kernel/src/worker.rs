@@ -14,6 +14,9 @@ use cranos_runtime::kernel_aux_hotpath::{
     write_worker_completed_status_json_into, write_worker_error_status_json_into,
     write_worker_stats_json_into,
 };
+use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
+    WorkerRequestSpans, WorkerSourceSpec, scan_worker_start_json,
+};
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::fill_worker_input_pattern;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_storage_text_parts_into, write_worker_cancelled_json_into,
@@ -1210,12 +1213,12 @@ pub fn stats_json() -> String {
 }
 
 async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
-    let mut path = String::new();
+    let mut path = String::with_capacity(16 + elf_name.len());
     write_storage_text_parts_into("/esp/EFI/cranos/", elf_name, "", &mut path);
     crate::fat32::read_complete_later(&path, WORKER_IMAGE_LIMIT)
         .await
         .map_err(|e| {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48 + path.len());
             write_worker_read_elf_err_into(&path, e, &mut msg);
             msg
         })
@@ -1223,127 +1226,42 @@ async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
 
 enum WorkerSource {
     Esp(String),
-    Tool(String),
+    Tool(&'static str),
     Artifact(Vec<u8>),
 }
 
 impl WorkerSource {
-    fn resolve(request: &serde_json::Value, has_toolchain: bool) -> Result<Self, String> {
-        let fields = request.as_object().ok_or("expected worker request object")?;
-        if fields.contains_key("build_id") || fields.contains_key("artifact") {
-            if fields.contains_key("elf") {
-                return Err(String::from("worker request mixes elf and build artifact"));
+    fn resolve(request: &WorkerRequestSpans<'_>, has_toolchain: bool) -> Result<Self, String> {
+        match request.resolve_source(has_toolchain)? {
+            WorkerSourceSpec::Artifact { build_id, artifact } => {
+                // Snapshot the exact non-kernel output before queueing. A later build
+                // or unpin must not change which executable this request runs.
+                let (_, bytes) =
+                    crate::build_service::build_output(Some(build_id), Some(artifact.as_ref()), false)?;
+                Ok(Self::Artifact(bytes))
             }
-            let id = request["build_id"]
-                .as_u64()
-                .filter(|id| *id > 0)
-                .ok_or("expected positive worker build_id")?;
-            let name = request["artifact"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .ok_or("expected worker artifact name")?;
-            // Snapshot the exact non-kernel output before queueing. A later build
-            // or unpin must not change which executable this request runs.
-            let (_, bytes) = crate::build_service::build_output(Some(id), Some(name), false)?;
-            return Ok(Self::Artifact(bytes));
-        }
-        let name = match fields.get("elf") {
-            None => "WORKER.ELF",
-            Some(value) => value.as_str().ok_or("invalid worker ELF filename")?,
-        };
-        if has_toolchain && matches!(name, "bin/ld" | "bin/rustc") {
-            Ok(Self::Tool(String::from(name)))
-        } else if cranos_runtime::service::valid_filename(name) {
-            Ok(Self::Esp(String::from(name)))
-        } else {
-            Err(String::from("invalid worker ELF filename"))
+            WorkerSourceSpec::Tool(name) => Ok(Self::Tool(name)),
+            WorkerSourceSpec::Esp(name) => Ok(Self::Esp(name.into_owned())),
         }
     }
 }
 
 pub fn start_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid worker JSON payload"))?;
+    let parsed = scan_worker_start_json(body)?;
     let inputs = parsed
-        .get("toolchain")
-        .map(crate::toolchain::Selection::parse)
+        .toolchain_raw
+        .map(crate::toolchain::Selection::parse_json)
         .transpose()?;
-    let args: Vec<String> = parsed
-        .get("args")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    out.push(String::from(s));
-                }
-            }
-            out
-        })
-        .unwrap_or_default();
-    let env: Vec<(String, String)> = parsed
-        .get("env")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let Some(pair) = item.as_array()
-                    && let (Some(k), Some(v)) = (
-                        pair.first().and_then(serde_json::Value::as_str),
-                        pair.get(1).and_then(serde_json::Value::as_str),
-                    )
-                {
-                    out.push((String::from(k), String::from(v)));
-                }
-            }
-            out
-        })
-        .unwrap_or_default();
-    let input_bytes = parsed
-        .get("input_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-        .min(16 * 1024 * 1024) as usize;
-    let seed_self = parsed
-        .get("seed_self")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let memory_limit = parsed
-        .get("memory_limit")
-        .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_MEMORY_LIMIT, |n| {
-            (n as usize).clamp(1 << 20, 768 << 20)
-        });
-    let time_budget_ns = parsed
-        .get("time_budget_ms")
-        .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_TIME_BUDGET_NS, |ms| {
-            ms.clamp(50, 120_000) * 1_000_000
-        });
-    let mut inline_files: Vec<(String, Vec<u8>)> = Vec::new();
-    if let Some(arr) = parsed
-        .get("inline_files")
-        .and_then(serde_json::Value::as_array)
-    {
-        inline_files.reserve(arr.len());
-        for item in arr {
-            let pair = item
-                .as_array()
-                .ok_or_else(|| String::from("inline_files entries must be [path, utf8_text]"))?;
-            let ws_path = pair
-                .first()
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| String::from("invalid inline_files path"))?;
-            let content = pair
-                .get(1)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| String::from("invalid inline_files content"))?;
-            if !is_valid_rel_path(ws_path) {
-                return Err(String::from("invalid inline_files workspace path"));
-            }
-            inline_files.push((String::from(ws_path), content.as_bytes().to_vec()));
-        }
-    }
+    let mut args = Vec::new();
+    parsed.decode_args_into(&mut args);
+    let mut env = Vec::new();
+    parsed.decode_env_into(&mut env);
+    let input_bytes = parsed.input_bytes;
+    let seed_self = parsed.seed_self;
+    let memory_limit = parsed.memory_limit;
+    let time_budget_ns = parsed.time_budget_ns;
+    let mut inline_files = Vec::new();
+    parsed.decode_inline_files_into(&mut inline_files)?;
 
     let mut slot = worker_slot();
     if slot.busy() {
@@ -1358,7 +1276,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
                     let mut workspace = Workspace::default();
                     let volume_elf = if let Some(inputs) = inputs {
                         let exec_name = match &source {
-                            WorkerSource::Tool(name) => Some(name.as_str()),
+                            WorkerSource::Tool(name) => Some(*name),
                             _ => None,
                         };
                         let (ws, elf) = inputs.grant_with_executable(workspace, exec_name).await?;

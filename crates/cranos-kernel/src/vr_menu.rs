@@ -11,6 +11,10 @@ use alloc::vec::Vec;
 use std::net::Ipv4Addr;
 
 use cranos_runtime::audio::{AudioConfig, OutputSink};
+use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
+    VrHandControlsView, VrMenuButtonView, VrMenuControlsView, VrMenuHeadsetView, VrMenuJsonWriter,
+    VrMenuOptView, VrMenuPressView,
+};
 use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::vr_menu_json_buffer_cap;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     vr_floor_height_cm_from_offset_mm, vr_scale_pct_from_f32, write_prefixed_err_into,
@@ -24,13 +28,14 @@ use cranos_runtime::vr_bus::Codec as BusCodec;
 use cranos_runtime::vr_presentation::{REFRESH_PRESETS, StreamPreferences};
 use cranvr_common::audio::AudioOutput;
 use cranvr_common::codec::StreamCodec;
-use cranvr_common::menu::{Button, Buttons, Item, Page, Style};
+use cranvr_common::controls::HandControls;
+use cranvr_common::menu::{Button, Buttons, ChoiceShape, Item, Page, Press, Style, Tone};
 use cranvr_host_core::app_model::{
     AppModel, AppSettings, GameEntry, HeadsetInfo, HostPlatform, NativeStatus, PairedHeadset,
     RecordingControls, SteamState, UsbStatus,
 };
 use cranvr_host_core::launch::Engine;
-use cranvr_host_core::pages::{pages as core_pages, vr_menu_json as core_vr_menu_json};
+use cranvr_host_core::pages::pages as core_pages;
 use cranvr_host_core::recommend::{LinkSnapshot, RecommendState, StreamPath};
 use cranvr_host_core::DesktopWindowEntry;
 use cranvr_proto::discovery::DEFAULT_PORT;
@@ -360,6 +365,47 @@ pub fn build_pages(
     pages
 }
 
+fn hand_controls_view(hand: HandControls) -> VrHandControlsView {
+    VrHandControlsView {
+        trigger: hand.trigger.key(),
+        grip: hand.grip.key(),
+        primary: hand.primary.key(),
+        secondary: hand.secondary.key(),
+        stick_click: hand.stick_click.key(),
+        stick_vertical: hand.stick_vertical.key(),
+        stick_horizontal: hand.stick_horizontal.key(),
+        menu: hand.menu.key(),
+    }
+}
+
+fn tone_key(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Normal => "normal",
+        Tone::Muted => "muted",
+        Tone::Good => "good",
+        Tone::Warn => "warn",
+    }
+}
+
+fn choice_shape_key(shape: ChoiceShape) -> Option<&'static str> {
+    match shape {
+        ChoiceShape::Keys => None,
+        ChoiceShape::Cubes => Some("cubes"),
+        ChoiceShape::Gems => Some("gems"),
+        ChoiceShape::Petals => Some("petals"),
+        ChoiceShape::Arc => Some("arc"),
+        ChoiceShape::Stepper => Some("stepper"),
+    }
+}
+
+fn button_style_key(style: Style) -> &'static str {
+    match style {
+        Style::Normal => "normal",
+        Style::Primary => "primary",
+        Style::Danger => "danger",
+    }
+}
+
 /// Builds the canonical `vr-menu.json` string sent to Quest 3 and served by `GET /vr/menu`.
 pub fn build_menu_json(
     settings: &AppSettings,
@@ -367,23 +413,81 @@ pub fn build_menu_json(
     pending_approval: Option<&(String, String)>,
     notice: Option<&str>,
 ) -> String {
-    let mut val = core_vr_menu_json(settings, model, notice, None);
-    if pending_approval.is_some() {
-        let pages = build_pages(settings, model, pending_approval);
-        if let Ok(pages_val) = serde_json::to_value(pages) {
-            val["pages"] = pages_val;
-        }
-    }
+    let pages = build_pages(settings, model, pending_approval);
     let cap = vr_menu_json_buffer_cap(
         pending_approval.is_some(),
         model.games.len(),
         model.desktop_windows.len(),
     );
-    let mut buf = Vec::with_capacity(cap);
-    match serde_json::to_writer(&mut buf, &val) {
-        Ok(()) => String::from_utf8(buf).unwrap_or_default(),
-        Err(_) => String::new(),
+    let controls = VrMenuControlsView {
+        left: hand_controls_view(settings.controls.left),
+        right: hand_controls_view(settings.controls.right),
+        models_in_game: settings.controls.models_in_game.key(),
+        menu_hand: settings.controls.menu_hand.key(),
+    };
+    let headset = VrMenuHeadsetView {
+        room: settings.headset_room.as_deref(),
+        volume: settings.headset_volume,
+        interface: settings.headset_interface.as_deref(),
+        theme: settings.headset_theme.as_deref(),
+        super_resolution: settings.headset_super_resolution.as_deref(),
+    };
+    let mut out = String::with_capacity(cap);
+    let mut writer = VrMenuJsonWriter::begin(&mut out, &controls, &headset, notice);
+    for page in &pages {
+        writer.begin_page(&page.id, &page.title, &page.short, page.listed);
+        for item in &page.items {
+            match item {
+                Item::Heading { text } => writer.push_heading(text),
+                Item::Text { text, tone } => writer.push_text(text, tone_key(*tone)),
+                Item::Choice(c) => writer.push_choice(
+                    &c.id,
+                    c.subject.as_deref(),
+                    &c.label,
+                    c.options.iter().map(|o| VrMenuOptView {
+                        value: &o.value,
+                        label: &o.label,
+                    }),
+                    &c.value,
+                    &c.hint,
+                    c.restarts,
+                    choice_shape_key(c.shape),
+                ),
+                Item::Toggle(t) => writer.push_toggle(
+                    &t.id,
+                    t.subject.as_deref(),
+                    &t.label,
+                    t.on,
+                    &t.hint,
+                    t.restarts,
+                ),
+                Item::Field(f) => {
+                    writer.push_field(&f.id, f.subject.as_deref(), &f.label, &f.value, &f.hint)
+                }
+                Item::Buttons(row) => writer.push_buttons(
+                    &row.title,
+                    &row.detail,
+                    row.buttons.iter().map(|b| VrMenuButtonView {
+                        label: &b.label,
+                        press: match &b.press {
+                            Press::Run { id, subject } => VrMenuPressView::Run {
+                                id,
+                                subject: subject.as_deref(),
+                            },
+                            Press::Open { page } => VrMenuPressView::Open { page },
+                        },
+                        style: button_style_key(b.style),
+                        running: &b.running,
+                        busy: b.busy,
+                    }),
+                    &row.hint,
+                ),
+            }
+        }
+        writer.end_page();
     }
+    writer.finish();
+    out
 }
 
 /// Builds a [`LinkSnapshot`] from live session state for [`crate::vr_bench::RecommendBench`].

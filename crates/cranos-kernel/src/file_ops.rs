@@ -16,6 +16,12 @@ use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     write_file_ops_service_start_err_into, write_file_ops_unknown_change_err_into,
     write_file_ops_vol_path_into,
 };
+use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
+    append_file_ops_access_json_into, append_file_ops_ok_json_into,
+    append_file_ops_started_json_into, append_file_ops_status_done_json_into,
+    append_file_ops_status_failed_json_into, append_file_ops_status_runs_json_into,
+    append_file_ops_status_waits_json_into, scan_file_ops_api_json,
+};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::sticks::is_stick;
 use cranos_runtime::storage_service::FsKind;
@@ -255,8 +261,9 @@ fn claims() -> Vec<Claim> {
             .find(|(index, _)| crate::live_window::running_binding_for_app(*index) == Some(used.id))
             .map_or("A program", |(_, entry)| entry.label.as_str());
         let need = 1 + used.vol.len() + used.path.len();
+        path_buf.clear();
         if path_buf.capacity() < need {
-            path_buf.reserve(64.max(need) - path_buf.len());
+            path_buf.reserve(64.max(need));
         }
         write_file_ops_vol_path_into(&mut path_buf, &used.vol, &used.path);
         out.extend(rules::needs(label, true, "", [path_buf.as_str()], &[]));
@@ -501,12 +508,12 @@ pub fn date() -> String {
 /// Runs a request of the desktop API with the checks of the window. `op` is a change, `status` with
 /// the `id` of a change, `stop`, or `access` with a path. The answer to `access` has `checked: false`
 /// until CranOS has looked at the volume. A change always looks first.
-pub fn api(payload: &str) -> Result<serde_json::Value, String> {
-    let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
-    let op = json["op"].as_str().unwrap_or("");
-    match op {
+pub fn api(payload: &str) -> Result<String, String> {
+    let json = scan_file_ops_api_json(payload)?;
+    let op = json.op_cow();
+    match op.as_ref() {
         "status" => {
-            let id = json["id"].as_u64().ok_or("status needs the id of a change")?;
+            let id = json.id().ok_or("status needs the id of a change")?;
             status(id).ok_or_else(|| {
                 let mut msg = String::with_capacity(52);
                 write_file_ops_unknown_change_err_into(&mut msg, id);
@@ -515,29 +522,23 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
         }
         "stop" => {
             stop();
-            Ok(serde_json::json!({ "ok": true }))
+            let mut out = String::with_capacity(16);
+            append_file_ops_ok_json_into(&mut out);
+            Ok(out)
         }
         "access" => {
-            let paths_cap = json["paths"].as_array().map_or(0, Vec::len) + usize::from(json["path"].is_string());
-            let mut places = Vec::with_capacity(paths_cap);
+            let mut places = Vec::with_capacity(json.paths_capacity_hint());
             let mut parse_err: Option<String> = None;
-            let raw_paths = json["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .chain(json["path"].as_str());
-            let mut saw_any = false;
-            for path in raw_paths {
-                saw_any = true;
-                match Place::parse(path) {
-                    Ok(place) => places.push(place),
-                    Err(why) => {
-                        parse_err = Some(why);
-                        break;
-                    }
+            let saw_any = json.for_each_path(|path| match Place::parse(path.as_ref()) {
+                Ok(place) => {
+                    places.push(place);
+                    true
                 }
-            }
+                Err(why) => {
+                    parse_err = Some(why);
+                    false
+                }
+            });
             if !saw_any {
                 return Err("access needs a path".into());
             }
@@ -551,49 +552,82 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
                 }
                 Some(why) => (Some(why), true),
             };
-            Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why, "checked": checked || why.is_some() }))
+            let mut out = String::with_capacity(64 + why.as_deref().map_or(0, str::len));
+            append_file_ops_access_json_into(
+                &mut out,
+                why.is_none(),
+                why.as_deref(),
+                checked || why.is_some(),
+            );
+            Ok(out)
         }
         _ => {
-            let text = |key: &str| json[key].as_str().map(String::from);
-            let paths_cap = json["paths"].as_array().map_or(0, Vec::len) + usize::from(json["path"].is_string());
-            let mut paths = Vec::with_capacity(paths_cap);
-            paths.extend(
-                json["paths"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|path| path.as_str().map(String::from)),
-            );
-            paths.extend(text("path"));
-            let ask = Ask { op: String::from(op), paths, name: text("name"), confirm: json["confirm"] == true, to: text("to"), clash: text("clash") };
+            let mut paths = Vec::new();
+            json.collect_paths_into(&mut paths);
+            let ask = Ask {
+                op: op.into_owned(),
+                paths,
+                name: json.name_owned(),
+                confirm: json.confirm(),
+                to: json.to_owned(),
+                clash: json.clash_owned(),
+            };
             let change = ask.change(date())?;
-            Ok(serde_json::json!({ "ok": true, "id": start(change)? }))
+            let id = start(change)?;
+            let mut out = String::with_capacity(32);
+            append_file_ops_started_json_into(&mut out, id);
+            Ok(out)
         }
     }
 }
 
-fn status(id: u64) -> Option<serde_json::Value> {
+fn status(id: u64) -> Option<String> {
     let work = WORK.lock();
-    let state = |state: &str| serde_json::json!({ "ok": true, "id": id, "state": state });
     if let Some(report) = work.reports.iter().find(|report| report.id == id) {
         return Some(match &report.result {
             Ok(done) => {
-                let places = serde_json::Value::Array(
-                    done.places.iter().map(|place| serde_json::Value::String(place.shown())).collect(),
-                );
                 // With names in `asks` the change did nothing. A new one needs the answer in `clash`.
-                let state = if done.asks.is_empty() { "done" } else { "asks" };
-                serde_json::json!({ "ok": true, "id": id, "state": state, "message": done.message, "places": places, "asks": done.asks })
+                let cap = 96
+                    + done.message.len()
+                    + done
+                        .places
+                        .iter()
+                        .map(|p| p.vol().len() + p.path().len() + 4)
+                        .sum::<usize>()
+                    + done.asks.iter().map(|a| a.len() + 4).sum::<usize>();
+                let mut out = String::with_capacity(cap);
+                append_file_ops_status_done_json_into(
+                    &mut out,
+                    id,
+                    &done.message,
+                    &done.places,
+                    &done.asks,
+                );
+                out
             }
-            Err(why) => serde_json::json!({ "ok": true, "id": id, "state": "failed", "message": why }),
+            Err(why) => {
+                let mut out = String::with_capacity(56 + why.len());
+                append_file_ops_status_failed_json_into(&mut out, id, why);
+                out
+            }
         });
     }
     if work.running.as_ref().is_some_and(|(running, ..)| *running == id) {
-        let progress = PROGRESS.lock().clone();
-        return Some(serde_json::json!({
-            "ok": true, "id": id, "state": "runs", "done": progress.done, "item": progress.name,
-            "bytes": progress.bytes, "all_bytes": progress.all,
-        }));
+        let mut out = String::with_capacity(192);
+        let progress = PROGRESS.lock();
+        append_file_ops_status_runs_json_into(
+            &mut out,
+            id,
+            progress.done,
+            &progress.name,
+            progress.bytes,
+            progress.all,
+        );
+        return Some(out);
     }
-    work.waiting.iter().chain(&work.stopped).any(|(waiting, _)| *waiting == id).then(|| state("waits"))
+    work.waiting.iter().chain(&work.stopped).any(|(waiting, _)| *waiting == id).then(|| {
+        let mut out = String::with_capacity(48);
+        append_file_ops_status_waits_json_into(&mut out, id);
+        out
+    })
 }

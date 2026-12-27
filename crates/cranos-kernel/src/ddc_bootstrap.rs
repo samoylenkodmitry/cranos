@@ -2,7 +2,6 @@
 //! Track F Level 4 (`#173`): kernel diagnostics and selftest endpoints for independent Stage-0
 //! seed auditing and Wheeler's Diverse Double-Compilation (DDC) verification.
 
-use alloc::format;
 use alloc::string::String;
 
 use crate::sync::SpinMutex;
@@ -37,7 +36,8 @@ pub fn status_json() -> String {
 /// bootstrap chain, and `CRNDDC01` CRC32 selftest, updating live kernel status.
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let body = format!("{}\n", report.to_json_object());
+    let mut body = report.to_json_object();
+    body.push('\n');
     let mut st = DDC_STATE.lock();
     st.selftest_runs = st.selftest_runs.saturating_add(1);
     st.last_selftest = Some(report);

@@ -1,10 +1,10 @@
-use alloc::format;
 use alloc::string::String;
 
 use cranos_runtime::gpu_queue_arbiter::{
     GpuArbiter, GpuArbiterPolicy, GpuArbiterSelftestReport, GpuTenantClass, GpuTenantId,
     VramRebalanceAction, run_selftest,
 };
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     GpuArbiterStatusView, write_gpu_arbiter_selftest_json_into, write_gpu_arbiter_status_json_into,
 };
@@ -81,7 +81,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     let runs = {
         let mut guard = GPU_ARBITER_STATE.lock();
         guard.selftest_runs = guard.selftest_runs.saturating_add(1);

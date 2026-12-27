@@ -17,7 +17,6 @@
 //! - **CRC32-authenticated persistence (`CRNMBA01`)**: encodes/decodes [`ExpectedPcrPolicy`]
 //!   with IEEE CRC32 integrity verification and fail-closed [`ExpectedPcrPolicy::decode_or_default`].
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -221,31 +220,90 @@ impl MeasuredBootError {
     }
 }
 
+fn fmt_u64_dec(f: &mut fmt::Formatter<'_>, mut val: u64) -> fmt::Result {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    f.write_str(core::str::from_utf8(&buf[i..]).unwrap_or("0"))
+}
+
+fn fmt_u8_hex_prefixed(f: &mut fmt::Formatter<'_>, val: u8) -> fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [
+        b'0',
+        b'x',
+        HEX[(val >> 4) as usize],
+        HEX[(val & 0x0f) as usize],
+    ];
+    f.write_str(core::str::from_utf8(&buf).unwrap_or("0x00"))
+}
+
+fn push_u32_hex_prefixed(out: &mut String, val: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [
+        b'0',
+        b'x',
+        HEX[((val >> 28) & 0x0f) as usize],
+        HEX[((val >> 24) & 0x0f) as usize],
+        HEX[((val >> 20) & 0x0f) as usize],
+        HEX[((val >> 16) & 0x0f) as usize],
+        HEX[((val >> 12) & 0x0f) as usize],
+        HEX[((val >> 8) & 0x0f) as usize],
+        HEX[((val >> 4) & 0x0f) as usize],
+        HEX[(val & 0x0f) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
 impl fmt::Display for MeasuredBootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ZeroDigest => write!(f, "refused to extend PCR with all-zero digest"),
-            Self::PcrSealed(slot) => write!(f, "PCR {} is sealed", slot.as_str()),
-            Self::BankFinalized => write!(f, "PCR bank is finalized"),
-            Self::LogFull => write!(f, "measured boot event log full"),
-            Self::InvalidComponentId => write!(f, "invalid measured boot component_id"),
+            Self::ZeroDigest => f.write_str("refused to extend PCR with all-zero digest"),
+            Self::PcrSealed(slot) => {
+                f.write_str("PCR ")?;
+                f.write_str(slot.as_str())?;
+                f.write_str(" is sealed")
+            }
+            Self::BankFinalized => f.write_str("PCR bank is finalized"),
+            Self::LogFull => f.write_str("measured boot event log full"),
+            Self::InvalidComponentId => f.write_str("invalid measured boot component_id"),
             Self::NonMonotonicEventSeq { expected, actual } => {
-                write!(
-                    f,
-                    "non-monotonic boot event seq: expected {expected}, got {actual}"
-                )
+                f.write_str("non-monotonic boot event seq: expected ")?;
+                fmt_u64_dec(f, u64::from(*expected))?;
+                f.write_str(", got ")?;
+                fmt_u64_dec(f, u64::from(*actual))
             }
             Self::LogReplayMismatch {
                 first_bad_pcr,
                 mismatch_mask,
-            } => write!(
-                f,
-                "measured boot replay mismatch starting at {} (mask={mismatch_mask:#04x})",
-                first_bad_pcr.as_str()
-            ),
-            Self::InvalidPolicy(msg) => write!(f, "invalid measured boot policy: {msg}"),
-            Self::CorruptPolicy(msg) => write!(f, "corrupt CRNMBA01 policy: {msg}"),
-            Self::SelftestFailed(msg) => write!(f, "measured boot selftest failed: {msg}"),
+            } => {
+                f.write_str("measured boot replay mismatch starting at ")?;
+                f.write_str(first_bad_pcr.as_str())?;
+                f.write_str(" (mask=")?;
+                fmt_u8_hex_prefixed(f, *mismatch_mask)?;
+                f.write_str(")")
+            }
+            Self::InvalidPolicy(msg) => {
+                f.write_str("invalid measured boot policy: ")?;
+                f.write_str(msg)
+            }
+            Self::CorruptPolicy(msg) => {
+                f.write_str("corrupt CRNMBA01 policy: ")?;
+                f.write_str(msg)
+            }
+            Self::SelftestFailed(msg) => {
+                f.write_str("measured boot selftest failed: ")?;
+                f.write_str(msg)
+            }
         }
     }
 }
@@ -857,17 +915,30 @@ impl DecodeCorruptReason {
 
     fn into_error(self) -> MeasuredBootError {
         match self {
-            Self::Length(len) => MeasuredBootError::CorruptPolicy(format!(
-                "invalid CRNMBA01 length: expected {MEASURED_BOOT_WIRE_LEN}, got {len}"
-            )),
-            Self::CrcMismatch { expected, actual } => MeasuredBootError::CorruptPolicy(format!(
-                "CRC32 mismatch: expected {expected:#010x}, got {actual:#010x}"
-            )),
+            Self::Length(len) => {
+                let mut msg = String::with_capacity(64);
+                msg.push_str("invalid CRNMBA01 length: expected ");
+                push_u64_dec(&mut msg, MEASURED_BOOT_WIRE_LEN as u64);
+                msg.push_str(", got ");
+                push_u64_dec(&mut msg, len as u64);
+                MeasuredBootError::CorruptPolicy(msg)
+            }
+            Self::CrcMismatch { expected, actual } => {
+                let mut msg = String::with_capacity(56);
+                msg.push_str("CRC32 mismatch: expected ");
+                push_u32_hex_prefixed(&mut msg, expected);
+                msg.push_str(", got ");
+                push_u32_hex_prefixed(&mut msg, actual);
+                MeasuredBootError::CorruptPolicy(msg)
+            }
             Self::BadMagic => {
                 MeasuredBootError::CorruptPolicy(String::from("invalid CRNMBA01 magic"))
             }
             Self::UnsupportedVersion(version) => {
-                MeasuredBootError::CorruptPolicy(format!("unsupported CRNMBA01 version {version}"))
+                let mut msg = String::with_capacity(40);
+                msg.push_str("unsupported CRNMBA01 version ");
+                push_u64_dec(&mut msg, u64::from(version));
+                MeasuredBootError::CorruptPolicy(msg)
             }
             Self::NonZeroHeaderReserved => MeasuredBootError::CorruptPolicy(String::from(
                 "non-zero CRNMBA01 header reserved bytes",
@@ -1003,7 +1074,7 @@ impl MeasuredBootSelftestReport {
 
     /// Serializes this self-test report into compact JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(192);
         self.write_json_into(&mut out);
         out
     }

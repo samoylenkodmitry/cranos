@@ -5,7 +5,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Debug, Display};
+use core::fmt::{Debug, Display, Write as _};
 use core::ops::Deref;
 
 use crate::openai_sse::{push_json_escape_loose, push_json_escape_strict, push_u64_dec};
@@ -111,7 +111,7 @@ fn push_debug_str_slice<S: AsRef<str>>(items: &[S], out: &mut String) {
 }
 
 // ============================================================================
-// 1. nvgpu_exec.rs — zero-format! diagnostics, summaries, and Turing 3D JSON
+// 1. nvgpu_exec.rs — zero-alloc diagnostics, summaries, and Turing 3D JSON
 // ============================================================================
 
 /// Parameters describing a failed `VramLayout::compute` call in `nvgpu_exec`.
@@ -125,6 +125,25 @@ pub struct NvexecVramLayoutErrArgs {
     pub scanout_rows: u64,
 }
 
+/// Appends the `VramLayout::compute failed (...)` error message from a pre-formatted `&str`
+/// without clearing `out` or invoking `core::fmt`.
+#[inline]
+pub fn append_nvexec_vram_layout_str_err_into(
+    err: &str,
+    args: NvexecVramLayoutErrArgs,
+    out: &mut String,
+) {
+    out.reserve(96 + err.len());
+    out.push_str("VramLayout::compute failed (");
+    out.push_str(err);
+    out.push_str(") for off=");
+    push_hex_prefixed_u64(args.fb_off, out);
+    out.push_str(" pitch=");
+    push_u64_dec(out, args.pitch_bytes);
+    out.push_str(" rows=");
+    push_u64_dec(out, args.scanout_rows);
+}
+
 /// Appends the `VramLayout::compute failed (...)` error message without clearing `out`.
 #[inline]
 pub fn append_nvexec_vram_layout_err_into<E: Debug>(
@@ -132,8 +151,9 @@ pub fn append_nvexec_vram_layout_err_into<E: Debug>(
     args: NvexecVramLayoutErrArgs,
     out: &mut String,
 ) {
+    out.reserve(96);
     out.push_str("VramLayout::compute failed (");
-    let _ = fmt::write(out, format_args!("{err:?}"));
+    let _ = out.write_fmt(format_args!("{err:?}"));
     out.push_str(") for off=");
     push_hex_prefixed_u64(args.fb_off, out);
     out.push_str(" pitch=");
@@ -495,6 +515,14 @@ pub fn write_nvexec_gsp_events_err_into<S: AsRef<str>>(
     append_nvexec_gsp_events_err_into(err, gsp_events, out);
 }
 
+/// Appends a prefixed `&str` error message without clearing `out` or invoking `core::fmt`.
+#[inline]
+pub fn append_nvexec_prefixed_str_err_into(prefix: &str, err: &str, out: &mut String) {
+    out.reserve(prefix.len() + err.len());
+    out.push_str(prefix);
+    out.push_str(err);
+}
+
 /// Appends a prefixed `Display` error message (e.g. `invalid root PDB: ...`) without clearing `out`.
 #[inline]
 pub fn append_nvexec_prefixed_display_err_into<E: Display>(
@@ -502,8 +530,9 @@ pub fn append_nvexec_prefixed_display_err_into<E: Display>(
     err: &E,
     out: &mut String,
 ) {
+    out.reserve(prefix.len() + 32);
     out.push_str(prefix);
-    let _ = fmt::write(out, format_args!("{err}"));
+    let _ = out.write_fmt(format_args!("{err}"));
 }
 
 /// Writes a prefixed `Display` error message into `out`, replacing prior content.
@@ -674,6 +703,62 @@ pub fn write_nvexec_dma_mismatch_err_into(index: usize, got: u32, want: u32, out
     append_nvexec_dma_mismatch_err_into(index, got, want, out);
 }
 
+#[inline]
+fn push_f32_display_fast(v: f32, out: &mut String) {
+    if v.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if v.is_infinite() {
+        out.push_str(if v.is_sign_negative() { "-inf" } else { "inf" });
+        return;
+    }
+    if v == 0.0 {
+        out.push_str(if v.is_sign_negative() { "-0" } else { "0" });
+        return;
+    }
+    let bits = v.to_bits();
+    let neg = (bits >> 31) != 0;
+    let exp_raw = ((bits >> 23) & 0xff) as i32;
+    if (1..=254).contains(&exp_raw) {
+        let unbiased = exp_raw - 127;
+        let sig = (1u32 << 23) | (bits & 0x7f_ffff);
+        let tz = sig.trailing_zeros() as i32;
+        let sig_odd = u64::from(sig >> tz);
+        let shift = unbiased - 23 + tz;
+        if shift >= 0 && unbiased <= 23 {
+            if neg {
+                out.push('-');
+            }
+            push_u64_dec(out, sig_odd << shift);
+            return;
+        }
+        if (-4..0).contains(&shift) && unbiased <= 8 {
+            let k = (-shift) as u32;
+            let int_part = sig_odd >> k;
+            let rem = sig_odd & ((1u64 << k) - 1);
+            let scale = 5u64.pow(k);
+            let frac = rem * scale;
+            if neg {
+                out.push('-');
+            }
+            push_u64_dec(out, int_part);
+            out.push('.');
+            let mut fbuf = [b'0'; 4];
+            let mut tmp = frac;
+            for idx in (0..k as usize).rev() {
+                fbuf[idx] = b'0' + (tmp % 10) as u8;
+                tmp /= 10;
+            }
+            if let Ok(s) = core::str::from_utf8(&fbuf[..k as usize]) {
+                out.push_str(s);
+            }
+            return;
+        }
+    }
+    let _ = out.write_fmt(format_args!("{v}"));
+}
+
 /// Appends a floating-point kernel verification mismatch error (`vec_add` or `qmd_chain`) without
 /// clearing `out`.
 #[inline]
@@ -684,13 +769,14 @@ pub fn append_nvexec_f32_mismatch_err_into(
     want: f32,
     out: &mut String,
 ) {
+    out.reserve(kind.len() + 64);
     out.push_str(kind);
     out.push_str(" mismatch at ");
     push_u64_dec(out, index as u64);
     out.push_str(": got ");
-    let _ = fmt::write(out, format_args!("{got}"));
+    push_f32_display_fast(got, out);
     out.push_str(" want ");
-    let _ = fmt::write(out, format_args!("{want}"));
+    push_f32_display_fast(want, out);
 }
 
 /// Writes a floating-point kernel verification mismatch error into `out`, replacing prior content.
@@ -765,7 +851,7 @@ pub fn write_nvexec_bench_summary_into(s: &NvexecBenchSummary<'_>, out: &mut Str
 }
 
 // ============================================================================
-// 2. net.rs — zero-format! JSON, status summaries, ping/SYN scan, TCP errors
+// 2. net.rs — zero-alloc JSON, status summaries, ping/SYN scan, TCP errors
 // ============================================================================
 
 /// Appends the boot-disk persistence failure JSON object (no trailing newline) without clearing `out`.
@@ -1353,7 +1439,7 @@ pub fn vfs_ram_entry_name(raw: &str) -> &str {
 }
 
 // ============================================================================
-// 5. open_wait.rs — stack-inline ready queue + zero-format! user notices
+// 5. open_wait.rs — stack-inline ready queue + zero-alloc user notices
 // ============================================================================
 
 /// Stack-inline FIFO queue for ready `open_wait` entries (up to `CAP` entries with zero heap

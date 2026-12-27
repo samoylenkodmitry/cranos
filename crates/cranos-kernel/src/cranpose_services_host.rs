@@ -21,6 +21,7 @@ use cranos_runtime::kernel_apps_bridge_hotpath::{
 use cranos_runtime::kernel_client_tasks_tray_hotpath::{
     write_prefixed_display_into, write_prefixed_str_into,
 };
+use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::parse_string_map_json_into;
 use cranos_runtime::kernel_ui_registry_launcher_hotpath::{
     CompactCaptureExt, apply_pref_batch_in_map, classify_capture_sink, remove_pref_in_map,
     upsert_pref_in_map,
@@ -140,10 +141,10 @@ struct CranosPreferences {
 
 impl CranosPreferences {
     fn load() -> Self {
-        let map = fat32::read_file(PREFS_ESP_PATH, MAX_PREFS_BYTES)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
-            .unwrap_or_default();
+        let mut map = BTreeMap::new();
+        if let Ok(bytes) = fat32::read_file(PREFS_ESP_PATH, MAX_PREFS_BYTES) {
+            let _ = parse_string_map_json_into(&bytes, &mut map);
+        }
         Self {
             data: SpinMutex::new(map),
         }

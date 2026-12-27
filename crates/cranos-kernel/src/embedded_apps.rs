@@ -6,7 +6,6 @@
 //! `MenuBar`, and `GlobalShortcut` trees inside CranOS's root composition, and use
 //! [`crate::cranpose_services_host`] for screen capture, preferences, file saving, and clipboard.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -64,46 +63,69 @@ pub fn register(app: EmbeddedAppRegistration) {
     }
 }
 
+fn snapshot_stack() -> ([Option<EmbeddedAppRegistration>; MAX_EMBEDDED_APPS], usize) {
+    let reg = REGISTRY.lock();
+    (reg.entries, reg.len)
+}
+
 /// Returns a snapshot of all registered embedded Cranpose applications.
 pub fn registered() -> Vec<EmbeddedAppRegistration> {
     let reg = REGISTRY.lock();
-    reg.entries[..reg.len].iter().flatten().copied().collect()
+    let mut out = Vec::with_capacity(reg.len);
+    for app in reg.entries[..reg.len].iter().flatten().copied() {
+        out.push(app);
+    }
+    out
 }
 
 /// Runs every registered application's one-time host service initialization callback.
 pub fn init_all() {
-    let apps = registered();
-    for app in apps {
+    let (entries, len) = snapshot_stack();
+    for app in entries[..len].iter().flatten() {
         (app.init)();
     }
 }
 
 /// Mounts every registered application's root composable inside CranOS's desktop composition.
 pub fn mount_all() {
-    let apps = registered();
-    for app in apps {
+    let (entries, len) = snapshot_stack();
+    for app in entries[..len].iter().flatten() {
         (app.mount)();
     }
 }
 
 /// Dispatches an explicit launch request to a matching registered embedded app.
 pub fn launch(command: &str) -> Option<String> {
-    let app = registered()
-        .into_iter()
-        .find(|a| a.id.eq_ignore_ascii_case(command))?;
+    let app = {
+        let reg = REGISTRY.lock();
+        reg.entries[..reg.len]
+            .iter()
+            .flatten()
+            .copied()
+            .find(|a| a.id.eq_ignore_ascii_case(command))?
+    };
     if let Some(handler) = app.on_launch {
         handler();
     }
-    Some(format!("Opened {}", app.label))
+    let mut out = String::with_capacity(7 + app.label.len());
+    out.push_str("Opened ");
+    out.push_str(app.label);
+    Some(out)
 }
 
 /// Dispatches the system screenshot trigger to the first registered embedded app that handles it.
 pub fn trigger_screenshot() -> bool {
-    for app in registered() {
-        if let Some(handler) = app.on_screenshot {
-            handler();
-            return true;
-        }
+    let handler = {
+        let reg = REGISTRY.lock();
+        reg.entries[..reg.len]
+            .iter()
+            .flatten()
+            .find_map(|app| app.on_screenshot)
+    };
+    if let Some(handler) = handler {
+        handler();
+        true
+    } else {
+        false
     }
-    false
 }

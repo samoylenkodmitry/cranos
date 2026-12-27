@@ -2,7 +2,6 @@
 //! store, and boot-loop Safe-Mode guard (`GET /diagnostics/flight-recorder/status`,
 //! `POST /diagnostics/flight-recorder/selftest`, `#2`, `#602`, `#1`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -11,6 +10,7 @@ use cranos_runtime::flight_recorder::{
     FlightEvent, FlightEventKind, FlightRecorder, FlightSelftestReport, FlightSnapshot,
     SafeModeDecision, SafeModePolicy, run_selftest,
 };
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::kernel_core_loop_hotpath::{
     FlightRecorderStatusView, write_flight_recorder_selftest_json_into,
     write_flight_recorder_status_json_into,
@@ -77,7 +77,7 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 96))?;
     if !report.boot_loop_safe_mode_verified
         || !report.healthy_dwell_reset_verified
         || !report.spaced_crashes_no_false_safe_mode

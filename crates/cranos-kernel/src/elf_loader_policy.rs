@@ -2,7 +2,6 @@
 //! Kernel diagnostics and deterministic self-test endpoints for CranOS's hardened Ring-3
 //! ELF binary admission (`W^X`, NX-stack, RELRO, ELF-bomb defense) and ASLR layout planner.
 
-use alloc::format;
 use alloc::string::String;
 
 use crate::sync::SpinMutex;
@@ -44,7 +43,8 @@ pub fn status_json() -> String {
 /// Runs the deterministic in-memory ELF loader policy self-test and returns its JSON report.
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let body = format!("{}\n", report.to_json_object());
+    let mut body = report.to_json_object();
+    body.push('\n');
     let mut st = LOADER_POLICY_STATE.lock();
     st.selftest_runs = st.selftest_runs.saturating_add(1);
     st.last_selftest = Some(report);

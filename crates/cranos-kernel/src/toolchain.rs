@@ -1,6 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
+use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::parse_toolchain_selection_json;
 use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::parse_toolchain_scan_request_fast;
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
     NativeSysrootGrantKind, estimate_toolchain_scan_json_len, format_toolchain_target_spec_name,
@@ -99,28 +100,14 @@ pub struct Selection {
     files: Vec<String>,
 }
 
-fn manifest_id(body: &serde_json::Value) -> Result<Id> {
-    digest(body["sha256"].as_str().ok_or("missing manifest SHA-256")?)
-}
-
 impl Selection {
-    pub fn parse(body: &serde_json::Value) -> Result<Self> {
-        let pin = manifest_id(body)?;
-        let commit = String::from(
-            body["commit"]
-                .as_str()
-                .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("invalid rustc commit")?,
-        );
-        let arr = body["files"]
-            .as_array()
-            .filter(|a| !a.is_empty() && a.len() <= 1024)
-            .ok_or("invalid toolchain selection")?;
-        let mut files = Vec::with_capacity(arr.len());
-        for name in arr {
-            files.push(String::from(name.as_str().ok_or("invalid toolchain path")?));
-        }
-        Ok(Self { pin, commit, files })
+    pub fn parse_json(raw: &str) -> Result<Self> {
+        let parsed = parse_toolchain_selection_json(raw)?;
+        Ok(Self {
+            pin: parsed.pin,
+            commit: parsed.commit,
+            files: parsed.files,
+        })
     }
 
     pub async fn grant_with_executable(

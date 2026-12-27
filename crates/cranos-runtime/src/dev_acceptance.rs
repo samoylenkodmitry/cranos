@@ -266,11 +266,11 @@ pub fn write_status_json_into(report: Option<&AcceptanceSuiteReport>, runs: u64,
     append_status_json_into(report, runs, out);
 }
 
-/// Runs the deterministic 10-task Track F Stage 5 offline driver-development acceptance suite and
-/// returns the structured verification report.
-pub fn run_acceptance_suite() -> AcceptanceSuiteReport {
+/// Runs the deterministic 10-task Track F Stage 5 offline driver-development acceptance suite into
+/// caller-owned `out`, reusing `out.tasks` and `detail` `String` capacities across repeated runs.
+pub fn run_acceptance_suite_into(out: &mut AcceptanceSuiteReport) {
     let mut env = AcceptanceEnv::new();
-    let mut tasks = Vec::with_capacity(ACCEPTANCE_TASK_COUNT);
+    let mut written = 0usize;
 
     for kind in AcceptanceTaskKind::ALL {
         let start_receipts = env.ledger.receipts().len();
@@ -282,33 +282,64 @@ pub fn run_acceptance_suite() -> AcceptanceSuiteReport {
             Ok(msg) => (true, msg),
             Err(err) => (false, err),
         };
-        tasks.push(AcceptanceTaskResult {
-            id: kind.id(),
-            kind,
-            name: kind.name(),
-            ok,
-            receipts_emitted: emitted,
-            policy_denied_count: denials,
-            detail,
-        });
+        if let Some(slot) = out.tasks.get_mut(written) {
+            slot.id = kind.id();
+            slot.kind = kind;
+            slot.name = kind.name();
+            slot.ok = ok;
+            slot.receipts_emitted = emitted;
+            slot.policy_denied_count = denials;
+            slot.detail.clear();
+            slot.detail.push_str(&detail);
+        } else {
+            out.tasks.push(AcceptanceTaskResult {
+                id: kind.id(),
+                kind,
+                name: kind.name(),
+                ok,
+                receipts_emitted: emitted,
+                policy_denied_count: denials,
+                detail,
+            });
+        }
+        written += 1;
     }
+    out.tasks.truncate(written);
 
-    let passed = tasks.iter().filter(|t| t.ok).count();
+    let passed = out.tasks.iter().filter(|t| t.ok).count();
     let chain_verified = env.ledger.verify_chain().is_ok();
-    AcceptanceSuiteReport {
-        passed,
+    out.passed = passed;
+    out.total = ACCEPTANCE_TASK_COUNT;
+    out.receipt_count = env.ledger.receipts().len();
+    out.chain_verified = chain_verified;
+    out.ledger_generation = env.ledger.generation();
+    out.registry_generation = env.registry.generation();
+    out.linux_guest_launches = env.linux_guest_launches;
+    out.network_calls = env.network_calls;
+    out.leaked_grants = env.leaked_grants;
+    out.restored_drivers = env.restored_drivers;
+    out.policy_denials_logged = env.policy_denials_logged;
+}
+
+/// Runs the deterministic 10-task Track F Stage 5 offline driver-development acceptance suite and
+/// returns the structured verification report.
+pub fn run_acceptance_suite() -> AcceptanceSuiteReport {
+    let mut report = AcceptanceSuiteReport {
+        passed: 0,
         total: ACCEPTANCE_TASK_COUNT,
-        receipt_count: env.ledger.receipts().len(),
-        chain_verified,
-        ledger_generation: env.ledger.generation(),
-        registry_generation: env.registry.generation(),
-        linux_guest_launches: env.linux_guest_launches,
-        network_calls: env.network_calls,
-        leaked_grants: env.leaked_grants,
-        restored_drivers: env.restored_drivers,
-        policy_denials_logged: env.policy_denials_logged,
-        tasks,
-    }
+        receipt_count: 0,
+        chain_verified: false,
+        ledger_generation: 0,
+        registry_generation: 0,
+        linux_guest_launches: 0,
+        network_calls: 0,
+        leaked_grants: 0,
+        restored_drivers: 0,
+        policy_denials_logged: 0,
+        tasks: Vec::with_capacity(ACCEPTANCE_TASK_COUNT),
+    };
+    run_acceptance_suite_into(&mut report);
+    report
 }
 
 struct StackBuf<const N: usize> {
@@ -439,11 +470,23 @@ impl MemEspStore {
     fn overwrite_bank(&self, path: &str, bytes: &[u8]) {
         self.inner.borrow_mut().write(path, bytes);
     }
+}
 
-    fn clone_snapshot(&self) -> Self {
-        Self {
-            inner: RefCell::new(self.inner.borrow().clone()),
+struct DualCorruptDevStore;
+
+impl DevStoreIo for DualCorruptDevStore {
+    fn read_bank(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        if name == DEV_STORE_BANKS[0] {
+            Ok(Some(b"CORRUPT".to_vec()))
+        } else if name == DEV_STORE_BANKS[1] {
+            Ok(Some(b"CRNDEV01_TORN".to_vec()))
+        } else {
+            Ok(None)
         }
+    }
+
+    fn write_bank(&self, _name: &str, _data: &[u8]) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -1239,7 +1282,14 @@ impl AcceptanceEnv {
         if rev != Some(2) {
             let mut s = String::with_capacity(56);
             s.push_str("prior sim-sensor rev 2 clobbered (now ");
-            let _ = write!(s, "{rev:?}");
+            match rev {
+                Some(r) => {
+                    s.push_str("Some(");
+                    crate::notices::push_u64_dec(&mut s, u64::from(r));
+                    s.push(')');
+                }
+                None => s.push_str("None"),
+            }
             s.push(')');
             return Err(s);
         }
@@ -1507,9 +1557,7 @@ impl AcceptanceEnv {
         self.store
             .overwrite_bank(DRIVER_STORE_BANKS[1 - active_r_bank], b"CRNDRV03_TORN");
 
-        let dual_corrupt = self.store.clone_snapshot();
-        dual_corrupt.overwrite_bank(DEV_STORE_BANKS[active_l_bank], b"CORRUPT");
-        let dual_restored = restore_ledger_from(&dual_corrupt);
+        let dual_restored = restore_ledger_from(&DualCorruptDevStore);
         if !dual_restored.should_suspend_store() {
             return Err(String::from(
                 "dual-corrupt CRNDEV01 store failed to suspend fail-closed",
@@ -1528,7 +1576,14 @@ impl AcceptanceEnv {
         {
             let mut s = String::with_capacity(96);
             s.push_str("unexpected reboot ledger recovery state: active=");
-            let _ = write!(s, "{:?}", restored_ledger.active_bank);
+            match restored_ledger.active_bank {
+                Some(bank) => {
+                    s.push_str("Some(");
+                    crate::notices::push_u64_dec(&mut s, bank as u64);
+                    s.push(')');
+                }
+                None => s.push_str("None"),
+            }
             s.push_str(" corrupt=");
             crate::notices::push_u64_dec(&mut s, restored_ledger.corrupt_banks as u64);
             s.push_str(" unreadable=");

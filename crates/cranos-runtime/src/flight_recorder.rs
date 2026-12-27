@@ -731,28 +731,49 @@ impl FlightSnapshot {
     /// caller-owned `out`, reusing existing `Vec`/`String` buffer capacities for zero steady-state
     /// heap allocations.
     pub fn decode_into(raw: &[u8], out: &mut Self) -> Result<(), FlightError> {
-        let res = Self::decode_into_inner(raw, out);
+        let res = Self::decode_into_inner(raw, out, true);
         if res.is_err() {
+            out.generation = 0;
+            out.ledger.last_boot_id = 0;
+            out.ledger.unclean_streak = 0;
             out.ledger.active_boot = None;
             out.ledger.history.clear();
             out.ledger.unclean_timestamps_secs.clear();
             out.events.clear();
+            out.dropped_events_before_wrap = 0;
         }
         res
     }
 
-    fn decode_into_inner(raw: &[u8], out: &mut Self) -> Result<(), FlightError> {
+    fn decode_verified_into(raw: &[u8], out: &mut Self) -> Result<(), FlightError> {
+        let res = Self::decode_into_inner(raw, out, false);
+        if res.is_err() {
+            out.generation = 0;
+            out.ledger.last_boot_id = 0;
+            out.ledger.unclean_streak = 0;
+            out.ledger.active_boot = None;
+            out.ledger.history.clear();
+            out.ledger.unclean_timestamps_secs.clear();
+            out.events.clear();
+            out.dropped_events_before_wrap = 0;
+        }
+        res
+    }
+
+    fn decode_into_inner(raw: &[u8], out: &mut Self, verify_crc: bool) -> Result<(), FlightError> {
         if raw.len() < 64 || raw.len() > MAX_FLIGHT_STORE_BYTES {
             return Err(FlightError::CorruptStore(String::from(
                 "flight snapshot length out of bounds",
             )));
         }
         let body = &raw[..raw.len() - 4];
-        let want_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
-        if crc32_ieee(body) != want_crc {
-            return Err(FlightError::CorruptStore(String::from(
-                "flight snapshot CRC32 mismatch",
-            )));
+        if verify_crc {
+            let want_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+            if crc32_ieee(body) != want_crc {
+                return Err(FlightError::CorruptStore(String::from(
+                    "flight snapshot CRC32 mismatch",
+                )));
+            }
         }
         let mut cur = WireCursor::new(body);
         if cur.take(8)? != FLIGHT_STORE_MAGIC {
@@ -1121,48 +1142,190 @@ pub fn commit_two_bank_into<IO: FlightStoreIo>(
     }
 }
 
+fn validate_boot_record_slice(buf: &[u8], pos: &mut usize) -> bool {
+    // 3x u64 (24) + u8 tag + u32 code + u64 pc_hash + u8 safe_mode + u8 tag_len = 39 bytes
+    let Some(hdr_end) = pos.checked_add(39) else {
+        return false;
+    };
+    if hdr_end > buf.len() {
+        return false;
+    }
+    let tag = buf[*pos + 24];
+    if tag > 5 {
+        return false;
+    }
+    let safe_mode = buf[*pos + 37];
+    if safe_mode > 1 {
+        return false;
+    }
+    let tag_len = usize::from(buf[*pos + 38]);
+    if tag_len > MAX_SANITIZED_TAG_LEN {
+        return false;
+    }
+    let Some(end) = hdr_end.checked_add(tag_len) else {
+        return false;
+    };
+    if end > buf.len() || core::str::from_utf8(&buf[hdr_end..end]).is_err() {
+        return false;
+    }
+    *pos = end;
+    true
+}
+
+fn validate_encoded_generation(raw: &[u8]) -> Option<u64> {
+    if raw.len() < 64 || raw.len() > MAX_FLIGHT_STORE_BYTES {
+        return None;
+    }
+    let body = &raw[..raw.len() - 4];
+    let want_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().ok()?);
+    if crc32_ieee(body) != want_crc {
+        return None;
+    }
+    if body.len() < 54 || &body[..8] != FLIGHT_STORE_MAGIC {
+        return None;
+    }
+    if u32::from_le_bytes(body[8..12].try_into().ok()?) != FLIGHT_STORE_VERSION {
+        return None;
+    }
+    let generation = u64::from_le_bytes(body[12..20].try_into().ok()?);
+    let unclean_streak_threshold = body[20];
+    if body[21..24] != [0, 0, 0] {
+        return None;
+    }
+    let window_secs = u64::from_le_bytes(body[24..32].try_into().ok()?);
+    let stability_dwell_us = u64::from_le_bytes(body[32..40].try_into().ok()?);
+    let policy = SafeModePolicy {
+        unclean_streak_threshold,
+        window_secs,
+        stability_dwell_us,
+    };
+    if policy.validate().is_err() {
+        return None;
+    }
+    // last_boot_id: 40..48, unclean_streak: 48, padding: 49..52, ts_count: 52..54
+    if body[49..52] != [0, 0, 0] {
+        return None;
+    }
+    let ts_count = usize::from(u16::from_le_bytes(body[52..54].try_into().ok()?));
+    if ts_count > MAX_UNCLEAN_TIMESTAMPS {
+        return None;
+    }
+    let mut pos = 54usize.checked_add(ts_count.checked_mul(8)?)?;
+    if pos >= body.len() {
+        return None;
+    }
+    match body[pos] {
+        0 => pos += 1,
+        1 => {
+            pos += 1;
+            if !validate_boot_record_slice(body, &mut pos) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if pos.checked_add(2)? > body.len() {
+        return None;
+    }
+    let hist_count = usize::from(u16::from_le_bytes(body[pos..pos + 2].try_into().ok()?));
+    pos += 2;
+    if hist_count > MAX_RETAINED_BOOT_RECORDS {
+        return None;
+    }
+    for _ in 0..hist_count {
+        if !validate_boot_record_slice(body, &mut pos) {
+            return None;
+        }
+    }
+    // dropped_events_before_wrap (8) + ev_count (2)
+    if pos.checked_add(10)? > body.len() {
+        return None;
+    }
+    let ev_count = usize::from(u16::from_le_bytes(body[pos + 8..pos + 10].try_into().ok()?));
+    pos += 10;
+    if ev_count > FLIGHT_RING_CAPACITY {
+        return None;
+    }
+    let ev_bytes = ev_count.checked_mul(40)?;
+    if pos.checked_add(ev_bytes)? != body.len() {
+        return None;
+    }
+    for i in 0..ev_count {
+        let base = pos + i * 40;
+        if FlightEventKind::from_u8(body[base + 18]).is_none() || body[base + 19] != 0 {
+            return None;
+        }
+    }
+    Some(generation)
+}
+
+/// Validates two borrowed `CRNFLT01` bank slices and decodes only the highest-generation valid
+/// snapshot into caller-owned `out` with zero steady-state heap allocations.
+///
+/// Returns `(active_bank, corrupt_banks)`.
+pub fn restore_two_bank_from_slices_into(
+    bank0: Option<&[u8]>,
+    bank1: Option<&[u8]>,
+    out: &mut FlightSnapshot,
+) -> (Option<usize>, usize) {
+    let banks = [bank0, bank1];
+    let mut best: Option<(usize, u64, &[u8])> = None;
+    let mut corrupt_banks = 0usize;
+    for (bank, slot) in banks.into_iter().enumerate() {
+        let Some(raw) = slot else { continue };
+        match validate_encoded_generation(raw) {
+            Some(generation) => {
+                if best.is_none_or(|(_, cur_gen, _)| generation > cur_gen) {
+                    best = Some((bank, generation, raw));
+                }
+            }
+            None => {
+                corrupt_banks += 1;
+            }
+        }
+    }
+    if let Some((bank, _, raw)) = best {
+        if FlightSnapshot::decode_verified_into(raw, out).is_ok() {
+            return (Some(bank), corrupt_banks);
+        }
+        corrupt_banks += 1;
+    }
+    out.generation = 0;
+    out.ledger.last_boot_id = 0;
+    out.ledger.unclean_streak = 0;
+    out.ledger.active_boot = None;
+    out.ledger.history.clear();
+    out.ledger.unclean_timestamps_secs.clear();
+    out.events.clear();
+    out.dropped_events_before_wrap = 0;
+    (None, corrupt_banks)
+}
+
 /// Reads both alternating `CRNFLT01` ESP banks and returns the highest-generation CRC-verified
 /// snapshot, transparently recovering the older bank if the newer bank was torn mid-write.
 pub fn restore_two_bank<IO: FlightStoreIo>(io: &IO) -> RestoredFlightStore {
-    let mut best: Option<(usize, FlightSnapshot)> = None;
-    let mut corrupt_banks = 0usize;
+    let mut raw_banks: [Option<Vec<u8>>; 2] = [None, None];
     let mut unreadable_banks = 0usize;
-
     for (bank, path) in FLIGHT_STORE_BANKS.iter().enumerate() {
         match io.read_bank(path) {
-            Ok(Some(raw)) => match FlightSnapshot::decode(&raw) {
-                Ok(snap) => {
-                    let take = match &best {
-                        None => true,
-                        Some((_, cur)) => snap.generation > cur.generation,
-                    };
-                    if take {
-                        best = Some((bank, snap));
-                    }
-                }
-                Err(_) => {
-                    corrupt_banks += 1;
-                }
-            },
+            Ok(Some(raw)) => raw_banks[bank] = Some(raw),
             Ok(None) => {}
             Err(_) => {
                 unreadable_banks += 1;
             }
         }
     }
-    match best {
-        Some((bank, snap)) => RestoredFlightStore {
-            snapshot: Some(snap),
-            active_bank: Some(bank),
-            corrupt_banks,
-            unreadable_banks,
-        },
-        None => RestoredFlightStore {
-            snapshot: None,
-            active_bank: None,
-            corrupt_banks,
-            unreadable_banks,
-        },
+    let mut snap = FlightSnapshot::empty();
+    let (active_bank, corrupt_banks) = restore_two_bank_from_slices_into(
+        raw_banks[0].as_deref(),
+        raw_banks[1].as_deref(),
+        &mut snap,
+    );
+    RestoredFlightStore {
+        snapshot: active_bank.map(|_| snap),
+        active_bank,
+        corrupt_banks,
+        unreadable_banks,
     }
 }
 
@@ -1295,7 +1458,15 @@ impl FlightStoreIo for MutFlightIo {
     }
 
     fn write_bank(&self, path: &str, data: &[u8]) -> Result<(), String> {
-        self.banks.borrow_mut()[bank_index(path)?] = Some(data.to_vec());
+        let idx = bank_index(path)?;
+        let mut guard = self.banks.borrow_mut();
+        match &mut guard[idx] {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(data);
+            }
+            slot @ None => *slot = Some(data.to_vec()),
+        }
         Ok(())
     }
 }
@@ -1318,9 +1489,13 @@ pub fn run_selftest() -> Result<FlightSelftestReport, FlightError> {
             0,
         );
     }
-    let ordered = rec.ordered_events();
+    let mut ordered = Vec::with_capacity(FLIGHT_RING_CAPACITY);
+    rec.ordered_events_into(&mut ordered);
+    let ring_events_recorded = rec.total_recorded();
+    let ring_retained = rec.len();
+    let ring_dropped = rec.dropped_events_before_wrap();
     if ordered.len() != FLIGHT_RING_CAPACITY
-        || rec.dropped_events_before_wrap() != 744
+        || ring_dropped != 744
         || ordered[0].seq != 745
         || ordered[FLIGHT_RING_CAPACITY - 1].seq != 1_000
     {
@@ -1337,8 +1512,8 @@ pub fn run_selftest() -> Result<FlightSelftestReport, FlightError> {
             "first boot must be normal",
         )));
     }
-    let mut panic_rec = FlightRecorder::new(1);
-    panic_rec.record(
+    rec.reset(1);
+    rec.record(
         500_000,
         0,
         FlightEventKind::KernelPanic,
@@ -1346,10 +1521,18 @@ pub fn run_selftest() -> Result<FlightSelftestReport, FlightError> {
         hash_symbol("gpu_hang_handler"),
         0,
     );
-    let (_, prev1, d2) = ledger.begin_boot(1_060, &panic_rec.ordered_events(), policy)?;
-    let mut wd_rec = FlightRecorder::new(2);
-    wd_rec.record(600_000, 0, FlightEventKind::WatchdogPreTimeout, 1, 0, 0);
-    let (_, prev2, d3) = ledger.begin_boot(1_120, &wd_rec.ordered_events(), policy)?;
+    rec.ordered_events_into(&mut ordered);
+    let (_, prev1, d2) = ledger.begin_boot(1_060, &ordered, policy)?;
+
+    let io = MutFlightIo::new();
+    let mut snap = FlightSnapshot::empty();
+    let mut encode_scratch = Vec::with_capacity(1024);
+
+    // Save panic snapshot after dwell check below; first finish boot-loop checks reusing `rec`.
+    rec.reset(2);
+    rec.record(600_000, 0, FlightEventKind::WatchdogPreTimeout, 1, 0, 0);
+    rec.ordered_events_into(&mut ordered);
+    let (_, prev2, d3) = ledger.begin_boot(1_120, &ordered, policy)?;
     let (_, prev3, d4) = ledger.begin_boot(1_180, &[], policy)?;
 
     let boot_loop_safe_mode_verified =
@@ -1396,11 +1579,21 @@ pub fn run_selftest() -> Result<FlightSelftestReport, FlightError> {
     }
 
     // 4. Two-bank CRNFLT01 commit + corrupt newer bank restores intact older bank cleanly.
-    let io = MutFlightIo::new();
-    let snap1 = FlightSnapshot::capture(0, policy, &ledger, &panic_rec);
-    let (bank0, gen1) = commit_two_bank(&io, &snap1, None)?;
-    let snap2 = FlightSnapshot::capture(gen1, policy, &ledger, &wd_rec);
-    let (bank1, gen2) = commit_two_bank(&io, &snap2, Some(bank0))?;
+    rec.reset(1);
+    rec.record(
+        500_000,
+        0,
+        FlightEventKind::KernelPanic,
+        0xDEAD,
+        hash_symbol("gpu_hang_handler"),
+        0,
+    );
+    snap.capture_into(0, policy, &ledger, &rec);
+    let (bank0, gen1) = commit_two_bank_into(&io, &snap, None, &mut encode_scratch)?;
+    rec.reset(2);
+    rec.record(600_000, 0, FlightEventKind::WatchdogPreTimeout, 1, 0, 0);
+    snap.capture_into(gen1, policy, &ledger, &rec);
+    let (bank1, gen2) = commit_two_bank_into(&io, &snap, Some(bank0), &mut encode_scratch)?;
     io.corrupt_bank(bank1);
     let restored = restore_two_bank(&io);
     let two_bank_recovery_verified = restored.active_bank == Some(bank0)
@@ -1413,10 +1606,12 @@ pub fn run_selftest() -> Result<FlightSelftestReport, FlightError> {
         )));
     }
 
-    // 5. PII/secret scrubbing check.
-    let pii_scrubbing_verified = sanitize_diagnostic_tag("gpu_reset_ok") == "gpu_reset_ok"
-        && sanitize_diagnostic_tag("/var/private/secret.key") == "redacted"
-        && sanitize_diagnostic_tag("Bearer_token_12345") == "redacted";
+    // 5. PII/secret scrubbing check (stack-only zero-alloc tag verification).
+    let (b1, l1) = sanitize_tag_bytes("gpu_reset_ok");
+    let (b2, l2) = sanitize_tag_bytes("/var/private/secret.key");
+    let (b3, l3) = sanitize_tag_bytes("Bearer_token_12345");
+    let pii_scrubbing_verified =
+        &b1[..l1] == b"gpu_reset_ok" && &b2[..l2] == b"redacted" && &b3[..l3] == b"redacted";
     if !pii_scrubbing_verified {
         return Err(FlightError::SelftestFailed(String::from(
             "PII scrubbing check failed",
@@ -1424,9 +1619,9 @@ pub fn run_selftest() -> Result<FlightSelftestReport, FlightError> {
     }
 
     Ok(FlightSelftestReport {
-        ring_events_recorded: rec.total_recorded(),
-        ring_retained: rec.len(),
-        ring_dropped: rec.dropped_events_before_wrap(),
+        ring_events_recorded,
+        ring_retained,
+        ring_dropped,
         boot_loop_safe_mode_verified,
         healthy_dwell_reset_verified,
         spaced_crashes_no_false_safe_mode,

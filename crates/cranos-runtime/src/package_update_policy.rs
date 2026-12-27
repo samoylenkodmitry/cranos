@@ -211,6 +211,24 @@ pub struct BeginTxRequest {
     pub allow_owner_downgrade: bool,
 }
 
+/// Borrowed parameters for starting a transactional install or upgrade with zero heap allocations
+/// once [`PackageTxManager`]'s internal transaction-name pool is warmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeginTxRequestRef<'a> {
+    /// Validated canonical package identifier (no path separators or traversal).
+    pub canonical_id: &'a str,
+    /// Target semantic version.
+    pub target_version: SemVer,
+    /// Package distribution source.
+    pub source: PackageSource,
+    /// Expected non-zero SHA-256 digest of the package artifact.
+    pub expected_sha256: [u8; 32],
+    /// Optional container image layer digest associated with this revision.
+    pub target_layer: Option<LayerDigest>,
+    /// Explicit owner override permitting an intentional version downgrade.
+    pub allow_owner_downgrade: bool,
+}
+
 /// Immutable record of one committed package revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstalledRevision {
@@ -413,21 +431,23 @@ impl core::error::Error for PackageLedgerError {}
 
 /// Validate a canonical package identifier against path traversal, whitespace, and control bytes.
 pub fn validate_package_name(name: &str) -> Result<(), PackageError> {
-    if name.is_empty()
-        || name.len() > MAX_PACKAGE_NAME_BYTES
-        || name == "."
-        || name == ".."
-        || name.contains("..")
-        || name.starts_with('.')
-        || name.starts_with('-')
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_PACKAGE_NAME_BYTES
+        || bytes[0] == b'.'
+        || bytes[0] == b'-'
     {
         return Err(PackageError::InvalidPackageName);
     }
-    let valid_chars = name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
-    if !valid_chars {
-        return Err(PackageError::InvalidPackageName);
+    let mut prev = 0u8;
+    for &b in bytes {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')) {
+            return Err(PackageError::InvalidPackageName);
+        }
+        if prev == b'.' && b == b'.' {
+            return Err(PackageError::InvalidPackageName);
+        }
+        prev = b;
     }
     Ok(())
 }
@@ -440,6 +460,16 @@ pub struct OfflineArtifactCache {
     entries: Vec<CachedArtifact>,
     sha_index: Vec<(u64, u16)>,
     evictions: u64,
+}
+
+struct BorrowedCachedArtifact<'a> {
+    canonical_id: &'a str,
+    version: SemVer,
+    sha256: [u8; 32],
+    source: PackageSource,
+    size_bytes: u64,
+    pinned: bool,
+    last_used_ms: u64,
 }
 
 impl OfflineArtifactCache {
@@ -512,6 +542,92 @@ impl OfflineArtifactCache {
         protected_digests: &[[u8; 32]],
     ) -> Result<(), PackageError> {
         self.insert_with_guard(entry, |d| protected_digests.contains(d))
+    }
+
+    fn insert_borrowed_with_guard(
+        &mut self,
+        entry: BorrowedCachedArtifact<'_>,
+        mut is_protected: impl FnMut(&[u8; 32]) -> bool,
+    ) -> Result<(), PackageError> {
+        let canonical_id = entry.canonical_id;
+        let version = entry.version;
+        let sha256 = entry.sha256;
+        let source = entry.source;
+        let size_bytes = entry.size_bytes;
+        let pinned = entry.pinned;
+        let last_used_ms = entry.last_used_ms;
+        validate_package_name(canonical_id)?;
+        if is_zero_digest(&sha256) {
+            return Err(PackageError::InvalidDigest);
+        }
+        if size_bytes == 0 || size_bytes > self.quota_bytes {
+            return Err(if size_bytes == 0 {
+                PackageError::InvalidSize
+            } else {
+                PackageError::CacheQuotaExceeded
+            });
+        }
+        if let Some(idx) = self.find_slot(canonical_id, version, sha256) {
+            let existing = &mut self.entries[idx];
+            existing.last_used_ms = last_used_ms;
+            existing.pinned |= pinned;
+            return Ok(());
+        }
+
+        let mut recycled_name: Option<String> = None;
+        while self.used_bytes.saturating_add(size_bytes) > self.quota_bytes
+            || self.entries.len() >= MAX_OFFLINE_CACHE_ENTRIES
+        {
+            let mut victim_idx: Option<usize> = None;
+            let mut victim_ts = u64::MAX;
+            for (idx, cand) in self.entries.iter().enumerate() {
+                if !cand.pinned
+                    && (victim_idx.is_none() || cand.last_used_ms < victim_ts)
+                    && !is_protected(&cand.sha256)
+                {
+                    victim_ts = cand.last_used_ms;
+                    victim_idx = Some(idx);
+                }
+            }
+            match victim_idx {
+                Some(idx) => {
+                    let removed = self.entries.remove(idx);
+                    index_remove_slot(&mut self.sha_index, digest_key(&removed.sha256), idx);
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.size_bytes);
+                    self.evictions = self.evictions.saturating_add(1);
+                    if recycled_name
+                        .as_ref()
+                        .is_none_or(|cur| removed.canonical_id.capacity() > cur.capacity())
+                    {
+                        recycled_name = Some(removed.canonical_id);
+                    }
+                }
+                None => return Err(PackageError::CacheQuotaExceeded),
+            }
+        }
+
+        let slot = self.entries.len();
+        let key = digest_key(&sha256);
+        let name = match recycled_name {
+            Some(mut buf) => {
+                buf.clear();
+                buf.push_str(canonical_id);
+                buf
+            }
+            None => String::from(canonical_id),
+        };
+        self.used_bytes = self.used_bytes.saturating_add(size_bytes);
+        self.entries.push(CachedArtifact {
+            canonical_id: name,
+            version,
+            sha256,
+            source,
+            size_bytes,
+            pinned,
+            last_used_ms,
+        });
+        index_insert_sorted(&mut self.sha_index, key, slot as u16);
+        Ok(())
     }
 
     fn insert_with_guard(
@@ -628,12 +744,10 @@ impl LayerRegistry {
         self.layer_index.clear();
         self.layer_index.reserve(self.layers.len());
         for (idx, layer) in self.layers.iter().enumerate() {
-            index_insert_sorted(
-                &mut self.layer_index,
-                digest_key(&layer.digest.0),
-                idx as u16,
-            );
+            self.layer_index
+                .push((digest_key(&layer.digest.0), idx as u16));
         }
+        self.layer_index.sort_unstable();
     }
 
     /// Look up one layer record by digest.
@@ -908,6 +1022,8 @@ pub struct PackageTxManager {
     installed_index: Vec<(u64, u16)>,
     installed_layer_index: Vec<(u64, u16)>,
     active_txs: Vec<ActiveTransaction>,
+    tx_name_pool: [Option<String>; MAX_CONCURRENT_TXS],
+    tx_name_pool_len: usize,
     cache: OfflineArtifactCache,
     layers: LayerRegistry,
     next_tx_id: u64,
@@ -928,6 +1044,8 @@ impl PackageTxManager {
             installed_index: Vec::new(),
             installed_layer_index: Vec::new(),
             active_txs: Vec::new(),
+            tx_name_pool: [const { None }; MAX_CONCURRENT_TXS],
+            tx_name_pool_len: 0,
             cache: OfflineArtifactCache::new(cache_quota_bytes),
             layers: LayerRegistry::new(),
             next_tx_id: 0,
@@ -941,28 +1059,45 @@ impl PackageTxManager {
         }
     }
 
+    fn take_tx_name(&mut self, name: &str) -> String {
+        let mut buf = if self.tx_name_pool_len > 0 {
+            self.tx_name_pool_len -= 1;
+            self.tx_name_pool[self.tx_name_pool_len]
+                .take()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        buf.clear();
+        buf.push_str(name);
+        buf
+    }
+
+    fn recycle_tx_name(&mut self, mut buf: String) {
+        if buf.capacity() > 0 && self.tx_name_pool_len < MAX_CONCURRENT_TXS {
+            buf.clear();
+            self.tx_name_pool[self.tx_name_pool_len] = Some(buf);
+            self.tx_name_pool_len += 1;
+        }
+    }
+
     fn rebuild_installed_layer_index(&mut self) {
         self.installed_layer_index.clear();
         for (slot, pkg) in self.installed.iter().enumerate() {
             let slot_u16 = slot as u16;
             if let Some(layer) = pkg.active.layer_digest {
-                index_insert_sorted(
-                    &mut self.installed_layer_index,
-                    digest_key(&layer.0),
-                    slot_u16,
-                );
+                self.installed_layer_index
+                    .push((digest_key(&layer.0), slot_u16));
             }
             if let Some(prev) = pkg.previous_good
                 && let Some(layer) = prev.layer_digest
                 && Some(layer) != pkg.active.layer_digest
             {
-                index_insert_sorted(
-                    &mut self.installed_layer_index,
-                    digest_key(&layer.0),
-                    slot_u16,
-                );
+                self.installed_layer_index
+                    .push((digest_key(&layer.0), slot_u16));
             }
         }
+        self.installed_layer_index.sort_unstable();
     }
 
     /// Reconstruct a manager from a decoded `CRNPKG01` persistent ledger snapshot.
@@ -981,8 +1116,9 @@ impl PackageTxManager {
                 return Err(PackageError::CapacityExceeded);
             }
             mgr.installed.push(pkg);
-            index_insert_sorted(&mut mgr.installed_index, key, slot as u16);
+            mgr.installed_index.push((key, slot as u16));
         }
+        mgr.installed_index.sort_unstable();
         mgr.rebuild_installed_layer_index();
         let Self {
             installed,
@@ -1058,15 +1194,15 @@ impl PackageTxManager {
         out.write_str("}\n")
     }
 
-    /// Formats the JSON status summary into a reusable `String` buffer (0 allocs when capacity fits).
-    pub fn status_json_into(
+    /// Appends the JSON status summary object (without trailing newline and without clearing `out`)
+    /// so callers can embed it inside a larger JSON object with zero steady-state allocations.
+    pub fn append_status_json_into(
         &self,
         airgap_mode: bool,
         selftest_runs: u64,
         last_selftest: Option<&PackageUpdateSelftestReport>,
         out: &mut String,
     ) {
-        out.clear();
         out.push_str("{\"ok\":true,\"abi_version\":\"");
         out.push_str(ABI_VERSION_HEX);
         out.push_str("\",\"ledger_magic\":\"CRNPKG01\",\"atomic_staging\":true,\"anti_downgrade_default\":true,\"layer_ref_guard\":true,\"airgap_mode\":");
@@ -1100,7 +1236,20 @@ impl PackageTxManager {
             Some(report) => report.write_json_object_str(out),
             None => out.push_str("null"),
         }
-        out.push_str("}\n");
+        out.push('}');
+    }
+
+    /// Formats the JSON status summary into a reusable `String` buffer (0 allocs when capacity fits).
+    pub fn status_json_into(
+        &self,
+        airgap_mode: bool,
+        selftest_runs: u64,
+        last_selftest: Option<&PackageUpdateSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        self.append_status_json_into(airgap_mode, selftest_runs, last_selftest, out);
+        out.push('\n');
     }
 
     /// Zero-allocation steady-state variant of [`Self::snapshot`] copying persistent state into
@@ -1187,21 +1336,23 @@ impl PackageTxManager {
             .map(|t| t.state)
     }
 
-    /// Phase 1 (`Queued`): Validate package name, digest, concurrency, and anti-downgrade rules.
-    pub fn begin_transaction(
+    fn validate_begin_tx(
         &mut self,
-        req: BeginTxRequest,
-        now_ms: u64,
-    ) -> Result<TxId, PackageError> {
-        if let Err(err) = validate_package_name(&req.canonical_id) {
+        canonical_id: &str,
+        target_version: SemVer,
+        expected_sha256: [u8; 32],
+        target_layer: Option<LayerDigest>,
+        allow_owner_downgrade: bool,
+    ) -> Result<(), PackageError> {
+        if let Err(err) = validate_package_name(canonical_id) {
             self.policy_denials += 1;
             return Err(err);
         }
-        if is_zero_digest(&req.expected_sha256) {
+        if is_zero_digest(&expected_sha256) {
             self.policy_denials += 1;
             return Err(PackageError::InvalidDigest);
         }
-        if let Some(layer) = req.target_layer
+        if let Some(layer) = target_layer
             && !layer.is_valid()
         {
             self.policy_denials += 1;
@@ -1210,7 +1361,7 @@ impl PackageTxManager {
         if self
             .active_txs
             .iter()
-            .any(|t| t.canonical_id == req.canonical_id)
+            .any(|t| t.canonical_id == canonical_id)
         {
             self.policy_denials += 1;
             return Err(PackageError::TransactionAlreadyActive);
@@ -1219,14 +1370,62 @@ impl PackageTxManager {
             self.policy_denials += 1;
             return Err(PackageError::CapacityExceeded);
         }
-        if let Some(existing) = self.installed(&req.canonical_id)
-            && req.target_version < existing.active.version
-            && !req.allow_owner_downgrade
+        if let Some(existing) = self.installed(canonical_id)
+            && target_version < existing.active.version
+            && !allow_owner_downgrade
         {
             self.policy_denials += 1;
             return Err(PackageError::DowngradeDenied);
         }
+        Ok(())
+    }
 
+    /// Zero-allocation steady-state variant of [`Self::begin_transaction`] taking borrowed package
+    /// metadata and reusing internal transaction-name buffers.
+    pub fn begin_transaction_ref(
+        &mut self,
+        req: BeginTxRequestRef<'_>,
+        now_ms: u64,
+    ) -> Result<TxId, PackageError> {
+        self.validate_begin_tx(
+            req.canonical_id,
+            req.target_version,
+            req.expected_sha256,
+            req.target_layer,
+            req.allow_owner_downgrade,
+        )?;
+        self.next_tx_id = self.next_tx_id.saturating_add(1);
+        let id = TxId(self.next_tx_id);
+        let canonical_id = self.take_tx_name(req.canonical_id);
+        self.active_txs.push(ActiveTransaction {
+            id,
+            canonical_id,
+            target_version: req.target_version,
+            source: req.source,
+            expected_sha256: req.expected_sha256,
+            target_layer: req.target_layer,
+            artifact_size_bytes: 0,
+            state: PackageTxState::Queued,
+            staging_allocated: false,
+            staged_new_layer: false,
+            started_at_ms: now_ms,
+        });
+        Ok(id)
+    }
+
+    /// Phase 1 (`Queued`): Validate package name, digest, concurrency, and anti-downgrade rules.
+    pub fn begin_transaction(
+        &mut self,
+        req: BeginTxRequest,
+        now_ms: u64,
+    ) -> Result<TxId, PackageError> {
+        self.validate_begin_tx(
+            &req.canonical_id,
+            req.target_version,
+            req.expected_sha256,
+            req.target_layer,
+            req.allow_owner_downgrade,
+        )?;
         self.next_tx_id = self.next_tx_id.saturating_add(1);
         let id = TxId(self.next_tx_id);
         self.active_txs.push(ActiveTransaction {
@@ -1395,41 +1594,57 @@ impl PackageTxManager {
             size_bytes: tx.artifact_size_bytes,
         };
 
-        let cached_entry = if let Some(slot) = existing_slot {
+        let mut recycled_name = None;
+        let slot_for_cache = if let Some(slot) = existing_slot {
             let pkg = &mut self.installed[slot];
+            let old_prev_layer = pkg.previous_good.and_then(|p| p.layer_digest);
+            let old_active_layer = pkg.active.layer_digest;
             pkg.previous_good = Some(pkg.active);
             pkg.active = revision;
-            CachedArtifact {
-                canonical_id: tx.canonical_id,
-                version: revision.version,
-                sha256: revision.artifact_sha256,
-                source: revision.source,
-                size_bytes: revision.size_bytes,
-                pinned: false,
-                last_used_ms: revision.installed_at_ms,
+            let slot_u16 = slot as u16;
+            if let Some(drop_layer) = old_prev_layer
+                && old_prev_layer != old_active_layer
+                && old_prev_layer != revision.layer_digest
+                && let Ok(pos) = self
+                    .installed_layer_index
+                    .binary_search(&(digest_key(&drop_layer.0), slot_u16))
+            {
+                self.installed_layer_index.remove(pos);
             }
+            if let Some(add_layer) = revision.layer_digest
+                && revision.layer_digest != old_active_layer
+                && revision.layer_digest != old_prev_layer
+            {
+                index_insert_sorted(
+                    &mut self.installed_layer_index,
+                    digest_key(&add_layer.0),
+                    slot_u16,
+                );
+            }
+            recycled_name = Some(tx.canonical_id);
+            slot
         } else {
             let slot = self.installed.len();
             let key = name_key(tx.canonical_id.as_bytes());
-            let cached = CachedArtifact {
-                canonical_id: tx.canonical_id.clone(),
-                version: revision.version,
-                sha256: revision.artifact_sha256,
-                source: revision.source,
-                size_bytes: revision.size_bytes,
-                pinned: false,
-                last_used_ms: revision.installed_at_ms,
-            };
             self.installed.push(InstalledPackage {
                 canonical_id: tx.canonical_id,
                 active: revision,
                 previous_good: None,
             });
             index_insert_sorted(&mut self.installed_index, key, slot as u16);
-            cached
+            if let Some(layer) = revision.layer_digest {
+                index_insert_sorted(
+                    &mut self.installed_layer_index,
+                    digest_key(&layer.0),
+                    slot as u16,
+                );
+            }
+            slot
         };
 
-        self.rebuild_installed_layer_index();
+        if let Some(name_buf) = recycled_name {
+            self.recycle_tx_name(name_buf);
+        }
 
         let Self {
             installed,
@@ -1437,9 +1652,19 @@ impl PackageTxManager {
             cache,
             ..
         } = self;
-        let _ = cache.insert_with_guard(cached_entry, |d| {
-            is_artifact_protected(installed, active_txs, d)
-        });
+        let canonical_id = installed[slot_for_cache].canonical_id.as_str();
+        let _ = cache.insert_borrowed_with_guard(
+            BorrowedCachedArtifact {
+                canonical_id,
+                version: revision.version,
+                sha256: revision.artifact_sha256,
+                source: revision.source,
+                size_bytes: revision.size_bytes,
+                pinned: false,
+                last_used_ms: revision.installed_at_ms,
+            },
+            |d| is_artifact_protected(installed, active_txs, d),
+        );
 
         self.committed_txs = self.committed_txs.saturating_add(1);
         Ok(revision)
@@ -1556,6 +1781,7 @@ impl PackageTxManager {
                 is_layer_protected_indexed(installed, installed_layer_index, active_txs, d)
             });
         }
+        self.recycle_tx_name(tx.canonical_id);
         self.rolled_back_txs = self.rolled_back_txs.saturating_add(1);
     }
 }
@@ -1770,7 +1996,7 @@ fn decode_ledger_inner(
     let validate_fields = !atomic_prevalidate;
     if out.installed.capacity() < installed_count {
         out.installed
-            .reserve(installed_count - out.installed.capacity());
+            .reserve(installed_count.saturating_sub(out.installed.len()));
     }
     for idx in 0..installed_count {
         let (name, active, previous_good) =
@@ -1793,7 +2019,7 @@ fn decode_ledger_inner(
 
     if out.cached_artifacts.capacity() < cache_count {
         out.cached_artifacts
-            .reserve(cache_count - out.cached_artifacts.capacity());
+            .reserve(cache_count.saturating_sub(out.cached_artifacts.len()));
     }
     for idx in 0..cache_count {
         let rec = parse_cached_record(bytes, &mut pos, payload_end, validate_fields)?;
@@ -1822,7 +2048,8 @@ fn decode_ledger_inner(
     out.cached_artifacts.truncate(cache_count);
 
     if out.layers.capacity() < layer_count {
-        out.layers.reserve(layer_count - out.layers.capacity());
+        out.layers
+            .reserve(layer_count.saturating_sub(out.layers.len()));
     }
     for idx in 0..layer_count {
         let (digest, size_bytes, ref_count, container_pos) =
@@ -1833,8 +2060,7 @@ fn decode_ledger_inner(
             slot.size_bytes = size_bytes;
             slot.pinned_containers.clear();
             if slot.pinned_containers.capacity() < ref_count {
-                slot.pinned_containers
-                    .reserve(ref_count - slot.pinned_containers.capacity());
+                slot.pinned_containers.reserve(ref_count);
             }
             for c_idx in 0..ref_count {
                 slot.pinned_containers
@@ -2260,15 +2486,14 @@ fn decode_revision(
     })
 }
 
-const fn is_zero_digest(d: &[u8; 32]) -> bool {
-    let mut i = 0;
-    while i < 32 {
-        if d[i] != 0 {
-            return false;
-        }
-        i += 1;
-    }
-    true
+#[inline]
+fn is_zero_digest(d: &[u8; 32]) -> bool {
+    let (chunks, _) = d.as_chunks::<8>();
+    (u64::from_ne_bytes(chunks[0])
+        | u64::from_ne_bytes(chunks[1])
+        | u64::from_ne_bytes(chunks[2])
+        | u64::from_ne_bytes(chunks[3]))
+        == 0
 }
 
 fn digest_key(digest: &[u8; 32]) -> u64 {
@@ -2348,7 +2573,7 @@ fn write_u64_fmt(out: &mut impl fmt::Write, mut val: u64) -> fmt::Result {
 
 fn copy_installed_slice_into(src: &[InstalledPackage], dst: &mut Vec<InstalledPackage>) {
     if dst.capacity() < src.len() {
-        dst.reserve(src.len() - dst.capacity());
+        dst.reserve(src.len().saturating_sub(dst.len()));
     }
     for (idx, item) in src.iter().enumerate() {
         if idx < dst.len() {
@@ -2366,7 +2591,7 @@ fn copy_installed_slice_into(src: &[InstalledPackage], dst: &mut Vec<InstalledPa
 
 fn copy_cached_slice_into(src: &[CachedArtifact], dst: &mut Vec<CachedArtifact>) {
     if dst.capacity() < src.len() {
-        dst.reserve(src.len() - dst.capacity());
+        dst.reserve(src.len().saturating_sub(dst.len()));
     }
     for (idx, item) in src.iter().enumerate() {
         if idx < dst.len() {
@@ -2388,7 +2613,7 @@ fn copy_cached_slice_into(src: &[CachedArtifact], dst: &mut Vec<CachedArtifact>)
 
 fn copy_layers_slice_into(src: &[LayerRecord], dst: &mut Vec<LayerRecord>) {
     if dst.capacity() < src.len() {
-        dst.reserve(src.len() - dst.capacity());
+        dst.reserve(src.len().saturating_sub(dst.len()));
     }
     for (idx, item) in src.iter().enumerate() {
         if idx < dst.len() {
@@ -2397,8 +2622,7 @@ fn copy_layers_slice_into(src: &[LayerRecord], dst: &mut Vec<LayerRecord>) {
             slot.size_bytes = item.size_bytes;
             slot.pinned_containers.clear();
             if slot.pinned_containers.capacity() < item.pinned_containers.len() {
-                slot.pinned_containers
-                    .reserve(item.pinned_containers.len() - slot.pinned_containers.capacity());
+                slot.pinned_containers.reserve(item.pinned_containers.len());
             }
             slot.pinned_containers
                 .extend_from_slice(&item.pinned_containers);
@@ -2536,7 +2760,15 @@ fn parse_layer_record_meta(
 
 #[inline]
 fn is_zero_slice(slice: &[u8]) -> bool {
-    !slice.iter().any(|&b| b != 0)
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut acc = 0u64;
+    for &c in chunks {
+        acc |= u64::from_ne_bytes(c);
+    }
+    if acc != 0 {
+        return false;
+    }
+    !rem.iter().any(|&b| b != 0)
 }
 
 fn validate_revision_slice(

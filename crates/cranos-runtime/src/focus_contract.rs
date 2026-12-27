@@ -4,7 +4,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
+
+use crate::notices::push_u64_dec;
 
 /// Shell-allocated opaque identifier for any managed desktop window (native or guest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -149,6 +150,7 @@ pub struct ShellFocusState {
     // Explicit app-level menu bar owners for windowless `HostMenuBar` registrations.
     windowless_menu_owners: Vec<(String, MenuOwnerId)>,
     notifications: Vec<NotificationBinding>,
+    modal_count: u32,
 }
 
 impl ShellFocusState {
@@ -164,6 +166,7 @@ impl ShellFocusState {
             z_order: Vec::new(),
             windowless_menu_owners: Vec::new(),
             notifications: Vec::new(),
+            modal_count: 0,
         }
     }
 
@@ -267,6 +270,9 @@ impl ShellFocusState {
             csd,
             menu_owner,
         };
+        if !matches!(modal_scope, ModalScope::None) {
+            self.modal_count = self.modal_count.saturating_add(1);
+        }
         self.windows.push(win);
         self.z_order.push(id);
         if kind != WindowKind::Tooltip {
@@ -278,7 +284,18 @@ impl ShellFocusState {
     /// Unmaps a window (the sole authoritative removal path). Keeps tray runs alive.
     pub fn unmap_window(&mut self, win_id: HostWindowId) -> bool {
         let before = self.windows.len();
-        self.windows.retain(|w| w.id != win_id);
+        let mut removed_modals = 0u32;
+        self.windows.retain(|w| {
+            if w.id == win_id {
+                if !matches!(w.modal_scope, ModalScope::None) {
+                    removed_modals = removed_modals.saturating_add(1);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.modal_count = self.modal_count.saturating_sub(removed_modals);
         self.z_order.retain(|&id| id != win_id);
         if self.windows.len() != before {
             self.bump_focus_gen();
@@ -292,11 +309,16 @@ impl ShellFocusState {
     /// removed window identifiers into caller-owned `removed_out` with zero extra allocations.
     pub fn exit_run_into(&mut self, run_id: RunId, removed_out: &mut Vec<HostWindowId>) {
         removed_out.clear();
+        let mut removed_modals = 0u32;
         for w in &self.windows {
             if w.run_id == run_id {
                 removed_out.push(w.id);
+                if !matches!(w.modal_scope, ModalScope::None) {
+                    removed_modals = removed_modals.saturating_add(1);
+                }
             }
         }
+        self.modal_count = self.modal_count.saturating_sub(removed_modals);
         self.windows.retain(|w| w.run_id != run_id);
         self.z_order.retain(|id| !removed_out.contains(id));
         self.runs.retain(|r| r.id != run_id);
@@ -326,6 +348,9 @@ impl ShellFocusState {
 
     /// Returns the topmost modal dialog blocking `win_id`, if any.
     pub fn blocking_modal_for(&self, win_id: HostWindowId) -> Option<HostWindowId> {
+        if self.modal_count == 0 {
+            return None;
+        }
         let target_run = self.window(win_id)?.run_id;
         for &cand_id in self.z_order.iter().rev() {
             if cand_id == win_id {
@@ -448,13 +473,18 @@ impl ShellFocusState {
         Option<&ManagedWindow>,
         Option<MenuOwnerId>,
     ) {
-        let focused = self.z_order.iter().rev().copied().find(|&id| {
-            self.window(id).is_some_and(|w| {
-                w.workspace == self.active_workspace && w.kind != WindowKind::Tooltip
-            })
+        let focused_pair = self.z_order.iter().rev().find_map(|&id| {
+            self.window(id)
+                .filter(|w| w.workspace == self.active_workspace && w.kind != WindowKind::Tooltip)
+                .map(|w| (id, w))
         });
-        let effective = focused.map(|id| self.blocking_modal_for(id).unwrap_or(id));
-        let eff_win = effective.and_then(|id| self.window(id));
+        let Some((focused_id, focused_win)) = focused_pair else {
+            return (None, None, None, None);
+        };
+        let (effective_id, eff_win) = match self.blocking_modal_for(focused_id) {
+            Some(modal_id) => (modal_id, self.window(modal_id)),
+            None => (focused_id, Some(focused_win)),
+        };
         let menu_owner = eff_win.and_then(|w| {
             if w.is_guest {
                 None
@@ -467,7 +497,7 @@ impl ShellFocusState {
                 })
             }
         });
-        (focused, effective, eff_win, menu_owner)
+        (Some(focused_id), Some(effective_id), eff_win, menu_owner)
     }
 
     /// Updates `out` in place with the current [`FocusSnapshot`], reusing `owning_app` and
@@ -1095,18 +1125,37 @@ pub fn window_group_into(
     let Some(target) = windows.iter().find(|w| w.host_id == target) else {
         return;
     };
-    let mut visited = SmallHostIdBuf::new();
-    let mut chain = SmallHostIdBuf::new();
     let same_program =
         |w: &V2WindowEntry| w.session_id == target.session_id && w.run_id == target.run_id;
     let blocked = windows
         .iter()
         .any(|w| same_program(w) && w.modal_scope == ModalScope::Run(target.run_id));
-    let owner = top_owner_of(windows, target.host_id, &mut visited, &mut chain);
-    for w in windows {
-        if (blocked && same_program(w))
-            || top_owner_of(windows, w.host_id, &mut visited, &mut chain) == owner
-        {
+    let any_owned = windows.iter().any(|w| direct_owner_of(w).is_some());
+    if !any_owned {
+        for w in windows {
+            if (blocked && same_program(w)) || w.host_id == target.host_id {
+                out.push(w.host_id);
+            }
+        }
+        return;
+    }
+    let mut visited = SmallHostIdBuf::new();
+    let mut chain = SmallHostIdBuf::new();
+    let owner = if direct_owner_of(target).is_none() {
+        target.host_id
+    } else {
+        top_owner_of(windows, target.host_id, &mut visited, &mut chain)
+    };
+    for (idx, w) in windows.iter().enumerate() {
+        let in_group = (blocked && same_program(w))
+            || if direct_owner_of(w).is_none()
+                && !windows[..idx].iter().any(|p| p.host_id == w.host_id)
+            {
+                w.host_id == owner
+            } else {
+                top_owner_of(windows, w.host_id, &mut visited, &mut chain) == owner
+            };
+        if in_group {
             out.push(w.host_id);
         }
     }
@@ -1127,6 +1176,24 @@ fn resolve_blocking_modal_filtered(
     exclude_hidden_all: bool,
     skip_session: Option<u64>,
 ) -> HostWindowId {
+    let mut has_any_modal = false;
+    let mut has_run_modal = false;
+    for cand in windows {
+        if !cand.hidden && entry_visible(cand, exclude_hidden_all, skip_session) {
+            match cand.modal_scope {
+                ModalScope::None => {}
+                ModalScope::Window(_) => has_any_modal = true,
+                ModalScope::Run(_) => {
+                    has_any_modal = true;
+                    has_run_modal = true;
+                }
+            }
+        }
+    }
+    if !has_any_modal {
+        return target;
+    }
+
     let mut cur = target;
     let mut visited = SmallHostIdBuf::new();
     let mut chain_visited = SmallHostIdBuf::new();
@@ -1138,27 +1205,30 @@ fn resolve_blocking_modal_filtered(
         else {
             break;
         };
-        collect_owner_chain(
-            windows,
-            Some(cur),
-            exclude_hidden_all,
-            skip_session,
-            &mut chain_visited,
-            &mut cur_chain,
-        );
-
-        let active_run_modal_idx = core::iter::once(cur)
-            .chain(cur_chain.iter())
-            .filter_map(|id| {
-                windows.iter().enumerate().find_map(|(idx, w)| {
-                    (w.host_id == id
-                        && entry_visible(w, exclude_hidden_all, skip_session)
-                        && w.session_id == cur_win.session_id
-                        && w.modal_scope == ModalScope::Run(cur_win.run_id))
-                    .then_some(idx)
+        let active_run_modal_idx = if has_run_modal {
+            collect_owner_chain(
+                windows,
+                Some(cur),
+                exclude_hidden_all,
+                skip_session,
+                &mut chain_visited,
+                &mut cur_chain,
+            );
+            core::iter::once(cur)
+                .chain(cur_chain.iter())
+                .filter_map(|id| {
+                    windows.iter().enumerate().find_map(|(idx, w)| {
+                        (w.host_id == id
+                            && entry_visible(w, exclude_hidden_all, skip_session)
+                            && w.session_id == cur_win.session_id
+                            && w.modal_scope == ModalScope::Run(cur_win.run_id))
+                        .then_some(idx)
+                    })
                 })
-            })
-            .max();
+                .max()
+        } else {
+            None
+        };
 
         let next = windows
             .iter()
@@ -1453,14 +1523,26 @@ pub fn purge_v2_session_windows(
 
 fn write_truncated_dock_label_into(name: &str, max_chars: usize, out: &mut String) {
     out.clear();
-    if name.len() <= max_chars || name.chars().nth(max_chars).is_none() {
+    if name.len() <= max_chars {
+        out.push_str(name);
+        return;
+    }
+    if name.is_ascii() {
+        let keep = max_chars.saturating_sub(1);
+        out.push_str(&name[..keep]);
+        out.push('…');
+        return;
+    }
+    if name.chars().nth(max_chars).is_none() {
         out.push_str(name);
         return;
     }
     let keep = max_chars.saturating_sub(1);
-    for ch in name.chars().take(keep) {
-        out.push(ch);
-    }
+    let end = name
+        .char_indices()
+        .nth(keep)
+        .map_or(name.len(), |(idx, _)| idx);
+    out.push_str(&name[..end]);
     out.push('…');
 }
 
@@ -1781,17 +1863,23 @@ pub fn build_v2_dock_tasks_into(
 
         if collides {
             task.dock_badge.clear();
-            let _ = write!(task.dock_badge, "#{rank}");
-            let suffix_chars = task.dock_badge.chars().count();
+            task.dock_badge.push('#');
+            push_u64_dec(&mut task.dock_badge, rank as u64);
+            let suffix_chars = task.dock_badge.len();
             task.dock_label.clear();
             if suffix_chars >= max_chars {
-                for ch in task.dock_badge.chars().take(max_chars) {
-                    task.dock_label.push(ch);
-                }
+                task.dock_label.push_str(&task.dock_badge[..max_chars]);
             } else {
                 let keep = max_chars - suffix_chars;
-                for ch in raw_i.chars().take(keep) {
-                    task.dock_label.push(ch);
+                if raw_i.is_ascii() {
+                    let prefix_len = keep.min(raw_i.len());
+                    task.dock_label.push_str(&raw_i[..prefix_len]);
+                } else {
+                    let end = raw_i
+                        .char_indices()
+                        .nth(keep)
+                        .map_or(raw_i.len(), |(idx, _)| idx);
+                    task.dock_label.push_str(&raw_i[..end]);
                 }
                 task.dock_label.push_str(&task.dock_badge);
             }

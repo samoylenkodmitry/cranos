@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::controls::{Action, CachedText, LabelAnnotated, hover};
-use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use crate::controls::{Action, CachedText, LabelAnnotated, SharedAppIconBox, hover};
+use crate::icons::{AppIcon, Symbol, SymbolView};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
 /// Feedback for controls under the pointer. It lightens dark surfaces and darkens light ones.
@@ -91,12 +91,55 @@ pub fn text_width(label: &str, size: f32) -> f32 {
     styled_width(label, &text(Color::WHITE, size))
 }
 
+const MEASURE_CACHE_SETS: usize = 64;
+const MEASURE_CACHE_MAX_LEN: usize = 256;
+
+std::thread_local! {
+    static MEASURE_TEXT_CACHE: RefCell<[[Option<cranpose_ui::text::AnnotatedString>; 2]; MEASURE_CACHE_SETS]> =
+        const { RefCell::new([const { [None, None] }; MEASURE_CACHE_SETS]) };
+}
+
+#[inline]
+fn measure_slot(bytes: &[u8]) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (MEASURE_CACHE_SETS - 1)
+}
+
 #[inline]
 fn styled_width(label: &str, style: &TextStyle) -> f32 {
     if label.is_empty() {
         return 0.0;
     }
-    cranpose_ui::text::measure_text(&cranpose_ui::text::AnnotatedString::from(label), style).width
+    if label.len() > MEASURE_CACHE_MAX_LEN {
+        return cranpose_ui::text::measure_text(
+            &cranpose_ui::text::AnnotatedString::from(label),
+            style,
+        )
+        .width;
+    }
+    let idx = measure_slot(label.as_bytes());
+    MEASURE_TEXT_CACHE.with(|cell| {
+        if let Ok(mut sets) = cell.try_borrow_mut() {
+            let pair = &mut sets[idx];
+            if !pair[0].as_ref().is_some_and(|s| s.text() == label) {
+                if pair[1].as_ref().is_some_and(|s| s.text() == label) {
+                    pair.swap(0, 1);
+                } else {
+                    pair[1] = pair[0].take();
+                    pair[0] = Some(cranpose_ui::text::AnnotatedString::from(label));
+                }
+            }
+            let text = pair[0].as_ref().expect("populated cache slot");
+            cranpose_ui::text::measure_text(text, style).width
+        } else {
+            cranpose_ui::text::measure_text(&cranpose_ui::text::AnnotatedString::from(label), style)
+                .width
+        }
+    })
 }
 
 #[composable]
@@ -524,8 +567,8 @@ fn DockIcon(
     let groups_child = Rc::clone(&groups);
     Box(
         Modifier::empty()
-            .test_tag(item.tag.clone())
-            .content_description(item.name.clone())
+            .test_tag(item.tag.as_str())
+            .content_description(item.name.as_str())
             .width(DOCK_STEP)
             .fill_max_height()
             .draw_behind(move |scope| {
@@ -565,7 +608,14 @@ fn DockIcon(
 #[composable]
 fn IconInDock(groups: Rc<Vec<Vec<DockItem>>>, group_idx: usize, item_idx: usize) {
     let ink = palette().label;
-    let running = groups[group_idx][item_idx].running;
+    let item = &groups[group_idx][item_idx];
+    let running = item.running;
+    let badge_slot = remember(|| RefCell::new(CachedText::new()));
+    let badge_text = if item.badge.is_empty() {
+        None
+    } else {
+        Some(badge_slot.with(|cell| cell.borrow_mut().update_str(&item.badge)))
+    };
     Column(
         Modifier::empty()
             .width(DOCK_STEP)
@@ -580,8 +630,16 @@ fn IconInDock(groups: Rc<Vec<Vec<DockItem>>>, group_idx: usize, item_idx: usize)
             .padding_each(0.0, 5.0, 0.0, 0.0),
         ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
         move || {
-            let item = &groups[group_idx][item_idx];
-            AppIconView(item.icon.clone(), metric::DOCK_ICON, item.badge.clone());
+            let draw_groups = Rc::clone(&groups);
+            SharedAppIconBox(
+                move |scope| {
+                    draw_groups[group_idx][item_idx]
+                        .icon
+                        .draw(scope, 0.0, 0.0, metric::DOCK_ICON);
+                },
+                metric::DOCK_ICON,
+                badge_text.clone(),
+            );
         },
     );
 }

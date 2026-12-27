@@ -205,6 +205,7 @@ pub mod io_qos_scheduler;
 pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_aux_hotpath;
+pub mod kernel_cfg_winbase_hotpath;
 pub mod kernel_comp_fb_nvgpu_vr_hotpath;
 pub mod kernel_boot_s3_search_hotpath;
 pub mod kernel_guest;

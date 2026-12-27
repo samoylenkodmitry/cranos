@@ -17,6 +17,7 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     write_vr_primary_display_label_into, write_vr_quest_headset_label_into,
     write_vr_storage_detail_into,
 };
+use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::round_refresh_rates_into;
 use cranos_runtime::system_config::VrConfig;
 use cranos_runtime::vr_bus::Codec as BusCodec;
 use cranos_runtime::vr_presentation::{REFRESH_PRESETS, StreamPreferences};
@@ -175,11 +176,10 @@ fn detect_game_engine(game: &vr_games::DiscoveredVrGame) -> Option<Engine> {
 }
 
 fn host_lan_ipv4s() -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    if let Some([a, b, c, d]) = net::primary_ipv4() {
-        out.push(Ipv4Addr::new(a, b, c, d));
+    match net::primary_ipv4() {
+        Some([a, b, c, d]) => vec![Ipv4Addr::new(a, b, c, d)],
+        None => Vec::new(),
     }
-    out
 }
 
 /// Builds the canonical [`AppModel`] for `HostPlatform::CranOs` fed directly into
@@ -240,7 +240,7 @@ pub fn build_app_model(
         {
             String::from(live_name)
         } else {
-            let mut label = String::new();
+            let mut label = String::with_capacity(32);
             write_vr_quest_headset_label_into(&mut label, &hex);
             label
         };
@@ -249,16 +249,16 @@ pub fn build_app_model(
 
     let recording_storage_detail = match vr_captures::active_storage_root() {
         Some(root) => {
-            let mut detail = String::new();
+            let mut detail = String::with_capacity(root.len().saturating_add(48));
             write_vr_storage_detail_into(&mut detail, &root);
             detail
         }
         None => String::from("RAM-only (no writable FAT32 storage with required free headroom)"),
     };
 
-    let mut desktop_label = String::new();
+    let mut desktop_label = String::with_capacity(48);
     write_vr_desktop_label_into(&mut desktop_label, disp_w, disp_h);
-    let mut desktop_display_label = String::new();
+    let mut desktop_display_label = String::with_capacity(48);
     write_vr_primary_display_label_into(&mut desktop_display_label, disp_w, disp_h);
 
     let mut model = AppModel {
@@ -270,7 +270,7 @@ pub fn build_app_model(
             codec: sess.codec.or(Some(StreamCodec::Hevc)),
         }),
         game: if rt.game_runs {
-            rt.game_name.clone().or_else(|| Some(String::from("VR Game")))
+            rt.game_name.or_else(|| Some(String::from("VR Game")))
         } else {
             None
         },
@@ -320,7 +320,7 @@ pub fn build_app_model(
         ..Default::default()
     };
     if let Some(ip) = model.lan.first() {
-        let mut lan_label = String::new();
+        let mut lan_label = String::with_capacity(32);
         write_vr_lan_label_into(&mut lan_label, ip.octets(), DEFAULT_PORT);
         model.network.push(lan_label);
     }
@@ -338,10 +338,12 @@ pub fn build_pages(
     if let Some((headset_name, code)) = pending_approval
         && let Some(play) = pages.iter_mut().find(|p| p.id == cranvr_host_core::pages::PLAY)
     {
-        let mut title = String::new();
+        let mut title = String::with_capacity(headset_name.len() + code.len() + 32);
         write_vr_pairing_title_into(&mut title, headset_name, code);
-        play.items.insert(
-            0,
+        let banner = [
+            Item::Heading {
+                text: String::from("Headset Pairing Request"),
+            },
             Item::Buttons(Buttons {
                 title,
                 detail: String::from("Verify this code matches the headset before approving."),
@@ -351,13 +353,8 @@ pub fn build_pages(
                     Button::run("Deny", "vr.deny").styled(Style::Danger),
                 ],
             }),
-        );
-        play.items.insert(
-            0,
-            Item::Heading {
-                text: String::from("Headset Pairing Request"),
-            },
-        );
+        ];
+        play.items.splice(0..0, banner);
     }
     pages
 }
@@ -376,7 +373,7 @@ pub fn build_menu_json(
             val["pages"] = pages_val;
         }
     }
-    val.to_string()
+    serde_json::to_string(&val).unwrap_or_default()
 }
 
 /// Builds a [`LinkSnapshot`] from live session state for [`crate::vr_bench::RecommendBench`].
@@ -393,13 +390,15 @@ pub fn build_link_snapshot(
     mbps_active: Option<u64>,
     mbps_set: Option<u64>,
 ) -> LinkSnapshot {
+    let mut rounded_rates = Vec::with_capacity(refresh_rates.len());
+    round_refresh_rates_into(refresh_rates, &mut rounded_rates);
     LinkSnapshot {
         connected,
         path: connected.then(|| StreamPath::of(is_cable)),
         link_kbps,
         supports_eac: false,
         supports_foveation: true,
-        refresh_rates: refresh_rates.iter().map(|&r| (r + 0.5) as u32).collect(),
+        refresh_rates: rounded_rates,
         eye: eye_size.map(|[w, h]| (w, h)),
         stream_fps: stream_fps.map(f64::from),
         rtt_ms: None,

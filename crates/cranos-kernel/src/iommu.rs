@@ -17,6 +17,7 @@ use cranos_runtime::kernel_iommu_s3_handoff_hotpath::{
     IommuAmdDirect, IvrsIvhdHeader, decode_pci_bar_raw, gop_overlaps_ram_range, parse_ivrs_first_ivhd,
     parse_pci_bridge_bus_range, write_iommu_direct_status_json_into,
 };
+use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::InlineBdfSet;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     IommuDriverProbeView, IommuHandoffView, IommuStatusHeaderView, IommuWindowProbeView,
     write_iommu_driver_probe_json_into, write_iommu_gpa_capacity_err_into,
@@ -214,7 +215,7 @@ pub fn pci_isolatable() -> bool {
     !is_quarantined()
         && (active_driver_domain_bdf().is_some()
             || probe_ivrs_validated().is_ok()
-            || check_vtd_any_isolatable().is_ok())
+            || check_vtd_any_isolatable())
 }
 
 /// Returns the PCI `(bus, dev, func)` currently confined by an active per-driver IOMMU domain.
@@ -921,30 +922,34 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
     })
 }
 
+fn probe_single_drhd_regs(drhd: &DmarDrhd) -> Result<VtdRegSnapshot, String> {
+    let map_len = drhd.size_bytes.clamp(4096, 64 * 1024);
+    ring0::map_mmio_uc(drhd.register_base, map_len).map_err(|e| {
+        let mut msg = String::new();
+        write_iommu_map_err_into("map Intel VT-d DRHD MMIO ", drhd.register_base, e, &mut msg);
+        msg
+    })?;
+    let regs = unsafe {
+        VtdRegSnapshot {
+            ver: mmio_rd32(drhd.register_base, VTD_REG_VER),
+            cap: mmio_rd64(drhd.register_base, VTD_REG_CAP),
+            ecap: mmio_rd64(drhd.register_base, VTD_REG_ECAP),
+            gsts: mmio_rd32(drhd.register_base, VTD_REG_GSTS),
+        }
+    };
+    if regs.ver == 0 || regs.ver == 0xFFFF_FFFF || regs.cap == u64::MAX {
+        let mut msg = String::new();
+        write_iommu_vtd_unresponsive_err_into(drhd.register_base, regs.ver, regs.cap, &mut msg);
+        return Err(msg);
+    }
+    Ok(regs)
+}
+
 fn probe_dmar_regs(table: &DmarTable, regs_out: &mut Vec<VtdRegSnapshot>) -> Result<(), String> {
     regs_out.clear();
     regs_out.reserve(table.drhds.len());
     for drhd in &table.drhds {
-        let map_len = drhd.size_bytes.clamp(4096, 64 * 1024);
-        ring0::map_mmio_uc(drhd.register_base, map_len).map_err(|e| {
-            let mut msg = String::new();
-            write_iommu_map_err_into("map Intel VT-d DRHD MMIO ", drhd.register_base, e, &mut msg);
-            msg
-        })?;
-        let regs = unsafe {
-            VtdRegSnapshot {
-                ver: mmio_rd32(drhd.register_base, VTD_REG_VER),
-                cap: mmio_rd64(drhd.register_base, VTD_REG_CAP),
-                ecap: mmio_rd64(drhd.register_base, VTD_REG_ECAP),
-                gsts: mmio_rd32(drhd.register_base, VTD_REG_GSTS),
-            }
-        };
-        if regs.ver == 0 || regs.ver == 0xFFFF_FFFF || regs.cap == u64::MAX {
-            let mut msg = String::new();
-            write_iommu_vtd_unresponsive_err_into(drhd.register_base, regs.ver, regs.cap, &mut msg);
-            return Err(msg);
-        }
-        regs_out.push(regs);
+        regs_out.push(probe_single_drhd_regs(drhd)?);
     }
     Ok(())
 }
@@ -971,16 +976,23 @@ pub fn probe_dmar() -> Result<VtdInfo, String> {
     Ok(VtdInfo { table, units })
 }
 
-fn check_vtd_any_isolatable() -> Result<(), String> {
-    let (table, regs) = check_dmar_present()?;
-    for (drhd, &reg) in table.drhds.iter().zip(&regs) {
+fn check_vtd_any_isolatable() -> bool {
+    let Some(tbl) = acpi::find_table_bytes(b"DMAR") else {
+        return false;
+    };
+    let Ok(table) = parse_dmar(&tbl) else {
+        return false;
+    };
+    let mut any_isolatable = false;
+    for drhd in &table.drhds {
+        let Ok(reg) = probe_single_drhd_regs(drhd) else {
+            return false;
+        };
         if validate_vtd_unit_for_driver_isolation(drhd, reg, table.host_addr_width).is_ok() {
-            return Ok(());
+            any_isolatable = true;
         }
     }
-    Err(String::from(
-        "no segment-0 Intel VT-d DRHD supports fail-closed per-driver isolation",
-    ))
+    any_isolatable
 }
 
 fn pci_bridge_bus_range(bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
@@ -1008,32 +1020,29 @@ fn resolve_vtd_unit_for_target(
     validate_vtd_unit_for_driver_isolation(&unit.drhd, unit.regs, vtd.table.host_addr_width)
 }
 
-fn get_or_alloc_vtd_tables() -> Result<&'static VtdTables, String> {
+fn get_or_alloc_vtd_tables() -> Result<&'static VtdTables, &'static str> {
     let slot = core::ptr::addr_of_mut!(VTD_TABLES);
     if let Some(t) = unsafe { (*slot).as_ref() } {
         return Ok(t);
     }
-    let root_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d root table failed"))?;
+    let root_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d root table failed")?;
     let pt_ctx_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d passthrough context table failed"))?;
-    let drv_ctx_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d driver context table failed"))?;
-    let io_pml4_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d SLPT PML4 failed"))?;
-    let io_pdpt_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d SLPT PDPT failed"))?;
-    let io_pd_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d SLPT PD failed"))?;
+        .ok_or("alloc Intel VT-d passthrough context table failed")?;
+    let drv_ctx_pa =
+        mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d driver context table failed")?;
+    let io_pml4_pa =
+        mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d SLPT PML4 failed")?;
+    let io_pdpt_pa =
+        mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d SLPT PDPT failed")?;
+    let io_pd_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d SLPT PD failed")?;
     let mut io_driver_pts = [0u64; MAX_DRIVER_IOPT_PT_PAGES];
     for pt in &mut io_driver_pts {
-        *pt = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("alloc Intel VT-d 4 KiB SLPT PT failed"))?;
+        *pt = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d 4 KiB SLPT PT failed")?;
     }
-    let probe_mapped_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d probe mapped DMA page failed"))?;
-    let probe_canary_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc Intel VT-d probe canary DMA page failed"))?;
+    let probe_mapped_pa =
+        mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d probe mapped DMA page failed")?;
+    let probe_canary_pa =
+        mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc Intel VT-d probe canary DMA page failed")?;
     unsafe {
         *slot = Some(VtdTables {
             root_pa,
@@ -1542,11 +1551,11 @@ fn validate_host_driver_pci_target(target: PciDeviceTarget) -> Result<(), String
     if target.class_code == 0x03 {
         let boot = boot_display_evidence();
         let bars = read_all_pci_mmio_bars();
-        validate_driver_pci_target_with_boot_display(target, &claimed, boot, &bars)
+        validate_driver_pci_target_with_boot_display(target, claimed.as_slice(), boot, &bars)
     } else {
         validate_driver_pci_target_with_boot_display(
             target,
-            &claimed,
+            claimed.as_slice(),
             BootDisplayEvidence {
                 gop_fb_phys: 0,
                 gop_fb_bytes: 0,
@@ -1557,37 +1566,22 @@ fn validate_host_driver_pci_target(target: PciDeviceTarget) -> Result<(), String
     }
 }
 
-fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
-    let mut bdfs = net::claimed_pci_bdfs();
-    for loc in nvme::claimed_pci_bdfs() {
-        if !bdfs.contains(&loc) {
-            bdfs.push(loc);
-        }
-    }
-    for loc in ahci::claimed_pci_bdfs() {
-        if !bdfs.contains(&loc) {
-            bdfs.push(loc);
-        }
-    }
+fn claimed_host_pci_bdfs() -> InlineBdfSet<64> {
+    let mut bdfs: InlineBdfSet<64> = InlineBdfSet::new();
+    bdfs.extend_unique(net::claimed_pci_bdfs());
+    bdfs.extend_unique(nvme::claimed_pci_bdfs());
+    bdfs.extend_unique(ahci::claimed_pci_bdfs());
     for (bus, dev, func, _, _, _) in xhci::controllers_info() {
-        if !bdfs.contains(&(bus, dev, func)) {
-            bdfs.push((bus, dev, func));
-        }
+        let _ = bdfs.insert_unique((bus, dev, func));
     }
-    if let Some(loc) = hda::claimed_pci_bdf()
-        && !bdfs.contains(&loc)
-    {
-        bdfs.push(loc);
+    if let Some(loc) = hda::claimed_pci_bdf() {
+        let _ = bdfs.insert_unique(loc);
     }
-    if let Some(loc) = virtio_gpu::claimed_pci_bdf()
-        && !bdfs.contains(&loc)
-    {
-        bdfs.push(loc);
+    if let Some(loc) = virtio_gpu::claimed_pci_bdf() {
+        let _ = bdfs.insert_unique(loc);
     }
-    if let Some(loc) = crate::hw_watchdog::claimed_pci_bdf()
-        && !bdfs.contains(&loc)
-    {
-        bdfs.push(loc);
+    if let Some(loc) = crate::hw_watchdog::claimed_pci_bdf() {
+        let _ = bdfs.insert_unique(loc);
     }
     // Protect all NVIDIA GPU slot functions managed by the kernel GPU arbiter / nvgpu.
     let mut nv_slots = [(0u8, 0u8); 16];
@@ -1602,47 +1596,43 @@ fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
         }
     }
     for d in pci::devices() {
-        if nv_slots[..nv_count].contains(&(d.bus, d.dev)) && !bdfs.contains(&(d.bus, d.dev, d.func))
-        {
-            bdfs.push((d.bus, d.dev, d.func));
+        if nv_slots[..nv_count].contains(&(d.bus, d.dev)) {
+            let _ = bdfs.insert_unique((d.bus, d.dev, d.func));
         }
     }
     bdfs
 }
 
-fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
+fn get_or_alloc_rings() -> Result<&'static IommuRings, &'static str> {
     let slot = core::ptr::addr_of_mut!(RINGS);
     if let Some(r) = unsafe { (*slot).as_ref() } {
         return Ok(r);
     }
-    let dev_table_pa = mem::alloc_dma_zeroed(DEV_TABLE_BYTES, 4096)
-        .ok_or_else(|| String::from("alloc 2 MiB AMD-Vi device table failed"))?;
-    let cmd_buf_pa = mem::alloc_dma_zeroed(RING_BYTES, 4096)
-        .ok_or_else(|| String::from("alloc AMD-Vi command buffer failed"))?;
-    let evt_buf_pa = mem::alloc_dma_zeroed(RING_BYTES, 4096)
-        .ok_or_else(|| String::from("alloc AMD-Vi event buffer failed"))?;
-    let sem_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc AMD-Vi completion semaphore failed"))?;
-    let io_pml4_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc AMD-Vi IO PML4 failed"))?;
-    let io_pdpt_pa = mem::alloc_dma_zeroed(4096, 4096)
-        .ok_or_else(|| String::from("alloc AMD-Vi IO PDPT failed"))?;
+    let dev_table_pa =
+        mem::alloc_dma_zeroed(DEV_TABLE_BYTES, 4096).ok_or("alloc 2 MiB AMD-Vi device table failed")?;
+    let cmd_buf_pa =
+        mem::alloc_dma_zeroed(RING_BYTES, 4096).ok_or("alloc AMD-Vi command buffer failed")?;
+    let evt_buf_pa =
+        mem::alloc_dma_zeroed(RING_BYTES, 4096).ok_or("alloc AMD-Vi event buffer failed")?;
+    let sem_pa =
+        mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc AMD-Vi completion semaphore failed")?;
+    let io_pml4_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc AMD-Vi IO PML4 failed")?;
+    let io_pdpt_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc AMD-Vi IO PDPT failed")?;
     let mut io_pd_pas = [0u64; MAX_IOPT_PD_PAGES];
     for entry in &mut io_pd_pas {
-        *entry = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("alloc AMD-Vi IO PD failed"))?;
+        *entry = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc AMD-Vi IO PD failed")?;
     }
     let io_window_pds_pa = mem::alloc_dma_zeroed(MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K, 4096)
-        .ok_or_else(|| String::from("alloc AMD-Vi window tables failed"))?;
+        .ok_or("alloc AMD-Vi window tables failed")?;
     let mut io_driver_pts = [0u64; MAX_DRIVER_IOPT_PT_PAGES];
     for entry in &mut io_driver_pts {
-        *entry = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("alloc AMD-Vi 4 KiB driver IO PT failed"))?;
+        *entry =
+            mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc AMD-Vi 4 KiB driver IO PT failed")?;
     }
     let driver_probe_mapped_pa = mem::alloc_dma_zeroed(PAGE_SIZE_4K, 4096)
-        .ok_or_else(|| String::from("alloc driver probe mapped DMA page failed"))?;
+        .ok_or("alloc driver probe mapped DMA page failed")?;
     let driver_probe_canary_pa = mem::alloc_dma_zeroed(PAGE_SIZE_4K, 4096)
-        .ok_or_else(|| String::from("alloc driver probe canary DMA page failed"))?;
+        .ok_or("alloc driver probe canary DMA page failed")?;
     unsafe {
         *slot = Some(IommuRings {
             dev_table_pa,
@@ -2055,7 +2045,7 @@ impl GpuIsolationGuard {
             Ok(r) => r,
             Err(e) => {
                 IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
-                return Err(e);
+                return Err(String::from(e));
             }
         };
         let hw = BareMetalIommu {
@@ -2397,7 +2387,8 @@ pub fn set_pci_driver_mmio_only(lease: &PciFunctionLease, enable: bool) {
 
 impl DriverPciIsolationGuard {
     fn attach_amd_driver_inner(
-        info: &IommuInfo,
+        mmio_base: u64,
+        qemu_amdvi_devfn_quirk: bool,
         target: PciDeviceTarget,
         resolve_span: impl FnOnce(&'static IommuRings) -> Result<(u64, usize), String>,
         on_quarantine: Option<QuarantineCallback>,
@@ -2423,7 +2414,7 @@ impl DriverPciIsolationGuard {
             Ok(r) => r,
             Err(e) => {
                 IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
-                return Err(e);
+                return Err(String::from(e));
             }
         };
         let (dma_hpa, dma_bytes) = match resolve_span(rings) {
@@ -2434,11 +2425,11 @@ impl DriverPciIsolationGuard {
             }
         };
         let hw = BareMetalIommu {
-            mmio_base: info.mmio_base,
+            mmio_base,
             rings,
             domid: DRIVER_PCI_DOMID,
             mapping: IoptMapping::Driver4Kib,
-            qemu_amdvi_devfn_quirk: info.qemu_amdvi_devfn_quirk,
+            qemu_amdvi_devfn_quirk,
             cmd_tail: 0,
             saved_devtab: 0,
             saved_cmd: 0,
@@ -2491,7 +2482,7 @@ impl DriverPciIsolationGuard {
             Ok(t) => t,
             Err(e) => {
                 IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
-                return Err(e);
+                return Err(String::from(e));
             }
         };
         let (dma_hpa, dma_bytes) = match resolve_span(tables) {
@@ -2536,9 +2527,14 @@ impl DriverPciIsolationGuard {
     /// Isolates an exclusively leased unclaimed PCI function for an MSI-only (`PciIrq` without
     /// `PciDma`) Ring-3 driver into hardware IOMMU domain [`DRIVER_PCI_DOMID`] with ZERO mapped DMA pages.
     pub fn attach_zero_dma_for_driver(lease: &PciFunctionLease) -> Result<Self, String> {
-        if let Ok(info) = probe_ivrs() {
-            let (guard, _) =
-                Self::attach_amd_driver_inner(&info, lease.target(), |_| Ok((0, 0)), None)?;
+        if let Ok((ivhd, _, _, _)) = probe_ivrs_validated() {
+            let (guard, _) = Self::attach_amd_driver_inner(
+                ivhd.mmio_base,
+                ivhd.qemu_ivrs_oem,
+                lease.target(),
+                |_| Ok((0, 0)),
+                None,
+            )?;
             return Ok(guard);
         }
         let vtd = probe_dmar().map_err(|e| {
@@ -2563,9 +2559,10 @@ impl DriverPciIsolationGuard {
         on_quarantine: impl FnOnce(u64, usize, QuarantineReason) + Send + 'static,
     ) -> Result<Self, String> {
         validate_driver_dma_span(dma_hpa, dma_bytes)?;
-        if let Ok(info) = probe_ivrs() {
+        if let Ok((ivhd, _, _, _)) = probe_ivrs_validated() {
             let (guard, _) = Self::attach_amd_driver_inner(
-                &info,
+                ivhd.mmio_base,
+                ivhd.qemu_ivrs_oem,
                 lease.target(),
                 |_| Ok((dma_hpa, dma_bytes)),
                 Some(Box::new(on_quarantine)),
@@ -2590,9 +2587,10 @@ impl DriverPciIsolationGuard {
     // `canary_pa`) and attaches `lease.target()` into `DRIVER_PCI_DOMID` (AMD-Vi or Intel VT-d)
     // with `PCI_COMMAND` still silenced.
     fn attach_probe_scratch(lease: &PciFunctionLease) -> Result<(Self, u64, u64), String> {
-        if let Ok(info) = probe_ivrs() {
+        if let Ok((ivhd, _, _, _)) = probe_ivrs_validated() {
             let (guard, rings) = Self::attach_amd_driver_inner(
-                &info,
+                ivhd.mmio_base,
+                ivhd.qemu_ivrs_oem,
                 lease.target(),
                 |rings| {
                     let mapped_pa = rings.driver_probe_mapped_pa;

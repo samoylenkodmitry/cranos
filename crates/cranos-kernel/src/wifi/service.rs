@@ -7,6 +7,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::kernel_io_drivers_hotpath::{
     WifiProfileView, WifiScanView, WifiStatusView, write_wifi_status_json_into,
 };
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
+    RedactedWifiProfileDisplay, fnv1a64_opt_nz,
+};
 use cranos_runtime::net_iface::LinkKind;
 use cranos_runtime::net_irq::{ArmOutcome, NicIrqStats};
 use cranos_runtime::wifi::controller::WifiController;
@@ -125,18 +128,6 @@ struct WifiUiSig {
     saved_count: usize,
     ssid_hash: u64,
     err_hash: u64,
-}
-
-fn fnv1a_opt(s: Option<&str>) -> u64 {
-    let Some(s) = s else {
-        return 0;
-    };
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h.max(1)
 }
 
 struct WifiService {
@@ -436,8 +427,8 @@ impl WifiService {
             data_port_open: self.ctrl.is_data_port_open(),
             scan_count: mlme.scan_results().len(),
             saved_count: self.store.profiles().len(),
-            ssid_hash: fnv1a_opt(mlme.current_ssid()),
-            err_hash: fnv1a_opt(self.ctrl.last_error_str()),
+            ssid_hash: fnv1a64_opt_nz(mlme.current_ssid()),
+            err_hash: fnv1a64_opt_nz(self.ctrl.last_error_str()),
         }
     }
 
@@ -460,14 +451,11 @@ impl WifiService {
     }
 
     fn try_autoconnect_from_scan(&mut self, now_ns: u64) {
-        let ssids: Vec<&str> = self
-            .ctrl
-            .mlme()
-            .scan_results()
-            .iter()
-            .map(|b| b.ssid.as_str())
-            .collect();
-        let Some(profile) = self.store.best_match_for_ssids(ssids).cloned() else {
+        let Some(profile) = self
+            .store
+            .best_match_for_ssids(self.ctrl.mlme().scan_results().iter().map(|b| b.ssid.as_str()))
+            .cloned()
+        else {
             return;
         };
         let snonce = match snonce_for_profile(&profile, self.ctrl.hw().mac()) {
@@ -479,7 +467,12 @@ impl WifiService {
         };
         kprintln!(
             "[wifi] Auto-connecting saved profile: {}",
-            profile.redacted_summary()
+            RedactedWifiProfileDisplay {
+                ssid: &profile.ssid,
+                security: profile.credentials.kind_str(),
+                auto_connect: profile.auto_connect,
+                priority: profile.priority,
+            }
         );
         WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
         self.ctrl.connect(profile, snonce, now_ns);
@@ -827,7 +820,12 @@ pub fn connect_saved(ssid: &str) -> Result<(), String> {
     svc.pending_autoconnect = false;
     kprintln!(
         "[wifi] Connecting saved profile: {}",
-        profile.redacted_summary()
+        RedactedWifiProfileDisplay {
+            ssid: &profile.ssid,
+            security: profile.credentials.kind_str(),
+            auto_connect: profile.auto_connect,
+            priority: profile.priority,
+        }
     );
     WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
     svc.ctrl.connect(profile, snonce, cpu::now_nanos());
@@ -848,7 +846,15 @@ fn connect_profile(profile: WifiProfile, save: bool) -> Result<(), String> {
         store::stage_upsert(&mut svc.store, profile.clone())?;
     }
     svc.pending_autoconnect = false;
-    kprintln!("[wifi] Connecting: {}", profile.redacted_summary());
+    kprintln!(
+        "[wifi] Connecting: {}",
+        RedactedWifiProfileDisplay {
+            ssid: &profile.ssid,
+            security: profile.credentials.kind_str(),
+            auto_connect: profile.auto_connect,
+            priority: profile.priority,
+        }
+    );
     WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
     svc.ctrl.connect(profile, snonce, cpu::now_nanos());
     svc.note_ui_change();

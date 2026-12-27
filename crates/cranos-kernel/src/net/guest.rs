@@ -1,5 +1,6 @@
 //! Networking on the BSP. A lease owns both the return path and its pending
 //! packets. Closing the window drops the lease even in the middle of a transfer.
+use core::sync::atomic::{AtomicUsize, Ordering};
 use super::{ETH_TYPE_IPV4, IfaceId, NET_STATE, NetStack, cpu, is_airgap, is_ready};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use cranos_runtime::{
@@ -48,6 +49,23 @@ impl GuestNetSlot {
 type Routers = [Option<GuestNetSlot>; cranos_runtime::guest_memory::SLOTS];
 static ACTIVE: SpinMutex<Routers> =
     SpinMutex::new([const { None }; cranos_runtime::guest_memory::SLOTS]);
+static BOUND_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+fn set_slot(slot: &mut Option<GuestNetSlot>, next: Option<GuestNetSlot>) {
+    let was_bound = matches!(slot.as_ref(), Some(GuestNetSlot::Bound { .. }));
+    let is_bound = matches!(next.as_ref(), Some(GuestNetSlot::Bound { .. }));
+    *slot = next;
+    match (was_bound, is_bound) {
+        (false, true) => {
+            BOUND_SLOTS.fetch_add(1, Ordering::Release);
+        }
+        (true, false) => {
+            BOUND_SLOTS.fetch_sub(1, Ordering::Release);
+        }
+        _ => {}
+    }
+}
+
 fn active() -> SpinMutexGuard<'static, Routers> {
     ACTIVE.lock()
 }
@@ -199,20 +217,23 @@ impl Lease {
             .ok_or("no free network slot")?;
         let hidden = crate::live_window::is_hidden(id.surface);
         if !hidden && let Some(bound) = bind_slot(st, id, web, extra, vr_grant, index) {
-            routers[index] = Some(bound);
+            set_slot(&mut routers[index], Some(bound));
             return Ok(Self(id));
         }
         // Physical link is already up while DHCP is completing: admit a pending lease so
         // Chrome / autostart VMs boot in parallel with DHCP and bind on the first packet.
         if hidden || st.router.interfaces().iter().any(|i| i.link_up) {
-            routers[index] = Some(GuestNetSlot::Pending {
-                id,
-                web,
-                extra,
-                vr_grant,
-                slot_idx: index,
-                asked: false,
-            });
+            set_slot(
+                &mut routers[index],
+                Some(GuestNetSlot::Pending {
+                    id,
+                    web,
+                    extra,
+                    vr_grant,
+                    slot_idx: index,
+                    asked: false,
+                }),
+            );
             return Ok(Self(id));
         }
         Err("Missing network configuration".into())
@@ -235,7 +256,7 @@ impl Drop for Lease {
             .iter_mut()
             .find(|s| s.as_ref().is_some_and(|slot| slot.id() == self.0))
         {
-            *slot = None;
+            set_slot(slot, None);
         }
     }
 }
@@ -268,7 +289,7 @@ pub fn status(id: Binding) -> String {
             None => GuestNetStatusSnapshot::Missing,
         }
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(160);
     write_guest_net_status_json_into(snap, &mut out);
     out
 }
@@ -282,16 +303,20 @@ pub fn has_web(id: Binding) -> bool {
 }
 
 pub fn readable(id: Binding) -> bool {
+    if BOUND_SLOTS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     active().iter().flatten().any(|entry| {
         matches!(entry, GuestNetSlot::Bound { id: owner, router, .. } if *owner == id && router.readable())
     })
 }
 
 pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
-    if is_airgap() {
+    if is_airgap() || BOUND_SLOTS.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let now = cpu::now_nanos() / 1_000_000_000;
+    let now_ns = cpu::now_nanos();
+    let now = now_ns / 1_000_000_000;
     let cur = link_for(st, iface);
     let mut routers = active();
     for slot in routers.iter_mut() {
@@ -309,9 +334,9 @@ pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
             continue;
         }
         if cur != Some(router.link) {
-            *slot = None;
+            set_slot(slot, None);
         } else if router.incoming(packet, now) {
-            talk.packet(cpu::now_nanos());
+            talk.packet(now_ns);
             let id = *id;
             drop(routers);
             crate::svm_uefi::wake_for(id);
@@ -323,6 +348,9 @@ pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
 
 /// When this guest looks at the network card again although nobody wakes it, see [`Talk`].
 pub fn next_look_ns(id: Binding, now_ns: u64) -> Option<u64> {
+    if BOUND_SLOTS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     active().iter().flatten().find_map(|slot| match slot {
         GuestNetSlot::Bound { id: owner, talk, .. } if *owner == id => talk.next_look_ns(now_ns),
         _ => None,
@@ -344,7 +372,7 @@ fn pop_packet(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> Option<usi
             if let Some(st) = st
                 && link_for(st, *slot_iface) != Some(r.link)
             {
-                *slot = None;
+                set_slot(slot, None);
                 return None;
             }
             match r.pop() {
@@ -410,7 +438,7 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
             return Some(0);
         }
         if let Some(bound) = bind_slot(st, *id, *web, *extra, *vr_grant, *slot_idx) {
-            *slot = Some(bound);
+            set_slot(slot, Some(bound));
         } else {
             return Some(0);
         }
@@ -426,13 +454,14 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     };
     let bound_iface = *slot_iface;
     if link_for(st, bound_iface) != Some(r.link) {
-        *slot = None;
+        set_slot(slot, None);
         return None;
     }
-    let Some(dst) = r.outgoing(page, cpu::now_nanos() / 1_000_000_000) else {
+    let now_ns = cpu::now_nanos();
+    let Some(dst) = r.outgoing(page, now_ns / 1_000_000_000) else {
         return Some(0);
     };
-    talk.packet(cpu::now_nanos());
+    talk.packet(now_ns);
     if let Some(route) = st.router.select_egress(Some(bound_iface), dst) {
         if let Some(mac) = route.next_hop_mac {
             if st.send_eth_on(bound_iface, mac, ETH_TYPE_IPV4, page) {

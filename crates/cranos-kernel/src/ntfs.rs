@@ -20,6 +20,9 @@ use cranos_runtime::fs_hotpath::{
 use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     NtfsExtraRecordIds, ntfs_parse_attr_list_into, write_ntfs_root_entry_name_into,
 };
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    NtfsDataRunList, decode_ntfs_data_runs_inline, ntfs_index_block_count, ntfs_parse_vbr_geometry,
+};
 use cranos_runtime::storage_fs_hotpath::{
     NtfsIndexEntryIter, TextPreviewWindow, parse_ntfs_volume_path, write_ntfs_summary_line_into,
     write_ntfs_text_preview_into,
@@ -72,20 +75,6 @@ static mut NTFS_VOLUMES: Vec<NtfsVolume> = Vec::new();
 #[inline]
 fn le16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-#[inline]
-fn le64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
 }
 
 #[inline]
@@ -228,7 +217,7 @@ impl<D: Disk> NtfsVolume<D> {
             return Err("NTFS path is not a directory");
         }
         let hide_meta = mft_num == ROOT_MFT_REC;
-        let mut alloc_runs: Vec<DataRun> = Vec::new();
+        let mut alloc_runs = NtfsDataRunList::new();
         let mut alloc_size = 0u64;
 
         for a in NtfsAttrIter::new(base_rec) {
@@ -242,7 +231,7 @@ impl<D: Disk> NtfsVolume<D> {
             } else if a.attr_type == ATTR_INDEX_ALLOCATION && is_index_attr_name(a.name_utf16le)
                 && let Some((run_bytes, sz)) = ntfs_non_resident_run_slice(&a)
             {
-                decode_ntfs_data_runs_into(run_bytes, &mut alloc_runs);
+                decode_ntfs_data_runs_inline(run_bytes, &mut alloc_runs);
                 alloc_size = alloc_size.max(sz);
             }
         }
@@ -276,7 +265,7 @@ impl<D: Disk> NtfsVolume<D> {
                         && is_index_attr_name(a.name_utf16le)
                         && let Some((run_bytes, sz)) = ntfs_non_resident_run_slice(&a)
                     {
-                        decode_ntfs_data_runs_into(run_bytes, &mut alloc_runs);
+                        decode_ntfs_data_runs_inline(run_bytes, &mut alloc_runs);
                         alloc_size = alloc_size.max(sz);
                     }
                 }
@@ -284,16 +273,14 @@ impl<D: Disk> NtfsVolume<D> {
         }
 
         if !alloc_runs.is_empty() {
-            let total_run_bytes: u64 = alloc_runs
-                .iter()
-                .map(|r| r.clusters.saturating_mul(self.cluster_size as u64))
-                .sum();
-            let eff_bytes = if alloc_size > 0 {
-                alloc_size.min(total_run_bytes)
-            } else {
-                total_run_bytes
-            };
-            let max_blocks = ((eff_bytes as usize) / self.index_block_size).min(512);
+            let runs = alloc_runs.as_slice();
+            let max_blocks = ntfs_index_block_count(
+                runs,
+                self.cluster_size,
+                alloc_size,
+                self.index_block_size,
+                512,
+            );
             let mut stack_blk = [0u8; 4096];
             let mut heap_blk = if self.index_block_size > stack_blk.len() {
                 vec![0u8; self.index_block_size]
@@ -307,7 +294,7 @@ impl<D: Disk> NtfsVolume<D> {
             };
             for bi in 0..max_blocks {
                 let off = (bi as u64) * (self.index_block_size as u64);
-                if self.read_runs_range(&alloc_runs, off, blk).is_err() {
+                if self.read_runs_range(runs, off, blk).is_err() {
                     break;
                 }
                 if &blk[0..4] != b"INDX" {
@@ -341,7 +328,7 @@ impl<D: Disk> NtfsVolume<D> {
         }
         let hide_meta = mft_num == ROOT_MFT_REC;
         let mut raw_entries: Vec<(u64, u8, NtfsDirEntry)> = Vec::new();
-        let mut alloc_runs: Vec<DataRun> = Vec::new();
+        let mut alloc_runs = NtfsDataRunList::new();
         let mut alloc_size = 0u64;
 
         let mut visit_rec = |rec: &[u8]| {
@@ -356,7 +343,7 @@ impl<D: Disk> NtfsVolume<D> {
                     && is_index_attr_name(a.name_utf16le)
                     && let Some((run_bytes, sz)) = ntfs_non_resident_run_slice(&a)
                 {
-                    decode_ntfs_data_runs_into(run_bytes, &mut alloc_runs);
+                    decode_ntfs_data_runs_inline(run_bytes, &mut alloc_runs);
                     alloc_size = alloc_size.max(sz);
                 }
             }
@@ -383,16 +370,14 @@ impl<D: Disk> NtfsVolume<D> {
         }
 
         if !alloc_runs.is_empty() {
-            let total_run_bytes: u64 = alloc_runs
-                .iter()
-                .map(|r| r.clusters.saturating_mul(self.cluster_size as u64))
-                .sum();
-            let eff_bytes = if alloc_size > 0 {
-                alloc_size.min(total_run_bytes)
-            } else {
-                total_run_bytes
-            };
-            let max_blocks = ((eff_bytes as usize) / self.index_block_size).min(512);
+            let runs = alloc_runs.as_slice();
+            let max_blocks = ntfs_index_block_count(
+                runs,
+                self.cluster_size,
+                alloc_size,
+                self.index_block_size,
+                512,
+            );
             let mut stack_blk = [0u8; 4096];
             let mut heap_blk = if self.index_block_size > stack_blk.len() {
                 vec![0u8; self.index_block_size]
@@ -406,7 +391,7 @@ impl<D: Disk> NtfsVolume<D> {
             };
             for bi in 0..max_blocks {
                 let off = (bi as u64) * (self.index_block_size as u64);
-                if self.read_runs_range(&alloc_runs, off, blk).is_err() {
+                if self.read_runs_range(runs, off, blk).is_err() {
                     break;
                 }
                 if &blk[0..4] != b"INDX" {
@@ -482,7 +467,7 @@ impl<D: Disk> NtfsVolume<D> {
             return Err("cannot read NTFS directory as file");
         }
 
-        let mut all_runs: Vec<DataRun> = Vec::new();
+        let mut all_runs = NtfsDataRunList::new();
         let mut total_size: Option<u64> = None;
 
         for a in NtfsAttrIter::new(base_rec) {
@@ -499,7 +484,7 @@ impl<D: Disk> NtfsVolume<D> {
                 if total_size.is_none() || real_sz > total_size.unwrap_or(0) {
                     total_size = Some(real_sz);
                 }
-                decode_ntfs_data_runs_into(run_bytes, &mut all_runs);
+                decode_ntfs_data_runs_inline(run_bytes, &mut all_runs);
             }
         }
 
@@ -534,7 +519,7 @@ impl<D: Disk> NtfsVolume<D> {
                         if total_size.is_none() || real_sz > total_size.unwrap_or(0) {
                             total_size = Some(real_sz);
                         }
-                        decode_ntfs_data_runs_into(run_bytes, &mut all_runs);
+                        decode_ntfs_data_runs_inline(run_bytes, &mut all_runs);
                     }
                 }
             }
@@ -548,7 +533,7 @@ impl<D: Disk> NtfsVolume<D> {
         }
         let avail = (file_size - offset).min(max_len as u64) as usize;
         let mut out = vec![0u8; avail];
-        self.read_runs_range(&all_runs, offset, &mut out)?;
+        self.read_runs_range(all_runs.as_slice(), offset, &mut out)?;
         Ok((out, file_size))
     }
 
@@ -631,42 +616,11 @@ pub fn places<D: Disk>(disk: D, part_byte_start: u64, path: &str) -> Result<Opti
 fn try_mount_ntfs<D: Disk>(disk_idx: D, part_num: usize, part_byte_start: u64) -> Option<NtfsVolume<D>> {
     let mut vbr = [0u8; 512];
     disk_idx.read(part_byte_start, &mut vbr).ok()?;
-    if &vbr[3..11] != b"NTFS    " {
-        return None;
-    }
-    let bytes_per_sec = le16(&vbr, 11) as usize;
-    let secs_per_clus = vbr[13] as usize;
-    if !(512..=4096).contains(&bytes_per_sec)
-        || !bytes_per_sec.is_power_of_two()
-        || secs_per_clus == 0
-        || !secs_per_clus.is_power_of_two()
-    {
-        return None;
-    }
-    let cluster_size = bytes_per_sec * secs_per_clus;
-    let mft_lcn = le64(&vbr, 48);
-    if mft_lcn == 0 {
-        return None;
-    }
-    let raw_mft_sz = vbr[64] as i8;
-    let mft_record_size = if raw_mft_sz > 0 {
-        (raw_mft_sz as usize) * cluster_size
-    } else if raw_mft_sz < 0 && raw_mft_sz >= -16 {
-        1usize << ((-raw_mft_sz) as u32)
-    } else {
-        1024
-    };
-    let raw_idx_sz = vbr[68] as i8;
-    let index_block_size = if raw_idx_sz > 0 {
-        (raw_idx_sz as usize) * cluster_size
-    } else if raw_idx_sz < 0 && raw_idx_sz >= -16 {
-        1usize << ((-raw_idx_sz) as u32)
-    } else {
-        4096
-    };
-    if !(512..=16384).contains(&mft_record_size) || !(512..=65536).contains(&index_block_size) {
-        return None;
-    }
+    let geom = ntfs_parse_vbr_geometry(&vbr)?;
+    let cluster_size = geom.cluster_size;
+    let mft_lcn = geom.mft_lcn;
+    let mft_record_size = geom.mft_record_size;
+    let index_block_size = geom.index_block_size;
 
     // Bootstrap by reading MFT record 0 directly from `mft_lcn` to parse the full `$MFT` runlist
     let mut stack_mft0 = [0u8; 1024];
@@ -834,19 +788,17 @@ pub fn list_dir(path: &str) -> Result<Vec<NtfsDirEntry>, &'static str> {
     let (vol_opt, rel) = parse_ntfs_path(path)?;
     let Some(idx) = vol_opt else {
         // List virtual `/ntfs` root showing mounted NTFS partitions
-        return Ok(vols
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let mut name = String::new();
-                write_ntfs_root_entry_name_into(i, &v.label, &mut name);
-                NtfsDirEntry {
-                    name,
-                    is_dir: true,
-                    size: 0,
-                }
-            })
-            .collect());
+        let mut out = Vec::with_capacity(vols.len());
+        for (i, v) in vols.iter().enumerate() {
+            let mut name = String::with_capacity(24 + v.label.len());
+            write_ntfs_root_entry_name_into(i, &v.label, &mut name);
+            out.push(NtfsDirEntry {
+                name,
+                is_dir: true,
+                size: 0,
+            });
+        }
+        return Ok(out);
     };
     let vol = vols.get(idx).ok_or("NTFS volume index out of range")?;
     let (mft_ref, is_dir) = vol.resolve_path(rel)?;

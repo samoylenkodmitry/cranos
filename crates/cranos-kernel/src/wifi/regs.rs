@@ -995,6 +995,7 @@ const _: () = assert!(TX_CMD_OFFLD_MH_MASK == AX200_TX_CMD_OFFLD_MH_MASK);
 const _: () = assert!(FH_RSCSR_FRAME_SIZE_MSK == AX200_FH_RSCSR_FRAME_SIZE_MSK);
 const _: () = assert!(FH_RSCSR_FRAME_INVALID == AX200_FH_RSCSR_FRAME_INVALID);
 
-pub fn as_bytes<T: Copy>(val: &T) -> &[u8] {
+#[inline]
+pub const fn as_bytes<T: Copy>(val: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((val as *const T) as *const u8, size_of::<T>()) }
 }

@@ -359,10 +359,8 @@ pub(crate) fn cpu_has_rdrand() -> bool {
     supported
 }
 
-pub(crate) fn try_rdrand_u64() -> Option<u64> {
-    if !cpu_has_rdrand() {
-        return None;
-    }
+#[inline]
+fn try_rdrand_u64_hw() -> Option<u64> {
     for _ in 0..16 {
         let val: u64;
         let ok: u8;
@@ -380,6 +378,13 @@ pub(crate) fn try_rdrand_u64() -> Option<u64> {
         }
     }
     None
+}
+
+pub(crate) fn try_rdrand_u64() -> Option<u64> {
+    if !cpu_has_rdrand() {
+        return None;
+    }
+    try_rdrand_u64_hw()
 }
 
 static POOL: SpinMutex<Pool> = SpinMutex::new(Pool::new());
@@ -402,7 +407,10 @@ pub(crate) fn event_time() {
 /// Fills `out`. The error means that these bytes make no key that stays on a disk.
 pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
     let mut words: entropy::Words = [0; 8];
-    let has_words = words.iter_mut().all(|word| try_rdrand_u64().map(|new| *word = new).is_some());
+    let has_words = cpu_has_rdrand()
+        && words
+            .iter_mut()
+            .all(|word| try_rdrand_u64_hw().map(|new| *word = new).is_some());
     let times = [unsafe { core::arch::x86_64::_rdtsc() }, cpu::now_nanos(), EVENTS.load(Ordering::Relaxed)];
     POOL.lock().draw(has_words.then_some(&words), &times, out)
 }

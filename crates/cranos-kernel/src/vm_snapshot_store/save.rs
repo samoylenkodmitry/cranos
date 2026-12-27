@@ -32,7 +32,7 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::{self, LiveVmSnapshot};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -40,6 +40,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
+use cranos_runtime::kernel_audio_acpi_native_hotpath::{
+    StackPreparedKeys, snapshot_index_can_free_place,
+};
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     estimate_snapshot_save_remaining_ns, next_snapshot_chunk_offset, write_prefixed_err_into,
     write_snapshot_mib_err_into,
@@ -154,10 +157,25 @@ pub fn step() -> bool {
         return super::grow::step();
     }
     // A removal of an old copy comes before a new copy of the same program.
-    let mut removals = core::mem::take(&mut *REMOVALS.lock());
-    removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    let removing = !removals.is_empty();
-    REMOVALS.lock().splice(0..0, removals);
+    let mut removals = {
+        let mut guard = REMOVALS.lock();
+        if guard.is_empty() {
+            Vec::new()
+        } else {
+            core::mem::take(&mut *guard)
+        }
+    };
+    let removing = if removals.is_empty() {
+        false
+    } else {
+        removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        if !removals.is_empty() {
+            REMOVALS.lock().splice(0..0, removals);
+            true
+        } else {
+            false
+        }
+    };
     if removing {
         // These works get no step during a removal, because zeros must not land on a copy that the disk still names.
         // Such a work can have the turn for the index, and the removal needs it.
@@ -255,14 +273,57 @@ pub fn cancel(key: &str) {
 
 /// Like [`cancel`] for all copies with such a name.
 pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
-    let keys: Vec<String> = JOBS.lock().iter().map(|job| job.key.clone()).filter(|key| ends(key)).collect();
-    keys.iter().for_each(|key| cancel(key));
+    let mut cancelled_keys: Vec<String> = Vec::new();
+    {
+        let mut jobs = JOBS.lock();
+        if jobs.front().is_some_and(|job| ends(&job.key)) {
+            DONE_MIB.store(0, Ordering::Relaxed);
+        }
+        let mut i = 0usize;
+        while i < jobs.len() {
+            if ends(&jobs[i].key) {
+                if let Some(job) = jobs.remove(i) {
+                    cancelled_keys.push(job.key);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !cancelled_keys.is_empty() {
+        FAILED
+            .lock()
+            .retain(|failed| !cancelled_keys.iter().any(|k| k == failed));
+    }
 }
 
 /// Ends the jobs of prepared programs. A restart does not wait for them.
 pub fn cancel_prepared() {
-    let prepared: Vec<_> = JOBS.lock().iter().filter(|job| job.prepared).map(|job| job.key.clone()).collect();
-    prepared.iter().for_each(|key| cancel(key));
+    let mut cancelled_keys: Vec<String> = Vec::new();
+    {
+        let mut jobs = JOBS.lock();
+        if !jobs.iter().any(|job| job.prepared) {
+            return;
+        }
+        if jobs.front().is_some_and(|job| job.prepared) {
+            DONE_MIB.store(0, Ordering::Relaxed);
+        }
+        let mut i = 0usize;
+        while i < jobs.len() {
+            if jobs[i].prepared {
+                if let Some(job) = jobs.remove(i) {
+                    cancelled_keys.push(job.key);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !cancelled_keys.is_empty() {
+        FAILED
+            .lock()
+            .retain(|failed| !cancelled_keys.iter().any(|k| k == failed));
+    }
 }
 
 /// The last eject before a restart waits for these works. [`step`] and [`crate::prepare::poll`] bring each one to its
@@ -292,7 +353,7 @@ pub fn abandon() {
 }
 
 fn prefixed_err(prefix: &str, err: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(prefix.len() + err.len());
     write_prefixed_err_into(&mut out, prefix, err);
     out
 }
@@ -426,13 +487,15 @@ async fn write(source: Source) -> Result<(), String> {
     BEGAN_NS.store(began, Ordering::Relaxed);
     DONE_MIB.store(0, Ordering::Relaxed);
     if key.is_empty() || key.len() > 128 {
-        return Err("invalid name".to_string());
+        return Err(String::from("invalid name"));
     }
     let head = Head::new(&key, about).await?;
     let mut out = Output::open().await?;
     super::closed::look(out.number).await;
     if out.store(|store| store.index.is_held(&key))? {
-        return Err("the disk has an older memory of this program, and this computer has no key for it".to_string());
+        return Err(String::from(
+            "the disk has an older memory of this program, and this computer has no key for it",
+        ));
     }
     // The new copy can need the place of another one. A program that starts now may still read it.
     // Such a start ends before the last eject.
@@ -445,7 +508,7 @@ async fn write(source: Source) -> Result<(), String> {
     let count = memory.chunks();
     let (offsets, most_bytes) = head.places(&vec![CHUNK as u32; count])?;
     if offsets.len() != count {
-        return Err("snapshot chunk count mismatch".to_string());
+        return Err(String::from("snapshot chunk count mismatch"));
     }
     let first = offsets.first().copied().unwrap_or(most_bytes);
     let find = |index: &mut SnapshotStoreIndex, capacity: u64| {
@@ -454,7 +517,20 @@ async fn write(source: Source) -> Result<(), String> {
         (!is_refused).then(|| index.free_place(capacity, most_bytes, &key, rank == Rank::System)).flatten()
     };
     let mut place = None;
-    if out.store(|store| find(&mut store.index.clone(), store.capacity))?.is_some() {
+    let can_free_place = out.store(|store| {
+        let is_refused = rank == Rank::Prepared
+            && store.index.has_version(&key, version)
+            && !store.index.is_prepared(&key);
+        !is_refused
+            && snapshot_index_can_free_place(
+                &store.index,
+                store.capacity,
+                most_bytes,
+                &key,
+                rank == Rank::System,
+            )
+    })?;
+    if can_free_place {
         place = out.change_index(|store| find(&mut store.index, store.capacity)).await?;
     }
     let has_older = rank == Rank::System && super::has_slot(&key);
@@ -505,7 +581,7 @@ async fn write(source: Source) -> Result<(), String> {
         {
             let (len, sha256) = (packed.len, packed.sha256);
             if at + u64::from(len) > room {
-                return Err("the memory of the copy changed".to_string());
+                return Err(String::from("the memory of the copy changed"));
             }
             writer.add(out.ranges(place + at, len as usize)?, packed).map_err(failed)?;
             blocks.push(Block { len, sha256 });
@@ -560,7 +636,7 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
             });
             let Some((place, _)) = place.await? else {
                 super::change_note(key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
-                return Err("no free place for a prepared program".to_string());
+                return Err(String::from("no free place for a prepared program"));
             };
             place
         }
@@ -572,7 +648,7 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
             place
                 .await?
                 .ok_or_else(|| {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(48);
                     write_snapshot_mib_err_into(&mut msg, "no free place for ", byte_len);
                     msg
                 })?
@@ -581,7 +657,8 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
         Rank::Person => {
             let place = out.change_index(|store| {
                 // Nobody misses a prepared program, and CranOS makes a system again.
-                let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
+                let mut quiet = StackPreparedKeys::new();
+                quiet.collect_prepared(&store.index.notes);
                 let (place, mut removed) = store.index.make_room(store.capacity, byte_len, key)?;
                 removed.retain(|key| !quiet.contains(key));
                 Some((place, removed))
@@ -589,7 +666,7 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
             let place = place.await?;
             let (place, removed) = place.ok_or_else(|| {
                 let prefix = prefixed_err(STORE_FILE_PATH, " is too small for ");
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(prefix.len() + 24);
                 write_snapshot_mib_err_into(&mut msg, &prefix, byte_len);
                 msg
             })?;
@@ -651,7 +728,7 @@ impl Output {
 
     fn ranges(&self, at: u64, len: usize) -> Result<Vec<(u64, usize)>, String> {
         let ranges = self.store(|store| store.translate_slices(at, len))?;
-        ranges.ok_or_else(|| "snapshot store write out of extent bounds".to_string())
+        ranges.ok_or_else(|| String::from("snapshot store write out of extent bounds"))
     }
 
     pub(super) async fn read(&mut self, at: u64, len: usize) -> Result<Vec<u8>, String> {

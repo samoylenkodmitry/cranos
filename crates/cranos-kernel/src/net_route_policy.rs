@@ -1,14 +1,12 @@
 //! Kernel status and self-test endpoints for the multi-interface MAC-bound network routing policy
 //! (`GET /net/routes/policy`, `POST /net/routes/policy/selftest`).
 
-use alloc::format;
 use alloc::string::String;
 
-use cranos_runtime::net_route_policy::{
-    METRIC_LOOPBACK, METRIC_PHYSICAL_ETHERNET, METRIC_USB_EXPLICIT_UPLINK,
-    METRIC_USB_PERIPHERAL_DIRECT, METRIC_WIFI_STATION, NET_ROUTE_POLICY_ABI_VERSION,
-    NetRouteSelftestReport, run_selftest,
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    write_net_route_policy_selftest_json_into, write_net_route_policy_status_json_into,
 };
+use cranos_runtime::net_route_policy::{NetRouteSelftestReport, run_selftest};
 
 use crate::sync::SpinMutex;
 
@@ -28,38 +26,21 @@ impl NetRoutePolicyState {
 
 static STATE: SpinMutex<NetRoutePolicyState> = SpinMutex::new(NetRoutePolicyState::new());
 
-fn format_selftest_report(report: &NetRouteSelftestReport) -> String {
-    format!(
-        "{{\"passed\":{},\"usb_before_ethernet_verified\":{},\"failover_failback_verified\":{},\"multi_peer_routing_verified\":{},\"adversarial_probes_tested\":{},\"adversarial_probes_denied\":{},\"unauthorized_hijacks\":{},\"hotplug_churn_cycles\":{},\"persistence_roundtrip_verified\":{},\"secret_redaction_verified\":{}}}",
-        report.passed,
-        report.usb_before_ethernet_verified,
-        report.failover_failback_verified,
-        report.multi_peer_routing_verified,
-        report.adversarial_probes_tested,
-        report.adversarial_probes_denied,
-        report.unauthorized_hijacks,
-        report.hotplug_churn_cycles,
-        report.persistence_roundtrip_verified,
-        report.secret_redaction_verified,
-    )
-}
-
 /// JSON policy status payload for `GET /net/routes/policy`.
 pub fn status_json() -> String {
-    let net_ready = crate::net::is_ready();
-    let airgap_mode = crate::net::is_airgap();
     let (selftest_runs, last_selftest) = {
         let guard = STATE.lock();
         (guard.selftest_runs, guard.last_selftest)
     };
-    let last_json = match last_selftest {
-        Some(ref report) => format_selftest_report(report),
-        None => String::from("null"),
-    };
-
-    format!(
-        "{{\"ok\":true,\"abi_version\":\"{NET_ROUTE_POLICY_ABI_VERSION:#018x}\",\"profile_store_magic\":\"CRNNET01\",\"mac_binding_strict\":true,\"usb_peripheral_never_default\":true,\"primary_lan_collision_guard\":true,\"passphrases_redacted\":true,\"net_ready\":{net_ready},\"airgap_mode\":{airgap_mode},\"metrics\":{{\"loopback\":{METRIC_LOOPBACK},\"physical_ethernet\":{METRIC_PHYSICAL_ETHERNET},\"wifi_station\":{METRIC_WIFI_STATION},\"usb_explicit_uplink\":{METRIC_USB_EXPLICIT_UPLINK},\"usb_peripheral_direct\":{METRIC_USB_PERIPHERAL_DIRECT}}},\"selftest_runs\":{selftest_runs},\"last_selftest\":{last_json}}}\n"
-    )
+    let mut out = String::with_capacity(896);
+    write_net_route_policy_status_json_into(
+        &mut out,
+        crate::net::is_ready(),
+        crate::net::is_airgap(),
+        selftest_runs,
+        last_selftest.as_ref(),
+    );
+    out
 }
 
 /// Run the deterministic multi-interface routing policy self-test for
@@ -72,12 +53,13 @@ pub fn selftest_json() -> String {
         guard.last_selftest = Some(report);
         guard.selftest_runs
     };
-    let net_ready = crate::net::is_ready();
-    let airgap_mode = crate::net::is_airgap();
-    let report_json = format_selftest_report(&report);
-
-    format!(
-        "{{\"ok\":{},\"selftest_runs\":{selftest_runs},\"net_ready\":{net_ready},\"airgap_mode\":{airgap_mode},\"report\":{report_json}}}\n",
-        report.passed
-    )
+    let mut out = String::with_capacity(512);
+    write_net_route_policy_selftest_json_into(
+        &mut out,
+        selftest_runs,
+        crate::net::is_ready(),
+        crate::net::is_airgap(),
+        &report,
+    );
+    out
 }

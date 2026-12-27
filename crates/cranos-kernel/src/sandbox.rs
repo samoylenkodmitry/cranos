@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_bridge_winagent_net_hotpath::scan_nonzero_qwords_first_n;
 use cranos_runtime::kernel_session_docs_hotpath::{
     self as rt_sandbox, SandboxFaultView, SandboxResultView, SandboxRunView, clean_asm_source_into,
     decode_sandbox_pf_error_into, format_bytes_hex_spaced_into, format_sandbox_result_json_into,
@@ -175,7 +176,7 @@ pub fn is_ready() -> bool {
 }
 
 pub fn summary_line() -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     format_sandbox_summary_into(
         is_ready(),
         SANDBOX_NX_ENABLED.load(Ordering::Relaxed),
@@ -188,7 +189,7 @@ pub fn summary_line() -> String {
 }
 
 fn decode_pf_error(err: u64, cr2: u64) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     decode_sandbox_pf_error_into(err, cr2, &mut out);
     out
 }
@@ -198,7 +199,7 @@ fn build_patch_hint(fault: &FaultInfo, pf_reason: &str) -> String {
 }
 
 fn format_bytes_hex(bytes: &[u8]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
     format_bytes_hex_spaced_into(bytes, &mut out);
     out
 }
@@ -400,7 +401,8 @@ fn check_exchange() -> bool {
         let Ok(code) = ring0::assemble_x86_64(program) else {
             return false;
         };
-        plan.code_segs = alloc::vec![(0, code.len(), 16, code.len())];
+        plan.code_segs.clear();
+        plan.code_segs.push((0, code.len(), 16, code.len()));
         plan.total_code_bytes = code.len();
         let result = exec_with_exchange(&code, &plan, [73, 0, 0, 0], &mut bytes, 50);
         if fails {
@@ -470,14 +472,7 @@ fn run_prepared_ring3(
             let qwords = unsafe {
                 core::slice::from_raw_parts(data_phys as *const u64, SANDBOX_DATA_SIZE / 8)
             };
-            for (idx, &v) in qwords.iter().enumerate() {
-                if v != 0 {
-                    scratch_nonzero.push((idx * 8, v));
-                    if scratch_nonzero.len() >= 8 {
-                        break;
-                    }
-                }
-            }
+            scan_nonzero_qwords_first_n(qwords, 8, &mut scratch_nonzero);
             Ok(SandboxRun {
                 rax,
                 elapsed_ns,
@@ -695,7 +690,7 @@ pub fn format_result_json(res: &Result<SandboxRun, SandboxError>) -> String {
             patch_hint: &f.patch_hint,
         }),
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     format_sandbox_result_json_into(&view, &mut out);
     out
 }

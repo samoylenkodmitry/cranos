@@ -178,3 +178,21 @@ fn display_refresh_replaces_cached_inventory_and_rejects_duplicate_reply() {
     // Replaying the consumed refresh reply is still rejected.
     assert!(bridge.push_service_rx(&msg2).is_err());
 }
+
+#[test]
+fn append_json_into_preserves_enclosing_json_prefix() {
+    let inventory = DisplayInventory::decode(&snapshot()).unwrap();
+    let mut out = String::from(r#"{"running":true,"display_outputs":"#);
+    inventory.append_json_into(&mut out);
+    out.push_str(r#","display_clients":[]}"#);
+
+    let expected = format!(
+        r#"{{"running":true,"display_outputs":{},"display_clients":[]}}"#,
+        inventory.json()
+    );
+    assert_eq!(out, expected);
+
+    // write_json_into retains overwrite semantics for callers reusing a scratch buffer.
+    inventory.write_json_into(&mut out);
+    assert_eq!(out, inventory.json());
+}

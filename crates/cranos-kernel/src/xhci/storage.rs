@@ -13,6 +13,7 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::sync::atomic::AtomicUsize;
 use core::task::{Context, Poll, Waker};
+use cranos_runtime::kernel_bridge_winagent_net_hotpath::xhci_msc_capacity_mib;
 use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     StickOpenRetry, XhciTransferMatch, build_xhci_bulk_ep_context, build_xhci_bulk_input_flags,
     build_xhci_bulk_trb_control, build_xhci_ep_cmd_control, decide_stick_open_retry,
@@ -290,7 +291,7 @@ impl Stick {
                     shape.name,
                     self.number,
                     format_port(self.port, self.route),
-                    shape.sectors.saturating_mul(shape.sector as u64) >> 20,
+                    xhci_msc_capacity_mib(shape.sectors, shape.sector),
                     shape.sector,
                 );
                 State::Open(shape)
@@ -649,6 +650,26 @@ fn submit(number: usize, offset: u64, len: usize, first: bool) -> Reply {
     reply
 }
 
+fn submit_checked(number: usize, offset: u64, len: usize, first: bool) -> Result<Reply, &'static str> {
+    let stick = sticks().find(|stick| stick.number == number);
+    if stick.as_ref().is_some_and(|s| s.stuck) {
+        return Err("the USB disk does not answer");
+    }
+    let (answer, reply) = Answer::new();
+    if let Some(stick) = stick
+        && stick.shape().is_some()
+        && crate::core_tls::is_bsp()
+    {
+        let request = Request { offset, len, answer };
+        if first {
+            stick.queue.push_front(request);
+        } else {
+            stick.queue.push_back(request);
+        }
+    }
+    Ok(reply)
+}
+
 /// Reads bytes in later turns of the desktop core.
 pub fn read(number: usize, offset: u64, len: usize) -> Reply {
     submit(number, offset, len, false)
@@ -660,10 +681,7 @@ pub fn read_bytes(number: usize, offset: u64, target: &mut [u8]) -> Result<(), &
     const SLOW: &str = "the USB disk does not answer";
     let mut at = offset;
     for part in target.chunks_mut(PIECE) {
-        if sticks().any(|stick| stick.number == number && stick.stuck) {
-            return Err(SLOW);
-        }
-        let reply = submit(number, at, part.len(), true);
+        let reply = submit_checked(number, at, part.len(), true)?;
         let end = cpu::now_nanos().saturating_add(PATIENCE);
         let data = loop {
             if let Some(outcome) = reply.take() {

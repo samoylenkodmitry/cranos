@@ -10,7 +10,7 @@
 //!
 //! The copy lies in RAM. It can hold the logins of a person, so it goes to a disk only encrypted, see [`disk`].
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +18,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::clock_rate::Moment;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_tcp::LocalTcpServer;
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    stored_guest_hash_buf_cap, write_disk_no_stamp_err_into,
+    write_stored_guest_proc_mismatch_err_into, write_win_snapshot_error_into,
+};
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     StoredGuestStatusView, disk_rev_tag_path, encode_hex_16_stack, push_own_disk_tag_into,
     write_disk_rev_tag_into, write_prefixed_err_into, write_stored_guest_describe_into,
@@ -114,10 +118,7 @@ pub(super) fn source_of(
     }
     let stamp = stamp.map_err(|err| {
         let mut msg = String::with_capacity(28 + path.len() + err.len());
-        msg.push_str("the disk ");
-        msg.push_str(path);
-        msg.push_str(" has no stamp: ");
-        msg.push_str(&err);
+        write_disk_no_stamp_err_into(&mut msg, path, &err);
         msg
     })?;
     let mut disk_rev_tag = String::new();
@@ -145,9 +146,12 @@ fn disk_stamp(disk: usize) -> Result<String, String> {
         read
     };
     let starts = partitions(&mut first)?;
-    let mut sums = table.to_vec();
+    let mut sums = Vec::with_capacity(512 + starts.len().saturating_mul(8192));
+    sums.extend_from_slice(&table);
     for start in starts {
-        sums.extend(crate::ntfs::restart_pages(disk, start).unwrap_or_default());
+        if let Some(pages) = crate::ntfs::restart_pages(disk, start) {
+            sums.extend_from_slice(&pages);
+        }
     }
     let sum = sha256_bytes(&sums);
     let head: [u8; 16] = core::array::from_fn(|i| sum[i]);
@@ -173,9 +177,8 @@ pub(super) fn find(
         return Err(String::from("only one of them has a network card"));
     }
     if wish.processors.is_some_and(|count| count != copy.processors()) {
-        let mut msg = String::new();
-        let count_s = copy.processors().to_string();
-        write_prefixed_err_into(&mut msg, "the stored one has another number of processors: ", &count_s);
+        let mut msg = String::with_capacity(64);
+        write_stored_guest_proc_mismatch_err_into(&mut msg, copy.processors());
         return Err(msg);
     }
     let wanted = source_of(firmware, disk, ram_bytes)?;
@@ -192,7 +195,9 @@ pub(super) fn find(
             {
                 forget();
             }
-            Err(why.to_string())
+            let mut msg = String::with_capacity(96);
+            write_win_snapshot_error_into(&mut msg, &why);
+            Err(msg)
         }
     }
 }
@@ -258,7 +263,9 @@ pub(super) fn keep(
             .collect(),
         cow_pages: Vec::new(),
     };
-    let frames: Vec<_> = ram.iter().chain(&picture).copied().collect();
+    let mut frames = Vec::with_capacity(ram.len() + picture.len());
+    frames.extend_from_slice(&ram);
+    frames.extend_from_slice(&picture);
     if !mem::keep_guest_frames(guest.vm_id, &frames) {
         return Err(String::from("a part of the memory belongs to somebody else"));
     }
@@ -505,7 +512,11 @@ impl StoredGuest {
 
     /// One number for all bytes of the copy. A test proves with it that no container writes here.
     fn hash(&self) -> [u8; 32] {
-        let mut sums = Vec::new();
+        let mut sums = Vec::with_capacity(stored_guest_hash_buf_cap(
+            self.ram.len(),
+            self.picture.len(),
+            self.changed_pages(),
+        ));
         for &(_, frame) in self.ram.iter().chain(&self.picture) {
             let bytes = unsafe { core::slice::from_raw_parts(frame as *const u8, PAGE_2M as usize) };
             sums.extend_from_slice(&sha256_bytes(bytes));

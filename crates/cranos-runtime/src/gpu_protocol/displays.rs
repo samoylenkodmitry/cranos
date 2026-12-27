@@ -206,9 +206,8 @@ impl DisplayInventory {
         Ok(Self { total, items })
     }
 
-    /// Writes display inventory JSON into `out` (reusing capacity; no EDID text crosses bridge).
-    pub fn write_json_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends display inventory JSON to `out` without clearing existing bytes.
+    pub fn append_json_into(&self, out: &mut String) {
         out.reserve(64 + self.items.len() * 160);
         write!(out, r#"{{"total":{},"items":["#, self.total).unwrap();
         for (i, c) in self.items.iter().enumerate() {
@@ -238,6 +237,12 @@ impl DisplayInventory {
             out.push_str("]}");
         }
         out.push_str("]}");
+    }
+
+    /// Writes display inventory JSON into `out` (clearing `out` and reusing capacity; no EDID text crosses bridge).
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
     }
 
     /// Emit only numbers and fixed strings. No EDID text crosses the bridge.

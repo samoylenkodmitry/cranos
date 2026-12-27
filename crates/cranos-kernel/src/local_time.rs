@@ -2,7 +2,6 @@
 //! certificates, and the local time of the desktop. The hardware clock stays in UTC.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -10,6 +9,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::kernel_audio_acpi_native_hotpath::{
+    extract_readdir_dir_names_into, format_ext4_vol_link_stack, write_service_vfs_path_bytes_into,
+};
 use cranos_runtime::kernel_core_loop_hotpath::{
     LocalTimeStatusSnapshot, write_local_time_status_json_into, write_menu_clock_text_into,
     write_utc_datetime_into, write_zone_label_into,
@@ -17,7 +19,7 @@ use cranos_runtime::kernel_core_loop_hotpath::{
 use cranos_runtime::sntp::{self, Judge, NetworkClock, SntpSample};
 use cranos_runtime::time_zone::{self, DateTime, Zone};
 use cranos_runtime::unix_clock::UnixClock;
-use cranos_runtime::vfs_bridge::{OP_READDIR, OP_READLINK, STATUS_OK, unpack_readdir_page};
+use cranos_runtime::vfs_bridge::{OP_READDIR, OP_READLINK, STATUS_OK};
 use cranos_runtime::zone_search::{self, Disks, LINK};
 
 use crate::sync::SpinMutex;
@@ -75,16 +77,39 @@ pub fn find_zone() {
         SEARCH.lock().question = Question::Due;
         return;
     }
-    let links = (0..ext4::volume_count()).filter_map(|vol| ext4::link_target(&format!("vol{vol}:{LINK}")));
-    add_zones(links.filter_map(|target| Zone::from_link(&target)).collect());
+    let mut path_buf = [0u8; 64];
+    let mut stack_zones = [Zone::UTC; 8];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<Zone> = Vec::new();
+    for vol in 0..ext4::volume_count() {
+        let Some(link_path) = format_ext4_vol_link_stack(vol, LINK, &mut path_buf) else {
+            continue;
+        };
+        if let Some(target) = ext4::link_target(link_path)
+            && let Some(zone) = Zone::from_link(&target)
+        {
+            if stack_len < stack_zones.len() {
+                stack_zones[stack_len] = zone;
+                stack_len += 1;
+            } else {
+                overflow.push(zone);
+            }
+        }
+    }
+    if stack_len > 0 {
+        add_zones(&stack_zones[..stack_len]);
+    }
+    if !overflow.is_empty() {
+        add_zones(&overflow);
+    }
     SEARCH.lock().question = Question::Due;
 }
 
-fn add_zones(zones: Vec<Zone>) {
-    for zone in &zones {
+fn add_zones(zones: &[Zone]) {
+    for zone in zones {
         kprintln!("[time] a Linux system on the disk uses the zone {}", zone.name());
     }
-    FOUND.lock().extend(zones);
+    FOUND.lock().extend_from_slice(zones);
 }
 
 /// The zone of the Linux systems on this computer.
@@ -112,7 +137,7 @@ pub fn poll(shared: &Shared) -> bool {
         Service::Reads(work) => {
             if let Poll::Ready(zones) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 search.service = Service::Asked;
-                add_zones(zones);
+                add_zones(&zones);
                 // The new zones can differ from the first one.
                 if search.question == Question::Done {
                     search.question = Question::Due;
@@ -168,8 +193,11 @@ struct ServiceDisks;
 impl ServiceDisks {
     /// `limit` is the number of bytes in the answer.
     async fn ask(volume: &str, op: u16, limit: u32, path: &str) -> Option<Vec<u8>> {
-        let path = format!("/{volume}{path}").into_bytes();
-        let reply = storage_bridge::execute_vfs2_rpc_async(volume, false, op, 0, limit, 0, 0, path).await.ok()?;
+        let mut req_path = Vec::with_capacity(1 + volume.len() + path.len());
+        write_service_vfs_path_bytes_into(volume, path, &mut req_path);
+        let reply = storage_bridge::execute_vfs2_rpc_async(volume, false, op, 0, limit, 0, 0, req_path)
+            .await
+            .ok()?;
         (reply.status == STATUS_OK).then_some(reply.payload)
     }
 }
@@ -180,9 +208,14 @@ impl Disks for ServiceDisks {
     }
 
     async fn folders(&self, volume: &str) -> Vec<String> {
-        let page = Self::ask(volume, OP_READDIR, 64 * 1024, "").await.unwrap_or_default();
-        let entries = unpack_readdir_page(&page).unwrap_or_default();
-        entries.into_iter().filter(|entry| entry.is_dir).map(|entry| entry.name).collect()
+        let Some(page) = Self::ask(volume, OP_READDIR, 64 * 1024, "").await else {
+            return Vec::new();
+        };
+        let mut dirs = Vec::new();
+        if extract_readdir_dir_names_into(&page, &mut dirs).is_err() {
+            dirs.clear();
+        }
+        dirs
     }
 }
 

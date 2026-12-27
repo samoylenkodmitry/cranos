@@ -1,6 +1,9 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use alloc::vec::Vec;
 use cranos_runtime::guest_keyboard::{GuestKey, Layouts, linux_code};
+use cranos_runtime::kernel_bridge_winagent_net_hotpath::{
+    ring_len, ring_next, ring_prev, us_ascii_hid_usage,
+};
 use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     NamedKeyTag, SerialKeyTarget, char_implies_us_shift, decode_com1_serial_byte,
     hotkey_token_for_char, hotkey_token_for_named, named_key_from_usb_usage,
@@ -234,7 +237,7 @@ impl RingQueue {
     }
 
     fn len(&self) -> usize {
-        (self.tail + QUEUE_CAP - self.head) % QUEUE_CAP
+        ring_len(self.head, self.tail, QUEUE_CAP)
     }
 
     fn pending(&self) -> u32 {
@@ -247,7 +250,7 @@ impl RingQueue {
         if let InputEvent::MouseMove { dx, dy } = ev
             && self.head != self.tail
         {
-            let prev = (self.tail + QUEUE_CAP - 1) % QUEUE_CAP;
+            let prev = ring_prev(self.tail, QUEUE_CAP);
             if let Some(Entry::Event {
                 event: InputEvent::MouseMove {
                     dx: ref mut pdx,
@@ -265,9 +268,9 @@ impl RingQueue {
     }
 
     fn push_entry(&mut self, entry: Entry) {
-        let next = (self.tail + 1) % QUEUE_CAP;
+        let next = ring_next(self.tail, QUEUE_CAP);
         if next == self.head {
-            self.head = (self.head + 1) % QUEUE_CAP;
+            self.head = ring_next(self.head, QUEUE_CAP);
             // Nobody reads the event. The state of the keys still follows it.
             if let Some(entry) = self.buf[next].take() {
                 self.events(entry);
@@ -286,7 +289,7 @@ impl RingQueue {
                 self.press(usage, true, false)
             } else {
                 let entry = self.buf[self.head].take();
-                self.head = (self.head + 1) % QUEUE_CAP;
+                self.head = ring_next(self.head, QUEUE_CAP);
                 self.events(entry?)
             };
         }
@@ -365,7 +368,7 @@ impl RingQueue {
                     _ => {}
                 }
             }
-            idx = (idx + 1) % QUEUE_CAP;
+            idx = ring_next(idx, QUEUE_CAP);
         }
     }
 
@@ -590,7 +593,8 @@ pub fn guest_key(&KeyedEvent { event, usage, repeat, .. }: &KeyedEvent) -> Optio
 /// Linux code of a key by its character in the US layout or by its name.
 fn us_linux_code(key: KeyCode) -> Option<u32> {
     let usage = match key {
-        KeyCode::Char(c) => Layout::us().find_char(c).map(|(usage, ..)| usage),
+        KeyCode::Char(c) => us_ascii_hid_usage(c)
+            .or_else(|| Layout::us().find_char(c).map(|(usage, ..)| usage)),
         key => key.named_tag().map(usb_usage_from_named_key),
     };
     usage.and_then(linux_code)

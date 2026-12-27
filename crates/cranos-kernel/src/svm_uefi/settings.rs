@@ -4,6 +4,9 @@
 
 use core::cell::RefCell;
 
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    uefi_file_range_fits, uefi_sector_span, write_win_not_closed_err_into,
+};
 use cranos_runtime::registry::{File, Registry};
 use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::windows_container::{
@@ -35,7 +38,11 @@ impl UefiDiskSet {
         for start in partitions(|sector, to| (&layer).read(sector * NVME_SECTOR_BYTES, to).is_ok())? {
             let Some(software) = places(&layer, start, SOFTWARE)? else { continue };
             // Windows writes the last settings when it closes its disk.
-            let not_closed = |why| format!("Windows was not shut down completely. {why}");
+            let not_closed = |why: &str| {
+                let mut msg = String::with_capacity(40 + why.len());
+                write_win_not_closed_err_into(&mut msg, why);
+                msg
+            };
             if let Some(why) = windows_disk(&layer, 0, start).closes(FsKind::Ntfs, true) {
                 return Err(not_closed(why));
             }
@@ -55,26 +62,45 @@ impl UefiDiskSet {
 /// A disk of the guest with its changed blocks.
 struct Layer<'a>(RefCell<(&'a mut GuestDisk, &'a mut CowBudget)>);
 
-impl Layer<'_> {
-    /// Whole sectors around the bytes from `at`, and the place of the first byte in them.
-    fn sectors(at: u64, len: usize) -> (u64, usize, Vec<u8>) {
-        let skip = (at % NVME_SECTOR_BYTES) as usize;
-        let bytes = (skip + len).next_multiple_of(NVME_SECTOR_BYTES as usize);
-        (at / NVME_SECTOR_BYTES, skip, alloc::vec![0; bytes])
-    }
+const STACK_SECTOR_BYTES: usize = 4096;
 
+impl Layer<'_> {
     fn write(&self, at: u64, from: &[u8]) -> Result<(), &'static str> {
-        let (first, skip, mut sectors) = Self::sectors(at, from.len());
+        let (first, skip, bytes) = uefi_sector_span(at, from.len(), NVME_SECTOR_BYTES)
+            .ok_or("CranOS cannot read the disk of the guest")?;
+        if bytes <= STACK_SECTOR_BYTES {
+            let mut stack = [0u8; STACK_SECTOR_BYTES];
+            let sectors = &mut stack[..bytes];
+            self.read(first * NVME_SECTOR_BYTES, sectors)?;
+            sectors[skip..skip + from.len()].copy_from_slice(from);
+            let (disk, budget) = &mut *self.0.borrow_mut();
+            return disk
+                .write_sectors_budgeted(first, sectors, budget, Blocks::Now)
+                .map_err(|_| "CranOS has no memory for the settings of Windows");
+        }
+        let mut sectors = alloc::vec![0u8; bytes];
         self.read(first * NVME_SECTOR_BYTES, &mut sectors)?;
         sectors[skip..skip + from.len()].copy_from_slice(from);
         let (disk, budget) = &mut *self.0.borrow_mut();
-        disk.write_sectors_budgeted(first, &sectors, budget, Blocks::Now).map_err(|_| "CranOS has no memory for the settings of Windows")
+        disk.write_sectors_budgeted(first, &sectors, budget, Blocks::Now)
+            .map_err(|_| "CranOS has no memory for the settings of Windows")
     }
 }
 
 impl Disk for &Layer<'_> {
     fn read(&self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
-        let (first, skip, mut sectors) = Layer::sectors(at, to.len());
+        let (first, skip, bytes) = uefi_sector_span(at, to.len(), NVME_SECTOR_BYTES)
+            .ok_or("CranOS cannot read the disk of the guest")?;
+        if bytes <= STACK_SECTOR_BYTES {
+            let mut stack = [0u8; STACK_SECTOR_BYTES];
+            let sectors = &mut stack[..bytes];
+            if !self.0.borrow_mut().0.read_sectors(first, sectors, Blocks::Now) {
+                return Err("CranOS cannot read the disk of the guest");
+            }
+            to.copy_from_slice(&sectors[skip..skip + to.len()]);
+            return Ok(());
+        }
+        let mut sectors = alloc::vec![0u8; bytes];
         if !self.0.borrow_mut().0.read_sectors(first, &mut sectors, Blocks::Now) {
             return Err("CranOS cannot read the disk of the guest");
         }
@@ -97,7 +123,7 @@ impl LayerFile<'_, '_> {
         mut part: impl FnMut(u64, core::ops::Range<usize>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         const SHORT: &str = "a settings file of Windows is too short";
-        if at + len as u64 > self.places.size {
+        if !uefi_file_range_fits(at, len, self.places.size) {
             return Err(SHORT);
         }
         let mut done = 0;

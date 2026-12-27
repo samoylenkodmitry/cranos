@@ -11,6 +11,7 @@ use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHa
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     write_link_open_error_into, write_link_page_rel_into,
 };
+use cranos_runtime::kernel_audio_acpi_native_hotpath::link_missing_handler_note;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::opens_of;
 use cranos_runtime::system_config::container_key_eq;
@@ -54,13 +55,8 @@ pub fn resolve(media: MediaType) -> IntentResolution {
     resolve_media(media, None, &cfg.intents, &live_window::catalog(), &programs)
 }
 
-fn installed(key: &str) -> Option<(usize, Entry)> {
-    let catalog = live_window::catalog();
-    catalog
-        .iter()
-        .enumerate()
-        .find(|(_, e)| container_key_eq(e, key))
-        .map(|(at, e)| (at, e.clone()))
+fn find_installed(catalog: &[Entry], key: &str) -> Option<usize> {
+    catalog.iter().position(|e| container_key_eq(e, key))
 }
 
 fn has_network(target: &IntentTarget) -> bool {
@@ -85,11 +81,7 @@ pub fn poll(shared: &Shared) -> bool {
     };
     let found = resolve(request.link.media);
     let Some(chosen) = found.candidates.into_iter().find(|c| c.target == found.default) else {
-        let note = match request.link.media {
-            MediaType::MailLink => "No program here opens mail addresses. App Installer has mail programs.",
-            _ => "No program here opens web addresses. App Installer has browsers.",
-        };
-        say(shared, note.into());
+        say(shared, String::from(link_missing_handler_note(request.link.media)));
         return true;
     };
     let sender = live_window::trusted_label(request.sender, request.launch_id);
@@ -155,13 +147,18 @@ fn start(shared: &Shared, question: &Question, waited: bool) {
         IntentTarget::Native(_) => return,
         IntentTarget::Container { key } => {
             // Before a look at the image, the desktop does not know if the program takes links.
-            let opened = installed(key).ok_or_else(|| String::from("it is not installed")).and_then(|(index, entry)| {
-                let image = open_wait::image(index, &entry, waited);
-                if image == Image::Later {
-                    return open_wait::hold(&entry, Open::Link(question.clone()), "The address").map(Some);
-                }
-                open_in_container(index, &entry, image, request).map(|()| None)
-            });
+            let catalog = live_window::catalog();
+            let opened = find_installed(&catalog, key)
+                .ok_or_else(|| String::from("it is not installed"))
+                .and_then(|index| {
+                    let entry = &catalog[index];
+                    let image = open_wait::image(index, entry, waited);
+                    if image == Image::Later {
+                        return open_wait::hold(entry, Open::Link(question.clone()), "The address")
+                            .map(Some);
+                    }
+                    open_in_container(index, entry, image, request).map(|()| None)
+                });
             match opened {
                 Ok(None) => {}
                 Ok(Some(note)) => return say(shared, note),

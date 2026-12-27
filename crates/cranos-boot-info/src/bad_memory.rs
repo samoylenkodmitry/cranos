@@ -73,19 +73,24 @@ impl BadPages {
         self.ranges().iter().map(|range| range.pages).sum()
     }
 
+    #[inline]
     pub fn contains(&self, address: u64) -> bool {
-        self.ranges().iter().any(|range| (range.start()..range.end()).contains(&address))
+        let page = address / PAGE;
+        let ranges = self.ranges();
+        let idx = ranges.partition_point(|range| range.first <= page);
+        idx > 0 && page < ranges[idx - 1].first + u64::from(ranges[idx - 1].pages)
     }
 
     pub fn add(&mut self, address: u64) -> Added {
         let page = address / PAGE;
-        if self.contains(address) {
+        let ranges = &self.ranges[..self.count];
+        let next = ranges.partition_point(|range| range.first <= page);
+        if next > 0 && page < ranges[next - 1].first + u64::from(ranges[next - 1].pages) {
             return Added::Known;
         }
         if self.pages() >= MAX_PAGES || page >= PAGE_LIMIT {
             return Added::Full;
         }
-        let next = self.ranges().iter().position(|range| range.first > page).unwrap_or(self.count);
         let joins_next = next < self.count && self.ranges[next].first == page + 1;
         let joins_last = next > 0 && self.ranges[next - 1].first + u64::from(self.ranges[next - 1].pages) == page;
         match (joins_last, joins_next) {
@@ -93,6 +98,7 @@ impl BadPages {
                 self.ranges[next - 1].pages += 1 + self.ranges[next].pages;
                 self.ranges.copy_within(next + 1..self.count, next);
                 self.count -= 1;
+                self.ranges[self.count] = Range { first: 0, pages: 0 };
             }
             (true, false) => self.ranges[next - 1].pages += 1,
             (false, true) => {
@@ -127,27 +133,36 @@ impl BadPages {
 
     /// Takes only a file that [`Self::encode`] can write.
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        let number = |at: usize| Some(u64::from_le_bytes(raw.get(at..at + 8)?.try_into().ok()?));
-        if raw.get(..8)? != MAGIC {
+        if raw.len() < HEAD + 32 || raw[..8] != *MAGIC {
             return None;
         }
-        let count = usize::try_from(number(16)?).ok().filter(|&count| count <= MAX_RANGES)?;
+        let modules = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        let count = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().ok()?))
+            .ok()
+            .filter(|&count| count <= MAX_RANGES)?;
         let end = HEAD + count * ENTRY;
         if raw.len() != end + 32 || raw[end..] != sha256(&raw[..end]) {
             return None;
         }
-        let mut list = Self::new(number(8)?);
-        let (mut free, mut total) = (0, 0);
-        for index in 0..count {
-            let first = number(HEAD + index * ENTRY)?;
-            let pages = u32::try_from(number(HEAD + index * ENTRY + 8)?).ok()?;
+        let mut list = Self::new(modules);
+        let (mut free, mut total) = (0u64, 0u32);
+        let entries = raw[HEAD..end].as_chunks::<ENTRY>().0;
+        for (slot, chunk) in list.ranges[..count].iter_mut().zip(entries) {
+            let first = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let pages_u64 = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            let pages = u32::try_from(pages_u64).ok()?;
             total = u32::checked_add(total, pages)?;
             let last = first.checked_add(u64::from(pages))?;
             if first < free || pages == 0 || total > MAX_PAGES || last > PAGE_LIMIT {
                 return None;
             }
             free = last + 1;
-            list.ranges[index] = Range { first, pages };
+            *slot = Range { first, pages };
         }
         list.count = count;
         Some(list)
@@ -170,18 +185,24 @@ pub fn mark(map: &mut [MemoryRegion], mut count: usize, ranges: &[Range]) -> usi
             continue;
         };
         let whole = map[at];
-        let parts = [
-            MemoryRegion { len: start - whole.start, ..whole },
-            MemoryRegion { start, len: end - start, note: NOTE, ..whole },
-            MemoryRegion { start: end, len: whole.start + whole.len - end, ..whole },
-        ];
-        let used = parts.iter().filter(|part| part.len > 0).count();
+        let head_len = start - whole.start;
+        let tail_len = whole.start + whole.len - end;
+        let used = 1 + usize::from(head_len > 0) + usize::from(tail_len > 0);
         if count + used - 1 > map.len() {
             continue;
         }
-        map.copy_within(at + 1..count, at + used);
-        for (place, part) in map[at..at + used].iter_mut().zip(parts.into_iter().filter(|part| part.len > 0)) {
-            *place = part;
+        if used > 1 {
+            map.copy_within(at + 1..count, at + used);
+        }
+        let mut write = at;
+        if head_len > 0 {
+            map[write] = MemoryRegion { len: head_len, ..whole };
+            write += 1;
+        }
+        map[write] = MemoryRegion { start, len: end - start, note: NOTE, ..whole };
+        write += 1;
+        if tail_len > 0 {
+            map[write] = MemoryRegion { start: end, len: tail_len, ..whole };
         }
         count += used - 1;
     }

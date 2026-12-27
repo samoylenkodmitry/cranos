@@ -4,7 +4,6 @@
 //! and unified microphone capture across native CranOS apps, Linux/Windows containers, Intel HDA,
 //! and CranVR headsets so no subsystem duplicates or hardcodes audio controls.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -17,6 +16,9 @@ use cranos_runtime::audio::{
 };
 use cranos_runtime::gpu_audio_session_hotpath::{
     AudioStatusView, AudioStreamView, write_audio_status_json_into,
+};
+use cranos_runtime::kernel_audio_acpi_native_hotpath::{
+    AudioStreamGainKind, audio_peak_to_pct, parse_audio_http_patch,
 };
 
 use crate::sync::SpinMutex;
@@ -227,10 +229,6 @@ pub fn play_test_chime() -> bool {
     hda::play_chord_async("C5+E5+G5", 220, hda::WaveKind::Sine)
 }
 
-fn peak_to_pct(peak: u16) -> u8 {
-    ((u32::from(peak) * 100) / 32_767).min(100) as u8
-}
-
 fn name(owner: Source) -> (&'static str, u64) {
     match owner {
         Source::Guest(b) => ("container", b.surface),
@@ -273,8 +271,8 @@ pub fn snapshot() -> AudioUiSnapshot {
         headset_connected,
         speakers_active,
         headset_active,
-        out_peak_pct: peak_to_pct(stream.peak),
-        mic_peak_pct: peak_to_pct(st.mic.peak),
+        out_peak_pct: audio_peak_to_pct(stream.peak),
+        mic_peak_pct: audio_peak_to_pct(st.mic.peak),
         mic_packets: st.mic.packets_in,
         mic_buffered_bytes: st.mic.buffered_bytes(),
         underruns: stream.underruns,
@@ -300,7 +298,7 @@ pub fn status_json() -> String {
         let st = AUDIO.lock();
         (
             st.cfg,
-            peak_to_pct(st.mic.peak),
+            audio_peak_to_pct(st.mic.peak),
             st.mic.packets_in,
             st.mic.buffered_bytes(),
         )
@@ -314,7 +312,7 @@ pub fn status_json() -> String {
         headset_connected,
         mic_packets,
         mic_buffered_bytes,
-        out_peak_pct: peak_to_pct(stream.peak),
+        out_peak_pct: audio_peak_to_pct(stream.peak),
         mic_peak_pct,
         underruns: stream.underruns,
         causes: stream.causes,
@@ -350,128 +348,34 @@ pub fn status_json() -> String {
     out
 }
 
-fn parse_pct_field(
-    obj: &serde_json::Value,
-    key: &str,
-    dst: &mut u8,
-    changed: &mut bool,
-) -> Result<(), String> {
-    if let Some(v) = obj.get(key) {
-        let vol = v
-            .as_u64()
-            .filter(|&n| n <= 100)
-            .ok_or_else(|| format!("{key} must be 0..=100"))?;
-        *dst = vol as u8;
-        *changed = true;
-    }
-    Ok(())
-}
-
-fn parse_bool_field(
-    obj: &serde_json::Value,
-    key: &str,
-    dst: &mut bool,
-    changed: &mut bool,
-) -> Result<(), String> {
-    if let Some(v) = obj.get(key) {
-        *dst = v.as_bool().ok_or_else(|| format!("{key} must be boolean"))?;
-        *changed = true;
-    }
-    Ok(())
-}
-
 pub fn apply_http_json(payload: &str) -> Result<String, String> {
-    let obj: serde_json::Value =
-        serde_json::from_str(payload).map_err(|_| String::from("invalid JSON payload"))?;
-    let mut cfg = config();
-    let mut changed = false;
+    let patch = parse_audio_http_patch(payload, config()).map_err(String::from)?;
 
-    parse_pct_field(&obj, "volume_pct", &mut cfg.volume_pct, &mut changed)?;
-    parse_bool_field(&obj, "muted", &mut cfg.muted, &mut changed)?;
-    parse_pct_field(
-        &obj,
-        "speakers_volume_pct",
-        &mut cfg.speakers_volume_pct,
-        &mut changed,
-    )?;
-    parse_bool_field(&obj, "speakers_muted", &mut cfg.speakers_muted, &mut changed)?;
-    parse_pct_field(
-        &obj,
-        "headset_volume_pct",
-        &mut cfg.headset_volume_pct,
-        &mut changed,
-    )?;
-    parse_bool_field(&obj, "headset_muted", &mut cfg.headset_muted, &mut changed)?;
-    if let Some(v) = obj.get("output_sink").or_else(|| obj.get("sink")) {
-        let s = v
-            .as_str()
-            .ok_or_else(|| String::from("output_sink must be string"))?;
-        cfg.output_sink = OutputSink::parse(s)
-            .ok_or_else(|| String::from("invalid output_sink (auto, speakers, headset, both)"))?;
-        changed = true;
-    }
-    if let Some(v) = obj.get("mic_enabled") {
-        cfg.mic_enabled = v
-            .as_bool()
-            .ok_or_else(|| String::from("mic_enabled must be boolean"))?;
-        changed = true;
-    }
-    if let Some(v) = obj.get("mic_source") {
-        let s = v
-            .as_str()
-            .ok_or_else(|| String::from("mic_source must be string"))?;
-        cfg.mic_source = MicSource::parse(s)
-            .ok_or_else(|| String::from("invalid mic_source (auto, headset, off)"))?;
-        changed = true;
+    if patch.cfg_changed {
+        apply_config(patch.cfg)?;
     }
 
-    if changed {
-        apply_config(cfg)?;
-    }
-
-    if let Some(sg) = obj.get("stream_gain") {
-        let sg_obj = sg
-            .as_object()
-            .ok_or_else(|| String::from("stream_gain must be JSON object"))?;
-        let kind = sg_obj
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| String::from("stream_gain.kind required"))?;
-        let id = sg_obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-        let gain_pct = sg_obj
-            .get("gain_pct")
-            .and_then(|v| v.as_u64())
-            .filter(|&v| v <= 100)
-            .ok_or_else(|| String::from("stream_gain.gain_pct must be 0..=100"))?
-            as u8;
-        let muted = sg_obj
-            .get("muted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let src = match kind {
-            "vr_game" => Source::Process(hda::stream::VR_GAME_SOURCE_ID),
-            "native" => Source::Process(id),
-            "container" => Source::Guest(cranos_runtime::surface::Binding {
-                instance: 0,
-                surface: id,
-            }),
-            _ => return Err(String::from("invalid stream_gain.kind")),
-        };
-        let updated = if kind == "container" {
-            hda::stream::set_container_gain(id, gain_pct, muted)
-        } else {
-            hda::stream::set_source_gain(src, gain_pct, muted)
+    if let Some(sg_res) = patch.stream_gain {
+        let sg = sg_res.map_err(String::from)?;
+        let updated = match sg.kind {
+            AudioStreamGainKind::VrGame => hda::stream::set_source_gain(
+                Source::Process(hda::stream::VR_GAME_SOURCE_ID),
+                sg.gain_pct,
+                sg.muted,
+            ),
+            AudioStreamGainKind::Native => {
+                hda::stream::set_source_gain(Source::Process(sg.id), sg.gain_pct, sg.muted)
+            }
+            AudioStreamGainKind::Container => {
+                hda::stream::set_container_gain(sg.id, sg.gain_pct, sg.muted)
+            }
         };
         if !updated {
             return Err(String::from("matching active audio stream not found"));
         }
     }
 
-    if obj
-        .get("test_tone")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if patch.test_tone {
         let _ = play_test_chime();
     }
 

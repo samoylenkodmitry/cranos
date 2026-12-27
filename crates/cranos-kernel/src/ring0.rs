@@ -2,13 +2,13 @@
 //! NVIDIA/PCIe GPU BAR0 mapping & live register inspection, executable 256 KiB
 //! `JIT_CODE_ARENA` with a built-in x86_64 mini-assembler, and `F8` write-lock gate.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_audio_acpi_native_hotpath::write_ring0_fault_err_into;
 use cranos_runtime::kernel_services_hotpath::{
     Ring0GpuReportEntry, Ring0NvidiaRegs, X86AsmScratch, assemble_x86_64_into,
     write_ring0_gpu_report_into,
@@ -298,12 +298,18 @@ fn self_test_fault_trampoline() {
     let res_fault = unsafe { idt::try_call_u64(f_fault, 0, 0, 0, 0) };
 
     // 3. Verify assembler handles JSON byte arrays `[0x0f, 0x31]` and `;`-separated asm `"rdtsc; shl rdx, 32; or rax, rdx"`.
-    let arr_ok = assemble_x86_64("[0x0f, 0x31]")
-        .map(|b| b == [0x0F, 0x31, 0xC3])
-        .unwrap_or(false);
-    let asm_ok = assemble_x86_64("rdtsc; shl rdx, 32; or rax, rdx")
-        .map(|b| b.last().copied() == Some(0xC3) && b.starts_with(&[0x0F, 0x31]))
-        .unwrap_or(false);
+    let mut asm_buf = Vec::with_capacity(16);
+    let mut asm_scratch = X86AsmScratch::new();
+    let arr_ok = assemble_x86_64_into("[0x0f, 0x31]", &mut asm_buf, &mut asm_scratch).is_ok()
+        && asm_buf.as_slice() == [0x0F, 0x31, 0xC3];
+    let asm_ok = assemble_x86_64_into(
+        "rdtsc; shl rdx, 32; or rax, rdx",
+        &mut asm_buf,
+        &mut asm_scratch,
+    )
+    .is_ok()
+        && asm_buf.last().copied() == Some(0xC3)
+        && asm_buf.starts_with(&[0x0F, 0x31]);
 
     match (res_ok, res_fault, arr_ok, asm_ok) {
         (Ok(42), Err(f), true, true) if f.vector == 6 => {
@@ -601,6 +607,11 @@ pub fn exec_x86(
     let elapsed_ns = cpu::now_nanos().saturating_sub(t0);
     match res {
         Ok(rax) => Ok((rax, elapsed_ns, bytes.len())),
-        Err(fault) => Err(format!("CPU fault trapped safely: {}", fault.format_short())),
+        Err(fault) => {
+            let short = fault.format_short();
+            let mut msg = String::with_capacity(26 + short.len());
+            write_ring0_fault_err_into(&mut msg, &short);
+            Err(msg)
+        }
     }
 }

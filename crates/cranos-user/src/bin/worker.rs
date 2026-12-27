@@ -15,7 +15,7 @@ fn read_arg(index: usize) -> Option<String> {
     if n < 0 {
         return None;
     }
-    String::from_utf8(buf[..n as usize].to_vec()).ok()
+    core::str::from_utf8(&buf[..n as usize]).ok().map(String::from)
 }
 
 fn read_env(key: &str) -> Option<String> {
@@ -24,14 +24,14 @@ fn read_env(key: &str) -> Option<String> {
     if n < 0 {
         return None;
     }
-    String::from_utf8(buf[..n as usize].to_vec()).ok()
+    core::str::from_utf8(&buf[..n as usize]).ok().map(String::from)
 }
 
 fn run_selftest() -> i32 {
     // 1. Verify Rust std args/env wired through hosted pal.rs.
-    let std_args: Vec<String> = std::env::args().collect();
-    if std_args.len() < 2 || std_args[1] != "selftest" {
-        eprintln!("bad std_args={std_args:?}");
+    let arg1 = std::env::args().nth(1);
+    if arg1.as_deref() != Some("selftest") {
+        eprintln!("bad std_args[1]={arg1:?}");
         return 10;
     }
     let stage = std::env::var("CRANOS_STAGE").unwrap_or_default();
@@ -127,7 +127,18 @@ fn run_selftest() -> i32 {
             break;
         }
         let n = n as usize;
-        for b in &mut chunk[..n] {
+        let (words, tail) = chunk[..n].as_chunks_mut::<8>();
+        for word in words {
+            let xored = u64::from_ne_bytes(*word) ^ 0x5555_5555_5555_5555;
+            let bytes = xored.to_ne_bytes();
+            *word = bytes;
+            let mut sum = 0u64;
+            for b in bytes {
+                sum += u64::from(b);
+            }
+            checksum = checksum.wrapping_add(sum);
+        }
+        for b in tail {
             *b ^= 0x55;
             checksum = checksum.wrapping_add(u64::from(*b));
         }
@@ -241,8 +252,23 @@ unsafe extern "C" fn _start(version: u64) -> ! {
             let val = read_env("CHILD_KEY").unwrap_or_default();
             let fd = sys::open("out/child.txt", sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
             if fd >= 0 {
-                let msg = format!("child:{payload}:{val}");
-                let _ = sys::write(fd as u64, msg.as_bytes());
+                let mut stack = [0u8; 520];
+                let need = 7 + payload.len() + val.len();
+                if need <= stack.len() {
+                    stack[..6].copy_from_slice(b"child:");
+                    let p_end = 6 + payload.len();
+                    stack[6..p_end].copy_from_slice(payload.as_bytes());
+                    stack[p_end] = b':';
+                    stack[p_end + 1..need].copy_from_slice(val.as_bytes());
+                    let _ = sys::write(fd as u64, &stack[..need]);
+                } else {
+                    let mut msg = String::with_capacity(need);
+                    msg.push_str("child:");
+                    msg.push_str(&payload);
+                    msg.push(':');
+                    msg.push_str(&val);
+                    let _ = sys::write(fd as u64, msg.as_bytes());
+                }
                 let _ = sys::close(fd as u64);
             }
             println!("CHILD_OK:{payload}:{val}");

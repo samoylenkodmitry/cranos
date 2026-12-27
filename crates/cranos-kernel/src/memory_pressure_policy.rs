@@ -1,10 +1,10 @@
-use alloc::format;
 use alloc::string::String;
 
 use cranos_runtime::fb_kvm_stream_hotpath::{
     MemoryPressureKernelStatusView, write_memory_pressure_kernel_selftest_json,
     write_memory_pressure_kernel_status_json,
 };
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::memory_pressure_policy::{
     MAX_RECLAIM_ACTIONS, MemoryPressurePolicy, MemoryPressureSelftestReport, MemorySnapshot,
     PressureState, ReclaimAction, TenantId, TenantMemoryInfo, TenantRole, evaluate_pressure_into,
@@ -135,8 +135,8 @@ pub(crate) fn status_json() -> String {
         )
     };
 
-    let mut out = String::new();
-    let mut report_scratch = String::new();
+    let mut out = String::with_capacity(768);
+    let mut report_scratch = String::with_capacity(384);
     write_memory_pressure_kernel_status_json(
         &mut out,
         &mut report_scratch,
@@ -155,15 +155,15 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let report = run_selftest().map_err(|e| format!("{e}"))?;
+    let report = run_selftest().map_err(|e| display_to_string(&e, 64))?;
     let runs = {
         let mut guard = MEMORY_PRESSURE_STATE.lock();
         guard.selftest_runs = guard.selftest_runs.saturating_add(1);
         guard.last_report = Some(report);
         guard.selftest_runs
     };
-    let mut out = String::new();
-    let mut report_scratch = String::new();
+    let mut out = String::with_capacity(384);
+    let mut report_scratch = String::with_capacity(384);
     write_memory_pressure_kernel_selftest_json(&mut out, &mut report_scratch, runs, &report);
     Ok(out)
 }

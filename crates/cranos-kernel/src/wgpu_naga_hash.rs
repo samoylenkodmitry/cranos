@@ -9,6 +9,14 @@ use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     write_naga_location_binding, write_naga_mesh_stage_info, write_naga_opt_resource_binding,
     write_naga_opt_u8, write_naga_opt_u16, write_naga_scalar, write_naga_workgroup_size,
 };
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
+    write_naga_access_index, write_naga_binary, write_naga_coop_load, write_naga_coop_matrix,
+    write_naga_derivative, write_naga_emit_range, write_naga_literal_bool, write_naga_math,
+    write_naga_relational, write_naga_subgroup_collective, write_naga_subgroup_find_bit,
+    write_naga_swizzle, write_naga_tagged_handle, write_naga_tagged_handle2,
+    write_naga_tagged_handle3, write_naga_tagged_tag_bool, write_naga_tagged_u32,
+    write_naga_type_matrix, write_naga_type_scalar, write_naga_type_vector, write_naga_unary,
+};
 use cranos_runtime::shader_handles::CanonicalHasher;
 use wgpu::naga::diagnostic_filter::{
     DiagnosticFilter, DiagnosticFilterNode, FilterableTriggeringRule,
@@ -188,9 +196,9 @@ fn hash_special_types(h: &mut CanonicalHasher, st: &SpecialTypes) {
     }
 }
 
-fn hash_scalar(h: &mut CanonicalHasher, s: Scalar) {
-    let Scalar { kind, width } = s;
-    let kind_tag = match kind {
+#[inline]
+const fn scalar_parts(s: Scalar) -> (u8, u8) {
+    let kind_tag = match s.kind {
         ScalarKind::Sint => 1,
         ScalarKind::Uint => 2,
         ScalarKind::Float => 3,
@@ -198,6 +206,28 @@ fn hash_scalar(h: &mut CanonicalHasher, s: Scalar) {
         ScalarKind::AbstractInt => 5,
         ScalarKind::AbstractFloat => 6,
     };
+    (kind_tag, s.width)
+}
+
+#[inline]
+const fn coop_size_u8(sz: CooperativeSize) -> u8 {
+    match sz {
+        CooperativeSize::Eight => 8,
+        CooperativeSize::Sixteen => 16,
+    }
+}
+
+#[inline]
+const fn coop_role_tag(role: CooperativeRole) -> u8 {
+    match role {
+        CooperativeRole::A => 1,
+        CooperativeRole::B => 2,
+        CooperativeRole::C => 3,
+    }
+}
+
+fn hash_scalar(h: &mut CanonicalHasher, s: Scalar) {
+    let (kind_tag, width) = scalar_parts(s);
     write_naga_scalar(h, kind_tag, width);
 }
 
@@ -211,10 +241,7 @@ fn hash_address_space(h: &mut CanonicalHasher, space: AddressSpace) {
         AddressSpace::Private => h.write_tag(2),
         AddressSpace::WorkGroup => h.write_tag(3),
         AddressSpace::Uniform => h.write_tag(4),
-        AddressSpace::Storage { access } => {
-            h.write_tag(5);
-            h.write_u32(access.bits());
-        }
+        AddressSpace::Storage { access } => write_naga_tagged_u32(h, 5, access.bits()),
         AddressSpace::Handle => h.write_tag(6),
         AddressSpace::Immediate => h.write_tag(7),
         AddressSpace::TaskPayload => h.write_tag(8),
@@ -225,14 +252,8 @@ fn hash_address_space(h: &mut CanonicalHasher, space: AddressSpace) {
 
 fn hash_array_size(h: &mut CanonicalHasher, size: ArraySize) {
     match size {
-        ArraySize::Constant(n) => {
-            h.write_tag(1);
-            h.write_u32(n.get());
-        }
-        ArraySize::Pending(ov) => {
-            h.write_tag(2);
-            h.write_handle(ov.index());
-        }
+        ArraySize::Constant(n) => write_naga_tagged_u32(h, 1, n.get()),
+        ArraySize::Pending(ov) => write_naga_tagged_handle(h, 2, ov.index()),
         ArraySize::Dynamic => h.write_tag(3),
     }
 }
@@ -242,23 +263,20 @@ fn hash_type(h: &mut CanonicalHasher, ty: &Type) {
     h.write_opt_str(name.as_deref());
     match inner {
         TypeInner::Scalar(s) => {
-            h.write_tag(1);
-            hash_scalar(h, *s);
+            let (kind_tag, width) = scalar_parts(*s);
+            write_naga_type_scalar(h, kind_tag, width);
         }
         TypeInner::Vector { size, scalar } => {
-            h.write_tag(2);
-            h.write_u8(*size as u8);
-            hash_scalar(h, *scalar);
+            let (kind_tag, width) = scalar_parts(*scalar);
+            write_naga_type_vector(h, *size as u8, kind_tag, width);
         }
         TypeInner::Matrix {
             columns,
             rows,
             scalar,
         } => {
-            h.write_tag(3);
-            h.write_u8(*columns as u8);
-            h.write_u8(*rows as u8);
-            hash_scalar(h, *scalar);
+            let (kind_tag, width) = scalar_parts(*scalar);
+            write_naga_type_matrix(h, *columns as u8, *rows as u8, kind_tag, width);
         }
         TypeInner::CooperativeMatrix {
             columns,
@@ -266,21 +284,15 @@ fn hash_type(h: &mut CanonicalHasher, ty: &Type) {
             scalar,
             role,
         } => {
-            h.write_tag(4);
-            h.write_u8(match columns {
-                CooperativeSize::Eight => 8,
-                CooperativeSize::Sixteen => 16,
-            });
-            h.write_u8(match rows {
-                CooperativeSize::Eight => 8,
-                CooperativeSize::Sixteen => 16,
-            });
-            hash_scalar(h, *scalar);
-            h.write_tag(match role {
-                CooperativeRole::A => 1,
-                CooperativeRole::B => 2,
-                CooperativeRole::C => 3,
-            });
+            let (kind_tag, width) = scalar_parts(*scalar);
+            write_naga_coop_matrix(
+                h,
+                coop_size_u8(*columns),
+                coop_size_u8(*rows),
+                kind_tag,
+                width,
+                coop_role_tag(*role),
+            );
         }
         TypeInner::Atomic(s) => {
             h.write_tag(5);
@@ -355,18 +367,11 @@ fn hash_type(h: &mut CanonicalHasher, ty: &Type) {
                 }
             }
         }
-        TypeInner::Sampler { comparison } => {
-            h.write_tag(11);
-            h.write_bool(*comparison);
-        }
+        TypeInner::Sampler { comparison } => write_naga_tagged_tag_bool(h, 11, *comparison),
         TypeInner::AccelerationStructure { vertex_return } => {
-            h.write_tag(12);
-            h.write_bool(*vertex_return);
+            write_naga_tagged_tag_bool(h, 12, *vertex_return);
         }
-        TypeInner::RayQuery { vertex_return } => {
-            h.write_tag(13);
-            h.write_bool(*vertex_return);
-        }
+        TypeInner::RayQuery { vertex_return } => write_naga_tagged_tag_bool(h, 13, *vertex_return),
         TypeInner::HitObject => h.write_tag(14),
         TypeInner::BindingArray { base, size } => {
             h.write_tag(15);
@@ -426,10 +431,7 @@ fn hash_storage_format(h: &mut CanonicalHasher, fmt: StorageFormat) {
 fn hash_builtin(h: &mut CanonicalHasher, b: BuiltIn) {
     match b {
         BuiltIn::PrimitiveIndex => h.write_tag(1),
-        BuiltIn::Position { invariant } => {
-            h.write_tag(2);
-            h.write_bool(invariant);
-        }
+        BuiltIn::Position { invariant } => write_naga_tagged_tag_bool(h, 2, invariant),
         BuiltIn::ViewIndex => h.write_tag(3),
         BuiltIn::BaseInstance => h.write_tag(4),
         BuiltIn::BaseVertex => h.write_tag(5),
@@ -442,10 +444,7 @@ fn hash_builtin(h: &mut CanonicalHasher, b: BuiltIn) {
         BuiltIn::FragDepth => h.write_tag(12),
         BuiltIn::PointCoord => h.write_tag(13),
         BuiltIn::FrontFacing => h.write_tag(14),
-        BuiltIn::Barycentric { perspective } => {
-            h.write_tag(15);
-            h.write_bool(perspective);
-        }
+        BuiltIn::Barycentric { perspective } => write_naga_tagged_tag_bool(h, 15, perspective),
         BuiltIn::SampleIndex => h.write_tag(16),
         BuiltIn::SampleMask => h.write_tag(17),
         BuiltIn::GlobalInvocationId => h.write_tag(18),
@@ -558,10 +557,7 @@ fn hash_literal(h: &mut CanonicalHasher, lit: Literal) {
             h.write_tag(9);
             h.write_i64(v);
         }
-        Literal::Bool(v) => {
-            h.write_tag(10);
-            h.write_bool(v);
-        }
+        Literal::Bool(v) => write_naga_literal_bool(h, v),
         Literal::AbstractInt(v) => {
             h.write_tag(11);
             h.write_i64(v);
@@ -579,18 +575,9 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             h.write_tag(1);
             hash_literal(h, *lit);
         }
-        Expression::Constant(c) => {
-            h.write_tag(2);
-            h.write_handle(c.index());
-        }
-        Expression::Override(o) => {
-            h.write_tag(3);
-            h.write_handle(o.index());
-        }
-        Expression::ZeroValue(ty) => {
-            h.write_tag(4);
-            h.write_handle(ty.index());
-        }
+        Expression::Constant(c) => write_naga_tagged_handle(h, 2, c.index()),
+        Expression::Override(o) => write_naga_tagged_handle(h, 3, o.index()),
+        Expression::ZeroValue(ty) => write_naga_tagged_handle(h, 4, ty.index()),
         Expression::Compose { ty, components } => {
             h.write_tag(5);
             h.write_handle(ty.index());
@@ -600,15 +587,9 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             }
         }
         Expression::Access { base, index } => {
-            h.write_tag(6);
-            h.write_handle(base.index());
-            h.write_handle(index.index());
+            write_naga_tagged_handle2(h, 6, base.index(), index.index());
         }
-        Expression::AccessIndex { base, index } => {
-            h.write_tag(7);
-            h.write_handle(base.index());
-            h.write_u32(*index);
-        }
+        Expression::AccessIndex { base, index } => write_naga_access_index(h, base.index(), *index),
         Expression::Splat { size, value } => {
             h.write_tag(8);
             h.write_u8(*size as u8);
@@ -619,29 +600,12 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             vector,
             pattern,
         } => {
-            h.write_tag(9);
-            h.write_u8(*size as u8);
-            h.write_handle(vector.index());
-            for c in pattern {
-                h.write_u8(*c as u8);
-            }
+            write_naga_swizzle(h, *size as u8, vector.index(), pattern.map(|c| c as u8));
         }
-        Expression::FunctionArgument(idx) => {
-            h.write_tag(10);
-            h.write_u32(*idx);
-        }
-        Expression::GlobalVariable(gv) => {
-            h.write_tag(11);
-            h.write_handle(gv.index());
-        }
-        Expression::LocalVariable(lv) => {
-            h.write_tag(12);
-            h.write_handle(lv.index());
-        }
-        Expression::Load { pointer } => {
-            h.write_tag(13);
-            h.write_handle(pointer.index());
-        }
+        Expression::FunctionArgument(idx) => write_naga_tagged_u32(h, 10, *idx),
+        Expression::GlobalVariable(gv) => write_naga_tagged_handle(h, 11, gv.index()),
+        Expression::LocalVariable(lv) => write_naga_tagged_handle(h, 12, lv.index()),
+        Expression::Load { pointer } => write_naga_tagged_handle(h, 13, pointer.index()),
         Expression::ImageSample {
             image,
             sampler,
@@ -714,17 +678,15 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             }
         }
         Expression::Unary { op, expr } => {
-            h.write_tag(17);
-            h.write_tag(match op {
+            let op_tag = match op {
                 UnaryOperator::Negate => 1,
                 UnaryOperator::LogicalNot => 2,
                 UnaryOperator::BitwiseNot => 3,
-            });
-            h.write_handle(expr.index());
+            };
+            write_naga_unary(h, op_tag, expr.index());
         }
         Expression::Binary { op, left, right } => {
-            h.write_tag(18);
-            h.write_tag(match op {
+            let op_tag = match op {
                 BinaryOperator::Add => 1,
                 BinaryOperator::Subtract => 2,
                 BinaryOperator::Multiply => 3,
@@ -743,43 +705,35 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
                 BinaryOperator::LogicalOr => 16,
                 BinaryOperator::ShiftLeft => 17,
                 BinaryOperator::ShiftRight => 18,
-            });
-            h.write_handle(left.index());
-            h.write_handle(right.index());
+            };
+            write_naga_binary(h, op_tag, left.index(), right.index());
         }
         Expression::Select {
             condition,
             accept,
             reject,
-        } => {
-            h.write_tag(19);
-            h.write_handle(condition.index());
-            h.write_handle(accept.index());
-            h.write_handle(reject.index());
-        }
+        } => write_naga_tagged_handle3(h, 19, condition.index(), accept.index(), reject.index()),
         Expression::Derivative { axis, ctrl, expr } => {
-            h.write_tag(20);
-            h.write_tag(match axis {
+            let axis_tag = match axis {
                 DerivativeAxis::X => 1,
                 DerivativeAxis::Y => 2,
                 DerivativeAxis::Width => 3,
-            });
-            h.write_tag(match ctrl {
+            };
+            let ctrl_tag = match ctrl {
                 DerivativeControl::Coarse => 1,
                 DerivativeControl::Fine => 2,
                 DerivativeControl::None => 3,
-            });
-            h.write_handle(expr.index());
+            };
+            write_naga_derivative(h, axis_tag, ctrl_tag, expr.index());
         }
         Expression::Relational { fun, argument } => {
-            h.write_tag(21);
-            h.write_tag(match fun {
+            let fun_tag = match fun {
                 RelationalFunction::All => 1,
                 RelationalFunction::Any => 2,
                 RelationalFunction::IsNan => 3,
                 RelationalFunction::IsInf => 4,
-            });
-            h.write_handle(argument.index());
+            };
+            write_naga_relational(h, fun_tag, argument.index());
         }
         Expression::Math {
             fun,
@@ -788,8 +742,7 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             arg2,
             arg3,
         } => {
-            h.write_tag(22);
-            h.write_tag(match fun {
+            let fun_tag = match fun {
                 MathFunction::Abs => 1,
                 MathFunction::Min => 2,
                 MathFunction::Max => 3,
@@ -869,11 +822,15 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
                 MathFunction::Unpack2x16float => 77,
                 MathFunction::Unpack4xI8 => 78,
                 MathFunction::Unpack4xU8 => 79,
-            });
-            h.write_handle(arg.index());
-            h.write_opt_handle(arg1.map(Handle::index));
-            h.write_opt_handle(arg2.map(Handle::index));
-            h.write_opt_handle(arg3.map(Handle::index));
+            };
+            write_naga_math(
+                h,
+                fun_tag,
+                arg.index(),
+                arg1.map(Handle::index),
+                arg2.map(Handle::index),
+                arg3.map(Handle::index),
+            );
         }
         Expression::As { expr, target } => {
             h.write_tag(23);
@@ -881,27 +838,16 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             hash_scalar(h, *target);
         }
         Expression::Bitcast { expr, ty } => {
-            h.write_tag(24);
-            h.write_handle(expr.index());
-            h.write_handle(ty.index());
+            write_naga_tagged_handle2(h, 24, expr.index(), ty.index());
         }
-        Expression::CallResult(f) => {
-            h.write_tag(25);
-            h.write_handle(f.index());
-        }
+        Expression::CallResult(f) => write_naga_tagged_handle(h, 25, f.index()),
         Expression::AtomicResult { ty, comparison } => {
             h.write_tag(26);
             h.write_handle(ty.index());
             h.write_bool(*comparison);
         }
-        Expression::WorkGroupUniformLoadResult { ty } => {
-            h.write_tag(27);
-            h.write_handle(ty.index());
-        }
-        Expression::ArrayLength(e) => {
-            h.write_tag(28);
-            h.write_handle(e.index());
-        }
+        Expression::WorkGroupUniformLoadResult { ty } => write_naga_tagged_handle(h, 27, ty.index()),
+        Expression::ArrayLength(e) => write_naga_tagged_handle(h, 28, e.index()),
         Expression::RayQueryVertexPositions { query, committed } => {
             h.write_tag(29);
             h.write_handle(query.index());
@@ -924,10 +870,7 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             });
         }
         Expression::SubgroupBallotResult => h.write_tag(33),
-        Expression::SubgroupOperationResult { ty } => {
-            h.write_tag(34);
-            h.write_handle(ty.index());
-        }
+        Expression::SubgroupOperationResult { ty } => write_naga_tagged_handle(h, 34, ty.index()),
         Expression::CooperativeLoad {
             columns,
             rows,
@@ -937,30 +880,17 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
                 stride,
                 row_major,
             },
-        } => {
-            h.write_tag(35);
-            h.write_u8(match columns {
-                CooperativeSize::Eight => 8,
-                CooperativeSize::Sixteen => 16,
-            });
-            h.write_u8(match rows {
-                CooperativeSize::Eight => 8,
-                CooperativeSize::Sixteen => 16,
-            });
-            h.write_tag(match role {
-                CooperativeRole::A => 1,
-                CooperativeRole::B => 2,
-                CooperativeRole::C => 3,
-            });
-            h.write_handle(pointer.index());
-            h.write_handle(stride.index());
-            h.write_bool(*row_major);
-        }
+        } => write_naga_coop_load(
+            h,
+            coop_size_u8(*columns),
+            coop_size_u8(*rows),
+            coop_role_tag(*role),
+            pointer.index(),
+            stride.index(),
+            *row_major,
+        ),
         Expression::CooperativeMultiplyAdd { a, b, c } => {
-            h.write_tag(36);
-            h.write_handle(a.index());
-            h.write_handle(b.index());
-            h.write_handle(c.index());
+            write_naga_tagged_handle3(h, 36, a.index(), b.index(), c.index());
         }
     }
 }
@@ -991,10 +921,8 @@ fn hash_block(h: &mut CanonicalHasher, block: &Block) {
 fn hash_statement(h: &mut CanonicalHasher, stmt: &Statement) {
     match stmt {
         Statement::Emit(range) => {
-            h.write_tag(1);
             let r = Range::index_range(range);
-            h.write_u32(r.start);
-            h.write_u32(r.end);
+            write_naga_emit_range(h, r.start, r.end);
         }
         Statement::Block(block) => {
             h.write_tag(2);
@@ -1052,18 +980,10 @@ fn hash_statement(h: &mut CanonicalHasher, stmt: &Statement) {
             h.write_opt_handle(value.map(Handle::index));
         }
         Statement::Kill => h.write_tag(9),
-        Statement::ControlBarrier(b) => {
-            h.write_tag(10);
-            h.write_u32(b.bits());
-        }
-        Statement::MemoryBarrier(b) => {
-            h.write_tag(11);
-            h.write_u32(b.bits());
-        }
+        Statement::ControlBarrier(b) => write_naga_tagged_u32(h, 10, b.bits()),
+        Statement::MemoryBarrier(b) => write_naga_tagged_u32(h, 11, b.bits()),
         Statement::Store { pointer, value } => {
-            h.write_tag(12);
-            h.write_handle(pointer.index());
-            h.write_handle(value.index());
+            write_naga_tagged_handle2(h, 12, pointer.index(), value.index());
         }
         Statement::ImageStore {
             image,
@@ -1104,9 +1024,7 @@ fn hash_statement(h: &mut CanonicalHasher, stmt: &Statement) {
             h.write_handle(value.index());
         }
         Statement::WorkGroupUniformLoad { pointer, result } => {
-            h.write_tag(16);
-            h.write_handle(pointer.index());
-            h.write_handle(result.index());
+            write_naga_tagged_handle2(h, 16, pointer.index(), result.index());
         }
         Statement::Call {
             function,
@@ -1257,24 +1175,24 @@ fn hash_statement(h: &mut CanonicalHasher, stmt: &Statement) {
             argument,
             result,
         } => {
-            h.write_tag(23);
-            h.write_u8(*op as u8);
-            h.write_u8(*collective_op as u8);
-            h.write_handle(argument.index());
-            h.write_handle(result.index());
+            write_naga_subgroup_collective(
+                h,
+                *op as u8,
+                *collective_op as u8,
+                argument.index(),
+                result.index(),
+            );
         }
         Statement::SubgroupBallotFindBit {
             order,
             argument,
             result,
         } => {
-            h.write_tag(24);
-            h.write_tag(match order {
+            let order_tag = match order {
                 BallotFindBitOrder::Lsb => 1,
                 BallotFindBitOrder::Msb => 2,
-            });
-            h.write_handle(argument.index());
-            h.write_handle(result.index());
+            };
+            write_naga_subgroup_find_bit(h, order_tag, argument.index(), result.index());
         }
         Statement::CooperativeStore {
             target,

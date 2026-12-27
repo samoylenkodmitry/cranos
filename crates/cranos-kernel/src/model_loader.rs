@@ -26,6 +26,7 @@ use cranos_runtime::gpu_startup_policy::{
     ModelLoadGpuAction, ModelLoadGpuInputs, SHARED_GPU_SERVICE_READY_TIMEOUT_NS,
     SharedServiceState, evaluate_model_load_gpu, select_gpu_startup_mode,
 };
+use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::{assign_option_str, assign_str};
 use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
 use cranos_runtime::tool_json_hotpath::write_gpu_upload_progress_into;
 use cranos_runtime::tools_script_mload_hotpath::{
@@ -623,7 +624,7 @@ impl ActiveModelLoad {
         {
             let mut s = shared.borrow_mut();
             s.queued_prompt.cancel();
-            s.load_error = Some(String::from(reason));
+            assign_option_str(&mut s.load_error, reason);
             s.loading_progress = None;
             s.notify();
         }
@@ -786,7 +787,7 @@ impl ActiveModelLoad {
                             kprintln!("[nvgpu] init skipped/failed: {}", e);
                             let mut s = shared.borrow_mut();
                             s.gpu_ready = false;
-                            s.gpu_status = String::from("The graphics card did not start");
+                            assign_str(&mut s.gpu_status, "The graphics card did not start");
                             let mut toast = String::with_capacity(64 + e.len());
                             write_gpu_start_failed_toast_into(&mut toast, &e);
                             s.desktop.show_toast(toast, cpu::now_nanos());
@@ -843,8 +844,10 @@ impl ActiveModelLoad {
                                 {
                                     let mut s = shared.borrow_mut();
                                     if let Some(lp) = s.loading_progress.as_mut() {
-                                        lp.stage =
-                                            String::from("Reconnecting shared graphics card...");
+                                        assign_str(
+                                            &mut lp.stage,
+                                            "Reconnecting shared graphics card...",
+                                        );
                                     }
                                     s.notify();
                                 }
@@ -934,7 +937,7 @@ impl ActiveModelLoad {
                         let mut s = shared.borrow_mut();
                         if let Some(lp) = s.loading_progress.as_mut() {
                             lp.done_bytes = model.size_bytes;
-                            lp.stage = String::from("Parsing GGUF weights and KV buffers...");
+                            assign_str(&mut lp.stage, "Parsing GGUF weights and KV buffers...");
                         }
                         s.notify();
                     }
@@ -1141,7 +1144,7 @@ impl ActiveModelLoad {
                             kprintln!("[nvgpu] init skipped/failed: {}", e);
                             let mut s = shared.borrow_mut();
                             s.gpu_ready = false;
-                            s.gpu_status = String::from("The graphics card did not start");
+                            assign_str(&mut s.gpu_status, "The graphics card did not start");
                             let mut toast = String::with_capacity(64 + e.len());
                             write_gpu_start_failed_toast_into(&mut toast, &e);
                             s.desktop.show_toast(toast, cpu::now_nanos());
@@ -1435,7 +1438,7 @@ impl ActiveModelLoad {
             {
                 let mut s = shared.borrow_mut();
                 if let Some(lp) = s.loading_progress.as_mut() {
-                    lp.stage = String::from("Finishing previous GPU unload...");
+                    assign_str(&mut lp.stage, "Finishing previous GPU unload...");
                 }
                 s.notify();
             }
@@ -1549,7 +1552,7 @@ impl ActiveModelLoad {
                         {
                             let mut s = shared.borrow_mut();
                             if let Some(lp) = s.loading_progress.as_mut() {
-                                lp.stage = String::from("Releasing idle graphics service...");
+                                assign_str(&mut lp.stage, "Releasing idle graphics service...");
                             }
                             s.notify();
                         }
@@ -1602,7 +1605,7 @@ impl ActiveModelLoad {
             {
                 let mut s = shared.borrow_mut();
                 if let Some(lp) = s.loading_progress.as_mut() {
-                    lp.stage = String::from("Attaching shared graphics card...");
+                    assign_str(&mut lp.stage, "Attaching shared graphics card...");
                 }
                 s.notify();
             }
@@ -1643,9 +1646,9 @@ impl ActiveModelLoad {
         }
         {
             let mut s = shared.borrow_mut();
-            s.gpu_status = String::from("The graphics card starts");
+            assign_str(&mut s.gpu_status, "The graphics card starts");
             if let Some(lp) = s.loading_progress.as_mut() {
-                lp.stage = String::from("Starting graphics card...");
+                assign_str(&mut lp.stage, "Starting graphics card...");
             }
             s.notify();
         }
@@ -1681,7 +1684,7 @@ impl ActiveModelLoad {
             {
                 let mut s = shared.borrow_mut();
                 if let Some(lp) = s.loading_progress.as_mut() {
-                    lp.stage = String::from("Finishing previous GPU unload...");
+                    assign_str(&mut lp.stage, "Finishing previous GPU unload...");
                 }
                 s.notify();
             }
@@ -1707,7 +1710,10 @@ impl ActiveModelLoad {
                 lp.done_bytes = 0;
                 lp.total_bytes = model.size_bytes;
                 lp.mb_per_sec = 0;
-                lp.stage = String::from("Streaming model via async NVMe DMA (Esc to cancel)");
+                assign_str(
+                    &mut lp.stage,
+                    "Streaming model via async NVMe DMA (Esc to cancel)",
+                );
             }
             s.notify();
         }
@@ -1792,9 +1798,9 @@ impl ActiveModelLoad {
     ) {
         {
             let mut s = shared.borrow_mut();
-            s.gpu_status = String::from("The graphics card starts");
+            assign_str(&mut s.gpu_status, "The graphics card starts");
             if let Some(lp) = s.loading_progress.as_mut() {
-                lp.stage = String::from("Starting graphics card...");
+                assign_str(&mut lp.stage, "Starting graphics card...");
             }
             s.notify();
         }
@@ -1839,7 +1845,7 @@ impl ActiveModelLoad {
                 {
                     let mut s = shared.borrow_mut();
                     if let Some(lp) = s.loading_progress.as_mut() {
-                        lp.stage = String::from("Waiting for shared graphics card...");
+                        assign_str(&mut lp.stage, "Waiting for shared graphics card...");
                     }
                     s.notify();
                 }
@@ -1897,7 +1903,10 @@ impl ActiveModelLoad {
                     {
                         let mut s = shared.borrow_mut();
                         if let Some(lp) = s.loading_progress.as_mut() {
-                            lp.stage = String::from("Mapping weights window to graphics card...");
+                            assign_str(
+                                &mut lp.stage,
+                                "Mapping weights window to graphics card...",
+                            );
                         }
                         s.notify();
                     }
@@ -1950,7 +1959,7 @@ impl ActiveModelLoad {
                 {
                     let mut s = shared.borrow_mut();
                     if let Some(lp) = s.loading_progress.as_mut() {
-                        lp.stage = String::from("Uploading weights to graphics card...");
+                        assign_str(&mut lp.stage, "Uploading weights to graphics card...");
                     }
                     s.notify();
                 }
@@ -2077,16 +2086,19 @@ impl ActiveModelLoad {
             kprintln!("[llm] Model stream stopped for {}: {}", model_path, err);
             String::from(err)
         };
+        let http_body = task.http_client.map(|_| {
+            let mut body = String::with_capacity(32 + ui_msg.len());
+            write_dev_error_json_into(&mut body, &ui_msg);
+            body
+        });
         {
             let mut s = shared.borrow_mut();
             s.queued_prompt.cancel();
-            s.load_error = Some(ui_msg.clone());
+            s.load_error = Some(ui_msg);
             s.loading_progress = None;
             s.notify();
         }
-        if let Some(client) = task.http_client {
-            let mut body = String::with_capacity(32 + ui_msg.len());
-            write_dev_error_json_into(&mut body, &ui_msg);
+        if let (Some(client), Some(body)) = (task.http_client, http_body) {
             client.answer_status("500 Internal Server Error", &body);
         }
     }

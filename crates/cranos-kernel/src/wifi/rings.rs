@@ -7,6 +7,27 @@
 pub const FC_TO_DS: u16 = 0x0100;
 pub const FC_FROM_DS: u16 = 0x0200;
 
+#[inline]
+const fn ring_next<const N: usize>(idx: usize) -> usize {
+    let next = idx + 1;
+    if next >= N { 0 } else { next }
+}
+
+#[inline]
+const fn ring_advance<const N: usize>(idx: usize, step: usize) -> usize {
+    let next = idx + step;
+    if next >= N { next - N } else { next }
+}
+
+#[inline]
+const fn ring_distance<const N: usize>(head: usize, tail: usize) -> usize {
+    if head >= tail {
+        head - tail
+    } else {
+        head + N - tail
+    }
+}
+
 /// Computes the byte offset of the 2-byte QoS Control field in an 802.11 QoS Data MAC header.
 /// 4-address (WDS) frames carry a 6-byte Addr4 at bytes 24..30, placing QoS Control at offset 30;
 /// standard 3-address STA/AP frames place QoS Control at offset 24.
@@ -123,7 +144,7 @@ impl<const N: usize> RxRingState<N> {
         }
         while self.used_cur != hw_idx {
             let used_slot = self.used_cur;
-            self.used_cur = (self.used_cur + 1) % N;
+            self.used_cur = ring_next::<N>(used_slot);
 
             let rbid = (read_used(used_slot) & 0x0FFF) as usize;
             if rbid >= N || self.owner[rbid] != RxBufOwner::InHw {
@@ -154,7 +175,7 @@ impl<const N: usize> RxRingState<N> {
         write_free(free_slot, rbid);
         self.pending_rbid[free_slot] = Some(rbid as u16);
         self.owner[rbid] = RxBufOwner::PendingPublish;
-        self.free_wr = (self.free_wr + 1) % N;
+        self.free_wr = ring_next::<N>(free_slot);
         self.pending_count += 1;
     }
 
@@ -170,14 +191,14 @@ impl<const N: usize> RxRingState<N> {
         if publish_count == 0 {
             return None;
         }
-        let new_widx = (self.published_widx + publish_count) % N;
+        let new_widx = ring_advance::<N>(self.published_widx, publish_count);
         write_doorbell(new_widx as u32);
         for _ in 0..publish_count {
             let slot = self.published_widx;
             if let Some(rbid) = self.pending_rbid[slot].take() {
                 self.owner[rbid as usize] = RxBufOwner::InHw;
             }
-            self.published_widx = (self.published_widx + 1) % N;
+            self.published_widx = ring_next::<N>(slot);
         }
         self.pending_count -= publish_count;
         Some(new_widx as u32)
@@ -280,7 +301,7 @@ impl<const N: usize> CmdRingState<N> {
             opcode,
             sync,
         };
-        self.cur = (self.cur + 1) % N;
+        self.cur = ring_next::<N>(idx);
         self.queued = self.queued.saturating_add(1);
         Ok(idx)
     }
@@ -379,7 +400,7 @@ impl<const N: usize> TxRingState<N> {
             return Err("AX200 TX ring full");
         }
         let idx = self.cur;
-        self.cur = (self.cur + 1) % N;
+        self.cur = ring_next::<N>(idx);
         self.queued = self.queued.saturating_add(1);
         Ok(idx)
     }
@@ -398,7 +419,7 @@ impl<const N: usize> TxRingState<N> {
         let Some(ssn) = Self::decode_ssn(raw_ssn) else {
             return TxAdvance::InvalidSsn;
         };
-        let delta = (ssn + N - self.tail) % N;
+        let delta = ring_distance::<N>(ssn, self.tail);
         if delta == 0 {
             return TxAdvance::DuplicateOrNoop;
         }
@@ -408,7 +429,7 @@ impl<const N: usize> TxRingState<N> {
         for _ in 0..delta {
             let slot = self.tail;
             on_reclaim(slot);
-            self.tail = (self.tail + 1) % N;
+            self.tail = ring_next::<N>(slot);
             self.queued -= 1;
         }
         TxAdvance::Reclaimed(delta)
@@ -632,36 +653,29 @@ pub const fn vht_mcs_mask_for_nss(vht_rx_mcs_map: u16, nss: u8, is_20mhz: bool) 
     mask
 }
 
+static MCS_RATE_MBPS: [[u32; 10]; 8] = [
+    [7, 13, 20, 26, 39, 52, 59, 65, 78, 87],
+    [7, 14, 22, 29, 43, 58, 65, 72, 87, 96],
+    [14, 27, 41, 54, 81, 108, 122, 135, 162, 180],
+    [15, 30, 45, 60, 90, 120, 135, 150, 180, 200],
+    [29, 59, 88, 117, 176, 234, 263, 293, 351, 390],
+    [33, 65, 98, 130, 195, 260, 293, 325, 390, 433],
+    [59, 117, 176, 234, 351, 468, 527, 585, 702, 780],
+    [65, 130, 195, 260, 390, 520, 585, 650, 780, 867],
+];
+static OFDM_RATE_MBPS: [u32; 8] = [6, 9, 12, 18, 24, 36, 48, 54];
+static CCK_RATE_MBPS: [u32; 4] = [1, 2, 6, 11];
+
 /// Decodes an Intel AX200 `rate_n_flags` word (v1 or v2 format) from `TLC_MNG_UPDATE_NOTIF` into
 /// a physical link rate in Mbps.
+#[inline]
 pub fn decode_iwl_rate_mbps(rate_n_flags: u32, is_v2: bool) -> Option<u32> {
-    const MCS_20_LGI: [u32; 10] = [7, 13, 20, 26, 39, 52, 59, 65, 78, 87];
-    const MCS_20_SGI: [u32; 10] = [7, 14, 22, 29, 43, 58, 65, 72, 87, 96];
-    const MCS_40_LGI: [u32; 10] = [14, 27, 41, 54, 81, 108, 122, 135, 162, 180];
-    const MCS_40_SGI: [u32; 10] = [15, 30, 45, 60, 90, 120, 135, 150, 180, 200];
-    const MCS_80_LGI: [u32; 10] = [29, 59, 88, 117, 176, 234, 263, 293, 351, 390];
-    const MCS_80_SGI: [u32; 10] = [33, 65, 98, 130, 195, 260, 293, 325, 390, 433];
-    const MCS_160_LGI: [u32; 10] = [59, 117, 176, 234, 351, 468, 527, 585, 702, 780];
-    const MCS_160_SGI: [u32; 10] = [65, 130, 195, 260, 390, 520, 585, 650, 780, 867];
-    const OFDM_MBPS: [u32; 8] = [6, 9, 12, 18, 24, 36, 48, 54];
-    const CCK_MBPS: [u32; 4] = [1, 2, 6, 11];
-
     let lookup_mcs = |mcs: usize, nss: u32, bw: u32, sgi: bool| -> Option<u32> {
-        if mcs >= 10 || nss == 0 {
+        if mcs >= 10 || nss == 0 || bw >= 4 {
             return None;
         }
-        let base = match (bw, sgi) {
-            (0, false) => MCS_20_LGI[mcs],
-            (0, true) => MCS_20_SGI[mcs],
-            (1, false) => MCS_40_LGI[mcs],
-            (1, true) => MCS_40_SGI[mcs],
-            (2, false) => MCS_80_LGI[mcs],
-            (2, true) => MCS_80_SGI[mcs],
-            (3, false) => MCS_160_LGI[mcs],
-            (3, true) => MCS_160_SGI[mcs],
-            _ => return None,
-        };
-        Some(base * nss)
+        let row = ((bw as usize) << 1) | usize::from(sgi);
+        Some(MCS_RATE_MBPS[row][mcs] * nss)
     };
 
     if is_v2 {
@@ -669,8 +683,8 @@ pub fn decode_iwl_rate_mbps(rate_n_flags: u32, is_v2: bool) -> Option<u32> {
         let bw = (rate_n_flags >> 11) & 0x7;
         let sgi = (rate_n_flags & (1 << 20)) != 0;
         match mod_type {
-            0 => CCK_MBPS.get((rate_n_flags & 0x3) as usize).copied(),
-            1 => OFDM_MBPS.get((rate_n_flags & 0x7) as usize).copied(),
+            0 => CCK_RATE_MBPS.get((rate_n_flags & 0x3) as usize).copied(),
+            1 => OFDM_RATE_MBPS.get((rate_n_flags & 0x7) as usize).copied(),
             2 => {
                 let mcs = (rate_n_flags & 0x7) as usize;
                 let nss = ((rate_n_flags >> 4) & 0x1) + 1;

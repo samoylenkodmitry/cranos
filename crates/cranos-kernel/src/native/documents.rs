@@ -8,6 +8,7 @@ use cranos_runtime::kernel_session_docs_hotpath::{
     format_native_doc_access_into, format_native_doc_choice_into, format_native_doc_target_into,
     format_native_doc_title_into, format_native_doc_verified_into,
 };
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::SmallItemList;
 use cranos_runtime::{files, lifecycle::allocate_id};
 use std::boxed::Box as Heap;
 
@@ -196,7 +197,7 @@ struct DialogBody {
     choice: String,
     buttons: [(&'static str, Action); 3],
     button_count: usize,
-    targets: Vec<(String, Action)>,
+    targets: SmallItemList<(String, Action), 4>,
 }
 
 struct Dialog {
@@ -212,7 +213,7 @@ fn dialog() -> Option<Dialog> {
     let files = files_for(owner)?;
     let mut buttons = [("", Action::Close); 3];
     let mut button_count = 0usize;
-    let mut targets = Vec::new();
+    let mut targets = SmallItemList::new();
     if p.job.is_none() {
         if p.names.len() > 1 {
             buttons[button_count] = ("Next file", Action::Next);
@@ -331,7 +332,7 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
                     if !body.message.is_empty() {
                         Text(body.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
                     }
-                    for (label, action) in &body.targets {
+                    for (label, action) in body.targets.iter() {
                         let action = *action;
                         let kind = match action {
                             Action::Revoke(_) => ButtonKind::Destructive,

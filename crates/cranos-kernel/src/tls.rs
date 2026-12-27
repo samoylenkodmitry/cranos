@@ -4,7 +4,6 @@
 //! `webpki-roots`, pure-Rust RustCrypto signature verifiers (ECDSA P-256/P-384, Ed25519,
 //! RSA PKCS#1 v1.5, RSA-PSS), CMOS RTC UTC validity checks and the random source of the kernel.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -37,6 +36,9 @@ use cranos_runtime::http_wire::{
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     TlsHostBuf, tls_next_read_take, tls_read_deadline_ns, write_tls_connect_err_into,
 };
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
+    TLS_LEAF_DER_INITIAL_CAP, format_tls13_failed_err, reset_tls_leaf_der,
+};
 
 const TLS_RX_RECORD_CAP: usize = 32_768;
 const TLS_TX_RECORD_CAP: usize = 8_192;
@@ -45,6 +47,7 @@ const MAX_STACK_INTERMEDIATES: usize = 8;
 struct TlsScratch {
     rx_rec: Vec<u8>,
     tx_rec: Vec<u8>,
+    leaf_der: Vec<u8>,
 }
 
 static TLS_SCRATCH_POOL: SpinMutex<Option<TlsScratch>> = SpinMutex::new(None);
@@ -57,13 +60,14 @@ impl TlsScratchGuard {
         let scratch = existing.unwrap_or_else(|| TlsScratch {
             rx_rec: vec![0u8; TLS_RX_RECORD_CAP],
             tx_rec: vec![0u8; TLS_TX_RECORD_CAP],
+            leaf_der: Vec::with_capacity(TLS_LEAF_DER_INITIAL_CAP),
         });
         Self(Some(scratch))
     }
 
-    fn buffers_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+    fn buffers_mut(&mut self) -> (&mut [u8], &mut [u8], &mut Vec<u8>) {
         let s = self.0.as_mut().expect("TlsScratchGuard active");
-        (&mut s.rx_rec, &mut s.tx_rec)
+        (&mut s.rx_rec, &mut s.tx_rec, &mut s.leaf_der)
     }
 }
 
@@ -72,6 +76,7 @@ impl Drop for TlsScratchGuard {
         if let Some(mut scratch) = self.0.take() {
             scratch.rx_rec.fill(0);
             scratch.tx_rec.fill(0);
+            reset_tls_leaf_der(&mut scratch.leaf_der);
             let mut slot = TLS_SCRATCH_POOL.lock();
             if slot.is_none() {
                 *slot = Some(scratch);
@@ -259,18 +264,19 @@ fn scheme_to_alg(s: SignatureScheme) -> Result<&'static dyn SignatureVerificatio
     }
 }
 
-struct MozillaWebPkiVerifier {
+struct MozillaWebPkiVerifier<'a> {
     host: TlsHostBuf,
-    leaf_der: Vec<u8>,
+    leaf_der: &'a mut Vec<u8>,
     transcript_hash: [u8; 64],
     transcript_hash_len: u8,
 }
 
-impl MozillaWebPkiVerifier {
-    fn new() -> Self {
+impl<'a> MozillaWebPkiVerifier<'a> {
+    fn new(leaf_der: &'a mut Vec<u8>) -> Self {
+        leaf_der.clear();
         Self {
             host: TlsHostBuf::new(),
-            leaf_der: Vec::new(),
+            leaf_der,
             transcript_hash: [0u8; 64],
             transcript_hash_len: 0,
         }
@@ -281,7 +287,7 @@ impl MozillaWebPkiVerifier {
     }
 }
 
-impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
+impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier<'_> {
     fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
         self.host.set(hostname);
         Ok(())
@@ -393,21 +399,21 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
     }
 }
 
-struct CranOsProvider<CS: TlsCipherSuite> {
-    verifier: MozillaWebPkiVerifier,
+struct CranOsProvider<'a, CS: TlsCipherSuite> {
+    verifier: MozillaWebPkiVerifier<'a>,
     _cs: core::marker::PhantomData<CS>,
 }
 
-impl<CS: TlsCipherSuite> CranOsProvider<CS> {
-    fn new() -> Self {
+impl<'a, CS: TlsCipherSuite> CranOsProvider<'a, CS> {
+    fn new(leaf_der: &'a mut Vec<u8>) -> Self {
         Self {
-            verifier: MozillaWebPkiVerifier::new(),
+            verifier: MozillaWebPkiVerifier::new(leaf_der),
             _cs: core::marker::PhantomData,
         }
     }
 }
 
-impl<CS: TlsCipherSuite> CryptoProvider for CranOsProvider<CS> {
+impl<CS: TlsCipherSuite> CryptoProvider for CranOsProvider<'_, CS> {
     type CipherSuite = CS;
     type Signature = [u8; 0];
 
@@ -482,6 +488,7 @@ async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
     req: TlsExchangeReq<'_>,
     rx_rec: &mut [u8],
     tx_rec: &mut [u8],
+    leaf_der: &mut Vec<u8>,
 ) -> Result<Vec<u8>, TlsError> {
     let tcp = AsyncTcpStream::connect(req.ip, req.port, req.timeout_ms)
         .await
@@ -492,7 +499,7 @@ async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
         .enable_rsa_signatures();
     let mut conn: TlsConnection<'_, AsyncTlsSocket, CS> =
         TlsConnection::new(sock, rx_rec, tx_rec);
-    conn.open(TlsContext::new(&config, CranOsProvider::<CS>::new()))
+    conn.open(TlsContext::new(&config, CranOsProvider::<CS>::new(leaf_der)))
         .await?;
 
     let mut sent = 0usize;
@@ -554,8 +561,8 @@ pub async fn https_exchange_async(
         max_bytes,
         timeout_ms,
     };
-    let (rx_rec, tx_rec) = scratch.buffers_mut();
-    match exchange_with_suite_async::<Aes128GcmSha256>(req, rx_rec, tx_rec).await {
+    let (rx_rec, tx_rec, leaf_der) = scratch.buffers_mut();
+    match exchange_with_suite_async::<Aes128GcmSha256>(req, rx_rec, tx_rec, leaf_der).await {
         Ok(data) => Ok(data),
         Err(TlsError::IoError) => {
             let mut msg = String::new();
@@ -565,14 +572,11 @@ pub async fn https_exchange_async(
         Err(first_err) => {
             rx_rec.fill(0);
             tx_rec.fill(0);
-            exchange_with_suite_async::<Aes256GcmSha384>(req, rx_rec, tx_rec)
+            leaf_der.fill(0);
+            leaf_der.clear();
+            exchange_with_suite_async::<Aes256GcmSha384>(req, rx_rec, tx_rec, leaf_der)
                 .await
-                .map_err(|e| {
-                    format!(
-                        "TLS 1.3 failed for {} (aes128={:?}, aes256={:?})",
-                        host, first_err, e
-                    )
-                })
+                .map_err(|e| format_tls13_failed_err(host, &first_err, &e))
         }
     }
 }

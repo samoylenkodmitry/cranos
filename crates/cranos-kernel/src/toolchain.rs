@@ -1,9 +1,13 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
+    NativeSysrootGrantKind, estimate_toolchain_scan_json_len, format_toolchain_target_spec_name,
+    plan_native_sysroot_paths,
+};
 use cranos_runtime::kernel_zim_config_hotpath::{
-    SysrootLibKind, ToolchainScanView, VerifiedToolchainCatalog, classify_sysroot_lib_path,
-    parse_toolchain_scan_request_into, write_toolchain_scan_status_json,
+    ToolchainScanView, VerifiedToolchainCatalog, parse_toolchain_scan_request_into,
+    write_toolchain_scan_status_json,
 };
 use cranos_runtime::source_store::frozen::{ClosureReport, LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
@@ -221,77 +225,34 @@ async fn load_native_assets(
     if catalog.commit != commit {
         return Err("incompatible rustc commit");
     }
-    if catalog.find("bin/rustc").is_none() || catalog.find("bin/ld").is_none() {
-        return Err("native compiler or linker missing from toolchain volume");
-    }
-    let core_rlib = catalog
-        .files
-        .iter()
-        .find(|f| {
-            matches!(
-                classify_sysroot_lib_path(&f.path, TARGET),
-                Some(SysrootLibKind::Core { is_rlib: true })
-            )
-        })
-        .map(|f| f.path.clone())
-        .ok_or("missing libcore archive")?;
-    let builtins_rlib = catalog
-        .files
-        .iter()
-        .find(|f| {
-            matches!(
-                classify_sysroot_lib_path(&f.path, TARGET),
-                Some(SysrootLibKind::CompilerBuiltins { is_rlib: true })
-            )
-        })
-        .map(|f| f.path.clone())
-        .ok_or("missing libcompiler_builtins archive")?;
+    let grant_kind = match grant {
+        SysrootGrant::ExecutableOnly => NativeSysrootGrantKind::ExecutableOnly,
+        SysrootGrant::TargetSpecOnly => NativeSysrootGrantKind::TargetSpecOnly,
+        SysrootGrant::SandboxOnly => NativeSysrootGrantKind::SandboxOnly,
+        SysrootGrant::WithoutHostedRuntime => NativeSysrootGrantKind::WithoutHostedRuntime,
+        SysrootGrant::Full => NativeSysrootGrantKind::Full,
+    };
+    let plan = plan_native_sysroot_paths(
+        catalog.files.iter().map(|e| e.path.as_str()),
+        TARGET,
+        grant_kind,
+    )?;
+    let core_rlib = catalog.files[plan.core_rlib_idx].path.clone();
+    let builtins_rlib = catalog.files[plan.builtins_rlib_idx].path.clone();
 
     let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
-    let est_selected = usize::from(executable.is_some())
-        + if !mount_sysroot {
-            0
-        } else if grant == SysrootGrant::TargetSpecOnly {
-            1
-        } else {
-            1 + catalog.files.len()
-        };
-    let mut selected = Vec::with_capacity(est_selected);
+    let mut selected = Vec::with_capacity(
+        usize::from(executable.is_some())
+            + usize::from(mount_sysroot)
+            + plan.selected_indices.len(),
+    );
     if let Some(exec_path) = executable {
         selected.push(String::from(exec_path));
     }
     if mount_sysroot {
-        let mut spec_name = String::with_capacity(TARGET.len() + 5);
-        spec_name.push_str(TARGET);
-        spec_name.push_str(".json");
-        selected.push(spec_name);
-        if grant != SysrootGrant::TargetSpecOnly {
-            for entry in &catalog.files {
-                let Some(kind) = classify_sysroot_lib_path(&entry.path, TARGET) else {
-                    continue;
-                };
-                match grant {
-                    SysrootGrant::SandboxOnly
-                        if !matches!(
-                            kind,
-                            SysrootLibKind::Core { .. }
-                                | SysrootLibKind::CompilerBuiltins { .. }
-                        ) =>
-                    {
-                        continue;
-                    }
-                    SysrootGrant::WithoutHostedRuntime
-                        if matches!(
-                            kind,
-                            SysrootLibKind::CranosHosted | SysrootLibKind::CranosRuntime
-                        ) =>
-                    {
-                        continue;
-                    }
-                    _ => {}
-                }
-                selected.push(entry.path.clone());
-            }
+        selected.push(format_toolchain_target_spec_name(TARGET));
+        for idx in plan.selected_indices {
+            selected.push(catalog.files[idx].path.clone());
         }
     }
     // The target libraries stay read-only across rustc invocations and ld.
@@ -426,7 +387,7 @@ fn scan_status(id: u64, cancel: bool) -> Result<(u64, &'static str, String)> {
         Some(Err("cancelled")) => ToolchainScanView::Cancelled,
         Some(Err(reason)) => ToolchainScanView::Failed(reason),
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(estimate_toolchain_scan_json_len(view, TARGET));
     write_toolchain_scan_status_json(&mut out, id, TARGET, view);
     Ok((id, view.state_str(), out))
 }

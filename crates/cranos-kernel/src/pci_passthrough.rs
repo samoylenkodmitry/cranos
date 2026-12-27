@@ -11,7 +11,6 @@
 //! - Physical MSI / MSI-X reprogramming to host BSP LAPIC vectors (`idt::GPU_MSI_VECTOR_BASE`)
 //!   and host-to-guest interrupt forwarding via `VMCB_EVENTINJ`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -22,6 +21,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::gpu_audio_session_hotpath::retain_non_ecam_bar_mappings;
 use cranos_runtime::iommu_domain::{
     PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFuncInfo,
+};
+use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
+    extract_primary_bar1_mapping, extract_primary_bar1_spec, first_pending_guest_vector,
+    format_invalid_host_pci_bdf_err, format_invalid_pci_vendor_err, msix_trap_table_window,
+    pop_next_set_slot,
 };
 use cranos_runtime::npt_plan::{NptPlan, PAGE_4K};
 use cranos_runtime::pci_passthrough::{
@@ -70,7 +74,7 @@ fn pci_write16(bus: u8, dev: u8, func: u8, off: u8, val: u16) {
 struct HostFuncMeta {
     guest_addr: PciAddress,
     host_addr: PciAddress,
-    bars: Vec<BarSpec>,
+    bars: [Option<BarSpec>; 6],
     msi: Option<MsiCapSpec>,
     msix: Option<MsixCapSpec>,
     ecam_phys: Option<u64>,
@@ -145,7 +149,7 @@ pub fn discover_gpu_slot_specs(funcs: &[PciFuncInfo]) -> Result<Vec<PassthroughF
     let mut specs = Vec::with_capacity(funcs.len());
     for f in funcs {
         let host_addr = PciAddress::new(f.bus, f.dev, f.func)
-            .ok_or_else(|| format!("invalid host PCI BDF {:02x}:{:02x}.{}", f.bus, f.dev, f.func))?;
+            .ok_or_else(|| format_invalid_host_pci_bdf_err(f.bus, f.dev, f.func))?;
         let mut config_snapshot = [0u8; 256];
         for dword_idx in 0..64u8 {
             let off = dword_idx * 4;
@@ -161,9 +165,8 @@ pub fn discover_gpu_slot_specs(funcs: &[PciFuncInfo]) -> Result<Vec<PassthroughF
         let vendor_id = (id & 0xFFFF) as u16;
         let device_id = (id >> 16) as u16;
         if vendor_id == 0xFFFF || vendor_id == 0 {
-            return Err(format!(
-                "host GPU function {:02x}:{:02x}.{} returned invalid vendor {vendor_id:#06x}",
-                f.bus, f.dev, f.func
+            return Err(format_invalid_pci_vendor_err(
+                f.bus, f.dev, f.func, vendor_id,
             ));
         }
 
@@ -201,7 +204,7 @@ fn probe_bars_and_rom_quiesced(
     dev: u8,
     func: u8,
 ) -> (Vec<BarSpec>, Option<(u64, u64)>) {
-    let mut bars = Vec::new();
+    let mut bars = Vec::with_capacity(6);
     let rom;
 
     let saved_rflags: u64;
@@ -425,6 +428,7 @@ pub struct GpuPassthroughRuntime {
     claimed_scratch: Vec<Range<u64>>,
     desired_routes_scratch: Vec<(RouteKey, u8, u8, bool)>,
     slot_bindings: [Option<SlotBinding>; GPU_MSI_VECTOR_COUNT],
+    cached_primary_bar1: Option<(Range<u64>, u64)>,
     synthetic_pending_slots: u32,
     pending_guest_vectors: [u64; 4],
     npt_sync_count: u32,
@@ -504,6 +508,12 @@ impl GpuPassthroughRuntime {
         let funcs: Vec<HostFuncMeta> = specs
             .iter()
             .map(|s| {
+                let mut bars = [None; 6];
+                for b in &s.bars {
+                    if let Some(slot) = bars.get_mut(b.index as usize) {
+                        *slot = Some(*b);
+                    }
+                }
                 let ecam_phys = if bare_metal {
                     ring0::map_ecam_func_uc(s.host_addr.bus, s.host_addr.dev, s.host_addr.func)
                 } else {
@@ -512,10 +522,10 @@ impl GpuPassthroughRuntime {
                 let msix_table_mapped = if !bare_metal {
                     true
                 } else if let Some(msix) = s.msix
-                    && let Some(bar) = s
-                        .bars
-                        .iter()
-                        .find(|b| b.index == msix.table_bar && b.kind != BarKind::Io)
+                    && let Some(bar) = bars
+                        .get(msix.table_bar as usize)
+                        .and_then(|slot| *slot)
+                        .filter(|b| b.kind != BarKind::Io)
                 {
                     let table_pa = bar.host_base.saturating_add(msix.table_offset as u64);
                     let table_bytes = (msix.table_size as u64) * 16;
@@ -540,7 +550,7 @@ impl GpuPassthroughRuntime {
                         func: s.guest_func,
                     },
                     host_addr: s.host_addr,
-                    bars: s.bars.clone(),
+                    bars,
                     msi: s.msi,
                     msix: s.msix,
                     ecam_phys,
@@ -549,7 +559,7 @@ impl GpuPassthroughRuntime {
             })
             .collect();
         let bus = PciPassthroughBus::new(specs, iommu_isolated)?;
-        Ok(Self {
+        let mut rt = Self {
             instance_id,
             bus,
             backend,
@@ -561,13 +571,25 @@ impl GpuPassthroughRuntime {
             claimed_scratch: Vec::with_capacity(16),
             desired_routes_scratch: Vec::with_capacity(GPU_MSI_VECTOR_COUNT),
             slot_bindings: [None; GPU_MSI_VECTOR_COUNT],
+            cached_primary_bar1: None,
             synthetic_pending_slots: 0,
             pending_guest_vectors: [0; 4],
             npt_sync_count: 0,
             msix_trap_exits: 0,
             msi_target_apic_id: smp::bsp_apic_id(),
             silenced: false,
-        })
+        };
+        rt.refresh_primary_bar1_cache();
+        Ok(rt)
+    }
+
+    fn refresh_primary_bar1_cache(&mut self) {
+        self.bus.active_mmio_mappings_into(
+            self.guest_ram_bytes,
+            &mut self.mappings_scratch,
+            &mut self.claimed_scratch,
+        );
+        self.cached_primary_bar1 = extract_primary_bar1_mapping(&self.mappings_scratch);
     }
 
     /// Routes physical GPU MSI / MSI-X interrupts to a specific host Local APIC ID
@@ -589,15 +611,7 @@ impl GpuPassthroughRuntime {
     /// Returns the currently active prefetchable BAR1 `(guest_gpa_range, host_hpa)` on GPU
     /// function 0 (VRAM host-visible aperture) when enabled by the GPU-service VM.
     pub fn primary_bar1_mapping(&self) -> Option<(Range<u64>, u64)> {
-        self.bus
-            .active_mmio_mappings(self.guest_ram_bytes)
-            .into_iter()
-            .find(|m| m.guest_addr.func == 0 && m.bar_index == Some(1) && m.prefetchable)
-            .and_then(|m| {
-                m.guest_base
-                    .checked_add(m.size)
-                    .map(|end| (m.guest_base..end, m.host_base))
-            })
+        self.cached_primary_bar1.clone()
     }
 
     /// Returns the configured prefetchable BAR1 `(initial_guest_base, host_base, size)` on GPU
@@ -606,19 +620,7 @@ impl GpuPassthroughRuntime {
         self.funcs
             .iter()
             .find(|f| f.guest_addr.func == 0)
-            .and_then(|f| {
-                f.bars
-                    .iter()
-                    .find(|b| {
-                        b.index == 1
-                            && matches!(
-                                b.kind,
-                                BarKind::Mem32 { prefetchable: true }
-                                    | BarKind::Mem64 { prefetchable: true }
-                            )
-                    })
-                    .map(|b| (b.host_base, b.host_base, b.size))
-            })
+            .and_then(|f| extract_primary_bar1_spec(&f.bars))
     }
 
     /// Returns whether a trapped `VMEXIT_NPF` address belongs to virtual ECAM or an MSI-X trap.
@@ -654,11 +656,12 @@ impl GpuPassthroughRuntime {
             }
             0x0CFC..=0x0CFF => {
                 let off = (port - 0x0CFC) as u8;
+                let reg_aligned = (self.bus.read_cf8() & 0xFC) as u8;
                 let effect = match &mut self.backend {
                     BackendKind::BareMetal(b) => self.bus.write_cfc(off, width, val, b),
                     BackendKind::Synthetic => self.bus.write_cfc(off, width, val, &mut NoopPciBackend),
                 };
-                self.apply_config_effect(effect, npt, flush_tlb)?;
+                self.apply_config_effect(reg_aligned, effect, npt, flush_tlb)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -728,13 +731,14 @@ impl GpuPassthroughRuntime {
             let reg = (off & 0xFFF) as u16;
             let addr = PciAddress { bus: 0, dev, func };
             if reg < 256 {
+                let reg8 = reg as u8;
                 let effect = match &mut self.backend {
-                    BackendKind::BareMetal(b) => self.bus.config_write(addr, reg as u8, width, val, b),
+                    BackendKind::BareMetal(b) => self.bus.config_write(addr, reg8, width, val, b),
                     BackendKind::Synthetic => {
-                        self.bus.config_write(addr, reg as u8, width, val, &mut NoopPciBackend)
+                        self.bus.config_write(addr, reg8, width, val, &mut NoopPciBackend)
                     }
                 };
-                self.apply_config_effect(effect, npt, flush_tlb)?;
+                self.apply_config_effect(reg8 & 0xFC, effect, npt, flush_tlb)?;
             }
             return Ok(());
         }
@@ -803,30 +807,20 @@ impl GpuPassthroughRuntime {
             } else {
                 core::mem::take(&mut self.synthetic_pending_slots)
             };
-            if fired != 0 {
-                for slot in 0..GPU_MSI_VECTOR_COUNT {
-                    if (fired & (1u32 << slot)) != 0
-                        && let Some(binding) = self.slot_bindings[slot]
-                        && binding.guest_vector >= 0x20
-                    {
-                        let vec = binding.guest_vector;
-                        let word = (vec >> 6) as usize;
-                        let bit = vec & 63;
-                        self.pending_guest_vectors[word] |= 1u64 << bit;
-                    }
+            let mut rem = fired;
+            while let Some(slot) = pop_next_set_slot(&mut rem) {
+                if slot < GPU_MSI_VECTOR_COUNT
+                    && let Some(binding) = self.slot_bindings[slot]
+                    && binding.guest_vector >= 0x20
+                {
+                    let vec = binding.guest_vector;
+                    let word = (vec >> 6) as usize;
+                    let bit = vec & 63;
+                    self.pending_guest_vectors[word] |= 1u64 << bit;
                 }
             }
         }
-        for (word_idx, &word) in self.pending_guest_vectors.iter().enumerate() {
-            if word != 0 {
-                let bit = word.trailing_zeros() as u8;
-                let vec = ((word_idx as u8) << 6) | bit;
-                if vec >= 0x20 {
-                    return Some(vec);
-                }
-            }
-        }
-        None
+        first_pending_guest_vector(&self.pending_guest_vectors)
     }
 
     /// Drains any fired host (or synthetic probe) GPU MSI/MSI-X vectors and invokes `emit`
@@ -845,11 +839,9 @@ impl GpuPassthroughRuntime {
         } else {
             core::mem::take(&mut self.synthetic_pending_slots)
         };
-        if fired == 0 {
-            return;
-        }
-        for slot in 0..GPU_MSI_VECTOR_COUNT {
-            if (fired & (1u32 << slot)) != 0
+        let mut rem = fired;
+        while let Some(slot) = pop_next_set_slot(&mut rem) {
+            if slot < GPU_MSI_VECTOR_COUNT
                 && let Some(binding) = self.slot_bindings[slot]
                 && binding.guest_vector >= 0x20
             {
@@ -922,12 +914,15 @@ impl GpuPassthroughRuntime {
 
     fn apply_config_effect(
         &mut self,
+        reg_aligned: u8,
         effect: ConfigWriteEffect,
         npt: &mut NptTable,
         flush_tlb: impl FnMut(),
     ) -> Result<(), String> {
         if effect.bar_mappings_changed {
             self.sync_npt(npt, flush_tlb)?;
+        } else if (0x10..=0x24).contains(&reg_aligned) {
+            self.refresh_primary_bar1_cache();
         }
         if effect.msi_changed || effect.bar_mappings_changed {
             self.sync_physical_interrupts();
@@ -941,6 +936,7 @@ impl GpuPassthroughRuntime {
             &mut self.mappings_scratch,
             &mut self.claimed_scratch,
         );
+        self.cached_primary_bar1 = extract_primary_bar1_mapping(&self.mappings_scratch);
         retain_non_ecam_bar_mappings(
             &mut self.mappings_scratch,
             VIRTUAL_ECAM_BASE,
@@ -1148,8 +1144,9 @@ impl GpuPassthroughRuntime {
                 let mem_decoded = (pci_read16(a.bus, a.dev, a.func, 0x04) & PCI_CMD_MEM_SPACE) != 0;
                 let host_bar = f
                     .bars
-                    .iter()
-                    .find(|b| b.index == msix.table_bar && b.kind != BarKind::Io);
+                    .get(msix.table_bar as usize)
+                    .and_then(|slot| *slot)
+                    .filter(|b| b.kind != BarKind::Io);
                 let mut any_enabled = false;
                 if mem_decoded && let Some(bar) = host_bar {
                     let table_pa = bar.host_base.saturating_add(msix.table_offset as u64);
@@ -1252,11 +1249,7 @@ fn rebuild_active_traps_into(
         let (table_start_in_bar, table_end_in_bar) = meta
             .and_then(|f| f.msix)
             .filter(|msix| msix.table_bar == bar_index)
-            .map(|msix| {
-                let start = msix.table_offset as u64;
-                let end = start.saturating_add((msix.table_size as u64) * 16);
-                (start, end)
-            })
+            .map(|msix| msix_trap_table_window(msix.table_offset, msix.table_size))
             .unwrap_or((0, 0));
         let host_shared_mapped = if bare_metal {
             meta.is_some_and(|f| f.msix_table_mapped)

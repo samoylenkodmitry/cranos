@@ -57,7 +57,8 @@ class Fake:
         self.log += "[guest-boot-ms] role=app\n" if cold else f"[vm-snapshot] forked '{copy}'\n"
         self.log += (f"[start] first picture after {surface} ms: guest runs 1, first read 3, window 4, "
                      "5 reads with 20 KiB took 2 ms, processors worked 7 ms\n"
-                     "[start] work of CranOS for the stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n")
+                     "[start] work of CranOS for the stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n"
+                     "[start] no processor worked for 3 ms: 3 ms from 1 until device 5\n")
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
 
@@ -384,6 +385,7 @@ def versions():
         assert found.pop("a prepared Linux program") == ("not run", "needs --prepare"), out
         assert all(state == "pass" for state, _ in found.values()), out
         assert "guest runs 1, first read 3" in out and "stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n" in out, out
+        assert "no processor worked for 3 ms: 3 ms from 1 until device 5\n" in out, out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
         code, out = run(folder, Fake(version="b2"), *ALL)
         assert code == 0 and "before: a10000000000, now: b20000000000" in out, out

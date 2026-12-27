@@ -826,6 +826,43 @@ def parse_args(argv=None):
     return args
 
 
+def package_tool(sysroot: Path, name: str) -> list[str] | None:
+    """The command for a tool of the packages in the image. A cache must fit the libraries beside it."""
+    tool, loader = sysroot / "usr/bin" / name, sysroot / "usr/lib/ld-linux-x86-64.so.2"
+    if sysroot != Path("/") and tool.is_file() and loader.is_file():
+        return [str(loader), "--library-path", str(sysroot / "usr/lib"), str(tool)]
+    host = shutil.which(name)
+    return [host] if host else None
+
+
+def look_caches(tree: Path, sysroot: Path) -> None:
+    """Write the caches of the fonts and the icon themes. A program makes them again at each start without them.
+
+    Pacman makes them with hooks, so no package lists them. A failure costs time at a start and nothing else.
+    """
+    written: list[Path] = []
+    fonts = tree / "usr/share/fonts"
+    tool = package_tool(sysroot, "fc-cache")
+    if tool and fonts.is_dir() and (tree / "etc/fonts/fonts.conf").is_file():
+        # A cache holds the time of its folder with nanoseconds. mkfs.ext4 can keep whole seconds.
+        for folder in [fonts, *(p for p in fonts.rglob("*") if p.is_dir() and not p.is_symlink())]:
+            when = int(folder.stat().st_mtime)
+            os.utime(folder, (when, when))
+        cache = tree / "usr/lib/fontconfig/cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        if subprocess.run([*tool, "-f", "--sysroot", str(tree.resolve())], check=False).returncode:
+            print("warning: the image has no font cache", file=sys.stderr)
+        written += [cache.parent, cache, *cache.iterdir()]
+    tool = package_tool(sysroot, "gtk-update-icon-cache")
+    for index in sorted((tree / "usr/share/icons").glob("*/index.theme")) if tool else ():
+        if subprocess.run([*tool, "-q", "-t", "-f", str(index.parent)], check=False).returncode:
+            print(f"warning: the icon theme {index.parent.name} has no cache", file=sys.stderr)
+        written += index.parent.glob("icon-theme.cache")
+    # The programs run as another user than the builder.
+    for path in written:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+
+
 def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
     """Compile or copy post-install GLib/GDK/GTK runtime caches missing from `pacman -Ql`."""
     linux_build.Image(tree).window_buttons()
@@ -876,6 +913,8 @@ def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
         src_im = sysroot / "usr/lib/gtk-3.0/3.0.0/immodules.cache"
         if src_im.is_file():
             shutil.copy2(src_im, immodules_cache)
+
+    look_caches(tree, sysroot)
 
 
 def takes_files(argv: list[str]) -> bool:

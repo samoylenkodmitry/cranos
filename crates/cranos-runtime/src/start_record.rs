@@ -100,6 +100,37 @@ impl Stop {
     }
 }
 
+/// A record keeps this many of its longest waits.
+const WAITS: usize = 8;
+/// A shorter wait counts for the sum alone.
+const LONG_WAIT_US: u64 = 2_000;
+/// What ended a wait when it was no interrupt.
+const NO_VECTOR: u8 = 0;
+const PICTURE: u8 = 1;
+
+/// A time in which no processor of the guest worked. The longest one is the largest number.
+#[derive(Clone, Copy)]
+struct Wait(u64);
+
+impl Wait {
+    fn new(from_us: u64, us: u64, end: u8) -> Self {
+        Self(us.min(0xFFF_FFFF) << 36 | from_us.min(0xFFF_FFFF) << 8 | u64::from(end))
+    }
+
+    fn describe(self) -> String {
+        let (ms, from) = ((self.0 >> 36) / 1000, (self.0 >> 8 & 0xFFF_FFFF) / 1000);
+        let end = match self.0 as u8 {
+            NO_VECTOR => String::from("a step without an interrupt"),
+            PICTURE => String::from("the picture"),
+            // Linux gives its own timer this number, and the old interrupt controller the numbers from 0x30.
+            0xEC => String::from("the timer"),
+            line @ 0x30..=0x3F => format!("device {}", line - 0x30),
+            other => format!("interrupt {other:#x}"),
+        };
+        format!("{ms} ms from {from} until {end}")
+    }
+}
+
 /// All processors of the guest and the desktop core write into it at the same time.
 #[derive(Default)]
 pub struct StartRecord {
@@ -113,6 +144,12 @@ pub struct StartRecord {
     parts: [(AtomicU64, AtomicU64); PARTS.len()],
     /// The number and the time of the answers to each [`Stop`].
     answers: [(AtomicU64, AtomicU64); STOPS.len()],
+    /// One bit for each processor of the guest that has work.
+    awake: AtomicU64,
+    /// The time at which the last processor went to sleep, or 0.
+    asleep_since: AtomicU64,
+    waited_ns: AtomicU64,
+    waits: [AtomicU64; WAITS],
 }
 
 impl StartRecord {
@@ -124,7 +161,61 @@ impl StartRecord {
     #[inline]
     pub fn mark(&self, step: Step, now: impl FnOnce() -> u64) -> bool {
         let at = &self.steps[step as usize];
-        at.load(Relaxed) == 0 && at.compare_exchange(0, now().max(1), Relaxed, Relaxed).is_ok()
+        if at.load(Relaxed) != 0 {
+            return false;
+        }
+        let now = now().max(1);
+        if step == Step::Picture && self.awake.load(Relaxed) == 0 {
+            self.end_wait(now, PICTURE);
+        }
+        at.compare_exchange(0, now, Relaxed, Relaxed).is_ok()
+    }
+
+    /// The processor `cpu` of the guest has no work from now on.
+    #[inline]
+    pub fn sleeps(&self, cpu: u8, now: impl FnOnce() -> u64) {
+        let bit = 1 << (cpu & 63);
+        if !self.is_over() && self.awake.load(Relaxed) & bit != 0 && self.awake.fetch_and(!bit, Relaxed) == bit {
+            self.asleep_since.store(now().max(1), Relaxed);
+        }
+    }
+
+    /// The processor `cpu` of the guest runs now. `vector` is the interrupt that it gets with this step.
+    #[inline]
+    pub fn works(&self, cpu: u8, vector: impl FnOnce() -> Option<u8>, now: impl FnOnce() -> u64) {
+        let bit = 1 << (cpu & 63);
+        if !self.is_over() && self.awake.load(Relaxed) & bit == 0 && self.awake.fetch_or(bit, Relaxed) == 0 {
+            self.end_wait(now(), vector().unwrap_or(NO_VECTOR));
+        }
+    }
+
+    fn end_wait(&self, now: u64, end: u8) {
+        let since = self.asleep_since.swap(0, Relaxed);
+        if since == 0 {
+            return;
+        }
+        let ns = now.saturating_sub(since);
+        self.waited_ns.fetch_add(ns, Relaxed);
+        if ns / 1000 < LONG_WAIT_US {
+            return;
+        }
+        let wait = Wait::new(since.saturating_sub(self.asked) / 1000, ns / 1000, end).0;
+        if let Some(least) = self.waits.iter().min_by_key(|wait| wait.load(Relaxed)) {
+            least.fetch_max(wait, Relaxed);
+        }
+    }
+
+    /// Describes the times in which no processor of the guest worked. The longest one comes first.
+    pub fn waits(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        let mut waits = self.waits.each_ref().map(|wait| wait.load(Relaxed));
+        waits.sort_unstable_by(|a, b| b.cmp(a));
+        let mut line = format!("no processor worked for {} ms", self.waited_ns.load(Relaxed) / 1_000_000);
+        for (nr, wait) in waits.into_iter().filter(|wait| *wait != 0).enumerate() {
+            line += if nr == 0 { ": " } else { ", " };
+            line += &Wait(wait).describe();
+        }
+        Some(line)
     }
 
     /// Nobody waits for a guest without a request, for example the one with the driver of the card. It never counts.

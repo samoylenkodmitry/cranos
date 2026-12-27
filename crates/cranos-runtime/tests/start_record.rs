@@ -42,6 +42,49 @@ fn a_start_names_its_steps_and_its_waits() {
 }
 
 #[test]
+fn a_start_names_the_times_in_which_no_processor_worked() {
+    let start = StartRecord::new(500 * MS);
+    let none = || None;
+    start.works(0, none, || 510 * MS);
+    start.works(1, none, || panic!("another processor worked"));
+    start.sleeps(0, || panic!("the other processor goes on"));
+    // The last processor goes to sleep. It tells this at each look for work.
+    start.sleeps(1, || 520 * MS);
+    start.sleeps(1, || panic!("the processor sleeps already"));
+    start.works(0, || Some(0xEC), || 580 * MS);
+    start.works(0, || panic!("the processor works already"), || panic!("the processor works already"));
+    for (at, ms, end) in [(600, 12, Some(0x35)), (620, 1, Some(0x35)), (640, 30, None), (680, 5, Some(0xFD))] {
+        start.sleeps(0, || at * MS);
+        start.works(0, || end, || (at + ms) * MS);
+    }
+    start.sleeps(0, || 700 * MS);
+    assert_eq!(start.waits(), None, "the start has no picture yet");
+    assert!(start.mark(Step::Picture, || 708 * MS));
+    let line = "no processor worked for 116 ms: 60 ms from 20 until the timer, \
+                30 ms from 140 until a step without an interrupt, 12 ms from 100 until device 5, \
+                8 ms from 200 until the picture, 5 ms from 180 until interrupt 0xfd";
+    assert_eq!(start.waits().as_deref(), Some(line));
+    start.works(0, none, || panic!("the start is over"));
+    start.sleeps(0, || panic!("the start is over"));
+    assert_eq!(start.waits().as_deref(), Some(line));
+}
+
+#[test]
+fn a_record_keeps_the_longest_waits() {
+    let start = StartRecord::new(MS);
+    start.works(3, || None, || 2 * MS);
+    for nr in 1..=20 {
+        start.sleeps(3, || nr * 1000 * MS);
+        start.works(3, || Some(0xEC), || (nr * 1000 + 2 + nr) * MS);
+    }
+    assert!(start.mark(Step::Picture, || 30_000 * MS));
+    let line = start.waits().expect("the start has its picture");
+    assert!(line.starts_with("no processor worked for 250 ms: 22 ms from 19999 until the timer, 21 ms from"), "{line}");
+    assert_eq!(line.matches("the timer").count(), 8, "{line}");
+    assert!(line.ends_with("15 ms from 12999 until the timer"), "{line}");
+}
+
+#[test]
 fn a_stop_has_the_name_of_its_work() {
     for (code, address, msr, stop) in [
         (0x60, 0, 0, Stop::Intr),

@@ -526,6 +526,64 @@ def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
         assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
 
 
+def test_an_image_brings_the_caches_that_a_program_reads_at_its_start():
+    # The tools write what they got, so the test sees the folder and the times of the fonts.
+    font_tool = """#!/bin/sh
+[ "$1 $2" = "-f --sysroot" ] || exit 9
+umask 077
+echo fonts >"$3/usr/lib/fontconfig/cache/one"
+exit $FONT_STATUS
+"""
+    icon_tool = """#!/bin/sh
+[ "$1 $2 $3" = "-q -t -f" ] || exit 9
+umask 077
+case $4 in */broken) exit 1 ;; esac
+echo icons >"$4/icon-theme.cache"
+"""
+    for status in ("0", "1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree, tools = root / "tree", {}
+            for name, text in (("fc-cache", font_tool), ("gtk-update-icon-cache", icon_tool)):
+                tools[name] = root / name
+                tools[name].write_text(text.replace("$FONT_STATUS", status), encoding="utf-8")
+                tools[name].chmod(0o755)
+            for folder in ("usr/share/fonts/TTF", "usr/share/icons/Own", "usr/share/icons/broken",
+                           "usr/share/icons/no-theme", "etc/fonts"):
+                (tree / folder).mkdir(parents=True)
+            for theme in ("Own", "broken"):
+                (tree / f"usr/share/icons/{theme}/index.theme").touch()
+            (tree / "etc/fonts/fonts.conf").touch()
+            os.utime(tree / "usr/share/fonts/TTF", ns=(5, 1_700_000_000_123_456_789))
+            orig_which = arch_pkg.shutil.which
+            arch_pkg.shutil.which = lambda name: str(tools[name]) if name in tools else None
+            try:
+                arch_pkg.look_caches(tree, root / "no-packages")
+                # An image without fonts needs no cache.
+                arch_pkg.look_caches(root / "empty", root / "no-packages")
+            finally:
+                arch_pkg.shutil.which = orig_which
+            assert (tree / "usr/share/fonts/TTF").stat().st_mtime_ns == 1_700_000_000_000_000_000
+            for path, mode in (("usr/lib/fontconfig/cache", 0o755), ("usr/lib/fontconfig/cache/one", 0o644),
+                               ("usr/share/icons/Own/icon-theme.cache", 0o644)):
+                assert (tree / path).stat().st_mode & 0o777 == mode, path
+            assert len(list(tree.rglob("icon-theme.cache"))) == 1
+            assert not (root / "empty").exists()
+
+
+def test_a_cache_comes_from_the_tool_of_the_packages():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        loader = root / "usr/lib/ld-linux-x86-64.so.2"
+        for path in (root / "usr/bin/fc-cache", loader):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        own = [str(loader), "--library-path", str(root / "usr/lib"), str(root / "usr/bin/fc-cache")]
+        assert arch_pkg.package_tool(root, "fc-cache") == own
+        assert arch_pkg.package_tool(root, "no-such-tool-of-cranos") is None
+        assert arch_pkg.package_tool(Path("/"), "sh") == [shutil.which("sh")]
+
+
 def test_a_program_draws_no_window_buttons_until_the_user_chooses():
     schema = "org.gnome.desktop.wm.preferences"
 

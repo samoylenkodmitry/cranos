@@ -5,6 +5,7 @@
 //! `kernel.promote`, `rollback`) backed by kernel-issued SHA-256 hash-chained durable two-bank ESP
 //! receipts (`CRNDEV01`) and a user-authorized [`AutonomyPolicy`] that the LLM can never mutate.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,11 +18,19 @@ use cranos_runtime::dev_loop::{
     DevCaller, DevLedger, DevOp, DevPersistError, DevStoreIo, MAX_DEV_STORE_BYTES, NewReceipt,
     SourceSnapshotStore, commit_ledger_to, hex_decode_32, restore_ledger_from,
 };
+use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
+    DevDocHitView, DevHardwareInspectHeader, DevMediatedUsbView, DevPciDeviceView,
+    DevReceiptsJsonView, DevSnapshotHitView, DevStatusJsonView, DevUsbDeviceView,
+    JsonArrayVisitError, JsonError, JsonObject, JsonPatchFilesError, parse_json_object,
+    write_dev_cancel_detail_into, write_dev_field_colon_err_into,
+    write_dev_hardware_inspect_json_into, write_dev_receipts_json_into,
+    write_dev_source_patch_json_into, write_dev_source_search_json_into,
+    write_dev_status_json_into,
+};
 use cranos_runtime::kernel_driver_build_intents_hotpath::{
     format_dev_id_mismatch_err, format_no_passing_driver_trial_receipt_err,
     format_unknown_build_id_err, format_worker_exited_err, inject_receipt_id_in_place,
     is_async_kernel_op_json, parse_autonomy_policy_patch_json, parse_dev_cancel_json,
-    push_hex32_lower_bytes,
 };
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
@@ -33,11 +42,7 @@ use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     write_driver_trial_rev_detail_into, write_esp_cranos_path_into,
     write_kernel_guest_stderr_into, write_kernel_trial_detail_into, write_rollback_detail_into,
 };
-use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
-use cranos_runtime::tool_json_hotpath::{
-    extract_json_str_cow, extract_json_u64, push_hex_u8, push_hex_u16,
-    write_autonomy_policy_json_into, write_dev_receipt_json_into, write_hex32_lower_into,
-};
+use cranos_runtime::tool_json_hotpath::{extract_json_str_cow, extract_json_u64};
 use cranos_runtime::tools_script_mload_hotpath::{
     DevBuildStatusView, DevTestStatusView, write_dev_build_running_json_into,
     write_dev_build_status_json_into, write_dev_build_submit_json_into,
@@ -234,103 +239,88 @@ fn commit_new_receipt(input: NewReceipt<'_>) -> Result<u64, (u16, String)> {
     }
 }
 
-/// Strict optional positive integer parser: rejects `null`, `0`, negatives, floats, strings, etc.
-fn opt_u64_id(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<Option<u64>, (u16, String)> {
-    match obj.get(field) {
-        None => Ok(None),
-        Some(v) => match v.as_u64() {
-            Some(n) if n >= 1 => Ok(Some(n)),
-            _ => {
-                let mut msg = String::new();
-                write_dev_field_err_into(&mut msg, field, "must be a positive integer");
-                Err((400, msg))
-            }
-        },
-    }
+fn parse_dev_op_object(body: &str) -> Result<JsonObject<'_>, (u16, String)> {
+    parse_json_object(body).map_err(|err| match err {
+        JsonError::InvalidJson => (400, String::from("invalid dev op JSON")),
+        JsonError::NotAnObject => (400, String::from("dev op payload must be a JSON object")),
+    })
 }
 
-/// Strict optional non-empty string parser: rejects non-strings or blank strings when present.
-fn opt_str<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<Option<&'a str>, (u16, String)> {
-    match obj.get(field) {
+// Strict optional positive integer parser: rejects `null`, `0`, negatives, floats, strings, etc.
+fn opt_u64_id(obj: &JsonObject<'_>, field: &str) -> Result<Option<u64>, (u16, String)> {
+    match obj.get_u64(field) {
         None => Ok(None),
-        Some(v) => match v.as_str() {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s)),
-            _ => {
-                let mut msg = String::new();
-                write_dev_field_err_into(&mut msg, field, "must be a non-empty string");
-                Err((400, msg))
-            }
-        },
-    }
-}
-
-/// Strict optional 64-hex SHA-256 parser: rejects non-strings or malformed hex when present.
-fn opt_hash32(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<Option<[u8; 32]>, (u16, String)> {
-    match obj.get(field) {
-        None => Ok(None),
-        Some(v) => match v.as_str() {
-            Some(s) => hex_decode_32(s).map(Some).map_err(|e| {
-                let mut msg = String::new();
-                write_dev_field_err_into(&mut msg, field, "");
-                msg.pop();
-                msg.push_str(": ");
-                msg.push_str(e);
-                (400, msg)
-            }),
-            None => {
-                let mut msg = String::new();
-                write_dev_field_err_into(
-                    &mut msg,
-                    field,
-                    "must be a 64-character hex SHA-256 string",
-                );
-                Err((400, msg))
-            }
-        },
-    }
-}
-
-/// Strict optional boolean parser.
-fn opt_bool(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<Option<bool>, (u16, String)> {
-    match obj.get(field) {
-        None => Ok(None),
-        Some(v) => v.as_bool().map(Some).ok_or_else(|| {
+        Some(Ok(n)) if n >= 1 => Ok(Some(n)),
+        Some(_) => {
             let mut msg = String::new();
-            write_dev_field_err_into(&mut msg, field, "must be a boolean");
+            write_dev_field_err_into(&mut msg, field, "must be a positive integer");
+            Err((400, msg))
+        }
+    }
+}
+
+// Strict optional non-empty string parser: rejects non-strings or blank strings when present.
+fn opt_str<'a>(obj: &JsonObject<'a>, field: &str) -> Result<Option<Cow<'a, str>>, (u16, String)> {
+    match obj.get_str(field) {
+        None => Ok(None),
+        Some(Ok(s)) if !s.trim().is_empty() => Ok(Some(s)),
+        Some(_) => {
+            let mut msg = String::new();
+            write_dev_field_err_into(&mut msg, field, "must be a non-empty string");
+            Err((400, msg))
+        }
+    }
+}
+
+// Strict optional 64-hex SHA-256 parser: rejects non-strings or malformed hex when present.
+fn opt_hash32(obj: &JsonObject<'_>, field: &str) -> Result<Option<[u8; 32]>, (u16, String)> {
+    match obj.get_str(field) {
+        None => Ok(None),
+        Some(Ok(s)) => hex_decode_32(&s).map(Some).map_err(|e| {
+            let mut msg = String::new();
+            write_dev_field_colon_err_into(&mut msg, field, e);
             (400, msg)
         }),
+        Some(Err(())) => {
+            let mut msg = String::new();
+            write_dev_field_err_into(
+                &mut msg,
+                field,
+                "must be a 64-character hex SHA-256 string",
+            );
+            Err((400, msg))
+        }
     }
 }
 
-/// Strict optional bounded `u64` parser.
+// Strict optional boolean parser.
+fn opt_bool(obj: &JsonObject<'_>, field: &str) -> Result<Option<bool>, (u16, String)> {
+    match obj.get_bool(field) {
+        None => Ok(None),
+        Some(Ok(v)) => Ok(Some(v)),
+        Some(Err(())) => {
+            let mut msg = String::new();
+            write_dev_field_err_into(&mut msg, field, "must be a boolean");
+            Err((400, msg))
+        }
+    }
+}
+
+// Strict optional bounded `u64` parser.
 fn opt_u64_range(
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
     field: &str,
     min: u64,
     max: u64,
 ) -> Result<Option<u64>, (u16, String)> {
-    match obj.get(field) {
+    match obj.get_u64(field) {
         None => Ok(None),
-        Some(v) => match v.as_u64() {
-            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
-            _ => {
-                let mut msg = String::new();
-                write_dev_field_range_err_into(&mut msg, field, min, max);
-                Err((400, msg))
-            }
-        },
+        Some(Ok(n)) if (min..=max).contains(&n) => Ok(Some(n)),
+        Some(_) => {
+            let mut msg = String::new();
+            write_dev_field_range_err_into(&mut msg, field, min, max);
+            Err((400, msg))
+        }
     }
 }
 
@@ -614,43 +604,23 @@ pub fn status_json() -> String {
     let chain_valid = st.ledger.verify_chain().is_ok();
     let head = st.ledger.chain_head_hash();
     let mut out = String::with_capacity(640);
-    out.push_str("{\"ok\":true,\"store_available\":");
-    out.push_str(if st.store_unavailable.is_none() { "true" } else { "false" });
-    out.push_str(",\"store_error\":");
-    match st.store_unavailable.as_deref() {
-        Some(err) => {
-            out.push('"');
-            push_json_escape_loose(&mut out, err);
-            out.push('"');
-        }
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"chain_valid\":");
-    out.push_str(if chain_valid { "true" } else { "false" });
-    out.push_str(",\"chain_head_hash\":\"");
-    write_hex32_lower_into(&mut out, &head);
-    out.push_str("\",\"chain_anchor_id\":");
-    push_u64_dec(&mut out, st.ledger.chain_anchor_id());
-    out.push_str(",\"generation\":");
-    push_u64_dec(&mut out, st.ledger.generation());
-    out.push_str(",\"active_bank\":");
-    match st.active_bank {
-        Some(b) => push_u64_dec(&mut out, b as u64),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"receipts_count\":");
-    push_u64_dec(&mut out, st.ledger.receipts().len() as u64);
-    out.push_str(",\"snapshots_count\":");
-    push_u64_dec(&mut out, st.snapshots.len() as u64);
-    out.push_str(",\"build_busy\":");
-    out.push_str(if build_busy { "true" } else { "false" });
-    out.push_str(",\"test_busy\":");
-    out.push_str(if test_busy { "true" } else { "false" });
-    out.push_str(",\"allocated_bytes\":");
-    push_u64_dec(&mut out, process::allocated() as u64);
-    out.push_str(",\"policy\":");
-    write_autonomy_policy_json_into(&mut out, st.ledger.policy());
-    out.push_str("}\n");
+    write_dev_status_json_into(
+        &mut out,
+        &DevStatusJsonView {
+            store_error: st.store_unavailable.as_deref(),
+            chain_valid,
+            chain_head_hash: &head,
+            chain_anchor_id: st.ledger.chain_anchor_id(),
+            generation: st.ledger.generation(),
+            active_bank: st.active_bank,
+            receipts_count: st.ledger.receipts().len(),
+            snapshots_count: st.snapshots.len(),
+            build_busy,
+            test_busy,
+            allocated_bytes: process::allocated(),
+            policy: st.ledger.policy(),
+        },
+    );
     out
 }
 
@@ -663,24 +633,17 @@ pub fn receipts_json() -> String {
     let anchor = st.ledger.chain_anchor_hash();
     let receipts = st.ledger.receipts();
     let mut out = String::with_capacity(256 + receipts.len() * 512);
-    out.push_str("{\"ok\":true,\"chain_valid\":");
-    out.push_str(if chain_valid { "true" } else { "false" });
-    out.push_str(",\"chain_anchor_id\":");
-    push_u64_dec(&mut out, st.ledger.chain_anchor_id());
-    out.push_str(",\"chain_anchor_hash\":\"");
-    write_hex32_lower_into(&mut out, &anchor);
-    out.push_str("\",\"chain_head_hash\":\"");
-    write_hex32_lower_into(&mut out, &head);
-    out.push_str("\",\"generation\":");
-    push_u64_dec(&mut out, st.ledger.generation());
-    out.push_str(",\"receipts\":[");
-    for (i, r) in receipts.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_dev_receipt_json_into(&mut out, r);
-    }
-    out.push_str("]}\n");
+    write_dev_receipts_json_into(
+        &mut out,
+        &DevReceiptsJsonView {
+            chain_valid,
+            chain_anchor_id: st.ledger.chain_anchor_id(),
+            chain_anchor_hash: &anchor,
+            chain_head_hash: &head,
+            generation: st.ledger.generation(),
+            receipts,
+        },
+    );
     out
 }
 
@@ -775,9 +738,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
             let mut subj = String::with_capacity(28);
             write_dev_subject_u64_into(&mut subj, "build:", id);
             let mut detail = String::with_capacity(32);
-            detail.push_str("build ");
-            push_u64_dec(&mut detail, id);
-            detail.push_str(" cancelled");
+            write_dev_cancel_detail_into(&mut detail, "build", id);
             let commit_res = commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::BuildSubmit,
@@ -873,9 +834,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
             let mut subj = String::with_capacity(28);
             write_dev_subject_u64_into(&mut subj, "test:", id);
             let mut detail = String::with_capacity(32);
-            detail.push_str("test ");
-            push_u64_dec(&mut detail, id);
-            detail.push_str(" cancelled");
+            write_dev_cancel_detail_into(&mut detail, "test", id);
             let commit_res = commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::TestRun,
@@ -1146,17 +1105,13 @@ pub fn start_kernel_op_http(client: crate::net::HttpClient, caller: DevCaller, b
 }
 
 async fn exec_kernel_op_later(caller: DevCaller, body: &str) -> Result<String, (u16, String)> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| (400, String::from("invalid dev op JSON")))?;
-    let Some(obj) = parsed.as_object() else {
-        return Err((400, String::from("dev op payload must be a JSON object")));
+    let obj = parse_dev_op_object(body)?;
+    let op_cow = match obj.get_str("op") {
+        Some(Ok(s)) => s,
+        _ => return Err((400, String::from("missing string field 'op'"))),
     };
-    let op_str = obj
-        .get("op")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| (400, String::from("missing string field 'op'")))?;
-    match DevOp::from_name(op_str) {
-        Some(DevOp::KernelTrial) => handle_kernel_trial_later(caller, obj).await,
+    match DevOp::from_name(&op_cow) {
+        Some(DevOp::KernelTrial) => handle_kernel_trial_later(caller, &obj).await,
         Some(DevOp::KernelPromote) => handle_kernel_promote_later(caller).await,
         Some(DevOp::Rollback) => handle_rollback_kernel_later(caller).await,
         _ => exec_op_json(caller, body),
@@ -1166,15 +1121,12 @@ async fn exec_kernel_op_later(caller: DevCaller, body: &str) -> Result<String, (
 /// Dispatches any of the 11 structured autonomous development API operations under the given
 /// caller trust domain (`DevCaller::User` or `DevCaller::Llm`).
 pub fn exec_op_json(caller: DevCaller, body: &str) -> Result<String, (u16, String)> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| (400, String::from("invalid dev op JSON")))?;
-    let Some(obj) = parsed.as_object() else {
-        return Err((400, String::from("dev op payload must be a JSON object")));
+    let obj = parse_dev_op_object(body)?;
+    let op_cow = match obj.get_str("op") {
+        Some(Ok(s)) => s,
+        _ => return Err((400, String::from("missing string field 'op'"))),
     };
-    let op_str = obj
-        .get("op")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| (400, String::from("missing string field 'op'")))?;
+    let op_str = op_cow.as_ref();
     let Some(op) = DevOp::from_name(op_str) else {
         return Err((
             400,
@@ -1188,16 +1140,16 @@ pub fn exec_op_json(caller: DevCaller, body: &str) -> Result<String, (u16, Strin
 
     match op {
         DevOp::HardwareInspect => handle_hardware_inspect(caller),
-        DevOp::SourceSearch => handle_source_search(caller, obj),
-        DevOp::SourcePatch => handle_source_patch(caller, obj),
-        DevOp::BuildSubmit => handle_build_submit(caller, obj),
-        DevOp::BuildStatus => handle_build_status(obj),
-        DevOp::TestRun => handle_test_run(caller, obj),
-        DevOp::DriverTrial => handle_driver_trial(caller, obj),
-        DevOp::DriverInstall => handle_driver_install(caller, obj),
-        DevOp::KernelTrial => handle_kernel_trial(caller, obj),
+        DevOp::SourceSearch => handle_source_search(caller, &obj),
+        DevOp::SourcePatch => handle_source_patch(caller, &obj),
+        DevOp::BuildSubmit => handle_build_submit(caller, &obj),
+        DevOp::BuildStatus => handle_build_status(&obj),
+        DevOp::TestRun => handle_test_run(caller, &obj),
+        DevOp::DriverTrial => handle_driver_trial(caller, &obj),
+        DevOp::DriverInstall => handle_driver_install(caller, &obj),
+        DevOp::KernelTrial => handle_kernel_trial(caller, &obj),
         DevOp::KernelPromote => handle_kernel_promote(caller),
-        DevOp::Rollback => handle_rollback(caller, obj),
+        DevOp::Rollback => handle_rollback(caller, &obj),
     }
 }
 
@@ -1229,94 +1181,56 @@ fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
         parent_receipt_id: None,
         detail: &detail,
     })?;
-    let mut out = String::with_capacity(
-        256 + pci_list.len() * 112 + usb_list.len() * 88 + generic_list.len() * 96,
+    let mut out = String::new();
+    write_dev_hardware_inspect_json_into(
+        &mut out,
+        &DevHardwareInspectHeader {
+            receipt_id,
+            iommu_hw_present: iommu_hw,
+            iommu_pci_isolatable: iommu_iso,
+            active_boot_slot: active_slot,
+        },
+        pci_list.iter().map(|d| DevPciDeviceView {
+            bus: d.bus,
+            dev: d.dev,
+            func: d.func,
+            vendor: d.vendor,
+            device: d.device,
+            class: d.class,
+            subclass: d.subclass,
+            prog_if: d.prog_if,
+            class_name: d.class_name(),
+        }),
+        usb_list.iter().map(|u| DevUsbDeviceView {
+            vendor: u.vendor,
+            product: u.product,
+            port: u.port,
+            speed: u.speed,
+            dev_class: u.dev_class,
+            dev_subclass: u.dev_subclass,
+            dev_proto: u.dev_proto,
+        }),
+        generic_list.iter().map(|g| DevMediatedUsbView {
+            instance_id: g.instance_id,
+            vendor_id: g.vendor_id,
+            product_id: g.product_id,
+            interface: g.interface,
+            class: g.class,
+            subclass: g.subclass,
+            protocol: g.protocol,
+        }),
     );
-    out.push_str("{\"ok\":true,\"op\":\"hardware.inspect\",\"receipt_id\":");
-    push_u64_dec(&mut out, receipt_id);
-    out.push_str(",\"receipt_persisted\":true,\"iommu_hw_present\":");
-    out.push_str(if iommu_hw { "true" } else { "false" });
-    out.push_str(",\"iommu_pci_isolatable\":");
-    out.push_str(if iommu_iso { "true" } else { "false" });
-    out.push_str(",\"active_boot_slot\":\"");
-    out.push_str(active_slot);
-    out.push_str("\",\"pci\":[");
-    for (i, d) in pci_list.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"bdf\":\"");
-        push_hex_u8(&mut out, d.bus);
-        out.push(':');
-        push_hex_u8(&mut out, d.dev);
-        out.push('.');
-        push_u64_dec(&mut out, u64::from(d.func));
-        out.push_str("\",\"id\":\"");
-        push_hex_u16(&mut out, d.vendor);
-        out.push(':');
-        push_hex_u16(&mut out, d.device);
-        out.push_str("\",\"class\":\"");
-        push_hex_u8(&mut out, d.class);
-        out.push(':');
-        push_hex_u8(&mut out, d.subclass);
-        out.push(':');
-        push_hex_u8(&mut out, d.prog_if);
-        out.push_str("\",\"name\":\"");
-        push_json_escape_loose(&mut out, d.class_name());
-        out.push_str("\"}");
-    }
-    out.push_str("],\"usb\":[");
-    for (i, u) in usb_list.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"id\":\"");
-        push_hex_u16(&mut out, u.vendor);
-        out.push(':');
-        push_hex_u16(&mut out, u.product);
-        out.push_str("\",\"port\":");
-        push_u64_dec(&mut out, u64::from(u.port));
-        out.push_str(",\"speed\":");
-        push_u64_dec(&mut out, u64::from(u.speed));
-        out.push_str(",\"class\":\"");
-        push_hex_u8(&mut out, u.dev_class);
-        out.push(':');
-        push_hex_u8(&mut out, u.dev_subclass);
-        out.push(':');
-        push_hex_u8(&mut out, u.dev_proto);
-        out.push_str("\"}");
-    }
-    out.push_str("],\"mediated_usb\":[");
-    for (i, g) in generic_list.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"instance_id\":");
-        push_u64_dec(&mut out, g.instance_id);
-        out.push_str(",\"id\":\"");
-        push_hex_u16(&mut out, g.vendor_id);
-        out.push(':');
-        push_hex_u16(&mut out, g.product_id);
-        out.push_str("\",\"iface\":");
-        push_u64_dec(&mut out, u64::from(g.interface));
-        out.push_str(",\"class\":\"");
-        push_hex_u8(&mut out, g.class);
-        out.push(':');
-        push_hex_u8(&mut out, g.subclass);
-        out.push(':');
-        push_hex_u8(&mut out, g.protocol);
-        out.push_str("\"}");
-    }
-    out.push_str("]}\n");
     Ok(out)
 }
 
 fn handle_source_search(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     ensure_store_available()?;
-    let query = opt_str(obj, "query")?
+    let query_cow = opt_str(obj, "query")?;
+    let query = query_cow
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (400, String::from("source.search requires non-empty 'query'")))?;
@@ -1345,73 +1259,50 @@ fn handle_source_search(
         parent_receipt_id: None,
         detail: &detail,
     })?;
-    let mut out =
-        String::with_capacity(192 + query.len() + snap_hits.len() * 140 + zim_hits.len() * 120);
-    out.push_str("{\"ok\":true,\"op\":\"source.search\",\"receipt_id\":");
-    push_u64_dec(&mut out, receipt_id);
-    out.push_str(",\"receipt_persisted\":true,\"query\":\"");
-    push_json_escape_loose(&mut out, query);
-    out.push_str("\",\"snapshot_hits\":[");
-    for (i, h) in snap_hits.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"snapshot_id\":");
-        push_u64_dec(&mut out, h.snapshot_id);
-        out.push_str(",\"path\":\"");
-        push_json_escape_loose(&mut out, &h.path);
-        out.push_str("\",\"line\":");
-        push_u64_dec(&mut out, h.line as u64);
-        out.push_str(",\"excerpt\":\"");
-        push_json_escape_loose(&mut out, &h.excerpt);
-        out.push_str("\"}");
-    }
-    out.push_str("],\"doc_hits\":[");
-    for (i, h) in zim_hits.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"archive\":\"");
-        push_json_escape_loose(&mut out, &h.archive);
-        out.push_str("\",\"title\":\"");
-        push_json_escape_loose(&mut out, &h.title);
-        out.push_str("\",\"path\":\"");
-        push_json_escape_loose(&mut out, &h.path);
-        out.push_str("\"}");
-    }
-    out.push_str("]}\n");
+    let mut out = String::new();
+    write_dev_source_search_json_into(
+        &mut out,
+        receipt_id,
+        query,
+        snap_hits.iter().map(|h| DevSnapshotHitView {
+            snapshot_id: h.snapshot_id,
+            path: &h.path,
+            line: h.line,
+            excerpt: &h.excerpt,
+        }),
+        zim_hits.iter().map(|h| DevDocHitView {
+            archive: &h.archive,
+            title: &h.title,
+            path: &h.path,
+        }),
+    );
     Ok(out)
 }
 
 fn handle_source_patch(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     check_policy_or_record_denial(caller, DevOp::SourcePatch, false, "source.patch", None, None)?;
     let parent_id = opt_u64_id(obj, "parent_id")?;
-    let Some(files_obj) = obj.get("files").and_then(|v| v.as_object()) else {
-        return Err((
+    let mut patches = Vec::new();
+    obj.visit_patch_files_object("files", |path, text| {
+        patches.push((path.into_owned(), text.map(|t| t.into_owned().into_bytes())));
+    })
+    .map_err(|err| match err {
+        JsonPatchFilesError::NotAnObject => (
             400,
             String::from("source.patch requires object field 'files' mapping paths to UTF-8 strings or null"),
-        ));
-    };
-    let mut patches = Vec::with_capacity(files_obj.len());
-    for (path, val) in files_obj {
-        if val.is_null() {
-            patches.push((path.clone(), None));
-        } else if let Some(text) = val.as_str() {
-            patches.push((path.clone(), Some(text.as_bytes().to_vec())));
-        } else {
-            return Err((
-                400,
-                join3(
-                    "source.patch file '",
-                    path,
-                    "' value must be a string or null",
-                ),
-            ));
-        }
-    }
+        ),
+        JsonPatchFilesError::InvalidValue { key } => (
+            400,
+            join3(
+                "source.patch file '",
+                &key,
+                "' value must be a string or null",
+            ),
+        ),
+    })?;
     // Stage snapshot off-lock on a clone and publish it ONLY after durable receipt commit succeeds.
     let mut staged_snapshots = DEV_STATE.lock().snapshots.clone();
     let snap = staged_snapshots
@@ -1434,34 +1325,21 @@ fn handle_source_patch(
         detail: &detail,
     })?;
     DEV_STATE.lock().snapshots = staged_snapshots;
-    let mut out = String::with_capacity(224 + snap.files.len() * 32);
-    out.push_str("{\"ok\":true,\"op\":\"source.patch\",\"receipt_id\":");
-    push_u64_dec(&mut out, receipt_id);
-    out.push_str(",\"receipt_persisted\":true,\"snapshot_id\":");
-    push_u64_dec(&mut out, snap.id);
-    out.push_str(",\"parent_id\":");
-    match snap.parent_id {
-        Some(p) => push_u64_dec(&mut out, p),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"source_sha256\":\"");
-    write_hex32_lower_into(&mut out, &snap.sha256);
-    out.push_str("\",\"files\":[");
-    for (i, k) in snap.files.keys().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        push_json_escape_loose(&mut out, k);
-        out.push('"');
-    }
-    out.push_str("]}\n");
+    let mut out = String::new();
+    write_dev_source_patch_json_into(
+        &mut out,
+        receipt_id,
+        snap.id,
+        snap.parent_id,
+        &snap.sha256,
+        snap.files.keys().map(String::as_str),
+    );
     Ok(out)
 }
 
 fn handle_build_submit(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     let snapshot_id = opt_u64_id(obj, "snapshot_id")?;
     let expected_sha = opt_hash32(obj, "source_sha256")?;
@@ -1499,7 +1377,8 @@ fn handle_build_submit(
         None,
     )?;
 
-    let backend = match opt_str(obj, "backend")? {
+    let backend_cow = opt_str(obj, "backend")?;
+    let backend = match backend_cow.as_deref() {
         None | Some("native_process") => BuildBackend::NativeProcess,
         Some("linux_guest") => BuildBackend::LinuxGuest,
         Some(other) => {
@@ -1513,7 +1392,8 @@ fn handle_build_submit(
             ));
         }
     };
-    let layout = match opt_str(obj, "layout")? {
+    let layout_cow = opt_str(obj, "layout")?;
+    let layout = match layout_cow.as_deref() {
         None | Some("standalone") => NativeLayout::Standalone,
         Some("sandbox") => NativeLayout::Sandbox,
         Some("kernel") => NativeLayout::Kernel,
@@ -1537,7 +1417,7 @@ fn handle_build_submit(
         compiler_build,
         linker_build,
     };
-    let kernel_output = opt_str(obj, "kernel_output")?.map(String::from);
+    let kernel_output = opt_str(obj, "kernel_output")?.map(Cow::into_owned);
     let kernel_output = if backend == BuildBackend::NativeProcess {
         native_spec
             .resolve_kernel_output(kernel_output)
@@ -1660,9 +1540,7 @@ fn handle_build_submit(
     Ok(out)
 }
 
-fn handle_build_status(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<String, (u16, String)> {
+fn handle_build_status(obj: &JsonObject<'_>) -> Result<String, (u16, String)> {
     let req_id = if obj.contains_key("build_id") {
         opt_u64_id(obj, "build_id")?
     } else {
@@ -1726,7 +1604,7 @@ fn handle_build_status(
 
 fn handle_test_run(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     // Allow polling an existing test run by strict positive `test_id` without re-launching.
     if let Some(tid) = opt_u64_id(obj, "test_id")? {
@@ -1734,7 +1612,8 @@ fn handle_test_run(
     }
     check_policy_or_record_denial(caller, DevOp::TestRun, false, "test.run", None, None)?;
 
-    let kind = match opt_str(obj, "kind")?.unwrap_or("worker") {
+    let kind_cow = opt_str(obj, "kind")?;
+    let kind = match kind_cow.as_deref().unwrap_or("worker") {
         "worker" => "worker",
         "kernel_guest" => "kernel_guest",
         other => {
@@ -1765,7 +1644,7 @@ fn handle_test_run(
     } else {
         16 * 1024 * 1024
     };
-    let (elf, parent_receipt_id) = match (build_id, esp_file) {
+    let (elf, parent_receipt_id) = match (build_id, esp_file.as_deref()) {
         (Some(_), Some(_)) => {
             return Err((
                 400,
@@ -1774,7 +1653,7 @@ fn handle_test_run(
         }
         (Some(bid), None) => {
             let (_name, bytes) =
-                build_service::build_output(Some(bid), artifact, is_kernel_guest)
+                build_service::build_output(Some(bid), artifact.as_deref(), is_kernel_guest)
                     .map_err(|e| (422, e))?;
             let actual_sha = sha256(&bytes);
             let parent = DEV_STATE
@@ -1814,20 +1693,20 @@ fn handle_test_run(
         cranos_runtime::kernel_guest::plan_candidate_kernel(&elf)
             .map_err(|e| (422, String::from(e)))?;
     }
-    let args: Vec<String> = match obj.get("args") {
-        Some(serde_json::Value::Array(arr)) => {
-            let mut parsed = Vec::with_capacity(arr.len());
-            for v in arr {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| (400, String::from("test.run 'args' entries must be strings")))?;
-                parsed.push(String::from(s));
+    let mut args: Vec<String> = Vec::new();
+    let had_args = obj
+        .visit_string_array("args", |s| args.push(s.into_owned()))
+        .map_err(|err| match err {
+            JsonArrayVisitError::NotAnArray => {
+                (400, String::from("test.run 'args' must be an array"))
             }
-            parsed
-        }
-        None => alloc::vec![String::from("test")],
-        Some(_) => return Err((400, String::from("test.run 'args' must be an array"))),
-    };
+            JsonArrayVisitError::NonStringElement => {
+                (400, String::from("test.run 'args' entries must be strings"))
+            }
+        })?;
+    if !had_args {
+        args.push(String::from("test"));
+    }
 
     let test_id = {
         let mut slot = test_slot();
@@ -1972,9 +1851,10 @@ fn handle_test_run(
 
 fn handle_driver_trial(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
-    let name = opt_str(obj, "name")?.unwrap_or("driver");
+    let name_cow = opt_str(obj, "name")?;
+    let name = name_cow.as_deref().unwrap_or("driver");
     let revision = opt_u64_range(obj, "revision", 1, u64::from(u32::MAX))?
         .map_or(1u32, |n| n as u32);
     let build_id = opt_u64_id(obj, "build_id")?;
@@ -1994,7 +1874,7 @@ fn handle_driver_trial(
     // Derive authoritative source digest and build parent receipt strictly from the exact
     // `build_id` report + actual ELF artifact digest. An unrelated ESP binary must never acquire
     // the source lineage of a different build.
-    let (authoritative_src, parent_receipt_id) = match (build_id, esp_elf) {
+    let (authoritative_src, parent_receipt_id) = match (build_id, esp_elf.as_deref()) {
         (Some(_), Some(_)) => {
             return Err((
                 400,
@@ -2008,33 +1888,41 @@ fn handle_driver_trial(
             ));
         }
         (Some(bid), None) => {
-            let (_art_name, bytes) = build_service::build_output(Some(bid), artifact, false)
-                .map_err(|e| (422, e))?;
+            let (_art_name, bytes) =
+                build_service::build_output(Some(bid), artifact.as_deref(), false)
+                    .map_err(|e| (422, e))?;
             let actual_elf_sha = sha256(&bytes);
-            let maybe_rep = DEV_STATE.lock().builds.get(&bid).cloned();
+            let maybe_rep = DEV_STATE.lock().builds.get(&bid).map(|rep| {
+                (
+                    rep.ok,
+                    rep.artifact_sha256,
+                    rep.receipt_id,
+                    rep.source_sha256,
+                )
+            });
             match maybe_rep {
-                Some(rep) => {
-                    if !rep.ok || rep.artifact_sha256 != Some(actual_elf_sha) {
+                Some((rep_ok, rep_art_sha, rep_receipt_id, rep_src_sha)) => {
+                    if !rep_ok || rep_art_sha != Some(actual_elf_sha) {
                         return Err((
                             422,
                             String::from("build artifact digest does not match authoritative build report"),
                         ));
                     }
-                    let Some(build_rec_id) = rep.receipt_id else {
+                    let Some(build_rec_id) = rep_receipt_id else {
                         return Err((
                             422,
                             String::from("build receipt was not durably committed; refusing unverified lineage"),
                         ));
                     };
                     if let Some(decl) = declared_src
-                        && decl != rep.source_sha256
+                        && decl != rep_src_sha
                     {
                         return Err((
                             422,
                             String::from("declared source_sha256 does not match authoritative build source digest"),
                         ));
                     }
-                    (Some(rep.source_sha256), Some(build_rec_id))
+                    (Some(rep_src_sha), Some(build_rec_id))
                 }
                 None => {
                     if declared_src.is_some() {
@@ -2058,33 +1946,8 @@ fn handle_driver_trial(
         }
     };
 
-    let mut body_bytes = Vec::with_capacity(256);
-    body_bytes.push(b'{');
-    let mut first = true;
-    for (k, v) in obj {
-        if k == "source_sha256" {
-            continue;
-        }
-        if !first {
-            body_bytes.push(b',');
-        }
-        first = false;
-        serde_json::to_writer(&mut body_bytes, k)
-            .map_err(|_| (400, String::from("encode error")))?;
-        body_bytes.push(b':');
-        serde_json::to_writer(&mut body_bytes, v)
-            .map_err(|_| (400, String::from("encode error")))?;
-    }
-    if let Some(src) = authoritative_src {
-        if !first {
-            body_bytes.push(b',');
-        }
-        body_bytes.extend_from_slice(b"\"source_sha256\":\"");
-        push_hex32_lower_bytes(&mut body_bytes, &src);
-        body_bytes.push(b'"');
-    }
-    body_bytes.push(b'}');
-    let body = String::from_utf8(body_bytes).map_err(|_| (400, String::from("encode error")))?;
+    let mut body = String::new();
+    obj.write_with_source_sha256_into(authoritative_src.as_ref(), &mut body);
     let resp = match driver_host::trial_json(&body) {
         Ok(resp) => resp,
         Err(err) => {
@@ -2129,11 +1992,12 @@ fn handle_driver_trial(
 
 fn handle_driver_install(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     let flush_res = flush_pending_driver_trial(true);
-    let name = opt_str(obj, "name")?
+    let name_cow = opt_str(obj, "name")?
         .ok_or_else(|| (400, String::from("driver.install requires string field 'name'")))?;
+    let name = name_cow.as_ref();
     let rev_check = opt_u64_id(obj, "revision")?;
     let src_check = opt_hash32(obj, "source_sha256")?;
     let elf_check = opt_hash32(obj, "elf_sha256")?;
@@ -2280,12 +2144,12 @@ struct ParsedKernelTrial {
 
 fn parse_kernel_trial(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<ParsedKernelTrial, (u16, String)> {
     check_policy_or_record_denial(caller, DevOp::KernelTrial, false, "kernel:slot_b", None, None)?;
     let tries = opt_u64_range(obj, "tries", 1, 5)?.map_or(2u32, |n| n as u32);
     let build_id = opt_u64_id(obj, "build_id")?;
-    let artifact = opt_str(obj, "artifact")?.map(String::from);
+    let artifact = opt_str(obj, "artifact")?.map(Cow::into_owned);
     let arm_existing = opt_bool(obj, "arm_existing")?.unwrap_or(false);
     let require_guest_test = opt_bool(obj, "require_guest_test")?.unwrap_or(false);
     match (build_id, arm_existing) {
@@ -2323,7 +2187,7 @@ fn check_guest_verified(digest: [u8; 32], require_guest_test: bool) -> Result<Op
 
 async fn handle_kernel_trial_later(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     let req = parse_kernel_trial(caller, obj)?;
     let res = if let Some(bid) = req.build_id {
@@ -2352,7 +2216,7 @@ async fn handle_kernel_trial_later(
 
 fn handle_kernel_trial(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
     let req = parse_kernel_trial(caller, obj)?;
     let res = if let Some(bid) = req.build_id {
@@ -2514,13 +2378,16 @@ fn finish_rollback_receipt(
 
 fn handle_rollback(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &JsonObject<'_>,
 ) -> Result<String, (u16, String)> {
-    let target = opt_str(obj, "target")?.unwrap_or("driver");
-    let subject = match target {
-        "driver" => opt_str(obj, "name")?
-            .ok_or_else(|| (400, String::from("driver rollback requires string field 'name'")))?,
-        "kernel" => "kernel:recovery",
+    let target_cow = opt_str(obj, "target")?;
+    let target = target_cow.as_deref().unwrap_or("driver");
+    let driver_name = match target {
+        "driver" => Some(
+            opt_str(obj, "name")?
+                .ok_or_else(|| (400, String::from("driver rollback requires string field 'name'")))?,
+        ),
+        "kernel" => None,
         other => {
             return Err((
                 400,
@@ -2532,6 +2399,7 @@ fn handle_rollback(
             ));
         }
     };
+    let subject = driver_name.as_deref().unwrap_or("kernel:recovery");
     check_policy_or_record_denial(caller, DevOp::Rollback, false, subject, None, None)?;
     let res = match target {
         "driver" => driver_host::rollback_by_name(subject),

@@ -5,8 +5,9 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::desktop_services_hotpath::{
-    write_container_launcher_detail_into, write_prefixed_tag_str_into,
+use cranos_runtime::desktop_services_hotpath::write_container_launcher_detail_into;
+use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
+    LauncherStep, fnv1a_64_bytes, step_launcher_grid,
 };
 use cranos_runtime::kernel_client_tasks_tray_hotpath::{
     LauncherCommandKind, write_launcher_command_label_into,
@@ -18,7 +19,7 @@ use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::launcher::{
-    Board, LaunchItem, Launcher, LauncherPanel, MenuSink, Step, WIDTH, search_indices_into,
+    Board, COLUMNS, LaunchItem, Launcher, LauncherPanel, MenuSink, Step, WIDTH, search_indices_into,
 };
 use cranos_shell::menu::{Command, MenuItem};
 use cranos_shell::text_mouse::OnEdit;
@@ -46,20 +47,34 @@ pub struct LauncherState {
 }
 
 impl LauncherState {
-    fn set_query(&mut self, query: String) {
-        self.selected = (!query.trim().is_empty()).then_some(0);
-        self.query = query;
+    fn clear_query(&mut self) {
+        self.query.clear();
+        self.selected = None;
+        self.menu = None;
+    }
+
+    fn on_query_changed(&mut self) {
+        self.selected = (!self.query.trim().is_empty()).then_some(0);
         self.menu = None;
     }
 }
 
 const INSTALLER: &str = "launcher:installer";
 
-fn builtin_tag(id: AppId) -> String {
-    let lower = id.dock_label_lower();
-    let mut out = String::with_capacity(13 + lower.len());
-    write_prefixed_tag_str_into(&mut out, "launcher:app:", lower);
-    out
+const fn builtin_launcher_tag(id: AppId) -> &'static str {
+    match id {
+        AppId::Guest => "launcher:containers",
+        AppId::Files => "launcher:app:files",
+        AppId::Chat => "launcher:app:chat",
+        AppId::Models => "launcher:app:models",
+        AppId::Triage => "launcher:app:system",
+        AppId::Terminal => "launcher:app:term",
+        AppId::Editor => "launcher:app:code",
+        AppId::Kiwix => "launcher:app:kiwix",
+        AppId::Web => "launcher:app:web",
+        AppId::ComposeApp => "launcher:app:apps",
+        AppId::CranVr => "launcher:app:cranvr",
+    }
 }
 
 fn matches_builtin_tag(id: AppId, tag: &str) -> bool {
@@ -83,34 +98,35 @@ const fn settings_launcher_tag(tab: SystemTab) -> &'static str {
     }
 }
 
-fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
-    let (tag, words) = match id {
-        AppId::Guest => (String::from("launcher:containers"), "linux container virtual machine"),
-        AppId::Files => (builtin_tag(id), "folder disk documents search"),
-        AppId::Chat => (builtin_tag(id), "assistant llm ask"),
-        AppId::Models => (builtin_tag(id), "models gpu gguf llm ai artificial intelligence"),
-        AppId::Triage => (builtin_tag(id), "preferences system triage configuration"),
-        AppId::Terminal => (builtin_tag(id), "shell console command"),
-        AppId::Editor => (builtin_tag(id), "text code editor script assembly programming"),
-        AppId::Kiwix => (builtin_tag(id), "kiwix wikipedia zim library offline"),
-        AppId::Web => (builtin_tag(id), "web reader browser internet"),
-        AppId::ComposeApp => (builtin_tag(id), "cranscript compose studio cranpose apps"),
-        AppId::CranVr => (builtin_tag(id), "quest headset virtual reality"),
+fn builtin(shared: &Shared, open_mask: u16, id: AppId) -> LaunchItem {
+    let words = match id {
+        AppId::Guest => "linux container virtual machine",
+        AppId::Files => "folder disk documents search",
+        AppId::Chat => "assistant llm ask",
+        AppId::Models => "models gpu gguf llm ai artificial intelligence",
+        AppId::Triage => "preferences system triage configuration",
+        AppId::Terminal => "shell console command",
+        AppId::Editor => "text code editor script assembly programming",
+        AppId::Kiwix => "kiwix wikipedia zim library offline",
+        AppId::Web => "web reader browser internet",
+        AppId::ComposeApp => "cranscript compose studio cranpose apps",
+        AppId::CranVr => "quest headset virtual reality",
     };
     LaunchItem {
-        tag,
+        tag: String::from(builtin_launcher_tag(id)),
         name: String::from(id.name()),
         detail: String::from("CranOS app"),
         icon: app_icon(id),
-        running: crate::dock_ui::open_apps(&s.desktop).any(|open| open == id),
+        running: (open_mask & (1u16 << (id as u8))) != 0,
         section: Some(SYSTEM),
         words,
         open: Action::new(act(shared, UiAction::open(id))),
     }
 }
 
-/// Applications, built-in apps and, when searching, the pages of System Settings.
-fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> Vec<LaunchItem> {
+// Applications, built-in apps and, when searching, the pages of System Settings.
+// Returns `(items, sectioned_len)` so grid height can be computed without rescanning.
+fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> (Vec<LaunchItem>, usize) {
     let pinned = named_programs(|entry| entry.pinned);
     let catalog = crate::live_window::catalog();
     let settings_cap = if include_settings { 12 } else { 0 };
@@ -129,13 +145,12 @@ fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> Vec<Launc
             name,
         });
     }
-    let config = crate::system_config::snapshot();
     for (index, entry) in catalog.iter().enumerate() {
         if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
             continue;
         }
         let running = crate::live_window::is_program_running(index);
-        let saved = entry.has_persistent_home() && !config.default_temporary(entry);
+        let saved = entry.has_persistent_home() && !crate::system_config::default_temporary(entry);
         let gpu = match entry.render {
             Some(cranos_runtime::render::Backend::Venus) => "Venus GPU",
             Some(cranos_runtime::render::Backend::DirectGpu) => "Direct GPU",
@@ -172,9 +187,14 @@ fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> Vec<Launc
         words: "install arch aur package linux software",
         open: Action::new(act(shared, UiAction::OpenAppInstaller)),
     });
-    for id in SYSTEM_APPS.into_iter().chain(TOOL_APPS).chain([AppId::Guest]) {
-        items.push(builtin(shared, s, id));
+    let mut open_mask = 0u16;
+    for open in crate::dock_ui::open_apps(&s.desktop) {
+        open_mask |= 1u16 << (open as u8);
     }
+    for id in SYSTEM_APPS.into_iter().chain(TOOL_APPS).chain([AppId::Guest]) {
+        items.push(builtin(shared, open_mask, id));
+    }
+    let sectioned_len = items.len();
     if include_settings {
         for (tab, words) in [
             (SystemTab::General, "about computer startup boot performance memory"),
@@ -201,13 +221,29 @@ fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> Vec<Launc
             });
         }
     }
-    items
+    (items, sectioned_len)
+}
+
+fn empty_query_section_counts() -> [usize; 2] {
+    let pinned_count = crate::applications::entries()
+        .into_iter()
+        .filter(|entry| entry.pinned)
+        .count();
+    let catalog = crate::live_window::catalog();
+    let container_count = catalog
+        .iter()
+        .filter(|entry| !cranos_runtime::app_model::is_demo_or_combo_entry(entry))
+        .count();
+    let apps_count = pinned_count + container_count + 1;
+    let sys_count = SYSTEM_APPS.len() + TOOL_APPS.len() + 1;
+    [apps_count, sys_count]
 }
 
 /// Appends commands that pass the query to an app directly into `out`.
 fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, query: &str) {
     let extra = if s.sys.has_model { 3 } else { 2 };
     out.reserve(extra);
+    let shared_query: Rc<str> = Rc::from(query);
     let command = |tag: &str, kind: LauncherCommandKind, detail: &str, icon, open| {
         let mut name = String::with_capacity(28 + query.len());
         write_launcher_command_label_into(&mut name, kind, query);
@@ -223,10 +259,10 @@ fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, 
         }
     };
     let with = |id: AppId, set: fn(&mut UiShared, String), action: UiAction| {
-        let (shared, query) = (Rc::clone(shared), String::from(query));
+        let (shared, query) = (Rc::clone(shared), Rc::clone(&shared_query));
         Action::new(move || {
             let mut s = shared.borrow_mut();
-            set(&mut s, query.clone());
+            set(&mut s, String::from(&*query));
             s.actions.push(UiAction::WinOpen(id));
             s.actions.push(action.clone());
             s.desktop.close_popovers();
@@ -248,12 +284,18 @@ fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, 
         with(AppId::Files, |s, q| s.files.search_query = q, UiAction::FilesQuery),
     ));
     if s.sys.has_model {
+        let (shared, query) = (Rc::clone(shared), shared_query);
         out.push(command(
             "launcher:chat",
             LauncherCommandKind::Chat,
             "AI Chat",
             AppIcon::Chat,
-            Action::new(act(shared, UiAction::SendPrompt(String::from(query)))),
+            Action::new(move || {
+                let mut s = shared.borrow_mut();
+                s.actions.push(UiAction::SendPrompt(String::from(&*query)));
+                s.desktop.close_popovers();
+                s.notify();
+            }),
         ));
     }
 }
@@ -285,23 +327,13 @@ fn collect_matched_items(mut all: Vec<LaunchItem>, query: &str) -> Vec<LaunchIte
 fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board, f32) {
     let query = query.trim();
     if query.is_empty() {
-        let all = all_items(shared, s, false);
+        let (all, _) = all_items(shared, s, false);
         let board = Board::grid(&all);
         let grid_height = board.height();
         return (all, board, grid_height);
     }
-    let all = all_items(shared, s, true);
-    let grid_height = match all.iter().position(|item| item.section.is_none()) {
-        Some(first_none) if all[first_none..].iter().all(|item| item.section.is_none()) => {
-            Board::grid(&all[..first_none]).height()
-        }
-        Some(_) => {
-            let sectioned: Vec<LaunchItem> =
-                all.iter().filter(|item| item.section.is_some()).cloned().collect();
-            Board::grid(&sectioned).height()
-        }
-        None => Board::grid(&all).height(),
-    };
+    let (all, sectioned_len) = all_items(shared, s, true);
+    let grid_height = Board::grid(&all[..sectioned_len]).height();
     let mut items = collect_matched_items(all, query);
     push_commands_into(&mut items, shared, s, query);
     let board = Board::list(items.len());
@@ -312,11 +344,11 @@ fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<
 fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board) {
     let query = query.trim();
     if query.is_empty() {
-        let all = all_items(shared, s, false);
+        let (all, _) = all_items(shared, s, false);
         let board = Board::grid(&all);
         return (all, board);
     }
-    let all = all_items(shared, s, true);
+    let (all, _) = all_items(shared, s, true);
     let mut items = collect_matched_items(all, query);
     push_commands_into(&mut items, shared, s, query);
     let board = Board::list(items.len());
@@ -328,75 +360,112 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
     if alt {
         return false;
     }
+    // The arrow keys go to the applications. With Shift they select a part of the text.
+    let edit_key = crate::fields::edit_key(key).filter(|key| match key {
+        EditKey::Left | EditKey::Right => shift,
+        EditKey::Backspace => !ctrl,
+        EditKey::Enter | EditKey::Up | EditKey::Down => false,
+        _ => true,
+    });
+    if edit_key.is_none()
+        && !matches!(
+            key,
+            KeyCode::Escape
+                | KeyCode::Enter
+                | KeyCode::Backspace
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        )
+    {
+        return false;
+    }
     let open = {
-        let s = shared.borrow();
-        let Some(state) = &s.desktop.launcher else {
-            return false;
-        };
-        // The arrow keys go to the applications. With Shift they select a part of the text.
-        let edit_key = crate::fields::edit_key(key).filter(|key| match key {
-            EditKey::Left | EditKey::Right => shift,
-            EditKey::Backspace => !ctrl,
-            EditKey::Enter | EditKey::Up | EditKey::Down => false,
-            _ => true,
-        });
-        if edit_key.is_none()
-            && !matches!(
-                key,
-                KeyCode::Escape
-                    | KeyCode::Enter
-                    | KeyCode::Backspace
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::Tab
-                    | KeyCode::PageUp
-                    | KeyCode::PageDown
-            )
-        {
+        let mut s = shared.borrow_mut();
+        if s.desktop.launcher.is_none() {
             return false;
         }
-        let mut next = state.clone();
         let mut open = None;
         let mut close = false;
         match key {
-            _ if let Some(key) = edit_key => {
-                let mut query = next.query.clone();
-                crate::fields::press((&mut query, &mut next.edit, &mut next.history), key, shift, ctrl, crate::fields::LINE);
-                if query != next.query {
-                    next.set_query(query);
+            _ if let Some(edit_k) = edit_key => {
+                if let Some(state) = s.desktop.launcher.as_mut() {
+                    let prev_len = state.query.len();
+                    let prev_hash = fnv1a_64_bytes(state.query.as_bytes());
+                    crate::fields::press(
+                        (&mut state.query, &mut state.edit, &mut state.history),
+                        edit_k,
+                        shift,
+                        ctrl,
+                        crate::fields::LINE,
+                    );
+                    if state.query.len() != prev_len
+                        || fnv1a_64_bytes(state.query.as_bytes()) != prev_hash
+                    {
+                        state.on_query_changed();
+                    }
                 }
             }
-            KeyCode::Escape if next.menu.is_some() => next.menu = None,
-            KeyCode::Escape if !next.query.is_empty() => next.set_query(String::new()),
-            KeyCode::Escape => close = true,
-            KeyCode::Enter => {
-                let (items, _) = visible(shared, &s, &next.query);
-                open = next.selected.and_then(|at| items.get(at)).map(|item| item.open.clone());
+            KeyCode::Escape => {
+                if let Some(state) = s.desktop.launcher.as_mut() {
+                    if state.menu.is_some() {
+                        state.menu = None;
+                    } else if !state.query.is_empty() {
+                        state.clear_query();
+                    } else {
+                        close = true;
+                    }
+                }
             }
-            KeyCode::Backspace => next.set_query(String::new()),
+            KeyCode::Enter => {
+                if let Some(state) = s.desktop.launcher.as_ref() {
+                    let selected = state.selected;
+                    let (items, _) = visible(shared, &s, &state.query);
+                    open = selected.and_then(|at| items.get(at)).map(|item| item.open.clone());
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(state) = s.desktop.launcher.as_mut() {
+                    state.clear_query();
+                }
+            }
             KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
-                let step = match key {
-                    KeyCode::Left => Step::Left,
-                    KeyCode::Up => Step::Up,
-                    KeyCode::Down => Step::Down,
-                    _ => Step::Right,
+                let (step, lstep) = match key {
+                    KeyCode::Left => (Step::Left, LauncherStep::Left),
+                    KeyCode::Up => (Step::Up, LauncherStep::Up),
+                    KeyCode::Down => (Step::Down, LauncherStep::Down),
+                    _ => (Step::Right, LauncherStep::Right),
                 };
-                let (_, board) = visible(shared, &s, &next.query);
-                next.selected = board.step(next.selected, step);
-                next.menu = None;
+                let query_empty = s
+                    .desktop
+                    .launcher
+                    .as_ref()
+                    .is_some_and(|st| st.query.trim().is_empty());
+                let next_selected = if query_empty {
+                    let selected = s.desktop.launcher.as_ref().and_then(|st| st.selected);
+                    let counts = empty_query_section_counts();
+                    step_launcher_grid(&counts, COLUMNS, selected, lstep)
+                } else {
+                    s.desktop.launcher.as_ref().and_then(|st| {
+                        let (_, board) = visible(shared, &s, &st.query);
+                        board.step(st.selected, step)
+                    })
+                };
+                if let Some(state) = s.desktop.launcher.as_mut() {
+                    state.selected = next_selected;
+                    state.menu = None;
+                }
             }
             KeyCode::PageUp | KeyCode::PageDown => {}
             _ => return false,
         }
-        drop(s);
         if open.is_none() {
-            let mut s = shared.borrow_mut();
             if close {
                 s.desktop.close_popovers();
-            } else {
-                s.desktop.launcher = Some(next);
             }
             s.notify();
         }
@@ -417,12 +486,11 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
     let Some(state) = s.desktop.launcher.as_ref() else {
         return;
     };
-    let query = state.query.clone();
     let edit = state.edit;
     let selected = state.selected;
-    let menu_pos = state.menu.clone();
     let screen = Size::new(s.desktop.screen_w, s.desktop.screen_h);
-    let (items, board, grid_height) = visible_with_grid_height(&shared, &s, &query);
+    let (items, board, grid_height) = visible_with_grid_height(&shared, &s, &state.query);
+    let query = state.query.clone();
     let limit = screen.height - TOP_BAR_H - DOCK_AREA_H - 4.0 * GAP;
     // The search field keeps its place while the list below it changes.
     let grid = grid_height.min(limit);
@@ -433,7 +501,10 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         width: WIDTH,
         height,
     };
-    let menu = menu_pos.map(|(tag, x, y)| (item_menu(&shared, &tag, &items), x, y));
+    let menu = state
+        .menu
+        .as_ref()
+        .map(|(tag, x, y)| (item_menu(&shared, tag, &items), *x, *y));
     let sink = {
         let shared = Rc::clone(&shared);
         MenuSink::new(move |index, at| {

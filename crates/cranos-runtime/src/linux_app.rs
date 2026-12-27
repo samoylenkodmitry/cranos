@@ -10,14 +10,12 @@ use crate::render::Backend;
 use crate::vfs_bridge::{
     ContainerMount, MAX_CONTAINER_MOUNTS, MountMode, parse_host_path, valid_mount_alias,
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
 pub const MAX_LABEL_CHARS: usize = 36;
 
-/// An image that keeps the start script of an early builder gets its terminals here. `cranos_root` makes them
-/// in each other guest without a new process.
 const DEVPTS_SETUP: &str = "if [ ! -x /mnt/cranos_root ]; then\nmkdir -p /dev/pts\nif ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || mount -n -t devpts devpts /dev/pts 2>/dev/null || true; fi\n[ -c /dev/pts/ptmx ] && ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true\nchmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true\nfi\n";
 
 /// OpenVR runtime layer selected inside a VR guest (`CRANVR_OPENVR`).
@@ -1333,7 +1331,11 @@ pub fn plan_install_summary(
     added: Option<&Entry>,
 ) -> Result<ImageUseSummary, String> {
     if !identifier(image) {
-        return Err(format!("The image name '{image}' is too long"));
+        let mut err = String::with_capacity(30 + image.len());
+        err.push_str("The image name '");
+        err.push_str(image);
+        err.push_str("' is too long");
+        return Err(err);
     }
     let mut progs: [&str; MAX_ENTRIES] = [""; MAX_ENTRIES];
     let mut prog_count = 0usize;
@@ -1345,10 +1347,13 @@ pub fn plan_install_summary(
             || entry.vr_grant.is_some()
             || !matches!(entry.render, None | Some(Backend::Venus))
         {
-            return Err(format!(
-                "'{}' uses guest support that the installer cannot build. Rebuild {image}.img on a host.",
-                entry.label
-            ));
+            let mut err = String::with_capacity(84 + entry.label.len() + image.len());
+            err.push('\'');
+            err.push_str(&entry.label);
+            err.push_str("' uses guest support that the installer cannot build. Rebuild ");
+            err.push_str(image);
+            err.push_str(".img on a host.");
+            return Err(err);
         }
         if entry.image == image {
             let prog = entry.program.as_str();

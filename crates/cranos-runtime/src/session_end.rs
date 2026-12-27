@@ -185,7 +185,7 @@ impl Hold {
     }
 
     fn what(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(96);
         self.write_what(&mut out);
         out
     }
@@ -1048,20 +1048,22 @@ impl Run {
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => return alloc::vec![why.clone()],
             (Phase::Disks { .. }, Disks::Held(holds)) => {
-                return holds
-                    .iter()
-                    .map(|hold| match hold {
+                let mut out = Vec::with_capacity(holds.len());
+                for hold in holds {
+                    out.push(match hold {
                         Hold::Copy(name) => name.clone(),
                         _ => hold.what(),
-                    })
-                    .collect();
+                    });
+                }
+                return out;
             }
             _ => {}
         }
-        self.members
-            .iter()
-            .map(|member| member.program.name.clone())
-            .collect()
+        let mut out = Vec::with_capacity(self.members.len());
+        for member in &self.members {
+            out.push(member.program.name.clone());
+        }
+        out
     }
 
     fn advance_into(&mut self, now: u64, last_moment: bool, steps: &mut Vec<Step>) {
@@ -1170,7 +1172,7 @@ impl Run {
                 member.write_view_line(now, dst);
             }
             for member in &self.members[view.lines.len()..] {
-                let mut line = String::new();
+                let mut line = String::with_capacity(member.program.name.len() + 64);
                 member.write_view_line(now, &mut line);
                 view.lines.push(line);
             }
@@ -1194,7 +1196,7 @@ impl Run {
                     hold.write_line(dst);
                 }
                 for hold in &holds[view.lines.len()..] {
-                    let mut line = String::new();
+                    let mut line = String::with_capacity(96);
                     hold.write_line(&mut line);
                     view.lines.push(line);
                 }

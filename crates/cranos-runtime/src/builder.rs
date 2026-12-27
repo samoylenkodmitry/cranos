@@ -386,7 +386,7 @@ pub fn format_backends_report(
     linux_status: BackendStatus,
     native_status: BackendStatus,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(160);
     append_backends_report_into(default, linux_status, native_status, &mut out);
     out
 }

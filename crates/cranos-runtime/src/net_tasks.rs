@@ -6,7 +6,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -371,7 +370,9 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
         self.park_selected();
         self.park_error();
         self.status.clear();
-        let _ = write!(&mut self.status, "Searching Arch & AUR for '{query}'...");
+        self.status.push_str("Searching Arch & AUR for '");
+        self.status.push_str(query);
+        self.status.push_str("'...");
         Ok(Some(search_gen))
     }
 
@@ -501,12 +502,11 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
             return Some(Err(self.error.as_deref().unwrap_or("")));
         }
         self.status.clear();
-        let _ = write!(
-            &mut self.status,
-            "Found {} Arch/AUR package(s) for '{}'",
-            self.results.len(),
-            self.query
-        );
+        self.status.push_str("Found ");
+        crate::notices::push_u64_dec(&mut self.status, self.results.len() as u64);
+        self.status.push_str(" Arch/AUR package(s) for '");
+        self.status.push_str(&self.query);
+        self.status.push('\'');
         Some(Ok(&self.results))
     }
 
@@ -560,12 +560,11 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
             return Some(Err(self.error.clone().unwrap_or_default()));
         }
         self.status.clear();
-        let _ = write!(
-            &mut self.status,
-            "Found {} Arch/AUR package(s) for '{}'",
-            hits.len(),
-            self.query
-        );
+        self.status.push_str("Found ");
+        crate::notices::push_u64_dec(&mut self.status, hits.len() as u64);
+        self.status.push_str(" Arch/AUR package(s) for '");
+        self.status.push_str(&self.query);
+        self.status.push('\'');
         Some(Ok(hits))
     }
 }

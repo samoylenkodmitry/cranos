@@ -7,8 +7,6 @@
 //! Android (standalone & ADB shell host), and iOS (ReplayKit + BT HID) targets with zero
 //! Linux VM or hardware video decoder requirement.
 
-use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1082,10 +1080,19 @@ struct PartialTile {
 
 const MAX_SPARE_PARTIALS: usize = 8;
 
+fn recycle_partial_into(spare: &mut Vec<PartialTile>, mut p: PartialTile) {
+    if spare.len() < MAX_SPARE_PARTIALS && p.data.capacity() <= MAX_TILE_PAYLOAD_BYTES {
+        p.data.clear();
+        p.seen.clear();
+        p.received = 0;
+        spare.push(p);
+    }
+}
+
 /// Reassembles fragmented `KIND_TILE` UDP datagrams and decodes LZ4/raw dirty tiles
 /// straight into an RGBA8 framebuffer suitable for Cranpose `ImageBitmap::from_rgba8`.
 pub struct TileReceiver {
-    partials: BTreeMap<(u32, u16, u16), PartialTile>,
+    partials: Vec<((u32, u16, u16), PartialTile)>,
     spare_partials: Vec<PartialTile>,
     max_frame_seq: u32,
     scratch: Vec<u8>,
@@ -1103,7 +1110,7 @@ impl Default for TileReceiver {
 impl TileReceiver {
     pub fn new() -> Self {
         Self {
-            partials: BTreeMap::new(),
+            partials: Vec::new(),
             spare_partials: Vec::new(),
             max_frame_seq: 0,
             scratch: Vec::new(),
@@ -1113,22 +1120,9 @@ impl TileReceiver {
         }
     }
 
-    fn recycle_partial(&mut self, mut p: PartialTile) {
-        if self.spare_partials.len() < MAX_SPARE_PARTIALS
-            && p.data.capacity() <= MAX_TILE_PAYLOAD_BYTES
-        {
-            p.data.clear();
-            p.seen.clear();
-            p.received = 0;
-            self.spare_partials.push(p);
-        }
-    }
-
     pub fn reset(&mut self) {
-        while let Some(key) = self.partials.keys().next().copied() {
-            if let Some(p) = self.partials.remove(&key) {
-                self.recycle_partial(p);
-            }
+        while let Some((_, p)) = self.partials.pop() {
+            recycle_partial_into(&mut self.spare_partials, p);
         }
         self.max_frame_seq = 0;
         self.width = 0;
@@ -1157,12 +1151,10 @@ impl TileReceiver {
         if hdr.frame_seq > self.max_frame_seq {
             self.max_frame_seq = hdr.frame_seq;
             let min_keep = hdr.frame_seq.saturating_sub(8);
-            while let Some((&first_key, _)) = self.partials.first_key_value() {
-                if first_key.0 >= min_keep {
-                    break;
-                }
-                if let Some(stale) = self.partials.remove(&first_key) {
-                    self.recycle_partial(stale);
+            let cut = self.partials.partition_point(|&(k, _)| k.0 < min_keep);
+            if cut > 0 {
+                for (_, stale) in self.partials.drain(..cut) {
+                    recycle_partial_into(&mut self.spare_partials, stale);
                 }
             }
         }
@@ -1173,30 +1165,32 @@ impl TileReceiver {
         }
 
         let key = (hdr.frame_seq, hdr.x, hdr.y);
-        if !self.partials.contains_key(&key) {
-            if self.partials.len() >= MAX_PARTIAL_TILES
-                && let Some(first_key) = self.partials.keys().next().copied()
-                && let Some(evicted) = self.partials.remove(&first_key)
-            {
-                self.recycle_partial(evicted);
+        let idx = match self.partials.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(idx) => idx,
+            Err(mut pos) => {
+                if self.partials.len() >= MAX_PARTIAL_TILES {
+                    let (_, evicted) = self.partials.remove(0);
+                    recycle_partial_into(&mut self.spare_partials, evicted);
+                    pos = pos.saturating_sub(1);
+                }
+                let mut tile = self.spare_partials.pop().unwrap_or_else(|| PartialTile {
+                    data: Vec::new(),
+                    received: 0,
+                    seen: Vec::with_capacity(8),
+                });
+                tile.data.clear();
+                tile.data.resize(total, 0);
+                tile.received = 0;
+                tile.seen.clear();
+                self.partials.insert(pos, (key, tile));
+                pos
             }
-            let mut tile = self.spare_partials.pop().unwrap_or_else(|| PartialTile {
-                data: Vec::new(),
-                received: 0,
-                seen: Vec::with_capacity(8),
-            });
-            tile.data.clear();
-            tile.data.resize(total, 0);
-            tile.received = 0;
-            tile.seen.clear();
-            self.partials.insert(key, tile);
-        }
+        };
 
-        let entry = self.partials.get_mut(&key).ok_or("missing partial tile")?;
+        let entry = &mut self.partials[idx].1;
         if entry.data.len() != total {
-            if let Some(bad) = self.partials.remove(&key) {
-                self.recycle_partial(bad);
-            }
+            let (_, bad) = self.partials.remove(idx);
+            recycle_partial_into(&mut self.spare_partials, bad);
             return Err("tile fragment size mismatch");
         }
         let end = offset + frag.len();
@@ -1206,9 +1200,9 @@ impl TileReceiver {
             entry.received += frag.len();
         }
         if entry.received >= total {
-            let done = self.partials.remove(&key).ok_or("missing partial tile")?;
+            let (_, done) = self.partials.remove(idx);
             let res = self.apply_tile(&hdr, &done.data);
-            self.recycle_partial(done);
+            recycle_partial_into(&mut self.spare_partials, done);
             res?;
             return Ok(Some((hdr.flags & TILE_FLAG_FRAME_END) != 0));
         }
@@ -1313,20 +1307,29 @@ fn copy_rgba_opaque(src: &[u8], dst: &mut [u8]) {
 /// (`CranDeskShellMain` via `app_process`), pre-trusting CranOS's Ed25519 public key so no
 /// approval prompt is required, and prints the device's LAN IPv4 address for direct connect.
 pub fn build_android_shell_host_cmd(cranos_pubkey_hex: &str, port: u16) -> String {
-    format!(
-        "APK=$(pm path dev.crandesk.app | head -n1 | cut -d: -f2); \
+    const PREFIX: &str = "APK=$(pm path dev.crandesk.app | head -n1 | cut -d: -f2); \
          if [ -z \"$APK\" ]; then echo NO_APK; exit 1; fi; \
          MODEL=$(getprop ro.product.model | tr -cd 'A-Za-z0-9 _-' | head -c 32); \
          [ -z \"$MODEL\" ] && MODEL=Android; \
          pkill -f '[C]ranDeskShellMain' 2>/dev/null || true; \
          CLASSPATH=\"$APK\" nohup app_process / dev.crandesk.app.CranDeskShellMain \
-           --port {port} --name \"$MODEL\" --trust-key {cranos_pubkey_hex} \
+           --port ";
+    const MID: &str = " --name \"$MODEL\" --trust-key ";
+    const SUFFIX: &str = " \
            >/data/local/tmp/crandesk-host.log 2>&1 </dev/null & \
          sleep 1; \
          IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \\([0-9.]*\\).*/\\1/p' | head -n1); \
          [ -z \"$IP\" ] && IP=$(ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \\([0-9.]*\\)\\/.*/\\1/p' | head -n1); \
-         echo \"CRANDESK_ANDROID_OK:$MODEL:$IP\""
-    )
+         echo \"CRANDESK_ANDROID_OK:$MODEL:$IP\"";
+    let mut out = String::with_capacity(
+        PREFIX.len() + 5 + MID.len() + cranos_pubkey_hex.len() + SUFFIX.len(),
+    );
+    out.push_str(PREFIX);
+    crate::openai_sse::push_u64_dec(&mut out, u64::from(port));
+    out.push_str(MID);
+    out.push_str(cranos_pubkey_hex);
+    out.push_str(SUFFIX);
+    out
 }
 
 /// Zero-allocation parser for `CRANDESK_ANDROID_OK:<model>:<ipv4>` borrowing the model slice.

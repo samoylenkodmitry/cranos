@@ -2972,7 +2972,11 @@ impl DriverRegistry {
     }
 
     pub fn installed_entries(&self) -> Vec<(&DriverManifest, Option<&DriverManifest>)> {
-        self.iter_installed().collect()
+        let mut out = Vec::with_capacity(self.installed.len());
+        for entry in self.iter_installed() {
+            out.push(entry);
+        }
+        out
     }
 
     pub fn receipts(&self) -> &[DriverReceipt] {

@@ -1704,27 +1704,34 @@ impl WarmHandoffQuiescePlan {
                 self.spec.ap_park_timeout_us,
                 &mut self.ap_states,
             )
-            .map_err(|_msg| QuiesceError::ApParkTimeout {
-                expected_aps,
-                parked_aps: 0,
-                unparked_indices: (1..=expected_aps).collect(),
+            .map_err(|_msg| {
+                let mut unparked_indices = Vec::with_capacity(expected_aps);
+                for cpu_idx in 1..=expected_aps {
+                    unparked_indices.push(cpu_idx);
+                }
+                QuiesceError::ApParkTimeout {
+                    expected_aps,
+                    parked_aps: 0,
+                    unparked_indices,
+                }
             })?;
         if self.ap_states.len() != expected_aps
             || self.ap_states.iter().any(|&st| st != ApParkState::Parked)
         {
-            let unparked_indices: Vec<usize> = if self.ap_states.len() != expected_aps {
-                (1..=expected_aps)
-                    .filter(|&cpu_idx| {
-                        self.ap_states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked)
-                    })
-                    .collect()
+            let mut unparked_indices = Vec::with_capacity(expected_aps);
+            if self.ap_states.len() != expected_aps {
+                for cpu_idx in 1..=expected_aps {
+                    if self.ap_states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked) {
+                        unparked_indices.push(cpu_idx);
+                    }
+                }
             } else {
-                self.ap_states
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, st)| (*st != ApParkState::Parked).then_some(i + 1))
-                    .collect()
-            };
+                for (i, &st) in self.ap_states.iter().enumerate() {
+                    if st != ApParkState::Parked {
+                        unparked_indices.push(i + 1);
+                    }
+                }
+            }
             let parked_aps = expected_aps.saturating_sub(unparked_indices.len());
             return Err(QuiesceError::ApParkTimeout {
                 expected_aps,

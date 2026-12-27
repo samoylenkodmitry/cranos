@@ -2832,19 +2832,112 @@ struct ScopedStorageState {
     data: Vec<u8>,
 }
 
+struct SortedSmallMap<K, V>(Vec<(K, V)>);
+
+impl<K: Copy + Ord, V> SortedSmallMap<K, V> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    fn find_index(&self, key: K) -> Result<usize, usize> {
+        let entries = self.0.as_slice();
+        if entries.len() <= 8 {
+            for (i, &(k, _)) in entries.iter().enumerate() {
+                match k.cmp(&key) {
+                    core::cmp::Ordering::Equal => return Ok(i),
+                    core::cmp::Ordering::Greater => return Err(i),
+                    core::cmp::Ordering::Less => {}
+                }
+            }
+            Err(entries.len())
+        } else {
+            entries.binary_search_by_key(&key, |&(k, _)| k)
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        self.find_index(*key).ok().map(|i| &self.0[i].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.find_index(*key).ok().map(|i| &mut self.0[i].1)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.0.last().is_none_or(|&(last_k, _)| key > last_k) {
+            self.0.push((key, value));
+            return None;
+        }
+        match self.find_index(key) {
+            Ok(i) => Some(core::mem::replace(&mut self.0[i].1, value)),
+            Err(i) => {
+                self.0.insert(i, (key, value));
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.find_index(*key).ok().map(|i| self.0.remove(i).1)
+    }
+
+    #[inline]
+    fn get_or_default_mut(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        if self.0.last().is_none_or(|&(last_k, _)| key > last_k) {
+            self.0.push((key, V::default()));
+            return &mut self.0.last_mut().expect("just pushed").1;
+        }
+        match self.find_index(key) {
+            Ok(i) => &mut self.0[i].1,
+            Err(i) => {
+                self.0.insert(i, (key, V::default()));
+                &mut self.0[i].1
+            }
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
 /// Capability-scoped multi-process broker for Ring-3 `cranpose-services` IPC.
 pub struct ServiceBroker {
     next_id: u64,
-    grants: BTreeMap<u64, ActiveGrant>,
-    proc_grants: BTreeMap<u64, Vec<u64>>,
+    grants: SortedSmallMap<u64, ActiveGrant>,
+    proc_grants: SortedSmallMap<u64, Vec<u64>>,
     prefs_store: BTreeMap<String, ScopedPrefsNamespace>,
-    audio_streams: BTreeMap<u64, AudioStreamState>,
-    mic_streams: BTreeMap<u64, MicStreamState>,
-    camera_leases: BTreeMap<u64, CameraLeaseState>,
-    camera_feeds: BTreeMap<u32, VecDeque<CameraFrame>>,
+    audio_streams: SortedSmallMap<u64, AudioStreamState>,
+    mic_streams: SortedSmallMap<u64, MicStreamState>,
+    camera_leases: SortedSmallMap<u64, CameraLeaseState>,
+    camera_feeds: SortedSmallMap<u32, VecDeque<CameraFrame>>,
     recycled_camera_bufs: Vec<Vec<u8>>,
     tls_reply_scratch: TlsHttpReply,
-    storage_objects: BTreeMap<u64, ScopedStorageState>,
+    storage_objects: SortedSmallMap<u64, ScopedStorageState>,
     requests_handled: u64,
     unauthorized_attempts: u64,
     grants_issued: u64,
@@ -2866,20 +2959,20 @@ impl ServiceBroker {
     pub const fn new() -> Self {
         Self {
             next_id: 1,
-            grants: BTreeMap::new(),
-            proc_grants: BTreeMap::new(),
+            grants: SortedSmallMap::new(),
+            proc_grants: SortedSmallMap::new(),
             prefs_store: BTreeMap::new(),
-            audio_streams: BTreeMap::new(),
-            mic_streams: BTreeMap::new(),
-            camera_leases: BTreeMap::new(),
-            camera_feeds: BTreeMap::new(),
+            audio_streams: SortedSmallMap::new(),
+            mic_streams: SortedSmallMap::new(),
+            camera_leases: SortedSmallMap::new(),
+            camera_feeds: SortedSmallMap::new(),
             recycled_camera_bufs: Vec::new(),
             tls_reply_scratch: TlsHttpReply {
                 status_code: 0,
                 headers: Vec::new(),
                 body: Vec::new(),
             },
-            storage_objects: BTreeMap::new(),
+            storage_objects: SortedSmallMap::new(),
             requests_handled: 0,
             unauthorized_attempts: 0,
             grants_issued: 0,
@@ -2920,7 +3013,7 @@ impl ServiceBroker {
                 cap: normalized,
             },
         );
-        self.proc_grants.entry(proc_id).or_default().push(id);
+        self.proc_grants.get_or_default_mut(proc_id).push(id);
         self.grants_issued = self.grants_issued.saturating_add(1);
         Ok(GrantId(id))
     }
@@ -3189,7 +3282,7 @@ impl ServiceBroker {
         if !self.audio_streams.is_empty() {
             let mut audio_ids = [0u64; MAX_TOTAL_AUDIO_STREAMS];
             let mut count = 0usize;
-            for (&id, s) in &self.audio_streams {
+            for (&id, s) in self.audio_streams.iter() {
                 let matches =
                     s.proc_id == proc_id && only_grant_id.is_none_or(|gid| s.grant_id == gid);
                 if matches && count < audio_ids.len() {
@@ -3208,7 +3301,7 @@ impl ServiceBroker {
         if !self.mic_streams.is_empty() {
             let mut mic_ids = [0u64; MAX_TOTAL_MIC_STREAMS];
             let mut count = 0usize;
-            for (&id, s) in &self.mic_streams {
+            for (&id, s) in self.mic_streams.iter() {
                 let matches =
                     s.proc_id == proc_id && only_grant_id.is_none_or(|gid| s.grant_id == gid);
                 if matches && count < mic_ids.len() {
@@ -3227,7 +3320,7 @@ impl ServiceBroker {
         if !self.camera_leases.is_empty() {
             let mut cam_ids = [0u64; MAX_TOTAL_CAMERA_LEASES];
             let mut count = 0usize;
-            for (&id, s) in &self.camera_leases {
+            for (&id, s) in self.camera_leases.iter() {
                 let matches =
                     s.proc_id == proc_id && only_grant_id.is_none_or(|gid| s.grant_id == gid);
                 if matches && count < cam_ids.len() {
@@ -3304,7 +3397,7 @@ impl ServiceBroker {
 
     fn push_camera_frame_queued(&mut self, device_id: u32, frame: CameraFrame) {
         let recycled = &mut self.recycled_camera_bufs;
-        let queue = self.camera_feeds.entry(device_id).or_default();
+        let queue = self.camera_feeds.get_or_default_mut(device_id);
         while queue.len() >= MAX_QUEUED_CAMERA_FRAMES_PER_DEVICE {
             if let Some(dropped) = queue.pop_front() {
                 Self::recycle_camera_buf_into(recycled, dropped.bytes);

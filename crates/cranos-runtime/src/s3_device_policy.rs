@@ -592,10 +592,12 @@ impl SuspendDag {
         }
 
         if scratch.order_indices.len() != n {
-            let remaining = (0..n)
-                .filter(|&i| scratch.blocking_deps[i] > 0)
-                .map(|i| self.nodes[i].id)
-                .collect();
+            let mut remaining = Vec::with_capacity(n.saturating_sub(scratch.order_indices.len()));
+            for (i, &deg) in scratch.blocking_deps[..n].iter().enumerate() {
+                if deg > 0 {
+                    remaining.push(self.nodes[i].id);
+                }
+            }
             return Err(DagError::CycleDetected { remaining });
         }
         Ok(())

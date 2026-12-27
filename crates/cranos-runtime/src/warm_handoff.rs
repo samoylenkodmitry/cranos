@@ -1566,10 +1566,12 @@ fn build_overlap_safe_copy_ops_into(
     for _ in 0..n {
         let pending_ready = ready_mask & !emitted_mask;
         if pending_ready == 0 {
-            let cycle_segments: Vec<usize> = (0..n)
-                .filter(|&i| (emitted_mask & (1u32 << i)) == 0)
-                .map(|i| segments[active_indices[i]].index)
-                .collect();
+            let mut cycle_segments = Vec::with_capacity(n);
+            for (i, &seg_idx) in active_indices[..n].iter().enumerate() {
+                if (emitted_mask & (1u32 << i)) == 0 {
+                    cycle_segments.push(segments[seg_idx].index);
+                }
+            }
             return Err(WarmHandoffError::RelocationCycle {
                 segments: cycle_segments,
             });

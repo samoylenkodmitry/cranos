@@ -1671,6 +1671,81 @@ def run_test(
                     flush=True,
                 )
 
+            # 27. Intel VT-x Phase 28: 4-Core Multi-Window Container Routing, Manual-Approval
+            #     Clipboard & File-Intent Broker, and Multi-Container Audio/Hotkey Hub (CRNVTX28)!
+            p28_code, raw_p28 = client.post_json(
+                "/vm/vtx_multiwindow_clipboard_intent_audio_probe", {}
+            )
+            p28_resp = json.loads(raw_p28)
+            print(
+                f"POST /vm/vtx_multiwindow_clipboard_intent_audio_probe -> HTTP {p28_code}: {json.dumps(p28_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p28_code == 200, (p28_code, p28_resp)
+                assert p28_resp["supported"] is True, p28_resp
+                assert p28_resp["ok"] is True, p28_resp
+                assert p28_resp["error"] is None, p28_resp
+                assert p28_resp["arena_bytes_mid"] == 0, p28_resp
+                assert p28_resp["all_4_simultaneous"] is True, p28_resp
+                p28_apics = [
+                    p28_resp["interactive_host_apic"],
+                    p28_resp["ovmf_host_apic"],
+                    p28_resp["broker_host_apic"],
+                    p28_resp["audio_hotkey_host_apic"],
+                ]
+                assert len(set(p28_apics)) == 4, p28_resp
+                assert p28_resp["interactive_vpid"] > 0, p28_resp
+                assert p28_resp["ovmf_vpid"] > 0, p28_resp
+                assert p28_resp["interactive_vpid"] != p28_resp["ovmf_vpid"], p28_resp
+                assert p28_resp["interactive_ok"] is True, p28_resp
+                assert p28_resp["ovmf_ok"] is True, p28_resp
+                assert p28_resp["ovmf_pid"] == 4001, p28_resp
+                assert 0 < p28_resp["interactive_p99_us"] < 16_600, p28_resp
+                assert p28_resp["interactive_budget_violations"] == 0, p28_resp
+                assert p28_resp["windows_routed_ok"] >= 120, p28_resp
+                assert p28_resp["damage_commits_ok"] >= 60, p28_resp
+                assert p28_resp["cross_window_leaks"] == 0, p28_resp
+                assert p28_resp["leaked_window_slots"] == 0, p28_resp
+                assert p28_resp["clipboard_approved_ok"] >= 60, p28_resp
+                assert p28_resp["intents_approved_ok"] >= 120, p28_resp
+                assert p28_resp["invalid_probes_rejected"] >= 1000, p28_resp
+                assert p28_resp["unauthorized_accesses"] == 0, p28_resp
+                assert p28_resp["leaked_mount_grants"] == 0, p28_resp
+                assert p28_resp["crnvtx28_receipt_ok"] is True, p28_resp
+                assert p28_resp["crnvtx28_tamper_rejected"] is True, p28_resp
+                assert p28_resp["audio_frames_mixed"] >= 240, p28_resp
+                assert p28_resp["audio_fault_recoveries_ok"] >= 100, p28_resp
+                assert p28_resp["audio_crash_trapped"] is True, p28_resp
+                assert p28_resp["leaked_audio_handles"] == 0, p28_resp
+                assert p28_resp["host_hotkeys_routed"] >= 10, p28_resp
+                assert p28_resp["hotkey_hijacks_rejected"] >= 60, p28_resp
+                assert p28_resp["arena_bytes_after"] == 0, p28_resp
+                print(
+                    f"PASS Intel VT-x Phase 28 Multi-Window + Clipboard/Intent + Audio/Hotkey (CRNVTX28): "
+                    f"real_linux={p28_resp['real_linux_present']} ovmf={p28_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p28_apics}) p99={p28_resp['interactive_p99_us']}us(<16.6ms) "
+                    f"win=(routed:{p28_resp['windows_routed_ok']},dmg:{p28_resp['damage_commits_ok']},leaks:0/0) "
+                    f"broker=(clip:{p28_resp['clipboard_approved_ok']},intents:{p28_resp['intents_approved_ok']},"
+                    f"rej:{p28_resp['invalid_probes_rejected']},breaches:0,rcpt:True) "
+                    f"audio=(mixed:{p28_resp['audio_frames_mixed']},rec:{p28_resp['audio_fault_recoveries_ok']},"
+                    f"crash:True,leaks:0,hk_rej:{p28_resp['hotkey_hijacks_rejected']}) "
+                    f"arena=(mid:{p28_resp['arena_bytes_mid']},after:{p28_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p28_code == 501, (p28_code, p28_resp)
+                assert p28_resp["supported"] is False, p28_resp
+                assert p28_resp["ok"] is False, p28_resp
+                assert isinstance(p28_resp["error"], str) and p28_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p28_resp
+                print(
+                    f"PASS Intel VT-x Phase 28 Multi-Window/Clipboard/Audio probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p28_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

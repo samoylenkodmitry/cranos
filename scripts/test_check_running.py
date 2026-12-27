@@ -56,7 +56,8 @@ class Fake:
         copy = "app:tools/calc" if {"prepared", "comes back"} & set(self.faults) or self.copy else "base:@linux"
         self.log += "[guest-boot-ms] role=app\n" if cold else f"[vm-snapshot] forked '{copy}'\n"
         self.log += (f"[start] first picture after {surface} ms: guest runs 1, first read 3, window 4, "
-                     "5 reads with 20 KiB took 2 ms, processors worked 7 ms\n")
+                     "5 reads with 20 KiB took 2 ms, processors worked 7 ms\n"
+                     "[start] work of CranOS for the stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n")
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
 
@@ -117,7 +118,6 @@ class Fake:
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
-            "/vm/status": lambda: dict(smp_exits=dict(hlt=self.next, intr=10 * self.next, msr=0)),
             "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2") | (
                 {} if "older" in self.faults else dict(processors=1 + ("two processors" in self.faults))),
             "/vm/uefi/status": lambda: dict(

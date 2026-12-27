@@ -1193,10 +1193,9 @@ fn adversarial_fail_closed_probes_600_plus() {
 #[test]
 fn steady_state_zero_alloc_canary_all_five_modules() {
     // Self-check that CountingAlloc catches real allocations.
-    let (_, probe_a, _, probe_b) = measure_allocs(|| {
-        let bx = Box::new(0xDEAD_BEEF_u64);
-        std::hint::black_box(*bx)
-    });
+    // The compiler may remove a box whose address nobody sees.
+    let (_, probe_a, _, probe_b) =
+        measure_allocs(|| drop(std::hint::black_box(Box::new(0xDEAD_BEEF_u64))));
     assert!(
         probe_a >= 1 && probe_b >= 8,
         "CountingAlloc must capture heap allocs"

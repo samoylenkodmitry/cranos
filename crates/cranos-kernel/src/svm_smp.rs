@@ -27,7 +27,7 @@ use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
 use cranos_runtime::kernel_tail_13mod_hotpath::append_smp_snapshot_name_into;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::page_change::{Changes, Inside};
-use cranos_runtime::start_record::{Part, StartRecord, Step};
+use cranos_runtime::start_record::{Part, StartRecord, Step, Stop};
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
@@ -1094,6 +1094,9 @@ impl<'a> SmpShared<'a> {
             && let Some(line) = self.start.line()
         {
             crate::kprintln!("[start] {line}");
+            if let Some(line) = self.start.stops() {
+                crate::kprintln!("[start] {line}");
+            }
         }
     }
 
@@ -1130,8 +1133,11 @@ impl<'a> SmpShared<'a> {
     /// The time since `began`, a value of the counter of the processor.
     fn ns_since(&self, began: u64) -> u64 {
         // SAFETY: the instruction only reads the clock of this processor.
-        let ticks = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(began);
-        ticks.saturating_mul(1000) / (self.tsc_hz / 1_000_000).max(1)
+        self.ns_between(began, unsafe { core::arch::x86_64::_rdtsc() })
+    }
+
+    fn ns_between(&self, began: u64, ended: u64) -> u64 {
+        ended.saturating_sub(began).saturating_mul(1000) / (self.tsc_hz / 1_000_000).max(1)
     }
 
     fn ensure_ram_mapped(&self, gpa: u64, len: usize) -> bool {
@@ -2049,6 +2055,8 @@ pub(super) unsafe fn run_vcpu_slice(
     let mut slice_start = unsafe { core::arch::x86_64::_rdtsc() };
     let mut preempt_start = slice_start;
     let mut slice_result = VcpuSliceResult::Exited;
+    // The last stop of this guest and its time, until CranOS has answered it.
+    let mut stopped: Option<(Stop, u64)> = None;
 
     unsafe {
         while !shared.stop.load(Ordering::Acquire) {
@@ -2277,6 +2285,10 @@ pub(super) unsafe fn run_vcpu_slice(
                 && (gpu_ctrl_needs_1ms || shared.vcpu0_pit_runs.load(Ordering::Acquire));
 
             if halted {
+                // The wait after a halt is no work.
+                if let Some((stop, left)) = stopped.take() {
+                    shared.start.answered(stop, shared.ns_between(left, now));
+                }
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
                     if shared.stop.load(Ordering::Acquire) {
                         break;
@@ -2441,6 +2453,9 @@ pub(super) unsafe fn run_vcpu_slice(
             }
             wr_u32(v, VMCB_CLEAN, if vmcb_clean_supported { vmcb_clean } else { 0 });
             let entered = core::arch::x86_64::_rdtsc();
+            if let Some((stop, left)) = stopped.take() {
+                shared.start.answered(stop, shared.ns_between(left, entered));
+            }
             run_vmrun_with_state(
                 v,
                 ap.host_vmcb_pa,
@@ -2450,7 +2465,8 @@ pub(super) unsafe fn run_vcpu_slice(
                 host_xsave,
                 guest_xcr0,
             );
-            shared.start.part(Part::Inside, || shared.ns_since(entered));
+            let left = core::arch::x86_64::_rdtsc();
+            shared.start.part(Part::Inside, || shared.ns_between(entered, left));
             notify.inside.leave();
             if pages_changed && shared.has_deferred_frees.load(Ordering::SeqCst) {
                 shared.drain_deferred_frees();
@@ -2462,6 +2478,9 @@ pub(super) unsafe fn run_vcpu_slice(
             let exit_info1 = rd_u64(v, VMCB_EXITINFO1);
             let exit_info2 = rd_u64(v, VMCB_EXITINFO2);
             let exit_int_info = rd_u64(v, VMCB_EXITINTINFO);
+            if !shared.start.is_over() {
+                stopped = Some((Stop::of(exit_code, exit_info2, regs.rcx as u32), left));
+            }
             if (exit_int_info & (1 << 31)) != 0 {
                 // AMD APM §15.20: Event delivery (e.g. LAPIC timer/IPI vector) was intercepted
                 // by a VMEXIT such as a CoW VMEXIT_NPF on kernel stack push. Re-inject it into

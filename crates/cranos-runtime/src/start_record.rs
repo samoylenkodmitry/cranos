@@ -41,6 +41,62 @@ const PARTS: [(Part, &str); 4] = [
     (Part::Wait, "short waits"),
 ];
 
+/// A reason for which the guest leaves its processor. CranOS then works on an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The host needs its core for an interrupt.
+    Intr,
+    Vintr,
+    Hlt,
+    Io,
+    Msr,
+    X2apicMsr,
+    Cpuid,
+    Vmmcall,
+    /// The guest used a register of a device. A request to a disk begins with it.
+    Device,
+    /// The guest used memory that it did not have yet. This work holds the copies and the empty memory too.
+    Memory,
+    Other,
+}
+
+const STOPS: [(Stop, &str); 11] = [
+    (Stop::Intr, "intr"),
+    (Stop::Vintr, "vintr"),
+    (Stop::Hlt, "hlt"),
+    (Stop::Io, "io"),
+    (Stop::Msr, "msr"),
+    (Stop::X2apicMsr, "x2apic_msr"),
+    (Stop::Cpuid, "cpuid"),
+    (Stop::Vmmcall, "vmmcall"),
+    (Stop::Device, "device"),
+    (Stop::Memory, "memory"),
+    (Stop::Other, "other"),
+];
+
+/// The registers of all devices lie here. The guest has no memory at these addresses.
+const DEVICES: core::ops::Range<u64> = 0xC000_0000..0x1_0000_0000;
+
+impl Stop {
+    /// `code` is the reason of the processor, `address` belongs to a stop for memory, and `msr` to one for a
+    /// register of the processor.
+    pub fn of(code: u64, address: u64, msr: u32) -> Self {
+        match code {
+            0x60 | 0x61 => Self::Intr,
+            0x64 => Self::Vintr,
+            0x72 => Self::Cpuid,
+            0x78 => Self::Hlt,
+            0x7B => Self::Io,
+            0x7C if (0x800..0x900).contains(&msr) => Self::X2apicMsr,
+            0x7C => Self::Msr,
+            0x81 => Self::Vmmcall,
+            0x400 if DEVICES.contains(&address) => Self::Device,
+            0x400 => Self::Memory,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// All processors of the guest and the desktop core write into it at the same time.
 #[derive(Default)]
 pub struct StartRecord {
@@ -52,6 +108,8 @@ pub struct StartRecord {
     ran_ns: AtomicU64,
     /// The number and the time of each [`Part`].
     parts: [(AtomicU64, AtomicU64); PARTS.len()],
+    /// The number and the time of the answers to each [`Stop`].
+    answers: [(AtomicU64, AtomicU64); STOPS.len()],
 }
 
 impl StartRecord {
@@ -68,7 +126,7 @@ impl StartRecord {
 
     /// Nobody waits for a guest without a request, for example the one with the driver of the card. It never counts.
     #[inline]
-    fn is_over(&self) -> bool {
+    pub fn is_over(&self) -> bool {
         self.asked == 0 || self.at(Step::Picture).is_some()
     }
 
@@ -104,6 +162,33 @@ impl StartRecord {
         let (count, time) = &self.parts[part as usize];
         count.fetch_add(1, Relaxed);
         time.fetch_add(ns(), Relaxed);
+    }
+
+    /// CranOS answered a stop after `ns`. The guest runs again now, or it waits.
+    #[inline]
+    pub fn answered(&self, stop: Stop, ns: u64) {
+        if self.is_over() {
+            return;
+        }
+        let (count, time) = &self.answers[stop as usize];
+        count.fetch_add(1, Relaxed);
+        time.fetch_add(ns, Relaxed);
+    }
+
+    /// Describes the stops of a start that reached its first picture. The one with the most work comes first.
+    pub fn stops(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        let mut stops = STOPS.map(|(stop, name)| {
+            let (count, time) = &self.answers[stop as usize];
+            (time.load(Relaxed), count.load(Relaxed), name)
+        });
+        stops.sort_unstable_by(|a, b| b.cmp(a));
+        let mut line = String::from("work of CranOS for the stops of the guest:");
+        for (time, count, name) in stops.into_iter().filter(|(_, count, _)| *count != 0) {
+            line += &format!(" {name} {count} in {}.{} ms,", time / 1_000_000, time / 100_000 % 10);
+        }
+        line.pop();
+        Some(line)
     }
 
     /// Describes a start that reached its first picture. A step that did not happen has no number.

@@ -96,7 +96,7 @@ const MAX_FAULT_ROUNDS: u32 = 200;
 #[derive(Clone, Debug)]
 struct PendingTrial {
     manifest: DriverManifest,
-    elf: Vec<u8>,
+    elf: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +110,7 @@ struct BootProbeTarget {
 struct BootProbeResult {
     name: String,
     revision: u32,
-    elf_sha256: String,
+    elf_sha256: [u8; 32],
     ok: bool,
     exit_code: i32,
     fault_vector: Option<u64>,
@@ -120,17 +120,49 @@ struct BootProbeResult {
 }
 
 impl BootProbeResult {
-    fn failed(manifest: &DriverManifest, elf_sha256: String, detail: String) -> Self {
+    fn failed(manifest: &DriverManifest, detail: &str) -> Self {
         Self {
             name: manifest.name.clone(),
             revision: manifest.revision,
-            elf_sha256,
+            elf_sha256: manifest.elf_sha256,
             ok: false,
             exit_code: -1,
             fault_vector: None,
             granted_ops: 0,
             active_grants_after: 0,
-            detail: truncate_utf8_bytes(&detail, MAX_RECEIPT_DETAIL_BYTES),
+            detail: truncate_utf8_bytes(detail, MAX_RECEIPT_DETAIL_BYTES),
+        }
+    }
+}
+
+fn bytes_into_utf8_string(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+const MAX_SYSCALL_RX_SCRATCH_CAP: usize = 64 * 1024;
+static SYSCALL_RX_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
+
+struct SyscallRxScratch(Vec<u8>);
+
+impl SyscallRxScratch {
+    fn take() -> Self {
+        let mut buf = core::mem::take(&mut *SYSCALL_RX_SCRATCH.lock());
+        buf.clear();
+        Self(buf)
+    }
+}
+
+impl Drop for SyscallRxScratch {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > MAX_SYSCALL_RX_SCRATCH_CAP {
+            self.0.shrink_to(MAX_SYSCALL_RX_SCRATCH_CAP);
+        }
+        let buf = core::mem::take(&mut self.0);
+        let mut slot = SYSCALL_RX_SCRATCH.lock();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
         }
     }
 }
@@ -280,7 +312,7 @@ impl DriverHostState {
             manifest.name.clone(),
             PendingTrial {
                 manifest: manifest.clone(),
-                elf,
+                elf: Arc::from(elf),
             },
         );
     }
@@ -361,7 +393,7 @@ impl DriverJobReport {
             active_grants_after: out.active_grants_after,
             leaked_bytes: out.leaked_bytes,
             stdout,
-            stderr: String::from_utf8_lossy(&out.worker.stderr).into_owned(),
+            stderr: bytes_into_utf8_string(out.worker.stderr),
             cpu_ns: out.worker.cpu_ns,
             syscalls: out.worker.syscalls,
             peak_bytes: out.worker.peak_bytes,
@@ -1009,9 +1041,11 @@ fn driver_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Driver
     DRIVER_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) type PendingTrialInfo = (u32, [u8; 32], Option<[u8; 32]>, bool);
+
 /// Returns kernel-authoritative `(revision, elf_sha256, source_sha256, is_pci)` for a passing
 /// pending driver trial so `dev_loop` can enforce `AutonomyPolicy` without trusting caller JSON.
-pub(crate) fn pending_trial_info(name: &str) -> Option<(u32, [u8; 32], Option<[u8; 32]>, bool)> {
+pub(crate) fn pending_trial_info(name: &str) -> Option<PendingTrialInfo> {
     let host = HOST.lock();
     let pending = host.pending_trials.get(name)?;
     let is_pci = matches!(pending.manifest.device, DeviceMatch::Pci { .. });
@@ -1267,11 +1301,12 @@ pub fn handle_syscall(
             ) else {
                 return EINVAL;
             };
-            let Some(hdr_raw) = space.read_user(arg0, USB_CONTROL_HDR_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, USB_CONTROL_HDR_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
-            let Some(hdr) = UsbControlReqHeader::decode(&hdr_raw) else {
+            }
+            let Some(hdr) = UsbControlReqHeader::decode(&rx.0) else {
                 return EINVAL;
             };
             let w_len = usize::from(hdr.w_length());
@@ -1282,9 +1317,9 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EFAULT;
             };
-            let mut data_out = Vec::new();
             let mut data_in_buf = [0u8; USB_MAX_CONTROL_LEN];
             let data_in_len = if hdr.dir_in() {
+                rx.0.clear();
                 if !space.user_writable(data_va, w_len) {
                     grants.record_unauthorized();
                     return EFAULT;
@@ -1292,11 +1327,12 @@ pub fn handle_syscall(
                 w_len
             } else {
                 if w_len > 0 {
-                    let Some(bytes) = space.read_user(data_va, w_len) else {
+                    if !space.read_user_into(data_va, w_len, &mut rx.0) {
                         grants.record_unauthorized();
                         return EFAULT;
-                    };
-                    data_out = bytes;
+                    }
+                } else {
+                    rx.0.clear();
                 }
                 0
             };
@@ -1312,7 +1348,7 @@ pub fn handle_syscall(
                 instance_id,
                 iface,
                 hdr.setup,
-                &data_out,
+                &rx.0,
                 &mut data_in_buf[..data_in_len],
                 timeout_ms,
             ) {
@@ -1342,32 +1378,32 @@ pub fn handle_syscall(
             else {
                 return EINVAL;
             };
-            let Some(hdr_raw) = space.read_user(arg0, USB_BULK_HDR_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, USB_BULK_HDR_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
-            let Some(hdr) = UsbBulkReqHeader::decode(&hdr_raw) else {
+            }
+            let Some(hdr) = UsbBulkReqHeader::decode(&rx.0) else {
                 return EINVAL;
             };
             let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
                 grants.record_unauthorized();
                 return EFAULT;
             };
-            let payload = if payload_len > 0 {
-                let Some(bytes) = space.read_user(data_va, payload_len) else {
+            if payload_len > 0 {
+                if !space.read_user_into(data_va, payload_len, &mut rx.0) {
                     grants.record_unauthorized();
                     return EFAULT;
-                };
-                bytes
+                }
             } else {
-                Vec::new()
-            };
+                rx.0.clear();
+            }
             let Some(instance_id) = instance_id else {
                 return ENOENT;
             };
             let timeout_ms =
                 driver_usb_clamp_timeout_ms(hdr.timeout_ms, 20, USB_MAX_SYSCALL_TIMEOUT_MS);
-            match xhci::generic_usb_bulk_out(instance_id, iface, hdr.ep_addr, &payload, timeout_ms)
+            match xhci::generic_usb_bulk_out(instance_id, iface, hdr.ep_addr, &rx.0, timeout_ms)
             {
                 Ok(n) => {
                     grants.record_granted();
@@ -1391,13 +1427,15 @@ pub fn handle_syscall(
             else {
                 return EINVAL;
             };
-            let Some(hdr_raw) = space.read_user(arg0, USB_BULK_HDR_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, USB_BULK_HDR_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
-            let Some(hdr) = UsbBulkReqHeader::decode(&hdr_raw) else {
+            }
+            let Some(hdr) = UsbBulkReqHeader::decode(&rx.0) else {
                 return EINVAL;
             };
+            drop(rx);
             let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
                 grants.record_unauthorized();
                 return EFAULT;
@@ -1489,13 +1527,15 @@ pub fn handle_syscall(
             if arg1 != PCI_MMIO_REQ_WIRE_LEN as u64 {
                 return EINVAL;
             }
-            let Some(raw) = space.read_user(arg0, PCI_MMIO_REQ_WIRE_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, PCI_MMIO_REQ_WIRE_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
-            let Some(mut req) = PciMmioReq::decode(&raw) else {
+            }
+            let Some(mut req) = PciMmioReq::decode(&rx.0) else {
                 return EINVAL;
             };
+            drop(rx);
             let (bus, dev, func, bar_index) =
                 match grants.check_pci_mmio_read(GrantHandle(handle_raw), req) {
                     Ok(v) => v,
@@ -1526,13 +1566,15 @@ pub fn handle_syscall(
             if arg1 != PCI_MMIO_REQ_WIRE_LEN as u64 {
                 return EINVAL;
             }
-            let Some(raw) = space.read_user(arg0, PCI_MMIO_REQ_WIRE_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, PCI_MMIO_REQ_WIRE_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
-            let Some(req) = PciMmioReq::decode(&raw) else {
+            }
+            let Some(req) = PciMmioReq::decode(&rx.0) else {
                 return EINVAL;
             };
+            drop(rx);
             let (bus, dev, func, bar_index) =
                 match grants.check_pci_mmio_write(GrantHandle(handle_raw), req) {
                     Ok(v) => v,
@@ -1588,12 +1630,13 @@ pub fn handle_syscall(
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
-            let Some(hdr_raw) = space.read_user(arg0, PCI_DMA_BUF_HDR_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, PCI_DMA_BUF_HDR_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
+            }
             let Some((dma_offset, payload_len)) =
-                PciDmaBufHeader::validate_copy_request(req_len, &hdr_raw)
+                PciDmaBufHeader::validate_copy_request(req_len, &rx.0)
             else {
                 return EINVAL;
             };
@@ -1611,15 +1654,15 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EFAULT;
             };
-            let Some(payload) = space.read_user(data_va, payload_len) else {
+            if !space.read_user_into(data_va, payload_len, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
+            }
             let Some(pci) = pci_binding else {
                 grants.record_unauthorized();
                 return EACCES;
             };
-            match pci.dma_write(bus, dev, func, dma_offset, &payload) {
+            match pci.dma_write(bus, dev, func, dma_offset, &rx.0) {
                 Ok(n) => {
                     grants.record_granted();
                     n as i64
@@ -1636,15 +1679,17 @@ pub fn handle_syscall(
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
-            let Some(hdr_raw) = space.read_user(arg0, PCI_DMA_BUF_HDR_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, PCI_DMA_BUF_HDR_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
+            }
             let Some((dma_offset, payload_len)) =
-                PciDmaBufHeader::validate_copy_request(req_len, &hdr_raw)
+                PciDmaBufHeader::validate_copy_request(req_len, &rx.0)
             else {
                 return EINVAL;
             };
+            drop(rx);
             let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
             let (bus, dev, func) = match grants.check_pci_dma_copy(
                 GrantHandle(handle_raw),
@@ -1748,13 +1793,15 @@ pub fn handle_syscall(
             if !(SVC_IPC_HDR_LEN..=SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN).contains(&frame_len) {
                 return EINVAL;
             }
-            let Some(hdr_raw) = space.read_user(arg0, SVC_IPC_HDR_LEN) else {
+            let mut rx = SyscallRxScratch::take();
+            if !space.read_user_into(arg0, SVC_IPC_HDR_LEN, &mut rx.0) {
                 grants.record_unauthorized();
                 return EFAULT;
-            };
-            let Some(hdr) = ServiceIpcHeader::decode(&hdr_raw) else {
+            }
+            let Some(hdr) = ServiceIpcHeader::decode(&rx.0) else {
                 return EINVAL;
             };
+            drop(rx);
             let payload_len = hdr.payload_len as usize;
             if frame_len != SVC_IPC_HDR_LEN + payload_len {
                 return EINVAL;
@@ -1935,7 +1982,7 @@ fn poll_trial_slot() -> bool {
                     host.boot_restored.push(BootProbeResult {
                         name: manifest.name.clone(),
                         revision: manifest.revision,
-                        elf_sha256: elf_hex.clone(),
+                        elf_sha256: manifest.elf_sha256,
                         ok,
                         exit_code: out.worker.exit_code,
                         fault_vector: out.worker.fault_vector,
@@ -1954,11 +2001,8 @@ fn poll_trial_slot() -> bool {
                         None,
                         err.clone(),
                     );
-                    host.boot_restored.push(BootProbeResult::failed(
-                        &manifest,
-                        elf_hex.clone(),
-                        err.clone(),
-                    ));
+                    host.boot_restored
+                        .push(BootProbeResult::failed(&manifest, &err));
                     DriverJobReport::failed(manifest.name, manifest.revision, elf_hex, err)
                 }
             }
@@ -2106,7 +2150,7 @@ async fn run_single_trial(
 ) -> DriverJobReport {
     let iommu_ok = iommu_pci_isolatable();
     match run_driver_once(&manifest, &elf, args, time_budget_ns, iommu_ok).await {
-        Ok(out) => {
+        Ok(mut out) => {
             let passed = out.worker.exit_code == 0
                 && out.worker.fault_vector.is_none()
                 && out.active_grants_after == 0
@@ -2114,7 +2158,7 @@ async fn run_single_trial(
                 && out.pci_teardown.evt_count == 0
                 && !out.pci_teardown.quarantined
                 && (!out.pci_teardown.had_iommu || out.pci_teardown.ram_reusable);
-            let stdout = String::from_utf8_lossy(&out.worker.stdout).into_owned();
+            let stdout = bytes_into_utf8_string(core::mem::take(&mut out.worker.stdout));
             let mut detail = String::with_capacity(96);
             write_driver_trial_detail_into(
                 &mut detail,
@@ -2369,7 +2413,7 @@ pub fn cancel_json(id: u64) -> String {
 
 /// Promotes a trial-verified driver to persistent two-bank ESP storage atomically.
 pub fn install_json(body: &str) -> Result<String, String> {
-    let mut scratch = String::new();
+    let mut scratch = String::with_capacity(64);
     let req = parse_driver_install_request(body, &mut scratch)?;
     let expected_sha = req.expected_elf_sha256.map(hex_decode_32).transpose()?;
     let expected_source_sha = req.expected_source_sha256.map(hex_decode_32).transpose()?;
@@ -2461,7 +2505,8 @@ fn install_checked(
     persist_staged_registry(staged_registry, Some(name))?;
     // Stop any running persistent service for the old revision ONLY after ESP persistence commits.
     crate::driver_service::stop_for_lifecycle_change(name, "driver upgraded");
-    let elf_hex = hex_encode(&pending.manifest.elf_sha256);
+    let mut sha_hex_stack = [0u8; 64];
+    let elf_hex = encode_hex32_lower_stack(&pending.manifest.elf_sha256, &mut sha_hex_stack);
     kprintln!(
         "[driver] installed name={} rev={} elf_file={} elf_sha256={}",
         pending.manifest.name,
@@ -2476,14 +2521,14 @@ fn install_checked(
         &pending.manifest.name,
         pending.manifest.revision,
         elf_name,
-        &elf_hex,
+        elf_hex,
     );
     Ok(out)
 }
 
 /// Rolls back an installed driver to its previous revision and persists the inactive bank.
 pub fn rollback_json(body: &str) -> Result<String, String> {
-    let mut scratch = String::new();
+    let mut scratch = String::with_capacity(64);
     let name = parse_named_driver_request(
         body,
         &mut scratch,
@@ -2525,7 +2570,7 @@ pub(crate) fn rollback_by_name(name: &str) -> Result<String, String> {
 
 /// Removes an installed driver from the persistent two-bank registry.
 pub fn uninstall_json(body: &str) -> Result<String, String> {
-    let mut scratch = String::new();
+    let mut scratch = String::with_capacity(64);
     let name = parse_named_driver_request(
         body,
         &mut scratch,
@@ -2545,7 +2590,7 @@ pub fn uninstall_json(body: &str) -> Result<String, String> {
 
 /// Injects or resets a fault on a simulated peripheral.
 pub fn fault_json(body: &str) -> Result<String, String> {
-    let mut scratch = String::new();
+    let mut scratch = String::with_capacity(64);
     let req = parse_driver_fault_request(body, &mut scratch)?;
     let device_id = req.device_id;
     let action = match req.fault_action {
@@ -2667,7 +2712,7 @@ pub fn status_json() -> String {
     let busy = slot.busy();
     let running_id = slot.running_id();
     drop(slot);
-    let mut services_json = String::new();
+    let mut services_json = String::with_capacity(256);
     let (services_running, service_autostart_pending) =
         crate::driver_service::status_snapshot_into(&mut services_json);
     let usb_hids = xhci::generic_hid_devices();
@@ -2775,16 +2820,18 @@ pub fn status_json() -> String {
     out.push_str("],\"services\":[");
     out.push_str(&services_json);
     out.push_str("],\"boot_restored\":[");
+    let mut boot_sha_stack = [0u8; 64];
     for (i, b) in host.boot_restored.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
+        let elf_sha256 = encode_hex32_lower_stack(&b.elf_sha256, &mut boot_sha_stack);
         push_boot_restored_json_into(
             &mut out,
             &BootRestoredDriverJsonView {
                 name: &b.name,
                 revision: b.revision,
-                elf_sha256: &b.elf_sha256,
+                elf_sha256,
                 ok: b.ok,
                 exit_code: b.exit_code,
                 fault_vector: b.fault_vector,

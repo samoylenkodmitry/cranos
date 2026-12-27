@@ -148,15 +148,15 @@ pub fn MenuPopover(name: &'static str, x: f32, y: f32, screen: Size, items: Vec<
 }
 
 /// Program that owns the menu bar.
-enum Front {
+enum Front<'a> {
     Desktop,
     Builtin(AppId),
     Guest(HostWindowId, String),
-    Native(String),
+    Native(&'a str),
 }
 
-impl Front {
-    fn of(s: &UiShared) -> Self {
+impl<'a> Front<'a> {
+    fn of(s: &'a UiShared) -> Self {
         let d = &s.desktop;
         let guest = d
             .active_native_window
@@ -168,8 +168,8 @@ impl Front {
         let top_builtin = d
             .active_native_window
             .is_none_or(|state| crate::desktop_apps::builtin_app_of(state).is_some());
-        match (top_builtin, &d.active_native_title, d.focused()) {
-            (false, Some(title), _) if !title.is_empty() => Self::Native(title.clone()),
+        match (top_builtin, d.active_native_title.as_deref(), d.focused()) {
+            (false, Some(title), _) if !title.is_empty() => Self::Native(title),
             (_, _, Some(id)) => Self::Builtin(id),
             _ => Self::Desktop,
         }
@@ -183,28 +183,32 @@ impl Front {
         }
     }
 
-    fn name(&self) -> String {
-        self.name_cow().into_owned()
-    }
-
     fn name_cow(&self) -> Cow<'_, str> {
         match self {
             Self::Desktop => Cow::Borrowed("Desktop"),
-            Self::Builtin(id) => Cow::Owned(window_name(*id)),
-            Self::Guest(_, name) | Self::Native(name) => Cow::Borrowed(name.as_str()),
+            Self::Builtin(AppId::Guest) => Cow::Owned(window_name(AppId::Guest)),
+            Self::Builtin(id) => Cow::Borrowed(id.name()),
+            Self::Guest(_, name) => Cow::Borrowed(name.as_str()),
+            Self::Native(name) => Cow::Borrowed(*name),
         }
     }
 }
 
 const BAR_PAD: f32 = 6.0;
 
-fn bar_slots(s: &UiShared, front: &Front) -> ShellBarSlotBuf {
+fn bar_slots(s: &UiShared, front: &Front<'_>) -> ShellBarSlotBuf {
     let mut slots = ShellBarSlotBuf::new();
     let mut x = BAR_PAD;
     slots.push_static(ShellBarSlotKind::System, "", x);
     x += parts::BAR_SYMBOL_W;
-    let app_label = match front {
+    let app_label: Cow<'static, str> = match front {
         Front::Desktop => Cow::Borrowed("Desktop"),
+        Front::Builtin(id) if *id != AppId::Guest => {
+            match shell_bar_title_cow(Cow::Borrowed(id.name()), 32) {
+                Cow::Borrowed(static_name) => Cow::Borrowed(static_name),
+                Cow::Owned(owned) => Cow::Owned(owned),
+            }
+        }
         _ => Cow::Owned(shell_bar_title_cow(front.name_cow(), 32).into_owned()),
     };
     let app_w = parts::bar_text_width(&app_label, true);
@@ -669,7 +673,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if let Some(owner) = d.open_tray_id
         && let Some(tray) = cranpose::menu_host::trays().into_iter().find(|t| t.owner == owner)
     {
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(tray.spec.menu.len() + 1);
         if !tray.spec.tooltip.is_empty() {
             items.push(MenuItem::Title(tray.spec.tooltip.clone()));
         }
@@ -761,7 +765,7 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
 }
 
 fn workspace_command(shared: &Shared, d: &DesktopState, ws: u8) -> Command {
-    let mut hint = String::new();
+    let mut hint = String::with_capacity(16);
     write_window_count_hint_into(d.ws_open_count(ws), &mut hint);
     let mut label = String::with_capacity(12);
     write_prefixed_u64_into(&mut label, "Desktop ", u64::from(ws) + 1);
@@ -813,15 +817,15 @@ pub fn quit_guest(surface: u64) -> UiAction {
 }
 
 /// Menu below the name of the front program.
-fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
+fn app_menu(shared: &Shared, front: &Front<'_>) -> Vec<MenuItem> {
     match front {
         Front::Builtin(id) => {
-            let name = front.name();
+            let name = front.name_cow();
             let keeps = *id == AppId::Guest
                 && crate::home_mark::can_keep(crate::live_window::common_surface());
-            let mut hide_lbl = String::new();
+            let mut hide_lbl = String::with_capacity(5 + name.len());
             write_prefixed_str_into("Hide ", &name, &mut hide_lbl);
-            let mut quit_lbl = String::new();
+            let mut quit_lbl = String::with_capacity(5 + name.len());
             write_prefixed_str_into("Quit ", &name, &mut quit_lbl);
             vec![
                 MenuItem::Title(String::from(id.summary())),
@@ -836,7 +840,7 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
             ]
         }
         Front::Guest(window, name) => {
-            let mut quit_lbl = String::new();
+            let mut quit_lbl = String::with_capacity(5 + name.len());
             write_prefixed_str_into("Quit ", name, &mut quit_lbl);
             vec![
                 Command::new("Close Window", act(shared, UiAction::CloseV2Window(*window)))
@@ -858,8 +862,8 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     }
 }
 
-fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem> {
-    let mut items = Vec::new();
+fn window_menu(shared: &Shared, d: &DesktopState, front: &Front<'_>) -> Vec<MenuItem> {
+    let mut items = Vec::with_capacity(16);
     if let Front::Builtin(id) = *front {
         let snap = |label: &'static str, tag: &'static str, zone: SnapZone| {
             Command::new(label, change(shared, move |d| d.snap_window(id, zone))).tag(tag)
@@ -932,16 +936,17 @@ fn tile_command(shared: &Shared, d: &DesktopState) -> MenuItem {
         .into()
 }
 
-fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
+fn container_menu(shared: &Shared, front: &Front<'_>) -> Vec<MenuItem> {
     let Some(info) = crate::live_window::container_info(front.guest_window()) else {
         return Vec::new();
     };
     let surface = info.binding.surface;
-    let mut detail = String::new();
+    let mut detail = String::with_capacity(32 + info.label.len());
     write_container_detail_into(&info.label, info.saved, info.active_windows as usize, &mut detail);
-    let mut items = vec![MenuItem::Title(detail)];
+    let mut items = Vec::with_capacity(12);
+    items.push(MenuItem::Title(detail));
     if !info.image.is_empty() {
-        let mut image_title = String::new();
+        let mut image_title = String::with_capacity(12 + info.image.len());
         write_quoted_field_error_into("Image ", &info.image, ".img", &mut image_title);
         items.push(MenuItem::Title(image_title));
     }
@@ -1039,7 +1044,7 @@ fn host_menu(shared: &Shared, d: &DesktopState, owner: u64, index: usize) -> Vec
         return Vec::new();
     };
     let target = HostMenu::Bar { owner, index, focus: d.focus_gen, revision };
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(menu.entries.len());
     let mut path = ShellMenuPathBuf::new();
     host_entries(shared, &menu.entries, &mut path, target, &mut items);
     items
@@ -1137,7 +1142,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
         None => s.sys.net_summary.clone(),
         Some(link) => match link.address {
             Some(octets) => {
-                let mut ip = String::new();
+                let mut ip = String::with_capacity(16);
                 write_ipv4_into(octets, &mut ip);
                 ip
             }
@@ -1162,7 +1167,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
     let ws = d.active_ws;
     let audio = crate::audio::config();
     let profile = shell_power_profile_index(&s.power_label);
-    let mut facts = String::new();
+    let mut facts = String::with_capacity(48);
     write_perf_facts_into(
         s.perf.last_tok_per_sec_x10,
         s.perf.last_gb_per_sec_x10,
@@ -1243,7 +1248,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     },
                 );
                 if let Some(supply) = supply {
-                    let mut percent = String::new();
+                    let mut percent = String::with_capacity(8);
                     if let Some(battery) = supply.battery {
                         write_percent_into(&mut percent, u64::from(battery.percent));
                     }
@@ -1332,9 +1337,10 @@ fn TilePair(left: impl Fn() + 'static, right: impl Fn() + 'static) {
         Modifier::empty().fill_max_width(),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
-            for side in [Rc::clone(&left) as Rc<dyn Fn()>, Rc::clone(&right) as Rc<dyn Fn()>] {
-                Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || side());
-            }
+            let l = Rc::clone(&left);
+            Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || l());
+            let r = Rc::clone(&right);
+            Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || r());
         },
     );
 }
@@ -1427,7 +1433,8 @@ fn end_symbol(goal: Goal) -> Symbol {
 /// Question before a restart or a power off. No key confirms it.
 #[composable(no_skip)]
 fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
-    let mut about = String::from("Open programs can save their work first.");
+    let mut about = String::with_capacity(160);
+    about.push_str("Open programs can save their work first.");
     let (width, mut height) = (300.0, 172.0);
     let mut push_lost = |line: &str| {
         height += 16.0 * (1.0 + libm::floorf(parts::text_width(line, size::CAPTION) / (width - 3.0 * space::L)));
@@ -1465,7 +1472,7 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
             move || {
                 let p = palette();
                 SymbolView(end_symbol(goal), 36.0, p.label);
-                let mut question = String::new();
+                let mut question = String::with_capacity(goal.verb().len() + 16);
                 write_suffixed_str_into(goal.verb(), " the computer?", &mut question);
                 Label(question, strong(p.label, size::BODY), Modifier::empty());
                 Text((*about).clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
@@ -1526,8 +1533,8 @@ fn ClipboardPanel(
                         text(palette().label_secondary, size::CAPTION),
                     );
                 }
-                for (index, entry) in clip.entries.iter().take(CLIPBOARD_ROWS).enumerate() {
-                    ClipboardRow(&shared, entry.clone(), index == 0, clip.focused_binding);
+                for index in 0..clip.entries.len().min(CLIPBOARD_ROWS) {
+                    ClipboardRow(&shared, &clip, index, index == 0, clip.focused_binding);
                 }
             },
         );
@@ -1556,11 +1563,11 @@ fn ClipboardHeader(shared: &Shared, count: usize) {
 #[composable(no_skip)]
 fn ClipboardContainer(
     shared: &Shared,
-    clip: &crate::clipboard::ClipboardUiSnapshot,
+    clip: &Rc<crate::clipboard::ClipboardUiSnapshot>,
     binding: cranos_runtime::surface::Binding,
 ) {
     let shared = Rc::clone(shared);
-    let label = Rc::new(clip.focused_label.clone());
+    let clip_label = Rc::clone(clip);
     let auto = clip.focused_policy == ClipboardPolicy::Auto;
     let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
     Row(
@@ -1571,10 +1578,10 @@ fn ClipboardContainer(
         move || {
             let p = palette();
             Column(Modifier::empty().weight(1.0), ColumnSpec::default(), {
-                let label = Rc::clone(&label);
+                let clip_label = Rc::clone(&clip_label);
                 move || {
                     Label("Send to".into(), text(p.label_secondary, size::SMALL), Modifier::empty());
-                    Label((*label).clone(), strong(p.label, size::BODY), Modifier::empty());
+                    Label(clip_label.focused_label.clone(), strong(p.label, size::BODY), Modifier::empty());
                 }
             });
             let policy = Rc::clone(&shared);
@@ -1598,15 +1605,18 @@ fn ClipboardContainer(
 #[composable(no_skip)]
 fn ClipboardRow(
     shared: &Shared,
-    entry: crate::clipboard::ClipboardEntrySummary,
+    clip: &Rc<crate::clipboard::ClipboardUiSnapshot>,
+    index: usize,
     current: bool,
     container: Option<cranos_runtime::surface::Binding>,
 ) {
     let shared = Rc::clone(shared);
+    let entry = &clip.entries[index];
     let generation = entry.generation;
-    let mut about = String::new();
+    let mut about = String::with_capacity(entry.source.len() + entry.mime_summary.len() + 24);
     write_clipboard_about_into(&entry.source, &entry.mime_summary, entry.total_bytes, &mut about);
-    let texts = Rc::new((entry.preview, about));
+    let about = Rc::new(about);
+    let clip_row = Rc::clone(clip);
     let fill = if current { palette().group } else { Color::TRANSPARENT };
     Row(
         Modifier::empty()
@@ -1620,13 +1630,14 @@ fn ClipboardRow(
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let p = palette();
-            let texts = Rc::clone(&texts);
+            let clip_text = Rc::clone(&clip_row);
+            let about_text = Rc::clone(&about);
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    Label(texts.0.clone(), text(p.label, size::BODY), Modifier::empty());
-                    Label(texts.1.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
+                    Label(clip_text.entries[index].preview.clone(), text(p.label, size::BODY), Modifier::empty());
+                    Label((*about_text).clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
                 },
             );
             let run = Rc::clone(&shared);
@@ -1671,7 +1682,7 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         let ends: Vec<_> = end_panels
             .into_iter()
             .map(|(panel, view)| {
-                let mut body = String::new();
+                let mut body = String::with_capacity(view.lines.len().min(6) * 48);
                 write_end_lines_joined_into(&view.lines, 6, &mut body);
                 let rows: usize = if body.is_empty() { 0 } else { body.split('\n').map(banner_rows).sum() };
                 (panel, Rc::new((view, body)), 64.0 + 17.0 * rows as f32 + 34.0)
@@ -1781,7 +1792,7 @@ fn banner_rows(line: &str) -> usize {
 
 /// The panel of a program has the number of its surface in each tag.
 fn end_tag(panel: u64, name: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(name.len() + 24);
     write_end_tag_into(panel, crate::session_end::SESSION, name, &mut out);
     out
 }
@@ -1806,7 +1817,7 @@ fn EndPanel(shared: &Shared, panel: u64, data: &Rc<(View, String)>) {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
                 if let Some(name) = &btn_data.0.show {
                     let show = act(&shared, UiAction::ShowWaiting(panel));
-                    let mut label = String::new();
+                    let mut label = String::with_capacity(5 + name.len());
                     write_prefixed_str_into("Show ", name, &mut label);
                     let fits = parts::text_width(&label, size::BODY) <= SHOW_W;
                     if !fits {
@@ -1949,6 +1960,15 @@ pub fn guest_name(task: &V2DockTask) -> String {
 /// Programs with a unique name for each one.
 pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
     let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
+    if programs.len() <= 1 {
+        return programs
+            .into_iter()
+            .map(|item| {
+                let label = item.name.clone();
+                (item, label)
+            })
+            .collect();
+    }
     let mut dups = ShellDupBitset::new(programs.len());
     mark_duplicate_names_in(
         &programs,

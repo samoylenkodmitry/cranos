@@ -20,7 +20,7 @@ use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
 use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::refresh_cached_display_title_into;
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     V2FocusNode, assign_str_reuse, capture_focused_owner_chain_nodes_into, format_display_err,
-    is_dock_eligible_node, is_last_window_nodes, join_comma_strs_into, push_str_slot,
+    is_dock_eligible_node, is_last_window_nodes, join_comma_strs_into,
     purge_v2_session_windows_nodes, resolve_blocking_modal_nodes, resolve_v2_focus_after_sync_nodes,
     small_batch_contains, topmost_v2_window_nodes, window_group_nodes_small,
     window_of_session_nodes, write_u64_dec_into,
@@ -128,6 +128,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 static CATALOG: SpinMutex<Option<Arc<[linux_app::Entry]>>> = SpinMutex::new(None);
+static EMPTY_CATALOG: std::sync::OnceLock<Arc<[linux_app::Entry]>> = std::sync::OnceLock::new();
 
 pub fn restore_catalog() {
     let Ok(data) = crate::fat32::read_file("/esp/EFI/cranos/LINUX.CFG", linux_app::MAX_BYTES + 1)
@@ -147,7 +148,7 @@ pub fn catalog() -> Arc<[linux_app::Entry]> {
         .lock()
         .as_ref()
         .map(Arc::clone)
-        .unwrap_or_else(|| Arc::from(Vec::new()))
+        .unwrap_or_else(|| Arc::clone(EMPTY_CATALOG.get_or_init(|| Arc::from(Vec::new()))))
 }
 
 /// Like [`catalog`]. `None`: CranOS found no file or cannot read it.
@@ -968,8 +969,23 @@ fn fill_v2_focus_nodes_into(
     out.extend(windows.iter().map(|w| w.focus_node(recovery)));
 }
 
-fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
-    st.windows.iter().map(|w| w.entry(None)).collect()
+fn fill_v2_window_entries_into(windows: &[V2HostWindow], out: &mut Vec<V2WindowEntry>) {
+    for (i, w) in windows.iter().enumerate() {
+        if let Some(slot) = out.get_mut(i) {
+            slot.host_id = w.host_id;
+            slot.session_id = w.binding.surface;
+            slot.run_id = RunId(u64::from(w.launch_id));
+            slot.parent_host_id = w.parent_host_id;
+            slot.kind = w.kind;
+            slot.modal_scope = w.modal_scope;
+            assign_str_reuse(&mut slot.app_label, &w.app_label);
+            assign_str_reuse(&mut slot.title, &w.title);
+            slot.hidden = w.is_hidden(None);
+        } else {
+            out.push(w.entry(None));
+        }
+    }
+    out.truncate(windows.len());
 }
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
@@ -1167,13 +1183,24 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
     }
 }
 
+struct FrameToBuild {
+    host_id: HostWindowId,
+    commit_seq: u64,
+    geom_w: u32,
+    geom_h: u32,
+    picture: CroppedFrame,
+    bar: u32,
+    can_fb: bool,
+    chosen: bool,
+}
+
 struct V2SyncScratch {
     snaps: Vec<V2WindowSnapshot>,
     ids: Vec<HostWindowId>,
     closed: Vec<Binding>,
     snap_labels: Vec<String>,
     newly_mapped: Vec<HostWindowId>,
-    frames_to_build: Vec<(HostWindowId, u64, u32, u32, CroppedFrame, u32, bool, bool)>,
+    frames_to_build: Vec<FrameToBuild>,
     focus_nodes: Vec<V2FocusNode>,
     owner_chain: Vec<HostWindowId>,
 }
@@ -1308,12 +1335,18 @@ fn v2_windows_snapshot_into(out: &mut Vec<V2WindowSnapshot>, ids: &mut Vec<HostW
 /// active guest sessions (for multi-window compositing and CranVR lifted windows). The windows of a
 /// closed guest are not among them.
 pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
-    if windows().items.iter().all(|w| w.leaves || w.v2.windows().is_empty()) {
+    let estimated: usize = windows()
+        .items
+        .iter()
+        .filter(|w| !w.leaves)
+        .map(|w| w.v2.windows().len())
+        .sum();
+    if estimated == 0 {
         return Vec::new();
     }
     let mut ids = core::mem::take(&mut *V2_SNAPSHOT_IDS_SCRATCH.lock());
     ids.clear();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(estimated);
     v2_windows_snapshot_into(&mut out, &mut ids);
     ids.clear();
     if ids.capacity() <= 64 {
@@ -1480,9 +1513,12 @@ pub struct CommonGuest {
 /// Programs that use the common window, the guest in front last. A guest leaves the list when a
 /// person closes it. It can need seconds for its end.
 pub fn common_guests() -> Vec<CommonGuest> {
-    let catalog = catalog();
     let guests: Vec<_> = {
         let slot = windows();
+        if slot.commons().next().is_none() {
+            return Vec::new();
+        }
+        let catalog = catalog();
         let shown = slot.shown_guest().map(|w| w.channel.id);
         slot.commons()
             .map(|w| {
@@ -1496,7 +1532,8 @@ pub fn common_guests() -> Vec<CommonGuest> {
             })
             .collect()
     };
-    let mut programs = Vec::new();
+    let catalog = catalog();
+    let mut programs = Vec::with_capacity(guests.len());
     for (binding, label, entry, shown, front) in guests {
         let members = crate::zygote_bridge::programs_of(&catalog, binding);
         if members.is_empty() {
@@ -1527,20 +1564,21 @@ pub fn common_guests() -> Vec<CommonGuest> {
 /// Name of what the common window of the guests shows. `None` stands for the page with all
 /// containers.
 pub fn common_window_name() -> Option<String> {
-    let catalog = catalog();
     let (binding, label, front) = {
         let slot = windows();
         let shown = slot.shown_guest()?;
+        let catalog = catalog();
         (shown.channel.id, shown.label(&catalog), shown.front_launch)
     };
+    let catalog = catalog();
     let programs = crate::zygote_bridge::programs_of(&catalog, binding);
-    if let Some(program) = programs.iter().find(|program| program.0 == front) {
-        return Some(program.1.clone());
-    }
     if programs.is_empty() {
         return Some(label);
     }
-    let mut joined = String::new();
+    if let Some(pos) = programs.iter().position(|program| program.0 == front) {
+        return Some(programs.into_iter().nth(pos).map(|p| p.1).unwrap_or(label));
+    }
+    let mut joined = String::with_capacity(programs.len() * 16);
     join_comma_strs_into(&mut joined, programs.iter().map(|p| p.1.as_str()));
     Some(joined)
 }
@@ -1611,13 +1649,13 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
                     changed = true;
                 }
             }
-            MetaResultV2::SetFullscreen { host_id, on } => {
-                if set_v2_window_fullscreen(host_id, on, screen_w, screen_h) {
-                    if on {
-                        s.desktop.close_popovers();
-                    }
-                    changed = true;
+            MetaResultV2::SetFullscreen { host_id, on }
+                if set_v2_window_fullscreen(host_id, on, screen_w, screen_h) =>
+            {
+                if on {
+                    s.desktop.close_popovers();
                 }
+                changed = true;
             }
             _ => {}
         }
@@ -1659,15 +1697,29 @@ fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id:
 /// Application name and session of a guest window, focused or not.
 pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let (binding, launch_id, app_id) = {
+    let mut app_id_stack = [0u8; 96];
+    let mut app_id_heap: Option<String> = None;
+    let (binding, launch_id, app_id_len) = {
         let st = V2_HOST_WINDOWS.lock();
         let w = st.windows.iter().find(|w| w.host_id == hid)?;
         if rec_binding == Some(w.binding) {
             return None;
         }
-        (w.binding, w.launch_id, w.app_id.clone())
+        let bytes = w.app_id.as_bytes();
+        let len = if bytes.len() <= app_id_stack.len() {
+            app_id_stack[..bytes.len()].copy_from_slice(bytes);
+            bytes.len()
+        } else {
+            app_id_heap = Some(w.app_id.clone());
+            0
+        };
+        (w.binding, w.launch_id, len)
     };
-    Some((resolve_v2_window_app_label(binding, launch_id, &app_id), binding))
+    let app_id = match app_id_heap.as_deref() {
+        Some(s) => s,
+        None => core::str::from_utf8(&app_id_stack[..app_id_len]).unwrap_or(""),
+    };
+    Some((resolve_v2_window_app_label(binding, launch_id, app_id), binding))
 }
 
 fn v2_program_windows_with_mode_nodes() -> SmallCopyBatch<(HostWindowId, usize, bool, bool), 32> {
@@ -1782,17 +1834,28 @@ pub fn v2_host_windows_for_bridge() -> Vec<(HostWindowId, Binding, String, WinRe
         .iter()
         .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
         .map(|w| {
-            let mut lbl = String::new();
-            resolve_v2_display_title_into(&w.title, &w.app_id, w.local_win_id, &mut lbl);
+            let lbl = if !w.cached_display_title.is_empty() {
+                w.cached_display_title.clone()
+            } else {
+                let mut s = String::with_capacity(w.title.len().max(24));
+                resolve_v2_display_title_into(&w.title, &w.app_id, w.local_win_id, &mut s);
+                s
+            };
             (w.host_id, w.binding, lbl, w.rect)
         })
         .collect()
 }
 
+static V2_DOCK_ENTRIES_SCRATCH: SpinMutex<Vec<V2WindowEntry>> = SpinMutex::new(Vec::new());
+
 /// Builds stable-ordered Dock task entries for ordinary top-level v2 windows.
 pub fn v2_dock_tasks(max_chars: usize) -> Vec<V2DockTask> {
     let st = V2_HOST_WINDOWS.lock();
-    let entries = v2_window_entries_locked(&st);
+    if st.windows.is_empty() {
+        return Vec::new();
+    }
+    let mut entries = V2_DOCK_ENTRIES_SCRATCH.lock();
+    fill_v2_window_entries_into(&st.windows, &mut entries);
     build_v2_dock_tasks(&entries, st.focused, max_chars)
 }
 
@@ -1981,20 +2044,8 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
     let (focused_id, dock_tasks) = {
         let st = V2_HOST_WINDOWS.lock();
         let entry_len = st.windows.len();
+        fill_v2_window_entries_into(&st.windows, &mut scratch.entries);
         for (i, w) in st.windows.iter().enumerate() {
-            if let Some(slot) = scratch.entries.get_mut(i) {
-                slot.host_id = w.host_id;
-                slot.session_id = w.binding.surface;
-                slot.run_id = RunId(u64::from(w.launch_id));
-                slot.parent_host_id = w.parent_host_id;
-                slot.kind = w.kind;
-                slot.modal_scope = w.modal_scope;
-                assign_str_reuse(&mut slot.app_label, &w.app_label);
-                assign_str_reuse(&mut slot.title, &w.title);
-                slot.hidden = w.is_hidden(None);
-            } else {
-                scratch.entries.push(w.entry(None));
-            }
             if let Some(slot) = scratch.meta.get_mut(i) {
                 slot.host_id = w.host_id;
                 slot.local_win_id = w.local_win_id;
@@ -2023,7 +2074,6 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 });
             }
         }
-        scratch.entries.truncate(entry_len);
         scratch.meta.truncate(entry_len);
         let visible_focused = st.focused.filter(|&hid| {
             st.windows
@@ -2479,7 +2529,7 @@ pub fn pointer_v2_targeted_button(
         (any, inside, hidden, modal)
     };
     match decide_targeted_window_button(
-        &mut *GRAB_DISMISS_GATE_VR_TARGETED.lock(),
+        &mut GRAB_DISMISS_GATE_VR_TARGETED.lock(),
         host_id,
         button.min(15),
         pressed,
@@ -2880,8 +2930,9 @@ fn sync_v2_windows(
         if let Some(lbl_slot) = scratch.snap_labels.get_mut(i) {
             resolve_v2_window_app_label_into(sn.binding, sn.launch_id, &sn.app_id, lbl_slot);
         } else {
-            let label = resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id);
-            push_str_slot(&mut scratch.snap_labels, i, &label);
+            let mut lbl = String::with_capacity(24);
+            resolve_v2_window_app_label_into(sn.binding, sn.launch_id, &sn.app_id, &mut lbl);
+            scratch.snap_labels.push(lbl);
         }
     }
     scratch.snap_labels.truncate(scratch.snaps.len());
@@ -3041,7 +3092,6 @@ fn sync_v2_windows(
                     told_place: None,
                     window_state: None,
                 };
-                hw.refresh_display_title();
                 hw.set_min_size(sn.min_size, work_w, work_h);
                 if is_overlay
                     && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
@@ -3090,17 +3140,18 @@ fn sync_v2_windows(
                     && !is_overlay
                     && !s.desktop.has_popover()
                     && !s.desktop.has_banner();
-                scratch.frames_to_build.push((
-                    sn.host_id,
-                    frame.commit_seq,
-                    frame.geom_w,
-                    frame.geom_h,
-                    cropped,
-                    hw.bar() as u32,
+                scratch.frames_to_build.push(FrameToBuild {
+                    host_id: sn.host_id,
+                    commit_seq: frame.commit_seq,
+                    geom_w: frame.geom_w,
+                    geom_h: frame.geom_h,
+                    picture: cropped,
+                    bar: hw.bar() as u32,
                     can_fb,
                     // A person can have changed the size of the window since an older picture.
-                    frame.commit_seq > hw.bitmap_seq && sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
-                ));
+                    chosen: frame.commit_seq > hw.bitmap_seq
+                        && sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
+                });
             }
         }
 
@@ -3148,7 +3199,17 @@ fn sync_v2_windows(
         changed = true;
     }
 
-    for (hid, seq, gw, gh, picture, bar, can_fb, chosen) in scratch.frames_to_build.drain(..) {
+    for FrameToBuild {
+        host_id: hid,
+        commit_seq: seq,
+        geom_w: gw,
+        geom_h: gh,
+        picture,
+        bar,
+        can_fb,
+        chosen,
+    } in scratch.frames_to_build.drain(..)
+    {
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
@@ -3995,6 +4056,10 @@ pub enum LiveSurfaceCapture {
 /// individual `Binding` identities so distinct apps are never conflated under `AppId::Guest`.
 pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
     let slot = windows();
+    if slot.items.is_empty() {
+        return Vec::new();
+    }
+    let cat = slot.items.iter().any(|w| w.channel.id.instance != 0).then(catalog);
     slot.items
         .iter()
         .rev()
@@ -4002,9 +4067,8 @@ pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
             let title = if w.channel.id.instance == 0 {
                 String::from("Remote display")
             } else {
-                let cat = catalog();
                 w.app
-                    .and_then(|i| cat.get(i))
+                    .and_then(|i| cat.as_deref()?.get(i))
                     .map_or_else(|| String::from("Linux"), |a| a.label.clone())
             };
             LiveSurfaceInfo {
@@ -4385,15 +4449,12 @@ impl Lease {
     }
 
     pub fn failed(&mut self, result: &str) {
-        self.1 = Some(
-            result
-                .lines()
-                .next()
-                .unwrap_or("Linux stopped")
-                .chars()
-                .take(115)
-                .collect(),
-        );
+        let first_line = result.lines().next().unwrap_or("Linux stopped");
+        let end = first_line
+            .char_indices()
+            .nth(115)
+            .map_or(first_line.len(), |(idx, _)| idx);
+        self.1 = Some(String::from(&first_line[..end]));
     }
 }
 
@@ -4590,6 +4651,10 @@ static PENDING_CLOSE_SCRATCH: SpinMutex<PendingCloseScratch> =
 pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
     poll_questions(now_ns);
     let cannot_save = crate::home_mark::poll(now_ns);
+    if PENDING_CLOSES.lock().is_empty() {
+        return Vec::new();
+    }
+    let cat = catalog();
     let mut scratch = core::mem::replace(
         &mut *PENDING_CLOSE_SCRATCH.lock(),
         PendingCloseScratch::new(),
@@ -4597,7 +4662,7 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
     scratch.steps.clear();
     scratch.starts.clear();
     PENDING_CLOSES.lock().retain_mut(|PendingClose { id, wait, again }| {
-        let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else {
+        let Some(label) = windows().find(*id).map(|w| w.label(&cat)) else {
             scratch.starts.extend(*again);
             return false;
         };
@@ -4627,7 +4692,7 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
         }
     }
     for app in scratch.starts.drain(..) {
-        let temporary = catalog().get(app).is_some_and(crate::system_config::default_temporary);
+        let temporary = cat.get(app).is_some_and(crate::system_config::default_temporary);
         let answer = crate::tools::start_guest(Some(app), temporary);
         if let Some(why) = answer.strip_prefix("error:") {
             crate::zygote_bridge::set_notice(why.trim().into());
@@ -5127,14 +5192,15 @@ pub fn sync(
     let now = cpu::now_nanos();
     let since_tick = now.saturating_sub(core::mem::replace(&mut slot.last_tick, now));
     let closed = slot.closed.take();
-    if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
-        s.desktop.show_toast(message.clone(), cpu::now_nanos());
+    let has_closed = closed.is_some();
+    if let Some(message) = closed.filter(|s| !s.is_empty()) {
+        s.desktop.show_toast(message, now);
     }
     let menu = slot.menu;
     let shown = slot.shown_guest().map(|w| w.channel.id);
     let switched = slot.shown != shown;
     slot.shown = shown;
-    let mut changed = closed.is_some() || recovery_changed || switched;
+    let mut changed = has_closed || recovery_changed || switched;
     let mut open = false;
     for w in &mut slot.items {
         let is_shown = Some(w.channel.id) == shown;
@@ -5146,7 +5212,7 @@ pub fn sync(
             w.drawn = 0;
         }
     }
-    let left = closed.is_some() && slot.items.is_empty();
+    let left = has_closed && slot.items.is_empty();
     let Some(id) = shown else {
         slot.blur();
         drop(slot);
@@ -5569,22 +5635,33 @@ pub fn GuestView(
         view = Some((id, seq, Some(image)));
     }
     if let Some((id, seq, Some(image))) = view {
-        let (active_wins, active_sessions) = {
-            let catalog = catalog();
+        let (active_wins, show_active_strip, active_sessions) = {
             let mut slot = windows();
-            let guests: Vec<_> =
-                slot.commons().map(|w| (w.channel.id.surface, w.label(&catalog))).collect();
-            (slot.find(id).map_or(1, |w| w.active_windows), Rc::new(guests))
+            let active_wins = slot.find(id).map_or(1, |w| w.active_windows);
+            let common_count = slot.commons().count();
+            let show = active_wins >= 2 || common_count >= 2;
+            let guests = if show {
+                let catalog = catalog();
+                let mut g = Vec::with_capacity(common_count);
+                for w in slot.commons() {
+                    g.push((w.channel.id.surface, w.label(&catalog)));
+                }
+                Some(Rc::new(g))
+            } else {
+                None
+            };
+            (active_wins, show, guests)
         };
-        let show_active_strip = active_wins >= 2 || active_sessions.len() >= 2;
         Column(
             Modifier::empty().fill_max_size(),
             ColumnSpec::default(),
             move || {
                 // Show an active-only window/session strip ONLY when 2+ windows or sessions are
                 // actually running — never list unlaunched installed apps inside container chrome.
-                if show_active_strip {
-                    let sessions = Rc::clone(&active_sessions);
+                if show_active_strip
+                    && let Some(ref sessions_rc) = active_sessions
+                {
+                    let sessions = Rc::clone(sessions_rc);
                     Row(
                         Modifier::empty()
                             .fill_max_width()

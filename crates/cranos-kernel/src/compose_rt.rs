@@ -7,6 +7,7 @@
 //! `animatable`, chainable `Modifier` builders, gradients, custom `Canvas` drawing, and
 //! interactive controls.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -192,7 +193,7 @@ fn sanitize_name(raw: &str) -> Result<String, String> {
 }
 
 fn app_ram_path(name: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(APP_DIR_PREFIX.len() + name.len() + APP_EXT.len());
     write_compose_ram_path_into(name, &mut out);
     out
 }
@@ -269,7 +270,7 @@ fn ensure_app_registered(mgr: &mut ComposeManager, target: &str) -> Result<Strin
             &mut services,
         )
         .map_err(|d| preview_diagnostic_string(&d))?;
-    let frame = evaluator.last_frame.clone();
+    let frame = core::mem::take(&mut evaluator.last_frame);
     mgr.registry
         .commit_candidate(
             verified,
@@ -337,7 +338,7 @@ fn undo_app(name: &str) -> Result<String, String> {
     WINDOW_REV.fetch_add(1, Ordering::AcqRel);
     NEEDS_RECOMPOSE.store(true, Ordering::Release);
     let slots = receipt.restored_state.slots.len() + receipt.restored_state.text_fields.len();
-    let mut out = String::new();
+    let mut out = String::with_capacity(48 + clean.len());
     write_compose_undo_ok_into(&clean, receipt.restored_revision.0, slots, &mut out);
     Ok(out)
 }
@@ -398,9 +399,9 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     &mut services,
                 )
                 .map(|verified| {
-                    let stmts = parse_program(src).map_or(0, |p| p.stmt_count());
+                    let stmts = evaluator.last_stmt_count;
                     let r = verified.report();
-                    let mut out = String::new();
+                    let mut out = String::with_capacity(72);
                     write_compose_check_ok_into(
                         stmts,
                         r.node_count,
@@ -424,7 +425,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             let target = name.unwrap_or("showcase");
             match select_app(target) {
                 Ok(()) => {
-                    let mut out = String::new();
+                    let mut out = String::with_capacity(24 + target.len());
                     write_quoted_field_error_into("opened compose app '", target, "'", &mut out);
                     (Ok(out), true)
                 }
@@ -450,11 +451,11 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 }
                 WINDOW_REV.fetch_add(1, Ordering::AcqRel);
                 NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                let mut out = String::new();
+                let mut out = String::with_capacity(24 + clean.len());
                 write_quoted_field_error_into("removed compose app '", &clean, "'", &mut out);
                 (Ok(out), false)
             } else {
-                let mut err = String::new();
+                let mut err = String::with_capacity(28 + clean.len());
                 write_quoted_field_error_into("compose app '", &clean, "' not found", &mut err);
                 (Err(err), false)
             }
@@ -489,8 +490,8 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 Ok(v) => v,
                 Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
             };
-            let stmts = parse_program(src).map_or(0, |p| p.stmt_count());
-            let frame = evaluator.last_frame.clone();
+            let stmts = evaluator.last_stmt_count;
+            let frame = core::mem::take(&mut evaluator.last_frame);
             if let Err(diag) = mgr.registry.commit_candidate(verified, persist_to_ram) {
                 return (Err(preview_diagnostic_string(&diag)), false);
             }
@@ -501,7 +502,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             SOURCE_REV.fetch_add(1, Ordering::AcqRel);
             WINDOW_REV.fetch_add(1, Ordering::AcqRel);
             NEEDS_RECOMPOSE.store(true, Ordering::Release);
-            let mut out = String::new();
+            let mut out = String::with_capacity(48 + clean.len() + path.len());
             write_compose_run_ok_into(&clean, stmts, &path, &mut out);
             (Ok(out), true)
         }
@@ -594,15 +595,21 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 if let Err(e) = ensure_app_registered(&mut mgr, &target) {
                     return (Err(e), false);
                 }
-                let app = mgr.registry.app(&target).unwrap().clone();
-                let mut state = app.live_state;
+                let (code, mut state, rights) = {
+                    let app = mgr.registry.app(&target).unwrap();
+                    (
+                        app.current.code.clone(),
+                        app.live_state.clone(),
+                        app.rights.clone(),
+                    )
+                };
                 let mut services = PreviewServices::new(
-                    app.rights.clone(),
+                    rights,
                     FakeClock::new(now_ms()),
                     RecordedTelemetry::default(),
                 );
                 let frame = match evaluator.invoke_control(
-                    &app.current.code,
+                    &code,
                     ctrl,
                     input,
                     &mut state,
@@ -612,7 +619,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
                 };
                 let _ = mgr.registry.update_live_state(&target, state);
-                let mut out = String::new();
+                let mut out = String::with_capacity(96 + target.len() + frame.texts.len() * 24);
                 write_compose_invoke_app_json_into(&target, frame.node_count, &frame.texts, &mut out);
                 mgr.set_last_eval(&target, frame);
                 mgr.state_gen = mgr.state_gen.saturating_add(1);
@@ -1079,12 +1086,15 @@ impl PersistentStore {
         code: &str,
         snap: &AppStateSnapshot,
     ) {
-        self.bound_name = String::from(name);
+        self.bound_name.clear();
+        self.bound_name.push_str(name);
         self.revision = rev;
         self.state_gen = state_gen;
         self.remembers.clear();
+        self.remembers
+            .reserve(snap.slots.len() + snap.text_fields.len() + snap.scrolls.len());
         self.remember_index.clear();
-        self.effects = snap.effects.clone();
+        self.effects.clone_from(&snap.effects);
         self.effect_index.clear();
         for i in 0..self.effects.len() {
             let effects = &self.effects;
@@ -1095,7 +1105,9 @@ impl PersistentStore {
         self.color_anims.clear();
         self.color_anim_index.clear();
         self.scrolls.clear();
+        self.scrolls.reserve(snap.scrolls.len());
         self.text_states.clear();
+        self.text_states.reserve(snap.text_fields.len());
         self.last_synced_fingerprint = None;
         let now = cpu::now_nanos();
         self.start_ns = now;
@@ -1537,11 +1549,51 @@ impl<'h> HeadlessSession<'h> {
     }
 }
 
+fn take_val_display(val: Val) -> String {
+    match val {
+        Val::Str(s) => s,
+        other => other.to_display(),
+    }
+}
+
+fn take_arg_display(args: &mut [Val], idx: usize) -> Option<String> {
+    let slot = args.get_mut(idx)?;
+    Some(take_val_display(core::mem::replace(slot, Val::Null)))
+}
+
 struct LiveBackendMeta {
     rights: AppRights,
     sync_name: String,
     sync_instance: Option<u64>,
+    cb_arena: Rc<RefCell<FrameArena>>,
+    cb_steps: Rc<Cell<usize>>,
+    cb_in_use: Cell<bool>,
+    draw_ops_scratch: Rc<RefCell<Vec<ScriptDrawOp>>>,
 }
+
+impl LiveBackendMeta {
+    fn new(rights: AppRights, sync_name: String, sync_instance: Option<u64>) -> Self {
+        Self {
+            rights,
+            sync_name,
+            sync_instance,
+            cb_arena: Rc::new(RefCell::new(FrameArena::default())),
+            cb_steps: Rc::new(Cell::new(0)),
+            cb_in_use: Cell::new(false),
+            draw_ops_scratch: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+}
+
+struct CallbackArenaLease<'a>(&'a Cell<bool>);
+
+impl Drop for CallbackArenaLease<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+type DrawCallback = Rc<dyn Fn(&mut dyn DrawScope)>;
 
 #[derive(Clone)]
 struct LiveBackend {
@@ -1564,7 +1616,7 @@ impl LiveBackend {
 
 enum HostBackend<'h> {
     Live(LiveBackend),
-    Headless(HeadlessSession<'h>),
+    Headless(Box<HeadlessSession<'h>>),
 }
 
 struct ComposeHost<'h> {
@@ -1612,9 +1664,20 @@ impl<'h> ComposeHost<'h> {
             unreachable!("make_event_callback called on headless host");
         };
         let live = live.clone();
-        let arena = Rc::new(RefCell::new(FrameArena::default()));
-        let steps = Rc::new(Cell::new(0));
         Rc::new(move |args: Vec<Val>| {
+            let (_lease, arena, steps) = if !live.meta.cb_in_use.replace(true) {
+                (
+                    Some(CallbackArenaLease(&live.meta.cb_in_use)),
+                    Rc::clone(&live.meta.cb_arena),
+                    Rc::clone(&live.meta.cb_steps),
+                )
+            } else {
+                (
+                    None,
+                    Rc::new(RefCell::new(FrameArena::default())),
+                    Rc::new(Cell::new(0)),
+                )
+            };
             arena.borrow_mut().reset_for_frame(Size::ZERO);
             steps.set(0);
             let rev_state = live.rev_state;
@@ -1637,15 +1700,27 @@ impl<'h> ComposeHost<'h> {
         })
     }
 
-    fn make_draw_callback(&self, cl: ScriptClosure) -> Rc<dyn Fn(&mut dyn DrawScope)> {
+    fn make_draw_callback(&self, cl: ScriptClosure) -> DrawCallback {
         let HostBackend::Live(live) = &self.backend else {
             unreachable!("make_draw_callback called on headless host");
         };
         let live = live.clone();
-        let arena = Rc::new(RefCell::new(FrameArena::default()));
-        let steps = Rc::new(Cell::new(0));
-        let replay_ops: RefCell<Vec<ScriptDrawOp>> = RefCell::new(Vec::new());
         Rc::new(move |scope: &mut dyn DrawScope| {
+            let (_lease, arena, steps, replay_ops) = if !live.meta.cb_in_use.replace(true) {
+                (
+                    Some(CallbackArenaLease(&live.meta.cb_in_use)),
+                    Rc::clone(&live.meta.cb_arena),
+                    Rc::clone(&live.meta.cb_steps),
+                    Rc::clone(&live.meta.draw_ops_scratch),
+                )
+            } else {
+                (
+                    None,
+                    Rc::new(RefCell::new(FrameArena::default())),
+                    Rc::new(Cell::new(0)),
+                    Rc::new(RefCell::new(Vec::new())),
+                )
+            };
             arena.borrow_mut().reset_for_frame(scope.size());
             steps.set(0);
             let mut host = ComposeHost {
@@ -1952,7 +2027,7 @@ impl<'h> ComposeHost<'h> {
                     && (id & TAG_MASK) == TAG_STATE
                 {
                     let idx = (id & IDX_MASK) as usize;
-                    let mut cell_key = String::new();
+                    let mut cell_key = String::with_capacity(7 + k.len());
                     write_compose_cell_key_into(&k, &mut cell_key);
                     let sv = h.cells.get(idx).map(|(_, s)| s.clone()).unwrap_or(StateValue::Null);
                     if let Some(slot) = h.cells.get_mut(idx) {
@@ -2067,7 +2142,17 @@ impl<'h> ComposeHost<'h> {
                 args.get(2).ok_or("Color.rgba(r,g,b,a)")?.as_i64()?.clamp(0, 255) as u8,
                 args.get(3).ok_or("Color.rgba(r,g,b,a)")?.as_f32()?,
             ),
-            "hex" => parse_hex_color(&args.first().ok_or("Color.hex(str)")?.to_display())?,
+            "hex" => {
+                let first = args.first().ok_or("Color.hex(str)")?;
+                if let Val::Str(s) = first {
+                    parse_hex_color(s)?
+                } else {
+                    let mut buf = self.arena.borrow_mut().take_dep_scratch();
+                    let res = parse_hex_color(val_display_str(first, &mut buf));
+                    self.arena.borrow_mut().restore_dep_scratch(buf);
+                    res?
+                }
+            }
             "hsv" => hsv_to_color(
                 args.first().ok_or("Color.hsv(h,s,v)")?.as_f32()?,
                 args.get(1).ok_or("Color.hsv(h,s,v)")?.as_f32()?,
@@ -2140,7 +2225,7 @@ impl<'h> ComposeHost<'h> {
         Ok(self.arena.borrow_mut().push_brush(brush))
     }
 
-    fn apply_modifier(&mut self, base: Modifier, name: &str, args: Vec<Val>) -> Result<Val, String> {
+    fn apply_modifier(&mut self, base: Modifier, name: &str, mut args: Vec<Val>) -> Result<Val, String> {
         let f = |i: usize, def: f32| args.get(i).and_then(|v| v.as_f32().ok()).unwrap_or(def);
         let req_f = |i: usize| {
             args.get(i)
@@ -2342,13 +2427,11 @@ impl<'h> ComposeHost<'h> {
                 }
             }
             "window" => {
-                let title = args
-                    .first()
-                    .map(Val::to_display)
-                    .unwrap_or_else(|| String::from("Window"));
                 let w = req_f(1)?;
                 let h = req_f(2)?;
                 let decorated = args.get(3).is_none_or(Val::is_truthy);
+                let title = take_arg_display(&mut args, 0)
+                    .unwrap_or_else(|| String::from("Window"));
                 let cfg = if decorated {
                     WindowConfig::new(title, w, h)
                 } else {
@@ -2358,8 +2441,17 @@ impl<'h> ComposeHost<'h> {
             }
             "window_drag_area" => base.window_drag_area(|| {}, || {}),
             "window_resize_area" => {
-                let dir_s = args.first().map(Val::to_display).unwrap_or_default();
-                let dir = match parse_compose_resize_dir(&dir_s) {
+                let parsed_dir = match args.first() {
+                    Some(Val::Str(s)) => parse_compose_resize_dir(s),
+                    Some(other) => {
+                        let mut buf = self.arena.borrow_mut().take_dep_scratch();
+                        let d = parse_compose_resize_dir(val_display_str(other, &mut buf));
+                        self.arena.borrow_mut().restore_dep_scratch(buf);
+                        d
+                    }
+                    None => parse_compose_resize_dir(""),
+                };
+                let dir = match parsed_dir {
                     ComposeResizeDir::North => WindowResizeDirection::North,
                     ComposeResizeDir::South => WindowResizeDirection::South,
                     ComposeResizeDir::East => WindowResizeDirection::East,
@@ -2739,7 +2831,11 @@ impl ScriptHost for ComposeHost<'_> {
                 match name {
                     "text" => self.text_get(idx).map(Val::Str),
                     "set" => {
-                        let txt = args.first().map(Val::to_display).unwrap_or_default();
+                        let txt = args
+                            .into_iter()
+                            .next()
+                            .map(take_val_display)
+                            .unwrap_or_default();
                         self.text_set(idx, txt)?;
                         Ok(Val::Null)
                     }
@@ -2759,7 +2855,7 @@ impl ScriptHost for ComposeHost<'_> {
         }
     }
 
-    fn call(&mut self, name: &str, args: Vec<Val>) -> Option<Result<Val, String>> {
+    fn call(&mut self, name: &str, mut args: Vec<Val>) -> Option<Result<Val, String>> {
         let res = match name {
             "Modifier" => Ok(self.arena.borrow_mut().push_mod(Modifier::empty())),
             "TextStyle" => {
@@ -2787,25 +2883,35 @@ impl ScriptHost for ComposeHost<'_> {
             "now_ms" => Ok(Val::Int(self.now_ms_host())),
             "now_us" => Ok(Val::Int(self.now_ms_host().saturating_mul(1000))),
             "task_value" => {
-                let tname = args.first().ok_or("task_value(name, field)").map(Val::to_display);
-                let field = args.get(1).ok_or("expected peak or latest").map(Val::to_display);
-                match (tname, field) {
-                    (Ok(n), Ok(f)) => self.read_task_host(&n, &f),
-                    (Err(e), _) | (_, Err(e)) => Err(String::from(e)),
+                match (args.first(), args.get(1)) {
+                    (Some(n_val), Some(f_val)) => {
+                        let mut n_buf = String::new();
+                        let mut f_buf = String::new();
+                        let n = val_display_str(n_val, &mut n_buf);
+                        let f = val_display_str(f_val, &mut f_buf);
+                        self.read_task_host(n, f)
+                    }
+                    (None, _) => Err(String::from("task_value(name, field)")),
+                    (_, None) => Err(String::from("expected peak or latest")),
                 }
             }
             "sensor_value" => {
-                let key = args.first().ok_or("sensor_value(key)").map(Val::to_display);
-                match key {
-                    Ok(k) => match parse_sensor_key(&k) {
-                        Some(sensor) => self.read_sensor_host(sensor),
-                        None => {
-                            let mut err = String::with_capacity(20 + k.len());
-                            write_compose_unknown_sensor_into(&mut err, &k);
-                            Err(err)
-                        }
-                    },
-                    Err(e) => Err(String::from(e)),
+                match args.first() {
+                    Some(k_val) => {
+                        let mut k_buf = self.arena.borrow_mut().take_dep_scratch();
+                        let k = val_display_str(k_val, &mut k_buf);
+                        let res = match parse_sensor_key(k) {
+                            Some(sensor) => self.read_sensor_host(sensor),
+                            None => {
+                                let mut err = String::with_capacity(20 + k.len());
+                                write_compose_unknown_sensor_into(&mut err, k);
+                                Err(err)
+                            }
+                        };
+                        self.arena.borrow_mut().restore_dep_scratch(k_buf);
+                        res
+                    }
+                    None => Err(String::from("sensor_value(key)")),
                 }
             }
             "temp_cpu" => self.read_sensor_host(Sensor::Cpu),
@@ -2846,7 +2952,7 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "query_set" => {
-                let key = args.first().map(Val::to_display).unwrap_or_default();
+                let key = take_arg_display(&mut args, 0).unwrap_or_default();
                 let val = args.get(1).and_then(val_to_state).unwrap_or(StateValue::Null);
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.snap.set_query(key, val);
@@ -2938,9 +3044,8 @@ impl ScriptHost for ComposeHost<'_> {
                                 &mut child,
                             )
                         };
-                        res.map(|val| {
+                        res.inspect(|val| {
                             self.store_remember(k_owned, val.clone());
-                            val
                         })
                     } else {
                         let val = rest.first().cloned().unwrap_or(Val::Null);
@@ -3079,17 +3184,14 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "remember_text_state" => {
-                let (k_buf, initial) = if args.len() >= 2 {
-                    let k = match &args[0] {
+                let has_explicit_key = args.len() >= 2;
+                let k_buf = if has_explicit_key {
+                    match &args[0] {
                         Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
                         other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
-                    };
-                    (k, args[1].to_display())
+                    }
                 } else {
-                    (
-                        self.arena.borrow_mut().take_auto_key_scratch("txt"),
-                        args.first().map(Val::to_display).unwrap_or_default(),
-                    )
+                    self.arena.borrow_mut().take_auto_key_scratch("txt")
                 };
                 if let Some(existing) = self.lookup_remember(&k_buf) {
                     self.arena.borrow_mut().restore_key_scratch(k_buf);
@@ -3097,6 +3199,8 @@ impl ScriptHost for ComposeHost<'_> {
                 } else {
                     let k = String::from(k_buf.as_str());
                     self.arena.borrow_mut().restore_key_scratch(k_buf);
+                    let initial = take_arg_display(&mut args, usize::from(has_explicit_key))
+                        .unwrap_or_default();
                     let handle = match &mut self.backend {
                         HostBackend::Live(live) => {
                             let ts = TextFieldState::new(initial);
@@ -3142,9 +3246,7 @@ impl ScriptHost for ComposeHost<'_> {
                     .get(1)
                     .and_then(|v| self.arena.borrow().get_spec(v))
                     .unwrap_or_default();
-                let val_out;
-                let started_anim;
-                match &mut self.backend {
+                let (val_out, started_anim) = match &mut self.backend {
                     HostBackend::Live(live) => {
                         let mut st = live.store.borrow_mut();
                         let handle = if let Some(existing) = st.find_remember(&k_buf) {
@@ -3159,8 +3261,7 @@ impl ScriptHost for ComposeHost<'_> {
                         let idx = (handle.as_opaque().unwrap_or(0) & IDX_MASK) as usize;
                         let a = &mut st.anims[idx];
                         a.animate_to(target, spec);
-                        started_anim = a.running;
-                        val_out = a.value;
+                        (a.value, a.running)
                     }
                     HostBackend::Headless(h) => {
                         let idx = if let Some((_, existing)) = h.remembers.iter().find(|(rk, _)| rk == &k_buf) {
@@ -3173,10 +3274,9 @@ impl ScriptHost for ComposeHost<'_> {
                         };
                         let a = &mut h.anims[idx];
                         a.animate_to(target, spec);
-                        started_anim = a.running;
-                        val_out = a.value;
+                        (a.value, a.running)
                     }
-                }
+                };
                 self.arena.borrow_mut().restore_key_scratch(k_buf);
                 if started_anim {
                     if let Err(e) = self.schedule_timer_ms(16) {
@@ -3201,7 +3301,7 @@ impl ScriptHost for ComposeHost<'_> {
                 let spec = rest
                     .get(1)
                     .and_then(|v| self.arena.borrow().get_spec(v))
-                    .unwrap_or_else(|| AnimSpec::Tween {
+                    .unwrap_or(AnimSpec::Tween {
                         duration_s: 0.28,
                         easing: EasingKind::FastOutSlowIn,
                     });
@@ -3463,7 +3563,10 @@ impl ScriptHost for ComposeHost<'_> {
                         let m = self.arena.borrow().get_mod(v);
                         match m {
                             Some(mv) => mv,
-                            None => Modifier::empty().size_points(v.as_f32().unwrap_or(8.0), v.as_f32().unwrap_or(8.0)),
+                            None => {
+                                let sz = v.as_f32().unwrap_or(8.0);
+                                Modifier::empty().size_points(sz, sz)
+                            }
                         }
                     }
                     None => Modifier::empty().size_points(8.0, 8.0),
@@ -3513,7 +3616,7 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("Text") {
                     return Some(Err(e));
                 }
-                let Some(text) = args.first().map(Val::to_display) else {
+                let Some(text) = take_arg_display(&mut args, 0) else {
                     return Some(Err(String::from("Text(str, ...)")));
                 };
                 let (modifier, style) = {
@@ -3558,7 +3661,7 @@ impl ScriptHost for ComposeHost<'_> {
                 let mut radius = 8.0f32;
                 {
                     let a = self.arena.borrow();
-                    for v in &args {
+                    for v in &mut args {
                         if let Some(c) = v.as_closure() {
                             if on_click_cl.is_none() {
                                 on_click_cl = Some(c);
@@ -3570,7 +3673,7 @@ impl ScriptHost for ComposeHost<'_> {
                         } else if let Some(c) = a.get_color(v) {
                             bg = c;
                         } else if let Val::Str(s) = v {
-                            label = Some(s.clone());
+                            label = Some(core::mem::take(s));
                         } else if let Ok(r) = v.as_f32() {
                             radius = r;
                         }
@@ -3672,12 +3775,12 @@ impl ScriptHost for ComposeHost<'_> {
                         Ok(Val::Null)
                     }
                     HostBackend::Live(live) => {
-                        let Some(ts) = live.store.borrow().text_states.get(idx).cloned() else {
+                        let Some(ts) = live.store.borrow().text_states.get(idx).copied() else {
                             return Some(Err(String::from("invalid TextFieldState")));
                         };
                         let nk = self.arena.borrow_mut().next_node_key();
                         cranpose::key(nk, move || {
-                            BasicTextField(ts.clone(), modifier.clone(), style.clone());
+                            BasicTextField(ts, modifier.clone(), style.clone());
                         });
                         Ok(Val::Null)
                     }
@@ -3892,8 +3995,8 @@ impl ScriptHost for ComposeHost<'_> {
                 }
                 let checked = args.first().is_some_and(Val::is_truthy);
                 let on_change_cl = args.iter().find_map(Val::as_closure);
-                let label = args.iter().find_map(|v| match v {
-                    Val::Str(s) => Some(s.clone()),
+                let label = args.iter_mut().find_map(|v| match v {
+                    Val::Str(s) => Some(core::mem::take(s)),
                     _ => None,
                 });
                 if let HostBackend::Headless(h) = &mut self.backend {
@@ -4008,12 +4111,13 @@ impl ScriptHost for ComposeHost<'_> {
                 let Some(cl) = args.iter().find_map(Val::as_closure) else {
                     return Some(Err(String::from("LazyColumn(count, modifier?, spacing?, |i| { ... })")));
                 };
-                let sk = self.arena.borrow_mut().next_auto_key("lazy_scr");
+                let sk = self.arena.borrow_mut().take_auto_key_scratch("lazy_scr");
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if h.snap.scroll(&sk).is_none() {
-                        h.snap.set_scroll(sk, 0.0);
+                        h.snap.set_scroll(String::from(sk.as_str()), 0.0);
                     }
+                    self.arena.borrow_mut().restore_key_scratch(sk);
                     let mut loop_res = Ok(Val::Null);
                     for i in 0..count.min(8) {
                         self.arena.borrow_mut().push_key_index(i);
@@ -4036,22 +4140,23 @@ impl ScriptHost for ComposeHost<'_> {
                     let scroll = {
                         let mut st = live.store.borrow_mut();
                         if let Some(h) = st.find_remember(&sk).and_then(|v| v.as_opaque()) {
-                            st.scrolls[(h & IDX_MASK) as usize].clone()
+                            st.scrolls[(h & IDX_MASK) as usize]
                         } else {
                             let s = ScrollState::new(0.0);
                             let idx = st.scrolls.len();
-                            st.scrolls.push(s.clone());
-                            st.put_remember(sk, tag_id(TAG_SCROLL, idx));
+                            st.scrolls.push(s);
+                            st.put_remember(String::from(sk.as_str()), tag_id(TAG_SCROLL, idx));
                             s
                         }
                     };
+                    self.arena.borrow_mut().restore_key_scratch(sk);
                     let nk = self.arena.borrow_mut().next_node_key();
                     let host = self.live_child();
                     cranpose::key(nk, move || {
                         let cl_outer = cl.clone();
                         let h = host.live_child();
                         Column(
-                            modifier.clone().vertical_scroll(scroll.clone(), false),
+                            modifier.clone().vertical_scroll(scroll, false),
                             ColumnSpec {
                                 vertical_arrangement: LinearArrangement::SpacedBy(spacing),
                                 horizontal_alignment: HorizontalAlignment::Start,
@@ -4090,6 +4195,9 @@ struct KernelComposeEvaluator {
     last_frame: EvaluatedFrame,
     arena: Rc<RefCell<FrameArena>>,
     steps: Rc<Cell<usize>>,
+    cached_code: String,
+    cached_prog: Option<Rc<ScriptProgram>>,
+    last_stmt_count: usize,
 }
 
 impl Default for KernelComposeEvaluator {
@@ -4098,13 +4206,32 @@ impl Default for KernelComposeEvaluator {
             last_frame: EvaluatedFrame::default(),
             arena: Rc::new(RefCell::new(FrameArena::default())),
             steps: Rc::new(Cell::new(0)),
+            cached_code: String::new(),
+            cached_prog: None,
+            last_stmt_count: 0,
         }
+    }
+}
+
+impl KernelComposeEvaluator {
+    fn parse_cached(&mut self, code: &str) -> Result<Rc<ScriptProgram>, String> {
+        if let Some(ref prog) = self.cached_prog
+            && self.cached_code == code
+        {
+            return Ok(Rc::clone(prog));
+        }
+        let prog = parse_app(code)?;
+        self.cached_code.clear();
+        self.cached_code.push_str(code);
+        self.last_stmt_count = prog.stmt_count();
+        self.cached_prog = Some(Rc::clone(&prog));
+        Ok(prog)
     }
 }
 
 impl AppEvaluator for KernelComposeEvaluator {
     fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic> {
-        parse_app(code).map(|_| ()).map_err(|msg| {
+        self.parse_cached(code).map(|_| ()).map_err(|msg| {
             if msg.contains("unknown control") {
                 PreviewDiagnostic::controls(msg)
             } else {
@@ -4119,13 +4246,13 @@ impl AppEvaluator for KernelComposeEvaluator {
         state: &mut AppStateSnapshot,
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
-        let prog = parse_app(code).map_err(format_preview_err)?;
+        let prog = self.parse_cached(code).map_err(format_preview_err)?;
         self.arena.borrow_mut().reset_for_frame(Size::ZERO);
         self.steps.set(0);
         let arena = Rc::clone(&self.arena);
         let steps = Rc::clone(&self.steps);
         let mut compose_host = ComposeHost {
-            backend: HostBackend::Headless(HeadlessSession::new(state, host)),
+            backend: HostBackend::Headless(Box::new(HeadlessSession::new(state, host))),
             arena: Rc::clone(&arena),
             steps: Rc::clone(&steps),
             phase: EvalPhase::Compose,
@@ -4133,7 +4260,7 @@ impl AppEvaluator for KernelComposeEvaluator {
         exec_program_hosted(&prog, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut compose_host)
             .map_err(format_preview_err)?;
 
-        if let Some(err) = arena.borrow().first_error.clone() {
+        if let Some(err) = arena.borrow_mut().first_error.take() {
             return Err(format_preview_err(err));
         }
 
@@ -4157,11 +4284,11 @@ impl AppEvaluator for KernelComposeEvaluator {
             .map_err(format_preview_err)?;
         }
 
-        let frame = match &compose_host.backend {
+        let frame = match &mut compose_host.backend {
             HostBackend::Headless(h) => EvaluatedFrame {
                 node_count: h.node_count,
-                interactive_controls: h.controls.iter().map(|c| c.label.clone()).collect(),
-                texts: h.texts.clone(),
+                interactive_controls: h.controls.drain(..).map(|c| c.label).collect(),
+                texts: core::mem::take(&mut h.texts),
                 queries: h.snap.query_outputs.clone(),
             },
             HostBackend::Live(_) => EvaluatedFrame::default(),
@@ -4178,13 +4305,13 @@ impl AppEvaluator for KernelComposeEvaluator {
         state: &mut AppStateSnapshot,
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
-        let prog = parse_app(code).map_err(format_preview_err)?;
+        let prog = self.parse_cached(code).map_err(format_preview_err)?;
         self.arena.borrow_mut().reset_for_frame(Size::ZERO);
         self.steps.set(0);
         let arena = Rc::clone(&self.arena);
         let steps = Rc::clone(&self.steps);
         let mut compose_host = ComposeHost {
-            backend: HostBackend::Headless(HeadlessSession::new(state, host)),
+            backend: HostBackend::Headless(Box::new(HeadlessSession::new(state, host))),
             arena: Rc::clone(&arena),
             steps: Rc::clone(&steps),
             phase: EvalPhase::Compose,
@@ -4243,11 +4370,11 @@ impl AppEvaluator for KernelComposeEvaluator {
             }
         }
 
-        let frame = match &compose_host.backend {
+        let frame = match &mut compose_host.backend {
             HostBackend::Headless(h) => EvaluatedFrame {
                 node_count: h.node_count,
                 interactive_controls: Vec::new(),
-                texts: h.texts.clone(),
+                texts: core::mem::take(&mut h.texts),
                 queries: h.snap.query_outputs.clone(),
             },
             HostBackend::Live(_) => EvaluatedFrame::default(),
@@ -4297,29 +4424,47 @@ pub fn ComposeAppsView(host_rev: u64) {
     let store = remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
     let frame_arena =
         remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
+    let meta_cache = remember(|| {
+        Rc::new(RefCell::new(
+            None::<(u64, u64, Rc<LiveBackendMeta>)>,
+        ))
+    })
+    .with(|r| Rc::clone(r));
     let rev_state = rememberMutableStateOf(|| 0u64);
     let _rev_tick = rev_state.get();
 
-    let (active_name, active_rev, state_gen, rights, undo_ready) = {
+    let (active_rev, state_gen, meta_rc, undo_ready) = {
         let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
         let target = mgr.active_name.as_deref().unwrap_or("showcase");
-        match mgr.registry.app(target) {
+        let (app_name, rev, undo) = match mgr.registry.app(target) {
             Some(app) => (
-                app.name.clone(),
+                app.name.as_str(),
                 app.current.id.0,
-                mgr.state_gen,
-                app.rights.clone(),
                 app.previous.is_some() && app.previous_state.is_some(),
             ),
-            None => (
-                String::from("showcase"),
-                1,
-                mgr.state_gen,
-                AppRights::standard_ui(),
-                false,
-            ),
-        }
+            None => ("showcase", 1, false),
+        };
+        let sgen = mgr.state_gen;
+        let mut cache = meta_cache.borrow_mut();
+        let reuse = cache
+            .as_ref()
+            .filter(|(r, g, m)| *r == rev && *g == sgen && m.sync_name == app_name)
+            .map(|(_, _, m)| Rc::clone(m));
+        let meta = match reuse {
+            Some(m) => m,
+            None => {
+                let rights = mgr
+                    .registry
+                    .app(target)
+                    .map_or_else(AppRights::standard_ui, |app| app.rights.clone());
+                let fresh = Rc::new(LiveBackendMeta::new(rights, String::from(app_name), None));
+                *cache = Some((rev, sgen, Rc::clone(&fresh)));
+                fresh
+            }
+        };
+        (rev, sgen, meta, undo)
     };
+    let active_name = meta_rc.sync_name.as_str();
 
     let (program, parse_err, needs_hydrate) = {
         let mut st = store.borrow_mut();
@@ -4333,7 +4478,7 @@ pub fn ComposeAppsView(host_rev: u64) {
         }
         let hydrate = compose_needs_hydrate(
             &st.bound_name,
-            &active_name,
+            active_name,
             st.revision,
             active_rev,
             st.state_gen,
@@ -4342,12 +4487,12 @@ pub fn ComposeAppsView(host_rev: u64) {
         if hydrate {
             let (active_code, snap) = {
                 let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-                match mgr.registry.app(&active_name) {
+                match mgr.registry.app(active_name) {
                     Some(app) => (app.current.code.clone(), app.live_state.clone()),
                     None => (String::from(STARTER_SHOWCASE), AppStateSnapshot::new(1)),
                 }
             };
-            st.hydrate_from(&active_name, active_rev, state_gen, &active_code, &snap);
+            st.hydrate_from(active_name, active_rev, state_gen, &active_code, &snap);
         }
         let running = st.advance_clock();
         HAS_ACTIVE_ANIMS.store(running, Ordering::Release);
@@ -4379,9 +4524,7 @@ pub fn ComposeAppsView(host_rev: u64) {
     };
     let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
     let top_err_cell = remember(|| Rc::new(RefCell::new(None::<String>))).with(|r| Rc::clone(r));
-    let active_rc = Rc::new(active_name);
     let parse_err: Option<Rc<str>> = parse_err.map(Rc::<str>::from);
-    let rights = Rc::new(rights);
 
     Column(
         Modifier::empty().fill_max_size().padding(10.0),
@@ -4393,9 +4536,9 @@ pub fn ComposeAppsView(host_rev: u64) {
             crate::tasks::TaskLauncher(crate::tasks::view_revision());
             crate::interactive::Launcher(crate::interactive::revision());
             let tabs_row = Rc::clone(&tabs);
-            let active_row = Rc::clone(&active_rc);
+            let meta_row = Rc::clone(&meta_rc);
             let store_reset = Rc::clone(&store);
-            let active_for_undo = Rc::clone(&active_rc);
+            let meta_for_undo = Rc::clone(&meta_rc);
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec {
@@ -4404,7 +4547,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                 },
                 move || {
                     let t2 = Rc::clone(&tabs_row);
-                    let a2 = Rc::clone(&active_row);
+                    let m2 = Rc::clone(&meta_row);
                     Row(
                         Modifier::empty(),
                         RowSpec {
@@ -4413,9 +4556,9 @@ pub fn ComposeAppsView(host_rev: u64) {
                         },
                         move || {
                             for app_name in t2.iter().take(10) {
-                                let is_cur = app_name.as_str() == a2.as_str();
+                                let is_cur = app_name.as_str() == m2.sync_name.as_str();
                                 let target = app_name.clone();
-                                let mut tag = String::new();
+                                let mut tag = String::with_capacity(12 + app_name.len());
                                 write_compose_tab_tag_into(&mut tag, app_name);
                                 ToggleButton(tag, app_name.clone(), is_cur, move || {
                                     let _ = select_app(&target);
@@ -4425,7 +4568,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                         },
                     );
                     let sr = Rc::clone(&store_reset);
-                    let u_name = Rc::clone(&active_for_undo);
+                    let u_meta = Rc::clone(&meta_for_undo);
                     Row(
                         Modifier::empty(),
                         RowSpec {
@@ -4434,17 +4577,17 @@ pub fn ComposeAppsView(host_rev: u64) {
                         },
                         move || {
                             if undo_ready {
-                                let target = Rc::clone(&u_name);
+                                let target = Rc::clone(&u_meta);
                                 PushButton("compose:undo".into(), "Undo".into(), ButtonKind::Normal, true, move || {
-                                    let _ = undo_app(&target);
+                                    let _ = undo_app(&target.sync_name);
                                     rev_state.set(rev_state.get().wrapping_add(1));
                                 });
                             }
                             let sr = Rc::clone(&sr);
-                            let reset_name = Rc::clone(&u_name);
+                            let reset_meta = Rc::clone(&u_meta);
                             PushButton("compose:reset".into(), "Reset State".into(), ButtonKind::Normal, true, move || {
                                 sr.borrow_mut().revision = 0;
-                                reset_app_state(&reset_name);
+                                reset_app_state(&reset_meta.sync_name);
                                 rev_state.set(rev_state.get().wrapping_add(1));
                             });
                         },
@@ -4458,8 +4601,7 @@ pub fn ComposeAppsView(host_rev: u64) {
             let steps_box = Rc::clone(&eval_steps);
             let err_box = Rc::clone(&top_err_cell);
             let perr_box = parse_err.clone();
-            let rights_box = Rc::clone(&rights);
-            let active_box = Rc::clone(&active_rc);
+            let meta_box = Rc::clone(&meta_rc);
             Box(
                 Modifier::empty()
                     .fill_max_width()
@@ -4479,11 +4621,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                         let prog_c = Rc::clone(prog);
                         let store_c = Rc::clone(&store_box);
                         let arena_c = Rc::clone(&arena);
-                        let meta_c = Rc::new(LiveBackendMeta {
-                            rights: (*rights_box).clone(),
-                            sync_name: (*active_box).clone(),
-                            sync_instance: None,
-                        });
+                        let meta_c = Rc::clone(&meta_box);
                         let tec = Rc::clone(&err_box);
                         *tec.borrow_mut() = None;
                         cranpose::key((active_rev, state_gen), move || {
@@ -4503,10 +4641,10 @@ pub fn ComposeAppsView(host_rev: u64) {
                         if !needs_hydrate
                             && let Some(snap) = store_box.borrow_mut().export_snapshot_if_dirty(1)
                         {
-                            sync_live_snapshot(&active_box, snap);
+                            sync_live_snapshot(&meta_box.sync_name, snap);
                         }
                         let top_err = err_box.borrow_mut().take();
-                        let nested_err = arena.borrow().first_error.clone();
+                        let nested_err = arena.borrow_mut().first_error.take();
                         top_err.or(nested_err)
                     } else {
                         None
@@ -4525,7 +4663,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                                 .padding(space::M),
                             BoxSpec::default(),
                             move || {
-                                let mut msg = String::new();
+                                let mut msg = String::with_capacity(20 + err.len());
                                 write_prefixed_str_into("The program failed: ", &err, &mut msg);
                                 Text(msg, Modifier::empty(), text(palette().red, size::BODY));
                             },
@@ -4589,14 +4727,13 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 run,
                 inst.title.clone(),
                 inst.current_revision.id.0,
-                inst.rights.clone(),
             ));
         }
         mgr.window_states
             .retain(|(s, _)| active_surfaces[..active_len].contains(s) || active_spill.contains(s));
         list
     };
-    for (surface, run, title, rev_id, rights) in views {
+    for (surface, run, title, rev_id) in views {
         cranpose::key(0x434D_5053_0000_0000u64 ^ surface, move || {
             let place = first_place(compose_window_initial_x(surface), 460.0, 320.0);
             let win_state = rememberWindowStateAt(place.x, place.y, 460.0, 320.0);
@@ -4605,29 +4742,62 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
             let frame_arena =
                 remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
+            let meta_cache = remember(|| {
+                Rc::new(RefCell::new(None::<(u64, u64, Rc<LiveBackendMeta>)>))
+            })
+            .with(|r| Rc::clone(r));
             let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
             let rev_tick = rememberMutableStateOf(|| 0u64);
             let _t = rev_tick.get();
-            let (program, parse_err) = {
+            let ((program, parse_err), meta_box) = {
                 let mut st = store.borrow_mut();
-                if st.revision != rev_id || st.state_gen != run {
+                let mut meta_slot = meta_cache.borrow_mut();
+                let need_fetch = st.revision != rev_id
+                    || st.state_gen != run
+                    || meta_slot
+                        .as_ref()
+                        .is_none_or(|(r, g, _)| *r != rev_id || *g != run);
+                if need_fetch {
                     let fetched = {
                         let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
                         mgr.registry
                             .instances()
                             .iter()
                             .find(|inst| inst.status().run == Some(run))
-                            .map(|inst| (inst.current_revision.code.clone(), inst.state.clone()))
+                            .map(|inst| {
+                                (
+                                    inst.current_revision.code.clone(),
+                                    inst.state.clone(),
+                                    inst.rights.clone(),
+                                )
+                            })
                     };
-                    if let Some((code, snap)) = fetched {
-                        st.hydrate_from(&title, rev_id, run, &code, &snap);
+                    if let Some((code, snap, rights)) = fetched {
+                        if st.revision != rev_id || st.state_gen != run {
+                            st.hydrate_from(&title, rev_id, run, &code, &snap);
+                        }
+                        *meta_slot = Some((
+                            rev_id,
+                            run,
+                            Rc::new(LiveBackendMeta::new(rights, String::new(), Some(run))),
+                        ));
                     }
                 }
+                let meta_rc = meta_slot
+                    .as_ref()
+                    .map(|(_, _, m)| Rc::clone(m))
+                    .unwrap_or_else(|| {
+                        Rc::new(LiveBackendMeta::new(
+                            AppRights::standard_ui(),
+                            String::new(),
+                            Some(run),
+                        ))
+                    });
                 let running = st.advance_clock();
                 if running {
                     HAS_ACTIVE_ANIMS.store(true, Ordering::Release);
                 }
-                (st.program.clone(), st.last_error.clone())
+                ((st.program.clone(), st.last_error.clone()), meta_rc)
             };
             let mut win_id = String::with_capacity(28);
             write_prefixed_u64_into(&mut win_id, "compose:", surface);
@@ -4647,11 +4817,6 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             let prog_box = program;
             let store_box = Rc::clone(&store);
             let arena_box = Rc::clone(&frame_arena);
-            let meta_box = Rc::new(LiveBackendMeta {
-                rights,
-                sync_name: String::new(),
-                sync_instance: Some(run),
-            });
             let perr_box = parse_err;
             AppWindow(
                 window,
@@ -4687,12 +4852,12 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                         if let Some(snap) = store_box.borrow_mut().export_snapshot_if_dirty(1) {
                             sync_instance_snapshot(run, snap);
                         }
-                        top.or_else(|| arena.borrow().first_error.clone())
+                        top.or_else(|| arena.borrow_mut().first_error.take())
                     } else {
                         None
                     };
                     if let Some(err) = perr_box.clone().or(runtime_err) {
-                        let mut msg = String::new();
+                        let mut msg = String::with_capacity(20 + err.len());
                         write_prefixed_str_into("The program failed: ", &err, &mut msg);
                         Text(msg, Modifier::empty(), text(palette().red, size::BODY));
                     }

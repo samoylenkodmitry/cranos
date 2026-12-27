@@ -552,6 +552,16 @@ impl ActiveSession {
         }
     }
 
+    fn set_recording_note_str(&mut self, running: bool, note: &str) {
+        self.recording_state.running = running;
+        self.recording_state.blocked = None;
+        assign_str_reusing_capacity(
+            self.recording_state.note.get_or_insert_with(String::new),
+            note,
+        );
+        self.recording_state.note_id = self.recording_state.note_id.wrapping_add(1).max(1);
+    }
+
     fn set_screenshot_note(&mut self, capturing: bool, note: Option<String>) {
         self.screenshot_state.capturing = capturing;
         self.screenshot_state.blocked = None;
@@ -559,6 +569,16 @@ impl ActiveSession {
             self.screenshot_state.note = Some(text);
             self.screenshot_state.note_id = self.screenshot_state.note_id.wrapping_add(1).max(1);
         }
+    }
+
+    fn set_screenshot_note_str(&mut self, capturing: bool, note: &str) {
+        self.screenshot_state.capturing = capturing;
+        self.screenshot_state.blocked = None;
+        assign_str_reusing_capacity(
+            self.screenshot_state.note.get_or_insert_with(String::new),
+            note,
+        );
+        self.screenshot_state.note_id = self.screenshot_state.note_id.wrapping_add(1).max(1);
     }
 
     fn preferred_video_codec(&self) -> Codec {
@@ -1098,11 +1118,7 @@ impl VrHostState {
             (tr, res)
         };
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
         match events_res {
             Ok(events) => {
                 for ev in events {
@@ -1122,19 +1138,23 @@ impl VrHostState {
 
     fn feed_session_udp_ipv4(
         &mut self,
-        iface: IfaceId,
-        src_ip: [u8; 4],
-        src_mac: [u8; 6],
-        src_port: u16,
-        mut payload: Vec<u8>,
+        dgram: UdpDatagram,
         now_ns: u64,
         outbox: &mut Ipv4Outbox,
     ) {
+        let UdpDatagram {
+            iface,
+            src_ip,
+            src_mac,
+            src_port,
+            mut payload,
+            ..
+        } = dgram;
         let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
         out_tcp.clear();
         let ev = {
             let Some(sess) = self.session.as_mut() else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             let PeerTransport::Ipv4 {
@@ -1143,17 +1163,17 @@ impl VrHostState {
                 ..
             } = sess.transport
             else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             if sess_iface != iface || peer_ip != src_ip {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             }
             let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
                 Ok(ev) => ev,
                 Err(_) => {
-                    self.tcp_scratch = out_tcp;
+                    self.reclaim_tcp_scratch(out_tcp);
                     return;
                 }
             };
@@ -1170,11 +1190,7 @@ impl VrHostState {
         };
         let (transport, ev) = ev;
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
         if let Some(event) = ev {
             self.handle_session_event(event, now_ns, outbox);
         }
@@ -1193,21 +1209,21 @@ impl VrHostState {
         out_tcp.clear();
         let ev = {
             let Some(sess) = self.session.as_mut() else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             let PeerTransport::UsbIpv6 { peer_ip, .. } = sess.transport else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             if peer_ip != src_ip {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             }
             let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
                 Ok(ev) => ev,
                 Err(_) => {
-                    self.tcp_scratch = out_tcp;
+                    self.reclaim_tcp_scratch(out_tcp);
                     return;
                 }
             };
@@ -1224,11 +1240,7 @@ impl VrHostState {
         };
         let (transport, ev) = ev;
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
         if let Some(event) = ev {
             self.handle_session_event(event, now_ns, outbox);
         }
@@ -1288,12 +1300,6 @@ impl VrHostState {
                 return;
             }
         };
-        sess.caps = Some(caps.clone());
-        sess.stream = Some(stream);
-        sess.pending_approval = None;
-        sess.displays.restart(now_ns);
-        sess.eyes.restart(now_ns);
-        self.sessions_accepted = self.sessions_accepted.wrapping_add(1);
         kprintln!(
             "[vr] accepted '{}' over {} (mode={:?}, shard={}B)",
             caps.name,
@@ -1301,6 +1307,12 @@ impl VrHostState {
             mode,
             shard_len
         );
+        sess.caps = Some(caps);
+        sess.stream = Some(stream);
+        sess.pending_approval = None;
+        sess.displays.restart(now_ns);
+        sess.eyes.restart(now_ns);
+        self.sessions_accepted = self.sessions_accepted.wrapping_add(1);
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         self.reclaim_tcp_scratch(out_tcp);
         if media_ready_now {
@@ -1310,6 +1322,7 @@ impl VrHostState {
 
     fn on_media_ready(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let active_prefs = self.effective_stream_prefs();
+        vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut self.vr_settings);
         let Some(sess) = self.session.as_mut() else {
             return;
         };
@@ -1318,9 +1331,9 @@ impl VrHostState {
             sess.desktop_grant_id = Some(desktop_bridge::grant_host_desktop());
         }
         let mut reconciled_stream_update: Option<StreamParams> = None;
-        if let Some(caps) = sess.caps.clone() {
+        if let Some(caps) = sess.caps.as_ref() {
             let is_cable = transport.is_cable() || caps.cable;
-            if let Ok(desired) = negotiate_stream(active_prefs, &caps, is_cable)
+            if let Ok(desired) = negotiate_stream(active_prefs, caps, is_cable)
                 && sess.stream.as_ref() != Some(&desired)
             {
                 sess.stream = Some(desired.clone());
@@ -1335,7 +1348,7 @@ impl VrHostState {
                     stream.refresh_hz,
                 ));
                 sess.ltr.reset();
-                vr_runtime::on_session_connected(caps, stream);
+                vr_runtime::on_session_connected(caps.clone(), stream);
             }
         }
         let (disp_w, disp_h) = fb::screen_dims();
@@ -1450,11 +1463,6 @@ impl VrHostState {
             }
             HostSessionEvent::ApprovalCode { client_key, code } => {
                 let formatted = format_code(code);
-                let client_name = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.caps.as_ref().map(|c| c.name.clone()))
-                    .unwrap_or_else(|| String::from("Headset"));
                 if let Some(sess) = self.session.as_mut() {
                     let caps = sess.caps.clone().expect("caps present before approval");
                     sess.pending_approval = Some(PendingApproval {
@@ -1464,8 +1472,13 @@ impl VrHostState {
                         requested_ns: now_ns,
                     });
                 }
+                let client_name = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.caps.as_ref().map(|c| c.name.as_str()))
+                    .unwrap_or("Headset");
                 let mut toast = StackOrSpillWriter::<192>::new();
-                write_vr_pair_toast_into(&mut toast, &client_name, &formatted);
+                write_vr_pair_toast_into(&mut toast, client_name, &formatted);
                 let toast_str = toast.as_str();
                 kprintln!("[vr] {toast_str}");
                 desktop_bridge::show_host_toast(toast_str);
@@ -1851,11 +1864,7 @@ impl VrHostState {
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         udp_arena.clear_bounded(256 * 1024, 512);
         self.udp_arena = udp_arena;
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
     }
 
     fn handle_display_wish(
@@ -2273,11 +2282,13 @@ impl VrHostState {
                                 self.paired_keys.push(pending.client_key);
                                 vr_captures::save_paired_keys(&self.paired_keys);
                             }
-                            let name = pending.caps.name.clone();
                             let code_str = format_code(pending.code);
+                            let approved_msg =
+                                format_vr_approved_notice(&pending.caps.name, &code_str);
+                            let log_msg = join2("Approved headset ", &pending.caps.name);
                             self.accept_authenticated_session(pending.caps, now_ns, outbox);
-                            notice = Some(format_vr_approved_notice(&name, &code_str));
-                            self.push_menu_log(join2("Approved headset ", &name));
+                            notice = Some(approved_msg);
+                            self.push_menu_log(log_msg);
                         }
                     } else if let Some(sess) = self.session.as_mut()
                         && sess.pending_approval.take().is_some()
@@ -2407,7 +2418,7 @@ impl VrHostState {
         for effect in outcome.effects {
             match effect {
                 Effect::Play(entry) => {
-                    let program_key = entry.program.clone().unwrap_or_else(|| entry.app_id.clone());
+                    let program_key = entry.program.unwrap_or_else(|| entry.app_id.clone());
                     let opts = self
                         .vr_settings
                         .launch
@@ -2725,6 +2736,7 @@ impl VrHostState {
                 assign_str_reusing_capacity(sess.menu_notice.get_or_insert_with(String::new), text);
             }
             if sess.core.is_running() {
+                vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut self.vr_settings);
                 let menu = build_unified_menu_json(
                     Some(sess),
                     &self.vr_settings,
@@ -2774,10 +2786,7 @@ impl VrHostState {
         let decode_ms = sess.timing.mean_decode_ms();
         let sent_mbps = Some(f64::from(sess.video(vr_runtime::is_game_running()).mbps));
         let mbps_active = sess.bitrate_ctrl.as_ref().map(|c| c.target() / 1_000_000);
-        let mbps_set = sess
-            .stream
-            .as_ref()
-            .map(|s| u64::from(s.bitrate_bps) / 1_000_000);
+        let mbps_set = sess.stream.as_ref().map(|s| s.bitrate_bps / 1_000_000);
         let link_kbps = is_cable.then_some(5_000_000u32);
         vr_menu::build_link_snapshot(
             true,
@@ -2818,13 +2827,17 @@ impl VrHostState {
                 self.recommend = RecommendState::Ready(rec);
                 self.last_bench_report = Some(report);
                 self.recommend_bench = None;
-                let _ = self.finish_menu_request(Some(msg), Vec::new(), now_ns, outbox);
+                let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+                out_tcp.clear();
+                let _ = self.finish_menu_request(Some(msg), out_tcp, now_ns, outbox);
             }
             BenchOutcome::Failed(err) => {
                 self.push_menu_log(join2("Recommended settings test failed: ", &err));
                 self.recommend = RecommendState::Failed(err.clone());
                 self.recommend_bench = None;
-                let _ = self.finish_menu_request(Some(err), Vec::new(), now_ns, outbox);
+                let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+                out_tcp.clear();
+                let _ = self.finish_menu_request(Some(err), out_tcp, now_ns, outbox);
             }
         }
     }
@@ -2841,11 +2854,11 @@ impl VrHostState {
                 "Stream settings saved (apply once headset session is running).",
             ));
         }
-        let Some(caps) = sess.caps.clone() else {
+        let Some(caps) = sess.caps.as_ref() else {
             return Ok(String::from("Stream settings saved."));
         };
         let is_cable = sess.transport.is_cable() || caps.cable;
-        let new_stream = negotiate_stream(active_prefs, &caps, is_cable)
+        let new_stream = negotiate_stream(active_prefs, caps, is_cable)
             .map_err(|r| format_debug_wrapped("Stream settings rejected: ", &r, ""))?;
         let prev_refresh = sess.stream.as_ref().map(|s| s.refresh_hz);
         let prev_eye = sess.stream.as_ref().map(|s| s.eye_size);
@@ -2863,26 +2876,29 @@ impl VrHostState {
         if !active_prefs.predict_poses {
             sess.game_predictor.reset();
         }
-        let game_runs = vr_runtime::update_base_stream(new_stream.clone());
-        if !game_runs {
-            sess.stream = Some(new_stream.clone());
-        } else if let Some(active) = sess.stream.as_mut() {
-            active.bitrate_bps = new_stream.bitrate_bps;
-        }
         let mbps = new_stream.bitrate_bps / 1_000_000;
         let codec = match new_stream.codec {
             Codec::Hevc => "HEVC",
             Codec::H264 => "H264",
             _ => "HEVC",
         };
-        let deferred = game_runs && prev_eye.is_some_and(|e| e != new_stream.eye_size);
+        let eye_size = new_stream.eye_size;
+        let refresh_hz = new_stream.refresh_hz as u32;
+        let bitrate_bps = new_stream.bitrate_bps;
+        let game_runs = vr_runtime::update_base_stream(new_stream.clone());
+        if !game_runs {
+            sess.stream = Some(new_stream);
+        } else if let Some(active) = sess.stream.as_mut() {
+            active.bitrate_bps = bitrate_bps;
+        }
+        let deferred = game_runs && prev_eye.is_some_and(|e| e != eye_size);
         let mut out = String::with_capacity(96);
         write_vr_stream_notice_into(
             &mut out,
             deferred,
-            new_stream.eye_size[0],
-            new_stream.eye_size[1],
-            new_stream.refresh_hz as u32,
+            eye_size[0],
+            eye_size[1],
+            refresh_hz,
             mbps,
             codec,
         );
@@ -2911,7 +2927,7 @@ impl VrHostState {
                         summary.video_frames,
                         summary.duration_ms
                     );
-                    sess.set_recording_note(false, Some(String::from(SAVES_RECORDING)));
+                    sess.set_recording_note_str(false, SAVES_RECORDING);
                 }
                 Err(err) => {
                     sess.set_recording_note(false, Some(err));
@@ -3014,9 +3030,9 @@ impl VrHostState {
     fn start_crop_recording(&mut self, stream: u8, bounds_uv: [f32; 4], out_tcp: &mut Vec<u8>) {
         if stream != DESKTOP_STREAM {
             if let Some(sess) = self.session.as_mut() {
-                sess.set_recording_note(
+                sess.set_recording_note_str(
                     false,
-                    Some(String::from("Crop recording requires the CranOS display.")),
+                    "Crop recording requires the CranOS display.",
                 );
                 let _ = sess
                     .core
@@ -3027,7 +3043,7 @@ impl VrHostState {
         let (disp_w, disp_h) = fb::screen_dims();
         let Some(crop_px) = crop_rect_for_capture(bounds_uv, [disp_w, disp_h]) else {
             if let Some(sess) = self.session.as_mut() {
-                sess.set_recording_note(false, Some(String::from("Crop region is too small.")));
+                sess.set_recording_note_str(false, "Crop region is too small.");
                 let _ = sess
                     .core
                     .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
@@ -3087,7 +3103,7 @@ impl VrHostState {
             return;
         }
         let Some(grant) = sess.desktop_grant_id else {
-            sess.set_screenshot_note(false, Some(String::from("Desktop capture unavailable.")));
+            sess.set_screenshot_note_str(false, "Desktop capture unavailable.");
             let _ = sess.core.send_control(
                 &HostMsg::Screenshot(sess.screenshot_state.clone()),
                 out_tcp,
@@ -3188,14 +3204,14 @@ impl VrHostState {
             },
             ClientCaptureNotice::Received(CaptureKind::Screenshot) => {
                 sess.screen_share_capturing = false;
-                sess.set_screenshot_note(true, Some(String::from(SAVES_SCREENSHOT)));
+                sess.set_screenshot_note_str(true, SAVES_SCREENSHOT);
                 let _ = sess
                     .core
                     .send_control(&HostMsg::Screenshot(sess.screenshot_state.clone()), &mut out_tcp);
             }
             ClientCaptureNotice::Received(CaptureKind::Video) => {
                 sess.screen_share_recording = false;
-                sess.set_recording_note(sess.active_recording.is_some(), Some(String::from(SAVES_RECORDING)));
+                sess.set_recording_note_str(sess.active_recording.is_some(), SAVES_RECORDING);
                 let _ = sess
                     .core
                     .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
@@ -3210,9 +3226,9 @@ impl VrHostState {
     fn send_capture_notes(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
         while let Some((kind, note)) = vr_captures::take_headset_note() {
-            self.local_notice = Some(note.clone());
+            assign_str_reusing_capacity(self.local_notice.get_or_insert_with(String::new), &note);
             let Some(sess) = self.session.as_mut() else { continue };
-            sess.menu_notice = Some(note.clone());
+            assign_str_reusing_capacity(sess.menu_notice.get_or_insert_with(String::new), &note);
             let state = match kind {
                 CaptureKind::Screenshot => {
                     sess.set_screenshot_note(sess.screen_share_capturing, Some(note));
@@ -3309,7 +3325,10 @@ impl VrHostState {
                         }
                         Err(err) => {
                             kprintln!("[vr] GPU-service NVENC lease failed: {err}");
-                            self.lease_error = Some(err.clone());
+                            assign_str_reusing_capacity(
+                                self.lease_error.get_or_insert_with(String::new),
+                                &err,
+                            );
                             self.lease_retry_after_ns = now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
                             if let Some(sess) = self.session.as_mut() {
                                 sess.menu_notice = Some(err);
@@ -3369,8 +3388,8 @@ impl VrHostState {
             match ev {
                 HostNvencEvent::ServiceLost => {
                     kprintln!("[vr] GPU-service NVENC lost; resetting host channels");
-                    for ch in 0..HOST_NVENC_CHANNELS {
-                        self.channels[ch] = ChannelPhase::Idle;
+                    for phase in &mut self.channels {
+                        *phase = ChannelPhase::Idle;
                     }
                     self.lease = None;
                     self.lease_acquiring = None;
@@ -3726,11 +3745,7 @@ impl VrHostState {
         self.emit_udp_arena_to_peer(transport, &udp_arena, outbox);
         udp_arena.clear_bounded(256 * 1024, 512);
         self.udp_arena = udp_arena;
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
     }
 
     fn desired_channel_config(&self, ch: usize) -> Option<ChannelConfig> {
@@ -4292,6 +4307,10 @@ impl VrHostState {
                     .core
                     .send_control(&HostMsg::MenuStatus(status), &mut out_tcp);
                 if sess.desktop_grant_id.is_some() {
+                    vr_menu::sync_audio_config_to_settings(
+                        &crate::audio::config(),
+                        &mut self.vr_settings,
+                    );
                     let menu = build_unified_menu_json(
                         Some(sess),
                         &self.vr_settings,
@@ -4319,11 +4338,7 @@ impl VrHostState {
         self.outbound_scratch = outbound;
         udp_arena.clear_bounded(256 * 1024, 512);
         self.udp_arena = udp_arena;
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
     }
 
     fn poll_usb_transport(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
@@ -4560,15 +4575,7 @@ pub fn poll() {
             );
         }
         for dgram in scratch.ipv4_media_udp.drain(..) {
-            st.feed_session_udp_ipv4(
-                dgram.iface,
-                dgram.src_ip,
-                dgram.src_mac,
-                dgram.src_port,
-                dgram.payload,
-                now_ns,
-                outbox,
-            );
+            st.feed_session_udp_ipv4(dgram, now_ns, outbox);
         }
         for ev in scratch.ipv4_events.drain(..) {
             match ev {
@@ -4628,7 +4635,9 @@ pub fn poll() {
         st.flush_usb_tx();
     });
 
-    flush_ipv4_outbox(&mut scratch.outbox);
+    if !scratch.outbox.items.is_empty() {
+        flush_ipv4_outbox(&mut scratch.outbox);
+    }
     scratch.clear_bounded();
     {
         let mut guard = POLL_IO_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -4673,11 +4682,11 @@ pub fn approve_pending_pairing(expected_code: Option<u32>) -> Result<String, Str
             st.paired_keys.push(pending.client_key);
             vr_captures::save_paired_keys(&st.paired_keys);
         }
-        let name = pending.caps.name.clone();
         let code_str = format_code(pending.code);
+        let msg = format_vr_approved_notice(&pending.caps.name, &code_str);
         st.accept_authenticated_session(pending.caps, now_ns, &mut outbox);
         st.flush_usb_tx();
-        Ok(format_vr_approved_notice(&name, &code_str))
+        Ok(msg)
     });
     // NOTE: when invoked from HTTP inside `NET_STATE`, the outbox flush must happen outside
     // `NET_STATE`, so `approve_pending_pairing` is invoked from `PendingHttpAction` on BSP!
@@ -4790,7 +4799,9 @@ pub fn status_json() -> String {
             );
             buf
         });
-        let mut out = String::with_capacity(1536 + recommend_json.len());
+        let mut out = String::with_capacity(
+            1536 + recommend_json.len() + benchmark_report_json.as_deref().map_or(0, str::len),
+        );
         write_vr_status_json_into(
             &mut out,
             &VrHostStatusView {
@@ -4875,7 +4886,7 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
     let mut outbox = Ipv4Outbox::new();
     let res = with_host(|st| {
         let mut next = st.stream_prefs;
-        let mut scratch = String::new();
+        let mut scratch = String::with_capacity(64);
         apply_vr_stream_config_json(payload, &mut scratch, &mut next)?;
         let now_ns = cpu::now_nanos();
         let prev = st.stream_prefs;
@@ -4906,7 +4917,11 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
         if let Some(sess) = st.session.as_mut()
             && sess.core.is_running()
         {
-            sess.menu_notice = Some(outcome.message.clone());
+            assign_str_reusing_capacity(
+                sess.menu_notice.get_or_insert_with(String::new),
+                &outcome.message,
+            );
+            vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut st.vr_settings);
             let menu = build_unified_menu_json(
                 Some(sess),
                 &st.vr_settings,
@@ -4983,8 +4998,8 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
     let Some(sess) = st.session.as_ref().filter(|s| s.core.is_running()) else {
         return Vec::new();
     };
-    let transport = String::from(sess.transport.label());
-    let mut out = Vec::new();
+    let transport = sess.transport.label();
+    let mut out = Vec::with_capacity(1 + sess.lifted.len());
     let (dw, dh) = fb::screen_dims();
     if sess.desktop_wish.enabled || !st.channels.iter().all(ChannelPhase::is_idle) {
         let (w, h) = target_desktop_dims(dw, dh, sess.desktop_wish.max_width);
@@ -4998,7 +5013,7 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
             label,
             width: w,
             height: h,
-            transport: transport.clone(),
+            transport: String::from(transport),
             fps: sess
                 .stream
                 .as_ref()
@@ -5018,7 +5033,7 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
             label,
             width: lifted.size_px[0],
             height: lifted.size_px[1],
-            transport: transport.clone(),
+            transport: String::from(transport),
             fps: lifted.wish.map_or(60, |w| u32::from(w.max_fps)),
         });
     }
@@ -5304,6 +5319,7 @@ pub fn apply_local_controls(change: cranvr_menu_ui::ControlsChange) {
 /// for `GET /vr/menu`. Safe to call while holding `NET_STATE` (acquires only `VR_HOST`).
 pub fn menu_json() -> String {
     with_host(|st| {
+        vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut st.vr_settings);
         build_unified_menu_json(
             st.session.as_ref(),
             &st.vr_settings,
@@ -5393,6 +5409,7 @@ pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
                 if let Some(msg) = notice {
                     sess.menu_notice = Some(msg);
                 }
+                vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut st.vr_settings);
                 let menu = build_unified_menu_json(
                     Some(sess),
                     &st.vr_settings,
@@ -5480,7 +5497,7 @@ fn primary_display_rect(state: &DesktopStateView) -> DisplayRect {
 
 fn recommend_preset_view(p: &cranvr_host_core::recommend::Preset) -> VrRecommendPresetView<'_> {
     VrRecommendPresetView {
-        title: &p.title,
+        title: p.title,
         summary: &p.summary,
         fps: p.settings.fps,
         stream_codec: p.settings.stream_codec.name(),
@@ -5668,14 +5685,12 @@ fn build_unified_menu_json(
     log_watching: bool,
     local_notice: Option<&str>,
 ) -> String {
-    let mut synced = vr_settings.clone();
-    vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut synced);
     let view = session_menu_view(sess);
     let model = vr_menu::build_app_model(&view, paired_keys, recommend, menu_log, log_watching);
     let notice = sess
         .and_then(|s| s.menu_notice.as_deref())
         .or(local_notice);
-    vr_menu::build_menu_json(&synced, &model, view.pending_approval.as_ref(), notice)
+    vr_menu::build_menu_json(vr_settings, &model, view.pending_approval.as_ref(), notice)
 }
 
 fn negotiate_stream(
@@ -5711,7 +5726,7 @@ fn stream_params_view(p: &StreamParams) -> VrStreamParamsView<'static> {
     VrStreamParamsView {
         eye_size: p.eye_size,
         refresh_hz: p.refresh_hz,
-        bitrate_mbps: u64::from(p.bitrate_bps) / 1_000_000,
+        bitrate_mbps: p.bitrate_bps / 1_000_000,
         codec: wire_codec_name(p.codec),
         flip_y: p.flip_y,
     }

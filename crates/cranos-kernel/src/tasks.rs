@@ -1,8 +1,7 @@
 //! CranOS adapter for generated, read-only time series. The registry owns runtime
 //! state and scheduling. Cranpose only holds a snapshot for the current frame.
-use crate::applications::Entry;
 use crate::app_window::{AppWindow, first_place};
-use cranos_shell::controls::ToggleButton;
+use crate::applications::Entry;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +20,7 @@ use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
 use cranos_runtime::kernel_ui_registry_launcher_hotpath::StackOrSpillList;
 use cranos_runtime::lifecycle::{ActionId, Command};
 use cranos_runtime::tasks::{Action, ActionCaller, ActionLaunch, Plot, Registry, Sensor, Task};
+use cranos_shell::controls::ToggleButton;
 use cranos_shell::controls::{Action as Click, IconButton};
 use cranos_shell::icons::Symbol;
 use cranos_shell::theme::{palette, radius, size, space, strong};
@@ -206,7 +206,13 @@ fn entry(task: &Task) -> Entry {
 }
 
 pub fn entries() -> Vec<Entry> {
-    registry().tasks().iter().map(entry).collect()
+    let r = registry();
+    let tasks = r.tasks();
+    let mut out = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        out.push(entry(task));
+    }
+    out
 }
 
 pub fn window_state(handle: u64) -> Option<WindowState> {
@@ -307,9 +313,7 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
             let id = if let Ok(raw) = name.parse::<u64>() {
                 ActionId(raw)
             } else {
-                registry()
-                    .action_by_key(name)
-                    .ok_or("unknown action id")?
+                registry().action_by_key(name).ok_or("unknown action id")?
             };
             let open_surface = source.eq_ignore_ascii_case("open");
             let launch = invoke_action(id, ActionCaller::Chat, open_surface)?;
@@ -468,18 +472,30 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
                 Modifier::empty(),
                 move || {
                     let stop = Rc::clone(&stop);
-                    IconButton("app:stop".into(), "Stop".into(), Symbol::Power, false, true, move || {
-                        stop();
-                    });
+                    IconButton(
+                        "app:stop".into(),
+                        "Stop".into(),
+                        Symbol::Power,
+                        false,
+                        true,
+                        move || {
+                            stop();
+                        },
+                    );
                 },
                 move || {
                     let numbers = Rc::clone(&numbers);
                     let series = Rc::clone(&series);
                     Column(
                         Modifier::empty().fill_max_size().padding(space::M),
-                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
+                        ColumnSpec::default()
+                            .vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                         move || {
-                            Text(String::from(numbers.as_str()), Modifier::empty(), strong(p.label, size::HEADING));
+                            Text(
+                                String::from(numbers.as_str()),
+                                Modifier::empty(),
+                                strong(p.label, size::HEADING),
+                            );
                             let points = Rc::clone(&series);
                             Box(
                                 Modifier::empty()
@@ -490,7 +506,8 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
                                     .draw_behind(move |scope| {
                                         let size = scope.size();
                                         let bottom = size.height - 5.0;
-                                        let max = points.iter().flatten().copied().fold(1.0f32, f32::max);
+                                        let max =
+                                            points.iter().flatten().copied().fold(1.0f32, f32::max);
                                         let dx = (size.width - 12.0)
                                             / points.len().saturating_sub(1).max(1) as f32;
                                         let mut prev = None;
@@ -500,7 +517,8 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
                                                 continue;
                                             };
                                             let x = 6.0 + idx as f32 * dx;
-                                            let pt = Point::new(x, bottom - *v / max * (bottom - 6.0));
+                                            let pt =
+                                                Point::new(x, bottom - *v / max * (bottom - 6.0));
                                             let brush = Brush::solid(accent);
                                             match (program.plot, prev) {
                                                 (Plot::Bars, _) => scope.draw_line(
@@ -512,7 +530,9 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
                                                 (Plot::Line, Some(a)) => {
                                                     scope.draw_line(brush, a, pt, Stroke::new(2.0))
                                                 }
-                                                (Plot::Line, None) => scope.draw_circle(brush, pt, 2.0),
+                                                (Plot::Line, None) => {
+                                                    scope.draw_circle(brush, pt, 2.0)
+                                                }
                                             }
                                             prev = Some(pt);
                                         }

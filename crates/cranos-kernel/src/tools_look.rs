@@ -247,11 +247,11 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
             max_files,
             max_mb,
         } => {
-            let (status, body) = match search_index::build_index_later(path, max_files, max_mb).await
-            {
-                Ok(st) => ("200 OK", search_index::format_stats_json(&st)),
-                Err(e) => ("400 Bad Request", json_error_body(&e)),
-            };
+            let (status, body) =
+                match search_index::build_index_later(path, max_files, max_mb).await {
+                    Ok(st) => ("200 OK", search_index::format_stats_json(&st)),
+                    Err(e) => ("400 Bad Request", json_error_body(&e)),
+                };
             HttpReply {
                 conn_idx,
                 status,
@@ -342,9 +342,8 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                 update_status,
             } => {
                 if s.kiwix.catalog.is_empty() {
-                    let default = select_default_kiwix_archive(
-                        list.iter().map(|z| z.filename.as_str()),
-                    );
+                    let default =
+                        select_default_kiwix_archive(list.iter().map(|z| z.filename.as_str()));
                     s.kiwix.selected_archive.clear();
                     s.kiwix.selected_archive.push_str(default);
                 }
@@ -437,7 +436,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
     };
     if let Some((kind, out)) = term_done {
         if let Some(next_cmd) = TERM_QUEUE.lock().pop_front() {
-            TERM_LOOK.lock().start(desktop::exec_terminal_later(next_cmd));
+            TERM_LOOK
+                .lock()
+                .start(desktop::exec_terminal_later(next_cmd));
             term_busy = true;
         }
         let mut s = shared.borrow_mut();

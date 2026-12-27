@@ -31,9 +31,9 @@ use cranos_runtime::vfs_bridge::parse_host_path;
 
 use crate::desktop::{self, AppId};
 use crate::documents::{self, Access};
+use crate::open_wait::{self, Image, Open};
 use crate::system_config::{self, ConfigChange};
 use crate::ui::{UiAction, UiShared};
-use crate::open_wait::{self, Image, Open};
 use crate::vfs_ro::PendingGrant;
 use crate::{live_window, tools};
 
@@ -58,7 +58,15 @@ fn resolve_for_path_with_bindings(
     };
     let catalog = live_window::catalog();
     let programs = crate::app_registry::program_types();
-    resolve_intent_for_kind(path, is_dir, head.as_deref(), verb, intents, &catalog, &programs)
+    resolve_intent_for_kind(
+        path,
+        is_dir,
+        head.as_deref(),
+        verb,
+        intents,
+        &catalog,
+        &programs,
+    )
 }
 
 /// Resolves the default handler and candidate list for `path`, reading a small
@@ -73,7 +81,12 @@ pub fn resolve_folder(path: &str) -> IntentResolution {
     resolve(path, true, None, None)
 }
 
-fn resolve(path: &str, is_dir: bool, head: Option<&[u8]>, verb: Option<IntentVerb>) -> IntentResolution {
+fn resolve(
+    path: &str,
+    is_dir: bool,
+    head: Option<&[u8]>,
+    verb: Option<IntentVerb>,
+) -> IntentResolution {
     let cfg = system_config::snapshot();
     let catalog = live_window::catalog();
     let programs = crate::app_registry::program_types();
@@ -142,7 +155,10 @@ pub fn check_not_running(index: usize, entry: &Entry) -> Result<(), String> {
         return Ok(());
     }
     let programs = crate::app_registry::program_types();
-    Err(cannot_open_while_running(&entry.label, opens_of(&programs, entry)))
+    Err(cannot_open_while_running(
+        &entry.label,
+        opens_of(&programs, entry),
+    ))
 }
 
 fn check_path(path: &str) -> Result<(), String> {
@@ -325,12 +341,21 @@ fn dispatch(
                 _ => Access::Read(String::new()),
             };
             if image == Image::Later || matches!(access, Access::Wait) {
-                let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
+                let open = Open::File {
+                    path: String::from(p),
+                    verb: explicit_verb,
+                    target: target.clone(),
+                };
                 let detail = open_wait::hold(entry, open, base)?;
                 let mut s = shared.borrow_mut();
                 s.files.status.clone_from(&detail);
                 s.notify();
-                return Ok(DispatchOutcome { media, verb, target, detail });
+                return Ok(DispatchOutcome {
+                    media,
+                    verb,
+                    target,
+                    detail,
+                });
             }
             let grant = PendingGrant {
                 host_path: String::from(p),
@@ -354,7 +379,8 @@ fn dispatch(
                 format_intent_opened_grant(&grant_path, &entry.label, &status)
             } else if host_grantable
                 && !live_window::is_app_running(idx)
-                && (image == Image::Unreadable || crate::ext4::container_image_has_vfs_ro(&entry.disk()))
+                && (image == Image::Unreadable
+                    || crate::ext4::container_image_has_vfs_ro(&entry.disk()))
             {
                 // 2. Cold-launch a VFS-capable container with an initial zero-copy live grant.
                 let temporary = system_config::default_temporary(entry);

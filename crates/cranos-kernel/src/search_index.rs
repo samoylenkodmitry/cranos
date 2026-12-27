@@ -25,6 +25,7 @@ use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 use crate::cpu;
 use crate::ext4;
 use crate::ntfs;
+use crate::sync::SpinMutex;
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
 
@@ -62,13 +63,13 @@ struct RamSearchIndex {
     total_tokens: u64,
     skipped: usize,
     elapsed_ms: u64,
-    /// Lowercased ASCII 3-gram `(b0<<16)|(b1<<8)|b2` -> sorted unique `doc_id`s.
+    // Lowercased ASCII 3-gram `(b0<<16)|(b1<<8)|b2` -> sorted unique `doc_id`s.
     trigrams: BTreeMap<u32, Vec<u32>>,
-    /// Lowercased identifier/word -> `(doc_id, term_freq)` postings (sorted by `doc_id`).
+    // Lowercased identifier/word -> `(doc_id, term_freq)` postings (sorted by `doc_id`).
     terms: BTreeMap<String, Vec<(u32, u16)>>,
 }
 
-static mut INDEX: Option<RamSearchIndex> = None;
+static INDEX: SpinMutex<Option<RamSearchIndex>> = SpinMutex::new(None);
 
 #[inline]
 fn pack_trigram(a: u8, b: u8, c: u8) -> u32 {
@@ -126,13 +127,26 @@ fn list_dir_entries(
     is_other: bool,
 ) -> Result<Vec<(String, bool, u64)>, &'static str> {
     if is_ntfs {
-        ntfs::list_dir(dir).map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+        let v = ntfs::list_dir(dir)?;
+        let mut out = Vec::with_capacity(v.len());
+        for e in v {
+            out.push((e.name, e.is_dir, e.size));
+        }
+        Ok(out)
     } else if is_other {
-        crate::desktop::list_any_dir(dir)
-            .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
-            .map_err(|_| "the folder has no list")
+        let v = crate::desktop::list_any_dir(dir).map_err(|_| "the folder has no list")?;
+        let mut out = Vec::with_capacity(v.len());
+        for e in v {
+            out.push((e.name, e.is_dir, e.size));
+        }
+        Ok(out)
     } else {
-        ext4::list_dir(dir).map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+        let v = ext4::list_dir(dir)?;
+        let mut out = Vec::with_capacity(v.len());
+        for e in v {
+            out.push((e.name, e.is_dir, e.size));
+        }
+        Ok(out)
     }
 }
 
@@ -160,9 +174,7 @@ fn install_index(mut idx: RamSearchIndex, t0: u64) -> IndexStats {
         skipped: idx.skipped,
         elapsed_ms: idx.elapsed_ms,
     };
-    unsafe {
-        INDEX = Some(idx);
-    }
+    *INDEX.lock() = Some(idx);
     stats
 }
 
@@ -215,7 +227,7 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
 
     let mut idx = new_index(root_norm);
     let mut scratch = DocIndexScratch::new();
-    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::with_capacity(32);
     stack.push((String::from(root_norm), 0));
     let mut visited_dirs = 0usize;
 
@@ -281,7 +293,7 @@ pub async fn build_index_later(
 
     let mut idx = new_index(&root_norm);
     let mut scratch = DocIndexScratch::new();
-    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::with_capacity(32);
     stack.push((root_norm, 0));
     let mut visited_dirs = 0usize;
 
@@ -335,17 +347,15 @@ pub async fn build_index_later(
 
 /// Returns current RAM index summary metrics, if built.
 pub fn stats() -> Option<IndexStats> {
-    unsafe {
-        (*(&raw const INDEX)).as_ref().map(|idx| IndexStats {
-            root: idx.root.clone(),
-            docs: idx.docs.len(),
-            bytes: idx.total_bytes,
-            trigrams: idx.trigrams.len(),
-            terms: idx.terms.len(),
-            skipped: idx.skipped,
-            elapsed_ms: idx.elapsed_ms,
-        })
-    }
+    INDEX.lock().as_ref().map(|idx| IndexStats {
+        root: idx.root.clone(),
+        docs: idx.docs.len(),
+        bytes: idx.total_bytes,
+        trigrams: idx.trigrams.len(),
+        terms: idx.terms.len(),
+        skipped: idx.skipped,
+        elapsed_ms: idx.elapsed_ms,
+    })
 }
 
 fn find_best_line(text: &str, needle: &str, terms: &QueryTermsBuf) -> (usize, String) {
@@ -353,6 +363,99 @@ fn find_best_line(text: &str, needle: &str, terms: &QueryTermsBuf) -> (usize, St
     let mut snippet = String::with_capacity(best_text.len().min(180));
     write_truncated_chars_into(&mut snippet, best_text, 180);
     (line_no, snippet)
+}
+
+fn query_substr_locked(
+    idx: &RamSearchIndex,
+    needle: &str,
+    lim: usize,
+    t0: u64,
+) -> (Vec<IndexHit>, u64) {
+    enum SubCands<'a> {
+        All,
+        Borrowed(&'a [u32]),
+        Owned(Vec<u32>),
+    }
+    let nb = needle.as_bytes();
+    let mut candidates = SubCands::All;
+    if nb.len() >= 3 {
+        let mut lists = InlinePostingLists::new();
+        for w in nb.windows(3) {
+            if w[0] >= 0x20
+                && w[1] >= 0x20
+                && w[2] >= 0x20
+                && w[0] < 0x7F
+                && w[1] < 0x7F
+                && w[2] < 0x7F
+            {
+                let key = pack_trigram(
+                    w[0].to_ascii_lowercase(),
+                    w[1].to_ascii_lowercase(),
+                    w[2].to_ascii_lowercase(),
+                );
+                let Some(pl) = idx.trigrams.get(&key) else {
+                    return (Vec::new(), cpu::now_nanos().saturating_sub(t0) / 1000);
+                };
+                lists.push(pl.as_slice());
+            }
+        }
+        let sorted = lists.sort_and_as_slice();
+        if let Some((&first, rest)) = sorted.split_first() {
+            if rest.is_empty() {
+                candidates = SubCands::Borrowed(first);
+            } else {
+                let mut acc = first.to_vec();
+                for &pl in rest {
+                    intersect_sorted_u32_in_place(&mut acc, pl);
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                candidates = SubCands::Owned(acc);
+            }
+        }
+    }
+
+    let mut hits = Vec::with_capacity(lim.min(16));
+    let mut check_doc = |did: usize| -> bool {
+        let doc = &idx.docs[did];
+        if let Some((line, trimmed)) = first_matching_line(&doc.text, needle) {
+            let mut snippet = String::with_capacity(trimmed.len().min(180));
+            write_truncated_chars_into(&mut snippet, trimmed, 180);
+            hits.push(IndexHit {
+                path: doc.path.clone(),
+                line,
+                score: 1.0,
+                snippet,
+            });
+            return hits.len() >= lim;
+        }
+        false
+    };
+    match candidates {
+        SubCands::Borrowed(cands) => {
+            for &did in cands {
+                if check_doc(did as usize) {
+                    break;
+                }
+            }
+        }
+        SubCands::Owned(cands) => {
+            for did in cands {
+                if check_doc(did as usize) {
+                    break;
+                }
+            }
+        }
+        SubCands::All => {
+            for did in 0..idx.docs.len() {
+                if check_doc(did) {
+                    break;
+                }
+            }
+        }
+    }
+    (hits, cpu::now_nanos().saturating_sub(t0) / 1000)
 }
 
 /// Searches the RAM index using Okapi BM25 (`mode = "bm25"`) or trigram-accelerated
@@ -364,7 +467,8 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
         return Err(String::from("empty search query"));
     }
     let lim = limit.clamp(1, 50);
-    let idx = unsafe { (*(&raw const INDEX)).as_ref() }.ok_or_else(|| {
+    let guard = INDEX.lock();
+    let idx = guard.as_ref().ok_or_else(|| {
         String::from("index not built (call index_files or POST /search/index first)")
     })?;
     if idx.docs.is_empty() {
@@ -372,97 +476,13 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
     }
 
     if mode.eq_ignore_ascii_case("substr") || mode.eq_ignore_ascii_case("trigram") {
-        enum SubCands<'a> {
-            All,
-            Borrowed(&'a [u32]),
-            Owned(Vec<u32>),
-        }
-        let nb = needle.as_bytes();
-        let mut candidates = SubCands::All;
-        if nb.len() >= 3 {
-            let mut lists = InlinePostingLists::new();
-            for w in nb.windows(3) {
-                if w[0] >= 0x20
-                    && w[1] >= 0x20
-                    && w[2] >= 0x20
-                    && w[0] < 0x7F
-                    && w[1] < 0x7F
-                    && w[2] < 0x7F
-                {
-                    let key = pack_trigram(
-                        w[0].to_ascii_lowercase(),
-                        w[1].to_ascii_lowercase(),
-                        w[2].to_ascii_lowercase(),
-                    );
-                    let Some(pl) = idx.trigrams.get(&key) else {
-                        return Ok((Vec::new(), cpu::now_nanos().saturating_sub(t0) / 1000));
-                    };
-                    lists.push(pl.as_slice());
-                }
-            }
-            let sorted = lists.sort_and_as_slice();
-            if let Some((&first, rest)) = sorted.split_first() {
-                if rest.is_empty() {
-                    candidates = SubCands::Borrowed(first);
-                } else {
-                    let mut acc = first.to_vec();
-                    for &pl in rest {
-                        intersect_sorted_u32_in_place(&mut acc, pl);
-                        if acc.is_empty() {
-                            break;
-                        }
-                    }
-                    candidates = SubCands::Owned(acc);
-                }
-            }
-        }
-
-        let mut hits = Vec::with_capacity(lim.min(16));
-        let mut check_doc = |did: usize| -> bool {
-            let doc = &idx.docs[did];
-            if let Some((line, trimmed)) = first_matching_line(&doc.text, needle) {
-                let mut snippet = String::with_capacity(trimmed.len().min(180));
-                write_truncated_chars_into(&mut snippet, trimmed, 180);
-                hits.push(IndexHit {
-                    path: doc.path.clone(),
-                    line,
-                    score: 1.0,
-                    snippet,
-                });
-                return hits.len() >= lim;
-            }
-            false
-        };
-        match candidates {
-            SubCands::Borrowed(cands) => {
-                for &did in cands {
-                    if check_doc(did as usize) {
-                        break;
-                    }
-                }
-            }
-            SubCands::Owned(cands) => {
-                for did in cands {
-                    if check_doc(did as usize) {
-                        break;
-                    }
-                }
-            }
-            SubCands::All => {
-                for did in 0..idx.docs.len() {
-                    if check_doc(did) {
-                        break;
-                    }
-                }
-            }
-        }
-        return Ok((hits, cpu::now_nanos().saturating_sub(t0) / 1000));
+        return Ok(query_substr_locked(idx, needle, lim, t0));
     }
 
     // Okapi BM25 ranking (k1 = 1.2, b = 0.75) with exact-substring bonus.
     let qterms = QueryTermsBuf::tokenize(needle);
     if qterms.is_empty() {
-        return query(needle, "substr", lim);
+        return Ok(query_substr_locked(idx, needle, lim, t0));
     }
 
     let n_docs = idx.docs.len() as f64;
@@ -580,15 +600,15 @@ pub fn format_hits_text(q: &str, mode: &str, query_us: u64, hits: &[IndexHit]) -
         }
         write_search_hits_text_into(&mut out, q, mode, query_us, &views[..hits.len()]);
     } else {
-        let views: Vec<SearchHitTextView<'_>> = hits
-            .iter()
-            .map(|h| SearchHitTextView {
+        let mut views = Vec::with_capacity(hits.len());
+        for h in hits {
+            views.push(SearchHitTextView {
                 path: &h.path,
                 line: h.line,
                 score: h.score,
                 snippet: &h.snippet,
-            })
-            .collect();
+            });
+        }
         write_search_hits_text_into(&mut out, q, mode, query_us, &views);
     }
     out

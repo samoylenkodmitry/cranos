@@ -106,6 +106,7 @@ pub mod kernel_core_npt_fat32_hotpath;
 pub mod kernel_bridge_winagent_net_hotpath;
 pub mod kernel_audio_acpi_native_hotpath;
 pub mod kernel_core_loop_hotpath;
+pub mod kernel_desk_winhost_llmsess_hotpath;
 pub mod kernel_desktop_reg_wififw_hotpath;
 pub mod kernel_driver_build_intents_hotpath;
 pub mod kernel_gpubridge_shell_files_drv_bld_hotpath;

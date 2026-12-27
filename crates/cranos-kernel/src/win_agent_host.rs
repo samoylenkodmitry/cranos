@@ -14,10 +14,10 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::guest_eth::GuestEthBridge;
 use cranos_runtime::guest_tcp::{LocalTcpServer, TcpEvent, WIN_AGENT_TCP_PORT};
 use cranos_runtime::kernel_bridge_winagent_net_hotpath::with_reconnect_proofs_and_receipts;
+use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{WinLinkEntry, WinLinkTable};
 use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     build_unmap_meta_v2, clear_with_bounded_retention, derive_win_app_label,
     encode_heartbeat_ack_frame, encode_heartbeat_frame, encode_hello_ack_frame,
@@ -89,13 +89,6 @@ pub struct WinAgentTelemetry {
     pub last_launch_error: String,
 }
 
-#[derive(Clone, Debug)]
-struct MappedWinLink {
-    local_win_id: u32,
-    host_id: HostWindowId,
-    host_token: u64,
-}
-
 /// Queues a per-application launch into the active Windows 11 VM's multi-window agent.
 /// Rejects empty commands and refuses enqueueing into a desktop-only VM (`agent_mode == false`)
 /// unless `allow_before_boot` is set by the atomic cold-start launcher.
@@ -165,11 +158,11 @@ pub fn take_launch_failure_notice() -> Option<String> {
 /// No guest comes for the waiting programs. The desktop names the first one and the reason.
 pub fn drop_waiting(why: &str) {
     let mut q = QUEUE.lock();
-    let first = q.launches.pending().next().map(|(_, label)| String::from(label));
-    if let Some(label) = first {
-        q.not_opened = Some(cranos_runtime::user_message::app_launch_failure(&label, why));
+    let queue = &mut *q;
+    if let Some((_, label)) = queue.launches.pending().next() {
+        queue.not_opened = Some(cranos_runtime::user_message::app_launch_failure(label, why));
     }
-    q.launches.clear();
+    queue.launches.clear();
 }
 
 /// A program waits or has a window in the running guest.
@@ -302,11 +295,12 @@ pub struct WinAgentHost {
     active_session_gen: Option<SessionGen>,
     active_agent_gen: Option<AgentGen>,
     active_negotiated_caps: u32,
-    local_to_host: Vec<MappedWinLink>,
+    local_to_host: WinLinkTable,
     held_raw_desktop_keys: Vec<u32>,
     pending_desktop_key_releases: Vec<u32>,
     pending_agent_key_releases: VecDeque<(u32, u64, u32)>,
     rx_frame: AgentFrame,
+    rx_scratch: Vec<u8>,
     tx_scratch: Vec<u8>,
     last_heartbeat_tx_ns: u64,
     /// The look of the desktop that the agent has, or 0.
@@ -348,11 +342,12 @@ impl WinAgentHost {
             active_session_gen: None,
             active_agent_gen: None,
             active_negotiated_caps: 0,
-            local_to_host: Vec::new(),
+            local_to_host: WinLinkTable::new(),
             held_raw_desktop_keys: Vec::new(),
             pending_desktop_key_releases: Vec::new(),
             pending_agent_key_releases: VecDeque::new(),
             rx_frame: AgentFrame::Heartbeat { millis: 0 },
+            rx_scratch: Vec::new(),
             tx_scratch: Vec::new(),
             last_heartbeat_tx_ns: 0,
             look: 0,
@@ -401,6 +396,7 @@ impl WinAgentHost {
         self.pending_desktop_key_releases.clear();
         self.pending_agent_key_releases.clear();
         self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
+        clear_with_bounded_retention(&mut self.rx_scratch, 64 * 1024);
         clear_with_bounded_retention(&mut self.tx_scratch, 4096);
         self.ctrl.on_vm_stopped();
         clear_global_state_for_binding(b);
@@ -487,6 +483,7 @@ impl WinAgentHost {
         self.pending_desktop_key_releases.clear();
         self.pending_agent_key_releases.clear();
         self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
+        clear_with_bounded_retention(&mut self.rx_scratch, 64 * 1024);
         clear_with_bounded_retention(&mut self.tx_scratch, 4096);
     }
 
@@ -534,11 +531,7 @@ impl WinAgentHost {
             if open {
                 let agent_releases = self.ctrl.open_recovery_desktop();
                 for (host_id, evdev_code) in agent_releases {
-                    if let Some(link) = self
-                        .local_to_host
-                        .iter()
-                        .find(|l| l.host_id == host_id)
-                    {
+                    if let Some(link) = self.local_to_host.find_by_host(host_id) {
                         let entry = (link.local_win_id, link.host_token, evdev_code);
                         if !self.pending_agent_key_releases.contains(&entry) {
                             self.pending_agent_key_releases.push_back(entry);
@@ -589,11 +582,14 @@ impl WinAgentHost {
         //    complete buffered frames on subsequent polls even when no new TCP bytes arrived
         //    (preventing >32-frame coalesced bursts from stalling in the decoder buffer).
         if self.tcp.has_rx_bytes() {
-            let chunk = self.tcp.take_rx_bytes(256 * 1024);
-            if let Err(err) = self.decoder.push_bytes(&chunk) {
+            self.tcp.take_rx_bytes_into(256 * 1024, &mut self.rx_scratch);
+            if let Err(err) = self.decoder.push_bytes(&self.rx_scratch) {
                 kprintln!("[win-agent] stream error on push ({err:?}) — resetting TCP");
+                self.rx_scratch.clear();
                 self.tcp.force_reset();
                 self.handle_disconnect(binding);
+            } else {
+                self.rx_scratch.clear();
             }
         }
         if self.tcp.is_connected() && self.decoder.buffered_bytes() > 0 {
@@ -692,11 +688,7 @@ impl WinAgentHost {
                     }
                     let kind = ev.kind();
                     let local_win_id = ev.local_win_id();
-                    let host_id = self
-                        .local_to_host
-                        .iter()
-                        .find(|l| l.local_win_id == local_win_id && l.host_token == ev.r8)
-                        .map(|l| l.host_id);
+                    let host_id = self.local_to_host.lookup_host_id(local_win_id, ev.r8);
                     let allow = if kind == KEY {
                         matches!(
                             self.ctrl.route_key(ev.a(), ev.b() != 0, host_id),
@@ -806,7 +798,7 @@ impl WinAgentHost {
             return;
         };
         let numbered = (self.active_negotiated_caps & CAP_FRAME_REQUEST) != 0;
-        for link in &self.local_to_host {
+        for link in self.local_to_host.as_slice() {
             live_window::set_v2_window_numbered_resizes(b, link.host_id, numbered);
         }
     }
@@ -818,6 +810,7 @@ impl WinAgentHost {
         self.look = 0;
         self.pending_agent_key_releases.clear();
         self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
+        clear_with_bounded_retention(&mut self.rx_scratch, 64 * 1024);
         clear_with_bounded_retention(&mut self.tx_scratch, 4096);
         self.ctrl.on_agent_disconnected();
     }
@@ -827,7 +820,7 @@ impl WinAgentHost {
             self.local_to_host.clear();
             return;
         };
-        for link in self.local_to_host.drain(..) {
+        for link in self.local_to_host.drain_all() {
             let unmap = build_unmap_meta_v2(link.local_win_id, link.host_token);
             let _ = live_window::handle_meta_v2_result(b, &unmap);
             self.ctrl.unmap_window(link.host_id);
@@ -885,19 +878,14 @@ impl WinAgentHost {
                     );
                     if let Some(b) = binding {
                         for retired in &summary.retired_host_ids {
-                            if let Some(pos) =
-                                self.local_to_host.iter().position(|l| l.host_id == *retired)
-                            {
-                                let link = self.local_to_host.swap_remove(pos);
+                            if let Some(link) = self.local_to_host.remove_first_by_host(*retired) {
                                 let unmap = build_unmap_meta_v2(link.local_win_id, link.host_token);
                                 let _ = live_window::handle_meta_v2_result(b, &unmap);
                             }
                         }
                     }
                     for survived in &summary.survived_host_ids {
-                        if let Some(link) =
-                            self.local_to_host.iter().find(|l| l.host_id == *survived)
-                        {
+                        if let Some(link) = self.local_to_host.find_by_host(*survived) {
                             if let Some(b) = binding {
                                 live_window::set_v2_window_numbered_resizes(
                                     b,
@@ -993,9 +981,7 @@ impl WinAgentHost {
                             sgen,
                             *proof,
                         );
-                        self.local_to_host
-                            .retain(|l| l.local_win_id != meta.local_win_id);
-                        self.local_to_host.push(MappedWinLink {
+                        self.local_to_host.insert_or_replace(WinLinkEntry {
                             local_win_id: meta.local_win_id,
                             host_id,
                             host_token,
@@ -1013,7 +999,7 @@ impl WinAgentHost {
                         );
                     }
                     MetaResultV2::Unmapped(host_id) => {
-                        self.local_to_host.retain(|l| l.host_id != host_id);
+                        self.local_to_host.remove_all_by_host(host_id);
                         self.ctrl.unmap_window(host_id);
                         kprintln!(
                             "[win-agent] unmapped local={} host={}",

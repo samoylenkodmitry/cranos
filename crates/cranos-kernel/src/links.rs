@@ -18,7 +18,7 @@ use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
     LinkDialogMeta, compute_link_dialog_rect, link_dialog_cache_matches,
 };
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::program_types::opens_of;
+use cranos_runtime::program_types::{Opens, opens_of};
 use cranos_runtime::system_config::container_key_eq;
 use cranos_shell::controls::Action;
 use cranos_shell::link::{HEIGHT, LinkAnswers, LinkText, WIDTH};
@@ -229,8 +229,8 @@ fn open_in_container(
         return Ok(());
     }
     let temporary = system_config::default_temporary(entry);
-    let takes_links =
-        image == Image::Unreadable || opens_of(&app_registry::program_types(), entry).is_some();
+    let takes_links = image == Image::Unreadable
+        || opens_of(&app_registry::program_types(), entry).is_some_and(Opens::is_told);
     let started = if takes_links {
         intents::check_not_running(index, entry)?;
         tools::start_guest_with_link(index, temporary, address.clone())

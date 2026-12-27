@@ -34,7 +34,9 @@ use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
     ext4_inode_needs_ext_cache, find_ext4_suffixed_inode,
 };
 use cranos_runtime::linux_app::image_disk;
-use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
+use cranos_runtime::program_types::{
+    MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_TYPES_BYTES, ProgramTypes, listed_by_entries,
+};
 use cranos_runtime::storage_fs_hotpath::{
     Ext4DirEntryIter, PathComponents, TextPreviewWindow, ascii_contains_ignore_case,
     find_ext4_dir_entry_multi_block, peek_gguf_metadata_borrowed, scan_ext4_etc_markers,
@@ -1801,7 +1803,7 @@ pub struct DiscoveredContainerImage {
     pub has_vr_audio: bool,
     /// The image brings the prepared folder for Windows programs.
     pub runs_windows_programs: bool,
-    /// What the packages say about the files of the programs. Empty for an image from an older builder.
+    /// What the packages say about the files of the programs. A program of an older image can be missing.
     pub program_types: Vec<ProgramTypes>,
 }
 
@@ -1911,6 +1913,43 @@ fn nested_read_dir_bytes_into(
     nested_read_bytes_into(file, sb, &inode, out)
 }
 
+fn nested_read_text(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    ino: u32,
+    most: usize,
+) -> Option<String> {
+    let inode = nested_read_inode(file, sb, ino)
+        .filter(|inode| inode.is_regular() && inode.size as usize <= most)?;
+    let mut bytes = Vec::new();
+    nested_read_bytes_into(file, sb, &inode, &mut bytes)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// The desktop entries that the packages brought into a container image.
+fn nested_desktop_entries(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    scratch: &mut Vec<u8>,
+) -> Vec<String> {
+    let folder = ["usr", "share", "applications"]
+        .iter()
+        .try_fold(ROOT_INO, |ino, name| {
+            nested_find_child_with_buf(file, sb, ino, name.as_bytes(), scratch)
+        });
+    if folder
+        .and_then(|ino| nested_read_dir_bytes_into(file, sb, ino, scratch))
+        .is_none()
+    {
+        return Vec::new();
+    }
+    Ext4DirEntryIter::new(scratch, sb.block_size as usize)
+        .filter(|(_, name)| name.ends_with(b".desktop"))
+        .take(MAX_ENTRIES)
+        .filter_map(|(ino, _)| nested_read_text(file, sb, ino, MAX_ENTRY_BYTES))
+        .collect()
+}
+
 fn nested_find_child_with_buf(
     file: &mut crate::svm_mmio::GuestDiskFile,
     sb: &Ext4Super,
@@ -1984,6 +2023,23 @@ fn inspect_container_image(
                     }
                 } else {
                     program_types.push(ProgramTypes::new(&image, stem, None));
+                }
+            }
+        } else {
+            let scripts: Vec<_> = programs
+                .iter()
+                .map(|stem| find_ext4_suffixed_inode(&dir_scratch, bs, stem, ".sh"))
+                .collect();
+            let entries = nested_desktop_entries(&mut file, &sb, &mut dir_scratch);
+            for (stem, ino) in programs.iter().zip(scripts) {
+                let script =
+                    ino.and_then(|ino| nested_read_text(&mut file, &sb, ino, MAX_ENTRY_BYTES));
+                if let Some(opens) = script.and_then(|text| listed_by_entries(&text, &entries)) {
+                    program_types.push(ProgramTypes {
+                        image: image.clone(),
+                        program: stem.clone(),
+                        opens,
+                    });
                 }
             }
         }

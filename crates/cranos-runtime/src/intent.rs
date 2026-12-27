@@ -730,19 +730,16 @@ fn same_container_key(a: &Entry, b: &Entry) -> bool {
 
 fn score_catalog_entry(
     media: MediaType,
-    verb: IntentVerb,
     entry: &Entry,
     programs: &[ProgramTypes],
 ) -> Option<u8> {
     if entry.vrbus || entry.vr_grant.is_some() || !(entry.allow_grants || media.is_link()) {
         return None;
     }
-    let score = match opens_of(programs, entry) {
-        None => container_affinity(media, verb, entry),
-        Some(Opens::Types(types)) if types.is_empty() => container_affinity(media, verb, entry),
-        Some(opens) => package_affinity(media, opens),
-    };
-    if media.is_link() && !opens_link(media, score, entry) {
+    let opens = opens_of(programs, entry);
+    // Nobody knows what a program without data opens. A person can still choose it.
+    let score = opens.map_or(1, |opens| package_affinity(media, opens));
+    if media.is_link() && !opens_link(media, score, entry, opens) {
         return None;
     }
     Some(score)
@@ -786,7 +783,7 @@ pub fn resolve_default_media(
     let mut overflow_seen: Vec<usize> = Vec::new();
 
     for (idx, entry) in catalog.iter().enumerate() {
-        let Some(score) = score_catalog_entry(media, verb, entry, programs) else {
+        let Some(score) = score_catalog_entry(media, entry, programs) else {
             continue;
         };
         let already = if overflow_seen.is_empty() {
@@ -1067,7 +1064,7 @@ pub fn resolve_media_into(
     let mut stack_len = 0usize;
     scratch.scored_scratch.clear();
     for (idx, entry) in catalog.iter().enumerate() {
-        let Some(score) = score_catalog_entry(media, verb, entry, programs) else {
+        let Some(score) = score_catalog_entry(media, entry, programs) else {
             continue;
         };
         let dup = if scratch.scored_scratch.is_empty() {
@@ -1335,116 +1332,13 @@ fn package_affinity(media: MediaType, opens: &Opens) -> u8 {
     }
 }
 
-// A link is offered only to a program that opens its scheme. A web page also needs the network.
-fn opens_link(media: MediaType, score: u8, entry: &Entry) -> bool {
-    score >= 3 && (media != MediaType::WebLink || entry.web)
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
-fn is_browser_entry(prog: &str, label: &str) -> bool {
-    contains_ascii_ignore_case(prog, "chrome")
-        || contains_ascii_ignore_case(prog, "chromium")
-        || contains_ascii_ignore_case(prog, "firefox")
-        || contains_ascii_ignore_case(prog, "web")
-        || contains_ascii_ignore_case(label, "chrome")
-        || contains_ascii_ignore_case(label, "browser")
-}
-
-fn is_editor_entry(prog: &str) -> bool {
-    contains_ascii_ignore_case(prog, "code")
-        || contains_ascii_ignore_case(prog, "vim")
-        || contains_ascii_ignore_case(prog, "nvim")
-        || contains_ascii_ignore_case(prog, "gedit")
-        || contains_ascii_ignore_case(prog, "kate")
-}
-
-// Guesses from the program name. Only an image from an older builder needs this.
-fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
-    let prog = entry.program();
-    let label = &entry.label;
-
-    if verb == IntentVerb::Edit && is_editor_entry(prog) {
-        return 3;
-    }
+// A link is offered only to a program that opens its scheme. A web page also needs the network. An older image can
+// hold a browser without data, so a person can choose a program of it that has the network. Such an image gets a
+// link as a small page. A mail program cannot use this page.
+fn opens_link(media: MediaType, score: u8, entry: &Entry, opens: Option<&Opens>) -> bool {
     match media {
-        MediaType::Directory => {
-            let is_file_manager = contains_ascii_ignore_case(prog, "ranger")
-                || contains_ascii_ignore_case(prog, "mc")
-                || contains_ascii_ignore_case(prog, "yazi")
-                || contains_ascii_ignore_case(prog, "lf")
-                || contains_ascii_ignore_case(prog, "vifm")
-                || contains_ascii_ignore_case(prog, "nautilus")
-                || contains_ascii_ignore_case(prog, "dolphin")
-                || contains_ascii_ignore_case(prog, "thunar")
-                || contains_ascii_ignore_case(label, "file manager")
-                || contains_ascii_ignore_case(label, "ranger");
-            if is_file_manager {
-                3
-            } else if is_browser_entry(prog, label) {
-                2
-            } else {
-                1
-            }
-        }
-        MediaType::Html | MediaType::WebLink => {
-            if is_browser_entry(prog, label) {
-                3
-            } else {
-                1
-            }
-        }
-        MediaType::Pdf => {
-            let is_pdf = contains_ascii_ignore_case(prog, "evince")
-                || contains_ascii_ignore_case(prog, "zathura")
-                || contains_ascii_ignore_case(prog, "okular")
-                || is_browser_entry(prog, label);
-            if is_pdf { 3 } else { 1 }
-        }
-        m if m.is_audio() => {
-            let is_audio = contains_ascii_ignore_case(prog, "audacious")
-                || contains_ascii_ignore_case(prog, "mpv")
-                || contains_ascii_ignore_case(prog, "vlc")
-                || contains_ascii_ignore_case(label, "audio")
-                || contains_ascii_ignore_case(label, "music");
-            if is_audio {
-                3
-            } else if is_browser_entry(prog, label) {
-                2
-            } else {
-                1
-            }
-        }
-        m if m.is_video() => {
-            let is_video = contains_ascii_ignore_case(prog, "mpv")
-                || contains_ascii_ignore_case(prog, "vlc")
-                || contains_ascii_ignore_case(prog, "ffplay")
-                || is_browser_entry(prog, label);
-            if is_video { 3 } else { 1 }
-        }
-        m if m.is_image() => {
-            let is_image = contains_ascii_ignore_case(prog, "gimp")
-                || contains_ascii_ignore_case(prog, "feh")
-                || contains_ascii_ignore_case(prog, "eog")
-                || contains_ascii_ignore_case(prog, "loupe")
-                || contains_ascii_ignore_case(prog, "imv")
-                || is_browser_entry(prog, label);
-            if is_image { 2 } else { 1 }
-        }
-        MediaType::SourceCode | MediaType::PlainText | MediaType::Markdown
-            if is_editor_entry(prog) =>
-        {
-            2
-        }
-        _ => 1,
+        MediaType::WebLink => entry.web && (score >= 3 || opens.is_none()),
+        _ => score >= 3 && opens.is_some_and(Opens::is_told),
     }
 }
 

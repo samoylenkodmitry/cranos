@@ -687,7 +687,7 @@ jobs:
       - name: Install QEMU and firmware
         id: qemu
         run: |
-          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf e2fsprogs
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf e2fsprogs dosfstools
           test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
           test -r /dev/kvm && test -w /dev/kvm || { echo "KVM is not available"; exit 1; }
       - name: Verify task windows, inference and process recovery

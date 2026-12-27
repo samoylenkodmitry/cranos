@@ -442,15 +442,56 @@ pub fn encoded_request_ref_len(req: &ServiceRequestRef<'_>) -> Result<usize, Ipc
             headers,
             body,
             ..
-        } => 4usize
-            .saturating_add(checked_len16_field(host.len())?)
-            .saturating_add(checked_len16_field(path.len())?)
-            .saturating_add(2)
-            .saturating_add(headers.wire.len())
-            .saturating_add(checked_len32_field(body.len())?),
+        } => {
+            if usize::from(headers.count) > MAX_HTTP_HEADERS {
+                return Err(IpcCodecError::PayloadTooLarge(usize::from(headers.count)));
+            }
+            4usize
+                .saturating_add(checked_len16_field(host.len())?)
+                .saturating_add(checked_len16_field(path.len())?)
+                .saturating_add(2)
+                .saturating_add(headers.wire.len())
+                .saturating_add(checked_len32_field(body.len())?)
+        }
         ServiceRequestRef::StorageWrite { data, .. } => {
             12usize.saturating_add(checked_len32_field(data.len())?)
         }
+    };
+    if payload_len > SERVICE_IPC_MAX_PAYLOAD {
+        return Err(IpcCodecError::PayloadTooLarge(payload_len));
+    }
+    Ok(SERVICE_IPC_HEADER_LEN + payload_len)
+}
+
+fn encoded_response_ref_len(resp: &ServiceResponseRef<'_>) -> Result<usize, IpcCodecError> {
+    let payload_len = match resp {
+        ServiceResponseRef::Ack => 0,
+        ServiceResponseRef::PreferencesValue(None) => 1,
+        ServiceResponseRef::PreferencesValue(Some(v)) => {
+            1usize.saturating_add(checked_len32_field(v.len())?)
+        }
+        ServiceResponseRef::PreferencesKeys(keys) => {
+            if (keys.count as usize) > MAX_PREFS_NAMESPACE_KEYS {
+                return Err(IpcCodecError::PayloadTooLarge(keys.count as usize));
+            }
+            4usize.saturating_add(keys.wire.len())
+        }
+        ServiceResponseRef::StreamOpened { .. }
+        | ServiceResponseRef::CameraLeaseAcquired { .. } => 12,
+        ServiceResponseRef::BytesTransferred(_) => 4,
+        ServiceResponseRef::DataChunk(b) => checked_len32_field(b.len())?,
+        ServiceResponseRef::CameraFrameAcquired { bytes, .. } => {
+            24usize.saturating_add(checked_len32_field(bytes.len())?)
+        }
+        ServiceResponseRef::TlsHttpResponse { headers, body, .. } => {
+            if usize::from(headers.count) > MAX_HTTP_HEADERS {
+                return Err(IpcCodecError::PayloadTooLarge(usize::from(headers.count)));
+            }
+            4usize
+                .saturating_add(headers.wire.len())
+                .saturating_add(checked_len32_field(body.len())?)
+        }
+        ServiceResponseRef::StorageInfo { .. } => 17,
     };
     if payload_len > SERVICE_IPC_MAX_PAYLOAD {
         return Err(IpcCodecError::PayloadTooLarge(payload_len));
@@ -1839,7 +1880,9 @@ pub fn encode_request_ref_vec_into(
     if req_id == 0 {
         return Err(IpcCodecError::InvalidRequestId);
     }
+    let cap = encoded_request_ref_len(req)?;
     out.clear();
+    out.reserve(cap);
     let mut sink = VecRefSink(out);
     let header = ServiceIpcHeader {
         magic: CRANOS_ABI_IPC_MAGIC,
@@ -2143,7 +2186,17 @@ pub fn encode_response_ref_vec_into(
     out: &mut Vec<u8>,
 ) -> Result<(), IpcCodecError> {
     let status = validate_response_envelope(req_id, kind, op, result.as_ref().err().copied())?;
+    let cap = match result {
+        Ok(resp) => {
+            if !response_ref_matches_op(kind, op, resp) {
+                return Err(IpcCodecError::UnsupportedOp { kind, op });
+            }
+            encoded_response_ref_len(resp)?
+        }
+        Err(_) => SERVICE_IPC_HEADER_LEN,
+    };
     out.clear();
+    out.reserve(cap);
     let mut sink = VecRefSink(out);
     let header = ServiceIpcHeader {
         magic: CRANOS_ABI_IPC_MAGIC,
@@ -2643,6 +2696,25 @@ pub trait ServiceProvider {
             self.on_tls_http(proc_id, method, host, port, path, &owned, body)
         }
     }
+
+    /// Buffer-reusing variant of [`Self::on_tls_http_ref`] that writes status, headers, and body
+    /// directly into caller-owned `reply_out` (preserving existing `headers`/`body` capacities)
+    /// for zero steady-state heap allocations on mediated TLS HTTP IPC.
+    #[allow(clippy::too_many_arguments)]
+    fn on_tls_http_into(
+        &mut self,
+        proc_id: u64,
+        method: HttpMethod,
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: HttpHeadersRef<'_>,
+        body: &[u8],
+        reply_out: &mut TlsHttpReply,
+    ) -> Result<(), i64> {
+        *reply_out = self.on_tls_http_ref(proc_id, method, host, port, path, headers, body)?;
+        Ok(())
+    }
 }
 
 /// Default provider used when callers drive [`ServiceBroker::dispatch_frame`] directly.
@@ -2771,6 +2843,7 @@ pub struct ServiceBroker {
     camera_leases: BTreeMap<u64, CameraLeaseState>,
     camera_feeds: BTreeMap<u32, VecDeque<CameraFrame>>,
     recycled_camera_bufs: Vec<Vec<u8>>,
+    tls_reply_scratch: TlsHttpReply,
     storage_objects: BTreeMap<u64, ScopedStorageState>,
     requests_handled: u64,
     unauthorized_attempts: u64,
@@ -2801,6 +2874,11 @@ impl ServiceBroker {
             camera_leases: BTreeMap::new(),
             camera_feeds: BTreeMap::new(),
             recycled_camera_bufs: Vec::new(),
+            tls_reply_scratch: TlsHttpReply {
+                status_code: 0,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
             storage_objects: BTreeMap::new(),
             requests_handled: 0,
             unauthorized_attempts: 0,
@@ -3579,20 +3657,41 @@ impl ServiceBroker {
                 headers,
                 body,
             } => {
-                match self.exec_tls_http_flex(
+                match self.exec_tls_http_into(
                     proc_id,
                     method,
                     host,
                     port,
                     path,
-                    None,
                     headers,
                     body,
                     provider,
                     usize::MAX,
                 ) {
-                    Ok(resp) => {
-                        encode_response_vec_into(req_id, kind, op, &Ok(resp), out)?;
+                    Ok(()) => {
+                        let cap = encoded_tls_reply_len(&self.tls_reply_scratch)?;
+                        out.clear();
+                        out.reserve(cap);
+                        let mut sink = VecRefSink(out);
+                        let header = ServiceIpcHeader {
+                            magic: CRANOS_ABI_IPC_MAGIC,
+                            version: CRANOS_ABI_IPC_VERSION,
+                            kind,
+                            op,
+                            flags: SERVICE_IPC_FLAG_RESPONSE,
+                            reserved: 0,
+                            req_id,
+                            status: 0,
+                            payload_len: 0,
+                        };
+                        if let Err(err) = encode_frame_into_sink(&mut sink, header, |s| {
+                            s.write_u16(self.tls_reply_scratch.status_code)?;
+                            s.write_headers(&self.tls_reply_scratch.headers)?;
+                            s.write_len32_bytes(&self.tls_reply_scratch.body)
+                        }) {
+                            sink.0.clear();
+                            return Err(err);
+                        }
                         self.requests_handled = self.requests_handled.saturating_add(1);
                         Ok(())
                     }
@@ -4027,12 +4126,28 @@ impl ServiceBroker {
         else {
             unreachable!();
         };
-        let outcome = self.exec_tls_http_flex(
-            proc_id, *method, host, *port, path, None, *headers, body, provider, out_len,
+        let outcome = self.exec_tls_http_into(
+            proc_id, *method, host, *port, path, *headers, body, provider, out_len,
         );
         match outcome {
-            Ok(resp) => {
-                let n = encode_response_into(req_id, kind, op, &Ok(resp), out)?;
+            Ok(()) => {
+                let mut sink = SliceSink { buf: out, pos: 0 };
+                let header = ServiceIpcHeader {
+                    magic: CRANOS_ABI_IPC_MAGIC,
+                    version: CRANOS_ABI_IPC_VERSION,
+                    kind,
+                    op,
+                    flags: SERVICE_IPC_FLAG_RESPONSE,
+                    reserved: 0,
+                    req_id,
+                    status: 0,
+                    payload_len: 0,
+                };
+                let n = encode_frame_into_sink(&mut sink, header, |s| {
+                    s.write_u16(self.tls_reply_scratch.status_code)?;
+                    s.write_headers(&self.tls_reply_scratch.headers)?;
+                    s.write_len32_bytes(&self.tls_reply_scratch.body)
+                })?;
                 self.requests_handled = self.requests_handled.saturating_add(1);
                 Ok(n)
             }
@@ -4850,7 +4965,7 @@ impl ServiceBroker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_tls_http_flex(
+    fn authorize_tls_http_request(
         &self,
         proc_id: u64,
         method: HttpMethod,
@@ -4860,9 +4975,9 @@ impl ServiceBroker {
         owned_headers: Option<&[(String, String)]>,
         wire_headers: HttpHeadersRef<'_>,
         body: &[u8],
-        provider: &mut dyn ServiceProvider,
         out_len: usize,
-    ) -> Result<ServiceResponse, DispatchIntoErr> {
+        host_buf: &mut [u8; MAX_HTTP_HOST_LEN],
+    ) -> Result<(usize, usize), DispatchIntoErr> {
         if port == 0 || !is_valid_http_path(path) {
             return Err(DispatchIntoErr::Errno(EINVAL));
         }
@@ -4897,9 +5012,9 @@ impl ServiceBroker {
             }
         }
 
-        let mut host_buf = [0u8; MAX_HTTP_HOST_LEN];
         let norm_host =
-            normalize_host_into_buf(host, &mut host_buf).ok_or(DispatchIntoErr::Errno(EINVAL))?;
+            normalize_host_into_buf(host, host_buf).ok_or(DispatchIntoErr::Errno(EINVAL))?;
+        let norm_host_len = norm_host.len();
 
         let mut host_matched = false;
         let mut selected: Option<(usize, usize)> = None;
@@ -4944,26 +5059,88 @@ impl ServiceBroker {
                 available: out_len,
             }));
         }
+        Ok((norm_host_len, max_resp_bytes))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn exec_tls_http_into(
+        &mut self,
+        proc_id: u64,
+        method: HttpMethod,
+        host: &str,
+        port: u16,
+        path: &str,
+        wire_headers: HttpHeadersRef<'_>,
+        body: &[u8],
+        provider: &mut dyn ServiceProvider,
+        out_len: usize,
+    ) -> Result<(), DispatchIntoErr> {
+        let mut host_buf = [0u8; MAX_HTTP_HOST_LEN];
+        let (norm_host_len, max_resp_bytes) = self.authorize_tls_http_request(
+            proc_id,
+            method,
+            host,
+            port,
+            path,
+            None,
+            wire_headers,
+            body,
+            out_len,
+            &mut host_buf,
+        )?;
+        let norm_host = core::str::from_utf8(&host_buf[..norm_host_len])
+            .map_err(|_| DispatchIntoErr::Errno(EINVAL))?;
+        provider
+            .on_tls_http_into(
+                proc_id,
+                method,
+                norm_host,
+                port,
+                path,
+                wire_headers,
+                body,
+                &mut self.tls_reply_scratch,
+            )
+            .map_err(DispatchIntoErr::Errno)?;
+        validate_tls_reply(&self.tls_reply_scratch, max_resp_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_tls_http_flex(
+        &self,
+        proc_id: u64,
+        method: HttpMethod,
+        host: &str,
+        port: u16,
+        path: &str,
+        owned_headers: Option<&[(String, String)]>,
+        wire_headers: HttpHeadersRef<'_>,
+        body: &[u8],
+        provider: &mut dyn ServiceProvider,
+        out_len: usize,
+    ) -> Result<ServiceResponse, DispatchIntoErr> {
+        let mut host_buf = [0u8; MAX_HTTP_HOST_LEN];
+        let (norm_host_len, max_resp_bytes) = self.authorize_tls_http_request(
+            proc_id,
+            method,
+            host,
+            port,
+            path,
+            owned_headers,
+            wire_headers,
+            body,
+            out_len,
+            &mut host_buf,
+        )?;
+        let norm_host = core::str::from_utf8(&host_buf[..norm_host_len])
+            .map_err(|_| DispatchIntoErr::Errno(EINVAL))?;
         let reply = if let Some(h) = owned_headers {
             provider.on_tls_http(proc_id, method, norm_host, port, path, h, body)
         } else {
             provider.on_tls_http_ref(proc_id, method, norm_host, port, path, wire_headers, body)
         }
         .map_err(DispatchIntoErr::Errno)?;
-        if reply.headers.len() > MAX_HTTP_HEADERS
-            || reply
-                .headers
-                .iter()
-                .any(|(k, v)| !is_valid_http_header_name(k) || !is_valid_http_header_value(v))
-        {
-            return Err(DispatchIntoErr::Errno(EIO));
-        }
-        let resp_bytes = total_http_bytes(0, &reply.headers, reply.body.len())
-            .map_err(DispatchIntoErr::Errno)?;
-        if resp_bytes > max_resp_bytes {
-            return Err(DispatchIntoErr::Errno(ENOSPC));
-        }
+        validate_tls_reply(&reply, max_resp_bytes)?;
         Ok(ServiceResponse::TlsHttpResponse {
             status_code: reply.status_code,
             headers: reply.headers,
@@ -5141,6 +5318,40 @@ fn trim_mic_to_capacity(buf: &mut MicBuffer, capacity_bytes: usize) {
 enum DispatchIntoErr {
     Ipc(IpcCodecError),
     Errno(i64),
+}
+
+fn validate_tls_reply(reply: &TlsHttpReply, max_resp_bytes: usize) -> Result<(), DispatchIntoErr> {
+    if reply.headers.len() > MAX_HTTP_HEADERS
+        || reply
+            .headers
+            .iter()
+            .any(|(k, v)| !is_valid_http_header_name(k) || !is_valid_http_header_value(v))
+    {
+        return Err(DispatchIntoErr::Errno(EIO));
+    }
+    let resp_bytes =
+        total_http_bytes(0, &reply.headers, reply.body.len()).map_err(DispatchIntoErr::Errno)?;
+    if resp_bytes > max_resp_bytes {
+        return Err(DispatchIntoErr::Errno(ENOSPC));
+    }
+    Ok(())
+}
+
+fn encoded_tls_reply_len(reply: &TlsHttpReply) -> Result<usize, IpcCodecError> {
+    if reply.headers.len() > MAX_HTTP_HEADERS {
+        return Err(IpcCodecError::PayloadTooLarge(reply.headers.len()));
+    }
+    let mut n = 4usize;
+    for (k, v) in &reply.headers {
+        n = n
+            .saturating_add(checked_len16_field(k.len())?)
+            .saturating_add(checked_len16_field(v.len())?);
+    }
+    let payload_len = n.saturating_add(checked_len32_field(reply.body.len())?);
+    if payload_len > SERVICE_IPC_MAX_PAYLOAD {
+        return Err(IpcCodecError::PayloadTooLarge(payload_len));
+    }
+    Ok(SERVICE_IPC_HEADER_LEN + payload_len)
 }
 
 fn total_http_bytes(

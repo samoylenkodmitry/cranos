@@ -8,11 +8,13 @@ use std::rc::Rc;
 use cranos_runtime::file_ops::select::Pick;
 use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
+use cranpose_ui::text::AnnotatedString;
 
 use crate::controls::{
-    Action, ButtonKind, CachedText, ContentBar, FieldText, IconButton, Label, LabelAnnotated,
-    PopUpButton, PushButton, ResultRow, RowButton, Separator, Sidebar, SidebarHeader, SidebarRow,
-    SidebarRowWithButton, TextField, Toolbar,
+    Action, ButtonKind, CachedText, ContentBarAnnotated, FieldTextShared, IconButtonStr,
+    LabelAnnotated, PopUpButtonAnnotated, PushButtonStr, PushButtonWithMod, ResultRowWithMod,
+    RowButton, Separator, Sidebar, SidebarHeaderStr, SidebarLineWithMod,
+    SidebarRowWithButtonShared, TextFieldShared, Toolbar, tagged,
 };
 use crate::icons::{FileIconView, FileKind, Symbol, SymbolView};
 use crate::text_mouse::OnEdit;
@@ -382,7 +384,7 @@ pub fn BrowserView(
                     if places.is_empty() {
                         continue;
                     }
-                    SidebarHeader((*header).into());
+                    SidebarHeaderStr(header);
                     for pi in 0..places.len() {
                         PlaceRow(Rc::clone(&sidebar_state), gi, pi);
                     }
@@ -449,38 +451,78 @@ pub fn BrowserView(
     );
 }
 
+#[derive(Default)]
+struct PlaceRowCache {
+    tag_rc: Option<Rc<str>>,
+    label: CachedText,
+    eject_btn: Option<Rc<RowButton>>,
+}
+
 #[composable]
 fn PlaceRow(state: Rc<Browser>, group_index: usize, place_index: usize) {
     let place = &state.places[group_index].1[place_index];
     let open = place.open.clone();
-    match &place.eject {
-        Some(run) => {
-            let mut tag = String::with_capacity(place.tag.len() + 6);
-            eject_tag_into(&place.tag, &mut tag);
-            let mut name = String::with_capacity(place.name.len() + 6);
-            eject_name_into(&place.name, &mut name);
-            let button = RowButton {
-                tag,
-                name,
-                symbol: Symbol::Eject,
-                run: run.clone(),
-            };
-            SidebarRowWithButton(
-                place.tag.clone(),
-                place.symbol,
-                place.name.clone(),
-                place.selected,
-                open,
-                button,
-            );
-        }
-        None => SidebarRow(
-            place.tag.clone(),
+    let cache = remember(|| RefCell::new(PlaceRowCache::default()));
+    let (tag_rc, label_text, eject_btn) = cache.with(|cell| {
+        let slot = &mut *cell.borrow_mut();
+        let tag_rc = match slot.tag_rc.as_ref() {
+            Some(cached) if &**cached == place.tag.as_str() => Rc::clone(cached),
+            _ => {
+                let rc: Rc<str> = Rc::from(place.tag.as_str());
+                slot.tag_rc = Some(Rc::clone(&rc));
+                rc
+            }
+        };
+        let label_text = slot.label.update_str(&place.name);
+        let eject_btn = match &place.eject {
+            Some(run) => {
+                let reuse = slot.eject_btn.as_ref().is_some_and(|prev| {
+                    prev.run == *run
+                        && prev.tag.len() == place.tag.len() + 6
+                        && prev.tag.starts_with(place.tag.as_str())
+                        && prev.tag.ends_with(":eject")
+                        && prev.name.len() == place.name.len() + 6
+                        && prev.name.starts_with("Eject ")
+                        && prev.name.ends_with(place.name.as_str())
+                });
+                if !reuse {
+                    let mut tag = String::with_capacity(place.tag.len() + 6);
+                    eject_tag_into(&place.tag, &mut tag);
+                    let mut name = String::with_capacity(place.name.len() + 6);
+                    eject_name_into(&place.name, &mut name);
+                    slot.eject_btn = Some(Rc::new(RowButton {
+                        tag,
+                        name,
+                        symbol: Symbol::Eject,
+                        run: run.clone(),
+                    }));
+                }
+                slot.eject_btn.as_ref().map(Rc::clone)
+            }
+            None => {
+                slot.eject_btn = None;
+                None
+            }
+        };
+        (tag_rc, label_text, eject_btn)
+    });
+    match eject_btn {
+        Some(button) => SidebarRowWithButtonShared(
+            tag_rc,
+            place.symbol,
+            label_text,
+            place.selected,
+            open,
+            button,
+        ),
+        None => SidebarLineWithMod(
+            tagged(Modifier::empty(), &*tag_rc),
             place.symbol,
             None,
-            place.name.clone(),
+            label_text,
             place.selected,
-            move || open.run(),
+            6.0,
+            open,
         ),
     }
 }
@@ -491,11 +533,28 @@ fn NoticeBar(state: Rc<Browser>) {
         return;
     };
     let p = palette();
-    let desc = notice.text.clone();
+    let texts = remember(|| {
+        Rc::new(RefCell::new((
+            CachedText::new(),
+            CachedText::new(),
+            Vec::<CachedText>::new(),
+        )))
+    })
+    .with(Rc::clone);
+    let (notice_text, detail_text) = {
+        let mut slot = texts.borrow_mut();
+        let nt = slot.0.update_str(&notice.text);
+        let dt = slot.1.update_str(&notice.detail);
+        slot.2.resize_with(notice.buttons.len(), CachedText::new);
+        for (c, (_, label, _, _)) in slot.2.iter_mut().zip(&notice.buttons) {
+            let _ = c.update_str(label);
+        }
+        (nt, dt)
+    };
     Row(
         Modifier::empty()
             .test_tag("files:notice")
-            .content_description(desc)
+            .content_description(notice_text.text())
             .fill_max_width()
             .background(p.group)
             .padding_symmetric(space::M, space::S),
@@ -504,6 +563,7 @@ fn NoticeBar(state: Rc<Browser>) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let col_state = Rc::clone(&state);
+            let (notice_text, detail_text) = (notice_text.clone(), detail_text.clone());
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default(),
@@ -512,13 +572,13 @@ fn NoticeBar(state: Rc<Browser>) {
                         return;
                     };
                     Text(
-                        notice.text.clone(),
+                        notice_text.clone(),
                         Modifier::empty(),
                         text(p.label, size::BODY),
                     );
-                    if !notice.detail.is_empty() {
-                        Label(
-                            notice.detail.clone(),
+                    if !detail_text.text().is_empty() {
+                        LabelAnnotated(
+                            detail_text.clone(),
                             text(p.label_secondary, size::CAPTION),
                             Modifier::empty(),
                         );
@@ -529,9 +589,16 @@ fn NoticeBar(state: Rc<Browser>) {
                 },
             );
             if let Some(notice) = state.notice.as_ref() {
-                for (tag, label, kind, run) in &notice.buttons {
+                for (idx, (tag, _, kind, run)) in notice.buttons.iter().enumerate() {
                     let run = run.clone();
-                    PushButton((*tag).into(), label.clone(), *kind, true, move || run.run());
+                    let label = texts.borrow().2[idx].clone_shared();
+                    PushButtonWithMod(
+                        tagged(Modifier::empty(), *tag),
+                        label,
+                        *kind,
+                        true,
+                        move || run.run(),
+                    );
                 }
             }
         },
@@ -573,45 +640,49 @@ fn PartBar(part: f32) {
 // Controls in the toolbar. They stand in the row of the caller.
 #[composable]
 fn Tools(state: Rc<Browser>, query_w: f32) {
-    let step = |tag: &str, name: &str, symbol, action: &Option<Action>| {
+    let step = |tag: &'static str, name: &'static str, symbol, action: &Option<Action>| {
         let run = action.clone();
-        IconButton(
-            tag.into(),
-            name.into(),
-            symbol,
-            false,
-            run.is_some(),
-            move || {
-                if let Some(run) = &run {
-                    run.run();
-                }
-            },
-        );
+        IconButtonStr(tag, name, symbol, false, run.is_some(), move || {
+            if let Some(run) = &run {
+                run.run();
+            }
+        });
     };
+    let cache =
+        remember(|| RefCell::new((CachedText::new(), Rc::<str>::from(""), CachedText::new())));
+    let (title_text, query_rc, search_placeholder) = cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let title = slot.0.update_str(&state.title);
+        if &*slot.1 != state.query.as_str() {
+            slot.1 = Rc::from(state.query.as_str());
+        }
+        let ph = slot.2.update_str("Search");
+        (title, Rc::clone(&slot.1), ph)
+    });
     step("files:back", "Back", Symbol::Left, &state.back);
     step("files:forward", "Forward", Symbol::Right, &state.forward);
     step("files:up", "Enclosing folder", Symbol::Up, &state.up);
-    Label(
-        state.title.clone(),
+    LabelAnnotated(
+        title_text,
         strong(palette().label, size::HEADING),
         Modifier::empty()
             .weight(1.0)
             .padding_symmetric(space::S, 0.0),
     );
     let more = state.more.clone();
-    IconButton(
-        "files:more".into(),
-        "Actions".into(),
+    IconButtonStr(
+        "files:more",
+        "Actions",
         Symbol::More,
         false,
         true,
         move || more.run(),
     );
-    TextField(
-        "files:query".into(),
+    TextFieldShared(
+        "files:query",
         Some(Symbol::Search),
-        state.query.clone(),
-        "Search".into(),
+        query_rc,
+        search_placeholder,
         state.cursor,
         Modifier::empty().width(query_w),
         state.edit_query.clone(),
@@ -844,11 +915,18 @@ fn NameField(rows: Rc<[Item]>, index: usize, modifier: Modifier) {
         return;
     };
     let p = palette();
-    let desc = value.clone();
+    let val_cache = remember(|| RefCell::new(Rc::<str>::from("")));
+    let value_rc: Rc<str> = val_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &**slot != value.as_str() {
+            *slot = Rc::from(value.as_str());
+        }
+        Rc::clone(&slot)
+    });
     Row(
         modifier
             .test_tag("files:name")
-            .content_description(desc)
+            .content_description(&*value_rc)
             .height(ROW_H - 4.0)
             .background(p.content)
             .rounded_corners(radius::CONTROL)
@@ -857,13 +935,13 @@ fn NameField(rows: Rc<[Item]>, index: usize, modifier: Modifier) {
             .padding_symmetric(space::XS, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            let Some((value, cursor, on_edit)) = rows[index].edit.as_ref() else {
+            let Some((_, cursor, on_edit)) = rows[index].edit.as_ref() else {
                 return;
             };
             let place = Modifier::empty().weight(1.0);
-            FieldText(
-                value.clone(),
-                String::new(),
+            FieldTextShared(
+                Rc::clone(&value_rc),
+                AnnotatedString::default(),
                 *cursor,
                 size::BODY,
                 on_edit.clone(),
@@ -889,22 +967,61 @@ fn Empty(message: &'static str) {
 }
 
 #[composable]
+fn SearchHitRow(rows: Rc<[Hit]>, index: usize) {
+    let Some(hit) = rows.get(index) else {
+        return;
+    };
+    let open = hit.open.clone();
+    let cache = remember(|| {
+        RefCell::new((
+            String::with_capacity(16),
+            CachedText::new(),
+            CachedText::new(),
+            CachedText::new(),
+        ))
+    });
+    let (tag_mod, name_text, place_text, body_text) = cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        hit_tag_into(index, &mut slot.0);
+        let tag_mod = Modifier::empty().test_tag(slot.0.as_str());
+        let name = slot.1.update_str(&hit.name);
+        let place = slot.2.update_str(&hit.place);
+        let body = slot.3.update_str(&hit.text);
+        (tag_mod, name, place, body)
+    });
+    ResultRowWithMod(
+        tag_mod,
+        name_text,
+        place_text,
+        body_text,
+        index % 2 == 1,
+        move || open.run(),
+    );
+}
+
+#[composable]
 fn SearchResult(state: Rc<Browser>, modifier: Modifier) {
+    let title_cache =
+        remember(|| Rc::new(RefCell::new((String::with_capacity(20), CachedText::new()))))
+            .with(Rc::clone);
     Column(modifier, ColumnSpec::default(), move || {
         let Some(search) = state.search.as_ref() else {
             return;
         };
-        let title = match search {
-            Search::Hits(hits) if hits.len() == 1 => String::from("1 match"),
-            Search::Hits(hits) => {
-                let mut s = String::with_capacity(16);
-                push_count(&mut s, hits.len(), "match", "matches");
-                s
+        let title_text = {
+            let (buf, cached) = &mut *title_cache.borrow_mut();
+            match search {
+                Search::Hits(hits) if hits.len() == 1 => cached.update_str("1 match"),
+                Search::Hits(hits) => {
+                    buf.clear();
+                    push_count(buf, hits.len(), "match", "matches");
+                    cached.update_str(buf.as_str())
+                }
+                Search::NoIndex(_) => cached.update_str("Search"),
             }
-            Search::NoIndex(_) => String::from("Search"),
         };
         let leave = state.stop_search.clone();
-        ContentBar(title, move || LeaveButton(leave.clone()));
+        ContentBarAnnotated(title_text, move || LeaveButton(leave.clone()));
         Separator(space::M);
         match search {
             Search::NoIndex(build) => NoIndex(build.clone()),
@@ -921,19 +1038,7 @@ fn SearchResult(state: Rc<Browser>, modifier: Modifier) {
                     move |list| {
                         let rows = Rc::clone(&hits);
                         list.items(LazyItems::new(hits.len()), move |index| {
-                            if let Some(hit) = rows.get(index) {
-                                let open = hit.open.clone();
-                                let mut tag = String::with_capacity(16);
-                                hit_tag_into(index, &mut tag);
-                                ResultRow(
-                                    tag,
-                                    hit.name.clone(),
-                                    hit.place.clone(),
-                                    hit.text.clone(),
-                                    index % 2 == 1,
-                                    move || open.run(),
-                                );
-                            }
+                            SearchHitRow(Rc::clone(&rows), index);
                         });
                     },
                 );
@@ -962,9 +1067,9 @@ fn NoIndex(build: Action) {
                 text(p.label_secondary, size::CAPTION),
             );
             let build = build.clone();
-            PushButton(
-                "files:index".into(),
-                "Index This Folder".into(),
+            PushButtonStr(
+                "files:index",
+                "Index This Folder",
                 ButtonKind::Primary,
                 true,
                 move || build.run(),
@@ -976,9 +1081,9 @@ fn NoIndex(build: Action) {
 // Button that brings the list back.
 #[composable]
 fn LeaveButton(leave: Action) {
-    PushButton(
-        "files:list".into(),
-        "Show Folder".into(),
+    PushButtonStr(
+        "files:list",
+        "Show Folder",
         ButtonKind::Normal,
         true,
         move || leave.run(),
@@ -988,6 +1093,7 @@ fn LeaveButton(leave: Action) {
 // Buttons that open the file.
 #[composable]
 fn OpenButtons(state: Rc<Browser>) {
+    let app_cache = remember(|| Rc::new(RefCell::new(CachedText::new()))).with(Rc::clone);
     Row(
         Modifier::empty(),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
@@ -996,19 +1102,13 @@ fn OpenButtons(state: Rc<Browser>) {
                 return;
             };
             let (open, other) = (preview.open.clone(), preview.other_apps.clone());
-            PushButton(
-                "files:open".into(),
-                "Open".into(),
-                ButtonKind::Primary,
-                true,
-                move || open.run(),
-            );
-            PopUpButton(
-                "files:open-with".into(),
-                "Open with".into(),
-                preview.app.clone(),
-                move || other.run(),
-            );
+            let app_text = app_cache.borrow_mut().update_str(&preview.app);
+            PushButtonStr("files:open", "Open", ButtonKind::Primary, true, move || {
+                open.run()
+            });
+            PopUpButtonAnnotated("files:open-with", "Open with", app_text, move || {
+                other.run()
+            });
         },
     );
 }
@@ -1016,17 +1116,25 @@ fn OpenButtons(state: Rc<Browser>) {
 // A file over the full width of the window.
 #[composable]
 fn Reader(state: Rc<Browser>, modifier: Modifier, scroll: ScrollState) {
+    let cache =
+        remember(|| Rc::new(RefCell::new((CachedText::new(), CachedText::new())))).with(Rc::clone);
     Column(modifier, ColumnSpec::default(), move || {
         let Some(preview) = state.preview.as_ref() else {
             return;
         };
+        let (name_text, body_text) = {
+            let mut slot = cache.borrow_mut();
+            (
+                slot.0.update_str(&preview.name),
+                slot.1.update_str(&preview.text),
+            )
+        };
         let file = Rc::clone(&state);
-        ContentBar(preview.name.clone(), move || {
+        ContentBarAnnotated(name_text, move || {
             OpenButtons(Rc::clone(&file));
             LeaveButton(file.stop_reading.clone());
         });
         Separator(0.0);
-        let body = Rc::clone(&state);
         Column(
             Modifier::empty()
                 .fill_max_width()
@@ -1035,13 +1143,11 @@ fn Reader(state: Rc<Browser>, modifier: Modifier, scroll: ScrollState) {
                 .padding(space::L),
             ColumnSpec::default(),
             move || {
-                if let Some(preview) = body.preview.as_ref() {
-                    Text(
-                        preview.text.clone(),
-                        Modifier::empty(),
-                        text(palette().label, size::BODY),
-                    );
-                }
+                Text(
+                    body_text.clone(),
+                    Modifier::empty(),
+                    text(palette().label, size::BODY),
+                );
             },
         );
     });
@@ -1050,6 +1156,14 @@ fn Reader(state: Rc<Browser>, modifier: Modifier, scroll: ScrollState) {
 #[composable]
 fn PreviewPane(state: Rc<Browser>, scroll: ScrollState) {
     let p = palette();
+    let cache = remember(|| {
+        Rc::new(RefCell::new((
+            CachedText::new(),
+            CachedText::new(),
+            CachedText::new(),
+        )))
+    })
+    .with(Rc::clone);
     Column(
         Modifier::empty()
             .width(PREVIEW_W)
@@ -1071,27 +1185,31 @@ fn PreviewPane(state: Rc<Browser>, scroll: ScrollState) {
             let Some(preview) = state.preview.as_ref() else {
                 return;
             };
+            let (name_text, detail_text, body_text) = {
+                let mut slot = cache.borrow_mut();
+                (
+                    slot.0.update_str(&preview.name),
+                    slot.1.update_str(&preview.detail),
+                    slot.2.update_str(&preview.text),
+                )
+            };
             let kind = preview.kind;
             Box(
                 Modifier::empty().fill_max_width().height(104.0),
                 BoxSpec::default().content_alignment(Alignment::CENTER),
                 move || FileIconView(kind, 88.0),
             );
+            Text(name_text, Modifier::empty(), strong(p.label, size::HEADING));
             Text(
-                preview.name.clone(),
-                Modifier::empty(),
-                strong(p.label, size::HEADING),
-            );
-            Text(
-                preview.detail.clone(),
+                detail_text,
                 Modifier::empty(),
                 text(p.label_secondary, size::CAPTION),
             );
             OpenButtons(Rc::clone(&state));
-            if !preview.text.is_empty() {
+            if !body_text.text().is_empty() {
                 Separator(0.0);
                 Text(
-                    preview.text.clone(),
+                    body_text,
                     Modifier::empty(),
                     text(p.label_secondary, size::CAPTION),
                 );
@@ -1160,6 +1278,10 @@ pub fn footer(rows: usize, hidden: usize, selected: usize, matches: Option<usize
 fn PathBar(state: Rc<Browser>) {
     let p = palette();
     let tag_buf = remember(|| Rc::new(RefCell::new(String::with_capacity(24)))).with(Rc::clone);
+    let text_cache =
+        remember(|| Rc::new(RefCell::new((Vec::<CachedText>::new(), CachedText::new()))))
+            .with(Rc::clone);
+    let status_text = text_cache.borrow_mut().1.update_str(&state.status);
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -1172,17 +1294,26 @@ fn PathBar(state: Rc<Browser>) {
         move || {
             let path_state = Rc::clone(&state);
             let tag_buf = Rc::clone(&tag_buf);
+            let text_cache = Rc::clone(&text_cache);
             Row(
                 Modifier::empty().weight(1.0).clip_to_bounds(),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
+                    {
+                        let mut guard = text_cache.borrow_mut();
+                        guard.0.resize_with(path_state.path.len(), CachedText::new);
+                        for (slot, (label, _)) in guard.0.iter_mut().zip(&path_state.path) {
+                            let _ = slot.update_str(label);
+                        }
+                    }
                     for (index, (_, open)) in path_state.path.iter().enumerate() {
                         if index > 0 {
                             SymbolView(Symbol::Right, 9.0, p.label_tertiary);
                         }
-                        let (crumb_state, open) = (Rc::clone(&path_state), open.clone());
+                        let open = open.clone();
+                        let label_text = text_cache.borrow().0[index].clone_shared();
                         let place = {
                             let mut buf = tag_buf.borrow_mut();
                             path_tag_into(index, &mut buf);
@@ -1194,7 +1325,7 @@ fn PathBar(state: Rc<Browser>) {
                             move || open.run(),
                             move || {
                                 Text(
-                                    crumb_state.path[index].0.clone(),
+                                    label_text.clone(),
                                     Modifier::empty(),
                                     text(p.label_secondary, size::CAPTION),
                                 );
@@ -1204,7 +1335,7 @@ fn PathBar(state: Rc<Browser>) {
                 },
             );
             Text(
-                state.status.clone(),
+                status_text.clone(),
                 Modifier::empty(),
                 text(p.label_secondary, size::CAPTION),
             );

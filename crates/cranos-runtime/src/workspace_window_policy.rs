@@ -687,13 +687,22 @@ impl AppLayoutStore {
     /// Zero-allocation steady-state encoder that writes a `CRNWSP01` binary blob directly into
     /// caller-owned `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), WorkspacePolicyError> {
+        const HEADER_BYTES: usize = 24;
         const ENTRY_BYTES: usize = 38;
+        let total = HEADER_BYTES + self.entries.len() * ENTRY_BYTES + 4;
+        if total > MAX_LAYOUT_STORE_BYTES {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "encoded store exceeds MAX_LAYOUT_STORE_BYTES",
+            ));
+        }
         out.clear();
-        out.reserve(28 + self.entries.len() * ENTRY_BYTES);
-        out.extend_from_slice(WORKSPACE_LAYOUT_MAGIC);
-        out.extend_from_slice(&WORKSPACE_LAYOUT_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.reserve(total);
+        let mut hdr = [0u8; HEADER_BYTES];
+        hdr[0..8].copy_from_slice(WORKSPACE_LAYOUT_MAGIC);
+        hdr[8..12].copy_from_slice(&WORKSPACE_LAYOUT_VERSION.to_le_bytes());
+        hdr[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdr);
         for entry in &self.entries {
             let mut rec = [0u8; ENTRY_BYTES];
             rec[0..8].copy_from_slice(&entry.app_key_hash.0.to_le_bytes());
@@ -709,11 +718,6 @@ impl AppLayoutStore {
         }
         let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
-        if out.len() > MAX_LAYOUT_STORE_BYTES {
-            return Err(WorkspacePolicyError::CorruptLayoutStore(
-                "encoded store exceeds MAX_LAYOUT_STORE_BYTES",
-            ));
-        }
         Ok(())
     }
 
@@ -776,43 +780,83 @@ impl AppLayoutStore {
 
         let body = &payload[HEADER_BYTES..];
         let (chunks, _) = body.as_chunks::<ENTRY_BYTES>();
-        if atomic_prevalidate {
-            for chunk in chunks {
-                validate_remembered_app_chunk(chunk)?;
+        let max_seq = if atomic_prevalidate {
+            if count <= 16 {
+                self.decode_chunks_atomic::<16>(chunks)?
+            } else {
+                self.decode_chunks_atomic::<MAX_REMEMBERED_APPS>(chunks)?
             }
-        }
-
-        self.entries.clear();
-        if self.entries.capacity() < count {
-            self.entries.reserve(count - self.entries.capacity());
-        }
-        let mut max_seq = 0u64;
-        for chunk in chunks {
-            let rec = if atomic_prevalidate {
-                decode_validated_app_chunk(chunk)
-            } else {
-                parse_remembered_app_chunk(chunk)?
-            };
-            max_seq = max_seq.max(rec.last_updated_seq);
-            if self
-                .entries
-                .last()
-                .is_none_or(|prev| prev.app_key_hash < rec.app_key_hash)
-            {
-                self.entries.push(rec);
-            } else {
-                match self
+        } else {
+            self.entries.clear();
+            self.entries.reserve(count);
+            let mut max_seq = 0u64;
+            for chunk in chunks {
+                let rec = parse_remembered_app_chunk(chunk)?;
+                max_seq = max_seq.max(rec.last_updated_seq);
+                if self
                     .entries
-                    .binary_search_by_key(&rec.app_key_hash, |e| e.app_key_hash)
+                    .last()
+                    .is_none_or(|prev| prev.app_key_hash < rec.app_key_hash)
                 {
-                    Ok(pos) => self.entries[pos] = rec,
-                    Err(pos) => self.entries.insert(pos, rec),
+                    self.entries.push(rec);
+                } else {
+                    match self
+                        .entries
+                        .binary_search_by_key(&rec.app_key_hash, |e| e.app_key_hash)
+                    {
+                        Ok(pos) => self.entries[pos] = rec,
+                        Err(pos) => self.entries.insert(pos, rec),
+                    }
                 }
             }
-        }
+            max_seq
+        };
         self.generation = generation;
         self.next_seq = max_seq.saturating_add(1);
         Ok(())
+    }
+
+    fn decode_chunks_atomic<const CAP: usize>(
+        &mut self,
+        chunks: &[[u8; 38]],
+    ) -> Result<u64, WorkspacePolicyError> {
+        const EMPTY: RememberedAppLayout = RememberedAppLayout {
+            app_key_hash: AppKeyHash(1),
+            preferred_monitor_id: MonitorId(1),
+            workspace_id: WorkspaceId::ONE,
+            snap_zone: SnapZone::Floating,
+            floating_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            last_updated_seq: 0,
+        };
+        let mut buf = [EMPTY; CAP];
+        let mut len = 0usize;
+        let mut max_seq = 0u64;
+        for chunk in chunks {
+            let rec = parse_remembered_app_chunk(chunk)?;
+            max_seq = max_seq.max(rec.last_updated_seq);
+            if len == 0 || buf[len - 1].app_key_hash < rec.app_key_hash {
+                buf[len] = rec;
+                len += 1;
+            } else {
+                match buf[..len].binary_search_by_key(&rec.app_key_hash, |e| e.app_key_hash) {
+                    Ok(pos) => buf[pos] = rec,
+                    Err(pos) => {
+                        buf.copy_within(pos..len, pos + 1);
+                        buf[pos] = rec;
+                        len += 1;
+                    }
+                }
+            }
+        }
+        self.entries.clear();
+        self.entries.reserve(len);
+        self.entries.extend_from_slice(&buf[..len]);
+        Ok(max_seq)
     }
 
     /// Zero-allocation atomic decoder that validates and loads a `CRNWSP01` binary blob directly
@@ -1792,7 +1836,9 @@ impl WorkspaceWindowPolicy {
         let mon = self
             .find_monitor(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
-        if self.windows.len() <= 32 {
+        if self.windows.len() <= 16 {
+            self.fill_z_order::<16>(monitor_id, mon, out)
+        } else if self.windows.len() <= 32 {
             self.fill_z_order::<32>(monitor_id, mon, out)
         } else {
             self.fill_z_order::<MAX_WINDOWS>(monitor_id, mon, out)
@@ -1815,6 +1861,8 @@ impl WorkspaceWindowPolicy {
 
         let mut order = [(WindowLayer::Background, 0u64, WindowId(0), 0u16); CAP];
         let mut needed = 0usize;
+        let mut already_sorted = true;
+        let mut prev_sort_key = (WindowLayer::Background, 0u64, WindowId(0));
 
         for (idx, win) in self.windows.iter().enumerate() {
             if win.monitor_id != monitor_id {
@@ -1844,6 +1892,11 @@ impl WorkspaceWindowPolicy {
                 occluder_count += 1;
             }
             if needed < order.len() {
+                let sort_key = (win.layer, win.focus_epoch, win.window_id);
+                if needed > 0 && sort_key < prev_sort_key {
+                    already_sorted = false;
+                }
+                prev_sort_key = sort_key;
                 order[needed] = (win.layer, win.focus_epoch, win.window_id, idx as u16);
             }
             needed += 1;
@@ -1877,7 +1930,9 @@ impl WorkspaceWindowPolicy {
         };
 
         let active = &mut order[..needed];
-        active.sort_unstable_by_key(|&(layer, epoch, wid, _)| (layer, epoch, wid));
+        if needed > 1 && !already_sorted {
+            active.sort_unstable_by_key(|&(layer, epoch, wid, _)| (layer, epoch, wid));
+        }
         for (slot_out, &(_, _, _, w_idx)) in out[..needed].iter_mut().zip(active.iter()) {
             let win = &self.windows[usize::from(w_idx)];
             *slot_out = ZOrderEntry {
@@ -1899,6 +1954,43 @@ impl WorkspaceWindowPolicy {
             return eligible;
         }
         let m_len = self.monitors.len();
+        if m_len == 1 {
+            let mon = &self.monitors[0];
+            let mon_id = mon.area.id;
+            let active_ws = mon.active_workspace;
+            let mut best_normal: Option<(u64, WindowLayer, WindowId, usize)> = None;
+            let mut occluder_first: Option<WindowId> = None;
+            let mut occluder_count = 0usize;
+            for (w_idx, win) in self.windows.iter().enumerate() {
+                if win.monitor_id != mon_id {
+                    continue;
+                }
+                if Self::focused_candidate(win, active_ws, false) {
+                    let key = (win.focus_epoch, win.layer, win.window_id);
+                    if best_normal.is_none_or(|b| key > (b.0, b.1, b.2)) {
+                        best_normal = Some((win.focus_epoch, win.layer, win.window_id, w_idx));
+                    }
+                }
+                if self.is_visible_on_monitor(win, mon_id, active_ws)
+                    && win.layer.occludes_direct_scanout()
+                {
+                    if occluder_first.is_none() {
+                        occluder_first = Some(win.window_id);
+                    }
+                    occluder_count += 1;
+                }
+            }
+            if let Some((_, _, fid, fidx)) = best_normal {
+                let win = &self.windows[fidx];
+                let occluded =
+                    occluder_count >= 2 || (occluder_count == 1 && occluder_first != Some(fid));
+                eligible[0] = win.snap_zone == SnapZone::Fullscreen
+                    && win.opaque
+                    && win.rect.covers(mon.area.bounds)
+                    && !occluded;
+            }
+            return eligible;
+        }
         let mut best_normal: [Option<(u64, WindowLayer, WindowId, usize)>; MAX_MONITORS] =
             [None; MAX_MONITORS];
         let mut occluder_first: [Option<WindowId>; MAX_MONITORS] = [None; MAX_MONITORS];
@@ -2371,7 +2463,10 @@ fn run_selftest_inner(
     })
 }
 
-fn validate_remembered_app_chunk(chunk: &[u8; 38]) -> Result<(), WorkspacePolicyError> {
+#[inline]
+fn parse_remembered_app_chunk(
+    chunk: &[u8; 38],
+) -> Result<RememberedAppLayout, WorkspacePolicyError> {
     let app_key_hash = u64::from_le_bytes([
         chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
     ]);
@@ -2385,24 +2480,9 @@ fn validate_remembered_app_chunk(chunk: &[u8; 38]) -> Result<(), WorkspacePolicy
     if !(MIN_WORKSPACE_INDEX..=MAX_WORKSPACE_INDEX).contains(&chunk[12]) {
         return Err(WorkspacePolicyError::InvalidWorkspace(chunk[12]));
     }
-    if SnapZone::from_u8(chunk[13]).is_none() {
-        return Err(WorkspacePolicyError::CorruptLayoutStore(
-            "invalid snap_zone",
-        ));
-    }
-    Ok(())
-}
-
-#[inline]
-fn decode_validated_app_chunk(chunk: &[u8; 38]) -> RememberedAppLayout {
-    let app_key_hash = AppKeyHash(u64::from_le_bytes([
-        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-    ]));
-    let preferred_monitor_id = MonitorId(u32::from_le_bytes([
-        chunk[8], chunk[9], chunk[10], chunk[11],
-    ]));
-    let workspace_id = WorkspaceId(chunk[12]);
-    let snap_zone = SnapZone::from_u8(chunk[13]).unwrap_or(SnapZone::Floating);
+    let snap_zone = SnapZone::from_u8(chunk[13]).ok_or(
+        WorkspacePolicyError::CorruptLayoutStore("invalid snap_zone"),
+    )?;
     let x = i32::from_le_bytes([chunk[14], chunk[15], chunk[16], chunk[17]]);
     let y = i32::from_le_bytes([chunk[18], chunk[19], chunk[20], chunk[21]]);
     let width = u32::from_le_bytes([chunk[22], chunk[23], chunk[24], chunk[25]]);
@@ -2410,21 +2490,14 @@ fn decode_validated_app_chunk(chunk: &[u8; 38]) -> RememberedAppLayout {
     let last_updated_seq = u64::from_le_bytes([
         chunk[30], chunk[31], chunk[32], chunk[33], chunk[34], chunk[35], chunk[36], chunk[37],
     ]);
-    RememberedAppLayout {
-        app_key_hash,
-        preferred_monitor_id,
-        workspace_id,
+    Ok(RememberedAppLayout {
+        app_key_hash: AppKeyHash(app_key_hash),
+        preferred_monitor_id: MonitorId(mon_id),
+        workspace_id: WorkspaceId(chunk[12]),
         snap_zone,
         floating_rect: LogicalRect::new(x, y, width, height),
         last_updated_seq,
-    }
-}
-
-fn parse_remembered_app_chunk(
-    chunk: &[u8; 38],
-) -> Result<RememberedAppLayout, WorkspacePolicyError> {
-    validate_remembered_app_chunk(chunk)?;
-    Ok(decode_validated_app_chunk(chunk))
+    })
 }
 
 fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {

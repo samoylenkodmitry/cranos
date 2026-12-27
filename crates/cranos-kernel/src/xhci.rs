@@ -33,7 +33,9 @@ use cranos_runtime::usb_generic::{
     run_ep0_control, run_quiesce_ep, run_reset_ep,
 };
 use cranos_runtime::usb_hub::{self, Port, Position, Started, Step};
-use cranos_runtime::usb_uvc::{UvcDeviceDescriptor, parse_uvc_config};
+use cranos_runtime::usb_uvc::{
+    UvcDeviceDescriptor, UvcReplayDevice, UvcReplayRecording, parse_uvc_config,
+};
 use cranos_runtime::worker::{EACCES, EINVAL, EIO, ENOENT};
 use cranos_runtime::xhci_init::{
     ControllerFailReason, ControllerStart, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, ParallelXhciInit,
@@ -564,6 +566,100 @@ struct NcmDevice {
 }
 
 static NEXT_USB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_UVC_REPLAY_DEVICES: usize = 2;
+static UVC_REPLAY_DEVICES: crate::sync::SpinMutex<Vec<UvcReplayDevice>> =
+    crate::sync::SpinMutex::new(Vec::new());
+
+pub(crate) fn attach_uvc_replay(
+    recording: UvcReplayRecording,
+) -> Result<(u64, u16, u16, u8, usize), String> {
+    let instance_id = NEXT_USB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let dev = UvcReplayDevice::from_recording(instance_id, recording)
+        .map_err(|_| String::from("invalid UVC replay recording"))?;
+    let summary = (
+        dev.instance_id,
+        dev.vendor_id,
+        dev.product_id,
+        dev.parsed_uvc.vs_interface,
+        dev.step_count(),
+    );
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    if let Some(existing) = slots
+        .iter_mut()
+        .find(|d| d.vendor_id == dev.vendor_id && d.product_id == dev.product_id)
+    {
+        *existing = dev;
+    } else if slots.len() >= MAX_UVC_REPLAY_DEVICES {
+        return Err(String::from("UVC replay slot limit reached"));
+    } else {
+        slots.push(dev);
+    }
+    kprintln!(
+        "[xhci] Attached recorded UVC replay camera {:04x}:{:04x} (instance={} vs_iface={} steps={})",
+        summary.1,
+        summary.2,
+        summary.0,
+        summary.3,
+        summary.4,
+    );
+    Ok(summary)
+}
+
+pub(crate) fn disconnect_uvc_replay(instance_id: Option<u64>) -> Result<u64, String> {
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    let target = match instance_id {
+        Some(id) => slots.iter_mut().find(|d| d.instance_id == id),
+        None => slots.iter_mut().find(|d| d.connected),
+    }
+    .ok_or_else(|| String::from("no matching connected UVC replay camera"))?;
+    target.inject_disconnect();
+    let id = target.instance_id;
+    kprintln!(
+        "[xhci] Injected mid-stream USB disconnect on UVC replay camera instance={}",
+        id
+    );
+    Ok(id)
+}
+
+pub(crate) fn reconnect_uvc_replay(
+    recording: UvcReplayRecording,
+) -> Result<(u64, u16, u16, u8, usize), String> {
+    let new_id = NEXT_USB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    if let Some(existing) = slots
+        .iter_mut()
+        .find(|d| d.vendor_id == recording.vendor_id && d.product_id == recording.product_id)
+    {
+        let _ = parse_uvc_config(&recording.raw_config_desc)
+            .map_err(|_| String::from("invalid UVC replay config descriptor"))?;
+        let steps_len = recording.steps.len();
+        existing.raw_config_desc = recording.raw_config_desc;
+        existing.parsed_uvc = parse_uvc_config(&existing.raw_config_desc)
+            .map_err(|_| String::from("invalid UVC replay config descriptor"))?;
+        existing.reconnect_with_steps(new_id, recording.steps);
+        let vs_iface = existing.parsed_uvc.vs_interface;
+        let vid = existing.vendor_id;
+        let pid = existing.product_id;
+        kprintln!(
+            "[xhci] Reconnected recorded UVC replay camera {:04x}:{:04x} (instance={} vs_iface={} steps={})",
+            vid,
+            pid,
+            new_id,
+            vs_iface,
+            steps_len,
+        );
+        return Ok((new_id, vid, pid, vs_iface, steps_len));
+    }
+    drop(slots);
+    attach_uvc_replay(recording)
+}
+
+pub(crate) fn detach_uvc_replay_all() -> usize {
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    let n = slots.len();
+    slots.clear();
+    n
+}
 
 fn trb_to_xfer_event(ev: Trb) -> XferEvent {
     XferEvent {
@@ -4835,15 +4931,12 @@ pub fn generic_hid_devices() -> Vec<(u16, u16, u8, u64)> {
 /// isolated Ring-3 drivers (never includes boot keyboard/mouse, hubs, MSC, NCM, or ADB).
 pub fn generic_usb_devices() -> Vec<GenericUsbSummary> {
     let ctrls = xhci_controllers();
-    if ctrls.is_empty() {
-        return Vec::new();
-    }
     let total: usize = ctrls
         .iter()
         .flat_map(|c| c.generic_usb_devices.iter().flatten())
         .map(|d| d.interfaces.len())
         .sum();
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(total + 2);
     for ctrl in ctrls {
         for dev in ctrl.generic_usb_devices.iter().flatten() {
             let device_interface_count = dev.total_alt0_ifaces;
@@ -4868,21 +4961,34 @@ pub fn generic_usb_devices() -> Vec<GenericUsbSummary> {
             }
         }
     }
+    for dev in UVC_REPLAY_DEVICES.lock().iter() {
+        if let Ok(desc) = dev.desc_for_iface(dev.parsed_uvc.vs_interface) {
+            out.push(GenericUsbSummary {
+                instance_id: dev.instance_id,
+                vendor_id: desc.vendor_id,
+                product_id: desc.product_id,
+                interface: desc.interface,
+                class: desc.class,
+                subclass: desc.subclass,
+                protocol: desc.protocol,
+                speed: desc.speed,
+                device_interface_count: desc.device_interface_count,
+                endpoints: desc.endpoints,
+            });
+        }
+    }
     out
 }
 
 /// Returns attached USB-UVC cameras mediated behind trusted `xhci` for isolated Ring-3 drivers.
 pub fn generic_uvc_cameras() -> Vec<GenericUvcCameraSummary> {
     let ctrls = xhci_controllers();
-    if ctrls.is_empty() {
-        return Vec::new();
-    }
     let total: usize = ctrls
         .iter()
         .flat_map(|c| c.generic_usb_devices.iter().flatten())
         .filter(|d| d.uvc_camera.is_some())
         .count();
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(total + 2);
     for ctrl in ctrls {
         for dev in ctrl.generic_usb_devices.iter().flatten() {
             if let Some(ref uvc) = dev.uvc_camera {
@@ -4894,6 +5000,17 @@ pub fn generic_uvc_cameras() -> Vec<GenericUvcCameraSummary> {
                     uvc: uvc.clone(),
                 });
             }
+        }
+    }
+    for dev in UVC_REPLAY_DEVICES.lock().iter() {
+        if dev.connected {
+            out.push(GenericUvcCameraSummary {
+                instance_id: dev.instance_id,
+                vendor_id: dev.vendor_id,
+                product_id: dev.product_id,
+                speed: 3,
+                uvc: dev.parsed_uvc.clone(),
+            });
         }
     }
     out
@@ -4920,6 +5037,21 @@ pub fn resolve_unique_generic_usb(
                 count += 1;
                 if count == matches.len() {
                     break 'outer;
+                }
+            }
+        }
+    }
+    if count < matches.len() {
+        for dev in UVC_REPLAY_DEVICES.lock().iter() {
+            if dev.connected
+                && dev.vendor_id == vid
+                && dev.product_id == pid
+                && dev.parsed_uvc.vs_interface == iface_num
+            {
+                matches[count] = dev.instance_id;
+                count += 1;
+                if count == matches.len() {
+                    break;
                 }
             }
         }
@@ -4953,6 +5085,11 @@ pub fn generic_usb_desc(instance_id: u64, iface_num: u8) -> Option<UsbInterfaceD
                     });
                 }
             }
+        }
+    }
+    for dev in UVC_REPLAY_DEVICES.lock().iter() {
+        if dev.instance_id == instance_id {
+            return dev.desc_for_iface(iface_num).ok();
         }
     }
     None
@@ -4990,9 +5127,17 @@ pub fn generic_usb_control(
     data_in: &mut [u8],
     timeout_ms: u64,
 ) -> Result<usize, i64> {
-    with_generic_usb(instance_id, iface_num, |ctrl, dev| {
+    let hw = with_generic_usb(instance_id, iface_num, |ctrl, dev| {
         ctrl.generic_usb_control_op(dev, iface_num, setup, data_out, data_in, timeout_ms)
-    })
+    });
+    if hw != Err(ENOENT) {
+        return hw;
+    }
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    if let Some(dev) = slots.iter_mut().find(|d| d.instance_id == instance_id) {
+        return dev.control_for_iface(iface_num, setup, data_out, data_in);
+    }
+    Err(ENOENT)
 }
 
 /// Executes a mediated Bulk OUT transfer on an endpoint belonging to a pinned `(instance_id, iface)`.
@@ -5016,25 +5161,49 @@ pub fn generic_usb_bulk_in(
     dst: &mut [u8],
     timeout_ms: u64,
 ) -> Result<usize, i64> {
-    with_generic_usb(instance_id, iface_num, |ctrl, dev| {
+    let hw = with_generic_usb(instance_id, iface_num, |ctrl, dev| {
         ctrl.generic_usb_bulk_in_op(dev, iface_num, ep_addr, dst, timeout_ms)
-    })
+    });
+    if hw != Err(ENOENT) {
+        return hw;
+    }
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    if let Some(dev) = slots.iter_mut().find(|d| d.instance_id == instance_id) {
+        return dev.bulk_in_for_iface(iface_num, ep_addr, dst);
+    }
+    Err(ENOENT)
 }
 
 /// Resets and clears halt state on a Bulk endpoint belonging to a pinned `(instance_id, iface)`.
 pub fn generic_usb_reset_ep(instance_id: u64, iface_num: u8, ep_addr: u8) -> Result<(), i64> {
-    with_generic_usb(instance_id, iface_num, |ctrl, dev| {
+    let hw = with_generic_usb(instance_id, iface_num, |ctrl, dev| {
         ctrl.generic_usb_reset_ep_op(dev, iface_num, ep_addr)
-    })
+    });
+    if hw != Err(ENOENT) {
+        return hw;
+    }
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    if let Some(dev) = slots.iter_mut().find(|d| d.instance_id == instance_id) {
+        return dev.reset_ep_for_iface(iface_num, ep_addr);
+    }
+    Err(ENOENT)
 }
 
 /// Stops any in-flight Bulk IN TRBs and clears buffered RX bytes on a pinned `(instance_id, iface)`
 /// when an isolated Ring-3 driver exits, faults, or is cancelled.
 pub fn generic_usb_quiesce_interface(instance_id: u64, iface_num: u8) {
-    let _ = with_generic_usb(instance_id, iface_num, |ctrl, dev| {
+    if with_generic_usb(instance_id, iface_num, |ctrl, dev| {
         ctrl.generic_usb_quiesce_iface_op(dev, iface_num);
         Ok(())
-    });
+    })
+    .is_ok()
+    {
+        return;
+    }
+    let mut slots = UVC_REPLAY_DEVICES.lock();
+    if let Some(dev) = slots.iter_mut().find(|d| d.instance_id == instance_id) {
+        dev.quiesce_endpoint();
+    }
 }
 
 /// Returns `(bus, dev, func, cap_base, max_ports, connected_ports)` for each initialized xHCI controller.

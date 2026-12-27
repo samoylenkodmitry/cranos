@@ -25,10 +25,11 @@ cp "$TARGET_DIR/x86_64-unknown-cranos/release/selected" "$ROOT/dist/selected.elf
 # Cargo does not compile the renderer a second time for these headless binaries.
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-user/app.ld --cfg getrandom_backend=\"custom\"" \
     cargo "+$TOOLCHAIN" build --no-default-features \
-    -p cranos-user --bin worker --bin driver_probe -p cranos-hosted --bin cranos_ld --release \
+    -p cranos-user --bin worker --bin driver_probe --bin uvc_camera -p cranos-hosted --bin cranos_ld --release \
     --target "$ROOT/x86_64-unknown-cranos.json" \
     -Z json-target-spec -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
     --manifest-path "$ROOT/Cargo.toml"
 cp "$TARGET_DIR/x86_64-unknown-cranos/release/worker" "$ROOT/dist/worker.elf"
 cp "$TARGET_DIR/x86_64-unknown-cranos/release/cranos_ld" "$ROOT/dist/cranos-ld.elf"
 cp "$TARGET_DIR/x86_64-unknown-cranos/release/driver_probe" "$ROOT/dist/driver-probe.elf"
+cp "$TARGET_DIR/x86_64-unknown-cranos/release/uvc_camera" "$ROOT/dist/uvc-camera.elf"

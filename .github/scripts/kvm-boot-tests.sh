@@ -163,6 +163,7 @@ devices() {
   queue_timed virtio_blk "${driver[@]}" --iommu both
   queue_boot firmware_exit "${efi[@]}"
   queue_timed driver "${driver[@]}"
+  queue_timed uvc_camera "${efi[@]}" --camera dist/uvc-camera.elf
   queue_timed nonblocking_fetch "${efi[@]}"
   queue_timed dev_loop "${driver[@]}"
   queue_timed worker "${efi[@]}" --worker dist/worker.elf

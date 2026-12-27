@@ -139,6 +139,9 @@ struct ManagedService {
     last_error: Option<String>,
     last_teardown: ServiceTeardownSnapshot,
     archived_replies: VecDeque<ServiceReply>,
+    watchdog_ns: u64,
+    auto_rollback: bool,
+    in_flight_started: Option<(u64, u64)>,
 }
 
 impl ManagedService {
@@ -155,6 +158,9 @@ impl ManagedService {
             last_error: None,
             last_teardown: ServiceTeardownSnapshot::default(),
             archived_replies: VecDeque::new(),
+            watchdog_ns: 0,
+            auto_rollback: false,
+            in_flight_started: None,
         }
     }
 
@@ -714,14 +720,94 @@ pub(crate) fn poll() -> bool {
 
     let sup_inner = &mut *sup;
     let teardown_scratch = &mut sup_inner.teardown_scratch;
+    let mut pending_rollbacks: Vec<(String, u64)> = Vec::new();
     for svc in sup_inner.services[start_idx..].iter_mut() {
-        step_one_service(svc, now_ns, &mut busy, teardown_scratch);
+        step_one_service(
+            svc,
+            now_ns,
+            &mut busy,
+            teardown_scratch,
+            &mut pending_rollbacks,
+        );
     }
     for svc in sup_inner.services[..start_idx].iter_mut() {
-        step_one_service(svc, now_ns, &mut busy, teardown_scratch);
+        step_one_service(
+            svc,
+            now_ns,
+            &mut busy,
+            teardown_scratch,
+            &mut pending_rollbacks,
+        );
+    }
+
+    drop(sup);
+
+    // Execute automated watchdog rollbacks strictly outside the `SERVICES` lock to preserve the
+    // `SERVICES -> HOST` lock ordering and keep ESP FAT32 persistence lock-free.
+    for (name, watchdog_ns) in pending_rollbacks {
+        if execute_automated_rollback(&name, watchdog_ns) {
+            busy = true;
+        }
     }
 
     busy
+}
+
+fn execute_automated_rollback(name: &str, watchdog_ns: u64) -> bool {
+    let rb_res = driver_host::rollback_by_name(name);
+    match rb_res {
+        Ok(_) => {
+            let Ok((manifest, elf)) = load_verified_service_manifest_and_elf(name, None) else {
+                kprintln!(
+                    "[driver] watchdog rolled back '{}' but restored revision could not load",
+                    name
+                );
+                return false;
+            };
+            let args = default_service_args(name);
+            let mut sup = supervisor();
+            let Ok(run) = spawn_service_process(&sup, &manifest, &elf, args.clone()) else {
+                kprintln!(
+                    "[driver] watchdog rolled back '{}' rev={} but respawn failed",
+                    name,
+                    manifest.revision
+                );
+                return false;
+            };
+            let inst = run.instance_id;
+            sup.prune_inactive_history(Some(&manifest.name));
+            let entry = sup.get_or_insert_service_mut(&manifest);
+            let _ = entry.policy.on_manual_start();
+            entry.revision = manifest.revision;
+            entry.elf_sha256 = manifest.elf_sha256;
+            entry.args = args;
+            entry.watchdog_ns = watchdog_ns;
+            entry.auto_rollback = false;
+            entry.in_flight_started = None;
+            entry.last_instance_id = inst;
+            entry.last_error = None;
+            entry.running = Some(run);
+            drop(sup);
+            driver_host::record_service_receipt(
+                "service_watchdog_rollback",
+                &manifest,
+                true,
+                None,
+                format_service_instance_detail("watchdog rolled back and restarted service", inst),
+            );
+            kprintln!(
+                "[driver] watchdog rolled back '{}' -> rev={} and restarted (instance={})",
+                name,
+                manifest.revision,
+                inst
+            );
+            true
+        }
+        Err(err) => {
+            kprintln!("[driver] watchdog rollback for '{}' failed: {}", name, err);
+            false
+        }
+    }
 }
 
 fn step_one_service(
@@ -729,12 +815,79 @@ fn step_one_service(
     now_ns: u64,
     busy: &mut bool,
     teardown_scratch: &mut Vec<ServiceReply>,
+    pending_rollbacks: &mut Vec<(String, u64)>,
 ) {
     // Proactive kernel hardware-IOMMU fault check: kill a hostile persistent PCI driver even
     // if it never voluntarily exits after firing out-of-bounds DMA.
     if handle_iommu_fault_if_detected(svc, now_ns, teardown_scratch) {
         return;
     }
+    let Some(run) = svc.running.as_mut() else {
+        svc.in_flight_started = None;
+        return;
+    };
+
+    // Automated watchdog enforcement for stalled/hung Ring-3 services with an in-flight IPC call.
+    if svc.watchdog_ns > 0 {
+        let in_flight = run
+            .proc
+            .service_ipc()
+            .and_then(ServiceChannel::in_flight_id);
+        match in_flight {
+            Some(req_id) => {
+                let started = match svc.in_flight_started {
+                    Some((tracked_id, ts)) if tracked_id == req_id => ts,
+                    _ => {
+                        svc.in_flight_started = Some((req_id, now_ns));
+                        now_ns
+                    }
+                };
+                if now_ns.saturating_sub(started) >= svc.watchdog_ns {
+                    svc.in_flight_started = None;
+                    let snap = svc
+                        .teardown_running(-1, None, 0, "watchdog timeout", teardown_scratch)
+                        .unwrap_or_default();
+                    let hw_quarantined = snap.hardware_quarantined();
+                    let _ = svc.policy.on_unexpected_exit(now_ns, hw_quarantined);
+                    let name = svc.name.as_str();
+                    kprintln!(
+                        "[driver] service '{}' killed by watchdog (revoked={} active_grants_after={} leaked={})",
+                        name,
+                        snap.total_revoked,
+                        snap.active_grants_after,
+                        snap.leaked_bytes
+                    );
+                    let can_rollback = svc.auto_rollback
+                        && !hw_quarantined
+                        && driver_host::installed_manifest_for_service(name)
+                            .is_some_and(|m| m.rollback_revision.is_some());
+                    if let Some(manifest) = driver_host::installed_manifest_for_service(name) {
+                        driver_host::record_service_receipt(
+                            "service_watchdog",
+                            &manifest,
+                            false,
+                            None,
+                            format_driver_service_fault_detail(
+                                "watchdog timeout",
+                                snap.total_revoked,
+                                snap.active_grants_after,
+                                snap.leaked_bytes,
+                                svc.policy.state.as_str(),
+                            ),
+                        );
+                    }
+                    svc.last_error = Some(String::from("watchdog timeout"));
+                    if can_rollback {
+                        svc.policy.on_manual_stop(false);
+                        pending_rollbacks.push((svc.name.clone(), svc.watchdog_ns));
+                    }
+                    return;
+                }
+            }
+            None => svc.in_flight_started = None,
+        }
+    }
+
     let Some(run) = svc.running.as_mut() else {
         return;
     };
@@ -774,6 +927,7 @@ fn step_one_service(
             fault_vector,
             fault_rip,
         }) => {
+            svc.in_flight_started = None;
             let reason = format_driver_service_terminated_reason(exit_code, fault_vector);
             // CRITICAL: teardown_running revokes every grant, tears down PCI/IOMMU/MSI,
             // quiesces USB, and frees all Ring-3 pages BEFORE restart policy runs.
@@ -800,6 +954,11 @@ fn step_one_service(
                 hw_quarantined,
                 dec
             );
+            let can_rollback = svc.auto_rollback
+                && !hw_quarantined
+                && (fault_vector.is_some() || exit_code != 0)
+                && driver_host::installed_manifest_for_service(name)
+                    .is_some_and(|m| m.rollback_revision.is_some());
             if let Some(manifest) = driver_host::installed_manifest_for_service(name) {
                 driver_host::record_service_receipt(
                     "service_fault",
@@ -816,8 +975,13 @@ fn step_one_service(
                 );
             }
             svc.last_error = Some(reason);
+            if can_rollback {
+                svc.policy.on_manual_stop(false);
+                pending_rollbacks.push((svc.name.clone(), svc.watchdog_ns));
+            }
         }
         Err(err) => {
+            svc.in_flight_started = None;
             let snap = svc
                 .teardown_running(-1, None, 0, &err, teardown_scratch)
                 .unwrap_or_default();
@@ -835,6 +999,10 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let req = parse_driver_service_start_request(body, &mut scratch)?;
     let name = req.name;
     let args = req.args.unwrap_or_else(|| default_service_args(name));
+    let watchdog_ms = cranos_runtime::tool_json_hotpath::extract_json_u64(body, "watchdog_ms")
+        .map_or(0, |ms| ms.clamp(50, 30_000));
+    let auto_rollback = cranos_runtime::tool_json_hotpath::extract_json_bool(body, "auto_rollback")
+        .unwrap_or(false);
 
     validate_can_start(&supervisor(), name)?;
     let (manifest, elf) = load_verified_service_manifest_and_elf(name, None)?;
@@ -850,6 +1018,9 @@ pub fn start_json(body: &str) -> Result<String, String> {
     entry.revision = manifest.revision;
     entry.elf_sha256 = manifest.elf_sha256;
     entry.args = args;
+    entry.watchdog_ns = watchdog_ms.saturating_mul(1_000_000);
+    entry.auto_rollback = auto_rollback;
+    entry.in_flight_started = None;
     entry.last_instance_id = instance_id;
     entry.last_error = None;
     entry.running = Some(run);

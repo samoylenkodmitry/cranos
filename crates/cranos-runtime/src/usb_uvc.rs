@@ -1450,6 +1450,175 @@ pub trait MediatedUsbHost {
     fn usb_reset_ep(&mut self, handle: GrantHandle, ep_addr: u8) -> Result<(), i64>;
 }
 
+/// Deterministic recorded-transfer replay fixture envelope (`CRNUVC01`).
+pub const UVC_REPLAY_MAGIC: &[u8; 8] = b"CRNUVC01";
+pub const UVC_REPLAY_VERSION: u32 = 1;
+pub const UVC_REPLAY_MAX_BYTES: usize = 512 * 1024;
+pub const UVC_REPLAY_MAX_STEPS: usize = 2048;
+
+/// Computes deterministic 64-bit FNV-1a checksum over a reassembled camera frame.
+pub fn frame_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Self-contained, CRC32-verified recorded USB-UVC transfer fixture (`CRNUVC01`) replayable
+/// bit-for-bit behind trusted `xhci.rs` and isolated Ring-3 `UvcCameraDriver`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UvcReplayRecording {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub raw_config_desc: Vec<u8>,
+    pub steps: Vec<UvcReplayStep>,
+}
+
+impl UvcReplayRecording {
+    /// Encodes a validated UVC configuration descriptor and transfer sequence into `CRNUVC01`.
+    pub fn encode(&self) -> Result<Vec<u8>, UvcError> {
+        let _ = parse_uvc_config(&self.raw_config_desc)?;
+        if self.steps.len() > UVC_REPLAY_MAX_STEPS {
+            return Err(UvcError::MalformedDescriptor(
+                "replay recording exceeds max steps",
+            ));
+        }
+        let mut out = Vec::with_capacity(28 + self.raw_config_desc.len() + self.steps.len() * 16);
+        out.extend_from_slice(UVC_REPLAY_MAGIC);
+        out.extend_from_slice(&UVC_REPLAY_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.vendor_id.to_le_bytes());
+        out.extend_from_slice(&self.product_id.to_le_bytes());
+        out.extend_from_slice(&(self.raw_config_desc.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(self.steps.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.raw_config_desc);
+        for step in &self.steps {
+            match step {
+                UvcReplayStep::Packet(pkt) => {
+                    if pkt.len() > USB_MAX_BULK_LEN {
+                        return Err(UvcError::MalformedDescriptor(
+                            "replay packet exceeds USB_MAX_BULK_LEN",
+                        ));
+                    }
+                    out.push(1);
+                    out.extend_from_slice(&(pkt.len() as u16).to_le_bytes());
+                    out.extend_from_slice(pkt);
+                }
+                UvcReplayStep::Disconnect => out.push(2),
+                UvcReplayStep::Stall => out.push(3),
+                UvcReplayStep::Timeout => out.push(4),
+                UvcReplayStep::ControlStall => out.push(5),
+            }
+            if out.len() + 4 > UVC_REPLAY_MAX_BYTES {
+                return Err(UvcError::MalformedDescriptor(
+                    "replay recording exceeds size limit",
+                ));
+            }
+        }
+        let crc = crate::block_volume::crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decodes and verifies a CRC32-protected `CRNUVC01` recorded-transfer fixture fail-closed.
+    pub fn decode(raw: &[u8]) -> Result<Self, UvcError> {
+        if raw.len() < 28 || raw.len() > UVC_REPLAY_MAX_BYTES {
+            return Err(UvcError::MalformedDescriptor(
+                "replay recording length out of bounds",
+            ));
+        }
+        let body = &raw[..raw.len() - 4];
+        let want_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+        if crate::block_volume::crc32_ieee(body) != want_crc {
+            return Err(UvcError::MalformedDescriptor(
+                "replay recording CRC32 mismatch",
+            ));
+        }
+        if &body[0..8] != UVC_REPLAY_MAGIC {
+            return Err(UvcError::MalformedDescriptor(
+                "replay recording magic mismatch",
+            ));
+        }
+        let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        if version != UVC_REPLAY_VERSION {
+            return Err(UvcError::MalformedDescriptor(
+                "unsupported replay recording version",
+            ));
+        }
+        let vendor_id = u16::from_le_bytes(body[12..14].try_into().unwrap());
+        let product_id = u16::from_le_bytes(body[14..16].try_into().unwrap());
+        let cfg_len = usize::from(u16::from_le_bytes(body[16..18].try_into().unwrap()));
+        let reserved = u16::from_le_bytes(body[18..20].try_into().unwrap());
+        if reserved != 0 {
+            return Err(UvcError::MalformedDescriptor(
+                "non-zero reserved replay header field",
+            ));
+        }
+        let step_count = u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize;
+        if step_count > UVC_REPLAY_MAX_STEPS {
+            return Err(UvcError::MalformedDescriptor(
+                "replay recording step count exceeds limit",
+            ));
+        }
+        let mut pos = 24usize;
+        let cfg_end = pos
+            .checked_add(cfg_len)
+            .filter(|&e| e <= body.len())
+            .ok_or(UvcError::MalformedDescriptor(
+                "truncated replay config descriptor",
+            ))?;
+        let raw_config_desc = body[pos..cfg_end].to_vec();
+        let _ = parse_uvc_config(&raw_config_desc)?;
+        pos = cfg_end;
+
+        let mut steps = Vec::with_capacity(step_count);
+        for _ in 0..step_count {
+            let tag = *body
+                .get(pos)
+                .ok_or(UvcError::MalformedDescriptor("truncated replay step tag"))?;
+            pos += 1;
+            match tag {
+                1 => {
+                    if pos + 2 > body.len() {
+                        return Err(UvcError::MalformedDescriptor(
+                            "truncated replay packet length",
+                        ));
+                    }
+                    let plen = usize::from(u16::from_le_bytes([body[pos], body[pos + 1]]));
+                    pos += 2;
+                    if plen > USB_MAX_BULK_LEN || pos + plen > body.len() {
+                        return Err(UvcError::MalformedDescriptor(
+                            "invalid replay packet length",
+                        ));
+                    }
+                    steps.push(UvcReplayStep::Packet(body[pos..pos + plen].to_vec()));
+                    pos += plen;
+                }
+                2 => steps.push(UvcReplayStep::Disconnect),
+                3 => steps.push(UvcReplayStep::Stall),
+                4 => steps.push(UvcReplayStep::Timeout),
+                5 => steps.push(UvcReplayStep::ControlStall),
+                _ => {
+                    return Err(UvcError::MalformedDescriptor("unknown replay step tag"));
+                }
+            }
+        }
+        if pos != body.len() {
+            return Err(UvcError::MalformedDescriptor(
+                "trailing bytes in replay recording",
+            ));
+        }
+        Ok(Self {
+            vendor_id,
+            product_id,
+            raw_config_desc,
+            steps,
+        })
+    }
+}
+
 /// One deterministic step in a recorded UVC transfer replay script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UvcReplayStep {
@@ -1554,14 +1723,261 @@ impl UvcReplayDevice {
         Ok((dev, handle, manifest))
     }
 
+    /// Builds a kernel-mediated replay camera directly from a validated [`UvcReplayRecording`].
+    pub fn from_recording(instance_id: u64, rec: UvcReplayRecording) -> Result<Self, UvcError> {
+        let (mut dev, _, _) = Self::new(
+            rec.vendor_id,
+            rec.product_id,
+            instance_id,
+            rec.raw_config_desc,
+        )?;
+        dev.enqueue_steps(rec.steps);
+        Ok(dev)
+    }
+
     pub fn enqueue_step(&mut self, step: UvcReplayStep) {
         self.steps.push_back(step);
+    }
+
+    pub fn enqueue_steps(&mut self, steps: impl IntoIterator<Item = UvcReplayStep>) {
+        self.steps.extend(steps);
     }
 
     pub fn enqueue_packets(&mut self, packets: impl IntoIterator<Item = Vec<u8>>) {
         for pkt in packets {
             self.steps.push_back(UvcReplayStep::Packet(pkt));
         }
+    }
+
+    pub fn step_count(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Quiesces the replay endpoint state without mutating caller-owned kernel grant tables.
+    pub fn quiesce_endpoint(&mut self) {
+        self.quiesce_calls = self.quiesce_calls.saturating_add(1);
+        self.endpoint_halted = false;
+        self.committed = None;
+    }
+
+    /// Re-attaches the replay camera on a fresh monotonic `instance_id` with new transfer steps.
+    pub fn reconnect_with_steps(&mut self, new_instance_id: u64, steps: Vec<UvcReplayStep>) {
+        self.instance_id = new_instance_id;
+        self.connected = true;
+        self.endpoint_halted = false;
+        self.control_stall_next = false;
+        self.negotiated_probe = None;
+        self.committed = None;
+        self.steps.clear();
+        self.steps.extend(steps);
+    }
+
+    /// Returns the mediated [`UsbInterfaceDesc`] for `iface` when connected.
+    pub fn desc_for_iface(&self, iface: u8) -> Result<UsbInterfaceDesc, i64> {
+        if !self.connected || iface != self.parsed_uvc.vs_interface {
+            return Err(ENODEV);
+        }
+        let mut endpoints = Vec::with_capacity(self.parsed_uvc.endpoints.len());
+        for e in &self.parsed_uvc.endpoints {
+            endpoints.push(UsbEndpointDesc {
+                ep_addr: e.ep_addr,
+                attrs: match e.mode {
+                    UvcTransferMode::Bulk => 2,
+                    UvcTransferMode::Isochronous => 1,
+                },
+                mps: e.max_packet_size,
+                burst: 0,
+                interval: 0,
+            });
+        }
+        Ok(UsbInterfaceDesc {
+            vendor_id: self.vendor_id,
+            product_id: self.product_id,
+            interface: iface,
+            class: USB_CLASS_VIDEO,
+            subclass: UVC_SUBCLASS_STREAMING,
+            protocol: match self.parsed_uvc.version {
+                UvcVersion::V1_1 => UVC_PROTO_11,
+                UvcVersion::V1_5 => UVC_PROTO_15,
+            },
+            speed: 3, // High-Speed
+            device_interface_count: self.device_iface_count,
+            endpoints,
+        })
+    }
+
+    /// Executes a scope-validated mediated EP0 control transfer for `iface` without requiring
+    /// caller-side UVC logic duplication in `xhci.rs`.
+    pub fn control_for_iface(
+        &mut self,
+        iface: u8,
+        setup: [u8; 8],
+        data_out: &[u8],
+        data_in: &mut [u8],
+    ) -> Result<usize, i64> {
+        if !self.connected {
+            return Err(ENODEV);
+        }
+        let mut ep_stack = [0u8; 16];
+        let mut ep_overflow = Vec::new();
+        let stack_len = self.collect_endpoint_addrs(&mut ep_stack, &mut ep_overflow);
+        let eps: &[u8] = if ep_overflow.is_empty() {
+            &ep_stack[..stack_len]
+        } else {
+            ep_overflow.as_slice()
+        };
+        let validated = validate_usb_control_setup(setup, iface, eps, self.device_iface_count)?;
+        if validated.dir_in {
+            if data_in.len() < validated.w_length {
+                return Err(EINVAL);
+            }
+        } else if data_out.len() != validated.w_length {
+            return Err(EINVAL);
+        }
+        if self.control_stall_next {
+            self.control_stall_next = false;
+            self.stalls = self.stalls.saturating_add(1);
+            return Err(EIO);
+        }
+        self.control_transfers = self.control_transfers.saturating_add(1);
+
+        let bm_req = setup[0];
+        let b_req = setup[1];
+        let w_val = u16::from_le_bytes([setup[2], setup[3]]);
+
+        // Standard GET_DESCRIPTOR(CONFIGURATION)
+        if bm_req == 0x80 && b_req == 6 && (w_val >> 8) == DESC_TYPE_CONFIG as u16 {
+            let n = self.raw_config_desc.len().min(validated.w_length);
+            data_in[..n].copy_from_slice(&self.raw_config_desc[..n]);
+            return Ok(n);
+        }
+
+        // UVC Class VideoStreaming Probe/Commit controls
+        let cs = (w_val >> 8) as u8;
+        let version = self.parsed_uvc.version;
+        if bm_req == 0x21 && b_req == UVC_REQ_SET_CUR {
+            let parsed = UvcProbeCommit::decode(data_out, version).map_err(|_| EIO)?;
+            let fmt = self
+                .parsed_uvc
+                .formats
+                .iter()
+                .find(|f| f.format_index == parsed.format_index)
+                .ok_or(EIO)?;
+            let frame = fmt
+                .frames
+                .iter()
+                .find(|fr| fr.frame_index == parsed.frame_index)
+                .ok_or(EIO)?;
+            let ep = self.parsed_uvc.preferred_endpoint().ok_or(EIO)?;
+            let settled = UvcProbeCommit {
+                max_video_frame_size: frame.max_frame_bytes,
+                max_payload_transfer_size: u32::from(ep.max_packet_size).max(
+                    parsed
+                        .max_payload_transfer_size
+                        .min(USB_MAX_BULK_LEN as u32),
+                ),
+                clock_frequency: self.parsed_uvc.clock_hz,
+                ..parsed
+            };
+            match cs {
+                UVC_CS_VS_PROBE_CONTROL => {
+                    self.negotiated_probe = Some(settled);
+                    return Ok(data_out.len());
+                }
+                UVC_CS_VS_COMMIT_CONTROL => {
+                    self.committed = Some(settled);
+                    return Ok(data_out.len());
+                }
+                _ => return Err(EIO),
+            }
+        }
+        if bm_req == 0xA1 && matches!(b_req, UVC_REQ_GET_CUR | UVC_REQ_GET_DEF) {
+            let entry = match cs {
+                UVC_CS_VS_PROBE_CONTROL => self.negotiated_probe.ok_or(EIO)?,
+                UVC_CS_VS_COMMIT_CONTROL => self.committed.ok_or(EIO)?,
+                _ => return Err(EIO),
+            };
+            let mut payload = [0u8; UVC_15_PROBE_COMMIT_LEN];
+            let payload_len = entry.encode_into(version, &mut payload);
+            let n = payload_len.min(validated.w_length);
+            data_in[..n].copy_from_slice(&payload[..n]);
+            return Ok(n);
+        }
+
+        Err(EIO)
+    }
+
+    /// Executes one mediated Bulk IN transfer on `(iface, ep_addr)` against recorded replay steps.
+    pub fn bulk_in_for_iface(
+        &mut self,
+        iface: u8,
+        ep_addr: u8,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        if !self.connected || iface != self.parsed_uvc.vs_interface {
+            return Err(ENODEV);
+        }
+        if dst.is_empty() || dst.len() > USB_MAX_BULK_LEN {
+            return Err(EINVAL);
+        }
+        if !self
+            .parsed_uvc
+            .endpoints
+            .iter()
+            .any(|e| e.ep_addr == ep_addr)
+        {
+            return Err(EACCES);
+        }
+        if self.endpoint_halted || self.committed.is_none() {
+            return Err(EIO);
+        }
+        self.bulk_in_transfers = self.bulk_in_transfers.saturating_add(1);
+        match self.steps.pop_front() {
+            Some(UvcReplayStep::Packet(pkt)) => {
+                if pkt.len() > dst.len() {
+                    return Err(EIO);
+                }
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                Ok(pkt.len())
+            }
+            Some(UvcReplayStep::Disconnect) => {
+                self.connected = false;
+                self.disconnects = self.disconnects.saturating_add(1);
+                Err(ENODEV)
+            }
+            Some(UvcReplayStep::Stall) => {
+                self.endpoint_halted = true;
+                self.stalls = self.stalls.saturating_add(1);
+                Err(EIO)
+            }
+            Some(UvcReplayStep::Timeout) | None => {
+                self.timeouts = self.timeouts.saturating_add(1);
+                Err(EAGAIN)
+            }
+            Some(UvcReplayStep::ControlStall) => {
+                self.control_stall_next = true;
+                self.timeouts = self.timeouts.saturating_add(1);
+                Err(EAGAIN)
+            }
+        }
+    }
+
+    /// Clears a halted streaming endpoint on `(iface, ep_addr)`.
+    pub fn reset_ep_for_iface(&mut self, iface: u8, ep_addr: u8) -> Result<(), i64> {
+        if !self.connected || iface != self.parsed_uvc.vs_interface {
+            return Err(ENODEV);
+        }
+        if !self
+            .parsed_uvc
+            .endpoints
+            .iter()
+            .any(|e| e.ep_addr == ep_addr)
+        {
+            return Err(EACCES);
+        }
+        self.endpoint_halted = false;
+        self.ep_resets = self.ep_resets.saturating_add(1);
+        Ok(())
     }
 
     pub fn inject_control_stall(&mut self) {
@@ -1622,41 +2038,13 @@ impl UvcReplayDevice {
 
 impl MediatedUsbHost for UvcReplayDevice {
     fn usb_desc(&mut self, handle: GrantHandle) -> Result<UsbInterfaceDesc, i64> {
-        let (pinned, vid, pid, iface) = self.grants.check_usb_desc(handle)?;
-        if !self.connected
-            || pinned != Some(self.instance_id)
-            || iface != self.parsed_uvc.vs_interface
-        {
+        let (pinned, _vid, _pid, iface) = self.grants.check_usb_desc(handle)?;
+        if pinned != Some(self.instance_id) {
             return Err(ENODEV);
         }
-        let mut endpoints = Vec::with_capacity(self.parsed_uvc.endpoints.len());
-        for e in &self.parsed_uvc.endpoints {
-            endpoints.push(UsbEndpointDesc {
-                ep_addr: e.ep_addr,
-                attrs: match e.mode {
-                    UvcTransferMode::Bulk => 2,
-                    UvcTransferMode::Isochronous => 1,
-                },
-                mps: e.max_packet_size,
-                burst: 0,
-                interval: 0,
-            });
-        }
+        let desc = self.desc_for_iface(iface)?;
         self.grants.record_granted();
-        Ok(UsbInterfaceDesc {
-            vendor_id: vid,
-            product_id: pid,
-            interface: iface,
-            class: USB_CLASS_VIDEO,
-            subclass: UVC_SUBCLASS_STREAMING,
-            protocol: match self.parsed_uvc.version {
-                UvcVersion::V1_1 => UVC_PROTO_11,
-                UvcVersion::V1_5 => UVC_PROTO_15,
-            },
-            speed: 3, // High-Speed
-            device_interface_count: self.device_iface_count,
-            endpoints,
-        })
+        Ok(desc)
     }
 
     fn usb_control(
@@ -1667,108 +2055,20 @@ impl MediatedUsbHost for UvcReplayDevice {
         data_in: &mut [u8],
     ) -> Result<usize, i64> {
         let (pinned, _vid, _pid, iface) = self.grants.check_usb_control(handle)?;
-        if !self.connected || pinned != Some(self.instance_id) {
+        if pinned != Some(self.instance_id) {
             return Err(ENODEV);
         }
-        let mut ep_stack = [0u8; 16];
-        let mut ep_overflow = Vec::new();
-        let stack_len = self.collect_endpoint_addrs(&mut ep_stack, &mut ep_overflow);
-        let eps: &[u8] = if ep_overflow.is_empty() {
-            &ep_stack[..stack_len]
-        } else {
-            ep_overflow.as_slice()
-        };
-        let validated = match validate_usb_control_setup(setup, iface, eps, self.device_iface_count)
-        {
-            Ok(v) => v,
+        match self.control_for_iface(iface, setup, data_out, data_in) {
+            Ok(n) => {
+                self.grants.record_granted();
+                Ok(n)
+            }
             Err(EACCES) => {
                 self.grants.record_unauthorized();
-                return Err(EACCES);
+                Err(EACCES)
             }
-            Err(e) => return Err(e),
-        };
-        if validated.dir_in {
-            if data_in.len() < validated.w_length {
-                return Err(EINVAL);
-            }
-        } else if data_out.len() != validated.w_length {
-            return Err(EINVAL);
+            Err(e) => Err(e),
         }
-        if self.control_stall_next {
-            self.control_stall_next = false;
-            self.stalls = self.stalls.saturating_add(1);
-            return Err(EIO);
-        }
-        self.control_transfers = self.control_transfers.saturating_add(1);
-
-        let bm_req = setup[0];
-        let b_req = setup[1];
-        let w_val = u16::from_le_bytes([setup[2], setup[3]]);
-
-        // Standard GET_DESCRIPTOR(CONFIGURATION)
-        if bm_req == 0x80 && b_req == 6 && (w_val >> 8) == DESC_TYPE_CONFIG as u16 {
-            let n = self.raw_config_desc.len().min(validated.w_length);
-            data_in[..n].copy_from_slice(&self.raw_config_desc[..n]);
-            self.grants.record_granted();
-            return Ok(n);
-        }
-
-        // UVC Class VideoStreaming Probe/Commit controls
-        let cs = (w_val >> 8) as u8;
-        let version = self.parsed_uvc.version;
-        if bm_req == 0x21 && b_req == UVC_REQ_SET_CUR {
-            let parsed = UvcProbeCommit::decode(data_out, version).map_err(|_| EIO)?;
-            let fmt = self
-                .parsed_uvc
-                .formats
-                .iter()
-                .find(|f| f.format_index == parsed.format_index)
-                .ok_or(EIO)?;
-            let frame = fmt
-                .frames
-                .iter()
-                .find(|fr| fr.frame_index == parsed.frame_index)
-                .ok_or(EIO)?;
-            let ep = self.parsed_uvc.preferred_endpoint().ok_or(EIO)?;
-            let settled = UvcProbeCommit {
-                max_video_frame_size: frame.max_frame_bytes,
-                max_payload_transfer_size: u32::from(ep.max_packet_size).max(
-                    parsed
-                        .max_payload_transfer_size
-                        .min(USB_MAX_BULK_LEN as u32),
-                ),
-                clock_frequency: self.parsed_uvc.clock_hz,
-                ..parsed
-            };
-            match cs {
-                UVC_CS_VS_PROBE_CONTROL => {
-                    self.negotiated_probe = Some(settled);
-                    self.grants.record_granted();
-                    return Ok(data_out.len());
-                }
-                UVC_CS_VS_COMMIT_CONTROL => {
-                    self.committed = Some(settled);
-                    self.grants.record_granted();
-                    return Ok(data_out.len());
-                }
-                _ => return Err(EIO),
-            }
-        }
-        if bm_req == 0xA1 && matches!(b_req, UVC_REQ_GET_CUR | UVC_REQ_GET_DEF) {
-            let entry = match cs {
-                UVC_CS_VS_PROBE_CONTROL => self.negotiated_probe.ok_or(EIO)?,
-                UVC_CS_VS_COMMIT_CONTROL => self.committed.ok_or(EIO)?,
-                _ => return Err(EIO),
-            };
-            let mut payload = [0u8; UVC_15_PROBE_COMMIT_LEN];
-            let payload_len = entry.encode_into(version, &mut payload);
-            let n = payload_len.min(validated.w_length);
-            data_in[..n].copy_from_slice(&payload[..n]);
-            self.grants.record_granted();
-            return Ok(n);
-        }
-
-        Err(EIO)
     }
 
     fn usb_bulk_in(
@@ -1778,80 +2078,38 @@ impl MediatedUsbHost for UvcReplayDevice {
         dst: &mut [u8],
     ) -> Result<usize, i64> {
         let (pinned, _vid, _pid, iface) = self.grants.check_usb_bulk(handle)?;
-        if !self.connected
-            || pinned != Some(self.instance_id)
-            || iface != self.parsed_uvc.vs_interface
-        {
+        if pinned != Some(self.instance_id) {
             return Err(ENODEV);
         }
-        if dst.is_empty() || dst.len() > USB_MAX_BULK_LEN {
-            return Err(EINVAL);
-        }
-        if !self
-            .parsed_uvc
-            .endpoints
-            .iter()
-            .any(|e| e.ep_addr == ep_addr)
-        {
-            self.grants.record_unauthorized();
-            return Err(EACCES);
-        }
-        if self.endpoint_halted || self.committed.is_none() {
-            return Err(EIO);
-        }
-        self.bulk_in_transfers = self.bulk_in_transfers.saturating_add(1);
-        match self.steps.pop_front() {
-            Some(UvcReplayStep::Packet(pkt)) => {
-                if pkt.len() > dst.len() {
-                    return Err(EIO);
-                }
-                dst[..pkt.len()].copy_from_slice(&pkt);
+        match self.bulk_in_for_iface(iface, ep_addr, dst) {
+            Ok(n) => {
                 self.grants.record_granted();
-                Ok(pkt.len())
+                Ok(n)
             }
-            Some(UvcReplayStep::Disconnect) => {
-                self.connected = false;
-                self.disconnects = self.disconnects.saturating_add(1);
-                Err(ENODEV)
+            Err(EACCES) => {
+                self.grants.record_unauthorized();
+                Err(EACCES)
             }
-            Some(UvcReplayStep::Stall) => {
-                self.endpoint_halted = true;
-                self.stalls = self.stalls.saturating_add(1);
-                Err(EIO)
-            }
-            Some(UvcReplayStep::Timeout) | None => {
-                self.timeouts = self.timeouts.saturating_add(1);
-                Err(EAGAIN)
-            }
-            Some(UvcReplayStep::ControlStall) => {
-                self.control_stall_next = true;
-                self.timeouts = self.timeouts.saturating_add(1);
-                Err(EAGAIN)
-            }
+            Err(e) => Err(e),
         }
     }
 
     fn usb_reset_ep(&mut self, handle: GrantHandle, ep_addr: u8) -> Result<(), i64> {
         let (pinned, _vid, _pid, iface) = self.grants.check_usb_bulk(handle)?;
-        if !self.connected
-            || pinned != Some(self.instance_id)
-            || iface != self.parsed_uvc.vs_interface
-        {
+        if pinned != Some(self.instance_id) {
             return Err(ENODEV);
         }
-        if !self
-            .parsed_uvc
-            .endpoints
-            .iter()
-            .any(|e| e.ep_addr == ep_addr)
-        {
-            self.grants.record_unauthorized();
-            return Err(EACCES);
+        match self.reset_ep_for_iface(iface, ep_addr) {
+            Ok(()) => {
+                self.grants.record_granted();
+                Ok(())
+            }
+            Err(EACCES) => {
+                self.grants.record_unauthorized();
+                Err(EACCES)
+            }
+            Err(e) => Err(e),
         }
-        self.endpoint_halted = false;
-        self.ep_resets = self.ep_resets.saturating_add(1);
-        self.grants.record_granted();
-        Ok(())
     }
 }
 

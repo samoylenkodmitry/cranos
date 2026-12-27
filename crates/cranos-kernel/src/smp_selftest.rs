@@ -196,11 +196,15 @@ fn wake_cores(cores: usize) -> Wakes {
     if let Some(core) = smp::alloc_dedicated_ap() {
         unsafe { smp::start_dedicated_aps(&[(core, sleep_with_timer, core::ptr::null_mut())]) };
         if wait_until(1_000, || smp::is_ap_done(core)) {
+            // Done dedicated AP must enter deep sleep instead of spinning while awaiting release.
+            let slept_before_release = wait_until(1_000, || smp::sleeps(core.slot));
             smp::release_dedicated_ap_handle(core);
-            wakes.timer_ns = TIMER_SLEEP_NS.load(Ordering::SeqCst);
-            // The core takes part again. The others did not see the last start.
-            wait_until(1_000, all_sleep);
-            run_job(&mut wakes);
+            if slept_before_release {
+                wakes.timer_ns = TIMER_SLEEP_NS.load(Ordering::SeqCst);
+                // The core takes part again. The others did not see the last start.
+                wait_until(1_000, all_sleep);
+                run_job(&mut wakes);
+            }
         }
     }
     wakes

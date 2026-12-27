@@ -28,7 +28,7 @@ def job_scripts():
     """Return each script that the other jobs run or name, also through other scripts."""
     workflow = (ROOT / ".github/workflows/cranos.yml").read_text()
     suites = (ROOT / ".github/scripts/kvm-boot-tests.sh").read_text()
-    names = {f"test_{name}_boot" for name in re.findall(r"^\s*(?:boot|timed) (\w+)", suites, re.M)}
+    names = {f"test_{name}_boot" for name in re.findall(r"^\s*(?:queue_)?(?:boot|timed) (\w+)", suites, re.M)}
     # Every script change still runs the host job.
     before, rest = workflow.split("\n  host:\n")
     jobs = before + rest[rest.index("\n  boot:\n"):]

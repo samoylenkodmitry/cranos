@@ -1010,6 +1010,7 @@ pub fn delete_snapshot(name: &str) -> bool {
 }
 
 pub fn clear_snapshots() -> usize {
+    crate::compiled_shaders::retain(|_| false);
     let mut list = SNAPSHOTS.lock();
     let count = list.len();
     list.clear();

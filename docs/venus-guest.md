@@ -442,7 +442,8 @@ One container stores at most 32 MiB and all containers at most 64 MiB. The
 container with the longest wait goes first. A restart waits up to three
 seconds for the files of the programs that end last. The record loses a
 container when its entry goes from the list of containers, or when the
-person switches "Keep programs after a close" off for it.
+person switches "Keep programs after a close" off for it. It loses all
+containers when the person deletes all saved memory.
 
 [This test](../scripts/gpu_service/test_shader_store.py) checks the use, the
 limits and the users with any Vulkan driver.

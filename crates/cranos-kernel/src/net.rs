@@ -4631,14 +4631,24 @@ impl NetStack {
                 }
             }
         } else if method == "POST" && path_base == "/vm/probe" {
-            match crate::svm::run_vmrun_probe() {
-                Ok(body) => {
-                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+            if !crate::svm::is_supported() && crate::vtx::is_supported() {
+                let (status, body) = crate::vtx::run_vtx_probe();
+                self.send_api_http_response(conn_idx, status, "application/json", &body);
+            } else {
+                match crate::svm::run_vmrun_probe() {
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
+                    Err(err) => {
+                        self.send_api_json_ok_err_squote(conn_idx, "501 Not Implemented", &err)
+                    }
                 }
-                Err(err) => self.send_api_json_ok_err_squote(conn_idx, "501 Not Implemented", &err),
             }
         } else if method == "POST" && path_base == "/vm/vtx_probe" {
             let (status, body) = crate::vtx::run_vtx_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_ondemand_guest" {
+            let (status, body) = crate::vtx::run_vtx_ondemand_guest_cycle();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_snapshot_probe" {
             let (status, body) = crate::vtx::run_vtx_snapshot_probe();
@@ -5044,30 +5054,41 @@ impl NetStack {
             let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
             let gpu_pt = query_param(path, "gpu_passthrough")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            match crate::svm::boot_linux_bzimage_from_ext4(
-                &img_path,
-                initrd_path.as_deref(),
-                blk_path.as_deref(),
-                mem_mib,
-                max_exits,
-                cmdline.as_deref(),
-                if gpu_pt {
-                    crate::svm::TestCard::Given
-                } else {
-                    crate::svm::TestCard::None
-                },
-                None,
-            ) {
-                Ok(body) => {
-                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
-                }
-                Err(err) => {
-                    let status = if err.contains("AMD SVM") || err.contains("AMD-Vi") {
-                        "501 Not Implemented"
+            if !crate::svm::is_supported() && crate::vtx::is_supported() && !gpu_pt {
+                let (status, body) = crate::vtx::boot_linux_bzimage_vtx(
+                    &img_path,
+                    initrd_path.as_deref(),
+                    mem_mib,
+                    max_exits,
+                    cmdline.as_deref(),
+                );
+                self.send_api_http_response(conn_idx, status, "application/json", &body);
+            } else {
+                match crate::svm::boot_linux_bzimage_from_ext4(
+                    &img_path,
+                    initrd_path.as_deref(),
+                    blk_path.as_deref(),
+                    mem_mib,
+                    max_exits,
+                    cmdline.as_deref(),
+                    if gpu_pt {
+                        crate::svm::TestCard::Given
                     } else {
-                        "422 Unprocessable Entity"
-                    };
-                    self.send_api_json_ok_err(conn_idx, status, &err);
+                        crate::svm::TestCard::None
+                    },
+                    None,
+                ) {
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
+                    Err(err) => {
+                        let status = if err.contains("AMD SVM") || err.contains("AMD-Vi") {
+                            "501 Not Implemented"
+                        } else {
+                            "422 Unprocessable Entity"
+                        };
+                        self.send_api_json_ok_err(conn_idx, status, &err);
+                    }
                 }
             }
         } else if method == "POST" && path_base == "/vm/card_smoke" {

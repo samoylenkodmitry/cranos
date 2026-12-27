@@ -2456,6 +2456,85 @@ pub fn populate_vtx_probe_guest_ram(buf: &mut [u8]) -> Result<(), EptError> {
     Ok(())
 }
 
+/// Hardware virtualization backend selected for on-demand guest execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareVirtBackend {
+    /// AMD-V Secure Virtual Machine + Nested Page Tables (`SVM` / `NPT`).
+    AmdSvm,
+    /// Intel Virtualization Technology + 4-level Extended Page Tables (`VT-x` / `EPT`).
+    IntelVtxEpt,
+    /// Neither hardware virtualization backend is available on the host CPU.
+    None,
+}
+
+impl HardwareVirtBackend {
+    /// Returns the wire/status identifier reported by `GET /vm/virt/status`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AmdSvm => "svm",
+            Self::IntelVtxEpt => "vtx",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Selects the active hardware virtualization backend for on-demand guests.
+///
+/// Prefers AMD-V SVM when available, otherwise selects Intel VT-x/EPT on Intel Ventoy hosts,
+/// and returns [`HardwareVirtBackend::None`] when neither is ready.
+pub const fn select_ondemand_virt_backend(svm_ready: bool, vtx_ready: bool) -> HardwareVirtBackend {
+    if svm_ready {
+        HardwareVirtBackend::AmdSvm
+    } else if vtx_ready {
+        HardwareVirtBackend::IntelVtxEpt
+    } else {
+        HardwareVirtBackend::None
+    }
+}
+
+/// Unmapped GPA accessed by [`populate_vtx_ept_fault_probe_ram`] to trigger a real hardware
+/// Intel `VmxExitReason::EptViolation` outside the 2 MiB EPT-mapped guest RAM window.
+pub const VTX_FAULT_PROBE_UNMAPPED_GPA: u64 = 0x0040_0000;
+/// Serial prefix written to COM1 (`0x3F8`) immediately before the intentional EPT violation.
+pub const VTX_FAULT_PROBE_EXPECTED_IO: &str = "FLT";
+
+/// Minimal 64-bit guest micro-program that writes `"FLT"` to COM1 (`0x3F8`) and then writes to
+/// unmapped GPA [`VTX_FAULT_PROBE_UNMAPPED_GPA`] (`0x0040_0000`) to trigger a real hardware
+/// Intel EPT violation (`not_present=true`, `write=true`).
+pub const VTX_EPT_FAULT_PROBE_CODE: &[u8] = &[
+    0xBA, 0xF8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+    0xB0, b'F', 0xEE, // mov al, 'F'; out dx, al
+    0xB0, b'L', 0xEE, // mov al, 'L'; out dx, al
+    0xB0, b'T', 0xEE, // mov al, 'T'; out dx, al
+    0xB8, 0x00, 0x00, 0x40, 0x00, // mov eax, 0x0040_0000
+    0xC7, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, // mov dword ptr [rax], 0xdeadbeef
+    0xF4, // hlt
+    0xEB, 0xFD, // jmp short -3
+];
+
+/// Populates a 2 MiB guest RAM buffer with 4-level identity page tables covering `[0, 2 MiB)`
+/// and `[4 MiB, 6 MiB)` plus [`VTX_EPT_FAULT_PROBE_CODE`].
+///
+/// Because the host's Intel EPT only maps `[0, 2 MiB)`, the guest's write to virtual address
+/// `0x0040_0000` translates cleanly through guest paging to GPA `0x0040_0000` and triggers a
+/// real hardware `VmxExitReason::EptViolation` inside Ring 0.
+pub fn populate_vtx_ept_fault_probe_ram(buf: &mut [u8]) -> Result<(), EptError> {
+    populate_vtx_probe_guest_ram(buf)?;
+    // Identity-map [4 MiB, 6 MiB) in guest PD[2] so guest paging succeeds and hardware EPT traps.
+    let pd2_off = (VTX_PROBE_PD_GPA + 16) as usize;
+    let pd2_val = VTX_FAULT_PROBE_UNMAPPED_GPA | 0x83;
+    buf[pd2_off..pd2_off + 8].copy_from_slice(&pd2_val.to_le_bytes());
+
+    let code_off = VTX_PROBE_CODE_GPA as usize;
+    let clear_len = VTX_PROBE_GUEST_CODE
+        .len()
+        .max(VTX_EPT_FAULT_PROBE_CODE.len());
+    buf[code_off..code_off + clear_len].fill(0x90);
+    buf[code_off..code_off + VTX_EPT_FAULT_PROBE_CODE.len()]
+        .copy_from_slice(VTX_EPT_FAULT_PROBE_CODE);
+    Ok(())
+}
+
 // ============================================================================
 // EPT Accessed/Dirty Tracking, 2 MiB -> 4 KiB Split & Multi-vCPU VPID Allocator
 // ============================================================================

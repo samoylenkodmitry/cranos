@@ -4,6 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
@@ -15,28 +16,32 @@ use cranos_runtime::storage_rpc::VfsMessage;
 use crate::nvme::{self, OpenDisk};
 use crate::sync::SpinMutex;
 
-/// The desktop core gives this time to a look at a disk in each pass.
 const WAIT_NS: u64 = 1_000_000;
-/// A change of the boot partition can move data under a reader. The reader starts again this often. Then
-/// it waits for the end of the changes.
 const RESTARTS: usize = 3;
 
-/// The answers of the reader that runs now. All readers run on the desktop core.
 static ANSWERS: SpinMutex<Option<Answers>> = SpinMutex::new(None);
+static READING: AtomicBool = AtomicBool::new(false);
 
-/// Reads a disk for the running reader. `None`: the caller waits for the disk itself.
-pub(crate) fn read<'a>(disk: usize, at: u64, out: impl FnOnce() -> &'a mut [u8]) -> Option<Result<(), &'static str>> {
+pub(crate) fn read<'a>(
+    disk: usize,
+    at: u64,
+    out: impl FnOnce() -> &'a mut [u8],
+) -> Option<Result<(), &'static str>> {
+    if !READING.load(Ordering::Acquire) {
+        return None;
+    }
     Some(ANSWERS.lock().as_mut()?.read(disk, at, out()))
 }
 
-/// Asks the storage service for the running reader. See [`read`].
 pub(crate) fn ask(request: impl FnOnce() -> Request) -> Option<Result<VfsMessage, i16>> {
+    if !READING.load(Ordering::Acquire) {
+        return None;
+    }
     Some(ANSWERS.lock().as_mut()?.ask(request()))
 }
 
-/// A reader runs now. It can get wrong errors, so nobody keeps its results before its last run.
 pub(crate) fn is_reading() -> bool {
-    ANSWERS.lock().is_some()
+    READING.load(Ordering::Acquire)
 }
 
 /// Runs a reader without a wait for a disk. The reader only reads: it can run many times.
@@ -52,18 +57,25 @@ pub async fn look_later<T>(reader: impl FnMut() -> T) -> T {
 
 /// Runs looks at the same time. Returns their results in the same order.
 pub async fn all<F: Future>(looks: impl Iterator<Item = F>) -> Vec<F::Output> {
-    let mut looks: Vec<_> = looks.map(|look| (Box::pin(look), None)).collect();
+    let mut pinned = Vec::with_capacity(looks.size_hint().0);
+    for look in looks {
+        pinned.push((Box::pin(look), None));
+    }
     poll_fn(|cx| {
-        for (look, found) in looks.iter_mut().filter(|(_, found)| found.is_none()) {
+        for (look, found) in pinned.iter_mut().filter(|(_, found)| found.is_none()) {
             if let Poll::Ready(result) = look.as_mut().poll(cx) {
                 *found = Some(result);
             }
         }
-        if looks.iter().all(|(_, found)| found.is_some()) { Poll::Ready(()) } else { Poll::Pending }
+        if pinned.iter().all(|(_, found)| found.is_some()) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     })
     .await;
-    let mut out = Vec::with_capacity(looks.len());
-    for (_, found) in looks {
+    let mut out = Vec::with_capacity(pinned.len());
+    for (_, found) in pinned {
         if let Some(value) = found {
             out.push(value);
         }
@@ -71,8 +83,10 @@ pub async fn all<F: Future>(looks: impl Iterator<Item = F>) -> Vec<F::Output> {
     out
 }
 
-/// Ends a read of a disk that gives no answer. The driver keeps its buffer until the disk is done.
-async fn unless_silent<T>(disk: usize, read: impl Future<Output = Result<T, &'static str>>) -> Result<T, &'static str> {
+async fn unless_silent<T>(
+    disk: usize,
+    read: impl Future<Output = Result<T, &'static str>>,
+) -> Result<T, &'static str> {
     let mut read = pin!(read);
     poll_fn(|cx| match read.as_mut().poll(cx) {
         Poll::Pending if nvme::is_silent(disk) => Poll::Ready(Err("the disk gives no answer")),
@@ -88,9 +102,17 @@ async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
     let mut can_change = false;
     let mut answers = Answers::default();
     loop {
-        *ANSWERS.lock() = Some(answers);
+        {
+            let mut guard = ANSWERS.lock();
+            *guard = Some(answers);
+            READING.store(true, Ordering::Release);
+        }
         let result = reader();
-        answers = ANSWERS.lock().take().unwrap_or_default();
+        answers = {
+            let mut guard = ANSWERS.lock();
+            READING.store(false, Ordering::Release);
+            guard.take().unwrap_or_default()
+        };
         let open = answers.take_open();
         if open.is_empty() && !(can_change && writes != crate::fat32::writes()) {
             return result;
@@ -99,10 +121,8 @@ async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
         for question in open {
             match question {
                 Question::Disk(range) => {
-                    let (total_sectors, sector_size) =
-                        nvme::disk_info(range.disk).map_or((0, 0), |disk| {
-                            (disk.total_sectors, disk.sector_size as u64)
-                        });
+                    let (total_sectors, sector_size) = nvme::disk_info(range.disk)
+                        .map_or((0, 0), |disk| (disk.total_sectors, disk.sector_size as u64));
                     let clamped =
                         clamp_disk_read_range(range.at, range.len, total_sectors, sector_size);
                     can_change |= crate::fat32::holds(range.disk, range.at..clamped.end);
@@ -117,9 +137,19 @@ async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
                     answers.put_disk(range, done.map(|()| data));
                 }
                 Question::Service(request) => {
-                    let Request { vol, op, arg0, arg1, aux0, aux1, payload } = request.clone();
-                    let reply =
-                        crate::storage_bridge::execute_vfs2_rpc_async(&vol, false, op, arg0, arg1, aux0, aux1, payload).await;
+                    let Request {
+                        vol,
+                        op,
+                        arg0,
+                        arg1,
+                        aux0,
+                        aux1,
+                        payload,
+                    } = request.clone();
+                    let reply = crate::storage_bridge::execute_vfs2_rpc_async(
+                        &vol, false, op, arg0, arg1, aux0, aux1, payload,
+                    )
+                    .await;
                     answers.put_service(request, reply);
                 }
             }

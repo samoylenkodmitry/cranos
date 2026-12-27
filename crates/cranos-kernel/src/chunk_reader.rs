@@ -21,11 +21,8 @@ use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
 
 pub const CHUNK: usize = PAGE_2M as usize;
-/// A processor checks or decrypts up to 1 MiB per spare-work hop (<1 ms) to slash queue/box churn.
 const WORK_BATCH: usize = 4 * BLOCK;
-/// Four 256 KiB packed blocks (1 MiB) unpacked per work hop cleanly match `WORK_BATCH`.
 const UNPACK_BATCH_BLOCKS: usize = 4;
-/// So many chunks wait for a processor at one time. More of them would only fill the RAM.
 const WAITING: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,36 +36,29 @@ pub enum Fault {
 struct Chunk {
     frame: u64,
     hash: [u8; 32],
-    /// The length on the disk. A chunk with a shorter one than [`CHUNK`] is packed.
     len: usize,
-    /// So many bytes are not here yet.
     missing: AtomicUsize,
-    /// The bytes of a packed chunk until the check.
     packed: SpinMutex<Vec<u8>>,
 }
 
 impl Chunk {
-    /// # Safety
-    /// The caller is the only user of this block of the frame.
     #[allow(clippy::mut_from_ref)]
     unsafe fn block(&self, number: usize) -> &mut [u8] {
         assert!((number + 1) * BLOCK <= CHUNK);
         // SAFETY: the frame has the size of a chunk.
-        unsafe { core::slice::from_raw_parts_mut((self.frame as *mut u8).add(number * BLOCK), BLOCK) }
+        unsafe {
+            core::slice::from_raw_parts_mut((self.frame as *mut u8).add(number * BLOCK), BLOCK)
+        }
     }
 }
 
-/// The memory of the program. The load and each piece of work for it share this value.
 struct Memory {
     id: SparseVmId,
     chunks: Vec<Chunk>,
     key: Option<Arc<SaveKey>>,
-    /// So many chunks have the right hash.
     checked: AtomicUsize,
     wrong: AtomicBool,
-    /// The load ended early. The rest of the work has no use.
     left: AtomicBool,
-    /// The memory has a new owner.
     kept: AtomicBool,
 }
 
@@ -85,7 +75,6 @@ impl Memory {
         self.left.load(Ordering::Relaxed) || self.wrong.load(Ordering::Relaxed)
     }
 
-    /// Copies an answer into its chunk. The last one of a chunk starts the check.
     fn copy(self: Arc<Self>, chunk: usize, at: usize, answer: Piece) -> Option<Work> {
         if self.is_useless() {
             return None;
@@ -101,25 +90,42 @@ impl Memory {
             packed[at..][..bytes.len()].copy_from_slice(bytes);
         } else {
             // SAFETY: the frame has the size of a chunk and belongs to `self`. No other answer has this part.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (to.frame as *mut u8).add(at), bytes.len()) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (to.frame as *mut u8).add(at),
+                    bytes.len(),
+                )
+            };
         }
         let missing = to.missing.fetch_sub(bytes.len(), Ordering::AcqRel) - bytes.len();
         // The driver gets its buffer back here.
         drop(answer);
         let packed = (missing == 0).then(|| core::mem::take(&mut *to.packed.lock()))?;
-        Some(Work::new(move || self.check(chunk, packed, 0, ChunkCheck::new())))
+        Some(Work::new(move || {
+            self.check(chunk, packed, 0, ChunkCheck::new())
+        }))
     }
 
-    /// Checks a part of a chunk. This is the only place that decides about the data of the disk.
-    fn check(self: Arc<Self>, chunk: usize, packed: Vec<u8>, at: usize, mut check: ChunkCheck) -> Option<Work> {
+    fn check(
+        self: Arc<Self>,
+        chunk: usize,
+        packed: Vec<u8>,
+        at: usize,
+        mut check: ChunkCheck,
+    ) -> Option<Work> {
         if self.is_useless() {
             return None;
         }
-        let Chunk { frame, hash, len, .. } = &self.chunks[chunk];
+        let Chunk {
+            frame, hash, len, ..
+        } = &self.chunks[chunk];
         let end = (*len).min(at + WORK_BATCH);
         if packed.is_empty() {
             // SAFETY: all bytes of the frame are there, and nobody writes to it before the end of the load.
-            check.add(unsafe { core::slice::from_raw_parts((*frame as *const u8).add(at), end - at) });
+            check.add(unsafe {
+                core::slice::from_raw_parts((*frame as *const u8).add(at), end - at)
+            });
         } else {
             check.add(&packed[at..end]);
         }
@@ -136,7 +142,6 @@ impl Memory {
         self.after_check(chunk, packed)
     }
 
-    /// Decrypts a part of a chunk with the right hash.
     fn decrypt(self: Arc<Self>, chunk: usize, mut packed: Vec<u8>, at: usize) -> Option<Work> {
         if self.is_useless() {
             return None;
@@ -163,7 +168,6 @@ impl Memory {
         self.after_check(chunk, packed)
     }
 
-    /// The bytes of a chunk are good and readable. A packed chunk goes into its frame now.
     fn after_check(self: Arc<Self>, chunk: usize, packed: Vec<u8>) -> Option<Work> {
         if packed.is_empty() {
             self.checked.fetch_add(1, Ordering::Release);
@@ -190,13 +194,14 @@ impl Memory {
         } else if number + count == total_blocks {
             self.checked.fetch_add(1, Ordering::Release);
         } else {
-            return Some(Work::new(move || self.unpack(chunk, packed, number + count)));
+            return Some(Work::new(move || {
+                self.unpack(chunk, packed, number + count)
+            }));
         }
         None
     }
 }
 
-/// A part of a chunk on the disk.
 struct Part {
     place: u64,
     len: usize,
@@ -215,7 +220,6 @@ pub struct ChunkPlaces {
 pub struct ChunkReader {
     memory: Arc<Memory>,
     stream: Stream,
-    /// In the order of the disk. The next one is the last one.
     left: Vec<Part>,
     running: Vec<(Ticket, Part)>,
 }
@@ -228,7 +232,11 @@ impl Drop for ChunkReader {
 
 impl ChunkReader {
     /// `key`: the key of an encrypted copy.
-    pub fn new(disk: OpenDisk, chunks: &[ChunkPlaces], key: Option<Arc<SaveKey>>) -> Result<Self, Fault> {
+    pub fn new(
+        disk: OpenDisk,
+        chunks: &[ChunkPlaces],
+        key: Option<Arc<SaveKey>>,
+    ) -> Result<Self, Fault> {
         let stream = Stream::new(disk);
         let piece = stream.piece().map_err(|_| Fault::Read)?;
         let part_cap = total_chunk_parts(
@@ -252,11 +260,19 @@ impl ChunkReader {
             for &(mut place, mut len) in places {
                 while len > 0 {
                     let take = len.min(piece);
-                    left.push(Part { place, len: take, chunk, at });
+                    left.push(Part {
+                        place,
+                        len: take,
+                        chunk,
+                        at,
+                    });
                     (place, len, at) = (place + take as u64, len - take, at + take);
                 }
             }
-            let frame = (1..=CHUNK).contains(&at).then(|| mem::alloc_sparse_guest_frame(memory.id)).flatten();
+            let frame = (1..=CHUNK)
+                .contains(&at)
+                .then(|| mem::alloc_sparse_guest_frame(memory.id))
+                .flatten();
             let frame = frame.ok_or(Fault::Refused)?;
             memory.chunks.push(Chunk {
                 frame,
@@ -291,9 +307,17 @@ impl ChunkReader {
 
     /// The new owner of the memory and its frames in the order of the chunks. Call it after the last step.
     pub fn keep(self) -> (SparseVmId, Vec<u64>) {
-        assert_eq!(self.memory.checked.load(Ordering::Acquire), self.memory.chunks.len(), "unchecked memory");
+        assert_eq!(
+            self.memory.checked.load(Ordering::Acquire),
+            self.memory.chunks.len(),
+            "unchecked memory"
+        );
         self.memory.kept.store(true, Ordering::Release);
-        (self.memory.id, self.memory.chunks.iter().map(|chunk| chunk.frame).collect())
+        let mut frames = Vec::with_capacity(self.memory.chunks.len());
+        for chunk in &self.memory.chunks {
+            frames.push(chunk.frame);
+        }
+        (self.memory.id, frames)
     }
 
     /// The number of requests that the drive had at one time.
@@ -303,7 +327,10 @@ impl ChunkReader {
 
     /// The chunks that are ready and all chunks.
     pub fn count(&self) -> (usize, usize) {
-        (self.memory.checked.load(Ordering::Relaxed), self.memory.chunks.len())
+        (
+            self.memory.checked.load(Ordering::Relaxed),
+            self.memory.chunks.len(),
+        )
     }
 
     fn take_answers(&mut self) -> Result<(), Fault> {
@@ -316,6 +343,9 @@ impl ChunkReader {
             };
             let answer = answer.map_err(|_| Fault::Read)?;
             let (memory, chunk, at) = (self.memory.clone(), part.chunk, part.at);
+            if works.is_empty() {
+                works.reserve(self.running.len().saturating_sub(index));
+            }
             works.push(Work::new(move || memory.copy(chunk, at, answer)));
             self.running.swap_remove(index);
         }
@@ -328,7 +358,11 @@ impl ChunkReader {
     fn send(&mut self, urgent: bool) -> Result<(), Fault> {
         let checked = self.memory.checked.load(Ordering::Relaxed);
         while let Some(part) = self.left.pop_if(|part| part.chunk < checked + WAITING) {
-            match self.stream.read(part.place, part.len, urgent).map_err(|_| Fault::Read)? {
+            match self
+                .stream
+                .read(part.place, part.len, urgent)
+                .map_err(|_| Fault::Read)?
+            {
                 Some(ticket) => self.running.push((ticket, part)),
                 None => {
                     self.left.push(part);

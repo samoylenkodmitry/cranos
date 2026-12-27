@@ -32,21 +32,15 @@ use crate::sync::SpinMutex;
 use crate::{fat32, kprintln, pal};
 
 const FOLDER: &str = STORE_KEY_FOLDER;
-/// One piece of a PBKDF2 for a free processor.
 const PIECE_NS: u64 = 500_000;
-/// The pause between two tries for the lock of the keys.
 const TRY_NS: u64 = 50_000;
-/// The desktop core gives this time of each pass to a PBKDF2 when no other processor is free.
 const HELP_NS: u64 = 2_000_000;
 
 type Writes = Pin<Box<dyn Future<Output = usize> + Send>>;
 
-/// The desktop core takes this lock behind the one of the lock screen.
 static KEYS: SpinMutex<Keys> = SpinMutex::new(Keys::new());
-/// The files of an unlock on their way to the disk.
 static WRITES: SpinMutex<Option<Writes>> = SpinMutex::new(None);
 
-/// See [`forget_old`].
 static FORGET: AtomicBool = AtomicBool::new(false);
 
 /// Takes the key from the memory of the loader. No other processor runs yet.
@@ -68,12 +62,11 @@ pub fn has_board_key() -> bool {
     KEYS.lock().has_board()
 }
 
-/// The next kernel starts without the firmware. All keys leave the memory of this one, see [`Keys::leave`]. No other
-/// processor runs any more. One of them can have stopped with this lock while it worked on a typed password. The next
-/// kernel then gets no key, and a computer with a password needs none here.
 pub(crate) fn move_to_handoff(place: &mut BoardKey) {
     *place = BoardKey::NONE;
-    let Some(mut main) = KEYS.try_lock().and_then(|mut keys| keys.leave()) else { return };
+    let Some(mut main) = KEYS.try_lock().and_then(|mut keys| keys.leave()) else {
+        return;
+    };
     let mut secret = main.key.take_raw();
     place.place(main.id, &mut secret);
 }
@@ -84,7 +77,6 @@ fn path(name: Name) -> &'static str {
 
 type Read = Result<Vec<u8>, &'static str>;
 
-/// `STORE.KEY` and its copy.
 fn files() -> [Read; 2] {
     [Name::StoreKey, Name::StoreCopy].map(|name| fat32::read_complete(path(name), MAX_FILE))
 }
@@ -121,7 +113,11 @@ pub fn program_key() -> Option<Id> {
     if !is_settled() {
         return None;
     }
-    KEYS.lock().for_save(Kind::Programs).ok().flatten().map(|main| main.id)
+    KEYS.lock()
+        .for_save(Kind::Programs)
+        .ok()
+        .flatten()
+        .map(|main| main.id)
 }
 
 /// A new key for one save. `None`: the copy lies open, because the computer has no password.
@@ -129,7 +125,10 @@ pub async fn new_save(kind: Kind) -> Result<Option<Save>, &'static str> {
     while KEYS.lock().comes_soon() {
         checkpoint().await;
     }
-    KEYS.lock().for_save(kind)?.map(|main| Save::new(main, &pal::fill_random)).transpose()
+    KEYS.lock()
+        .for_save(kind)?
+        .map(|main| Save::new(main, &pal::fill_random))
+        .transpose()
 }
 
 pub fn find(id: &Id) -> Found<()> {
@@ -192,7 +191,11 @@ pub fn typed_old(typed: &Typed) {
     let works = KEYS.lock().typed_old(typed);
     if !works.is_empty() {
         let now = now_nanos();
-        spare_work::give(works.into_iter().map(|(number, work)| derive(number, work, now)).collect());
+        let mut tasks = Vec::with_capacity(works.len());
+        for (number, work) in works {
+            tasks.push(derive(number, work, now));
+        }
+        spare_work::give(tasks);
     }
 }
 
@@ -217,7 +220,6 @@ pub fn is_ready() -> bool {
     KEYS.lock().is_ready()
 }
 
-/// One piece of a PBKDF2. Another processor does it, so it never waits for the keys during a write.
 fn derive(number: u64, mut work: Derive, since: u64) -> Work {
     Work::new(move || {
         if KEYS.try_lock().is_some_and(|keys| !keys.wants(number)) {
@@ -235,8 +237,6 @@ fn derive(number: u64, mut work: Derive, since: u64) -> Work {
     })
 }
 
-/// A change of the password holds the lock during its writes to the boot disk. A silent disk ends them after some
-/// seconds. This processor can have other duties, so it tries the lock again in the next piece.
 fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
     let Some(mut keys) = KEYS.try_lock() else {
         let end = now_nanos() + TRY_NS;
@@ -280,7 +280,9 @@ pub fn step() -> bool {
         spare_work::help(now_nanos() + HELP_NS);
         return true;
     };
-    let Poll::Ready(count) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
+    let Poll::Ready(count) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        return true;
+    };
     *writes = None;
     if KEYS.lock().written(count) {
         crate::vm_snapshot_store::look_again();
@@ -288,7 +290,6 @@ pub fn step() -> bool {
     false
 }
 
-/// Writes one file after the other. Returns the number of files on the disk.
 async fn bring(writes: Vec<Write>) -> usize {
     let mut count = 0;
     for (name, data) in writes {
@@ -315,7 +316,6 @@ impl Outside for BootDisk {
         })
     }
 
-    /// Asks the loader for another key at the next start. Old blocks on the drive then have no key any more.
     fn retire(&mut self, board: &Id) -> Result<(), String> {
         fat32::write_file_safe(STORE_KEY_RETIRE_PATH, &board_key::retire(board))?;
         kprintln!("[store-key] the next start makes a new key for the saved systems");

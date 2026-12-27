@@ -19,7 +19,6 @@ pub(crate) struct Snapshot {
     entries: Vec<FatDirEntry>,
 }
 
-/// Reads one file of the boot partition while the desktop goes on. A change of the partition starts it again.
 pub(crate) async fn read_complete_later(path: &str, limit: usize) -> Result<Vec<u8>> {
     let (folder, name) = split_snapshot_path(path);
     for _ in 0..3 {
@@ -70,19 +69,20 @@ impl Snapshot {
             .ok_or(NOT_FOUND)
     }
 
-    async fn bytes(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
+    async fn read_into(&self, offset: u64, count: usize, buf: &mut Vec<u8>) -> Result<()> {
         let win = plan_snapshot_page_window(offset, count, PAGE)?;
-        let mut pages = vec![0; win.read_size];
+        buf.clear();
+        buf.resize(win.read_size, 0);
         let disk = nvme::OpenDisk::new(self.volume.disk_idx)?;
-        nvme::background::transfer(&disk, win.aligned_offset, &mut pages, false).await?;
+        nvme::background::transfer(&disk, win.aligned_offset, buf, false).await?;
         if !self.current() {
             return Err("FAT revision changed");
         }
         if win.skip != 0 {
-            pages.copy_within(win.skip..win.skip + count, 0);
+            buf.copy_within(win.skip..win.skip + count, 0);
         }
-        pages.truncate(count);
-        Ok(pages)
+        buf.truncate(count);
+        Ok(())
     }
 
     async fn next(&mut self, cluster: u32) -> Result<u32> {
@@ -93,7 +93,12 @@ impl Snapshot {
             PAGE as u64,
         )?;
         if self.fat.as_ref().is_none_or(|(p, _)| *p != loc.page) {
-            self.fat = Some((loc.page, self.bytes(loc.page, PAGE).await?));
+            let mut page_buf = self
+                .fat
+                .take()
+                .map_or_else(|| Vec::with_capacity(PAGE), |(_, buf)| buf);
+            self.read_into(loc.page, PAGE, &mut page_buf).await?;
+            self.fat = Some((loc.page, page_buf));
         }
         let (_, bytes) = self.fat.as_ref().unwrap();
         Ok(super::le32(bytes, loc.offset_in_page) & FAT32_MASK)
@@ -103,12 +108,14 @@ impl Snapshot {
         self.entries.clear();
         let mut parts = Vec::new();
         let mut seen = ClusterSeenSet::new();
+        let mut data = Vec::with_capacity(self.volume.cluster_bytes);
         for _ in 0..64 {
             if !seen.insert(cluster) {
                 return Err("cyclic FAT directory");
             }
             let base = self.volume.cluster_disk_byte(cluster)?;
-            let data = self.bytes(base, self.volume.cluster_bytes).await?;
+            self.read_into(base, self.volume.cluster_bytes, &mut data)
+                .await?;
             if Fat32Volume::decode_directory(base, &data, &mut self.entries, &mut parts) {
                 return Ok(());
             }
@@ -129,6 +136,7 @@ impl Snapshot {
         let mut cluster = entry.first_cluster;
         let mut seen = ClusterSeenSet::new();
         let mut out = Vec::with_capacity(size);
+        let mut chunk = Vec::new();
         let step = self.volume.cluster_bytes;
         // Adjacent clusters share a single bounded read. Do not cross a
         // discontinuity or accept a short chain as a smaller executable.
@@ -155,7 +163,8 @@ impl Snapshot {
                 }
             }
             let take = count.min(size - out.len());
-            out.extend_from_slice(&self.bytes(base, take).await?);
+            self.read_into(base, take, &mut chunk).await?;
+            out.extend_from_slice(&chunk);
         }
         Ok(out)
     }

@@ -17,14 +17,14 @@ use cranos_runtime::gpu_driver_sdk::{
 use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::write_gpu_probe_invariant_err_into;
 use cranos_runtime::kernel_tail_13mod_hotpath::append_gpu_sdk_error_into;
 
+use crate::cpu;
+use crate::sync::SpinMutex;
+
 fn gpu_err_string(err: GpuSdkError) -> String {
     let mut msg = String::with_capacity(72);
     append_gpu_sdk_error_into(&err, &mut msg);
     msg
 }
-
-use crate::cpu;
-use crate::sync::SpinMutex;
 
 const KERNEL_PROBE_ADVERSARIAL_ITERS: u32 = 120;
 const KERNEL_PROBE_RECOVERY_CYCLES: u32 = 12;

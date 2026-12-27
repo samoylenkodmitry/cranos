@@ -136,7 +136,7 @@ pub(crate) fn status_json() -> String {
     };
 
     let mut out = String::with_capacity(768);
-    let mut report_scratch = String::with_capacity(384);
+    let mut report_scratch = String::with_capacity(if last.is_some() { 384 } else { 0 });
     write_memory_pressure_kernel_status_json(
         &mut out,
         &mut report_scratch,

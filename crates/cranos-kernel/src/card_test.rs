@@ -22,7 +22,6 @@ use crate::{ext4, fat32, fb, gpu_bridge, iommu, power, session_end, smp};
 
 const ANSWER: &str = "/EFI/cranos/CARDTEST.TXT";
 const START_IMAGE: &str = "CRANOSBL.CPO";
-/// The restart of the test. Another restart or a power off runs no test.
 const RESTART: Goal = Goal::Restart { entry: None };
 const TEXT_BYTES: usize = 16 * 1024;
 const SECOND: u64 = 1_000_000_000;
@@ -36,6 +35,7 @@ pub struct Request {
 }
 
 static REQUEST: SpinMutex<Option<Request>> = SpinMutex::new(None);
+static HAS_REQUEST: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicBool = AtomicBool::new(false);
 static RESTART_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -63,18 +63,36 @@ pub fn ask(request: Request) -> Result<(), &'static str> {
     if smp::available_dedicated_aps() == 0 {
         return Err("No core is free for the restart.");
     }
-    *REQUEST.lock() = Some(request);
+    {
+        let mut slot = REQUEST.lock();
+        *slot = Some(request);
+        HAS_REQUEST.store(true, Ordering::Release);
+    }
     session_end::request(RESTART, Origin::Remote).inspect_err(|_| forget())
 }
 
 /// The restart does not happen.
 pub fn forget() {
-    REQUEST.lock().take();
+    if !HAS_REQUEST.load(Ordering::Acquire) {
+        return;
+    }
+    let mut slot = REQUEST.lock();
+    slot.take();
+    HAS_REQUEST.store(false, Ordering::Release);
 }
 
 /// Runs the test when this restart has one. The caller then restarts the computer.
 pub fn run_before(goal: Goal) {
-    let Some(request) = REQUEST.lock().take().filter(|_| goal == RESTART) else {
+    if !HAS_REQUEST.load(Ordering::Acquire) {
+        return;
+    }
+    let request = {
+        let mut slot = REQUEST.lock();
+        let req = slot.take();
+        HAS_REQUEST.store(false, Ordering::Release);
+        req.filter(|_| goal == RESTART)
+    };
+    let Some(request) = request else {
         return;
     };
     RESTART_AT.store(
@@ -97,7 +115,7 @@ pub fn run_before(goal: Goal) {
         TestCard::None
     };
     // The start of the graphics service, also without a card.
-    let mut command_line = String::new();
+    let mut command_line = String::with_capacity(GPU_SERVICE_LINUX_CMDLINE.len() + 64);
     write_card_test_cmdline_into(GPU_SERVICE_LINUX_CMDLINE, cpu::tsc_hz(), &mut command_line);
     let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
@@ -114,7 +132,7 @@ pub fn run_before(goal: Goal) {
     RUNS.store(false, Ordering::Release);
     let text = fat32::read_file(ANSWER, 2 * TEXT_BYTES).unwrap_or_default();
     let took = now_nanos().saturating_sub(begin) / 1_000_000;
-    let mut summary = String::new();
+    let mut summary = String::with_capacity(text.len() + 128);
     write_card_test_summary_into(
         &text,
         took,

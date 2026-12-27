@@ -39,14 +39,13 @@ fn policy_error_json(status: &'static str, err: &MountPolicyError) -> (&'static 
 // Returns read-only JSON visibility for all containers or one `?container=<id>` filter.
 pub(crate) fn status_json(container_filter: Option<&str>) -> (&'static str, String) {
     let ts = now_ms();
-    let broker = MOUNT_BROKER.lock();
-    let mut scratch = Vec::with_capacity(16);
-
     if let Some(raw_id) = container_filter {
         let cid = match ContainerId::new(raw_id) {
             Ok(id) => id,
             Err(err) => return policy_error_json("400 Bad Request", &err),
         };
+        let broker = MOUNT_BROKER.lock();
+        let mut scratch = Vec::with_capacity(16);
         let mut out = String::with_capacity(384);
         return match write_mount_status_single_json(&broker, &cid, ts, &mut scratch, &mut out) {
             Ok(()) => ("200 OK", out),
@@ -54,6 +53,8 @@ pub(crate) fn status_json(container_filter: Option<&str>) -> (&'static str, Stri
         };
     }
 
+    let broker = MOUNT_BROKER.lock();
+    let mut scratch = Vec::with_capacity(16);
     let mut out = String::with_capacity(512);
     write_mount_status_all_json(&broker, ts, &mut scratch, &mut out);
     ("200 OK", out)
@@ -67,6 +68,19 @@ pub(crate) fn grant_json(body: &str) -> (&'static str, String) {
     };
 
     let mut broker = MOUNT_BROKER.lock();
+    let finish_portal =
+        |broker: &mut ContainerMountBroker, portal_req| match broker.grant_portal(portal_req) {
+            Ok(grant) => {
+                let mut out = String::with_capacity(
+                    192 + grant.container_id.as_str().len()
+                        + grant.canonical_host_path.len()
+                        + grant.guest_portal_path.len(),
+                );
+                write_mount_grant_portal_ok_json(&grant, &mut out);
+                ("200 OK", out)
+            }
+            Err(err) => policy_error_json("422 Unprocessable Entity", &err),
+        };
     let mut registered_mounts = None;
 
     if let Some(spec) = req.spec {
@@ -75,12 +89,27 @@ pub(crate) fn grant_json(body: &str) -> (&'static str, String) {
             return policy_error_json("422 Unprocessable Entity", &err);
         }
         registered_mounts = Some(mount_count);
-    } else if req.auto_register_if_missing
-        && broker.container_spec(&req.container).is_none()
-        && let Err(err) =
-            broker.register_container(ContainerIsolationSpec::minimal(req.container.clone()))
-    {
-        return policy_error_json("422 Unprocessable Entity", &err);
+    } else if req.auto_register_if_missing && broker.container_spec(&req.container).is_none() {
+        return match req.portal {
+            Some(portal_req) => {
+                if let Err(err) =
+                    broker.register_container(ContainerIsolationSpec::minimal(req.container))
+                {
+                    return policy_error_json("422 Unprocessable Entity", &err);
+                }
+                finish_portal(&mut broker, portal_req)
+            }
+            None => {
+                let mut out = String::with_capacity(64 + req.container.as_str().len());
+                write_mount_grant_spec_ok_json(req.container.as_str(), 0, &mut out);
+                if let Err(err) =
+                    broker.register_container(ContainerIsolationSpec::minimal(req.container))
+                {
+                    return policy_error_json("422 Unprocessable Entity", &err);
+                }
+                ("200 OK", out)
+            }
+        };
     }
 
     let Some(portal_req) = req.portal else {
@@ -93,18 +122,7 @@ pub(crate) fn grant_json(body: &str) -> (&'static str, String) {
         return ("200 OK", out);
     };
 
-    match broker.grant_portal(portal_req) {
-        Ok(grant) => {
-            let mut out = String::with_capacity(
-                192 + grant.container_id.as_str().len()
-                    + grant.canonical_host_path.len()
-                    + grant.guest_portal_path.len(),
-            );
-            write_mount_grant_portal_ok_json(&grant, &mut out);
-            ("200 OK", out)
-        }
-        Err(err) => policy_error_json("422 Unprocessable Entity", &err),
-    }
+    finish_portal(&mut broker, portal_req)
 }
 
 // Revokes one portal grant (`grant_id`) or all session portals on container exit (`container` + `exit:true`).

@@ -54,7 +54,6 @@ pub fn open_menu(shared: &Shared, items: Vec<MenuItem>) {
     s.notify();
 }
 
-/// Place of the pointer in desktop units. The last painted frame can show an older place.
 fn pointer() -> (f32, f32) {
     let (x, y) = crate::fb::live_cursor_pos();
     let (width, _) = crate::cranpose_services_host::screen_size();
@@ -72,7 +71,11 @@ pub struct Choice {
 }
 
 pub fn choice(label: impl Into<String>, on: bool, pick: impl Fn() + 'static) -> Choice {
-    Choice { label: label.into(), on, pick: Action::new(pick) }
+    Choice {
+        label: label.into(),
+        on,
+        pick: Action::new(pick),
+    }
 }
 
 /// Opens a menu of choices at the pointer.
@@ -98,9 +101,14 @@ pub fn open_choices(shared: &Shared, choices: Vec<Choice>) {
 /// Pop-up button with its menu.
 #[allow(non_snake_case)]
 pub fn PopUp(shared: &Shared, tag: &str, name: &str, choices: Vec<Choice>) {
-    let value = choices.iter().find(|c| c.on).map_or_else(|| String::from("Choose"), |c| c.label.clone());
+    let value = choices
+        .iter()
+        .find(|c| c.on)
+        .map_or_else(|| String::from("Choose"), |c| c.label.clone());
     let shared = Rc::clone(shared);
-    PopUpButton(tag.into(), name.into(), value, move || open_choices(&shared, choices.clone()));
+    PopUpButton(tag.into(), name.into(), value, move || {
+        open_choices(&shared, choices.clone())
+    });
 }
 
 /// Button for a computer without a network, and the words of the network code behind "Details".
@@ -110,12 +118,20 @@ pub fn NetworkHelp(shared: &Shared, tag: &str, failure: &NetFailure) {
         let open = crate::shell_ui::open_settings(shared, SystemTab::Network);
         let mut net_tag = String::with_capacity(tag.len() + 8);
         write_suffixed_tag_into(&mut net_tag, tag, ":network");
-        PushButton(net_tag, "Open Network Settings".into(), ButtonKind::Normal, true, open);
+        PushButton(
+            net_tag,
+            "Open Network Settings".into(),
+            ButtonKind::Normal,
+            true,
+            open,
+        );
     }
     if !failure.cause.is_empty() {
         let cause = failure.cause.clone();
         let mut details_tag = String::with_capacity(tag.len() + 8);
         write_suffixed_tag_into(&mut details_tag, tag, ":details");
-        Details(details_tag, move || Note(cause.clone(), palette().label_secondary));
+        Details(details_tag, move || {
+            Note(cause.clone(), palette().label_secondary)
+        });
     }
 }

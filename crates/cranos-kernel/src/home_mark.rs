@@ -37,8 +37,6 @@ fn submit(request: Request) -> Result<RpcTicket, i16> {
     storage_bridge::submit_message(&request.folder.vol, writes, OP_HOME_MARK, message)
 }
 
-/// A lost request is safe. The service keeps a number that no copy has, or it lacks one, and then the
-/// program starts fresh.
 fn send(request: Request) {
     if let Ok(ticket) = submit(request) {
         storage_bridge::leave_rpc(ticket);
@@ -50,11 +48,12 @@ pub struct Lease(Binding);
 
 impl Lease {
     pub fn open(id: Binding, folder: Folder) -> Self {
-        let lasts = storage_bridge::vol_file_map(&folder.vol).is_some_and(|(part, _)| match part.fs_kind {
-            FsKind::Ext4 => true,
-            FsKind::Ntfs => storage_bridge::sums_homes(),
-            _ => false,
-        });
+        let lasts =
+            storage_bridge::vol_file_map(&folder.vol).is_some_and(|(part, _)| match part.fs_kind {
+                FsKind::Ext4 => true,
+                FsKind::Ntfs => storage_bridge::sums_homes(),
+                _ => false,
+            });
         HOMES.lock().open(id, folder, lasts);
         Self(id)
     }
@@ -62,7 +61,9 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some((request, ticket)) = HOMES.lock().close(self.0) else { return };
+        let Some((request, ticket)) = HOMES.lock().close(self.0) else {
+            return;
+        };
         if let Some(ticket) = ticket {
             storage_bridge::leave_rpc(ticket);
         }
@@ -80,7 +81,9 @@ pub fn why_not(surface: u64) -> Option<&'static str> {
     if !crate::live_window::keeps_memory(surface) {
         Some("its switch \"Keep programs after a close\" is off")
     } else if !save_order(surface).is_some_and(|order| order.copies()) {
-        Some("it has a folder of the computer, holds the graphics card or started with the switch off")
+        Some(
+            "it has a folder of the computer, holds the graphics card or started with the switch off",
+        )
     } else if !crate::live_window::comes_back_whole(surface) {
         Some("its image has an older display program")
     } else if !HOMES.lock().can_watch(surface) {
@@ -102,7 +105,10 @@ pub fn save(surface: u64, exit_after: bool) -> bool {
     if exit_after && save_order(surface).is_some_and(|order| !order.copies()) {
         return write_files(surface);
     }
-    let save = Save { surface, exit_after };
+    let save = Save {
+        surface,
+        exit_after,
+    };
     let number = getrandom::u64().unwrap_or(0);
     let step = HOMES.lock().watch(save, number);
     match step {
@@ -110,7 +116,9 @@ pub fn save(surface: u64, exit_after: bool) -> bool {
             if number != 0
                 && let Ok(ticket) = submit(request)
             {
-                HOMES.lock().sent(save, number, ticket, crate::cpu::now_nanos());
+                HOMES
+                    .lock()
+                    .sent(save, number, ticket, crate::cpu::now_nanos());
                 return true;
             }
             HOMES.lock().refused(surface);
@@ -123,11 +131,22 @@ pub fn save(surface: u64, exit_after: bool) -> bool {
 
 /// The time that a program can still wait for its order to save.
 pub fn wait_ns() -> u64 {
-    if HOMES.lock().is_waiting() { WATCH_NS } else { 0 }
+    if HOMES.lock().is_waiting() {
+        WATCH_NS
+    } else {
+        0
+    }
 }
 
 fn order(save: Save) -> bool {
-    give(save.surface, if save.exit_after { Order::SaveAndEnd } else { Order::Checkpoint })
+    give(
+        save.surface,
+        if save.exit_after {
+            Order::SaveAndEnd
+        } else {
+            Order::Checkpoint
+        },
+    )
 }
 
 /// Tells the program to write its files and to end. CranOS keeps no copy of its memory.
@@ -146,7 +165,12 @@ pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
 /// Answers [`cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL`]. A guest asks for its order, or it reports
 /// that it cannot save. Its programs then go on, and [`crate::live_window::poll_pending_closes`] asks
 /// them to close. So a program can show its question about unsaved work.
-pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, process: u64) -> u64 {
+pub fn guest_asks(
+    id: Option<Binding>,
+    order: Option<&SaveOrder>,
+    reason: u64,
+    process: u64,
+) -> u64 {
     if let Some(id) = id {
         crate::live_window::note_snapshot_poll(id);
     }
@@ -157,7 +181,8 @@ pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, p
         let stays = order.ends_with_copy()
             && !crate::session_end::is_active()
             && id.is_some_and(|id| {
-                !crate::live_window::is_hidden(id.surface) && crate::gpu_bridge::parking::may_keep(id)
+                !crate::live_window::is_hidden(id.surface)
+                    && crate::gpu_bridge::parking::may_keep(id)
             });
         return if stays { SNAPSHOT_KEEPS_CARD } else { 0 };
     }
@@ -168,7 +193,7 @@ pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, p
     if reason == 0 || !order.refuse() {
         return order.take();
     }
-    let label = id.map_or_else(alloc::string::String::new, crate::live_window::guest_label);
+    let label = id.map_or_else(String::new, crate::live_window::guest_label);
     crate::kprintln!("[close] {}", cannot_save_text(&label, process));
     SNAPSHOT_GOES_ON
 }
@@ -195,7 +220,10 @@ pub fn poll(now_ns: u64) -> Vec<u64> {
     for end in ends {
         let (save, ok) = (end.save, end.ok());
         if !ok {
-            crate::kprintln!("[home-mark] The storage service watches no home folder: status {:?}", end.status);
+            crate::kprintln!(
+                "[home-mark] The storage service watches no home folder: status {:?}",
+                end.status
+            );
         }
         if let Some(ticket) = end.left {
             storage_bridge::leave_rpc(ticket);
@@ -250,16 +278,21 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
 /// no change.
 pub async fn may_continue(number: u64, home: Option<&str>) -> bool {
     let path = home.and_then(|path| cranos_runtime::vfs_bridge::parse_host_path(path).ok());
-    let Some((vol, rel)) = path.and_then(|path| path.service_path()) else { return true };
+    let Some((vol, rel)) = path.and_then(|path| path.service_path()) else {
+        return true;
+    };
     let mut full_path = String::with_capacity(1 + vol.len() + rel.len());
     full_path.push('/');
     full_path.push_str(&vol);
     full_path.push_str(&rel);
-    let folder = Folder { path: full_path, vol };
-    number != 0 && Start::decide(Some(number), Some(ask(number, &folder, None).await)) != Start::Changed
+    let folder = Folder {
+        path: full_path,
+        vol,
+    };
+    number != 0
+        && Start::decide(Some(number), Some(ask(number, &folder, None).await)) != Start::Changed
 }
 
-/// `label`: the program of a person who waits. CranOS tells them about a long check.
 async fn ask(number: u64, folder: &Folder, label: Option<&str>) -> i16 {
     let mut question = Question::new(crate::cpu::now_nanos());
     let mut msg = String::new();
@@ -299,5 +332,10 @@ pub fn forget(number: u64, folder: &Folder) {
 }
 
 fn request(step: u32, number: u64, folder: &Folder) -> Request {
-    Request { step, number, origin: 0, folder: folder.clone() }
+    Request {
+        step,
+        number,
+        origin: 0,
+        folder: folder.clone(),
+    }
 }

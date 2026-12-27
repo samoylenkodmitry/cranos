@@ -1,6 +1,7 @@
 //! Sets the brightness of a laptop display. See [`cranos_runtime::brightness`].
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use cranos_runtime::brightness::{Mailbox, Registers, Work};
 use cranos_runtime::kernel_tail_apps_pol_hotpath::{
@@ -33,11 +34,8 @@ struct Display {
     gpu: Gpu,
     work: Option<Work>,
     next_ns: u64,
-    /// The value for the person. It is `None` before the first answer of the GPU.
     percent: Option<u8>,
-    /// A value that the GPU does not have yet.
     target: Option<u8>,
-    /// Nobody looks at the display, so it has its lowest brightness.
     rests: bool,
 }
 
@@ -47,23 +45,33 @@ enum State {
     Found(Display),
 }
 
+const KIND_UNKNOWN: u8 = 0;
+const KIND_NONE: u8 = 1;
+const KIND_FOUND: u8 = 2;
+const NO_PERCENT: u8 = u8::MAX;
+
 static STATE: SpinMutex<State> = SpinMutex::new(State::Unknown);
+static STATE_KIND: AtomicU8 = AtomicU8::new(KIND_UNKNOWN);
+static NEXT_POLL_NS: AtomicU64 = AtomicU64::new(0);
+static CACHED_PERCENT: AtomicU8 = AtomicU8::new(NO_PERCENT);
 
 /// `None` when CranOS cannot change the brightness.
 pub fn percent() -> Option<u8> {
-    match &*STATE.lock() {
-        State::Found(display) => display.percent,
-        _ => None,
-    }
+    let pct = CACHED_PERCENT.load(Ordering::Acquire);
+    (pct != NO_PERCENT).then_some(pct)
 }
 
 pub fn set(percent: u8) {
+    if STATE_KIND.load(Ordering::Acquire) != KIND_FOUND {
+        return;
+    }
     if let State::Found(display) = &mut *STATE.lock()
         && display.percent.is_some()
     {
         let percent = clamp_brightness_percent(percent);
         display.percent = Some(percent);
         display.target = Some(percent);
+        CACHED_PERCENT.store(percent, Ordering::Release);
     }
 }
 
@@ -79,9 +87,27 @@ pub fn step(brighter: bool) -> Option<u8> {
 /// down to its lowest value above zero, so a GPU that misses the order back leaves a picture that a person
 /// can see. Returns true when the desktop shows a new value.
 pub fn poll(now_ns: u64, wanted: bool, dark: bool) -> bool {
+    match STATE_KIND.load(Ordering::Acquire) {
+        KIND_NONE => return false,
+        KIND_UNKNOWN if !wanted && !dark => return false,
+        KIND_FOUND if now_ns < NEXT_POLL_NS.load(Ordering::Relaxed) => return false,
+        _ => {}
+    }
     let mut state = STATE.lock();
     if matches!(*state, State::Unknown) && (wanted || dark) {
-        *state = find().map_or(State::None, State::Found);
+        match find() {
+            Some(display) => {
+                NEXT_POLL_NS.store(display.next_ns, Ordering::Relaxed);
+                CACHED_PERCENT.store(display.percent.unwrap_or(NO_PERCENT), Ordering::Release);
+                *state = State::Found(display);
+                STATE_KIND.store(KIND_FOUND, Ordering::Release);
+            }
+            None => {
+                *state = State::None;
+                CACHED_PERCENT.store(NO_PERCENT, Ordering::Release);
+                STATE_KIND.store(KIND_NONE, Ordering::Release);
+            }
+        }
     }
     let State::Found(display) = &mut *state else {
         return false;
@@ -90,6 +116,7 @@ pub fn poll(now_ns: u64, wanted: bool, dark: bool) -> bool {
         return false;
     }
     display.next_ns = next_brightness_poll_ns(now_ns);
+    NEXT_POLL_NS.store(display.next_ns, Ordering::Relaxed);
     // An unknown brightness first needs the answer of the GPU.
     sync_brightness_dark_mode(
         &mut display.rests,
@@ -113,11 +140,19 @@ pub fn poll(now_ns: u64, wanted: bool, dark: bool) -> bool {
         &mut display.percent,
         &mut display.target,
     ) {
-        BrightnessTickOutcome::Updated => true,
-        BrightnessTickOutcome::NoUiChange => false,
+        BrightnessTickOutcome::Updated => {
+            CACHED_PERCENT.store(display.percent.unwrap_or(NO_PERCENT), Ordering::Release);
+            true
+        }
+        BrightnessTickOutcome::NoUiChange => {
+            CACHED_PERCENT.store(display.percent.unwrap_or(NO_PERCENT), Ordering::Release);
+            false
+        }
         BrightnessTickOutcome::GpuSilent => {
             crate::kprintln!("[brightness] the GPU does not answer");
             *state = State::None;
+            CACHED_PERCENT.store(NO_PERCENT, Ordering::Release);
+            STATE_KIND.store(KIND_NONE, Ordering::Release);
             true
         }
     }
@@ -128,7 +163,7 @@ fn find() -> Option<Display> {
     let mailbox = Mailbox::find(tables.iter().map(Vec::as_slice))?;
     const DISPLAY: u8 = 0x03;
     let mut gpus = crate::pci::devices()
-        .into_iter()
+        .iter()
         .filter(|device| device.class == DISPLAY);
     let mut gpu = gpus.find_map(|device| {
         let mut gpu = Gpu {

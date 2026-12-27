@@ -2,6 +2,7 @@
 //! for `GET /boot/budget` and `POST /boot/budget/compare`.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::boot_budget::{
     BootBudgetProfile, BootHistoryEntry, BootHistoryRing, RegressionThresholds,
     compare_boot_traces, evaluate_boot_budget, hash_kernel_tag, parse_trace_json,
@@ -35,6 +36,21 @@ impl HistoryState {
 }
 
 static HISTORY: SpinMutex<HistoryState> = SpinMutex::new(HistoryState::new());
+static RESTORED: AtomicBool = AtomicBool::new(false);
+
+enum PersistNote {
+    Owned(String),
+    Static(&'static str),
+}
+
+impl PersistNote {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(s) => s.as_str(),
+            Self::Static(s) => s,
+        }
+    }
+}
 
 /// Selects the default cold-boot budget profile for the active environment.
 pub fn default_profile() -> BootBudgetProfile {
@@ -50,15 +66,11 @@ fn kernel_tag_hash() -> u64 {
 }
 
 fn ensure_history_restored() {
-    let already_restored = HISTORY.lock().restored;
-    if already_restored {
+    if RESTORED.load(Ordering::Acquire) {
         return;
     }
     let disk_bytes = if boot_slots::mounted() {
-        match fat32::read_complete(ESP_HISTORY_PATH, MAX_HISTORY_BYTES) {
-            Ok(bytes) => Some(bytes),
-            Err(_) => None,
-        }
+        fat32::read_complete(ESP_HISTORY_PATH, MAX_HISTORY_BYTES).ok()
     } else {
         None
     };
@@ -73,6 +85,7 @@ fn ensure_history_restored() {
                 st.ring = ring;
             }
             st.restored = true;
+            RESTORED.store(true, Ordering::Release);
         }
     }
     if let Some(err) = recovery_note {
@@ -101,7 +114,7 @@ pub fn budget_json(profile_override: Option<&str>, persist: bool) -> Result<Stri
         .map_err(|e| format_prefixed_str("failed to parse live /boot/trace snapshot: ", e))?;
     let verdict = evaluate_boot_budget(&trace, profile);
 
-    let (ring_for_no_persist, encoded_for_persist) = {
+    let encoded_for_persist = {
         let mut st = HISTORY.lock();
         let seq = match st.current_seq {
             Some(seq) => seq,
@@ -113,38 +126,28 @@ pub fn budget_json(profile_override: Option<&str>, persist: bool) -> Result<Stri
         };
         let entry = BootHistoryEntry::from_verdict(seq, kernel_tag_hash(), &trace, &verdict);
         st.ring.upsert_latest(entry);
-        let encoded = persist.then(|| st.ring.encode());
-        let ring_snap = if encoded.is_none() {
-            Some(st.ring.clone())
-        } else {
-            None
-        };
-        (ring_snap, encoded)
+        if !persist {
+            return Ok(verdict.to_json_with_history(&st.ring));
+        }
+        st.ring.encode()
     };
 
-    if let Some(ring_snap) = ring_for_no_persist {
-        return Ok(verdict.to_json_with_history(&ring_snap));
-    }
-
-    let persist_result = match encoded_for_persist.expect("persist requested") {
+    let (ok, note) = match encoded_for_persist {
         Ok(bytes) => {
             if boot_slots::mounted() {
                 match fat32::write_file_safe(ESP_HISTORY_PATH, &bytes) {
-                    Ok(note) => (true, note),
-                    Err(err) => (false, String::from(err)),
+                    Ok(note) => (true, PersistNote::Owned(note)),
+                    Err(err) => (false, PersistNote::Static(err)),
                 }
             } else {
-                (false, String::from("ESP volume not mounted"))
+                (false, PersistNote::Static("ESP volume not mounted"))
             }
         }
-        Err(err) => (false, String::from(err)),
+        Err(err) => (false, PersistNote::Static(err)),
     };
 
-    let ring_snap = HISTORY.lock().ring.clone();
-    Ok(verdict.to_json_with_history_and_persist(
-        &ring_snap,
-        Some((persist_result.0, persist_result.1.as_str())),
-    ))
+    let st = HISTORY.lock();
+    Ok(verdict.to_json_with_history_and_persist(&st.ring, Some((ok, note.as_str()))))
 }
 
 /// Evaluates a baseline-vs-candidate boot comparison request from JSON.

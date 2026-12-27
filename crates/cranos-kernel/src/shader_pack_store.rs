@@ -1,15 +1,13 @@
 //! Kernel host wrapper for [`cranos_runtime::shader_pack_store`]: ESP FAT32 two-bank
 //! persistence (`CRANSHD0.DAT` / `CRANSHD1.DAT`), boot recovery, and HTTP diagnostics.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
 use cranos_runtime::gpu_audio_session_hotpath::{EspCrnpPackView, write_shader_verify_json_into};
 use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
-    format_display_err, format_path_colon_display_err, format_prefixed_display_err,
-    join_strs_into,
+    format_display_err, format_path_colon_display_err, format_prefixed_display_err, join_strs_into,
 };
 use cranos_runtime::shader_handles::{
     CrnpStageKey, crnp_header, encode_crnp_v2_pack, encode_crnv_bytes_for_sm, fnv1a64,
@@ -107,7 +105,8 @@ pub fn restore() {
     st.corrupt_banks = restored.corrupt_banks;
     st.warnings = restored.warnings;
     st.store_unavailable = if suspend {
-        let mut s = String::new();
+        let cap: usize = st.warnings.iter().map(|w| w.len() + 2).sum();
+        let mut s = String::with_capacity(cap);
         join_strs_into(&mut s, &st.warnings, "; ");
         Some(s)
     } else {
@@ -132,7 +131,7 @@ pub fn status_json() -> String {
 
 #[derive(Default)]
 struct InMemoryStoreIo {
-    banks: Mutex<BTreeMap<String, Vec<u8>>>,
+    banks: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl ShaderStoreIo for InMemoryStoreIo {
@@ -141,7 +140,7 @@ impl ShaderStoreIo for InMemoryStoreIo {
             .banks
             .lock()
             .map_err(|_| String::from("lock poisoned"))?;
-        Ok(g.get(path).cloned())
+        Ok(g.iter().find(|(k, _)| k == path).map(|(_, v)| v.clone()))
     }
 
     fn write_bank(&self, path: &str, data: &[u8]) -> Result<(), String> {
@@ -149,7 +148,12 @@ impl ShaderStoreIo for InMemoryStoreIo {
             .banks
             .lock()
             .map_err(|_| String::from("lock poisoned"))?;
-        g.insert(String::from(path), data.to_vec());
+        if let Some((_, slot)) = g.iter_mut().find(|(k, _)| k == path) {
+            slot.clear();
+            slot.extend_from_slice(data);
+        } else {
+            g.push((String::from(path), data.to_vec()));
+        }
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 //! `POST /power/sleep/policy`, and `POST /power/sleep/selftest`.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::compose_shell_files_hotpath::{S3PolicyJsonScratch, write_s3_policy_json_into};
 use cranos_runtime::kernel_iommu_s3_handoff_hotpath::parse_s3_update_json;
 use cranos_runtime::s3_device_policy::{
@@ -37,6 +38,7 @@ impl S3DevicePolicyState {
 }
 
 static STATE: SpinMutex<S3DevicePolicyState> = SpinMutex::new(S3DevicePolicyState::new());
+static RESTORED: AtomicBool = AtomicBool::new(false);
 
 /// Selects the default S3 resume target profile (`QemuKvmTarget` on hypervisors, else `BareMetalTarget`).
 pub fn default_target_profile() -> S3TargetProfile {
@@ -48,8 +50,7 @@ pub fn default_target_profile() -> S3TargetProfile {
 }
 
 fn ensure_initialized() {
-    let already_restored = STATE.lock().restored;
-    if already_restored {
+    if RESTORED.load(Ordering::Acquire) {
         return;
     }
 
@@ -81,6 +82,7 @@ fn ensure_initialized() {
                 st.history = ring;
             }
             st.restored = true;
+            RESTORED.store(true, Ordering::Release);
         }
     }
 

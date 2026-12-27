@@ -84,7 +84,7 @@ pub(crate) fn status_json() -> String {
         .unwrap_or((None, None, None));
 
     let mut out = String::with_capacity(1024);
-    let mut report_scratch = String::with_capacity(384);
+    let mut report_scratch = String::with_capacity(if last.is_some() { 384 } else { 0 });
     write_cpu_topology_kernel_status_json(
         &mut out,
         &mut report_scratch,

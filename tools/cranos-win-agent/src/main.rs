@@ -1,10 +1,3 @@
-//! Driverless interactive-user-session Windows multi-window agent (`cranos-win-agent.exe`).
-//!
-//! Connects strictly to the VM-private CranOS gateway endpoint `10.77.0.1:47701` over the virtual
-//! Intel 82540EM NIC (works offline without external routing), streams per-window Wire ABI v2
-//! metadata and concurrent `PrintWindow` frames, dispatches targeted input and graceful
-//! cancellable `WM_CLOSE`, and launches per-`run_id` Windows apps inside Job Objects.
-
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
@@ -41,9 +34,9 @@ fn main() {
     use cranos_win_agent::{clock, look};
 
     use win32::{
-        DiscoveredWin, RunTracker, SessionMonitor, SingleInstanceGuard, attach_parent_console,
-        capture_and_encode_window, come_before_programs, dispatch_win_event,
-        enumerate_visible_windows, query_session_identity, release_modifier_keys,
+        DiscoveredWin, HWND, RunTracker, SessionMonitor, SingleInstanceGuard,
+        attach_parent_console, capture_and_encode_window, come_before_programs, dispatch_win_event,
+        enumerate_visible_windows_into, query_session_identity, release_modifier_keys,
     };
 
     struct AgentLogger {
@@ -90,7 +83,7 @@ fn main() {
         return clock::serve();
     }
     let console_attached = opts.attach_console && attach_parent_console();
-    let logger = AgentLogger::new(opts.log_path.clone(), console_attached);
+    let logger = AgentLogger::new(opts.log_path, console_attached);
 
     let _single_instance = match SingleInstanceGuard::acquire("Local\\CranOSWinAgentV1") {
         Ok(Some(guard)) => Some(guard),
@@ -152,6 +145,10 @@ fn main() {
 
     let mut windows_by_hwnd: HashMap<u64, TrackedWindow> = HashMap::new();
     let mut hwnd_by_local: HashMap<u32, u64> = HashMap::new();
+    let mut pid_map: HashMap<u32, u64> = HashMap::with_capacity(16);
+    let mut enum_hwnds: Vec<HWND> = Vec::with_capacity(64);
+    let mut discovered_buf: Vec<DiscoveredWin> = Vec::with_capacity(16);
+    let mut exited_buf: Vec<(u64, i32)> = Vec::with_capacity(4);
     let mut boot_nonce: u64 = 0xA6E1_0001;
     let mut capture_epoch: u64 = 1;
     let mut capture_rr_cursor: usize = 0;
@@ -161,10 +158,15 @@ fn main() {
     // before initial `Hello` so a freshly restarted helper process reconciles surviving
     // HostWindowIds AND preserves their app run_id without pulling in unrelated desktop windows!
     {
-        let pid_map = runs.pid_to_run_map();
-        let mut initial = enumerate_visible_windows(&pid_map, include_unmanaged);
-        initial.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
-        for d in initial {
+        runs.pid_to_run_map_into(&mut pid_map);
+        enumerate_visible_windows_into(
+            &pid_map,
+            include_unmanaged,
+            &mut enum_hwnds,
+            &mut discovered_buf,
+        );
+        discovered_buf.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
+        for d in discovered_buf.drain(..) {
             let local_id = (d.proof.win_token_prop & 0xFFFF_FFFF) as u32;
             if local_id == 0 {
                 continue;
@@ -220,10 +222,11 @@ fn main() {
         logger.log(&format!("connected to gateway {addr}"));
 
         boot_nonce = boot_nonce.wrapping_add(1);
-        let live_snapshot: Vec<(u64, WindowContinuityProof)> = windows_by_hwnd
-            .values()
-            .map(|w| (w.run_id, w.proof))
-            .collect();
+        let mut live_snapshot: Vec<(u64, WindowContinuityProof)> =
+            Vec::with_capacity(windows_by_hwnd.len());
+        for w in windows_by_hwnd.values() {
+            live_snapshot.push((w.run_id, w.proof));
+        }
 
         // Reset tokens until host confirms surviving windows via WinMapped (sent before HelloAck).
         capture_epoch = capture_epoch.wrapping_add(1).max(1);
@@ -348,28 +351,29 @@ fn main() {
                         exe_path,
                         args,
                         working_dir,
-                    } => match {
+                    } => {
                         clock::wait_until_right();
-                        runs.launch_app(run_id, &exe_path, &args, &working_dir)
-                    } {
-                        Ok(pid) => {
-                            tx_queue.push_control_slice(&encode_clock_bytes(
-                                clock::own_ns() / 1_000_000,
-                            ));
-                            logger.log(&format!(
-                                "launched run_id={run_id} pid={pid} exe={exe_path}"
-                            ));
-                            tx_queue.push_control_slice(&encode_launch_started_bytes(
-                                req_id, run_id, pid,
-                            ));
+                        match runs.launch_app(run_id, &exe_path, &args, &working_dir) {
+                            Ok(pid) => {
+                                tx_queue.push_control_slice(&encode_clock_bytes(
+                                    clock::own_ns() / 1_000_000,
+                                ));
+                                logger.log(&format!(
+                                    "launched run_id={run_id} pid={pid} exe={exe_path}"
+                                ));
+                                tx_queue.push_control_slice(&encode_launch_started_bytes(
+                                    req_id, run_id, pid,
+                                ));
+                            }
+                            Err((code, msg)) => {
+                                logger.log(&format!(
+                                    "launch failed run_id={run_id} exe={exe_path} code={code}: {msg}"
+                                ));
+                                tx_queue
+                                    .push_control(encode_launch_failed(req_id, run_id, code, &msg));
+                            }
                         }
-                        Err((code, msg)) => {
-                            logger.log(&format!(
-                                "launch failed run_id={run_id} exe={exe_path} code={code}: {msg}"
-                            ));
-                            tx_queue.push_control(encode_launch_failed(req_id, run_id, code, &msg));
-                        }
-                    },
+                    }
                     HostFrame::Heartbeat { millis } => {
                         tx_queue.push_control_slice(&encode_heartbeat_ack_bytes(millis));
                     }
@@ -464,18 +468,23 @@ fn main() {
                 // 3. Reap exited runs and synchronize visible Win32 windows every 50 ms.
                 if last_enum.elapsed() >= Duration::from_millis(50) {
                     last_enum = Instant::now();
-                    for (rid, exit_code) in runs.reap_exited() {
+                    runs.reap_exited_into(&mut exited_buf);
+                    for &(rid, exit_code) in &exited_buf {
                         tx_queue.push_control_slice(&encode_run_exited_bytes(rid, exit_code));
                     }
 
-                    let pid_map = runs.pid_to_run_map();
+                    runs.pid_to_run_map_into(&mut pid_map);
                     runs.raise(&pid_map);
-                    let mut discovered: Vec<DiscoveredWin> =
-                        enumerate_visible_windows(&pid_map, include_unmanaged);
+                    enumerate_visible_windows_into(
+                        &pid_map,
+                        include_unmanaged,
+                        &mut enum_hwnds,
+                        &mut discovered_buf,
+                    );
                     // Ensure owners are mapped before owned modal dialogs so parent_local_id resolves.
-                    discovered.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
+                    discovered_buf.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
                     seen_hwnds.clear();
-                    seen_hwnds.extend(discovered.iter().map(|d| d.hwnd));
+                    seen_hwnds.extend(discovered_buf.iter().map(|d| d.hwnd));
 
                     // Unmap disappeared windows.
                     gone_hwnds.clear();
@@ -517,7 +526,7 @@ fn main() {
                     }
 
                     // Map new windows and update changed metadata (title / modal_scope / parent).
-                    for d in discovered {
+                    for d in discovered_buf.drain(..) {
                         let parent_local = if d.owner_hwnd != 0 {
                             windows_by_hwnd
                                 .get(&d.owner_hwnd)

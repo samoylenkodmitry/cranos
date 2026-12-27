@@ -23,9 +23,7 @@ use cranos_runtime::{
 };
 
 const PACKET_NS: u64 = (PACKET_BYTES / FRAME_BYTES) as u64 * 1_000_000_000 / RATE as u64;
-/// Reserved synthetic [`Source::Process`] ID for VR game PCM received over the VR bus.
 pub(crate) const VR_GAME_SOURCE_ID: u64 = u64::MAX;
-/// Reserved synthetic [`Source::Process`] ID for mixed system chimes when streams are active.
 pub(crate) const CHIME_SOURCE_ID: u64 = u64::MAX - 1;
 
 pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -156,13 +154,17 @@ pub(super) fn poll() {
         let Some(mut player) = PLAYER.try_lock() else {
             return;
         };
-        service(&mut player, crate::audio::route(), crate::cpu::now_nanos(), true);
+        service(
+            &mut player,
+            crate::audio::route(),
+            crate::cpu::now_nanos(),
+            true,
+        );
         drain_headset_batch(&mut player)
     };
     flush_headset_batch(&batch, crate::cpu::now_nanos());
 }
 
-/// Advances only the headset branch of the mixer while a synchronous HDA clip holds the speaker DMA.
 pub(super) fn poll_headset_only() {
     let route = crate::audio::route();
     if !route.headset {
@@ -182,8 +184,6 @@ pub(super) fn poll_headset_only() {
     flush_headset_batch(&batch, crate::cpu::now_nanos());
 }
 
-/// Routes VR game 48 kHz S16LE stereo PCM through the unified Audio Hub so Speakers, Headset,
-/// and Both modes fan out and mix concurrently with container/native streams and gain settings.
 pub(crate) fn submit_vr_audio(now_ns: u64, pcm: &[u8]) {
     if !hda_stream_valid_pcm_len(pcm.len(), FRAME_BYTES) {
         return;
@@ -204,12 +204,10 @@ pub(crate) fn submit_vr_audio(now_ns: u64, pcm: &[u8]) {
     flush_headset_batch(&batch, now_ns);
 }
 
-/// Releases the synthetic VR game audio source when the VR application detaches.
 pub(crate) fn release_vr_audio() {
     PLAYER.lock().close(Source::Process(VR_GAME_SOURCE_ID));
 }
 
-/// Mixes a short system chime into the running stream instead of interrupting active DMA.
 pub(super) fn submit_chime(pcm: &[u8]) -> bool {
     if !hda_stream_valid_pcm_len(pcm.len(), FRAME_BYTES) {
         return false;
@@ -261,8 +259,6 @@ fn flush_headset_batch(batch: &HeadsetPacketBatch, now_ns: u64) {
     batch.flush_with(now_ns, PACKET_NS, crate::vr_runtime::push_mixed_audio_s16le);
 }
 
-/// Move the playback clock. Only the desktop core changes the state of the device.
-/// Returns false when another core holds the device.
 fn service(player: &mut Player, route: Route, now: u64, desktop: bool) -> bool {
     let Some(mut device) = DEVICE.try_lock() else {
         return false;

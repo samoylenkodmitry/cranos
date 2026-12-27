@@ -135,14 +135,14 @@ struct TxRing {
 impl TxRing {
     fn alloc(qid: u8) -> Result<Self, String> {
         let dma_err = |what: &str| {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(44 + what.len());
             write_ax200_txq_dma_err_into(u16::from(qid), what, &mut msg);
             msg
         };
         let desc_phys = mem::alloc_dma_zeroed(TX_RING_COUNT * size_of::<TfhTfd>(), 4096)
             .ok_or_else(|| dma_err("descriptors"))?;
-        let bc_tbl_phys = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| dma_err("byte-count table"))?;
+        let bc_tbl_phys =
+            mem::alloc_dma_zeroed(4096, 4096).ok_or_else(|| dma_err("byte-count table"))?;
         let slot_bufs_phys = mem::alloc_dma_zeroed(TX_RING_COUNT * TX_SLOT_SIZE, 4096)
             .ok_or_else(|| dma_err("buffers"))?;
         Ok(Self {
@@ -163,7 +163,7 @@ impl TxRing {
         }
     }
 
-    fn desc_mut(&self, idx: usize) -> &mut TfhTfd {
+    fn desc_mut(&mut self, idx: usize) -> &mut TfhTfd {
         unsafe { &mut *(self.desc_phys as *mut TfhTfd).add(idx) }
     }
 
@@ -171,7 +171,7 @@ impl TxRing {
         self.slot_bufs_phys + (idx * TX_SLOT_SIZE) as u64
     }
 
-    fn slot_bytes_mut(&self, idx: usize) -> &mut [u8] {
+    fn slot_bytes_mut(&mut self, idx: usize) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.slot_phys(idx) as *mut u8, TX_SLOT_SIZE) }
     }
 
@@ -187,11 +187,11 @@ impl TxRing {
         }
     }
 
-    fn clear_desc(&self, idx: usize) {
+    fn clear_desc(&mut self, idx: usize) {
         let desc = self.desc_mut(idx);
         let num_tbs = (u16::from_le(desc.num_tbs) & 0x1F) as usize;
-        for i in 1..num_tbs.min(25) {
-            desc.tbs[i] = TfhTb { tb_len: 0, addr: 0 };
+        for tb in &mut desc.tbs[1..num_tbs.min(25)] {
+            *tb = TfhTb { tb_len: 0, addr: 0 };
         }
         desc.num_tbs = 1u16.to_le();
     }
@@ -339,7 +339,7 @@ impl Ax200PciProbe {
 
         let mmio = read_mmio_bar0(dev.bus, dev.dev, dev.func);
         if !is_device_range(mmio, BAR0_MAP_SIZE) {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(80);
             write_ax200_pci_err_into(
                 dev.bus,
                 dev.dev,
@@ -356,7 +356,7 @@ impl Ax200PciProbe {
 
         let hw_rev = r32(mmio, CSR_HW_REV);
         if hw_rev == 0 || hw_rev == 0xFFFF_FFFF {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(80);
             write_ax200_pci_err_into(
                 dev.bus,
                 dev.dev,
@@ -880,7 +880,7 @@ impl Ax200Hw {
         target: &mut [u64; MAX_DRAM_ENTRY],
     ) -> Result<(), String> {
         if sections.len() > MAX_DRAM_ENTRY {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(64);
             write_ax200_fw_sections_err_into(sections.len(), MAX_DRAM_ENTRY, &mut msg);
             return Err(msg);
         }
@@ -1016,7 +1016,7 @@ impl Ax200Hw {
 
     pub fn alive_timeout_error(&self) -> String {
         let csr_int = r32(self.mmio, CSR_INT);
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(96);
         write_ax200_alive_timeout_into(self.rfh_primed, csr_int, &mut msg);
         msg
     }
@@ -1176,7 +1176,7 @@ impl Ax200Hw {
         let hdr_len = size_of::<CmdHeaderWide>();
         let total = hdr_len + payload.len();
         if total > TX_SLOT_SIZE {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(80);
             write_ax200_cmd_err_into(Ax200CmdErrKind::ExceedsSlot(total), group, opcode, &mut msg);
             return Err(msg);
         }
@@ -1249,7 +1249,7 @@ impl Ax200Hw {
             if let Some(failed) = self.pending_cmd_failed.take() {
                 self.pending_cmd = None;
                 if failed {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(64);
                     write_ax200_cmd_err_into(
                         Ax200CmdErrKind::Rejected,
                         wire_group,
@@ -1265,7 +1265,7 @@ impl Ax200Hw {
                 // Quarantine the timed-out slot so its DMA buffer is never overwritten until
                 // firmware delivers its late completion or the device resets.
                 self.cmd_ring.quarantine(idx);
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(64);
                 write_ax200_cmd_err_into(Ax200CmdErrKind::TimedOut, wire_group, opcode, &mut msg);
                 return Err(msg);
             }
@@ -1579,8 +1579,12 @@ impl Ax200Hw {
         if resp.len() >= 4 {
             let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
             if status != 0 {
-                let mut msg = String::new();
-                write_ax200_dec_status_err_into("AX200 BINDING_CONTEXT failed status=", status, &mut msg);
+                let mut msg = String::with_capacity(56);
+                write_ax200_dec_status_err_into(
+                    "AX200 BINDING_CONTEXT failed status=",
+                    status,
+                    &mut msg,
+                );
                 return Err(msg);
             }
         }
@@ -1609,7 +1613,10 @@ impl Ax200Hw {
             && link.mode != WifiMode::Legacy
         {
             flg_msk |= STA_FLG_MAX_AGG_SIZE_MSK | STA_FLG_AGG_MPDU_DENS_MSK;
-            if self.rx_ant.count_ones() >= 2 && self.tx_ant.count_ones() >= 2 && link.peer_supports_mimo2() {
+            if self.rx_ant.count_ones() >= 2
+                && self.tx_ant.count_ones() >= 2
+                && link.peer_supports_mimo2()
+            {
                 flg |= STA_FLG_MIMO_EN_MIMO2;
             }
             flg |= match link.width {
@@ -1627,7 +1634,7 @@ impl Ax200Hw {
         if resp.len() >= 4 {
             let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
             if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(48);
                 write_ax200_hex_status_err_into("AX200 ADD_STA failed status=", status, &mut msg);
                 return Err(msg);
             }
@@ -1665,7 +1672,7 @@ impl Ax200Hw {
         if resp.len() >= size_of::<TxQueueCfgRsp>() {
             let fw_qid = u16::from_le_bytes([resp[0], resp[1]]);
             if fw_qid != MGMT_DATA_QUEUE_ID as u16 {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(64);
                 write_ax200_dec_status_err_into(
                     "AX200 SCD_QUEUE_CONFIG returned unexpected qid=",
                     u32::from(fw_qid),
@@ -1903,7 +1910,11 @@ impl Ax200Hw {
             ),
             WifiMode::Ht => (
                 link.ht_rx_mcs[0] as u16,
-                if local_mimo { link.ht_rx_mcs[1] as u16 } else { 0 },
+                if local_mimo {
+                    link.ht_rx_mcs[1] as u16
+                } else {
+                    0
+                },
             ),
             WifiMode::Legacy => (0, 0),
         };
@@ -1967,7 +1978,7 @@ impl Ax200Hw {
             if resp.len() >= 4 {
                 let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
                 if status != 0 {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(56);
                     write_ax200_hex_status_err_into(
                         "AX200 SEC_KEY_CMD (PTK) failed status=",
                         status,
@@ -1984,13 +1995,13 @@ impl Ax200Hw {
             cmd.key[..16].copy_from_slice(&tk);
             let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd))?;
             if resp.len() < 4 {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(56);
                 write_ax200_truncated_key_rsp_err_into("PTK", resp.len(), &mut msg);
                 return Err(msg);
             }
             let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
             if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(56);
                 write_ax200_hex_status_err_into(
                     "AX200 ADD_STA_KEY (PTK) failed status=",
                     status,
@@ -2026,7 +2037,7 @@ impl Ax200Hw {
             if resp.len() >= 4 {
                 let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
                 if status != 0 {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(56);
                     write_ax200_hex_status_err_into(
                         "AX200 SEC_KEY_CMD (GTK) failed status=",
                         status,
@@ -2045,13 +2056,13 @@ impl Ax200Hw {
             cmd.key[..16].copy_from_slice(&gtk);
             let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd))?;
             if resp.len() < 4 {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(56);
                 write_ax200_truncated_key_rsp_err_into("GTK", resp.len(), &mut msg);
                 return Err(msg);
             }
             let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
             if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(56);
                 write_ax200_hex_status_err_into(
                     "AX200 ADD_STA_KEY (GTK) failed status=",
                     status,
@@ -2412,7 +2423,7 @@ impl Ax200Hw {
                     "[wifi] AX200 firmware error interrupt csr_int={:#x}",
                     csr_int
                 );
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(56);
                 write_ax200_hex_status_err_into(
                     "AX200 firmware error interrupt csr_int=",
                     csr_int,
@@ -2630,7 +2641,7 @@ impl Ax200Hw {
             self.tx_errors = self.tx_errors.saturating_add(1);
         }
         let raw_ssn = u32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]);
-        let txq1 = &self.txq[1];
+        let txq1 = &mut self.txq[1];
         let _ = self.tx_ring.complete_to_ssn(raw_ssn, |slot| {
             txq1.clear_desc(slot);
             txq1.update_byte_cnt(slot, 0, 0);
@@ -2654,8 +2665,7 @@ impl Ax200Hw {
 
         let raw_mpdu = &payload[desc_len..desc_len + mpdu_len];
         let is_amsdu = (desc.mac_flags2 & RX_MPDU_MFLG2_AMSDU) != 0;
-        let amsdu_subframe =
-            is_amsdu.then_some(desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
+        let amsdu_subframe = is_amsdu.then_some(desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
         let Some(plan) = inspect_ax200_rx_mpdu(
             raw_mpdu,
             Ax200RxMpduFlags {

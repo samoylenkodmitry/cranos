@@ -135,6 +135,15 @@ fn run_link_with_io<'a>(
     Ok(cfg_parsed)
 }
 
+fn collect_cli_args() -> Vec<String> {
+    let iter = std::env::args();
+    let mut args = Vec::with_capacity(iter.size_hint().0);
+    for arg in iter {
+        args.push(arg);
+    }
+    args
+}
+
 #[cfg(not(target_os = "zkvm"))]
 fn io_error_kind_label(kind: std::io::ErrorKind) -> &'static str {
     use std::io::ErrorKind;
@@ -195,7 +204,7 @@ fn read_host_file_into(path: &str, out: &mut Vec<u8>) -> Result<(), String> {
 
 #[cfg(not(target_os = "zkvm"))]
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = collect_cli_args();
     match run_link_with_io(&args, false, read_host_file_into, |path, data| {
         std::fs::write(path, data).map_err(|e| host_io_error("cannot write", path, &e))
     }) {
@@ -213,7 +222,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "zkvm")]
 mod hosted {
-    use super::{push_i64_dec, run_link_with_io};
+    use super::{collect_cli_args, push_i64_dec, run_link_with_io};
     use cranos_hosted::sys;
     use cranos_runtime::openai_sse::push_u64_dec;
     use cranos_runtime::zim_core;
@@ -300,7 +309,7 @@ mod hosted {
     }
 
     fn run_cli() -> Result<(), String> {
-        let args: Vec<String> = std::env::args().collect();
+        let args = collect_cli_args();
         let parsed = run_link_with_io(&args, true, read_workspace_file_into, write_workspace_file)?;
         if parsed.exec_after {
             let out_path = parsed.output_path;

@@ -7,7 +7,9 @@
 
 use core::arch::asm;
 
-use cranos_runtime::driver_sdk::{DRV_OP_IRQ_POLL, GrantInfoEntry, hex_decode_into, hex_encode_into};
+use cranos_runtime::driver_sdk::{
+    DRV_OP_IRQ_POLL, GrantInfoEntry, hex_decode_into, hex_encode_into,
+};
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
 use cranos_runtime::ld_userdrv_zygote_hotpath::{
     VblkInfoView, write_drv_rc_err_into, write_vblk_flush_ok_into, write_vblk_info_into,
@@ -15,8 +17,8 @@ use cranos_runtime::ld_userdrv_zygote_hotpath::{
 };
 
 use crate::virtio_pci::{
-    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, dma_read_inline, dma_write_inline,
-    encode_desc, svc_poll_into, svc_reply_inline,
+    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, VirtioQueueSpec, dma_read_inline,
+    dma_write_inline, encode_desc, svc_poll_into, svc_reply_inline,
 };
 use crate::{pci_dma_info, pci_mmio_read, sys};
 
@@ -69,12 +71,14 @@ struct VirtioBlk {
 impl VirtioBlk {
     fn init(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfoEntry) -> Result<Self, i32> {
         let (queue, dev_feat_lo, capacity_sectors) = VirtioModernQueue::init(
-            mmio,
-            dma,
-            irq,
-            VIRTIO_BLK_DEVICE_ID,
-            8,
-            "vblk",
+            VirtioQueueSpec {
+                mmio,
+                dma,
+                irq,
+                expected_device_id: VIRTIO_BLK_DEVICE_ID,
+                min_device_cfg_len: 8,
+                tag: "vblk",
+            },
             |dev_feat_lo| {
                 let ro = (dev_feat_lo & VIRTIO_BLK_F_RO_LO) != 0;
                 let fl = (dev_feat_lo & VIRTIO_BLK_F_FLUSH_LO) != 0;

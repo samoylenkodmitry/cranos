@@ -404,8 +404,6 @@ pub fn status_json() -> String {
     out
 }
 
-/// Cranpose `PlatformClipboard` adapter bridging every native CranOS widget (`Ctrl+C`/`Ctrl+V`)
-/// directly to the shared multi-MIME [`CLIPBOARD`].
 struct CranosPlatformClipboard;
 
 impl cranpose_ui::clipboard_session::PlatformClipboard for CranosPlatformClipboard {

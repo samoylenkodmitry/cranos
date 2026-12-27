@@ -4,7 +4,9 @@ mod trampoline;
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::acpi;
 use crate::cpu;
@@ -56,16 +58,16 @@ static LAPIC_TIMER_READY: AtomicBool = AtomicBool::new(false);
 static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
-/// AMD Zen C2/CC6 ACPI I/O port (`MSR_AMD_CSTATE_BASE_ADDR[15:0] + 1`, e.g. `0x414` on Ryzen 9 3950X).
 static AMD_CC6_IO_PORT: AtomicU16 = AtomicU16::new(0);
 static AMD_CSTATE_BASE_MSR: AtomicU64 = AtomicU64::new(0);
 static AMD_CSTATE_CFG_MSR: AtomicU64 = AtomicU64::new(0);
 static AMD_IDLE_MAX_PSTATE: AtomicU32 = AtomicU32::new(u32::MAX);
 static AP_CSTATE_SYNCED: AtomicU32 = AtomicU32::new(0);
-/// The core sleeps in CC6 or in `hlt`. Only an interrupt wakes it, so each sender of work looks here.
 static AP_IN_CC6: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
-static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
-static ALL_AP_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] =
+    [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+static ALL_AP_APIC_IDS: [AtomicU32; MAX_WORKERS] =
+    [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
 static ALL_AP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WARM_PARK_REQUEST: AtomicBool = AtomicBool::new(false);
 static WARM_PARKED_APS: AtomicU32 = AtomicU32::new(0);
@@ -136,7 +138,9 @@ pub fn record_local_hw_clock_state() {
     );
     let slot = LOGICAL_SLOT.with(Cell::get);
     if slot < MAX_WORKERS {
-        CORE_IDLE[slot].last_hw_state.store(packed, Ordering::Relaxed);
+        CORE_IDLE[slot]
+            .last_hw_state
+            .store(packed, Ordering::Relaxed);
     }
 }
 
@@ -169,12 +173,8 @@ fn record_sleep_return(elapsed_tsc: u64) {
     }
     record_local_hw_clock_state();
 }
-/// This core refills the sound device for a late desktop core while it has no other work. Virtual
-/// machines reserve the cores from the top down, so it is the last one that they take.
 const SOUND_SLOT: usize = 1;
 
-/// Ensures an AP or SMT sibling matches BSP's AMD Zen C-state MSRs so every core
-/// can power-gate into hardware CC6.
 fn sync_amd_cstate_msrs_on_ap() {
     // Exercise the lock-free per-core MSR fixup on every AP before readiness
     // (never touches BSP's `FAULT_RECOVERY_ACTIVE` slot).
@@ -196,9 +196,6 @@ fn sync_amd_cstate_msrs_on_ap() {
     }
 }
 
-/// Drops a permanently parked SMT sibling or late AP to the quietest idle P-state
-/// (`max_p`, boost off) so parked threads never vote for P0/boost while online
-/// primary cores stay at full P0 through the first frame and drop together on tick 1.
 fn throttle_parked_ap_pstate() {
     let max_p = AMD_IDLE_MAX_PSTATE.load(Ordering::Acquire);
     if max_p != u32::MAX {
@@ -241,8 +238,6 @@ pub fn enter_deep_idle_sti() {
     record_sleep_return(dt);
 }
 
-/// Permanently parks an unused SMT sibling or late AP in the deepest available sleep state.
-/// On AMD Zen 2/3/4, both SMT siblings must request CC6 for the physical core to power-gate.
 fn park_forever_deep() -> ! {
     if let Some(lapic) = current_lapic() {
         lapic.mask_non_timer_lvts();
@@ -344,7 +339,8 @@ pub struct ApHandle {
     pub apic_id: u32,
 }
 
-static DEDICATED_SLOTS: [DedicatedSlot; MAX_WORKERS] = [const { DedicatedSlot::new() }; MAX_WORKERS];
+static DEDICATED_SLOTS: [DedicatedSlot; MAX_WORKERS] =
+    [const { DedicatedSlot::new() }; MAX_WORKERS];
 static GPU_SERVICE_SLOT: AtomicUsize = AtomicUsize::new(0);
 static GPU_SERVICE_APIC_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -372,7 +368,6 @@ struct WorkDispatch {
     active_workers: AtomicUsize,
     fn_ptr: AtomicUsize,
     ctx_ptr: AtomicPtr<()>,
-    /// A write here wakes the cores that watch `epoch`, because both share a cache line.
     background: AtomicUsize,
     // Per-slot packed `(epoch << 8) | worker_rank` assignments written with `Release` before
     // `epoch` advances so sparse non-contiguous free cores participate with zero epoch-skew races.
@@ -436,7 +431,7 @@ fn is_smt_secondary_thread() -> bool {
             let topo = core::arch::x86_64::__cpuid(0x8000_001E);
             let threads_per_core = ((topo.ebx >> 8) & 0xFF) + 1;
             if threads_per_core > 1 {
-                return (topo.eax % threads_per_core) != 0;
+                return !topo.eax.is_multiple_of(threads_per_core);
             }
         }
     }
@@ -458,7 +453,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
 
     let primary_slot = worker_id as usize;
     PHYSICAL_SLOT.with(|c| c.set(primary_slot));
-    let logical_slot = NEXT_LOGICAL_SLOT.load(Ordering::Acquire).min(MAX_WORKERS - 1);
+    let logical_slot = NEXT_LOGICAL_SLOT
+        .load(Ordering::Acquire)
+        .min(MAX_WORKERS - 1);
     LOGICAL_SLOT.with(|c| c.set(logical_slot));
     let primary = !is_smt_secondary_thread();
     CORE_IDLE[logical_slot].mark_online(primary);
@@ -640,8 +637,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
         } else {
             0
         };
-        if let Some(rank) =
-            cranos_runtime::ap_service::resolve_slot_assignment(cur, packed, total)
+        if let Some(rank) = cranos_runtime::ap_service::resolve_slot_assignment(cur, packed, total)
         {
             idle_spins = 0;
             let f_raw = DISPATCH.fn_ptr.load(Ordering::Relaxed);
@@ -672,8 +668,6 @@ pub fn sleeps(slot: usize) -> bool {
     slot < MAX_WORKERS && AP_IN_CC6[slot].load(Ordering::SeqCst)
 }
 
-/// Returns true while sound plays and this core refills the device. Without a timer it cannot wake up in
-/// time.
 fn cares_for_sound(slot: usize) -> bool {
     slot == SOUND_SLOT
         && LAPIC_TICKS_PER_MS.load(Ordering::Acquire) != 0
@@ -688,7 +682,6 @@ pub fn between_pieces(_worker: usize) {
     }
 }
 
-/// Looks after the sound device once and sleeps until the next turn or until new work comes.
 fn sound_turn(last_epoch: u64) {
     crate::hda::stream::spare_core_looks(true);
     let turn = (spare_core::TURN_NS / 1_000_000) as u32;
@@ -708,7 +701,6 @@ pub fn wake_sound_core() {
     wake_sleeping_ap(SOUND_SLOT);
 }
 
-/// Sends an interrupt to a pooled core in a sleep that no write to the memory ends.
 fn wake_sleeping_ap(slot: usize) {
     if sleeps(slot) {
         let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
@@ -897,7 +889,11 @@ impl Lapic {
         self.mask_non_timer_lvts();
         self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
         self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
-        self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, (1 << 17) | vector);
+        self.write_reg(
+            LAPIC_LVT_TIMER,
+            IA32_X2APIC_LVT_TIMER_MSR,
+            (1 << 17) | vector,
+        );
         self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, period_ticks);
     }
 
@@ -913,7 +909,11 @@ impl Lapic {
 
     fn stop_timer(&self, vector: u32) {
         self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
-        self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, (1 << 16) | vector);
+        self.write_reg(
+            LAPIC_LVT_TIMER,
+            IA32_X2APIC_LVT_TIMER_MSR,
+            (1 << 16) | vector,
+        );
     }
 }
 
@@ -924,10 +924,17 @@ pub fn correct_timers(first: u64, hz: u64) {
     if before == 0 || cpu::hypervisor_lapic_div16_hz().is_some() {
         return;
     }
-    let right = |ticks: u32| (ticks as u128 * hz as u128 / first.max(1) as u128).clamp(500, u32::MAX as u128) as u32;
+    let right = |ticks: u32| {
+        (ticks as u128 * hz as u128 / first.max(1) as u128).clamp(500, u32::MAX as u128) as u32
+    };
     LAPIC_TICKS_PER_MS.store(right(before), Ordering::Release);
-    kprintln!("[smp] the timers of the cores have {} ticks in 1 ms, before {before}", right(before));
-    if let Some(lapic) = current_lapic().filter(|lapic| lapic_timer_ready() && lapic.current_id() == bsp_apic_id()) {
+    kprintln!(
+        "[smp] the timers of the cores have {} ticks in 1 ms, before {before}",
+        right(before)
+    );
+    if let Some(lapic) =
+        current_lapic().filter(|lapic| lapic_timer_ready() && lapic.current_id() == bsp_apic_id())
+    {
         let period = lapic.read_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR);
         lapic.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, right(period));
     }
@@ -1170,7 +1177,10 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
         },
     );
     if let Some(id) = failed {
-        kprintln!("[smp] Startup timed out at APIC ID {}. Stopping further starts.", id);
+        kprintln!(
+            "[smp] Startup timed out at APIC ID {}. Stopping further starts.",
+            id
+        );
     }
 
     // Keep the CC6 probe off the boot critical path (two 4 ms timer sleeps add up to 8 ms before
@@ -1267,6 +1277,15 @@ pub fn append_core_idle_field_to_vm_status_json(out: &mut alloc::string::String)
     append_core_idle_field_to_json_object(out, &samples[..count]);
 }
 
+fn wake_all_primary_aps(phys: usize) {
+    for apic in &PRIMARY_APIC_IDS[1..phys.min(MAX_WORKERS)] {
+        let apic_id = apic.load(Ordering::Acquire);
+        if apic_id != u32::MAX {
+            wake_ap(apic_id);
+        }
+    }
+}
+
 /// Flushes caches and parks all online pooled AP cores into `cli; hlt` before ACPI S3 sleep.
 /// Fails closed if any dedicated AP slot is still reserved or an AP fails to park in time.
 pub fn suspend_aps() -> Result<usize, &'static str> {
@@ -1281,12 +1300,7 @@ pub fn suspend_aps() -> Result<usize, &'static str> {
     SUSPEND_APS.store(true, Ordering::SeqCst);
     DISPATCH.active_workers.store(0, Ordering::Relaxed);
     DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
-    for slot in 1..physical_cores().min(MAX_WORKERS) {
-        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-        if apic_id != u32::MAX {
-            wake_ap(apic_id);
-        }
-    }
+    wake_all_primary_aps(physical_cores());
     let deadline = cpu::now_nanos().saturating_add(500_000_000);
     let mut last_nudge = cpu::now_nanos();
     while APS_PARKED.load(Ordering::Acquire) < expected {
@@ -1297,12 +1311,7 @@ pub fn suspend_aps() -> Result<usize, &'static str> {
         }
         if now.saturating_sub(last_nudge) >= 5_000_000 {
             last_nudge = now;
-            for slot in 1..physical_cores().min(MAX_WORKERS) {
-                let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-                if apic_id != u32::MAX {
-                    wake_ap(apic_id);
-                }
-            }
+            wake_all_primary_aps(physical_cores());
         }
         core::hint::spin_loop();
     }
@@ -1360,7 +1369,9 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
     for ap in saved.as_slice() {
         let logical_slot = online.min(MAX_WORKERS - 1);
         NEXT_LOGICAL_SLOT.store(logical_slot, Ordering::Release);
-        CORE_IDLE[logical_slot].apic_id.store(ap.apic_id, Ordering::Release);
+        CORE_IDLE[logical_slot]
+            .apic_id
+            .store(ap.apic_id, Ordering::Release);
         let mailbox = MAILBOX_PHYS as *mut ApMailbox;
         unsafe {
             mailbox.write(ApMailbox {
@@ -1396,14 +1407,21 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
                 }
             }
             None => {
-                kprintln!("[smp] S3 resume: AP apic_id={} did not respond to SIPI", ap.apic_id);
+                kprintln!(
+                    "[smp] S3 resume: AP apic_id={} did not respond to SIPI",
+                    ap.apic_id
+                );
                 break;
             }
         }
     }
     PHYSICAL_CORES.store(phys, Ordering::Release);
     ONLINE_CORES.store(online, Ordering::Release);
-    kprintln!("[smp] S3 resume: {} logical ({} physical) cores online", online, phys);
+    kprintln!(
+        "[smp] S3 resume: {} logical ({} physical) cores online",
+        online,
+        phys
+    );
     online
 }
 
@@ -1426,8 +1444,8 @@ fn count_aps(wanted: impl Fn(usize) -> bool) -> usize {
         return 0;
     }
     let mut count = 0usize;
-    for slot in 1..phys {
-        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+    for (slot, apic) in PRIMARY_APIC_IDS[..phys].iter().enumerate().skip(1) {
+        let apic_id = apic.load(Ordering::Acquire);
         if apic_id < 0xFF && wanted(slot) {
             count += 1;
         }
@@ -1487,9 +1505,7 @@ pub unsafe fn start_dedicated_aps(tasks: &[(ApHandle, extern "C" fn(*mut ()), *m
 
 /// Returns `true` once the AP owned by `handle` has exited its function and stopped its timer.
 pub fn is_ap_done(handle: ApHandle) -> bool {
-    handle.slot == 0
-        || handle.slot >= MAX_WORKERS
-        || DEDICATED_SLOTS[handle.slot].gate.is_done()
+    handle.slot == 0 || handle.slot >= MAX_WORKERS || DEDICATED_SLOTS[handle.slot].gate.is_done()
 }
 
 /// Releases one dedicated AP handle back to `parallel_run` only after the AP has exited,
@@ -1521,7 +1537,9 @@ pub fn release_dedicated_ap_handle(handle: ApHandle) {
 /// The last core that has no work now. It stays free for guests and for [`parallel_run`].
 pub fn sleeping_core() -> Option<usize> {
     let cores = physical_cores().min(MAX_WORKERS);
-    (1..cores).rev().find(|&slot| !DEDICATED_SLOTS[slot].gate.is_reserved())
+    (1..cores)
+        .rev()
+        .find(|&slot| !DEDICATED_SLOTS[slot].gate.is_reserved())
 }
 
 /// Wakes a core for its part of [`crate::memory_check`]. The part must be ready before the call.
@@ -1538,7 +1556,9 @@ pub fn wake_for_spare_work(count: usize) {
     // A write to this line ends a sleep in MWAIT.
     DISPATCH.background.fetch_add(1, Ordering::SeqCst);
     let cores = (1..physical_cores().min(MAX_WORKERS)).rev();
-    let asleep = |slot: &usize| !DEDICATED_SLOTS[*slot].gate.is_reserved() && AP_IN_CC6[*slot].load(Ordering::SeqCst);
+    let asleep = |slot: &usize| {
+        !DEDICATED_SLOTS[*slot].gate.is_reserved() && AP_IN_CC6[*slot].load(Ordering::SeqCst)
+    };
     for slot in cores.filter(asleep).take(count) {
         wake_sleeping_ap(slot);
     }
@@ -1627,15 +1647,21 @@ pub struct ParallelWorkerSnapshot {
     pub reserved_mask: u64,
 }
 
-/// Reads the live reserved-slot bitmask from [`DEDICATED_SLOTS`] for diagnostics.
-pub fn parallel_worker_snapshot() -> ParallelWorkerSnapshot {
-    let phys = physical_cores().min(MAX_WORKERS);
+#[inline]
+fn reserved_slot_mask(phys: usize) -> u64 {
     let mut reserved_mask = 0u64;
-    for slot in 1..phys {
-        if DEDICATED_SLOTS[slot].gate.is_reserved() {
+    for (slot, dedicated) in DEDICATED_SLOTS[..phys].iter().enumerate().skip(1) {
+        if dedicated.gate.is_reserved() {
             reserved_mask |= 1u64 << slot;
         }
     }
+    reserved_mask
+}
+
+/// Reads the live reserved-slot bitmask from [`DEDICATED_SLOTS`] for diagnostics.
+pub fn parallel_worker_snapshot() -> ParallelWorkerSnapshot {
+    let phys = physical_cores().min(MAX_WORKERS);
+    let reserved_mask = reserved_slot_mask(phys);
     let all = cranos_runtime::ap_service::plan_sparse_parallel_workers(phys, phys, reserved_mask);
     ParallelWorkerSnapshot {
         phys_cores: phys,
@@ -1650,17 +1676,9 @@ pub fn parallel_worker_snapshot() -> ParallelWorkerSnapshot {
 /// unreserved physical AP core (even when lower slots are reserved by VMs).
 pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
     let phys = physical_cores().min(MAX_WORKERS);
-    let mut reserved_mask = 0u64;
-    for slot in 1..phys {
-        if DEDICATED_SLOTS[slot].gate.is_reserved() {
-            reserved_mask |= 1u64 << slot;
-        }
-    }
-    let plan = cranos_runtime::ap_service::plan_sparse_parallel_workers(
-        phys,
-        max_workers,
-        reserved_mask,
-    );
+    let reserved_mask = reserved_slot_mask(phys);
+    let plan =
+        cranos_runtime::ap_service::plan_sparse_parallel_workers(phys, max_workers, reserved_mask);
     let workers = plan.worker_count;
     if workers <= 1 {
         f(0, 1);
@@ -1685,10 +1703,8 @@ pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
     while publish != 0 {
         let slot = publish.trailing_zeros() as usize;
         publish &= publish - 1;
-        let packed = cranos_runtime::ap_service::pack_slot_assignment(
-            next_epoch,
-            plan.slot_ranks[slot],
-        );
+        let packed =
+            cranos_runtime::ap_service::pack_slot_assignment(next_epoch, plan.slot_ranks[slot]);
         DISPATCH.slot_assignments[slot].store(packed, Ordering::Release);
     }
 
@@ -1716,8 +1732,6 @@ pub fn cpu_relax() {
     unsafe { asm!("pause", options(nomem, nostack, preserves_flags)) };
 }
 
-/// AP-side warm-handoff park routine: masks local interrupts, clears `EFER.SVME` if set,
-/// signals readiness to BSP, and halts cleanly until BSP delivers an architectural `INIT` IPI.
 fn park_for_warm_handoff() -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
     if let Some(lapic) = current_lapic() {
@@ -1748,12 +1762,7 @@ pub fn park_aps_for_warm_handoff() -> usize {
             let now = cpu::now_nanos();
             if now >= next_nudge {
                 DISPATCH.background.fetch_add(1, Ordering::SeqCst);
-                for slot in 1..phys {
-                    let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-                    if apic_id != u32::MAX {
-                        wake_ap(apic_id);
-                    }
-                }
+                wake_all_primary_aps(phys);
                 next_nudge = now.saturating_add(2_000_000);
             }
             if now >= deadline {
@@ -1766,8 +1775,8 @@ pub fn park_aps_for_warm_handoff() -> usize {
     let mut init_sent = 0usize;
     if let Some(lapic) = current_lapic() {
         let total_aps = ALL_AP_COUNT.load(Ordering::Acquire).min(MAX_WORKERS);
-        for idx in 0..total_aps {
-            let apic_id = ALL_AP_APIC_IDS[idx].load(Ordering::Acquire);
+        for apic in &ALL_AP_APIC_IDS[..total_aps] {
+            let apic_id = apic.load(Ordering::Acquire);
             if apic_id != u32::MAX {
                 // Edge-triggered INIT assert puts each AP into Wait-for-SIPI state cleanly.
                 lapic.send_ipi(apic_id, 0x0000_4500);

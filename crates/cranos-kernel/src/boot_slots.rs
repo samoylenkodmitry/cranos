@@ -8,6 +8,7 @@
 use crate::net::HttpClient;
 use crate::sync::SpinMutex;
 use crate::{fat32, nvme, tools};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -17,6 +18,7 @@ use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_boot_info::slots::*;
+use cranos_runtime::dev_loop::DevCaller;
 use cranos_runtime::kernel_boot_s3_search_hotpath::{
     BootSlotDigestMismatchKind, format_prefixed_str, write_boot_slot_digest_mismatch_into,
     write_boot_slot_tool_display_into, write_boot_slot_unknown_action_into,
@@ -27,15 +29,12 @@ use cranos_runtime::kernel_zim_config_hotpath::{
     write_boot_slot_cleared_json, write_boot_slot_promoted_json, write_boot_slot_tool_reply_json,
     write_boot_slots_status_json, write_candidate_meta_into, write_error_json_single_quoted,
 };
-use cranos_runtime::dev_loop::DevCaller;
+use cranos_runtime::tool_json_hotpath::extract_json_str_cow;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
-/// Cooperative SHA-256 chunk size so hashing up to 128 MiB never blocks the desktop core.
 const HASH_CHUNK: usize = 512 * 1024;
-/// Per-tick poll budget when driving NVMe reads or hashing (matches `fat32/queue.rs`).
 const TURN_NS: u64 = 50_000;
-/// Same small-file cap used by `fat32::write_file_safe` for slot metadata records.
 const MAX_SLOT_META_WRITE_BYTES: usize = 512 * 1024;
 
 type SlotFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -122,7 +121,6 @@ pub fn is_busy() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-/// Enqueues an asynchronous slot operation so all slot updates execute strictly in FIFO order.
 pub(crate) fn enqueue_async(work: impl Future<Output = ()> + Send + 'static) {
     let mut w = WORKER.lock();
     w.queue.push_back(Box::pin(work));
@@ -131,6 +129,9 @@ pub(crate) fn enqueue_async(work: impl Future<Output = ()> + Send + 'static) {
 
 /// Advances the active asynchronous slot job without blocking Core 0. Returns true while work remains.
 pub fn poll() -> bool {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
     let mut fut = {
         let mut w = WORKER.lock();
         if w.current.is_none() {
@@ -161,6 +162,12 @@ pub fn poll() -> bool {
     still_busy
 }
 
+fn answer_http_err(client: HttpClient, status: &str, err: &str) {
+    let mut body = String::with_capacity(25 + err.len());
+    write_error_json_single_quoted(&mut body, err);
+    client.answer_status(status, &body);
+}
+
 /// Starts a `/boot/*` HTTP operation asynchronously and answers `client` when complete.
 pub fn start_http(client: HttpClient, op: HttpOp) {
     enqueue_async(async move {
@@ -171,27 +178,15 @@ pub fn start_http(client: HttpClient, op: HttpOp) {
             }
             HttpOp::ArmB { tries } => match arm_slot_b_later(tries).await {
                 Ok(body) => client.answer(&body),
-                Err(err) => {
-                    let mut body = String::new();
-                    write_error_json_single_quoted(&mut body, &err);
-                    client.answer_status("422 Unprocessable Entity", &body);
-                }
+                Err(err) => answer_http_err(client, "422 Unprocessable Entity", &err),
             },
             HttpOp::Promote => match promote_slot_b_later().await {
                 Ok(body) => client.answer(&body),
-                Err(err) => {
-                    let mut body = String::new();
-                    write_error_json_single_quoted(&mut body, &err);
-                    client.answer_status("422 Unprocessable Entity", &body);
-                }
+                Err(err) => answer_http_err(client, "422 Unprocessable Entity", &err),
             },
             HttpOp::ClearB => match clear_slot_b_later().await {
                 Ok(body) => client.answer(&body),
-                Err(err) => {
-                    let mut body = String::new();
-                    write_error_json_single_quoted(&mut body, &err);
-                    client.answer_status("500 Internal Server Error", &body);
-                }
+                Err(err) => answer_http_err(client, "500 Internal Server Error", &err),
             },
         }
     });
@@ -205,7 +200,14 @@ pub fn start_tool_http(
     payload: String,
     caller: DevCaller,
 ) {
-    let action = tools::extract_json_str(&payload, "action").unwrap_or_else(|| String::from("status"));
+    let action: Cow<'static, str> = match extract_json_str_cow(&payload, "action").as_deref() {
+        None | Some("status") => Cow::Borrowed("status"),
+        Some("last_crash") => Cow::Borrowed("last_crash"),
+        Some("arm_last") => Cow::Borrowed("arm_last"),
+        Some("promote") => Cow::Borrowed("promote"),
+        Some("clear") => Cow::Borrowed("clear"),
+        Some(other) => Cow::Owned(String::from(other)),
+    };
     let policy_res = if matches!(caller, DevCaller::Llm) {
         crate::dev_loop::authorize_llm_boot_slot_action(&action)
     } else {
@@ -213,12 +215,13 @@ pub fn start_tool_http(
     };
     let prepared = match policy_res {
         Err(err) => Err(err),
-        Ok(()) => match action.as_str() {
+        Ok(()) => match action.as_ref() {
             "status" => Ok(ToolSlotOp::Status),
             "last_crash" => Ok(ToolSlotOp::LastCrash),
             "arm_last" => {
                 let tries = tools::extract_json_usize(&payload, "tries").unwrap_or(1) as u32;
-                tools::selected_output(&payload, true).map(|(_, bytes)| ToolSlotOp::ArmLast { bytes, tries })
+                tools::selected_output(&payload, true)
+                    .map(|(_, bytes)| ToolSlotOp::ArmLast { bytes, tries })
             }
             "promote" => Ok(ToolSlotOp::Promote),
             "clear" => Ok(ToolSlotOp::Clear),
@@ -234,7 +237,9 @@ pub fn start_tool_http(
             Err(err) => Err(err),
             Ok(ToolSlotOp::Status) => Ok(status_json_later().await),
             Ok(ToolSlotOp::LastCrash) => Ok(crate::crash_log::read_last()),
-            Ok(ToolSlotOp::ArmLast { bytes, tries }) => stage_and_arm_slot_b_later(bytes, tries).await,
+            Ok(ToolSlotOp::ArmLast { bytes, tries }) => {
+                stage_and_arm_slot_b_later(bytes, tries).await
+            }
             Ok(ToolSlotOp::Promote) => promote_slot_b_later().await,
             Ok(ToolSlotOp::Clear) => clear_slot_b_later().await,
         };
@@ -250,7 +255,11 @@ pub fn start_tool_http(
             }
         };
         let _ = tools::commit_outcome(invocation, &outcome);
-        let mut body = String::new();
+        let mut body = String::with_capacity(
+            48 + outcome.resolved_name.len()
+                + outcome.display_line.len()
+                + outcome.result_text.len(),
+        );
         write_boot_slot_tool_reply_json(
             &mut body,
             &outcome.resolved_name,
@@ -347,8 +356,6 @@ async fn replace_file_later(name: &str, data: Vec<u8>, limit: usize) -> Result<S
     Ok(note)
 }
 
-/// Keep the highest verified bank intact even if a higher-numbered manifest
-/// points at a damaged image. Unexpected read failures abort publication.
 async fn publish_later(bytes: Vec<u8>, image: Image, generation: u64) -> Result<(), String> {
     let records = banks_later().await?;
     let order = newest_first(&records);
@@ -409,15 +416,12 @@ async fn write_candidate_later(image: Image, tries: u8) -> Result<String, String
 async fn arm_later(image: Image, tries: u32) -> Result<String, String> {
     let tries = tries.clamp(1, MAX_TRIES as u32) as u8;
     let note = write_candidate_later(image, tries).await?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(144 + note.len());
     write_boot_slot_armed_json(&mut out, tries, image.size, &image.hash, &note);
     Ok(out)
 }
 
-pub(crate) async fn stage_and_arm_slot_b_later(
-    elf: Vec<u8>,
-    tries: u32,
-) -> Result<String, String> {
+pub(crate) async fn stage_and_arm_slot_b_later(elf: Vec<u8>, tries: u32) -> Result<String, String> {
     let image = describe_later(&elf).await?;
     preserve_legacy_later().await?;
     INVALIDATED.store(true, Ordering::Release);
@@ -464,7 +468,7 @@ pub(crate) async fn promote_slot_b_later() -> Result<String, String> {
         let _ = write_candidate_later(image, 0).await;
     }
     crate::hw_watchdog::on_trial_promoted();
-    let mut out = String::new();
+    let mut out = String::with_capacity(144);
     write_boot_slot_promoted_json(&mut out, update.generation, image.size, &image.hash);
     Ok(out)
 }
@@ -478,7 +482,7 @@ pub(crate) async fn clear_slot_b_later() -> Result<String, String> {
         0,
     )
     .await?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(48 + note.len());
     write_boot_slot_cleared_json(&mut out, &note);
     Ok(out)
 }
@@ -541,7 +545,7 @@ pub(crate) async fn status_json_later() -> String {
     };
     let size = meta.map_or(0, |m| m.image.size);
     let rollback = trial && !promoted && !INVALIDATED.load(Ordering::Acquire);
-    let mut out = String::new();
+    let mut out = String::with_capacity(640 + slot.len() + hw.kind.len());
     write_boot_slots_status_json(
         &mut out,
         &BootSlotsStatusView {
@@ -573,8 +577,6 @@ pub(crate) async fn status_json_later() -> String {
     out
 }
 
-/// Drives an async slot future to completion for synchronous in-chat tool callers only.
-/// Drains any earlier queued async slot jobs first so slot writes remain strictly serialized.
 fn poll_sync<T>(work: impl Future<Output = T>) -> T {
     while is_busy() {
         nvme::background::poll();
@@ -662,8 +664,6 @@ fn require_optional_digest(expected: Option<[u8; 32]>, actual: [u8; 32]) -> Resu
     Ok(())
 }
 
-/// Loads and verifies the target kernel ELF for warm kernel handoff without decrementing trial
-/// attempts yet (call [`commit_trial_debit_later`] only after ELF planning and allocations pass).
 pub(crate) async fn load_warm_handoff_target_later(
     target: WarmTarget,
     expected_sha256: Option<[u8; 32]>,
@@ -710,7 +710,9 @@ pub(crate) async fn load_warm_handoff_target_later(
             require_optional_digest(expected_sha256, meta.image.hash)?;
             let (data, image) = read_image_later(TRIAL_IMAGE).await?;
             if image != meta.image {
-                return Err(String::from("CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET"));
+                return Err(String::from(
+                    "CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET",
+                ));
             }
             let records = banks_later().await?;
             let current = records[newest_first(&records)[0]];
@@ -803,7 +805,9 @@ pub(crate) async fn load_warm_handoff_target_later(
                 require_optional_digest(expected_sha256, meta.image.hash)?;
                 let (data, image) = read_image_later(TRIAL_IMAGE).await?;
                 if image != meta.image {
-                    return Err(String::from("CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET"));
+                    return Err(String::from(
+                        "CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET",
+                    ));
                 }
                 let (update, pending) = if consume_try {
                     (
@@ -856,9 +860,9 @@ pub(crate) async fn load_warm_handoff_target_later(
     }
 }
 
-/// Durably decrements one trial attempt in `SLOTB.MET` with readback verification and returns
-/// the matching [`BootUpdate::trial`] record so `POST /boot/promote` succeeds in the next kernel.
-pub(crate) async fn commit_trial_debit_later(debit: PendingTrialDebit) -> Result<BootUpdate, String> {
+pub(crate) async fn commit_trial_debit_later(
+    debit: PendingTrialDebit,
+) -> Result<BootUpdate, String> {
     let next_tries = debit
         .meta
         .tries

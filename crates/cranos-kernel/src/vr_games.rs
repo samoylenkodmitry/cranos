@@ -37,11 +37,8 @@ struct VrGamesState {
     games: Vec<DiscoveredVrGame>,
 }
 
-static STATE: SpinMutex<VrGamesState> = SpinMutex::new(VrGamesState {
-    games: Vec::new(),
-});
+static STATE: SpinMutex<VrGamesState> = SpinMutex::new(VrGamesState { games: Vec::new() });
 
-/// Looks up known Steam VR AppID metadata from shared `cranvr-host-core` (single source with macOS).
 fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
     cranvr_host_core::known_vr_app(app_id).map(|k| (k.exe_rel, k.eye_per_pass_recommended))
 }
@@ -186,56 +183,49 @@ fn scan_steam_root(
     path_buf.push_str(root);
     path_buf.push_str("/steamapps");
     let steamapps_len = path_buf.len();
-    let files_visit = if path_buf.starts_with("/ntfs") {
-        ntfs::list_dir(path_buf).ok().map(|entries| {
-            entries
-                .into_iter()
-                .filter_map(|e| (!e.is_dir).then_some(e.name))
-                .collect::<Vec<_>>()
-        })
-    } else if path_buf.starts_with("/vol") {
-        ext4::list_dir(path_buf).ok().map(|entries| {
-            entries
-                .into_iter()
-                .filter_map(|e| (!e.is_dir).then_some(e.name))
-                .collect::<Vec<_>>()
-        })
+    let ntfs_entries = if path_buf.starts_with("/ntfs") {
+        ntfs::list_dir(path_buf).ok()
     } else {
         None
     };
-    let Some(files) = files_visit else {
-        return;
+    let ext4_entries = if ntfs_entries.is_none() && path_buf.starts_with("/vol") {
+        ext4::list_dir(path_buf).ok()
+    } else {
+        None
     };
-    for fname in files {
+    let mut handle_entry = |fname: &str, is_dir: bool| {
+        if is_dir {
+            return;
+        }
         let Some(app_id) = fname
             .strip_prefix("appmanifest_")
             .and_then(|s| s.strip_suffix(".acf"))
         else {
-            continue;
+            return;
         };
         // Skip SteamVR runtime itself (250820) and Steamworks Common Redist (228980).
         if app_id == "250820" || app_id == "228980" {
-            continue;
+            return;
         }
         if found.iter().any(|g| g.app_id == app_id) {
-            continue;
+            return;
         }
         path_buf.truncate(steamapps_len);
         path_buf.push('/');
-        path_buf.push_str(&fname);
+        path_buf.push_str(fname);
         let Some(acf) = read_text_any(path_buf) else {
-            continue;
+            return;
         };
         let Some(name) = parse_vdf_value_borrowed(&acf, "name") else {
-            continue;
+            return;
         };
         let Some(install_dir) = parse_vdf_value_borrowed(&acf, "installdir") else {
-            continue;
+            return;
         };
         let Some((exe_rel, eye_per_pass)) =
             find_game_exe(root, install_dir, app_id, game_dir_buf, sub_path_buf)
         else {
-            continue;
+            return;
         };
         found.push(DiscoveredVrGame {
             app_id: String::from(app_id),
@@ -245,6 +235,15 @@ fn scan_steam_root(
             exe_rel,
             eye_per_pass_recommended: eye_per_pass,
         });
+    };
+    if let Some(entries) = &ntfs_entries {
+        for e in entries {
+            handle_entry(&e.name, e.is_dir);
+        }
+    } else if let Some(entries) = &ext4_entries {
+        for e in entries {
+            handle_entry(&e.name, e.is_dir);
+        }
     }
 }
 
@@ -300,8 +299,10 @@ pub fn list() -> Vec<DiscoveredVrGame> {
 /// Steam silently in background and launch `<game>.exe` directly with `SteamAppId`,
 /// `CRANVR_VK_LAYER=1`, `CRANVR_DXVK_SLOTS=1`, `BASALT_CONTROL`, and `XR_RUNTIME_JSON`.
 pub fn launch_vr_game(app_id: &str, eye_per_pass: bool) -> Result<String, String> {
-    let mut opts = cranvr_host_core::launch::GameOptions::default();
-    opts.eye_per_pass = eye_per_pass;
+    let opts = cranvr_host_core::launch::GameOptions {
+        eye_per_pass,
+        ..Default::default()
+    };
     launch_vr_game_with_options(
         app_id,
         &opts,
@@ -373,7 +374,10 @@ pub fn launch_vr_game_with_options(
     let started = crate::tools::start_guest_with_file_and_mounts(
         Some(vr_idx),
         temporary,
-        Some((String::from("open/cranvr_launch.env"), env_body.into_bytes())),
+        Some((
+            String::from("open/cranvr_launch.env"),
+            env_body.into_bytes(),
+        )),
         extra_mounts,
     );
     if started.starts_with("error:") {
@@ -417,18 +421,13 @@ pub fn stop_vr_container() -> Result<String, String> {
             running: Some(live),
             ..
         } = item.kind
+            && (contains_ascii_ignore_case(&item.title, "steam")
+                || contains_ascii_ignore_case(&item.title, "vr"))
         {
-            if contains_ascii_ignore_case(&item.title, "steam")
-                || contains_ascii_ignore_case(&item.title, "vr")
-            {
-                let subject =
-                    cranos_runtime::host_desktop::CatalogItem::format_binding_subject(live.binding);
-                return crate::desktop_bridge::run_local_catalog_action(
-                    "cranos.close",
-                    Some(&subject),
-                )
+            let subject =
+                cranos_runtime::host_desktop::CatalogItem::format_binding_subject(live.binding);
+            return crate::desktop_bridge::run_local_catalog_action("cranos.close", Some(&subject))
                 .map_err(|e| format_vr_stop_err("Failed to stop Steam container (", &e));
-            }
         }
     }
     Ok(String::from("No Steam or VR container is running."))

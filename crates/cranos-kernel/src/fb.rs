@@ -1,17 +1,17 @@
 mod blend;
 
+#[cfg(feature = "avx2")]
+use self::blend::{blend_solid_row_avx2, composite_rgba_row_transparent_avx2, pack_rgba_px};
+use self::blend::{
+    blend_solid_row_scalar, composite_rgba_row_opaque_scalar,
+    composite_rgba_row_transparent_scalar, unpack_rgb_px,
+};
 use alloc::vec::Vec;
 use core::arch::asm;
 #[cfg(feature = "avx2")]
 use core::arch::x86_64::{
     __m256i, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
     _mm256_stream_si256,
-};
-#[cfg(feature = "avx2")]
-use self::blend::{blend_solid_row_avx2, composite_rgba_row_transparent_avx2, pack_rgba_px};
-use self::blend::{
-    blend_solid_row_scalar, composite_rgba_row_opaque_scalar,
-    composite_rgba_row_transparent_scalar, unpack_rgb_px,
 };
 use core::ops::Range;
 #[cfg(feature = "avx2")]
@@ -48,7 +48,6 @@ unsafe fn sfence() {
         asm!("sfence", options(nostack, preserves_flags));
     }
 }
-/// Pixels of the screen for 120 points. The desktop chooses it at its start.
 static SCALE_120: AtomicU64 = AtomicU64::new(120);
 
 pub fn set_scale(scale: f32) {
@@ -70,15 +69,10 @@ static BAR1_VRAM_SHIFT_BYTES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_BAR1_GEN: AtomicU64 = AtomicU64::new(0);
 static SERVICE_OWNS_DISPLAY: AtomicBool = AtomicBool::new(false);
 
-/// Monotonic sequence incremented ONLY when completed desktop pixels change (never on cursor moves).
 static DESKTOP_CONTENT_SEQ: AtomicU64 = AtomicU64::new(1);
-/// Monotonic sequence incremented on cursor position/visibility updates.
 static DESKTOP_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
-/// Packed cursor state: bit 63 = drawn, bits 32..63 = x, bits 0..32 = y.
 static DESKTOP_CURSOR_PACKED: AtomicU64 = AtomicU64::new(0);
-/// True while an explicit host desktop capture grant is active; skips snapshot copies when false.
 static SNAPSHOT_PUBLISH_ENABLED: AtomicBool = AtomicBool::new(false);
-/// Latest completed snapshot `content_seq` published in `PUBLISHED_SNAPSHOT`.
 static PUBLISHED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct PublishedSnapshot {
@@ -141,7 +135,8 @@ pub fn sync_initial_desktop_snapshot_on_bsp() {
     if !SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
         return;
     }
-    if PUBLISHED_SNAPSHOT_SEQ.load(Ordering::Acquire) >= DESKTOP_CONTENT_SEQ.load(Ordering::Acquire) {
+    if PUBLISHED_SNAPSHOT_SEQ.load(Ordering::Acquire) >= DESKTOP_CONTENT_SEQ.load(Ordering::Acquire)
+    {
         return;
     }
     if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
@@ -189,7 +184,13 @@ pub fn read_published_snapshot<T>(
     } else {
         DesktopPixelFormat::Rgbx8
     };
-    SnapshotRead::Ready(f(snap.content_seq, snap.width, snap.height, fmt, &snap.pixels))
+    SnapshotRead::Ready(f(
+        snap.content_seq,
+        snap.width,
+        snap.height,
+        fmt,
+        &snap.pixels,
+    ))
 }
 
 #[inline]
@@ -239,7 +240,10 @@ fn sync_bar1_atomics(lifecycle: &Bar1ConsoleLifecycle) {
         BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
         BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
     }
-    SERVICE_BAR1_GEN.store(lifecycle.active_generation().unwrap_or(0), Ordering::Release);
+    SERVICE_BAR1_GEN.store(
+        lifecycle.active_generation().unwrap_or(0),
+        Ordering::Release,
+    );
     SERVICE_OWNS_DISPLAY.store(lifecycle.service_owns_physical_display(), Ordering::Release);
 }
 
@@ -298,9 +302,13 @@ pub(crate) fn bar1_console_diag() -> Bar1ConsoleDiag {
         writes_allowed,
         shift_bytes,
         top_shadow: Some(fb.shadow[ty * w + tx]),
-        top_pixel: fb.bar1_pixel_ptr(tx, ty).map(|p| unsafe { p.read_volatile() }),
+        top_pixel: fb
+            .bar1_pixel_ptr(tx, ty)
+            .map(|p| unsafe { p.read_volatile() }),
         mid_shadow: Some(fb.shadow[my * w + mx]),
-        mid_pixel: fb.bar1_pixel_ptr(mx, my).map(|p| unsafe { p.read_volatile() }),
+        mid_pixel: fb
+            .bar1_pixel_ptr(mx, my)
+            .map(|p| unsafe { p.read_volatile() }),
     }
 }
 
@@ -404,7 +412,11 @@ pub(crate) fn cancel_disjoint_bar1_probe(generation: u64) {
     }
 }
 
-pub(crate) fn record_advertised_screen_info(generation: u64, guest_bar1_base: u64, reserved_bytes: u64) {
+pub(crate) fn record_advertised_screen_info(
+    generation: u64,
+    guest_bar1_base: u64,
+    reserved_bytes: u64,
+) {
     let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
     if st.active_generation == generation {
         st.advertised_lfb_base = Some(guest_bar1_base);
@@ -421,7 +433,12 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
         let Bar1AccessState::ProbingSuspended { generation } = st.lifecycle.state() else {
             return;
         };
-        (generation, st.advertised_lfb_base, st.reserved_bytes, st.snapshot)
+        (
+            generation,
+            st.advertised_lfb_base,
+            st.reserved_bytes,
+            st.snapshot,
+        )
     };
     let Some(snap) = snapshot else {
         return;
@@ -689,7 +706,9 @@ pub(crate) fn restore_host_bar1_and_redraw(
 ) {
     let restored = {
         let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let ok = st.lifecycle.restore_host(flr_ok, quarantined, bar1_aperture_ok);
+        let ok = st
+            .lifecycle
+            .restore_host(flr_ok, quarantined, bar1_aperture_ok);
         if ok {
             st.advertised_lfb_base = None;
             st.snapshot = None;
@@ -755,7 +774,6 @@ pub struct UiPresentStats {
     pub total_bytes: u64,
 }
 
-/// Physical addresses and geometry of the live UEFI GOP framebuffer and RAM shadow buffer.
 #[derive(Clone, Copy)]
 pub(crate) struct LiveFbInfo {
     pub bar1_ptr: u64,
@@ -825,7 +843,6 @@ pub(crate) fn live_fb_info() -> Option<LiveFbInfo> {
     })
 }
 
-/// Zero-copy read-only borrow of the live desktop RAM shadow buffer (`width * height * 4` bytes).
 pub(crate) fn with_shadow_bytes<R>(f: impl FnOnce(u32, u32, usize, &[u8]) -> R) -> Option<R> {
     if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
         return None;
@@ -845,11 +862,11 @@ pub(crate) fn with_shadow_bytes<R>(f: impl FnOnce(u32, u32, usize, &[u8]) -> R) 
     let stride_bytes = (fb.width as usize).saturating_mul(4);
     let total_bytes = stride_bytes.saturating_mul(fb.height as usize);
     // SAFETY: `fb.shadow` is a live `Vec<u32>` on x86_64 little-endian holding packed XRGB8888 pixels.
-    let bytes = unsafe { core::slice::from_raw_parts(fb.shadow.as_ptr() as *const u8, total_bytes) };
+    let bytes =
+        unsafe { core::slice::from_raw_parts(fb.shadow.as_ptr() as *const u8, total_bytes) };
     Some(f(fb.width, fb.height, stride_bytes, bytes))
 }
 
-/// Visits every visible cursor mask pixel `(x, y, packed_xrgb)` for software scanout overlays.
 pub(crate) fn for_each_cursor_pixel(mut f: impl FnMut(u32, u32, u32)) {
     let snap = cursor_snapshot();
     if !snap.on {
@@ -880,7 +897,6 @@ pub(crate) fn for_each_cursor_pixel(mut f: impl FnMut(u32, u32, u32)) {
     }
 }
 
-/// Copies the live desktop RAM shadow buffer into `out`, returning display metadata.
 pub(crate) fn snapshot_shadow_bytes_into(
     out: &mut Vec<u8>,
 ) -> Option<(u32, u32, usize, DesktopPixelFormat)> {
@@ -901,7 +917,8 @@ pub(crate) fn snapshot_shadow_bytes_into(
     let stride_bytes = (fb.width as usize).saturating_mul(4);
     let total_bytes = px_count.saturating_mul(4);
     // SAFETY: `fb.shadow` is a live `Vec<u32>` on x86_64 little-endian holding packed XRGB8888 pixels.
-    let bytes = unsafe { core::slice::from_raw_parts(fb.shadow.as_ptr() as *const u8, total_bytes) };
+    let bytes =
+        unsafe { core::slice::from_raw_parts(fb.shadow.as_ptr() as *const u8, total_bytes) };
     out.clear();
     if out.capacity() < total_bytes {
         out.reserve(total_bytes - out.capacity());
@@ -915,7 +932,6 @@ pub(crate) fn snapshot_shadow_bytes_into(
     Some((fb.width, fb.height, stride_bytes, fmt))
 }
 
-/// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
 pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
     let mut out = Vec::new();
     let (w, h, stride_bytes, fmt) = snapshot_shadow_bytes_into(&mut out)?;
@@ -965,7 +981,9 @@ pub(crate) fn mark_live_content_completed() {
     }
     let fb = unsafe { &mut *ptr };
     fb.frame_seq = fb.frame_seq.wrapping_add(1);
-    let seq = DESKTOP_CONTENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let seq = DESKTOP_CONTENT_SEQ
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     if SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
         if crate::gpu_compositor::sync_front_to_shadow_if_needed() {
             fb.publish_shadow_snapshot(seq);
@@ -994,13 +1012,13 @@ unsafe fn convert_rgba_row_avx2(
 ) {
     let mask: __m256i = if bgrx {
         _mm256_setr_epi8(
-            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128,
-            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128,
+            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128, 2, 1, 0, -128, 6, 5, 4,
+            -128, 10, 9, 8, -128, 14, 13, 12, -128,
         )
     } else {
         _mm256_setr_epi8(
-            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128,
-            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128,
+            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128, 0, 1, 2, -128, 4, 5, 6,
+            -128, 8, 9, 10, -128, 12, 13, 14, -128,
         )
     };
     let mut i = 0usize;
@@ -1063,7 +1081,6 @@ unsafe fn stream_u32_row_avx2(src: *const u32, dst: *mut u32, count: usize) {
     }
 }
 
-/// Measures paired full-screen `shadow -> BAR1` CPU present timings `(scalar_us, avx2_us)`.
 pub(crate) fn bench_cpu_present_bar1(iters: usize) -> Option<(u64, u64)> {
     if !bar1_writes_allowed() || bar1_vram_shift_bytes() != 0 {
         return None;
@@ -1153,7 +1170,7 @@ static CANVAS_DIRTY: AtomicBool = AtomicBool::new(false);
 static CANVAS_DOUBLEBUF: AtomicBool = AtomicBool::new(false);
 static CANVAS_PRESENTED: AtomicBool = AtomicBool::new(false);
 static CANVAS_SHOW_CURSOR: AtomicBool = AtomicBool::new(true);
-static mut CANVAS_BACKBUF: Vec<u32> = Vec::new();
+static CANVAS_BACKBUF: SpinMutex<Vec<u32>> = SpinMutex::new(Vec::new());
 
 pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
@@ -1189,7 +1206,12 @@ pub fn flush_full_shadow_after_resume(pml4_phys: u64) {
         .saturating_mul(fb.height as u64)
         .saturating_mul(4);
     if fb_phys != 0 && fb_bytes > 0 {
-        crate::cpu::set_identity_range_cache_attr(pml4_phys, fb_phys, fb_bytes, crate::cpu::PAT_WC_BITS);
+        crate::cpu::set_identity_range_cache_attr(
+            pml4_phys,
+            fb_phys,
+            fb_bytes,
+            crate::cpu::PAT_WC_BITS,
+        );
     }
     let blank_uncovered_lock =
         crate::lock_screen::is_locked() && !crate::lock_screen::covers_desktop();
@@ -1203,7 +1225,6 @@ pub fn flush_full_shadow_after_resume(pml4_phys: u64) {
     }
 }
 
-/// The display is black because nobody uses the computer. It shows no pointer then.
 static DARK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_dark(dark: bool) {
@@ -1433,12 +1454,11 @@ pub fn canvas_begin_doublebuf() {
     }
     let fb = unsafe { &*ptr };
     let need = (fb.width as usize).saturating_mul(fb.height as usize);
-    unsafe {
-        let bb = &mut *(&raw mut CANVAS_BACKBUF);
-        if bb.len() != need {
-            bb.resize(need, 0);
-        }
+    let mut bb = CANVAS_BACKBUF.lock();
+    if bb.len() != need {
+        bb.resize(need, 0);
     }
+    drop(bb);
     CANVAS_DOUBLEBUF.store(true, Ordering::Release);
 }
 
@@ -1454,11 +1474,13 @@ pub fn canvas_present() {
         }
         let w = fb.width as usize;
         let h = fb.height as usize;
-        unsafe {
-            let bb = &*(&raw const CANVAS_BACKBUF);
+        {
+            let bb = CANVAS_BACKBUF.lock();
             if bb.len() >= w * h {
                 if bar1_ok {
-                    copy_packed_rows_to_bar1(fb, bb.as_ptr(), 0, 0, w, h, w, false);
+                    unsafe {
+                        copy_packed_rows_to_bar1(fb, bb.as_ptr(), 0, 0, w, h, w, false);
+                    }
                 }
                 if fb.shadow.len() == w * h {
                     fb.shadow.copy_from_slice(&bb[..w * h]);
@@ -1484,6 +1506,7 @@ pub fn canvas_end_script() -> (bool, bool) {
     let presented = CANVAS_PRESENTED.swap(false, Ordering::AcqRel);
     let dirty = CANVAS_DIRTY.swap(false, Ordering::AcqRel);
     if was_db {
+        let bb = core::mem::take(&mut *CANVAS_BACKBUF.lock());
         if dirty && !presented {
             let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
             if !ptr.is_null() {
@@ -1494,23 +1517,19 @@ pub fn canvas_end_script() -> (bool, bool) {
                 }
                 let w = fb.width as usize;
                 let h = fb.height as usize;
-                unsafe {
-                    let bb = &*(&raw const CANVAS_BACKBUF);
-                    if bb.len() >= w * h {
-                        if bar1_ok {
+                if bb.len() >= w * h {
+                    if bar1_ok {
+                        unsafe {
                             copy_packed_rows_to_bar1(fb, bb.as_ptr(), 0, 0, w, h, w, false);
                         }
-                        if fb.shadow.len() == w * h {
-                            fb.shadow.copy_from_slice(&bb[..w * h]);
-                            fb.frame_seq = fb.frame_seq.wrapping_add(1);
-                            fb.mark_content_completed();
-                        }
+                    }
+                    if fb.shadow.len() == w * h {
+                        fb.shadow.copy_from_slice(&bb[..w * h]);
+                        fb.frame_seq = fb.frame_seq.wrapping_add(1);
+                        fb.mark_content_completed();
                     }
                 }
             }
-        }
-        unsafe {
-            *(&raw mut CANVAS_BACKBUF) = Vec::new();
         }
     }
     (dirty || presented, presented)
@@ -1527,22 +1546,30 @@ pub fn canvas_dims() -> (u32, u32) {
 }
 
 #[inline]
-unsafe fn canvas_target(fb: &mut Framebuffer) -> (*mut u32, usize) {
+fn pack_rgb_fmt(format: PixelFormat, r: u8, g: u8, b: u8) -> u32 {
+    match format {
+        PixelFormat::Bgrx8 => (b as u32) | ((g as u32) << 8) | ((r as u32) << 16),
+        PixelFormat::Rgbx8 => (r as u32) | ((g as u32) << 8) | ((b as u32) << 16),
+    }
+}
+
+#[inline]
+fn with_canvas_target<R>(fb: &mut Framebuffer, f: impl FnOnce(*mut u32, usize) -> R) -> R {
     let w = fb.width as usize;
     let h = fb.height as usize;
     if CANVAS_DOUBLEBUF.load(Ordering::Relaxed) {
-        let bb = unsafe { &mut *(&raw mut CANVAS_BACKBUF) };
+        let mut bb = CANVAS_BACKBUF.lock();
         if bb.len() >= w * h {
-            return (bb.as_mut_ptr(), w);
+            return f(bb.as_mut_ptr(), w);
         }
     }
     if (!bar1_writes_allowed() || bar1_vram_shift_bytes() != 0) && fb.shadow.len() >= w * h {
-        return (fb.shadow.as_mut_ptr(), w);
+        return f(fb.shadow.as_mut_ptr(), w);
     }
     if fb.cursor_drawn {
         fb.hide_cursor();
     }
-    (fb.ptr, fb.stride as usize)
+    f(fb.ptr, fb.stride as usize)
 }
 
 pub fn canvas_clear(rgb: u32) {
@@ -1551,19 +1578,24 @@ pub fn canvas_clear(rgb: u32) {
         return;
     }
     let fb = unsafe { &mut *ptr };
-    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let (dst, stride) = unsafe { canvas_target(fb) };
+    let px = fb.pack_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
     let w = fb.width as usize;
     let h = fb.height as usize;
-    if stride == w {
-        let slice = unsafe { core::slice::from_raw_parts_mut(dst, w * h) };
-        slice.fill(px);
-    } else {
-        for y in 0..h {
-            let row = unsafe { core::slice::from_raw_parts_mut(dst.add(y * stride), w) };
-            row.fill(px);
+    with_canvas_target(fb, |dst, stride| {
+        if stride == w {
+            let slice = unsafe { core::slice::from_raw_parts_mut(dst, w * h) };
+            slice.fill(px);
+        } else {
+            for y in 0..h {
+                let row = unsafe { core::slice::from_raw_parts_mut(dst.add(y * stride), w) };
+                row.fill(px);
+            }
         }
-    }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1576,9 +1608,14 @@ pub fn canvas_pixel(x: i64, y: i64, rgb: u32) {
     if (x as u32) >= fb.width || (y as u32) >= fb.height {
         return;
     }
-    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let (dst, stride) = unsafe { canvas_target(fb) };
-    unsafe { dst.add((y as usize) * stride + x as usize).write(px) };
+    let px = fb.pack_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
+    with_canvas_target(fb, |dst, stride| {
+        unsafe { dst.add((y as usize) * stride + x as usize).write(px) };
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1591,13 +1628,18 @@ pub fn canvas_rect(x: i64, y: i64, w: i64, h: i64, rgb: u32) {
     let Some((x0, y0, x1, y1)) = fb_clip_signed_rect_i64(x, y, w, h, fb.width, fb.height) else {
         return;
     };
-    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let (dst, stride) = unsafe { canvas_target(fb) };
+    let px = fb.pack_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
     let span = x1 - x0;
-    for py in y0..y1 {
-        let row = unsafe { core::slice::from_raw_parts_mut(dst.add(py * stride + x0), span) };
-        row.fill(px);
-    }
+    with_canvas_target(fb, |dst, stride| {
+        for py in y0..y1 {
+            let row = unsafe { core::slice::from_raw_parts_mut(dst.add(py * stride + x0), span) };
+            row.fill(px);
+        }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1610,7 +1652,7 @@ pub fn canvas_grad_v(x: i64, y: i64, w: i64, h: i64, rgb_top: u32, rgb_bot: u32)
     let Some((x0, y0, x1, y1)) = fb_clip_signed_rect_i64(x, y, w, h, fb.width, fb.height) else {
         return;
     };
-    let (dst, stride) = unsafe { canvas_target(fb) };
+    let fmt = fb.format;
     let r0 = ((rgb_top >> 16) & 0xFF) as i32;
     let g0 = ((rgb_top >> 8) & 0xFF) as i32;
     let b0 = (rgb_top & 0xFF) as i32;
@@ -1619,15 +1661,17 @@ pub fn canvas_grad_v(x: i64, y: i64, w: i64, h: i64, rgb_top: u32, rgb_bot: u32)
     let b1 = (rgb_bot & 0xFF) as i32;
     let den = (h - 1).max(1) as i32;
     let span = x1 - x0;
-    for py in y0..y1 {
-        let t = (py as i64 - y).clamp(0, h - 1) as i32;
-        let r = (r0 + ((r1 - r0) * t) / den) as u8;
-        let g = (g0 + ((g1 - g0) * t) / den) as u8;
-        let b = (b0 + ((b1 - b0) * t) / den) as u8;
-        let px = fb.pack_rgb(r, g, b);
-        let row = unsafe { core::slice::from_raw_parts_mut(dst.add(py * stride + x0), span) };
-        row.fill(px);
-    }
+    with_canvas_target(fb, |dst, stride| {
+        for py in y0..y1 {
+            let t = (py as i64 - y).clamp(0, h - 1) as i32;
+            let r = (r0 + ((r1 - r0) * t) / den) as u8;
+            let g = (g0 + ((g1 - g0) * t) / den) as u8;
+            let b = (b0 + ((b1 - b0) * t) / den) as u8;
+            let px = pack_rgb_fmt(fmt, r, g, b);
+            let row = unsafe { core::slice::from_raw_parts_mut(dst.add(py * stride + x0), span) };
+            row.fill(px);
+        }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1639,32 +1683,37 @@ pub fn canvas_line(mut x0: i64, mut y0: i64, x1: i64, y1: i64, rgb: u32) {
     let fb = unsafe { &mut *ptr };
     let w = fb.width as i64;
     let h = fb.height as i64;
-    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let (dst, stride) = unsafe { canvas_target(fb) };
+    let px = fb.pack_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
     let mut steps = 0usize;
-    loop {
-        if x0 >= 0 && y0 >= 0 && x0 < w && y0 < h {
-            unsafe { dst.add((y0 as usize) * stride + x0 as usize).write(px) };
+    with_canvas_target(fb, |dst, stride| {
+        loop {
+            if x0 >= 0 && y0 >= 0 && x0 < w && y0 < h {
+                unsafe { dst.add((y0 as usize) * stride + x0 as usize).write(px) };
+            }
+            if (x0 == x1 && y0 == y1) || steps > 4096 {
+                break;
+            }
+            steps += 1;
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
         }
-        if (x0 == x1 && y0 == y1) || steps > 4096 {
-            break;
-        }
-        steps += 1;
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x0 += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y0 += sy;
-        }
-    }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1756,38 +1805,46 @@ pub fn canvas_fill_tri(
     }
     let w = fb.width as i64;
     let h = fb.height as i64;
-    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let (dst, stride) = unsafe { canvas_target(fb) };
+    let px = fb.pack_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
 
     let total_h = (y2 - y0).max(1);
     let y_start = y0.max(0);
     let y_end = y2.min(h - 1);
-    for y in y_start..=y_end {
-        let second_half = y > y1 || y1 == y0;
-        let seg_h = if second_half {
-            (y2 - y1).max(1)
-        } else {
-            (y1 - y0).max(1)
-        };
-        let mut ax = x0 + ((x2 - x0) * (y - y0)) / total_h;
-        let mut bx = if second_half {
-            x1 + ((x2 - x1) * (y - y1)) / seg_h
-        } else {
-            x0 + ((x1 - x0) * (y - y0)) / seg_h
-        };
-        if ax > bx {
-            core::mem::swap(&mut ax, &mut bx);
-        }
-        let lx = ax.max(0);
-        let rx = bx.min(w - 1);
-        if rx >= lx {
-            let span = (rx - lx + 1) as usize;
-            let row = unsafe {
-                core::slice::from_raw_parts_mut(dst.add((y as usize) * stride + lx as usize), span)
+    with_canvas_target(fb, |dst, stride| {
+        for y in y_start..=y_end {
+            let second_half = y > y1 || y1 == y0;
+            let seg_h = if second_half {
+                (y2 - y1).max(1)
+            } else {
+                (y1 - y0).max(1)
             };
-            row.fill(px);
+            let mut ax = x0 + ((x2 - x0) * (y - y0)) / total_h;
+            let mut bx = if second_half {
+                x1 + ((x2 - x1) * (y - y1)) / seg_h
+            } else {
+                x0 + ((x1 - x0) * (y - y0)) / seg_h
+            };
+            if ax > bx {
+                core::mem::swap(&mut ax, &mut bx);
+            }
+            let lx = ax.max(0);
+            let rx = bx.min(w - 1);
+            if rx >= lx {
+                let span = (rx - lx + 1) as usize;
+                let row = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        dst.add((y as usize) * stride + lx as usize),
+                        span,
+                    )
+                };
+                row.fill(px);
+            }
         }
-    }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1825,131 +1882,155 @@ pub fn canvas_raycast(
     let view_w = x1 - x0;
     let view_h = y1 - y0;
     let half_h = view_h / 2;
-    let (dst, stride) = unsafe { canvas_target(fb) };
-
-    // 1. Paint smooth dark-cyber sky and perspective-shaded floor gradients
-    for row in 0..view_h {
-        let px_col = if row < half_h {
-            let t = (row as i32 * 255) / (half_h.max(1) as i32);
-            fb.pack_rgb((8 + t / 18) as u8, (14 + t / 12) as u8, (30 + t / 7) as u8)
-        } else {
-            let t = ((row - half_h) as i32 * 255) / (half_h.max(1) as i32);
-            fb.pack_rgb((14 + t / 9) as u8, (18 + t / 8) as u8, (26 + t / 7) as u8)
-        };
-        let slice = unsafe {
-            core::slice::from_raw_parts_mut(dst.add((y0 + row) * stride + x0), view_w)
-        };
-        slice.fill(px_col);
-    }
-
-    // 2. Cast 2-pixel-wide DDA columns across the viewport (~66 deg FOV)
-    let dir_x = libm::cos(angle);
-    let dir_y = libm::sin(angle);
-    let plane_x = -dir_y * 0.66;
-    let plane_y = dir_x * 0.66;
-    let step_x_px = 2usize;
-
-    let mut col = 0usize;
-    while col < view_w {
-        let cam_x = 2.0 * (col as f64) / (view_w as f64) - 1.0;
-        let ray_dx = dir_x + plane_x * cam_x;
-        let ray_dy = dir_y + plane_y * cam_x;
-
-        let mut map_x = libm::floor(px) as i32;
-        let mut map_y = libm::floor(py) as i32;
-        let delta_x = if libm::fabs(ray_dx) < 1e-9 { 1e30 } else { libm::fabs(1.0 / ray_dx) };
-        let delta_y = if libm::fabs(ray_dy) < 1e-9 { 1e30 } else { libm::fabs(1.0 / ray_dy) };
-
-        let (step_x, mut side_dx) = if ray_dx < 0.0 {
-            (-1i32, (px - map_x as f64) * delta_x)
-        } else {
-            (1i32, (map_x as f64 + 1.0 - px) * delta_x)
-        };
-        let (step_y, mut side_dy) = if ray_dy < 0.0 {
-            (-1i32, (py - map_y as f64) * delta_y)
-        } else {
-            (1i32, (map_y as f64 + 1.0 - py) * delta_y)
-        };
-
-        let mut hit = 0u8;
-        let mut side = false;
-        for _ in 0..48 {
-            if side_dx < side_dy {
-                side_dx += delta_x;
-                map_x += step_x;
-                side = false;
+    let fmt = fb.format;
+    with_canvas_target(fb, |dst, stride| {
+        // 1. Paint smooth dark-cyber sky and perspective-shaded floor gradients
+        for row in 0..view_h {
+            let px_col = if row < half_h {
+                let t = (row as i32 * 255) / (half_h.max(1) as i32);
+                pack_rgb_fmt(
+                    fmt,
+                    (8 + t / 18) as u8,
+                    (14 + t / 12) as u8,
+                    (30 + t / 7) as u8,
+                )
             } else {
-                side_dy += delta_y;
-                map_y += step_y;
-                side = true;
-            }
-            if map_x < 0 || map_y < 0 || (map_x as usize) >= map_w || (map_y as usize) >= map_h {
-                hit = b'1';
-                break;
-            }
-            let cell = bytes[(map_y as usize) * map_w + (map_x as usize)];
-            if cell != b'.' && cell != b' ' && cell != b'0' {
-                hit = cell;
-                break;
-            }
+                let t = ((row - half_h) as i32 * 255) / (half_h.max(1) as i32);
+                pack_rgb_fmt(
+                    fmt,
+                    (14 + t / 9) as u8,
+                    (18 + t / 8) as u8,
+                    (26 + t / 7) as u8,
+                )
+            };
+            let slice = unsafe {
+                core::slice::from_raw_parts_mut(dst.add((y0 + row) * stride + x0), view_w)
+            };
+            slice.fill(px_col);
         }
 
-        if hit != 0 {
-            let perp = if side {
-                (side_dy - delta_y).max(0.08)
+        // 2. Cast 2-pixel-wide DDA columns across the viewport (~66 deg FOV)
+        let dir_x = libm::cos(angle);
+        let dir_y = libm::sin(angle);
+        let plane_x = -dir_y * 0.66;
+        let plane_y = dir_x * 0.66;
+        let step_x_px = 2usize;
+
+        let mut col = 0usize;
+        while col < view_w {
+            let cam_x = 2.0 * (col as f64) / (view_w as f64) - 1.0;
+            let ray_dx = dir_x + plane_x * cam_x;
+            let ray_dy = dir_y + plane_y * cam_x;
+
+            let mut map_x = libm::floor(px) as i32;
+            let mut map_y = libm::floor(py) as i32;
+            let delta_x = if libm::fabs(ray_dx) < 1e-9 {
+                1e30
             } else {
-                (side_dx - delta_x).max(0.08)
+                libm::fabs(1.0 / ray_dx)
             };
-            let line_h = ((view_h as f64) / perp) as i64;
-            let draw_start = (half_h as i64 - line_h / 2).max(0) as usize;
-            let draw_end = (half_h as i64 + line_h / 2).min(view_h as i64 - 1) as usize;
-
-            // Compute fractional wall texture U coordinate [0..1)
-            let wall_x_raw = if side { px + perp * ray_dx } else { py + perp * ray_dy };
-            let wall_u = wall_x_raw - libm::floor(wall_x_raw);
-            let tex_u = ((wall_u * 16.0) as usize) & 15;
-
-            let (br, bg, bb) = match hit {
-                b'1' | b'#' => (58.0, 128.0, 198.0),  // Steel cyber-blue brick
-                b'2' | b'@' => (34.0, 211.0, 238.0),  // Neon cyan wall
-                b'3' | b'+' => (245.0, 158.0, 11.0),  // Amber gold vault
-                b'4' | b'$' => (34.0, 197.0, 94.0),   // Emerald exit portal
-                b'5' | b'*' => (244.0, 63.0, 94.0),   // Crimson core
-                _ => (167.0, 139.0, 250.0),           // Violet pillar
+            let delta_y = if libm::fabs(ray_dy) < 1e-9 {
+                1e30
+            } else {
+                libm::fabs(1.0 / ray_dy)
             };
-            let side_mul = if side { 0.72 } else { 1.0 };
-            let fog = (1.0 / (1.0 + perp * 0.20)).clamp(0.16, 1.0) * side_mul;
 
-            let wall_top = half_h as i64 - line_h / 2;
-            let lh_f = (line_h.max(1)) as f64;
-            let col_w = step_x_px.min(view_w - col);
-            for y in draw_start..=draw_end {
-                let v = ((y as i64 - wall_top) as f64) / lh_f;
-                let tex_v = ((v * 16.0) as usize) & 15;
-                // Procedural cyber-brick / neon panel pattern
-                let trim = if tex_v == 0 || tex_v == 15 {
-                    1.22
-                } else if (tex_v & 3) == 0 || ((tex_u + ((tex_v >> 2) & 1) * 4) & 7) == 0 {
-                    0.76
+            let (step_x, mut side_dx) = if ray_dx < 0.0 {
+                (-1i32, (px - map_x as f64) * delta_x)
+            } else {
+                (1i32, (map_x as f64 + 1.0 - px) * delta_x)
+            };
+            let (step_y, mut side_dy) = if ray_dy < 0.0 {
+                (-1i32, (py - map_y as f64) * delta_y)
+            } else {
+                (1i32, (map_y as f64 + 1.0 - py) * delta_y)
+            };
+
+            let mut hit = 0u8;
+            let mut side = false;
+            for _ in 0..48 {
+                if side_dx < side_dy {
+                    side_dx += delta_x;
+                    map_x += step_x;
+                    side = false;
                 } else {
-                    1.0
+                    side_dy += delta_y;
+                    map_y += step_y;
+                    side = true;
+                }
+                if map_x < 0 || map_y < 0 || (map_x as usize) >= map_w || (map_y as usize) >= map_h
+                {
+                    hit = b'1';
+                    break;
+                }
+                let cell = bytes[(map_y as usize) * map_w + (map_x as usize)];
+                if cell != b'.' && cell != b' ' && cell != b'0' {
+                    hit = cell;
+                    break;
+                }
+            }
+
+            if hit != 0 {
+                let perp = if side {
+                    (side_dy - delta_y).max(0.08)
+                } else {
+                    (side_dx - delta_x).max(0.08)
                 };
-                let shade = fog * trim;
-                let r = (br * shade).clamp(0.0, 255.0) as u8;
-                let g = (bg * shade).clamp(0.0, 255.0) as u8;
-                let b = (bb * shade).clamp(0.0, 255.0) as u8;
-                let pxc = fb.pack_rgb(r, g, b);
-                unsafe {
-                    let p = dst.add((y0 + y) * stride + x0 + col);
-                    p.write(pxc);
-                    if col_w > 1 {
-                        p.add(1).write(pxc);
+                let line_h = ((view_h as f64) / perp) as i64;
+                let draw_start = (half_h as i64 - line_h / 2).max(0) as usize;
+                let draw_end = (half_h as i64 + line_h / 2).min(view_h as i64 - 1) as usize;
+
+                // Compute fractional wall texture U coordinate [0..1)
+                let wall_x_raw = if side {
+                    px + perp * ray_dx
+                } else {
+                    py + perp * ray_dy
+                };
+                let wall_u = wall_x_raw - libm::floor(wall_x_raw);
+                let tex_u = ((wall_u * 16.0) as usize) & 15;
+
+                let (br, bg, bb) = match hit {
+                    b'1' | b'#' => (58.0, 128.0, 198.0), // Steel cyber-blue brick
+                    b'2' | b'@' => (34.0, 211.0, 238.0), // Neon cyan wall
+                    b'3' | b'+' => (245.0, 158.0, 11.0), // Amber gold vault
+                    b'4' | b'$' => (34.0, 197.0, 94.0),  // Emerald exit portal
+                    b'5' | b'*' => (244.0, 63.0, 94.0),  // Crimson core
+                    _ => (167.0, 139.0, 250.0),          // Violet pillar
+                };
+                let side_mul = if side { 0.72 } else { 1.0 };
+                let fog = (1.0 / (1.0 + perp * 0.20)).clamp(0.16, 1.0) * side_mul;
+
+                let wall_top = half_h as i64 - line_h / 2;
+                let lh_f = (line_h.max(1)) as f64;
+                let col_w = step_x_px.min(view_w - col);
+                for y in draw_start..=draw_end {
+                    let v = ((y as i64 - wall_top) as f64) / lh_f;
+                    let tex_v = ((v * 16.0) as usize) & 15;
+                    // Procedural cyber-brick / neon panel pattern
+                    let trim = if tex_v == 0 || tex_v == 15 {
+                        1.22
+                    } else if (tex_v & 3) == 0 || ((tex_u + ((tex_v >> 2) & 1) * 4) & 7) == 0 {
+                        0.76
+                    } else {
+                        1.0
+                    };
+                    let shade = fog * trim;
+                    let r = (br * shade).clamp(0.0, 255.0) as u8;
+                    let g = (bg * shade).clamp(0.0, 255.0) as u8;
+                    let b = (bb * shade).clamp(0.0, 255.0) as u8;
+                    let pxc = pack_rgb_fmt(fmt, r, g, b);
+                    unsafe {
+                        let p = dst.add((y0 + y) * stride + x0 + col);
+                        p.write(pxc);
+                        if col_w > 1 {
+                            p.add(1).write(pxc);
+                        }
                     }
                 }
             }
+            col += step_x_px;
         }
-        col += step_x_px;
-    }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -1960,42 +2041,44 @@ pub fn canvas_text(x: i64, y: i64, text: &str, rgb: u32, scale: i64) {
     }
     let fb = unsafe { &mut *ptr };
     let sc = scale.clamp(1, 8) as usize;
-    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let (dst, stride) = unsafe { canvas_target(fb) };
+    let px = fb.pack_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    );
     let width = fb.width;
     let height = fb.height;
     let mut cx = x;
     let mut cy = y;
-    for b in text.bytes() {
-        if b == b'\n' {
-            cx = x;
-            cy += (9 * sc) as i64;
-            continue;
-        }
-        let rows = glyph_5x7(b);
-        for (ry, bits) in rows.iter().enumerate() {
-            for rx in 0..5usize {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    for sy in 0..sc {
-                        for sx in 0..sc {
-                            let gx = cx + (rx * sc + sx) as i64;
-                            let gy = cy + (ry * sc + sy) as i64;
-                            if gx >= 0
-                                && gy >= 0
-                                && (gx as u32) < width
-                                && (gy as u32) < height
-                            {
-                                unsafe {
-                                    dst.add((gy as usize) * stride + gx as usize).write(px);
+    with_canvas_target(fb, |dst, stride| {
+        for b in text.bytes() {
+            if b == b'\n' {
+                cx = x;
+                cy += (9 * sc) as i64;
+                continue;
+            }
+            let rows = glyph_5x7(b);
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5usize {
+                    if (bits & (1 << (4 - rx))) != 0 {
+                        for sy in 0..sc {
+                            for sx in 0..sc {
+                                let gx = cx + (rx * sc + sx) as i64;
+                                let gy = cy + (ry * sc + sy) as i64;
+                                if gx >= 0 && gy >= 0 && (gx as u32) < width && (gy as u32) < height
+                                {
+                                    unsafe {
+                                        dst.add((gy as usize) * stride + gx as usize).write(px);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            cx += (6 * sc) as i64;
         }
-        cx += (6 * sc) as i64;
-    }
+    });
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -2060,7 +2143,9 @@ impl Framebuffer {
 
     fn mark_content_completed(&mut self) {
         self.frame_seq = self.frame_seq.wrapping_add(1);
-        let seq = DESKTOP_CONTENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let seq = DESKTOP_CONTENT_SEQ
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         if SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
             self.publish_shadow_snapshot(seq);
         } else if !self.publish_staging.is_empty() {
@@ -2100,10 +2185,7 @@ impl Framebuffer {
 
     #[inline]
     pub fn pack_rgb(&self, r: u8, g: u8, b: u8) -> u32 {
-        match self.format {
-            PixelFormat::Bgrx8 => (b as u32) | ((g as u32) << 8) | ((r as u32) << 16),
-            PixelFormat::Rgbx8 => (r as u32) | ((g as u32) << 8) | ((b as u32) << 16),
-        }
+        pack_rgb_fmt(self.format, r, g, b)
     }
 
     #[inline]
@@ -2259,8 +2341,7 @@ impl Framebuffer {
         if self.shadow.len() != fb_w * (self.height as usize) {
             return;
         }
-        let Some((x0, y0, x1, y1)) =
-            fb_clip_signed_rect_i32(x, y, w, h, self.width, self.height)
+        let Some((x0, y0, x1, y1)) = fb_clip_signed_rect_i32(x, y, w, h, self.width, self.height)
         else {
             return;
         };
@@ -2470,13 +2551,18 @@ impl Framebuffer {
         let rect_bytes = copy_w * copy_h * 4;
         let avx2 = has_avx2();
         let shift_bytes = bar1_vram_shift_bytes();
-        let try_gpu =
-            shift_bytes == 0 && rect_bytes >= crate::nvgpu_ui::GPU_DMA_MIN_BYTES && crate::nvgpu_ui::is_ready();
+        let try_gpu = shift_bytes == 0
+            && rect_bytes >= crate::nvgpu_ui::GPU_DMA_MIN_BYTES
+            && crate::nvgpu_ui::is_ready();
         let t0 = crate::cpu::now_nanos();
         let mut presented_gpu = false;
         if try_gpu {
             for row in 0..copy_h {
-                let sh_ptr = unsafe { self.shadow.as_ptr().add((y as usize + row) * fb_w + x as usize) };
+                let sh_ptr = unsafe {
+                    self.shadow
+                        .as_ptr()
+                        .add((y as usize + row) * fb_w + x as usize)
+                };
                 crate::nvgpu::flush_dma_pub(sh_ptr as u64, copy_w * 4);
             }
             if crate::nvgpu_ui::try_present_rect(x, y, copy_w as u32, copy_h as u32) {
@@ -2556,7 +2642,15 @@ pub fn tile_hash(tx: u32, ty: u32, tw: u32, th: u32) -> u64 {
     }
     let fb = unsafe { &*ptr };
     let view = fb.shadow_frame_view();
-    tile_hash_shadow(&view, PixelRect { x: tx, y: ty, w: tw, h: th })
+    tile_hash_shadow(
+        &view,
+        PixelRect {
+            x: tx,
+            y: ty,
+            w: tw,
+            h: th,
+        },
+    )
 }
 
 /// Encodes a framebuffer rectangle directly into the VNC client's negotiated RFB PixelFormat.

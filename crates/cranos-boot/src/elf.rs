@@ -3,37 +3,39 @@ use crate::uefi::{ALLOCATE_ANY_PAGES, BootServices, EFI_LOADER_DATA, EFI_SUCCESS
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const PT_LOAD: u32 = 1;
+const ELF64_HDR_SIZE: usize = 64;
+const ELF64_PHDR_SIZE: usize = 56;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Header {
-    ident: [u8; 16],
-    ty: u16,
-    machine: u16,
-    version: u32,
-    entry: u64,
-    phoff: u64,
-    shoff: u64,
-    flags: u32,
-    ehsize: u16,
-    phentsize: u16,
-    phnum: u16,
-    shentsize: u16,
-    shnum: u16,
-    shstrndx: u16,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct Elf64ProgramHeader {
-    ty: u32,
-    flags: u32,
     offset: u64,
     vaddr: u64,
-    paddr: u64,
     filesz: u64,
     memsz: u64,
-    align: u64,
+}
+
+#[inline]
+fn read_le_u16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+#[inline]
+fn read_le_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn read_le_u64(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
 }
 
 struct Image<'a> {
@@ -49,27 +51,35 @@ struct Image<'a> {
 impl<'a> Image<'a> {
     fn segments(&self) -> impl Iterator<Item = Elf64ProgramHeader> + '_ {
         self.headers.chunks_exact(self.stride).filter_map(|bytes| {
-            // parse checked the stride. All bit patterns represent integer fields.
-            let ph = unsafe { bytes.as_ptr().cast::<Elf64ProgramHeader>().read_unaligned() };
-            (ph.ty == PT_LOAD).then_some(ph)
+            // `parse` checked `stride >= ELF64_PHDR_SIZE`.
+            let ty = read_le_u32(bytes, 0);
+            (ty == PT_LOAD).then(|| Elf64ProgramHeader {
+                offset: read_le_u64(bytes, 8),
+                vaddr: read_le_u64(bytes, 16),
+                filesz: read_le_u64(bytes, 32),
+                memsz: read_le_u64(bytes, 40),
+            })
         })
     }
 
     fn parse(elf: &'a [u8]) -> Result<Self, &'static str> {
-        if elf.len() < size_of::<Elf64Header>() {
+        if elf.len() < ELF64_HDR_SIZE {
             return Err("kernel ELF too small");
         }
-        let hdr = unsafe { elf.as_ptr().cast::<Elf64Header>().read_unaligned() };
-        if hdr.ident[..4] != ELF_MAGIC || hdr.ident[4] != 2 || hdr.machine != 0x3E {
+        let machine = read_le_u16(elf, 18);
+        if elf[..4] != ELF_MAGIC || elf[4] != 2 || machine != 0x3E {
             return Err("invalid x86_64 ELF header");
         }
-        let stride = hdr.phentsize as usize;
-        if stride < size_of::<Elf64ProgramHeader>() {
+        let entry = read_le_u64(elf, 24);
+        let phoff = read_le_u64(elf, 32);
+        let stride = usize::from(read_le_u16(elf, 54));
+        let phnum = usize::from(read_le_u16(elf, 56));
+        if stride < ELF64_PHDR_SIZE {
             return Err("short program header");
         }
         let headers = elf
-            .get(hdr.phoff as usize..)
-            .and_then(|rest| rest.get(..stride * hdr.phnum as usize))
+            .get(phoff as usize..)
+            .and_then(|rest| rest.get(..stride * phnum))
             .ok_or("truncated program header")?;
         let mut image = Self {
             elf,
@@ -77,7 +87,7 @@ impl<'a> Image<'a> {
             stride,
             base: 0,
             size: 0,
-            entry: hdr.entry,
+            entry,
             ordered: true,
         };
         // Validate both sides of every copy before allocating pages. A
@@ -120,8 +130,8 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
-    /// The caller owns at least self.size writable bytes at dst, disjoint
-    /// from the image. The validated headers remain immutable during copying.
+    // The caller owns at least self.size writable bytes at dst, disjoint
+    // from the image. The validated headers remain immutable during copying.
     unsafe fn populate(&self, dst: *mut u8) {
         // Normal linker output has disjoint segments in ascending order.
         // Clear only gaps, BSS and padding. Keep zero-then-copy semantics

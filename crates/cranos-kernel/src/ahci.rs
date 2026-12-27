@@ -21,6 +21,7 @@ use crate::cpu;
 use crate::kprintln;
 use crate::mem;
 use crate::pci;
+use crate::sync::SpinMutex;
 
 const BOUNCE_BYTES: usize = 128 * 1024;
 const MAX_PRDT_ENTRIES: usize = 128;
@@ -53,7 +54,6 @@ const PORT_CMD_POD: u32 = 1 << 2;
 const PORT_CMD_FRE: u32 = 1 << 4;
 const PORT_CMD_FR: u32 = 1 << 14;
 const PORT_CMD_CR: u32 = 1 << 15;
-/// The port lets an idle connection sleep: `ASP` selects slumber.
 const PORT_CMD_ALPE: u32 = 1 << 26;
 const PORT_CMD_ASP: u32 = 1 << 27;
 const PORT_CMD_ICC: u32 = 0xF << 28;
@@ -277,7 +277,12 @@ impl AhciPort {
         Ok(())
     }
 
-    fn read_bytes_bounce(&self, byte_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
+    fn read_bytes_bounce(
+        &self,
+        byte_off: u64,
+        dst_phys: u64,
+        len: usize,
+    ) -> Result<(), &'static str> {
         let ss = self.sector_size as u64;
         let bounce_secs = (BOUNCE_BYTES / self.sector_size).max(1);
         let mut done = 0usize;
@@ -302,7 +307,12 @@ impl AhciPort {
         Ok(())
     }
 
-    fn read_bytes_phys(&self, byte_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
+    fn read_bytes_phys(
+        &self,
+        byte_off: u64,
+        dst_phys: u64,
+        len: usize,
+    ) -> Result<(), &'static str> {
         if len == 0 {
             return Ok(());
         }
@@ -383,7 +393,10 @@ fn probe_port(
     if device() == SataPort::Asleep {
         // The port keeps the connection awake from now on.
         let cmd = rd32(pb + PORT_CMD) & !(PORT_CMD_ICC | PORT_CMD_ALPE | PORT_CMD_ASP);
-        wr32(pb + PORT_CMD, cmd | PORT_CMD_ICC_ACTIVE | PORT_CMD_SUD | PORT_CMD_POD);
+        wr32(
+            pb + PORT_CMD,
+            cmd | PORT_CMD_ICC_ACTIVE | PORT_CMD_SUD | PORT_CMD_POD,
+        );
         let _ = wait_mask(pb + PORT_SSTS, 0xF00, 0x100, 100);
     }
     if device() == SataPort::NoDisk {
@@ -412,7 +425,12 @@ fn probe_port(
     let fb_phys = memory(4096)?;
     let ctba_phys = memory(4096)?;
     let bounce_phys = memory(BOUNCE_BYTES)?;
-    if !s64a && (clb_phys >= 0x1_0000_0000 || fb_phys >= 0x1_0000_0000 || ctba_phys >= 0x1_0000_0000 || bounce_phys >= 0x1_0000_0000) {
+    if !s64a
+        && (clb_phys >= 0x1_0000_0000
+            || fb_phys >= 0x1_0000_0000
+            || ctba_phys >= 0x1_0000_0000
+            || bounce_phys >= 0x1_0000_0000)
+    {
         return Err("the controller cannot use this memory");
     }
 
@@ -511,8 +529,15 @@ fn probe_port(
     }))
 }
 
-static mut AHCI_PORTS: Vec<AhciPort> = Vec::new();
-static mut AHCI_CTRLS: Vec<((u8, u8, u8), u64)> = Vec::new();
+struct AhciState {
+    ports: Vec<AhciPort>,
+    ctrls: Vec<((u8, u8, u8), u64)>,
+}
+
+static AHCI_STATE: SpinMutex<AhciState> = SpinMutex::new(AhciState {
+    ports: Vec::new(),
+    ctrls: Vec::new(),
+});
 
 /// Scans all PCI SATA AHCI controllers (`01:06:01`) and attaches active SATA drives read-only.
 pub fn init(pml4_phys: u64) -> usize {
@@ -537,7 +562,13 @@ pub fn init(pml4_phys: u64) -> usize {
         let cap = rd32(abar + HBA_CAP);
         let pci = (d.bus, d.dev, d.func);
         if cap == 0 || cap == u32::MAX {
-            block::did_not_start(Place { pci, sata_port: None }, "its registers do not answer");
+            block::did_not_start(
+                Place {
+                    pci,
+                    sata_port: None,
+                },
+                "its registers do not answer",
+            );
             continue;
         }
         // Enable AHCI mode without triggering HBA reset.
@@ -568,7 +599,13 @@ pub fn init(pml4_phys: u64) -> usize {
             if (pi & (1u32 << p)) != 0 {
                 match probe_port(pci, abar, p, s64a) {
                     Ok(port) => ports.extend(port),
-                    Err(why) => block::did_not_start(Place { pci, sata_port: Some(p) }, why),
+                    Err(why) => block::did_not_start(
+                        Place {
+                            pci,
+                            sata_port: Some(p),
+                        },
+                        why,
+                    ),
                 }
             }
         }
@@ -582,43 +619,39 @@ pub fn init(pml4_phys: u64) -> usize {
             n
         );
     }
-    unsafe {
-        AHCI_PORTS = ports;
-        AHCI_CTRLS = ctrls;
-    }
+    *AHCI_STATE.lock() = AhciState { ports, ctrls };
     n
 }
 
 /// Stops all active AHCI command/FIS DMA engines and clears PCI bus-mastering across
 /// every initialized SATA controller before platform reset.
 pub fn shutdown() {
-    unsafe {
-        for p in &*(&raw const AHCI_PORTS) {
-            let pb = p.port_base;
-            wr32(pb + PORT_IE, 0);
-            let cmd = rd32(pb + PORT_CMD);
-            if (cmd & PORT_CMD_ST) != 0 {
-                wr32(pb + PORT_CMD, cmd & !PORT_CMD_ST);
-                let _ = wait_mask(pb + PORT_CMD, PORT_CMD_CR, 0, 100);
-            }
-            let cmd2 = rd32(pb + PORT_CMD);
-            if (cmd2 & PORT_CMD_FRE) != 0 {
-                wr32(pb + PORT_CMD, cmd2 & !PORT_CMD_FRE);
-                let _ = wait_mask(pb + PORT_CMD, PORT_CMD_FR, 0, 100);
-            }
-            wr32(pb + PORT_IS, u32::MAX);
+    let state = AHCI_STATE.lock();
+    for p in &state.ports {
+        let pb = p.port_base;
+        wr32(pb + PORT_IE, 0);
+        let cmd = rd32(pb + PORT_CMD);
+        if (cmd & PORT_CMD_ST) != 0 {
+            wr32(pb + PORT_CMD, cmd & !PORT_CMD_ST);
+            let _ = wait_mask(pb + PORT_CMD, PORT_CMD_CR, 0, 100);
         }
-        for &((bus, dev, func), abar) in &*(&raw const AHCI_CTRLS) {
-            let ghc = rd32(abar + HBA_GHC);
-            wr32(abar + HBA_GHC, ghc & !(1 << 1)); // clear GHC.IE
-            pci::pci_disable_bus_master(bus, dev, func);
+        let cmd2 = rd32(pb + PORT_CMD);
+        if (cmd2 & PORT_CMD_FRE) != 0 {
+            wr32(pb + PORT_CMD, cmd2 & !PORT_CMD_FRE);
+            let _ = wait_mask(pb + PORT_CMD, PORT_CMD_FR, 0, 100);
         }
+        wr32(pb + PORT_IS, u32::MAX);
+    }
+    for &((bus, dev, func), abar) in &state.ctrls {
+        let ghc = rd32(abar + HBA_GHC);
+        wr32(abar + HBA_GHC, ghc & !(1 << 1)); // clear GHC.IE
+        pci::pci_disable_bus_master(bus, dev, func);
     }
 }
 
 /// Re-initializes SATA AHCI controllers after ACPI S3 resume if any were active before sleep.
 pub fn resume_after_s3(pml4_phys: u64) -> usize {
-    let had_ctrls = unsafe { !(*(&raw const AHCI_CTRLS)).is_empty() };
+    let had_ctrls = !AHCI_STATE.lock().ctrls.is_empty();
     if !had_ctrls {
         return 0;
     }
@@ -626,23 +659,26 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
 }
 
 pub fn disk_count() -> usize {
-    unsafe { (&*(&raw const AHCI_PORTS)).len() }
+    AHCI_STATE.lock().ports.len()
 }
 
 /// Returns PCI `(bus, dev, func)` coordinates for every kernel-claimed SATA AHCI controller.
 pub fn claimed_pci_bdfs() -> Vec<(u8, u8, u8)> {
-    unsafe { (&*(&raw const AHCI_CTRLS)).iter().map(|(loc, _)| *loc).collect() }
+    let state = AHCI_STATE.lock();
+    let mut out = Vec::with_capacity(state.ctrls.len());
+    for &(loc, _) in &state.ctrls {
+        out.push(loc);
+    }
+    out
 }
 
 pub fn disk_info(sata_idx: usize) -> Option<AhciDiskInfo> {
-    unsafe {
-        let ports = &*(&raw const AHCI_PORTS);
-        let p = ports.get(sata_idx)?;
-        Some(AhciDiskInfo {
-            sector_size: p.sector_size,
-            total_sectors: p.total_sectors,
-        })
-    }
+    let state = AHCI_STATE.lock();
+    let p = state.ports.get(sata_idx)?;
+    Some(AhciDiskInfo {
+        sector_size: p.sector_size,
+        total_sectors: p.total_sectors,
+    })
 }
 
 pub fn read_bytes_phys(
@@ -651,13 +687,9 @@ pub fn read_bytes_phys(
     dst_phys: u64,
     len: usize,
 ) -> Result<(), &'static str> {
-    unsafe {
-        let ports = &*(&raw const AHCI_PORTS);
-        let p = ports
-            .get(sata_idx)
-            .ok_or("invalid SATA disk index")?;
-        p.read_bytes_phys(byte_off, dst_phys, len)
-    }
+    let state = AHCI_STATE.lock();
+    let p = state.ports.get(sata_idx).ok_or("invalid SATA disk index")?;
+    p.read_bytes_phys(byte_off, dst_phys, len)
 }
 
 pub fn read_bytes(sata_idx: usize, byte_off: u64, dst: &mut [u8]) -> Result<(), &'static str> {
@@ -668,52 +700,48 @@ pub fn read_bytes(sata_idx: usize, byte_off: u64, dst: &mut [u8]) -> Result<(), 
 }
 
 pub fn smart_report() -> String {
-    unsafe {
-        let ports = &*(&raw const AHCI_PORTS);
-        if ports.is_empty() {
-            return String::from("SATA AHCI: none\n");
-        }
-        let mut out = String::with_capacity(ports.len() * 144);
-        let _ = write_ahci_smart_report_into(
-            &mut out,
-            ports.iter().enumerate().map(|(i, p)| AhciPortReportView {
-                index: i,
-                model: &p.model,
-                firmware: &p.firmware,
-                gib: p.total_sectors.saturating_mul(p.sector_size as u64)
-                    / (1024 * 1024 * 1024),
-                is_ssd: p.is_ssd,
-                pci_loc: p.pci_loc,
-                port_num: p.port_num,
-                smart: p.read_smart_attrs(),
-            }),
-        );
-        out
+    let state = AHCI_STATE.lock();
+    let ports = &state.ports;
+    if ports.is_empty() {
+        return String::from("SATA AHCI: none\n");
     }
+    let mut out = String::with_capacity(ports.len() * 144);
+    let _ = write_ahci_smart_report_into(
+        &mut out,
+        ports.iter().enumerate().map(|(i, p)| AhciPortReportView {
+            index: i,
+            model: &p.model,
+            firmware: &p.firmware,
+            gib: p.total_sectors.saturating_mul(p.sector_size as u64) / (1024 * 1024 * 1024),
+            is_ssd: p.is_ssd,
+            pci_loc: p.pci_loc,
+            port_num: p.port_num,
+            smart: p.read_smart_attrs(),
+        }),
+    );
+    out
 }
 
 pub fn summary_line() -> String {
-    unsafe {
-        let ports = &*(&raw const AHCI_PORTS);
-        if ports.is_empty() {
-            return String::from("none");
-        }
-        let mut out = String::with_capacity(24 + ports.len() * 56);
-        let _ = write_ahci_summary_line_into(
-            &mut out,
-            ports.len(),
-            ports.iter().enumerate().map(|(i, p)| AhciPortReportView {
-                index: i,
-                model: &p.model,
-                firmware: &p.firmware,
-                gib: p.total_sectors.saturating_mul(p.sector_size as u64)
-                    / (1024 * 1024 * 1024),
-                is_ssd: p.is_ssd,
-                pci_loc: p.pci_loc,
-                port_num: p.port_num,
-                smart: p.read_smart_attrs(),
-            }),
-        );
-        out
+    let state = AHCI_STATE.lock();
+    let ports = &state.ports;
+    if ports.is_empty() {
+        return String::from("none");
     }
+    let mut out = String::with_capacity(24 + ports.len() * 56);
+    let _ = write_ahci_summary_line_into(
+        &mut out,
+        ports.len(),
+        ports.iter().enumerate().map(|(i, p)| AhciPortReportView {
+            index: i,
+            model: &p.model,
+            firmware: &p.firmware,
+            gib: p.total_sectors.saturating_mul(p.sector_size as u64) / (1024 * 1024 * 1024),
+            is_ssd: p.is_ssd,
+            pci_loc: p.pci_loc,
+            port_num: p.port_num,
+            smart: p.read_smart_attrs(),
+        }),
+    );
+    out
 }

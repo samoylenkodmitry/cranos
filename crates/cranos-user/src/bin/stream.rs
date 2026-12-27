@@ -72,18 +72,19 @@ unsafe extern "C" fn _start(
         WRITE => {}
         _ => {
             let period = PERIOD.load(Relaxed);
+            let half = period / 2;
+            let [hi0, hi1] = 4000i16.to_le_bytes();
+            let [lo0, lo1] = (-4000i16).to_le_bytes();
+            let hi = [hi0, hi1, hi0, hi1];
+            let lo = [lo0, lo1, lo0, lo1];
             let frames = audio::mixer::CHUNK_FRAMES;
             for (i, frame) in buf[..frames * audio::FRAME_BYTES]
-                .chunks_exact_mut(4)
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .enumerate()
             {
-                let value = if i % period < period / 2 {
-                    4000i16
-                } else {
-                    -4000i16
-                };
-                frame[..2].copy_from_slice(&value.to_le_bytes());
-                frame[2..].copy_from_slice(&value.to_le_bytes());
+                *frame = if i % period < half { hi } else { lo };
             }
             PENDING.store(SUBMIT, Relaxed);
             return audio::STREAM | frames as u64;

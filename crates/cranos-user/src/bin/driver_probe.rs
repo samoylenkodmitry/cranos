@@ -8,14 +8,14 @@ mod igb_driver;
 mod mem;
 #[path = "../pal.rs"]
 mod pal;
+#[path = "../worker_abi.rs"]
+mod sys;
 #[path = "../virtio_blk_driver.rs"]
 mod virtio_blk_driver;
 #[path = "../virtio_gpu_driver.rs"]
 mod virtio_gpu_driver;
 #[path = "../virtio_pci.rs"]
 mod virtio_pci;
-#[path = "../worker_abi.rs"]
-mod sys;
 
 use core::arch::asm;
 
@@ -25,13 +25,13 @@ use cranos_runtime::driver_sdk::{
     DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN,
     GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_IRQ, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM,
     GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
-    HidReport, MAX_DRIVER_GRANTS, MAX_PCI_DMA_COPY_LEN, PCI_DMA_BUF_HDR_LEN,
-    PCI_DMA_INFO_WIRE_LEN, PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader,
-    PciDmaInfo, PciMmioReq, SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL,
-    SIM_REG_DATA0, SIM_REG_STATUS, SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY,
-    SIM_VENDOR_ID, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN, USB_EP_DESC_WIRE_LEN,
-    USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL, USB_IFACE_DESC_HDR_LEN, USB_MAX_IFACE_EPS,
-    UsbBulkReqHeader, UsbControlReqHeader, UsbInterfaceDesc,
+    HidReport, MAX_DRIVER_GRANTS, MAX_PCI_DMA_COPY_LEN, PCI_DMA_BUF_HDR_LEN, PCI_DMA_INFO_WIRE_LEN,
+    PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciMmioReq,
+    SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
+    SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID, USB_BULK_HDR_LEN,
+    USB_CONTROL_HDR_LEN, USB_EP_DESC_WIRE_LEN, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL,
+    USB_IFACE_DESC_HDR_LEN, USB_MAX_IFACE_EPS, UsbBulkReqHeader, UsbControlReqHeader,
+    UsbInterfaceDesc,
 };
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
 use cranos_runtime::ld_userdrv_zygote_hotpath::{
@@ -54,7 +54,7 @@ impl GrantList {
 fn load_grants() -> Result<GrantList, i32> {
     let mut buf = [0u8; GRANT_INFO_WIRE_LEN * MAX_DRIVER_GRANTS];
     let n = sys::drv_info(&mut buf);
-    if n <= 0 || (n as usize) % GRANT_INFO_WIRE_LEN != 0 {
+    if n <= 0 || !(n as usize).is_multiple_of(GRANT_INFO_WIRE_LEN) {
         eprintln!("drv_info failed: {n}");
         return Err(10);
     }
@@ -62,7 +62,7 @@ fn load_grants() -> Result<GrantList, i32> {
         entries: [None; MAX_DRIVER_GRANTS],
         len: 0,
     };
-    for chunk in buf[..n as usize].chunks_exact(GRANT_INFO_WIRE_LEN) {
+    for chunk in buf[..n as usize].as_chunks::<GRANT_INFO_WIRE_LEN>().0 {
         let Some(entry) = GrantInfoEntry::decode(chunk) else {
             eprintln!("bad GrantInfoEntry wire bytes");
             return Err(11);
@@ -318,33 +318,30 @@ fn usb_control_req(
     ret
 }
 
+fn usb_bulk_out_frame<const N: usize>(handle: u64, hdr: UsbBulkReqHeader, payload: &[u8]) -> i64 {
+    let mut buf = [0u8; N];
+    let total =
+        encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
+    sys::drv_usb_bulk_out(handle, &buf[..total])
+}
+
 fn usb_bulk_out_req(handle: u64, ep_addr: u8, payload: &[u8], timeout_ms: u32) -> i64 {
     let hdr = UsbBulkReqHeader {
         ep_addr,
         timeout_ms,
     };
     if payload.len() <= 64 {
-        let mut buf = [0u8; USB_BULK_HDR_LEN + 64];
-        let total =
-            encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
-        return sys::drv_usb_bulk_out(handle, &buf[..total]);
+        return usb_bulk_out_frame::<{ USB_BULK_HDR_LEN + 64 }>(handle, hdr, payload);
     }
     if payload.len() <= 512 {
-        let mut buf = [0u8; USB_BULK_HDR_LEN + 512];
-        let total =
-            encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
-        return sys::drv_usb_bulk_out(handle, &buf[..total]);
+        return usb_bulk_out_frame::<{ USB_BULK_HDR_LEN + 512 }>(handle, hdr, payload);
     }
     let mut buf = vec![0u8; USB_BULK_HDR_LEN + payload.len()];
     let _ = encode_usb_bulk_frame_into(hdr, payload, true, &mut buf);
     sys::drv_usb_bulk_out(handle, &buf)
 }
 
-fn usb_bulk_in_frame<const N: usize>(
-    handle: u64,
-    hdr: UsbBulkReqHeader,
-    dst: &mut [u8],
-) -> i64 {
+fn usb_bulk_in_frame<const N: usize>(handle: u64, hdr: UsbBulkReqHeader, dst: &mut [u8]) -> i64 {
     let mut buf = [0u8; N];
     let total = encode_usb_bulk_frame_into(hdr, dst, false, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
     let ret = sys::drv_usb_bulk_in(handle, &mut buf[..total]);
@@ -399,7 +396,9 @@ fn verify_device_descriptor(handle: u64, vid: u16, pid: u16) -> Result<(), i32> 
     let got_vid = u16::from_le_bytes([dd[8], dd[9]]);
     let got_pid = u16::from_le_bytes([dd[10], dd[11]]);
     if got_vid != vid || got_pid != pid {
-        eprintln!("device descriptor mismatch: got {got_vid:04x}:{got_pid:04x}, expected {vid:04x}:{pid:04x}");
+        eprintln!(
+            "device descriptor mismatch: got {got_vid:04x}:{got_pid:04x}, expected {vid:04x}:{pid:04x}"
+        );
         return Err(63);
     }
     Ok(())
@@ -419,7 +418,10 @@ fn ftdi_echo_roundtrip_into(
     }
     let sent = usb_bulk_out_req(handle, out_ep, payload, 25);
     if sent != payload.len() as i64 {
-        eprintln!("usb_bulk_out failed: sent={sent} expected={}", payload.len());
+        eprintln!(
+            "usb_bulk_out failed: sent={sent} expected={}",
+            payload.len()
+        );
         return Err((70, 0));
     }
     let pkt_mps = in_mps.clamp(8, 512);
@@ -560,11 +562,21 @@ fn run_usb_serial() -> i32 {
         eprintln!("usb desc identity mismatch");
         return 74;
     }
-    let Some(in_ep) = desc.endpoints.iter().find(|e| e.is_bulk() && e.is_in()).copied() else {
+    let Some(in_ep) = desc
+        .endpoints
+        .iter()
+        .find(|e| e.is_bulk() && e.is_in())
+        .copied()
+    else {
         eprintln!("no Bulk IN endpoint in descriptor");
         return 75;
     };
-    let Some(out_ep) = desc.endpoints.iter().find(|e| e.is_bulk() && !e.is_in()).copied() else {
+    let Some(out_ep) = desc
+        .endpoints
+        .iter()
+        .find(|e| e.is_bulk() && !e.is_in())
+        .copied()
+    else {
         eprintln!("no Bulk OUT endpoint in descriptor");
         return 76;
     };
@@ -575,8 +587,15 @@ fn run_usb_serial() -> i32 {
         || usb_control_req(h, 0x00, 9, 1, 0, &mut empty, 20) != sys::EACCES
         || usb_control_req(h, 0x00, 3, 1, 0, &mut empty, 20) != sys::EACCES
         || usb_control_req(h, 0x02, 1, 0, u16::from(in_ep.ep_addr), &mut empty, 20) != sys::EACCES
-        || usb_control_req(h, 0x41, 0, 0, u16::from(iface.wrapping_add(1)), &mut empty, 20)
-            != sys::EACCES
+        || usb_control_req(
+            h,
+            0x41,
+            0,
+            0,
+            u16::from(iface.wrapping_add(1)),
+            &mut empty,
+            20,
+        ) != sys::EACCES
     {
         eprintln!("forbidden USB control transfer was not rejected with EACCES");
         return 77;
@@ -645,8 +664,7 @@ fn run_usb_serial() -> i32 {
         Err((rc, _)) => return rc,
     };
 
-    if sys::drv_usb_reset_ep(h, in_ep.ep_addr) != 0
-        || sys::drv_usb_reset_ep(h, out_ep.ep_addr) != 0
+    if sys::drv_usb_reset_ep(h, in_ep.ep_addr) != 0 || sys::drv_usb_reset_ep(h, out_ep.ep_addr) != 0
     {
         eprintln!("drv_usb_reset_ep failed");
         return 82;
@@ -683,7 +701,12 @@ fn run_usb_poll_spin() -> i32 {
         Ok(d) => d,
         Err(rc) => return rc,
     };
-    let Some(in_ep) = desc.endpoints.iter().find(|e| e.is_bulk() && e.is_in()).copied() else {
+    let Some(in_ep) = desc
+        .endpoints
+        .iter()
+        .find(|e| e.is_bulk() && e.is_in())
+        .copied()
+    else {
         return 85;
     };
     let mut rx = [0u8; 64];
@@ -732,7 +755,9 @@ fn pci_mmio_read(handle: u64, offset: u32, width: u8) -> Result<u64, i64> {
     if ret != 0 {
         return Err(ret);
     }
-    PciMmioReq::decode(&wire).map(|r| r.value).ok_or(sys::EINVAL)
+    PciMmioReq::decode(&wire)
+        .map(|r| r.value)
+        .ok_or(sys::EINVAL)
 }
 
 fn pci_mmio_write(handle: u64, offset: u32, width: u8, value: u64) -> i64 {
@@ -1203,8 +1228,18 @@ fn svc_send_reply(req_id: u64, status: i32, payload: &[u8]) -> Result<(), i32> {
 
 fn run_service_denied_trial() -> i32 {
     let mut buf = [0u8; 64];
-    let r1 = sys::drv_op(0, DRV_OP_SVC_POLL_REQ, buf.as_mut_ptr() as u64, buf.len() as u64);
-    let r2 = sys::drv_op(0, DRV_OP_SVC_REPLY, buf.as_ptr() as u64, SVC_IPC_HDR_LEN as u64);
+    let r1 = sys::drv_op(
+        0,
+        DRV_OP_SVC_POLL_REQ,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    );
+    let r2 = sys::drv_op(
+        0,
+        DRV_OP_SVC_REPLY,
+        buf.as_ptr() as u64,
+        SVC_IPC_HDR_LEN as u64,
+    );
     if r1 != sys::EACCES || r2 != sys::EACCES {
         eprintln!("expected EACCES for service IPC in one-shot trial, got r1={r1} r2={r2}");
         return 154;
@@ -1225,7 +1260,13 @@ fn run_service_sim(sim: GrantInfoEntry) -> i32 {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        let cmd = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]);
+        let Ok(cmd) = core::str::from_utf8(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len])
+        else {
+            if let Err(rc) = svc_send_reply(req_id, -1, b"UNKNOWN_CMD") {
+                return rc;
+            }
+            continue;
+        };
         if cmd == "ping" {
             if let Err(rc) = svc_send_reply(req_id, 0, b"SIM_SVC_PONG") {
                 return rc;
@@ -1314,9 +1355,21 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        let cmd = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]);
+        let Ok(cmd) = core::str::from_utf8(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len])
+        else {
+            if let Err(rc) = svc_send_reply(req_id, -1, b"UNKNOWN_CMD") {
+                return rc;
+            }
+            continue;
+        };
         if cmd == "ping" {
-            write_usb_svc_pong_into(&mut reply_buf, desc.vendor_id, desc.product_id, in_ep, out_ep);
+            write_usb_svc_pong_into(
+                &mut reply_buf,
+                desc.vendor_id,
+                desc.product_id,
+                in_ep,
+                out_ep,
+            );
             if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                 return rc;
             }
@@ -1325,14 +1378,7 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
             wire_buf.extend_from_slice(body.as_bytes());
             wire_buf.push(b'\n');
             let start = sys::clock_nanos();
-            match ftdi_echo_roundtrip_into(
-                h,
-                in_ep,
-                out_ep,
-                in_mps,
-                &wire_buf,
-                &mut rx_collected,
-            ) {
+            match ftdi_echo_roundtrip_into(h, in_ep, out_ep, in_mps, &wire_buf, &mut rx_collected) {
                 Ok(n) => {
                     write_usb_echo_ok_into(&mut reply_buf, n, body);
                     if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
@@ -1341,7 +1387,13 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
                 }
                 Err((rc, received)) => {
                     let elapsed_ms = sys::clock_nanos().saturating_sub(start) / 1_000_000;
-                    write_usb_echo_err_into(&mut reply_buf, rc, received, wire_buf.len(), elapsed_ms);
+                    write_usb_echo_err_into(
+                        &mut reply_buf,
+                        rc,
+                        received,
+                        wire_buf.len(),
+                        elapsed_ms,
+                    );
                     if let Err(r) = svc_send_reply(req_id, -1, reply_buf.as_bytes()) {
                         return r;
                     }
@@ -1393,9 +1445,20 @@ fn run_service_pci_edu(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfo
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        let cmd = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]);
+        let Ok(cmd) = core::str::from_utf8(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len])
+        else {
+            if let Err(rc) = svc_send_reply(req_id, -1, b"UNKNOWN_CMD") {
+                return rc;
+            }
+            continue;
+        };
         if cmd == "ping" {
-            write_pci_svc_pong_into(&mut reply_buf, info.bdf_devid, info.iova_base, info.mapped_bytes);
+            write_pci_svc_pong_into(
+                &mut reply_buf,
+                info.bdf_devid,
+                info.iova_base,
+                info.mapped_bytes,
+            );
             if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                 return rc;
             }
@@ -1461,9 +1524,18 @@ fn run_pci_igb_probe_entry() -> i32 {
         Err(rc) => return rc,
     };
     let (Some(mmio), Some(dma), Some(irq)) = (
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_MMIO)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_DMA)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_IRQ)
+            .copied(),
     ) else {
         eprintln!("pci_igb_probe requires PciMmio + PciDma + PciIrq grants");
         return 168;
@@ -1477,9 +1549,18 @@ fn run_pci_vblk_probe_entry() -> i32 {
         Err(rc) => return rc,
     };
     let (Some(mmio), Some(dma), Some(irq)) = (
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_MMIO)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_DMA)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_IRQ)
+            .copied(),
     ) else {
         eprintln!("pci_vblk_probe requires PciMmio + PciDma + PciIrq grants");
         return 203;
@@ -1493,9 +1574,18 @@ fn run_pci_vgpu_probe_entry() -> i32 {
         Err(rc) => return rc,
     };
     let (Some(mmio), Some(dma), Some(irq)) = (
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_MMIO)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_DMA)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_IRQ)
+            .copied(),
     ) else {
         eprintln!("pci_vgpu_probe requires PciMmio + PciDma + PciIrq grants");
         return 220;
@@ -1509,9 +1599,18 @@ fn run_service() -> i32 {
         Err(rc) => return rc,
     };
     if let (Some(mmio), Some(dma), Some(irq)) = (
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
-        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_MMIO)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_DMA)
+            .copied(),
+        grants
+            .iter()
+            .find(|g| g.kind == GRANT_KIND_PCI_IRQ)
+            .copied(),
     ) {
         let vid_did = sys::drv_pci_cfg_read(mmio.handle.0, 0x00);
         if vid_did >= 0 {

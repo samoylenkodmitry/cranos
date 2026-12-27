@@ -15,11 +15,9 @@ use crate::shell_ui::Shared;
 use crate::sync::SpinMutex;
 use crate::{disk_space, storage_bridge};
 
-/// The last answer of the service can tell that it unmounted the disks.
 const LOOK_AFTER_NS: u64 = 1_000_000_000;
 
 static FILES: SpinMutex<UnsavedFiles> = SpinMutex::new(UnsavedFiles::new());
-/// A program without a name is in the list.
 static NAMELESS: AtomicBool = AtomicBool::new(false);
 static LOOK_NS: AtomicU64 = AtomicU64::new(0);
 static STAY_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -28,7 +26,10 @@ static STAY_CLOSED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 pub enum Touch {
     Changed(String),
-    Moved { from: String, to: String },
+    Moved {
+        from: String,
+        to: String,
+    },
     Removed(String),
     /// A save to the drive. It counts after its answer.
     Saved(String),
@@ -40,7 +41,9 @@ pub fn sent(guest: Binding, vol: &str, touch: &Touch) {
     let mut files = FILES.lock();
     match touch {
         Touch::Changed(path) => files.changed(guest, vol, path, now),
-        Touch::Moved { from, to } => files.moved(guest, vol, from, to, now, storage_bridge::names_after(vol)),
+        Touch::Moved { from, to } => {
+            files.moved(guest, vol, from, to, now, storage_bridge::names_after(vol))
+        }
         Touch::Removed(path) => return files.removed(guest, vol, path),
         Touch::Saved(_) => return,
     }
@@ -82,7 +85,9 @@ pub fn poll(shared: &Shared) -> bool {
         LOOK_NS.store(0, Ordering::Release);
         let losses = FILES.lock().take_lost(storage_bridge::last_crash);
         for loss in losses {
-            let name = loss.program.unwrap_or_else(|| disk_space::name_of(loss.guest));
+            let name = loss
+                .program
+                .unwrap_or_else(|| disk_space::name_of(loss.guest));
             let file = loss.path.rsplit('/').next().unwrap_or_default();
             let mut title = String::with_capacity(name.len() + 15);
             write_unsaved_loss_title_into(&mut title, &name);

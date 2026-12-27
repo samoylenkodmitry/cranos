@@ -19,7 +19,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
@@ -648,7 +648,10 @@ struct ResolvedDep {
 
 #[derive(Clone, Debug)]
 struct ServiceSlot {
-    spec: ServiceSpec,
+    id: ServiceId,
+    tier: ServiceTier,
+    watchdog: Option<WatchdogConfig>,
+    restart: RestartPolicy,
     deps: [Option<ResolvedDep>; MAX_DEPS_PER_SERVICE],
     dep_len: usize,
     state: ServiceState,
@@ -670,7 +673,7 @@ struct ServiceSlot {
 
 impl ServiceSlot {
     fn prune_and_record_fault(&mut self, now_ms: u64) -> u8 {
-        let window_start = now_ms.saturating_sub(self.spec.restart.crash_window_ms);
+        let window_start = now_ms.saturating_sub(self.restart.crash_window_ms);
         let mut write_idx = 0usize;
         for read_idx in 0..self.restart_history_len {
             let ts = self.restart_history[read_idx];
@@ -692,8 +695,8 @@ impl ServiceSlot {
 
     fn snapshot(&self) -> ServiceStatusSnapshot {
         ServiceStatusSnapshot {
-            id: self.spec.id,
-            tier: self.spec.tier,
+            id: self.id,
+            tier: self.tier,
             state: self.state,
             enabled: self.enabled,
             quarantined: self.quarantined,
@@ -933,7 +936,10 @@ impl ServiceSupervisor {
                 });
             }
             slots.push(ServiceSlot {
-                spec: spec.clone(),
+                id: spec.id,
+                tier: spec.tier,
+                watchdog: spec.watchdog,
+                restart: spec.restart,
                 deps,
                 dep_len: spec.dependencies.len(),
                 state: ServiceState::Stopped,
@@ -1006,13 +1012,13 @@ impl ServiceSupervisor {
             let state = self.slots[idx].state;
             match state {
                 ServiceState::Starting => {
-                    if let Some(wd) = self.slots[idx].spec.watchdog
+                    if let Some(wd) = self.slots[idx].watchdog
                         && now_ms.saturating_sub(self.slots[idx].state_entered_ms)
                             >= wd.startup_timeout_ms
                     {
                         self.slots[idx].watchdog_timeouts =
                             self.slots[idx].watchdog_timeouts.saturating_add(1);
-                        let sid = self.slots[idx].spec.id;
+                        let sid = self.slots[idx].id;
                         push_action(
                             out,
                             &mut emitted,
@@ -1033,17 +1039,17 @@ impl ServiceSupervisor {
                 ServiceState::Ready => {
                     if self.slots[idx].crash_streak > 0
                         && now_ms.saturating_sub(self.slots[idx].ready_since_ms)
-                            >= self.slots[idx].spec.restart.healthy_reset_ms
+                            >= self.slots[idx].restart.healthy_reset_ms
                     {
                         self.slots[idx].crash_streak = 0;
                         self.slots[idx].restart_history_len = 0;
                     }
-                    if let Some(wd) = self.slots[idx].spec.watchdog {
+                    if let Some(wd) = self.slots[idx].watchdog {
                         let elapsed = now_ms.saturating_sub(self.slots[idx].last_heartbeat_ms);
                         if elapsed >= wd.deadline_ms() {
                             self.slots[idx].watchdog_timeouts =
                                 self.slots[idx].watchdog_timeouts.saturating_add(1);
-                            let sid = self.slots[idx].spec.id;
+                            let sid = self.slots[idx].id;
                             push_action(
                                 out,
                                 &mut emitted,
@@ -1240,7 +1246,7 @@ impl ServiceSupervisor {
         let idx = self
             .find_slot(service_id)
             .ok_or(SupervisorError::UnknownService(service_id))?;
-        if !enabled && self.slots[idx].spec.tier == ServiceTier::BootCritical {
+        if !enabled && self.slots[idx].tier == ServiceTier::BootCritical {
             return Err(SupervisorError::CannotDisableBootCritical(service_id));
         }
         let mut emitted = 0usize;
@@ -1310,11 +1316,11 @@ impl ServiceSupervisor {
 
     fn slot_override(&self, slot: &ServiceSlot) -> ServicePolicyOverride {
         ServicePolicyOverride {
-            service_id: slot.spec.id,
+            service_id: slot.id,
             enabled: slot.enabled,
             quarantined: slot.quarantined,
-            watchdog: slot.spec.watchdog,
-            restart: slot.spec.restart,
+            watchdog: slot.watchdog,
+            restart: slot.restart,
         }
     }
 
@@ -1363,7 +1369,7 @@ impl ServiceSupervisor {
             let idx = self
                 .find_slot(item.service_id)
                 .ok_or(SupervisorError::UnknownService(item.service_id))?;
-            if self.slots[idx].spec.tier == ServiceTier::BootCritical {
+            if self.slots[idx].tier == ServiceTier::BootCritical {
                 if !item.enabled {
                     return Err(SupervisorError::CannotDisableBootCritical(item.service_id));
                 }
@@ -1382,8 +1388,8 @@ impl ServiceSupervisor {
         for item in &overlay.overrides {
             if let Some(idx) = self.find_slot(item.service_id) {
                 self.slots[idx].enabled = item.enabled;
-                self.slots[idx].spec.watchdog = item.watchdog;
-                self.slots[idx].spec.restart = item.restart;
+                self.slots[idx].watchdog = item.watchdog;
+                self.slots[idx].restart = item.restart;
                 self.slots[idx].quarantined = item.quarantined;
                 if item.quarantined {
                     self.slots[idx].state = ServiceState::QuarantinedCircuitOpen;
@@ -1397,9 +1403,9 @@ impl ServiceSupervisor {
         Ok(())
     }
 
-    /// Zero-allocation steady-state variant of [`Self::status_json`] writing directly into
-    /// caller-owned `out`.
-    pub fn status_json_into(
+    /// Appends read-only JSON status object (without trailing newline and without clearing `out`)
+    /// so callers can embed it inside a larger JSON payload with zero steady-state allocations.
+    pub fn append_status_json_into(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&SupervisorSelftestReport>,
@@ -1426,8 +1432,6 @@ impl ServiceSupervisor {
                 total_critical_escalations.saturating_add(slot.critical_escalations);
         }
 
-        out.clear();
-        out.reserve(320);
         out.push_str("{\"ok\":true,\"codec_magic\":\"CRNSVC01\",\"codec_version\":");
         push_dec_u64(out, u64::from(POLICY_CODEC_VERSION));
         out.push_str(",\"service_count\":");
@@ -1457,7 +1461,21 @@ impl ServiceSupervisor {
             Some(rep) => rep.write_json_object(out),
             None => out.push_str("null"),
         }
-        out.push_str("}\n");
+        out.push('}');
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::status_json`] writing directly into
+    /// caller-owned `out` after clearing it.
+    pub fn status_json_into(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&SupervisorSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        out.reserve(320);
+        self.append_status_json_into(selftest_runs, last_selftest, out);
+        out.push('\n');
     }
 
     /// Formats read-only JSON status for kernel diagnostics endpoints.
@@ -1492,9 +1510,9 @@ impl ServiceSupervisor {
         emitted: &mut usize,
     ) {
         let slot = &mut self.slots[idx];
-        let service_id = slot.spec.id;
-        let tier = slot.spec.tier;
-        let restart = slot.spec.restart;
+        let service_id = slot.id;
+        let tier = slot.tier;
+        let restart = slot.restart;
         slot.total_faults = slot.total_faults.saturating_add(1);
         let restarts_in_window = slot.prune_and_record_fault(now_ms);
 
@@ -1604,7 +1622,7 @@ impl ServiceSupervisor {
                 }
             }
 
-            let sid = self.slots[idx].spec.id;
+            let sid = self.slots[idx].id;
             if let Some(lost_dep) = permanent_hard_loss {
                 match self.slots[idx].state {
                     ServiceState::Ready | ServiceState::Starting | ServiceState::Degraded => {
@@ -1728,7 +1746,7 @@ impl ServiceSupervisor {
             }
 
             if (has_active_dependent & (1u64 << idx)) == 0 {
-                let sid = self.slots[idx].spec.id;
+                let sid = self.slots[idx].id;
                 self.slots[idx].state = ServiceState::Stopping;
                 self.slots[idx].state_entered_ms = now_ms;
                 push_action(
@@ -1877,7 +1895,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
     vec![
         ServiceSpec {
             id: ServiceId(1),
-            name: "storage-service".to_string(),
+            name: String::from("storage-service"),
             tier: ServiceTier::BootCritical,
             enabled: true,
             dependencies: Vec::new(),
@@ -1886,7 +1904,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(2),
-            name: "gpu-service".to_string(),
+            name: String::from("gpu-service"),
             tier: ServiceTier::BootCritical,
             enabled: true,
             dependencies: Vec::new(),
@@ -1895,7 +1913,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(3),
-            name: "net-stack".to_string(),
+            name: String::from("net-stack"),
             tier: ServiceTier::CoreSystem,
             enabled: true,
             dependencies: Vec::new(),
@@ -1904,7 +1922,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(4),
-            name: "audio-host".to_string(),
+            name: String::from("audio-host"),
             tier: ServiceTier::CoreSystem,
             enabled: true,
             dependencies: Vec::new(),
@@ -1913,7 +1931,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(5),
-            name: "peripheral-driver-host".to_string(),
+            name: String::from("peripheral-driver-host"),
             tier: ServiceTier::OnDemandHelper,
             enabled: true,
             dependencies: Vec::new(),
@@ -1922,7 +1940,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(6),
-            name: "wifi-host".to_string(),
+            name: String::from("wifi-host"),
             tier: ServiceTier::CoreSystem,
             enabled: true,
             dependencies: vec![DependencyEdge::hard(ServiceId(3))],
@@ -1931,7 +1949,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(7),
-            name: "cranvr-host".to_string(),
+            name: String::from("cranvr-host"),
             tier: ServiceTier::InteractiveHost,
             enabled: true,
             dependencies: vec![
@@ -1944,7 +1962,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(8),
-            name: "llm-worker".to_string(),
+            name: String::from("llm-worker"),
             tier: ServiceTier::InteractiveHost,
             enabled: true,
             dependencies: vec![
@@ -1956,7 +1974,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(9),
-            name: "native-compiler-host".to_string(),
+            name: String::from("native-compiler-host"),
             tier: ServiceTier::OnDemandHelper,
             enabled: true,
             dependencies: vec![DependencyEdge::hard(ServiceId(1))],
@@ -1965,7 +1983,7 @@ pub fn canonical_cranos_services() -> Vec<ServiceSpec> {
         },
         ServiceSpec {
             id: ServiceId(10),
-            name: "pkg-builder".to_string(),
+            name: String::from("pkg-builder"),
             tier: ServiceTier::OnDemandHelper,
             enabled: true,
             dependencies: vec![
@@ -2022,15 +2040,33 @@ impl SupervisorSelftestReport {
 }
 
 fn push_dec_u64(out: &mut String, mut val: u64) {
+    const DEC_DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    if val < 10 {
+        out.push((b'0' + val as u8) as char);
+        return;
+    }
     let mut buf = [0u8; 20];
-    let mut pos = buf.len();
-    loop {
+    let mut pos = 20usize;
+    while val >= 100 {
+        let rem = ((val % 100) as usize) * 2;
+        val /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    }
+    if val >= 10 {
+        let rem = (val as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    } else {
         pos -= 1;
-        buf[pos] = b'0' + (val % 10) as u8;
-        val /= 10;
-        if val == 0 {
-            break;
-        }
+        buf[pos] = b'0' + val as u8;
     }
     if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
         out.push_str(s);
@@ -2082,7 +2118,7 @@ fn selftest_dag_waves() -> bool {
     waves.len() == 3
         && waves[0].len() == 5
         && waves[1].len() == 4
-        && waves[2] == vec![ServiceId(10)]
+        && waves[2].as_slice() == [ServiceId(10)]
         && shutdown.len() == 10
         && pos(ServiceId(10)) < pos(ServiceId(9))
         && pos(ServiceId(9)) < pos(ServiceId(1))
@@ -2093,7 +2129,7 @@ fn selftest_dag_waves() -> bool {
 fn selftest_cycle_rejection() -> bool {
     let a = ServiceSpec {
         id: ServiceId(1),
-        name: "svc-a".to_string(),
+        name: String::from("svc-a"),
         tier: ServiceTier::CoreSystem,
         enabled: true,
         dependencies: vec![DependencyEdge::hard(ServiceId(2))],
@@ -2102,7 +2138,7 @@ fn selftest_cycle_rejection() -> bool {
     };
     let b = ServiceSpec {
         id: ServiceId(2),
-        name: "svc-b".to_string(),
+        name: String::from("svc-b"),
         tier: ServiceTier::CoreSystem,
         enabled: true,
         dependencies: vec![DependencyEdge::hard(ServiceId(1))],
@@ -2116,7 +2152,7 @@ fn selftest_cycle_rejection() -> bool {
 
     let missing = ServiceSpec {
         id: ServiceId(3),
-        name: "svc-c".to_string(),
+        name: String::from("svc-c"),
         tier: ServiceTier::CoreSystem,
         enabled: true,
         dependencies: vec![DependencyEdge::hard(ServiceId(99))],
@@ -2133,7 +2169,7 @@ fn selftest_cycle_rejection() -> bool {
 
     let disabled_crit = ServiceSpec {
         id: ServiceId(4),
-        name: "crit".to_string(),
+        name: String::from("crit"),
         tier: ServiceTier::BootCritical,
         enabled: false,
         dependencies: Vec::new(),
@@ -2152,7 +2188,7 @@ fn selftest_hard_vs_soft() -> bool {
     let specs = vec![
         ServiceSpec {
             id: ServiceId(1),
-            name: "net".to_string(),
+            name: String::from("net"),
             tier: ServiceTier::CoreSystem,
             enabled: true,
             dependencies: Vec::new(),
@@ -2164,7 +2200,7 @@ fn selftest_hard_vs_soft() -> bool {
         },
         ServiceSpec {
             id: ServiceId(2),
-            name: "wifi".to_string(),
+            name: String::from("wifi"),
             tier: ServiceTier::CoreSystem,
             enabled: true,
             dependencies: vec![DependencyEdge::hard(ServiceId(1))],
@@ -2173,7 +2209,7 @@ fn selftest_hard_vs_soft() -> bool {
         },
         ServiceSpec {
             id: ServiceId(3),
-            name: "vr".to_string(),
+            name: String::from("vr"),
             tier: ServiceTier::InteractiveHost,
             enabled: true,
             dependencies: vec![DependencyEdge::soft(ServiceId(1))],
@@ -2206,7 +2242,7 @@ fn selftest_hard_vs_soft() -> bool {
 fn selftest_watchdog_backoff() -> bool {
     let specs = vec![ServiceSpec {
         id: ServiceId(1),
-        name: "audio".to_string(),
+        name: String::from("audio"),
         tier: ServiceTier::CoreSystem,
         enabled: true,
         dependencies: Vec::new(),
@@ -2259,7 +2295,7 @@ fn selftest_circuit_breaker() -> bool {
     let specs = vec![
         ServiceSpec {
             id: ServiceId(1),
-            name: "storage".to_string(),
+            name: String::from("storage"),
             tier: ServiceTier::BootCritical,
             enabled: true,
             dependencies: Vec::new(),
@@ -2274,7 +2310,7 @@ fn selftest_circuit_breaker() -> bool {
         },
         ServiceSpec {
             id: ServiceId(2),
-            name: "helper".to_string(),
+            name: String::from("helper"),
             tier: ServiceTier::OnDemandHelper,
             enabled: true,
             dependencies: Vec::new(),

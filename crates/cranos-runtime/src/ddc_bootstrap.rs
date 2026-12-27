@@ -7,13 +7,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
 use crate::elf;
-use crate::toolchain_bootstrap::write_hex_32;
 
 /// Binary magic header for the CRC32-authenticated DDC certificate ledger.
 pub const DDC_CERT_MAGIC: &[u8; 8] = b"CRNDDC01";
@@ -547,7 +546,7 @@ pub fn audit_minimal_seed(
         });
     }
 
-    let img = elf::parse(&spec.binary_bytes).map_err(DdcError::MalformedSeedElf)?;
+    let img = elf::validate_summary(&spec.binary_bytes).map_err(DdcError::MalformedSeedElf)?;
     if img.dynamic {
         return Err(DdcError::DynamicImportsForbidden(
             "ET_DYN / relocatable seed images are forbidden; Stage-0 seed must be static ET_EXEC",
@@ -582,13 +581,13 @@ pub fn audit_minimal_seed(
         }
     }
 
-    // `elf::parse` already enforces W^X and segment bounds; return verified static seed report.
+    // `elf::validate_summary` already enforces W^X and segment bounds; return verified report.
     Ok(SeedAuditReport {
         seed_name: spec.seed_name.clone(),
         origin_lineage: spec.origin_lineage.clone(),
         isa_subset: spec.isa_subset,
         binary_bytes_len: spec.binary_bytes.len(),
-        load_segment_count: img.segments.len(),
+        load_segment_count: img.load_segment_count,
         entry_vaddr: img.entry,
         source_sha256: spec.source_sha256,
         binary_sha256: actual_binary_sha256,
@@ -896,14 +895,15 @@ impl DdcCertificateLedger {
         self.certificates.last()
     }
 
-    /// Records a verified DDC proof and audited bootstrap chain as a new immutable certificate.
-    pub fn record_verified(
+    /// Records a verified DDC proof and audited bootstrap chain as a new immutable certificate
+    /// and returns a borrow of the stored entry without cloning it.
+    pub fn record_verified_ref(
         &mut self,
         timestamp_ns: u64,
         run: &DdcRunArtifact,
         verdict: &DdcVerdict,
         chain: &BootstrapChainAudit,
-    ) -> Result<DdcCertificate, DdcError> {
+    ) -> Result<&DdcCertificate, DdcError> {
         let (converged_compiler_sha256, stage1_diverged, corpus_digest, proof_digest) =
             match verdict {
                 DdcVerdict::VerifiedClean {
@@ -951,10 +951,22 @@ impl DdcCertificateLedger {
         if self.certificates.len() == MAX_DDC_CERTIFICATES {
             self.certificates.remove(0);
         }
-        self.certificates.push(cert.clone());
+        self.certificates.push(cert);
         self.total_recorded = cert_seq;
         self.generation = self.generation.saturating_add(1);
-        Ok(cert)
+        Ok(self.certificates.last().expect("certificate pushed"))
+    }
+
+    /// Records a verified DDC proof and audited bootstrap chain as a new immutable certificate.
+    pub fn record_verified(
+        &mut self,
+        timestamp_ns: u64,
+        run: &DdcRunArtifact,
+        verdict: &DdcVerdict,
+        chain: &BootstrapChainAudit,
+    ) -> Result<DdcCertificate, DdcError> {
+        self.record_verified_ref(timestamp_ns, run, verdict, chain)
+            .cloned()
     }
 
     /// Serializes the ledger into caller-provided `out` after clearing it (0 heap allocs when reused).
@@ -1070,7 +1082,63 @@ impl DdcCertificateLedger {
         }
     }
 
-    /// Appends a read-only JSON status snapshot into `out` after clearing it (0 steady-state allocations).
+    /// Appends a compact read-only JSON status object (without trailing newline and without
+    /// clearing `out`) so callers can embed it inside a larger JSON object with zero allocations.
+    pub fn append_status_json_into(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&DdcSelftestReport>,
+        out: &mut String,
+    ) {
+        out.push_str("{\"ok\":true,\"format_magic\":\"CRNDDC01\",\"format_version\":");
+        push_dec_u64(out, u64::from(DDC_CERT_VERSION));
+        out.push_str(",\"max_stage0_seed_bytes\":");
+        push_dec_u64(out, MAX_STAGE0_SEED_BYTES as u64);
+        out.push_str(",\"ledger_capacity\":");
+        push_dec_u64(out, MAX_DDC_CERTIFICATES as u64);
+        out.push_str(",\"ledger_generation\":");
+        push_dec_u64(out, self.generation);
+        out.push_str(",\"certificates_stored\":");
+        push_dec_u64(out, self.certificates.len() as u64);
+        out.push_str(",\"total_recorded\":");
+        push_dec_u64(out, self.total_recorded);
+        out.push_str(",\"selftest_runs\":");
+        push_dec_u64(out, selftest_runs);
+        out.push_str(",\"latest_certificate\":");
+        match self.latest() {
+            Some(c) => {
+                out.push_str("{\"cert_seq\":");
+                push_dec_u64(out, c.cert_seq);
+                out.push_str(",\"timestamp_ns\":");
+                push_dec_u64(out, c.timestamp_ns);
+                out.push_str(",\"seed_trusted\":\"");
+                write_json_escaped_into(out, &c.seed_trusted_name);
+                out.push_str("\",\"seed_untrusted\":\"");
+                write_json_escaped_into(out, &c.seed_untrusted_name);
+                out.push_str("\",\"stage1_diverged\":");
+                push_bool(out, c.stage1_diverged);
+                out.push_str(",\"converged_compiler_sha256\":\"");
+                push_hex_32(out, &c.converged_compiler_sha256);
+                out.push_str("\",\"production_compiler_sha256\":\"");
+                push_hex_32(out, &c.production_compiler_sha256);
+                out.push_str("\",\"proof_digest\":\"");
+                push_hex_32(out, &c.proof_digest);
+                out.push_str("\",\"chain_digest\":\"");
+                push_hex_32(out, &c.chain_digest);
+                out.push_str("\"}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(r) => r.write_json_object(out),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+
+    /// Writes a read-only JSON status snapshot (with trailing newline) into `out` after clearing
+    /// it (0 steady-state allocations).
     pub fn write_status_json(
         &self,
         selftest_runs: u64,
@@ -1082,49 +1150,8 @@ impl DdcCertificateLedger {
         if out.capacity() < want {
             out.reserve(want - out.len());
         }
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"format_magic\":\"CRNDDC01\",\"format_version\":{},\"max_stage0_seed_bytes\":{},\"ledger_capacity\":{},\"ledger_generation\":{},\"certificates_stored\":{},\"total_recorded\":{},\"selftest_runs\":{},\"latest_certificate\":",
-            DDC_CERT_VERSION,
-            MAX_STAGE0_SEED_BYTES,
-            MAX_DDC_CERTIFICATES,
-            self.generation,
-            self.certificates.len(),
-            self.total_recorded,
-            selftest_runs,
-        );
-        match self.latest() {
-            Some(c) => {
-                let _ = write!(
-                    out,
-                    "{{\"cert_seq\":{},\"timestamp_ns\":{},\"seed_trusted\":\"",
-                    c.cert_seq, c.timestamp_ns,
-                );
-                write_json_escaped_into(out, &c.seed_trusted_name);
-                out.push_str("\",\"seed_untrusted\":\"");
-                write_json_escaped_into(out, &c.seed_untrusted_name);
-                let _ = write!(
-                    out,
-                    "\",\"stage1_diverged\":{},\"converged_compiler_sha256\":\"",
-                    c.stage1_diverged,
-                );
-                let _ = write_hex_32(out, &c.converged_compiler_sha256);
-                out.push_str("\",\"production_compiler_sha256\":\"");
-                let _ = write_hex_32(out, &c.production_compiler_sha256);
-                out.push_str("\",\"proof_digest\":\"");
-                let _ = write_hex_32(out, &c.proof_digest);
-                out.push_str("\",\"chain_digest\":\"");
-                let _ = write_hex_32(out, &c.chain_digest);
-                out.push_str("\"}");
-            }
-            None => out.push_str("null"),
-        }
-        out.push_str(",\"last_selftest\":");
-        match last_selftest {
-            Some(r) => r.write_json_object(out),
-            None => out.push_str("null"),
-        }
-        out.push_str("}\n");
+        self.append_status_json_into(selftest_runs, last_selftest, out);
+        out.push('\n');
     }
 
     /// Renders a read-only JSON status snapshot of the ledger and optional selftest report.
@@ -1142,18 +1169,22 @@ impl DdcCertificateLedger {
 impl DdcSelftestReport {
     /// Appends this selftest report as a compact JSON object (without trailing newline) into `out`.
     pub fn write_json_object(&self, out: &mut String) {
-        let _ = write!(
-            out,
-            "{{\"ok\":{},\"checks_passed\":{},\"stage0_seed_bytes\":{},\"clean_ddc_verified\":{},\"trojan_detected\":{},\"chain_audited\":{},\"ledger_crc_verified\":{},\"converged_compiler_sha256\":\"",
-            self.ok,
-            self.checks_passed,
-            self.stage0_seed_bytes,
-            self.clean_ddc_verified,
-            self.trojan_detected,
-            self.chain_audited,
-            self.ledger_crc_verified,
-        );
-        let _ = write_hex_32(out, &self.converged_compiler_sha256);
+        out.push_str("{\"ok\":");
+        push_bool(out, self.ok);
+        out.push_str(",\"checks_passed\":");
+        push_dec_u64(out, u64::from(self.checks_passed));
+        out.push_str(",\"stage0_seed_bytes\":");
+        push_dec_u64(out, self.stage0_seed_bytes as u64);
+        out.push_str(",\"clean_ddc_verified\":");
+        push_bool(out, self.clean_ddc_verified);
+        out.push_str(",\"trojan_detected\":");
+        push_bool(out, self.trojan_detected);
+        out.push_str(",\"chain_audited\":");
+        push_bool(out, self.chain_audited);
+        out.push_str(",\"ledger_crc_verified\":");
+        push_bool(out, self.ledger_crc_verified);
+        out.push_str(",\"converged_compiler_sha256\":\"");
+        push_hex_32(out, &self.converged_compiler_sha256);
         out.push_str("\",\"error\":");
         match &self.error {
             Some(e) => {
@@ -1242,12 +1273,14 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
         input_sha256: sha256_bytes(b"fn main() {}"),
         output_sha256: sha256_bytes(b"hello_elf_out"),
     }];
+    let seed_t_sha = seed_t.compiler_sha256;
+    let seed_u_sha = seed_u.compiler_sha256;
     let clean_run = DdcRunArtifact {
         source_tree_sha256: s_a,
-        seed_trusted: seed_t.clone(),
-        seed_untrusted: seed_u.clone(),
+        seed_trusted: seed_t,
+        seed_untrusted: seed_u,
         stage1_trusted: DdcStageOutput {
-            parent_compiler_sha256: seed_t.compiler_sha256,
+            parent_compiler_sha256: seed_t_sha,
             source_tree_sha256: s_a,
             compiler_sha256: c_t_sha,
             compiler_size_bytes: 1_200_000,
@@ -1255,7 +1288,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
             corpus_cases: corpus.clone(),
         },
         stage1_untrusted: DdcStageOutput {
-            parent_compiler_sha256: seed_u.compiler_sha256,
+            parent_compiler_sha256: seed_u_sha,
             source_tree_sha256: s_a,
             compiler_sha256: c_u_sha,
             compiler_size_bytes: 980_000,
@@ -1276,7 +1309,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
             compiler_sha256: c_stage2_sha,
             compiler_size_bytes: 1_048_576,
             binary_sample: c_stage2_bytes.to_vec(),
-            corpus_cases: corpus.clone(),
+            corpus_cases: corpus,
         },
     };
     let clean_verdict = verify_ddc_proof(&clean_run).map_err(|e| format!("{e}"))?;
@@ -1321,12 +1354,12 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
             label: String::from("stage1-intermediate"),
             parent_compiler_sha256: seed_audit.binary_sha256,
             source_sha256: sha256_bytes(b"stage1-source"),
-            output_compiler_sha256: seed_t.compiler_sha256,
+            output_compiler_sha256: seed_t_sha,
         },
         BootstrapChainLink {
             stage: BootstrapChainStage::Stage2DdcVerified,
             label: String::from("stage2-ddc"),
-            parent_compiler_sha256: seed_t.compiler_sha256,
+            parent_compiler_sha256: seed_t_sha,
             source_sha256: s_a,
             output_compiler_sha256: c_stage2_sha,
         },
@@ -1344,7 +1377,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
     // 5. CRNDDC01 certificate ledger encode, CRC tamper detection, and two-bank recovery.
     let mut ledger = DdcCertificateLedger::new();
     let _cert = ledger
-        .record_verified(1_000_000, &clean_run, &clean_verdict, &chain_audit)
+        .record_verified_ref(1_000_000, &clean_run, &clean_verdict, &chain_audit)
         .map_err(|e| format!("{e}"))?;
     let bank0 = ledger.encode().map_err(|e| format!("{e}"))?;
     let mut corrupt_bank1 = bank0.clone();
@@ -1659,6 +1692,58 @@ fn take_str_slice<'a>(b: &'a [u8], cur: &mut usize) -> Result<&'a str, DdcError>
     *cur += len;
     core::str::from_utf8(slice)
         .map_err(|_| DdcError::CorruptCertificateLedger("invalid UTF-8 in certificate"))
+}
+
+#[inline]
+fn push_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+fn push_dec_u64(out: &mut String, mut v: u64) {
+    const DEC_DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    if v < 10 {
+        out.push((b'0' + v as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = 20usize;
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + v as u8;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_32(out: &mut String, bytes: &[u8; 32]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0xF) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
 }
 
 fn write_json_escaped_into(out: &mut String, input: &str) {

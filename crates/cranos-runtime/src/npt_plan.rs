@@ -14,7 +14,6 @@
 //! - Computes deterministic [`NptDiff`] transitions so the hypervisor always unmaps and flushes
 //!   stale NPT entries before installing new or relocated mappings.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -194,16 +193,20 @@ impl NptPlan {
             for prev in &bars[..i] {
                 let prev_guest = prev.guest_base..(prev.guest_base + prev.size);
                 if ranges_overlap(&prev_guest, &bar_range) {
-                    return Err(format!(
-                        "overlapping BAR guest range {:#x}..{:#x}",
-                        bar_range.start, bar_range.end
+                    return Err(fmt_range_err(
+                        "overlapping BAR guest range ",
+                        bar_range.start,
+                        bar_range.end,
+                        "",
                     ));
                 }
                 let prev_host = prev.host_base..(prev.host_base + prev.size);
                 if ranges_overlap(&prev_host, &host_range) {
-                    return Err(format!(
-                        "overlapping BAR host range {:#x}..{:#x}",
-                        host_range.start, host_range.end
+                    return Err(fmt_range_err(
+                        "overlapping BAR host range ",
+                        host_range.start,
+                        host_range.end,
+                        "",
                     ));
                 }
             }
@@ -214,9 +217,13 @@ impl NptPlan {
                     || trap.start < bar.guest_base
                     || trap.end > bar_end
                 {
-                    return Err(format!(
-                        "MSI-X trap range {:#x}..{:#x} invalid for BAR {:#x}..{:#x}",
-                        trap.start, trap.end, bar.guest_base, bar_end
+                    return Err(fmt_two_ranges_err(
+                        "MSI-X trap range ",
+                        trap.start,
+                        trap.end,
+                        " invalid for BAR ",
+                        bar.guest_base,
+                        bar_end,
                     ));
                 }
                 trap_count += 1;
@@ -247,7 +254,7 @@ impl NptPlan {
             };
 
             if let Some(ref trap) = bar.msix_trap_range {
-                out.trap_ranges.push(trap.clone());
+                out.trap_ranges.push(trap.start..trap.end);
                 if trap.start > bar.guest_base {
                     let head_len = trap.start - bar.guest_base;
                     decompose_range(
@@ -318,10 +325,14 @@ impl NptPlan {
             .checked_add(blob.size)
             .ok_or_else(|| String::from("blob service_offset + size wraps u64"))?;
         if service_end > slab_size {
-            return Err(format!(
-                "blob service range {:#x}..{:#x} exceeds slab size {slab_size:#x}",
-                blob.service_offset, service_end
-            ));
+            let mut msg = String::with_capacity(96);
+            msg.push_str("blob service range ");
+            push_hex_u64(&mut msg, blob.service_offset);
+            msg.push_str("..");
+            push_hex_u64(&mut msg, service_end);
+            msg.push_str(" exceeds slab size ");
+            push_hex_u64(&mut msg, slab_size);
+            return Err(msg);
         }
         let host_hpa = slab_hpa_base
             .checked_add(blob.service_offset)
@@ -436,21 +447,119 @@ impl NptPlan {
         Self::diff_into(previous, next, &mut diff);
         diff
     }
+    /// Appends a compact JSON summary of this NPT plan into `out` without clearing `out`.
+    pub fn append_json_into(&self, out: &mut String) {
+        out.push_str("{\"span_count\":");
+        push_dec_u64(out, self.spans.len() as u64);
+        out.push_str(",\"trap_count\":");
+        push_dec_u64(out, self.trap_ranges.len() as u64);
+        out.push_str(",\"mapped_bytes\":");
+        push_dec_u64(out, self.mapped_bytes());
+        out.push('}');
+    }
+
+    /// Writes a compact JSON summary of this NPT plan into `out` after clearing it.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
+    }
+}
+
+fn push_dec_u64(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_u64(out: &mut String, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("0x");
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut pos = 16usize;
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = HEX[(v & 0xF) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn fmt_range_err(prefix: &str, start: u64, end: u64, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + suffix.len() + 40);
+    out.push_str(prefix);
+    push_hex_u64(&mut out, start);
+    out.push_str("..");
+    push_hex_u64(&mut out, end);
+    out.push_str(suffix);
+    out
+}
+
+fn fmt_two_ranges_err(
+    prefix: &str,
+    a_start: u64,
+    a_end: u64,
+    mid: &str,
+    b_start: u64,
+    b_end: u64,
+) -> String {
+    let mut out = String::with_capacity(prefix.len() + mid.len() + 80);
+    out.push_str(prefix);
+    push_hex_u64(&mut out, a_start);
+    out.push_str("..");
+    push_hex_u64(&mut out, a_end);
+    out.push_str(mid);
+    push_hex_u64(&mut out, b_start);
+    out.push_str("..");
+    push_hex_u64(&mut out, b_end);
+    out
 }
 
 fn validate_4k_range(label: &str, base: u64, size: u64) -> Result<(), String> {
     if size == 0 || !base.is_multiple_of(PAGE_4K) || !size.is_multiple_of(PAGE_4K) {
-        return Err(format!(
-            "{label} range base={base:#x} size={size:#x} must be non-zero and 4 KiB aligned"
-        ));
+        let mut msg = String::with_capacity(label.len() + 88);
+        msg.push_str(label);
+        msg.push_str(" range base=");
+        push_hex_u64(&mut msg, base);
+        msg.push_str(" size=");
+        push_hex_u64(&mut msg, size);
+        msg.push_str(" must be non-zero and 4 KiB aligned");
+        return Err(msg);
     }
-    let end = base
-        .checked_add(size)
-        .ok_or_else(|| format!("{label} range base={base:#x} + size={size:#x} wraps u64"))?;
+    let Some(end) = base.checked_add(size) else {
+        let mut msg = String::with_capacity(label.len() + 64);
+        msg.push_str(label);
+        msg.push_str(" range base=");
+        push_hex_u64(&mut msg, base);
+        msg.push_str(" + size=");
+        push_hex_u64(&mut msg, size);
+        msg.push_str(" wraps u64");
+        return Err(msg);
+    };
     if end > MAX_PHYS_ADDR {
-        return Err(format!(
-            "{label} range {base:#x}..{end:#x} exceeds 52-bit x86-64 physical limit"
-        ));
+        let mut msg = String::with_capacity(label.len() + 88);
+        msg.push_str(label);
+        msg.push_str(" range ");
+        push_hex_u64(&mut msg, base);
+        msg.push_str("..");
+        push_hex_u64(&mut msg, end);
+        msg.push_str(" exceeds 52-bit x86-64 physical limit");
+        return Err(msg);
     }
     Ok(())
 }
@@ -524,12 +633,13 @@ fn decompose_range(
 fn verify_disjoint(spans: &[NptSpan], traps: &[Range<u64>]) -> Result<(), String> {
     for pair in spans.windows(2) {
         if pair[0].guest_end() > pair[1].guest_gpa {
-            return Err(format!(
-                "internal NPT overlap {:#x}..{:#x} vs {:#x}..{:#x}",
+            return Err(fmt_two_ranges_err(
+                "internal NPT overlap ",
                 pair[0].guest_gpa,
                 pair[0].guest_end(),
+                " vs ",
                 pair[1].guest_gpa,
-                pair[1].guest_end()
+                pair[1].guest_end(),
             ));
         }
     }
@@ -548,9 +658,13 @@ fn verify_disjoint(spans: &[NptSpan], traps: &[Range<u64>]) -> Result<(), String
         } else if trap.end <= s.guest_gpa {
             ti += 1;
         } else {
-            return Err(format!(
-                "NPT span {:#x}..{:#x} overlaps trap {:#x}..{:#x}",
-                s.guest_gpa, s_end, trap.start, trap.end
+            return Err(fmt_two_ranges_err(
+                "NPT span ",
+                s.guest_gpa,
+                s_end,
+                " overlaps trap ",
+                trap.start,
+                trap.end,
             ));
         }
     }

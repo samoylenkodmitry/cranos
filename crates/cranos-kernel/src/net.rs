@@ -4156,6 +4156,71 @@ impl NetStack {
                 }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
+        } else if method == "GET" && path_base == "/apps/packages/catalog" {
+            let (status, body) = crate::app_installer::revisions::catalog_json();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/packages/publish" {
+            let (status, body) = crate::app_installer::revisions::publish_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/packages/rollback" {
+            let app_id = query_param(path, "app_id")
+                .or_else(|| crate::tools::extract_json_str(body_part, "app_id"))
+                .unwrap_or_default();
+            let (status, body) = crate::app_installer::revisions::rollback_json(&app_id);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/packages/mode" {
+            let app_id = query_param(path, "app_id")
+                .or_else(|| crate::tools::extract_json_str(body_part, "app_id"))
+                .unwrap_or_default();
+            let mode = query_param(path, "mode")
+                .or_else(|| crate::tools::extract_json_str(body_part, "mode"))
+                .unwrap_or_default();
+            let group = query_param(path, "group")
+                .or_else(|| crate::tools::extract_json_str(body_part, "group"));
+            let (status, body) =
+                crate::app_installer::revisions::switch_mode_json(&app_id, &mode, group.as_deref());
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/packages/remove" {
+            let app_id = query_param(path, "app_id")
+                .or_else(|| crate::tools::extract_json_str(body_part, "app_id"))
+                .unwrap_or_default();
+            let (status, body) = crate::app_installer::revisions::remove_app_json(&app_id);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/packages/home/write" {
+            let app_id = query_param(path, "app")
+                .or_else(|| crate::tools::extract_json_str(body_part, "app"))
+                .unwrap_or_default();
+            let rel_path = query_param(path, "path")
+                .or_else(|| crate::tools::extract_json_str(body_part, "path"))
+                .unwrap_or_default();
+            let content = crate::tools::extract_json_str(body_part, "content")
+                .unwrap_or_else(|| String::from(body_part));
+            let (status, body) = crate::app_installer::revisions::home_write_json(
+                &app_id,
+                &rel_path,
+                content.as_bytes(),
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/apps/packages/home/read" {
+            let app_id = query_param(path, "app").unwrap_or_default();
+            let rel_path = query_param(path, "path").unwrap_or_default();
+            match crate::app_installer::revisions::home_read_bytes(&app_id, &rel_path) {
+                Ok(bytes) => {
+                    self.send_api_http_bytes(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &bytes,
+                    );
+                }
+                Err((status, body)) => {
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/apps/packages/home/list" {
+            let app_id = query_param(path, "app").unwrap_or_default();
+            let (status, body) = crate::app_installer::revisions::home_list_json(&app_id);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/vr/games" {
             let rescan = query_param_cow(path, "rescan").as_deref() == Some("1");
             if rescan {

@@ -23,7 +23,6 @@
 //!   rendering uninterrupted.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -40,7 +39,7 @@ use crate::gpu_protocol::{
     write_frame_chunks_vec,
 };
 use crate::gpu_service::{
-    BLOB_PAGE_SIZE, ClientGrant, HOST_CARD_GEN, MAX_BLOBS_PER_CLIENT,
+    BLOB_PAGE_SIZE, BlobCacheMode, ClientGrant, HOST_CARD_GEN, MAX_BLOBS_PER_CLIENT,
     MAX_CONTEXTS_PER_CLIENT, RevocationId, ShmWindow, VIRTIO_GPU_CAPSET_VENUS,
     host_nvenc_channel_gen,
 };
@@ -620,6 +619,9 @@ impl TxStream {
     }
 }
 
+/// Borrowed scanout geometry `(width, height, pitch)` and pinned host-RAM physical ranges.
+pub type DisplayScanoutReady<'a> = ((u32, u32, u32), &'a [Range<u64>]);
+
 /// Cooperative multi-client VirtIO-GPU Venus bridge orchestrating `N` app guests over one
 /// framed GPU-service micro-VM byte stream.
 pub struct VenusBridge {
@@ -818,10 +820,40 @@ impl VenusBridge {
         Ok(seq)
     }
 
-    pub fn display_scanout_ready(&self) -> Option<((u32, u32, u32), &[Range<u64>])> {
+    pub fn display_scanout_ready(&self) -> Option<DisplayScanoutReady<'_>> {
         self.display_scanout_ranges
             .as_deref()
             .map(|r| (self.display_scanout_dims, r))
+    }
+
+    /// Appends a compact read-only JSON status object for this bridge into `out` without clearing
+    /// `out`, allocating zero heap memory when `out` has capacity.
+    pub fn append_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"service_ready\":");
+        out.push_str(if self.hello.is_some() { "true" } else { "false" });
+        out.push_str(",\"service_generation\":");
+        push_dec_u64(out, self.service_generation);
+        out.push_str(",\"active_clients\":");
+        push_dec_u64(out, self.clients.len() as u64);
+        out.push_str(",\"max_clients\":");
+        push_dec_u64(out, self.max_clients as u64);
+        out.push_str(",\"inflight_ops\":");
+        push_dec_u64(out, self.inflight_ops.len() as u64);
+        out.push_str(",\"waiting_fences\":");
+        push_dec_u64(out, self.waiting_fences.len() as u64);
+        out.push_str(",\"pending_unmaps\":");
+        push_dec_u64(out, self.pending_unmaps.len() as u64);
+        out.push_str(",\"tx_bytes\":");
+        push_dec_u64(out, self.tx_queue.len() as u64);
+        out.push_str(",\"display_copies\":");
+        push_dec_u64(out, self.display_copies);
+        out.push('}');
+    }
+
+    /// Writes a compact read-only JSON status object for this bridge into `out` after clearing it.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_status_json_into(out);
     }
 
     pub const fn display_scanout_setup_inflight(&self) -> bool {
@@ -1148,7 +1180,11 @@ impl VenusBridge {
             return Err(String::from("GPU service is shutting down"));
         }
         if self.clients.len() >= self.max_clients {
-            return Err(format!("GPU client limit ({}) reached", self.max_clients));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("GPU client limit (");
+            push_dec_u64(&mut msg, self.max_clients as u64);
+            msg.push_str(") reached");
+            return Err(msg);
         }
         if quota_bytes == 0 || !quota_bytes.is_multiple_of(BLOB_PAGE_SIZE) {
             return Err(String::from("client blob quota must be non-zero and 4 KiB aligned"));
@@ -2156,8 +2192,12 @@ impl VenusBridge {
         slot_generation: u64,
         host_ranges: &[Range<u64>],
     ) -> Result<(), String> {
-        let cgen = host_nvenc_channel_gen(channel)
-            .ok_or_else(|| format!("invalid host NVENC channel {channel}"))?;
+        let cgen = host_nvenc_channel_gen(channel).ok_or_else(|| {
+            let mut msg = String::with_capacity(44);
+            msg.push_str("invalid host NVENC channel ");
+            push_dec_u64(&mut msg, channel as u64);
+            msg
+        })?;
         let grant = ClientGrant {
             service_generation: self.service_generation,
             client_generation: cgen as u64,
@@ -2262,7 +2302,6 @@ impl VenusBridge {
         Ok(())
     }
 
-    /// Asks the service for the pages of a blob. The answer brings the change of the guest pages.
     #[expect(clippy::too_many_arguments)]
     fn request_map(
         &mut self,
@@ -2415,9 +2454,11 @@ impl VenusBridge {
                             self.display_modeset_result = Some(Ok(self.displays.clone()));
                         }
                     } else {
-                        self.display_modeset_result = Some(Err(format!(
-                            "GPU display modeset rejected (status {status:?})"
-                        )));
+                        let mut msg = String::with_capacity(56);
+                        msg.push_str("GPU display modeset rejected (status ");
+                        msg.push_str(wire_status_name(status));
+                        msg.push(')');
+                        self.display_modeset_result = Some(Err(msg));
                     }
                 }
                 return Ok(None);
@@ -2593,22 +2634,28 @@ impl VenusBridge {
         }
 
         if status != WireStatus::Ok {
-            let extra = match &op.kind {
-                PendingKind::MapBlob { resource_id, size, .. } => {
-                    format!(" res={resource_id} size={size:#x}")
+            let dst = self
+                .last_error
+                .get_or_insert_with(|| String::with_capacity(96));
+            dst.clear();
+            dst.push_str("op=");
+            dst.push_str(opcode_name(frame.header.opcode));
+            dst.push_str(" client=");
+            push_dec_u64(dst, op.grant.client_generation);
+            dst.push_str(" seq=");
+            push_dec_u64(dst, frame.header.seq);
+            dst.push_str(" service status=");
+            dst.push_str(wire_status_name(status));
+            match &op.kind {
+                PendingKind::MapBlob { resource_id, size, .. }
+                | PendingKind::CreateBlob { resource_id, size, .. } => {
+                    dst.push_str(" res=");
+                    push_dec_u64(dst, u64::from(*resource_id));
+                    dst.push_str(" size=");
+                    push_hex_u64(dst, *size);
                 }
-                PendingKind::CreateBlob { resource_id, size, .. } => {
-                    format!(" res={resource_id} size={size:#x}")
-                }
-                _ => String::new(),
-            };
-            self.last_error = Some(format!(
-                "op={:?} client={} seq={} service status={:?}{extra}",
-                frame.header.opcode,
-                op.grant.client_generation,
-                frame.header.seq,
-                status,
-            ));
+                _ => {}
+            }
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
             self.push_immediate_reply(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
@@ -2730,10 +2777,30 @@ impl VenusBridge {
                 let parsed = match MapBlobResp::decode(frame.payload) {
                     Ok(m) if m.mapped_size == size && !m.pfn_runs.is_empty() => m,
                     other => {
-                        self.last_error = Some(format!(
-                            "MapBlob res={resource_id} expected_size={size:#x} decode={:?}",
-                            other.map(|m| (m.mapped_size, m.pfn_runs.len(), m.cache_mode)),
-                        ));
+                        let dst = self
+                            .last_error
+                            .get_or_insert_with(|| String::with_capacity(112));
+                        dst.clear();
+                        dst.push_str("MapBlob res=");
+                        push_dec_u64(dst, u64::from(resource_id));
+                        dst.push_str(" expected_size=");
+                        push_hex_u64(dst, size);
+                        dst.push_str(" decode=");
+                        match other {
+                            Ok(m) => {
+                                dst.push_str("Ok((");
+                                push_dec_u64(dst, m.mapped_size);
+                                dst.push_str(", ");
+                                push_dec_u64(dst, m.pfn_runs.len() as u64);
+                                dst.push_str(", ");
+                                dst.push_str(blob_cache_mode_name(m.cache_mode));
+                                dst.push_str("))");
+                            }
+                            Err(err) => {
+                                use core::fmt::Write as _;
+                                let _ = write!(dst, "Err({err:?})");
+                            }
+                        }
                         self.release_pin(op.grant, mapping_generation)?;
                         self.push_immediate_reply(
                             client_idx,
@@ -2767,10 +2834,18 @@ impl VenusBridge {
                 ) {
                     Ok(s) => s,
                     Err(err) => {
-                        self.last_error = Some(format!(
-                            "MapBlob grant_blob_spans res={resource_id} first_gpa={first_gpa:#x} runs={} err={err}",
-                            parsed.pfn_runs.len(),
-                        ));
+                        let dst = self
+                            .last_error
+                            .get_or_insert_with(|| String::with_capacity(112 + err.len()));
+                        dst.clear();
+                        dst.push_str("MapBlob grant_blob_spans res=");
+                        push_dec_u64(dst, u64::from(resource_id));
+                        dst.push_str(" first_gpa=");
+                        push_hex_u64(dst, first_gpa);
+                        dst.push_str(" runs=");
+                        push_dec_u64(dst, parsed.pfn_runs.len() as u64);
+                        dst.push_str(" err=");
+                        dst.push_str(&err);
                         self.release_pin(op.grant, mapping_generation)?;
                         self.push_immediate_reply(
                             client_idx,
@@ -2975,4 +3050,123 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
         b[off + 6],
         b[off + 7],
     ])
+}
+
+fn push_dec_u64(out: &mut String, mut v: u64) {
+    const DEC_DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    if v < 10 {
+        out.push((b'0' + v as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = 20usize;
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + v as u8;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_u64(out: &mut String, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("0x");
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut pos = 16usize;
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = HEX[(v & 0xF) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+const fn wire_status_name(status: WireStatus) -> &'static str {
+    match status {
+        WireStatus::Ok => "Ok",
+        WireStatus::Invalid => "Invalid",
+        WireStatus::UnknownClient => "UnknownClient",
+        WireStatus::Capacity => "Capacity",
+        WireStatus::Duplicate => "Duplicate",
+        WireStatus::WorkerDead => "WorkerDead",
+        WireStatus::Renderer => "Renderer",
+        WireStatus::Unsupported => "Unsupported",
+    }
+}
+
+const fn blob_cache_mode_name(mode: BlobCacheMode) -> &'static str {
+    match mode {
+        BlobCacheMode::Cached => "Cached",
+        BlobCacheMode::Uncached => "Uncached",
+        BlobCacheMode::WriteCombining => "WriteCombining",
+    }
+}
+
+const fn opcode_name(op: Opcode) -> &'static str {
+    match op {
+        Opcode::Hello => "Hello",
+        Opcode::ClientOpen => "ClientOpen",
+        Opcode::ClientClose => "ClientClose",
+        Opcode::GetCapset => "GetCapset",
+        Opcode::CtxCreate => "CtxCreate",
+        Opcode::CtxDestroy => "CtxDestroy",
+        Opcode::SubmitCmd => "SubmitCmd",
+        Opcode::CreateBlob => "CreateBlob",
+        Opcode::MapBlob => "MapBlob",
+        Opcode::UnmapBlob => "UnmapBlob",
+        Opcode::UnrefResource => "UnrefResource",
+        Opcode::CreateFence => "CreateFence",
+        Opcode::PollFences => "PollFences",
+        Opcode::ExportBlobInfo => "ExportBlobInfo",
+        Opcode::PingWorker => "PingWorker",
+        Opcode::ConfirmRevocation => "ConfirmRevocation",
+        Opcode::CtxAttachResource => "CtxAttachResource",
+        Opcode::CtxDetachResource => "CtxDetachResource",
+        Opcode::NvencInit => "NvencInit",
+        Opcode::NvencBindResource => "NvencBindResource",
+        Opcode::NvencEncodeSlot => "NvencEncodeSlot",
+        Opcode::NvencUnbindSlot => "NvencUnbindSlot",
+        Opcode::NvencShutdown => "NvencShutdown",
+        Opcode::NvencReadChunk => "NvencReadChunk",
+        Opcode::RendererDrain => "RendererDrain",
+        Opcode::DisplayCopy => "DisplayCopy",
+        Opcode::FenceReady => "FenceReady",
+        Opcode::SubmitFenced => "SubmitFenced",
+        Opcode::NvencAllocHostSlot => "NvencAllocHostSlot",
+        Opcode::NvencEncodeHostSlot => "NvencEncodeHostSlot",
+        Opcode::NvencFreeHostSlot => "NvencFreeHostSlot",
+        Opcode::DisplaySetMode => "DisplaySetMode",
+        Opcode::DisplayScanoutSetup => "DisplayScanoutSetup",
+        Opcode::DisplayScanoutBlit => "DisplayScanoutBlit",
+        Opcode::CardOpen => "CardOpen",
+        Opcode::CardTake => "CardTake",
+        Opcode::CardGive => "CardGive",
+        Opcode::CardClose => "CardClose",
+        Opcode::CardLost => "CardLost",
+        Opcode::GpuTelemetry => "GpuTelemetry",
+    }
 }

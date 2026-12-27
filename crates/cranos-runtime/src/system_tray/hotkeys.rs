@@ -829,14 +829,6 @@ impl GlobalHotkeyBroker {
         }
         self.validate_app_chord(&req.chord)?;
 
-        let override_match = self.user_overrides.iter().find(|o| {
-            owner.matches_stable_key(&o.stable_owner_key) && o.binding_id == req.binding_id
-        });
-        let effective_chord = override_match.map_or_else(|| req.chord.clone(), |o| o.chord.clone());
-        let effective_guest = override_match
-            .and_then(|o| o.intercept_in_guest)
-            .unwrap_or(req.intercept_in_guest);
-
         if let Some(pos) = self
             .app_hotkeys
             .iter()
@@ -845,8 +837,7 @@ impl GlobalHotkeyBroker {
             let id = self.app_hotkeys[pos].id;
             self.app_hotkeys[pos].action_id = req.action_id;
             self.app_hotkeys[pos].requested_chord = req.chord;
-            self.app_hotkeys[pos].effective_chord = effective_chord;
-            self.app_hotkeys[pos].intercept_in_guest = effective_guest;
+            self.app_hotkeys[pos].intercept_in_guest = req.intercept_in_guest;
             self.recompute();
             let updated = &self.app_hotkeys[pos];
             return Ok(AppHotkeyEntry {
@@ -867,6 +858,14 @@ impl GlobalHotkeyBroker {
                 "global runtime hotkey limit exceeded",
             ));
         }
+
+        let override_match = self.user_overrides.iter().find(|o| {
+            owner.matches_stable_key(&o.stable_owner_key) && o.binding_id == req.binding_id
+        });
+        let effective_chord = override_match.map_or_else(|| req.chord.clone(), |o| o.chord.clone());
+        let effective_guest = override_match
+            .and_then(|o| o.intercept_in_guest)
+            .unwrap_or(req.intercept_in_guest);
 
         let id = RuntimeHotkeyId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -955,7 +954,6 @@ impl GlobalHotkeyBroker {
                 reserved_security_reason(&sys.chord, &self.system_hotkeys).is_some();
         }
 
-        self.system_shadowed_by.clear();
         self.system_shadowed_by.resize(sys_len, None);
 
         let scratch = &mut self.scratch;
@@ -1078,7 +1076,11 @@ impl GlobalHotkeyBroker {
                     &self.system_hotkeys,
                     &self.app_hotkeys,
                 );
-                self.system_shadowed_by[i] = Some(src.clone());
+                if self.system_shadowed_by[i].as_ref() != Some(src) {
+                    self.system_shadowed_by[i] = Some(src.clone());
+                }
+            } else if self.system_shadowed_by[i].is_some() {
+                self.system_shadowed_by[i] = None;
             }
         }
 
@@ -1117,9 +1119,16 @@ impl GlobalHotkeyBroker {
                 WinnerRef::System(_) | WinnerRef::App(_) => {
                     let src = scratch.winner_sources[w_slot]
                         .as_ref()
-                        .expect("conflict winner materialized")
-                        .clone();
-                    entry.status = HotkeyBindStatus::Conflicted { blocked_by: src };
+                        .expect("conflict winner materialized");
+                    let already_matches = matches!(
+                        &entry.status,
+                        HotkeyBindStatus::Conflicted { blocked_by } if blocked_by == src
+                    );
+                    if !already_matches {
+                        entry.status = HotkeyBindStatus::Conflicted {
+                            blocked_by: src.clone(),
+                        };
+                    }
                 }
             }
         }
@@ -1251,6 +1260,82 @@ impl GlobalHotkeyBroker {
         out
     }
 
+    /// Visits every effective system hotkey entry by borrow with zero heap allocations.
+    pub fn visit_system_snapshot(
+        &self,
+        mut visitor: impl FnMut(&HotkeyBinding, bool, Option<&HotkeyConflictSource>),
+    ) {
+        for (i, sys) in self.system_hotkeys.iter().enumerate() {
+            visitor(
+                sys,
+                self.system_security_reserved[i],
+                self.system_shadowed_by[i].as_ref(),
+            );
+        }
+    }
+
+    /// Visits every effective app hotkey entry by borrow with zero heap allocations.
+    pub fn visit_app_snapshot(
+        &self,
+        mut visitor: impl FnMut(&AppHotkeyBinding, Option<&HotkeyConflictSource>),
+    ) {
+        for entry in &self.app_hotkeys {
+            let blocked_by = match &entry.status {
+                HotkeyBindStatus::Conflicted { blocked_by } => Some(blocked_by),
+                HotkeyBindStatus::Active | HotkeyBindStatus::ActiveOverridden { .. } => None,
+            };
+            visitor(entry, blocked_by);
+        }
+    }
+
+    /// Appends a compact JSON summary of effective system + app hotkeys into `out` without
+    /// clearing `out` and with zero steady-state allocations when `out` has capacity.
+    pub fn append_snapshot_json_into(&self, out: &mut String) {
+        out.push('[');
+        let mut first = true;
+        for (i, sys) in self.system_hotkeys.iter().enumerate() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let active = self.system_shadowed_by[i].is_none();
+            out.push_str("{\"kind\":\"system\",\"binding_id\":\"");
+            push_json_escaped(out, &sys.id);
+            out.push_str("\",\"chord\":\"");
+            push_chord_wire_unchecked(out, &sys.chord);
+            out.push_str("\",\"active\":");
+            out.push_str(if active { "true" } else { "false" });
+            out.push_str(",\"security_reserved\":");
+            out.push_str(if self.system_security_reserved[i] {
+                "true"
+            } else {
+                "false"
+            });
+            out.push('}');
+        }
+        for entry in &self.app_hotkeys {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let active = !matches!(entry.status, HotkeyBindStatus::Conflicted { .. });
+            out.push_str("{\"kind\":\"app\",\"binding_id\":\"");
+            push_json_escaped(out, &entry.binding_id);
+            out.push_str("\",\"chord\":\"");
+            push_chord_wire_unchecked(out, &entry.effective_chord);
+            out.push_str("\",\"active\":");
+            out.push_str(if active { "true" } else { "false" });
+            out.push_str(",\"security_reserved\":false}");
+        }
+        out.push(']');
+    }
+
+    /// Writes a compact JSON summary of effective system + app hotkeys into `out` after clearing it.
+    pub fn write_snapshot_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_snapshot_json_into(out);
+    }
+
     /// Populates `out` with the combined effective system + app hotkey table, reusing existing
     /// vector capacity.
     pub fn snapshot_into(&self, out: &mut Vec<HotkeySnapshotEntry>) {
@@ -1329,6 +1414,32 @@ fn find_winner_slot(
         let wc = winner_chord(w, sys, apps);
         wc.mods == chord.mods && wc.key == chord.key
     })
+}
+
+fn push_json_escaped(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut clean_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1F => " ",
+            _ => continue,
+        };
+        out.push_str(&input[clean_start..i]);
+        out.push_str(esc);
+        clean_start = i + 1;
+    }
+    out.push_str(&input[clean_start..]);
+}
+
+fn push_chord_wire_unchecked(out: &mut String, chord: &HotkeyChord) {
+    if write_validated_chord_wire_into(out, chord).is_err() {
+        push_json_escaped(out, &chord.key);
+    }
 }
 
 fn build_winner_source<'a>(

@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -659,7 +658,7 @@ impl SuspendDag {
         if let Err(err) = self.compute_order_indices(scratch) {
             return Err(SuspendAborted {
                 vetoed_by: None,
-                reason: format!("invalid suspend dependency DAG: {err:?}"),
+                reason: fmt_dag_err("invalid suspend dependency DAG: ", &err),
                 rolled_back: Vec::new(),
                 stranded_suspended_count: self.suspended_count(),
             });
@@ -700,7 +699,7 @@ impl SuspendDag {
         F: FnMut(DeviceNodeId) -> Result<(), String>,
     {
         self.compute_order_indices(scratch)
-            .map_err(|err| format!("invalid resume dependency DAG: {err:?}"))?;
+            .map_err(|err| fmt_dag_err("invalid resume dependency DAG: ", &err))?;
         for &idx in scratch.order_indices.iter().rev() {
             let id = self.nodes[idx].id;
             on_resume(id)?;
@@ -1499,12 +1498,11 @@ fn evaluate_s3_resume_core(
                 f.push(st);
             }
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "{} exceeded S3 stage budget: actual={}us budget={}us overrun={}us",
+                viols.push(fmt_stage_budget_violation(
                     st.as_str(),
                     actual_us,
                     budget_us,
-                    overrun_us
+                    overrun_us,
                 ));
             }
         }
@@ -1519,11 +1517,10 @@ fn evaluate_s3_resume_core(
     }
 
     if !total_within_budget && let Some(ref mut viols) = violations {
-        viols.push(format!(
-            "total S3 resume exceeded target {}: total={}us budget={}us",
+        viols.push(fmt_total_budget_violation(
             target.as_str(),
             total_us,
-            total_budget_us
+            total_budget_us,
         ));
     }
 
@@ -1771,13 +1768,12 @@ fn compare_s3_traces_core(
                 r.push(st);
             }
             if let Some(ref mut viols) = violations {
-                viols.push(format!(
-                    "{} regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
+                viols.push(fmt_stage_regression_violation(
                     st.as_str(),
                     base,
                     cand,
                     cand - base,
-                    allowed
+                    allowed,
                 ));
             }
             let key = (excess, cand - base, st);
@@ -1804,12 +1800,11 @@ fn compare_s3_traces_core(
     let total_regressed = candidate_total_us > baseline_total_us
         && (candidate_total_us - baseline_total_us) > total_allowed;
     if total_regressed && let Some(ref mut viols) = violations {
-        viols.push(format!(
-            "total S3 resume regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
+        viols.push(fmt_total_regression_violation(
             baseline_total_us,
             candidate_total_us,
             candidate_total_us - baseline_total_us,
-            total_allowed
+            total_allowed,
         ));
     }
 
@@ -2454,16 +2449,166 @@ fn push_bool(out: &mut String, b: bool) {
     out.push_str(if b { "true" } else { "false" });
 }
 
-fn push_u64(out: &mut String, mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
+fn push_device_node_debug(out: &mut String, id: DeviceNodeId) {
+    match id {
+        DeviceNodeId::Iommu => out.push_str("Iommu"),
+        DeviceNodeId::PcieRootPort => out.push_str("PcieRootPort"),
+        DeviceNodeId::Ps2I8042 => out.push_str("Ps2I8042"),
+        DeviceNodeId::NvmeStorage => out.push_str("NvmeStorage"),
+        DeviceNodeId::DiscreteGpu => out.push_str("DiscreteGpu"),
+        DeviceNodeId::GpuService => out.push_str("GpuService"),
+        DeviceNodeId::DisplayCover => out.push_str("DisplayCover"),
+        DeviceNodeId::LockScreenGuard => out.push_str("LockScreenGuard"),
+        DeviceNodeId::AudioHda => out.push_str("AudioHda"),
+        DeviceNodeId::Xhci => out.push_str("Xhci"),
+        DeviceNodeId::UsbHid => out.push_str("UsbHid"),
+        DeviceNodeId::Network => out.push_str("Network"),
+        DeviceNodeId::GuestVms => out.push_str("GuestVms"),
+        DeviceNodeId::Custom(n) => {
+            out.push_str("Custom(");
+            push_u64(out, u64::from(n));
+            out.push(')');
         }
+    }
+}
+
+fn push_power_state_debug(out: &mut String, state: DevicePowerState) {
+    out.push_str(match state {
+        DevicePowerState::D0Active => "D0Active",
+        DevicePowerState::D1 => "D1",
+        DevicePowerState::D2 => "D2",
+        DevicePowerState::D3Hot => "D3Hot",
+        DevicePowerState::D3Cold => "D3Cold",
+        DevicePowerState::Faulted => "Faulted",
+    });
+}
+
+fn fmt_dag_err(prefix: &str, err: &DagError) -> String {
+    let mut out = String::with_capacity(prefix.len() + 64);
+    out.push_str(prefix);
+    match err {
+        DagError::DuplicateNode(id) => {
+            out.push_str("DuplicateNode(");
+            push_device_node_debug(&mut out, *id);
+            out.push(')');
+        }
+        DagError::UnknownNode(id) => {
+            out.push_str("UnknownNode(");
+            push_device_node_debug(&mut out, *id);
+            out.push(')');
+        }
+        DagError::SelfDependency(id) => {
+            out.push_str("SelfDependency(");
+            push_device_node_debug(&mut out, *id);
+            out.push(')');
+        }
+        DagError::InvalidSleepState(st) => {
+            out.push_str("InvalidSleepState(");
+            push_power_state_debug(&mut out, *st);
+            out.push(')');
+        }
+        DagError::CycleDetected { remaining } => {
+            out.push_str("CycleDetected { remaining: [");
+            for (i, &id) in remaining.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_device_node_debug(&mut out, id);
+            }
+            out.push_str("] }");
+        }
+    }
+    out
+}
+
+fn fmt_stage_budget_violation(stage: &str, actual: u64, budget: u64, overrun: u64) -> String {
+    let mut out = String::with_capacity(stage.len() + 96);
+    out.push_str(stage);
+    out.push_str(" exceeded S3 stage budget: actual=");
+    push_u64(&mut out, actual);
+    out.push_str("us budget=");
+    push_u64(&mut out, budget);
+    out.push_str("us overrun=");
+    push_u64(&mut out, overrun);
+    out.push_str("us");
+    out
+}
+
+fn fmt_total_budget_violation(target: &str, total: u64, budget: u64) -> String {
+    let mut out = String::with_capacity(target.len() + 80);
+    out.push_str("total S3 resume exceeded target ");
+    out.push_str(target);
+    out.push_str(": total=");
+    push_u64(&mut out, total);
+    out.push_str("us budget=");
+    push_u64(&mut out, budget);
+    out.push_str("us");
+    out
+}
+
+fn fmt_stage_regression_violation(
+    stage: &str,
+    base: u64,
+    cand: u64,
+    delta: u64,
+    allowed: u64,
+) -> String {
+    let mut out = String::with_capacity(stage.len() + 112);
+    out.push_str(stage);
+    out.push_str(" regressed: baseline=");
+    push_u64(&mut out, base);
+    out.push_str("us candidate=");
+    push_u64(&mut out, cand);
+    out.push_str("us (+");
+    push_u64(&mut out, delta);
+    out.push_str("us > allowed ");
+    push_u64(&mut out, allowed);
+    out.push_str("us)");
+    out
+}
+
+fn fmt_total_regression_violation(base: u64, cand: u64, delta: u64, allowed: u64) -> String {
+    let mut out = String::with_capacity(128);
+    out.push_str("total S3 resume regressed: baseline=");
+    push_u64(&mut out, base);
+    out.push_str("us candidate=");
+    push_u64(&mut out, cand);
+    out.push_str("us (+");
+    push_u64(&mut out, delta);
+    out.push_str("us > allowed ");
+    push_u64(&mut out, allowed);
+    out.push_str("us)");
+    out
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    const DEC_DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    if n < 10 {
+        out.push((b'0' + n as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = 20usize;
+    while n >= 100 {
+        let rem = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_2[rem];
+        buf[pos + 1] = DEC_DIGITS_2[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + n as u8;
     }
     if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
         out.push_str(s);

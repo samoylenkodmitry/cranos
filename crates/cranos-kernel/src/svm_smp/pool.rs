@@ -942,9 +942,9 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
         last_vmcb_pa: 0,
         vmcb_clean_supported: svm_caps.vmcb_clean,
         flush_by_asid: svm_caps.flush_by_asid,
+        policy_epoch: 0,
     };
     let tsc_hz = crate::cpu::tsc_hz();
-    let mut policy_epoch = 0;
 
     unsafe {
         let orig_efer = rdmsr(MSR_EFER);
@@ -954,6 +954,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
 
         let mut awake_since = core::arch::x86_64::_rdtsc();
         loop {
+            crate::power::sync_current_core_policy(&mut ap.policy_epoch);
             let now = core::arch::x86_64::_rdtsc();
             let (pick, extra_wake): ((PickDecision, Option<PooledVm>), Option<u32>) = with_pool(|inner| {
                 let dec = inner.sched.pick_next(ap_idx, now);
@@ -1022,7 +1023,6 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                             }
                             // The next Linux processor on this core must load its whole control block.
                             ap.last_vmcb_pa = 0;
-                            crate::power::sync_current_core_policy(&mut policy_epoch);
                             let mut turn = Turn {
                                 worker: Some(ap_idx),
                                 apic_id: ap.host_apic_id,

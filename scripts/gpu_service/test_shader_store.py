@@ -112,6 +112,8 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         if int(Path("/proc/self/uid_map").read_text().split()[2]) != 2**32 - 1:
             env["LD_PRELOAD"] = library(folder)
+        # The users of the containers have to reach their folders.
+        Path(folder).chmod(0o711)
         store = Path(folder, "shaders")
         store.mkdir(mode=0o711)
         store.chmod(0o711)

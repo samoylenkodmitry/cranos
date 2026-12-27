@@ -3035,7 +3035,15 @@ impl NetStack {
                     m.size_bytes / (1024 * 1024),
                 );
             }
-            body.push_str("]}\n");
+            let vb = crate::vram_arbiter::current_ui_vram_budget();
+            let _ = write!(
+                body,
+                "],\"vram_budget\":{{\"ui_reserve_mib\":{},\"model_budget_mib\":{},\"kv_budget_mib\":{},\"chunk_deadline_us\":{}}}}}\n",
+                vb.ui_reserve_mib(),
+                vb.model_budget_mib(),
+                vb.kv_budget_mib(),
+                crate::vram_arbiter::chunk_deadline_us(),
+            );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/models/load" {
             let selector = query_param(path, "index")
@@ -5219,11 +5227,24 @@ impl NetStack {
                 gpu: false,
             });
         } else if method == "POST" && path_base == "/gpu/vram_arbiter" {
-            if let Some(mib) = query_param(path, "ui_pool_mib").and_then(|v| v.parse::<u32>().ok())
+            if let Some(mib) = query_param(path, "ui_pool_mib")
+                .and_then(|v| v.parse::<u32>().ok())
+                .or_else(|| {
+                    crate::tools::extract_json_u64(body_part, "ui_pool_mib").map(|v| v as u32)
+                })
             {
                 let _ = crate::vram_arbiter::set_opt_in_ui_pool_mib(mib);
             }
+            if let Some(us) = query_param(path, "chunk_deadline_us")
+                .and_then(|v| v.parse::<u64>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "chunk_deadline_us"))
+            {
+                let _ = crate::vram_arbiter::set_chunk_deadline_us(us);
+            }
             let body = crate::vram_arbiter::status_json(self.inference);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/vram_arbiter/selftest" {
+            let body = crate::vram_arbiter::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/glass_blur" {
             let q_u32 = |k: &str, def: u32| {
@@ -6563,7 +6584,15 @@ impl NetStack {
                     h.intercept_in_guest
                 );
             }
-            body.push_str("]}\n");
+            let vb = crate::vram_arbiter::current_ui_vram_budget();
+            let _ = write!(
+                body,
+                "],\"vram_budget\":{{\"ui_reserve_mib\":{},\"model_budget_mib\":{},\"kv_budget_mib\":{},\"chunk_deadline_us\":{}}}}}\n",
+                vb.ui_reserve_mib(),
+                vb.model_budget_mib(),
+                vb.kv_budget_mib(),
+                crate::vram_arbiter::chunk_deadline_us(),
+            );
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/warm_base" {
             let mut json_scratch = self.take_api_json_scratch();

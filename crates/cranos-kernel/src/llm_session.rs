@@ -2295,6 +2295,8 @@ impl LlmSession {
                 let single_end = self.prompt.cursor + slice.len();
                 self.waiting_busy_cores = !dense_gpu;
                 if dense_gpu && let Some(&tok) = slice.first() {
+                    let rem = total.saturating_sub(self.prompt.cursor);
+                    let _ = crate::vram_arbiter::plan_inference_chunk(rem.min(batch_limit));
                     let is_final_slice = single_mode == LogitsMode::Last;
                     let kind = InflightGpuKind::Prefill {
                         slice_end: single_end,

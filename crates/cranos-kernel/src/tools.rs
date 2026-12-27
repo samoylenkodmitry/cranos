@@ -3112,6 +3112,17 @@ fn exec_driver_tool(
     } else {
         ""
     };
+    // Route LLM driver lifecycle mutations through `dev_loop` so no tool path can bypass
+    // authoritative source-provenance verification, verified trial/test receipts, or CRNDEV01
+    // hash-chained receipt issuance.
+    if matches!(caller, cranos_runtime::dev_loop::DevCaller::Llm)
+        && matches!(action_norm, "trial" | "install" | "rollback")
+    {
+        return match crate::dev_loop::exec_llm_driver_tool(action_norm, json_payload) {
+            Ok(out) => outcome_arg_ok(resolved, "driver", &action, out),
+            Err(e) => outcome_arg_status_err(resolved, "driver", &action, &e),
+        };
+    }
     let policy_res = if matches!(caller, cranos_runtime::dev_loop::DevCaller::Llm) {
         crate::dev_loop::authorize_llm_driver_action(action_norm, top_name)
     } else {

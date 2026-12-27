@@ -1083,6 +1083,11 @@ pub(crate) fn installed_driver_is_pci(name: &str) -> bool {
         .is_some_and(|m| matches!(m.device, DeviceMatch::Pci { .. }))
 }
 
+pub(crate) fn installed_driver_sha256(name: &str) -> Option<[u8; 32]> {
+    let host = HOST.lock();
+    host.registry.installed(name).map(|m| m.elf_sha256)
+}
+
 pub(crate) fn completed_trial_summary(id: u64) -> Option<(bool, [u8; 32], String)> {
     let slot = driver_slot();
     if slot.running_id() == Some(id) {

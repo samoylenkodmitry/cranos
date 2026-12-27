@@ -95,6 +95,7 @@ mod gpu_fault_recovery;
 mod gpu_hal;
 mod gpu_queue_arbiter;
 mod gpu_status;
+mod gpu_vas_host;
 mod gsp_autostart;
 mod guest_clock;
 mod guest_requests;

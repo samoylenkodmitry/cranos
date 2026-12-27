@@ -18,6 +18,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+pub use crate::gpu_vas_domain::{
+    ClientTeardownReceipt, DEFAULT_CLIENT_MAX_CHANNELS, DEFAULT_CLIENT_MAX_EXPORTS,
+    DEFAULT_CLIENT_MAX_MAPPED_BYTES, DEFAULT_CLIENT_MAX_MAPPINGS, GmmuWalkFault, GmmuWalkResult,
+    GpuChannelHandle, GpuClientQuota, GpuDomainError, GpuDomainTelemetry, GpuExportGrantId,
+    GpuVasToken, PerClientGpuVasDomain, TuringGmmuTablePool,
+};
+
 /// Turing `MMU VER2` supports 49-bit virtual addresses (`[0 .. 1 << 49)`).
 pub const TURING_VA_BITS: u32 = 49;
 /// Exclusive upper bound of a Turing 49-bit GPU virtual address.

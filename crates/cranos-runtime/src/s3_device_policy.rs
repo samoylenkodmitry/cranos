@@ -929,13 +929,27 @@ impl WakePolicy {
         }
     }
 
+    /// Number of currently enabled wake sources (`0..=8`).
+    pub const fn enabled_count(self) -> usize {
+        self.enabled_mask.count_ones() as usize
+    }
+
+    /// Writes all currently enabled wake sources in canonical order into `out` (`out.clear()`
+    /// first) with zero heap allocations once `out` has capacity.
+    pub fn enabled_sources_into(self, out: &mut Vec<WakeSource>) {
+        out.clear();
+        for &s in &WakeSource::ALL {
+            if self.is_enabled(s) {
+                out.push(s);
+            }
+        }
+    }
+
     /// Lists all currently enabled wake sources in canonical order.
     pub fn enabled_sources(self) -> Vec<WakeSource> {
-        WakeSource::ALL
-            .iter()
-            .copied()
-            .filter(|&s| self.is_enabled(s))
-            .collect()
+        let mut out = Vec::with_capacity(self.enabled_count());
+        self.enabled_sources_into(&mut out);
+        out
     }
 
     /// Static diagnostic reason for a disabled wake source or missing wake status bit.
@@ -1404,7 +1418,8 @@ pub fn evaluate_s3_resume_summary(
     }
 }
 
-/// Evaluates an S3 resume cycle directly into caller-owned `out`, reusing all vector capacities.
+/// Evaluates an S3 resume cycle directly into caller-owned `out`, reusing all vector and
+/// violation `String` capacities with zero steady-state heap allocations even on failures.
 pub fn evaluate_s3_resume_into(
     trace: &S3ResumeTrace,
     target: S3TargetProfile,
@@ -1413,20 +1428,41 @@ pub fn evaluate_s3_resume_into(
 ) {
     out.target = target;
     out.failed_stages.clear();
-    out.violations.clear();
+    let mut viol_pool = ViolationPool::new(&mut out.violations);
     let (security_ok, total_us, total_budget_us, total_within_budget, _, passed) =
         evaluate_s3_resume_core(
             trace,
             target,
             &mut out.stages,
             Some(&mut out.failed_stages),
-            Some(&mut out.violations),
+            Some(&mut viol_pool),
         );
+    viol_pool.finish();
     out.security_ok = security_ok;
     out.total_us = total_us;
     out.total_budget_us = total_budget_us;
     out.total_within_budget = total_within_budget;
-    out.wake_classification = wake_policy.map(|p| p.classify_wake_event(trace.wake_source));
+    match wake_policy {
+        None => out.wake_classification = None,
+        Some(p) => match p.classify_wake_event_str(trace.wake_source) {
+            Ok(source) => {
+                out.wake_classification = Some(WakeClassification::Authorized { source });
+            }
+            Err(reason_str) => match &mut out.wake_classification {
+                Some(WakeClassification::Spurious { source, reason }) => {
+                    *source = trace.wake_source;
+                    reason.clear();
+                    reason.push_str(reason_str);
+                }
+                slot => {
+                    *slot = Some(WakeClassification::Spurious {
+                        source: trace.wake_source,
+                        reason: String::from(reason_str),
+                    });
+                }
+            },
+        },
+    }
     out.passed = passed;
 }
 
@@ -1459,12 +1495,73 @@ pub fn evaluate_s3_resume(
     verdict
 }
 
+struct ViolationPool<'a> {
+    vec: &'a mut Vec<String>,
+    used: usize,
+}
+
+impl<'a> ViolationPool<'a> {
+    fn new(vec: &'a mut Vec<String>) -> Self {
+        Self { vec, used: 0 }
+    }
+
+    #[inline]
+    fn slot(&mut self, cap_hint: usize) -> &mut String {
+        let idx = self.used;
+        self.used += 1;
+        if idx < self.vec.len() {
+            let s = &mut self.vec[idx];
+            s.clear();
+            s
+        } else {
+            self.vec.push(String::with_capacity(cap_hint));
+            &mut self.vec[idx]
+        }
+    }
+
+    #[inline]
+    fn push_static(&mut self, msg: &str) {
+        let s = self.slot(msg.len());
+        s.push_str(msg);
+    }
+
+    fn finish(self) {
+        self.vec.truncate(self.used);
+    }
+}
+
+fn collect_security_issues_pool(sec: S3WakeSecurity, pool: &mut ViolationPool<'_>) -> bool {
+    if !sec.locked_before_sleep {
+        return true;
+    }
+    let mut ok = true;
+    if !sec.shadow_blanked_before_sleep {
+        ok = false;
+        pool.push_static(
+            "wake-lock violation: locked S3 entered without blanking shadow framebuffer",
+        );
+    }
+    if !sec.cover_painted_before_input_unmask {
+        ok = false;
+        pool.push_static(
+            "wake-lock violation: input unmasked on locked S3 resume before lock cover painted",
+        );
+    }
+    if !sec.i8042_xlate_restored {
+        ok = false;
+        pool.push_static(
+            "wake-lock violation: i8042 CTR_XLATE scancode translation missing after locked resume",
+        );
+    }
+    ok
+}
+
 fn evaluate_s3_resume_core(
     trace: &S3ResumeTrace,
     target: S3TargetProfile,
     stages: &mut [S3StageVerdict; 6],
     mut failed_stages: Option<&mut Vec<S3ResumeStage>>,
-    mut violations: Option<&mut Vec<String>>,
+    mut violations: Option<&mut ViolationPool<'_>>,
 ) -> (bool, u64, u64, bool, u8, bool) {
     let budget = target.budget();
     let total_us = trace.total_us();
@@ -1475,7 +1572,7 @@ fn evaluate_s3_resume_core(
     };
 
     let security_ok = match violations.as_deref_mut() {
-        Some(viols) => trace.security.collect_issues_into(viols),
+        Some(viols) => collect_security_issues_pool(trace.security, viols),
         None => trace.security.is_all_ok(),
     };
 
@@ -1498,12 +1595,9 @@ fn evaluate_s3_resume_core(
                 f.push(st);
             }
             if let Some(ref mut viols) = violations {
-                viols.push(fmt_stage_budget_violation(
-                    st.as_str(),
-                    actual_us,
-                    budget_us,
-                    overrun_us,
-                ));
+                let name = st.as_str();
+                let s = viols.slot(name.len() + 96);
+                append_stage_budget_violation(s, name, actual_us, budget_us, overrun_us);
             }
         }
         *slot = S3StageVerdict {
@@ -1517,11 +1611,9 @@ fn evaluate_s3_resume_core(
     }
 
     if !total_within_budget && let Some(ref mut viols) = violations {
-        viols.push(fmt_total_budget_violation(
-            target.as_str(),
-            total_us,
-            total_budget_us,
-        ));
+        let tname = target.as_str();
+        let s = viols.slot(tname.len() + 80);
+        append_total_budget_violation(s, tname, total_us, total_budget_us);
     }
 
     let passed = security_ok && total_within_budget && failed_mask == 0;
@@ -1665,7 +1757,8 @@ pub fn compare_s3_traces_summary(
     }
 }
 
-/// Compares baseline vs candidate S3 resume cycles directly into `out`, reusing vector capacity.
+/// Compares baseline vs candidate S3 resume cycles directly into `out`, reusing all vector and
+/// violation `String` capacities with zero steady-state heap allocations even on regressions.
 pub fn compare_s3_traces_into(
     baseline: &S3ResumeTrace,
     candidate: &S3ResumeTrace,
@@ -1674,7 +1767,7 @@ pub fn compare_s3_traces_into(
 ) {
     out.thresholds = thresholds;
     out.regressed_stages.clear();
-    out.violations.clear();
+    let mut viol_pool = ViolationPool::new(&mut out.violations);
     let (
         candidate_security_ok,
         baseline_total_us,
@@ -1689,8 +1782,9 @@ pub fn compare_s3_traces_into(
         thresholds,
         &mut out.stages,
         Some(&mut out.regressed_stages),
-        Some(&mut out.violations),
+        Some(&mut viol_pool),
     );
+    viol_pool.finish();
     out.passed = passed;
     out.candidate_security_ok = candidate_security_ok;
     out.baseline_total_us = baseline_total_us;
@@ -1735,10 +1829,10 @@ fn compare_s3_traces_core(
     thresholds: S3RegressionThresholds,
     stages: &mut [S3StageDelta; 6],
     mut regressed_stages: Option<&mut Vec<S3ResumeStage>>,
-    mut violations: Option<&mut Vec<String>>,
+    mut violations: Option<&mut ViolationPool<'_>>,
 ) -> (bool, u64, u64, i64, Option<S3ResumeStage>, u8, bool) {
     let candidate_security_ok = match violations.as_deref_mut() {
-        Some(viols) => candidate.security.collect_issues_into(viols),
+        Some(viols) => collect_security_issues_pool(candidate.security, viols),
         None => candidate.security.is_all_ok(),
     };
 
@@ -1768,13 +1862,9 @@ fn compare_s3_traces_core(
                 r.push(st);
             }
             if let Some(ref mut viols) = violations {
-                viols.push(fmt_stage_regression_violation(
-                    st.as_str(),
-                    base,
-                    cand,
-                    cand - base,
-                    allowed,
-                ));
+                let name = st.as_str();
+                let s = viols.slot(name.len() + 112);
+                append_stage_regression_violation(s, name, base, cand, cand - base, allowed);
             }
             let key = (excess, cand - base, st);
             if worst.is_none_or(|w| (key.0, key.1) > (w.0, w.1)) {
@@ -1800,12 +1890,14 @@ fn compare_s3_traces_core(
     let total_regressed = candidate_total_us > baseline_total_us
         && (candidate_total_us - baseline_total_us) > total_allowed;
     if total_regressed && let Some(ref mut viols) = violations {
-        viols.push(fmt_total_regression_violation(
+        let s = viols.slot(128);
+        append_total_regression_violation(
+            s,
             baseline_total_us,
             candidate_total_us,
             candidate_total_us - baseline_total_us,
             total_allowed,
-        ));
+        );
     }
 
     let passed = candidate_security_ok && regressed_mask == 0 && !total_regressed;
@@ -1922,7 +2014,8 @@ impl S3HistoryRing {
         self.entries.last()
     }
 
-    /// Evaluates `trace`, assigns the next monotonic sequence id, appends to the ring, and returns it.
+    /// Evaluates `trace`, assigns the next monotonic sequence id, appends to the ring, and returns it
+    /// with zero intermediate heap allocations even on failing or spurious-wake cycles.
     pub fn record(
         &mut self,
         trace: &S3ResumeTrace,
@@ -1931,8 +2024,17 @@ impl S3HistoryRing {
     ) -> &S3HistoryEntry {
         let next = self.last_seq.saturating_add(1);
         let seq = if next == 0 { 1 } else { next };
-        let verdict = evaluate_s3_resume(trace, target, wake_policy);
-        let entry = S3HistoryEntry::from_verdict(seq, trace, &verdict);
+        let summary = evaluate_s3_resume_summary(trace, target, wake_policy);
+        let entry = S3HistoryEntry {
+            cycle_seq: seq,
+            target: summary.target,
+            wake_source: trace.wake_source,
+            spurious_wake: summary.wake_authorized == Some(false),
+            passed: summary.passed,
+            security_ok: summary.security_ok,
+            stages_us: trace.stage_array(),
+            total_us: summary.total_us,
+        };
         self.push(entry);
         self.entries.last().expect("entry pushed")
     }
@@ -1944,10 +2046,15 @@ impl S3HistoryRing {
             entry.cycle_seq = if next == 0 { 1 } else { next };
         }
         self.last_seq = self.last_seq.max(entry.cycle_seq);
+        if self.entries.len() == S3_HISTORY_CAPACITY {
+            self.entries.rotate_left(1);
+            *self.entries.last_mut().expect("non-empty ring") = entry;
+            return;
+        }
         if self.entries.is_empty() {
             self.entries.reserve_exact(S3_HISTORY_CAPACITY);
         }
-        if self.entries.len() >= S3_HISTORY_CAPACITY {
+        if self.entries.len() > S3_HISTORY_CAPACITY {
             let excess = self.entries.len() + 1 - S3_HISTORY_CAPACITY;
             self.entries.drain(..excess);
         }
@@ -1975,20 +2082,18 @@ impl S3HistoryRing {
                 return Err("S3 history entry cycle_seq must be non-zero");
             }
         }
-        const MAX_WIRE: usize = S3_HISTORY_HEADER_BYTES
-            + S3_HISTORY_CAPACITY * S3_HISTORY_ENTRY_BYTES
-            + S3_HISTORY_TRAILER_BYTES;
         let total =
             S3_HISTORY_HEADER_BYTES + count * S3_HISTORY_ENTRY_BYTES + S3_HISTORY_TRAILER_BYTES;
-        let mut buf = [0u8; MAX_WIRE];
-        buf[..8].copy_from_slice(&S3_HISTORY_MAGIC);
-        buf[8] = S3_HISTORY_VERSION;
-        buf[9] = count as u8;
-        buf[12..20].copy_from_slice(&self.last_seq.to_le_bytes());
+        out.clear();
+        out.resize(total, 0);
+        out[..8].copy_from_slice(&S3_HISTORY_MAGIC);
+        out[8] = S3_HISTORY_VERSION;
+        out[9] = count as u8;
+        out[12..20].copy_from_slice(&self.last_seq.to_le_bytes());
 
         for (i, entry) in self.entries.iter().enumerate() {
             let start = S3_HISTORY_HEADER_BYTES + i * S3_HISTORY_ENTRY_BYTES;
-            let rec = &mut buf[start..start + S3_HISTORY_ENTRY_BYTES];
+            let rec = &mut out[start..start + S3_HISTORY_ENTRY_BYTES];
             rec[0..8].copy_from_slice(&entry.cycle_seq.to_le_bytes());
             rec[8] = entry.target as u8;
             rec[9] = entry.wake_source.map_or(0xFF, |s| s as u8);
@@ -2003,11 +2108,8 @@ impl S3HistoryRing {
             rec[68..72].copy_from_slice(&rec_crc.to_le_bytes());
         }
         let body_end = total - S3_HISTORY_TRAILER_BYTES;
-        let outer_crc = crc32_ieee(&buf[..body_end]);
-        buf[body_end..total].copy_from_slice(&outer_crc.to_le_bytes());
-
-        out.clear();
-        out.extend_from_slice(&buf[..total]);
+        let outer_crc = crc32_ieee(&out[..body_end]);
+        out[body_end..total].copy_from_slice(&outer_crc.to_le_bytes());
         Ok(())
     }
 
@@ -2021,8 +2123,9 @@ impl S3HistoryRing {
         Ok(out)
     }
 
-    /// Validates magic, wire bounds, outer CRC32, and every per-entry CRC32 fail-closed.
-    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+    /// Atomically validates and decodes a `CRNS3H01` payload directly into `self`, reusing
+    /// existing `Vec` capacity with zero steady-state allocations. Leaves `self` untouched on error.
+    pub fn decode_into(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
         let min_len = S3_HISTORY_HEADER_BYTES + S3_HISTORY_TRAILER_BYTES;
         let max_len = min_len + S3_HISTORY_CAPACITY * S3_HISTORY_ENTRY_BYTES;
         if bytes.len() < min_len || bytes.len() > max_len {
@@ -2053,11 +2156,9 @@ impl S3HistoryRing {
         }
 
         let last_seq = le_u64(&body[12..20]);
-        let mut entries = Vec::with_capacity(count);
+        let (chunks, _) = body[S3_HISTORY_HEADER_BYTES..].as_chunks::<S3_HISTORY_ENTRY_BYTES>();
         let mut prev_seq = 0u64;
-        for i in 0..count {
-            let off = S3_HISTORY_HEADER_BYTES + i * S3_HISTORY_ENTRY_BYTES;
-            let rec = &body[off..off + S3_HISTORY_ENTRY_BYTES];
+        for rec in chunks {
             let want_rec_crc = le_u32(&rec[68..72]);
             if crc32_ieee(&rec[..68]) != want_rec_crc {
                 return Err("S3 history entry CRC32 mismatch");
@@ -2067,22 +2168,33 @@ impl S3HistoryRing {
                 return Err("invalid S3 history cycle_seq ordering");
             }
             prev_seq = cycle_seq;
-            let target = S3TargetProfile::from_u8(rec[8])?;
-            let wake_source = if rec[9] == 0xFF {
-                None
-            } else {
-                Some(WakeSource::from_u8(rec[9])?)
-            };
+            let _ = S3TargetProfile::from_u8(rec[8])?;
+            if rec[9] != 0xFF {
+                let _ = WakeSource::from_u8(rec[9])?;
+            }
             let flags = rec[10];
             if (flags & !0x07) != 0 || rec[11] != 0 {
                 return Err("corrupt S3 history flags or reserved byte");
             }
+        }
+
+        self.entries.clear();
+        self.entries.reserve(count);
+        for rec in chunks {
+            let cycle_seq = le_u64(&rec[0..8]);
+            let target = S3TargetProfile::from_u8(rec[8]).expect("prevalidated");
+            let wake_source = if rec[9] == 0xFF {
+                None
+            } else {
+                Some(WakeSource::from_u8(rec[9]).expect("prevalidated"))
+            };
+            let flags = rec[10];
             let mut stages_us = [0u64; 6];
             for (idx, slot) in stages_us.iter_mut().enumerate() {
                 *slot = le_u64(&rec[12 + idx * 8..20 + idx * 8]);
             }
             let total_us = le_u64(&rec[60..68]);
-            entries.push(S3HistoryEntry {
+            self.entries.push(S3HistoryEntry {
                 cycle_seq,
                 target,
                 wake_source,
@@ -2093,7 +2205,28 @@ impl S3HistoryRing {
                 total_us,
             });
         }
-        Ok(Self { last_seq, entries })
+        self.last_seq = last_seq;
+        Ok(())
+    }
+
+    /// Validates magic, wire bounds, outer CRC32, and every per-entry CRC32 fail-closed.
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut ring = Self::new();
+        ring.decode_into(bytes)?;
+        Ok(ring)
+    }
+
+    /// Decodes persisted bytes into `self` reusing existing capacity, or clears `self` cleanly on
+    /// error and returns the failure reason.
+    pub fn decode_recover_into(&mut self, bytes: &[u8]) -> Option<&'static str> {
+        match self.decode_into(bytes) {
+            Ok(()) => None,
+            Err(err) => {
+                self.last_seq = 0;
+                self.entries.clear();
+                Some(err)
+            }
+        }
     }
 
     /// Decodes persisted bytes or fails closed cleanly to an empty ring.
@@ -2521,64 +2654,69 @@ fn fmt_dag_err(prefix: &str, err: &DagError) -> String {
     out
 }
 
-fn fmt_stage_budget_violation(stage: &str, actual: u64, budget: u64, overrun: u64) -> String {
-    let mut out = String::with_capacity(stage.len() + 96);
+fn append_stage_budget_violation(
+    out: &mut String,
+    stage: &str,
+    actual: u64,
+    budget: u64,
+    overrun: u64,
+) {
     out.push_str(stage);
     out.push_str(" exceeded S3 stage budget: actual=");
-    push_u64(&mut out, actual);
+    push_u64(out, actual);
     out.push_str("us budget=");
-    push_u64(&mut out, budget);
+    push_u64(out, budget);
     out.push_str("us overrun=");
-    push_u64(&mut out, overrun);
+    push_u64(out, overrun);
     out.push_str("us");
-    out
 }
 
-fn fmt_total_budget_violation(target: &str, total: u64, budget: u64) -> String {
-    let mut out = String::with_capacity(target.len() + 80);
+fn append_total_budget_violation(out: &mut String, target: &str, total: u64, budget: u64) {
     out.push_str("total S3 resume exceeded target ");
     out.push_str(target);
     out.push_str(": total=");
-    push_u64(&mut out, total);
+    push_u64(out, total);
     out.push_str("us budget=");
-    push_u64(&mut out, budget);
+    push_u64(out, budget);
     out.push_str("us");
-    out
 }
 
-fn fmt_stage_regression_violation(
+fn append_stage_regression_violation(
+    out: &mut String,
     stage: &str,
     base: u64,
     cand: u64,
     delta: u64,
     allowed: u64,
-) -> String {
-    let mut out = String::with_capacity(stage.len() + 112);
+) {
     out.push_str(stage);
     out.push_str(" regressed: baseline=");
-    push_u64(&mut out, base);
+    push_u64(out, base);
     out.push_str("us candidate=");
-    push_u64(&mut out, cand);
+    push_u64(out, cand);
     out.push_str("us (+");
-    push_u64(&mut out, delta);
+    push_u64(out, delta);
     out.push_str("us > allowed ");
-    push_u64(&mut out, allowed);
+    push_u64(out, allowed);
     out.push_str("us)");
-    out
 }
 
-fn fmt_total_regression_violation(base: u64, cand: u64, delta: u64, allowed: u64) -> String {
-    let mut out = String::with_capacity(128);
+fn append_total_regression_violation(
+    out: &mut String,
+    base: u64,
+    cand: u64,
+    delta: u64,
+    allowed: u64,
+) {
     out.push_str("total S3 resume regressed: baseline=");
-    push_u64(&mut out, base);
+    push_u64(out, base);
     out.push_str("us candidate=");
-    push_u64(&mut out, cand);
+    push_u64(out, cand);
     out.push_str("us (+");
-    push_u64(&mut out, delta);
+    push_u64(out, delta);
     out.push_str("us > allowed ");
-    push_u64(&mut out, allowed);
+    push_u64(out, allowed);
     out.push_str("us)");
-    out
 }
 
 fn push_u64(out: &mut String, mut n: u64) {

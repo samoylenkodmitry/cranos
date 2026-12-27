@@ -412,6 +412,15 @@ pub trait QuiesceBackend {
         &mut self,
         guests: &[GuestWorkloadState],
     ) -> Result<Vec<GuestWorkloadState>, String>;
+    /// Zero-allocation variant of [`Self::drain_guests`] populating caller-owned `out` in place.
+    fn drain_guests_into(
+        &mut self,
+        guests: &[GuestWorkloadState],
+        out: &mut Vec<GuestWorkloadState>,
+    ) -> Result<(), String> {
+        *out = self.drain_guests(guests)?;
+        Ok(())
+    }
     /// Resumes paused guests during reverse-order rollback before IOMMU teardown.
     fn resume_guests(&mut self, paused: &[GuestWorkloadState]) -> Result<(), String>;
     /// Flushes dirty NVMe snapshot/home/ESP state and returns durable write verification.
@@ -431,6 +440,16 @@ pub trait QuiesceBackend {
     /// Issues NMI/INIT-IPI park to APs `1..online_cpus` and returns exact per-AP park states.
     fn park_aps(&mut self, online_cpus: usize, timeout_us: u64)
     -> Result<Vec<ApParkState>, String>;
+    /// Zero-allocation variant of [`Self::park_aps`] populating caller-owned `out` in place.
+    fn park_aps_into(
+        &mut self,
+        online_cpus: usize,
+        timeout_us: u64,
+        out: &mut Vec<ApParkState>,
+    ) -> Result<(), String> {
+        *out = self.park_aps(online_cpus, timeout_us)?;
+        Ok(())
+    }
     /// Arms hardware watchdog when available; returns `Ok(true)` if armed, `Ok(false)` if absent.
     fn arm_watchdog(&mut self, watchdog_present: bool, timeout_secs: u32) -> Result<bool, String>;
     /// Persists the updated `CRNWRM01` ledger atomically to non-volatile storage.
@@ -1080,7 +1099,7 @@ impl WarmHandoffLedger {
         }
         out.clear();
         if out.capacity() < 256 {
-            out.reserve(256 - out.capacity());
+            out.reserve(256);
         }
         out.extend_from_slice(WARM_RECEIPT_MAGIC);
         out.extend_from_slice(&WARM_RECEIPT_VERSION.to_le_bytes());
@@ -1393,12 +1412,14 @@ impl<'a> ReceiptCursor<'a> {
 #[derive(Clone, Debug)]
 pub struct WarmHandoffQuiescePlan {
     spec: BareMetalQuiesceSpec,
-    completed_phases: Vec<QuiescePhase>,
+    completed_phases: [QuiescePhase; 6],
+    completed_len: usize,
     guests: Vec<GuestWorkloadState>,
+    drained_scratch: Vec<GuestWorkloadState>,
     guests_paused: bool,
     flush_receipt: Option<PersistentFlushReceipt>,
     devices: Vec<PciDeviceQuiesceRecord>,
-    halted_device_indices: Vec<usize>,
+    halted_device_count: usize,
     iommu_torn_down: bool,
     ap_states: Vec<ApParkState>,
     aps_parked_verified: bool,
@@ -1416,11 +1437,13 @@ impl WarmHandoffQuiescePlan {
         let expected_aps = spec.online_cpus.saturating_sub(1);
         Ok(Self {
             spec,
-            completed_phases: Vec::with_capacity(6),
+            completed_phases: QuiescePhase::ALL,
+            completed_len: 0,
             guests,
+            drained_scratch: Vec::new(),
             guests_paused: false,
             flush_receipt: None,
-            halted_device_indices: Vec::with_capacity(devices.len()),
+            halted_device_count: 0,
             devices,
             iommu_torn_down: false,
             ap_states: alloc::vec![ApParkState::Running; expected_aps],
@@ -1430,10 +1453,18 @@ impl WarmHandoffQuiescePlan {
         })
     }
 
+    #[inline]
+    fn record_phase(&mut self, phase: QuiescePhase) {
+        if self.completed_len < self.completed_phases.len() {
+            self.completed_phases[self.completed_len] = phase;
+            self.completed_len += 1;
+        }
+    }
+
     /// Resets `self` back to initial pre-quiesce state while retaining all internal buffer
     /// capacities (zero heap allocations).
     pub fn reset_in_place(&mut self) {
-        self.completed_phases.clear();
+        self.completed_len = 0;
         let shared = self.guests.len().min(self.spec.guests.len());
         for i in 0..shared {
             let src = &self.spec.guests[i];
@@ -1454,7 +1485,7 @@ impl WarmHandoffQuiescePlan {
         self.guests_paused = false;
         self.flush_receipt = None;
         self.devices.clone_from(&self.spec.devices);
-        self.halted_device_indices.clear();
+        self.halted_device_count = 0;
         self.iommu_torn_down = false;
         let expected_aps = self.spec.online_cpus.saturating_sub(1);
         self.ap_states.resize(expected_aps, ApParkState::Running);
@@ -1466,7 +1497,7 @@ impl WarmHandoffQuiescePlan {
 
     /// Returns the next expected [`QuiescePhase`], or `None` once all 6 phases completed.
     pub fn next_phase(&self) -> Option<QuiescePhase> {
-        QuiescePhase::ALL.get(self.completed_phases.len()).copied()
+        QuiescePhase::ALL.get(self.completed_len).copied()
     }
 
     /// Returns the immutable target specification.
@@ -1476,7 +1507,7 @@ impl WarmHandoffQuiescePlan {
 
     /// Returns completed phases in chronological order.
     pub fn completed_phases(&self) -> &[QuiescePhase] {
-        &self.completed_phases
+        &self.completed_phases[..self.completed_len]
     }
 
     /// Returns current PCI device states tracked by this plan.
@@ -1508,25 +1539,25 @@ impl WarmHandoffQuiescePlan {
         }
     }
 
-    /// Phase 0: cleanly drains active SVM/VT-x guests and GPU-service micro-VMs.
+    /// Phase 0: cleanly drains active SVM/VT-x guests and GPU-service micro-VM.
     pub fn step_drain_guests<B: QuiesceBackend>(
         &mut self,
         backend: &mut B,
     ) -> Result<usize, QuiesceError> {
         self.require_next_phase(QuiescePhase::DrainGuestsAndGpuService)?;
-        let drained = backend
-            .drain_guests(&self.guests)
+        backend
+            .drain_guests_into(&self.guests, &mut self.drained_scratch)
             .map_err(QuiesceError::GuestDrainFailed)?;
-        if drained.len() != self.guests.len() {
+        if self.drained_scratch.len() != self.guests.len() {
             let mut msg = String::with_capacity(64);
             msg.push_str("backend returned ");
-            push_u64_dec(&mut msg, drained.len() as u64);
+            push_u64_dec(&mut msg, self.drained_scratch.len() as u64);
             msg.push_str(" guest states for ");
             push_u64_dec(&mut msg, self.guests.len() as u64);
             msg.push_str(" active guests");
             return Err(QuiesceError::GuestDrainFailed(msg));
         }
-        for g in &drained {
+        for g in &self.drained_scratch {
             if !g.is_safely_drained() {
                 let mut msg = String::with_capacity(64 + g.label.len());
                 msg.push_str("guest ");
@@ -1537,10 +1568,9 @@ impl WarmHandoffQuiescePlan {
                 return Err(QuiesceError::GuestDrainFailed(msg));
             }
         }
-        self.guests = drained;
+        core::mem::swap(&mut self.guests, &mut self.drained_scratch);
         self.guests_paused = true;
-        self.completed_phases
-            .push(QuiescePhase::DrainGuestsAndGpuService);
+        self.record_phase(QuiescePhase::DrainGuestsAndGpuService);
         Ok(self.guests.len())
     }
 
@@ -1567,8 +1597,7 @@ impl WarmHandoffQuiescePlan {
             return Err(QuiesceError::UnflushedPersistentState(msg));
         }
         self.flush_receipt = Some(receipt);
-        self.completed_phases
-            .push(QuiescePhase::FlushPersistentState);
+        self.record_phase(QuiescePhase::FlushPersistentState);
         Ok(receipt)
     }
 
@@ -1600,9 +1629,9 @@ impl WarmHandoffQuiescePlan {
                 return Err(QuiesceError::PciHaltFailed { bdf, reason });
             }
             self.devices[idx] = halted;
-            self.halted_device_indices.push(idx);
+            self.halted_device_count = idx + 1;
         }
-        self.completed_phases.push(QuiescePhase::HaltPciBusMasters);
+        self.record_phase(QuiescePhase::HaltPciBusMasters);
         Ok(self.devices.len())
     }
 
@@ -1652,7 +1681,7 @@ impl WarmHandoffQuiescePlan {
                 .map_err(QuiesceError::IommuTeardownFailed)?;
         }
         self.iommu_torn_down = true;
-        self.completed_phases.push(QuiescePhase::TeardownIommu);
+        self.record_phase(QuiescePhase::TeardownIommu);
         Ok(())
     }
 
@@ -1666,27 +1695,31 @@ impl WarmHandoffQuiescePlan {
         if expected_aps == 0 {
             self.ap_states.clear();
             self.aps_parked_verified = true;
-            self.completed_phases
-                .push(QuiescePhase::ParkApplicationProcessors);
+            self.record_phase(QuiescePhase::ParkApplicationProcessors);
             return Ok(0);
         }
-        let states = backend
-            .park_aps(self.spec.online_cpus, self.spec.ap_park_timeout_us)
+        backend
+            .park_aps_into(
+                self.spec.online_cpus,
+                self.spec.ap_park_timeout_us,
+                &mut self.ap_states,
+            )
             .map_err(|_msg| QuiesceError::ApParkTimeout {
                 expected_aps,
                 parked_aps: 0,
                 unparked_indices: (1..=expected_aps).collect(),
             })?;
-        self.ap_states.clone_from(&states);
-        if states.len() != expected_aps || states.iter().any(|&st| st != ApParkState::Parked) {
-            let unparked_indices: Vec<usize> = if states.len() != expected_aps {
+        if self.ap_states.len() != expected_aps
+            || self.ap_states.iter().any(|&st| st != ApParkState::Parked)
+        {
+            let unparked_indices: Vec<usize> = if self.ap_states.len() != expected_aps {
                 (1..=expected_aps)
                     .filter(|&cpu_idx| {
-                        states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked)
+                        self.ap_states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked)
                     })
                     .collect()
             } else {
-                states
+                self.ap_states
                     .iter()
                     .enumerate()
                     .filter_map(|(i, st)| (*st != ApParkState::Parked).then_some(i + 1))
@@ -1700,8 +1733,7 @@ impl WarmHandoffQuiescePlan {
             });
         }
         self.aps_parked_verified = true;
-        self.completed_phases
-            .push(QuiescePhase::ParkApplicationProcessors);
+        self.record_phase(QuiescePhase::ParkApplicationProcessors);
         Ok(expected_aps)
     }
 
@@ -1750,8 +1782,7 @@ impl WarmHandoffQuiescePlan {
         }
         self.watchdog_armed = armed;
         self.receipt_committed = true;
-        self.completed_phases
-            .push(QuiescePhase::ArmWatchdogAndCommitReceipt);
+        self.record_phase(QuiescePhase::ArmWatchdogAndCommitReceipt);
         Ok(ledger.pending_receipt.as_ref().unwrap())
     }
 
@@ -1833,7 +1864,7 @@ impl WarmHandoffQuiescePlan {
                 parked_aps,
             });
         }
-        if self.completed_phases != QuiescePhase::ALL || !self.receipt_committed {
+        if self.completed_phases() != QuiescePhase::ALL || !self.receipt_committed {
             let expected = self
                 .next_phase()
                 .unwrap_or(QuiescePhase::ArmWatchdogAndCommitReceipt);
@@ -1862,8 +1893,9 @@ impl WarmHandoffQuiescePlan {
         out.restored_devices_bdf_order.clear();
         out.resumed_guest_ids.clear();
 
-        if !self.halted_device_indices.is_empty() {
-            while let Some(idx) = self.halted_device_indices.pop() {
+        if self.halted_device_count > 0 {
+            while self.halted_device_count > 0 {
+                let idx = self.halted_device_count - 1;
                 let dev = self.devices[idx];
                 let restored = backend.restore_pci_device(dev).map_err(|reason| {
                     let mut msg = String::with_capacity(32 + reason.len());
@@ -1874,6 +1906,7 @@ impl WarmHandoffQuiescePlan {
                     QuiesceError::RollbackFailed(msg)
                 })?;
                 self.devices[idx] = restored;
+                self.halted_device_count = idx;
                 out.restored_devices_bdf_order
                     .push((restored.bus, restored.dev, restored.func));
             }
@@ -1897,7 +1930,7 @@ impl WarmHandoffQuiescePlan {
                 .push(QuiescePhase::DrainGuestsAndGpuService);
         }
 
-        self.completed_phases.clear();
+        self.completed_len = 0;
         Ok(())
     }
 
@@ -1934,9 +1967,10 @@ impl WarmHandoffQuiescePlan {
             self.verify_ready_for_trampoline_jump()?;
 
             report_out.handoff_id = self.spec.handoff_id;
+            report_out.completed_phases.clear();
             report_out
                 .completed_phases
-                .clone_from(&self.completed_phases);
+                .extend_from_slice(self.completed_phases());
             report_out.guests_drained = guests_drained;
             report_out.pci_devices_halted = pci_devices_halted;
             report_out.iommu_torn_down = self.iommu_torn_down;
@@ -2055,16 +2089,41 @@ impl QuiesceBackend for SelftestBackend {
         &mut self,
         guests: &[GuestWorkloadState],
     ) -> Result<Vec<GuestWorkloadState>, String> {
-        Ok(guests
-            .iter()
-            .map(|g| {
+        let mut out = Vec::with_capacity(guests.len());
+        self.drain_guests_into(guests, &mut out)?;
+        Ok(out)
+    }
+
+    fn drain_guests_into(
+        &mut self,
+        guests: &[GuestWorkloadState],
+        out: &mut Vec<GuestWorkloadState>,
+    ) -> Result<(), String> {
+        let shared = out.len().min(guests.len());
+        for i in 0..shared {
+            let src = &guests[i];
+            let dst = &mut out[i];
+            dst.guest_id = src.guest_id;
+            dst.label.clear();
+            dst.label.push_str(&src.label);
+            dst.is_gpu_service = src.is_gpu_service;
+            dst.dma_in_flight = false;
+            dst.dirty_writes_pending = false;
+            dst.paused = true;
+        }
+        if guests.len() > out.len() {
+            out.reserve(guests.len() - out.len());
+            for g in &guests[shared..] {
                 let mut d = g.clone();
                 d.dma_in_flight = false;
                 d.dirty_writes_pending = false;
                 d.paused = true;
-                d
-            })
-            .collect())
+                out.push(d);
+            }
+        } else {
+            out.truncate(guests.len());
+        }
+        Ok(())
     }
 
     fn resume_guests(&mut self, _paused: &[GuestWorkloadState]) -> Result<(), String> {
@@ -2117,6 +2176,18 @@ impl QuiesceBackend for SelftestBackend {
         _timeout_us: u64,
     ) -> Result<Vec<ApParkState>, String> {
         Ok(alloc::vec![ApParkState::Parked; online_cpus.saturating_sub(1)])
+    }
+
+    fn park_aps_into(
+        &mut self,
+        online_cpus: usize,
+        _timeout_us: u64,
+        out: &mut Vec<ApParkState>,
+    ) -> Result<(), String> {
+        let n = online_cpus.saturating_sub(1);
+        out.clear();
+        out.resize(n, ApParkState::Parked);
+        Ok(())
     }
 
     fn arm_watchdog(&mut self, watchdog_present: bool, _timeout_secs: u32) -> Result<bool, String> {

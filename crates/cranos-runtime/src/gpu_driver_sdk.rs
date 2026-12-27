@@ -1777,9 +1777,9 @@ pub struct GpuFirmwareMailbox {
 }
 
 impl GpuFirmwareMailbox {
-    fn compile_opcodes(ops: &[u16]) -> (u64, Vec<u16>) {
+    fn compile_opcodes_into(ops: &[u16], extra: &mut Vec<u16>) -> u64 {
         let mut mask = 0u64;
-        let mut extra = Vec::new();
+        extra.clear();
         for &op in ops {
             if op < 64 {
                 mask |= 1u64 << op;
@@ -1789,7 +1789,7 @@ impl GpuFirmwareMailbox {
         }
         extra.sort_unstable();
         extra.dedup();
-        (mask, extra)
+        mask
     }
 
     #[inline]
@@ -1803,8 +1803,9 @@ impl GpuFirmwareMailbox {
 
     /// Constructs a mailbox configured from a validated [`GpuDriverManifest`].
     pub fn from_manifest(manifest: &GpuDriverManifest, timeout_ms: u64) -> Self {
-        let (allowed_low_mask, allowed_extra) =
-            Self::compile_opcodes(&manifest.allowed_rpc_opcodes);
+        let mut allowed_extra = Vec::new();
+        let allowed_low_mask =
+            Self::compile_opcodes_into(&manifest.allowed_rpc_opcodes, &mut allowed_extra);
         Self {
             caps: manifest.firmware_caps,
             allowed_low_mask,
@@ -1818,9 +1819,8 @@ impl GpuFirmwareMailbox {
     /// Reconfigures allowed opcodes and capabilities on rebind while preserving monotonic seq IDs.
     pub fn reconfigure(&mut self, manifest: &GpuDriverManifest) {
         self.caps = manifest.firmware_caps;
-        let (mask, extra) = Self::compile_opcodes(&manifest.allowed_rpc_opcodes);
-        self.allowed_low_mask = mask;
-        self.allowed_extra = extra;
+        self.allowed_low_mask =
+            Self::compile_opcodes_into(&manifest.allowed_rpc_opcodes, &mut self.allowed_extra);
         self.pending.clear();
     }
 
@@ -1829,13 +1829,14 @@ impl GpuFirmwareMailbox {
         self.pending.len()
     }
 
-    /// Validates an outbound Ring-3 RPC request and assigns a monotonic correlation sequence ID.
-    pub fn enqueue_request(
+    /// Validates an outbound Ring-3 RPC request and assigns a monotonic correlation sequence ID
+    /// without copying `payload` onto the heap.
+    pub fn enqueue_request_seq(
         &mut self,
         opcode: u16,
-        payload: &[u8],
+        payload_len: usize,
         now_ms: u64,
-    ) -> Result<GpuFirmwareRpcRequest, GpuSdkError> {
+    ) -> Result<GpuRpcSeq, GpuSdkError> {
         if opcode == 0 || opcode >= RPC_OP_PRIVILEGED_BASE || !self.is_opcode_allowed(opcode) {
             return Err(GpuSdkError::RpcOpcodeDenied(opcode));
         }
@@ -1845,12 +1846,23 @@ impl GpuFirmwareMailbox {
         if !self.caps.contains(req_cap) {
             return Err(GpuSdkError::RpcOpcodeDenied(opcode));
         }
-        if payload.len() > MAX_FIRMWARE_RPC_PAYLOAD {
-            return Err(GpuSdkError::RpcPayloadTooLarge(payload.len()));
+        if payload_len > MAX_FIRMWARE_RPC_PAYLOAD {
+            return Err(GpuSdkError::RpcPayloadTooLarge(payload_len));
         }
         let seq = GpuRpcSeq(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);
         self.pending.push_back((seq, now_ms));
+        Ok(seq)
+    }
+
+    /// Validates an outbound Ring-3 RPC request and assigns a monotonic correlation sequence ID.
+    pub fn enqueue_request(
+        &mut self,
+        opcode: u16,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<GpuFirmwareRpcRequest, GpuSdkError> {
+        let seq = self.enqueue_request_seq(opcode, payload.len(), now_ms)?;
         Ok(GpuFirmwareRpcRequest {
             seq,
             opcode,
@@ -1871,19 +1883,31 @@ impl GpuFirmwareMailbox {
         false
     }
 
+    /// Correlates and validates a firmware reply header against pending requests with zero
+    /// heap allocations.
+    pub fn complete_response_header(
+        &mut self,
+        expected_seq: GpuRpcSeq,
+        reply_seq: GpuRpcSeq,
+        reply_payload_len: usize,
+    ) -> Result<(), GpuSdkError> {
+        if reply_seq != expected_seq
+            || reply_payload_len > MAX_FIRMWARE_RPC_PAYLOAD
+            || !self.remove_pending(expected_seq)
+        {
+            self.remove_pending(expected_seq);
+            return Err(GpuSdkError::MalformedFirmwareReply(expected_seq));
+        }
+        Ok(())
+    }
+
     /// Correlates and validates a firmware reply against pending requests.
     pub fn receive_response(
         &mut self,
         expected_seq: GpuRpcSeq,
         reply: GpuFirmwareRpcResponse,
     ) -> Result<GpuFirmwareRpcResponse, GpuSdkError> {
-        if reply.seq != expected_seq
-            || reply.payload.len() > MAX_FIRMWARE_RPC_PAYLOAD
-            || !self.remove_pending(expected_seq)
-        {
-            self.remove_pending(expected_seq);
-            return Err(GpuSdkError::MalformedFirmwareReply(expected_seq));
-        }
+        self.complete_response_header(expected_seq, reply.seq, reply.payload.len())?;
         Ok(reply)
     }
 
@@ -2092,7 +2116,13 @@ impl SimulatedGpuDevice {
         Ok(())
     }
 
-    fn handle_rpc(&mut self, req: &GpuFirmwareRpcRequest) -> Option<GpuFirmwareRpcResponse> {
+    fn handle_rpc_into(
+        &mut self,
+        seq: GpuRpcSeq,
+        opcode: u16,
+        reply_out: &mut Vec<u8>,
+    ) -> Option<(GpuRpcSeq, u32)> {
+        reply_out.clear();
         match self.injection {
             GpuFaultInjection::NextRpcTimeout => {
                 self.injection = GpuFaultInjection::None;
@@ -2100,21 +2130,13 @@ impl SimulatedGpuDevice {
             }
             GpuFaultInjection::NextMalformedRpcReply => {
                 self.injection = GpuFaultInjection::None;
-                Some(GpuFirmwareRpcResponse {
-                    seq: GpuRpcSeq(req.seq.0.wrapping_add(999)),
-                    status: 0,
-                    payload: vec![0xDE, 0xAD],
-                })
+                reply_out.extend_from_slice(&[0xDE, 0xAD]);
+                Some((GpuRpcSeq(seq.0.wrapping_add(999)), 0))
             }
             _ => {
-                let mut reply_payload = Vec::with_capacity(8);
-                reply_payload.extend_from_slice(&self.sm_arch.boot0_id().to_le_bytes());
-                reply_payload.extend_from_slice(&(req.opcode as u32).to_le_bytes());
-                Some(GpuFirmwareRpcResponse {
-                    seq: req.seq,
-                    status: 0,
-                    payload: reply_payload,
-                })
+                reply_out.extend_from_slice(&self.sm_arch.boot0_id().to_le_bytes());
+                reply_out.extend_from_slice(&(opcode as u32).to_le_bytes());
+                Some((seq, 0))
             }
         }
     }
@@ -2936,6 +2958,21 @@ impl GpuDriverHarness {
         }
     }
 
+    /// Sends a capability-mediated GSP/firmware RPC request and writes its correlated reply
+    /// payload into `reply_out` with zero steady-state heap allocations.
+    pub fn send_firmware_rpc_into(
+        &mut self,
+        token: GpuCapabilityToken,
+        opcode: u16,
+        payload: &[u8],
+        now_ms: u64,
+        reply_out: &mut Vec<u8>,
+    ) -> Result<(GpuRpcSeq, u32), GpuSdkError> {
+        self.verify_active_token(token)?;
+        self.require_active_state()?;
+        self.send_firmware_rpc_into_inner(opcode, payload, now_ms, reply_out)
+    }
+
     /// Sends a capability-mediated GSP/firmware RPC request and validates its correlated reply.
     pub fn send_firmware_rpc(
         &mut self,
@@ -3172,15 +3209,16 @@ impl GpuDriverHarness {
         });
     }
 
-    fn send_firmware_rpc_inner(
+    fn send_firmware_rpc_into_inner(
         &mut self,
         opcode: u16,
         payload: &[u8],
         now_ms: u64,
-    ) -> Result<GpuFirmwareRpcResponse, GpuSdkError> {
+        reply_out: &mut Vec<u8>,
+    ) -> Result<(GpuRpcSeq, u32), GpuSdkError> {
         let mb = self.mailbox.as_mut().ok_or(GpuSdkError::GrantRevoked)?;
-        let req = match mb.enqueue_request(opcode, payload, now_ms) {
-            Ok(r) => r,
+        let seq = match mb.enqueue_request_seq(opcode, payload.len(), now_ms) {
+            Ok(s) => s,
             Err(err) => {
                 self.telemetry.rpc_denied += 1;
                 self.telemetry.total_unauthorized_denied += 1;
@@ -3188,21 +3226,37 @@ impl GpuDriverHarness {
             }
         };
         self.telemetry.rpc_sent += 1;
-        let Some(reply) = self.device.handle_rpc(&req) else {
-            return Err(GpuSdkError::RpcTimeout(req.seq));
+        let Some((reply_seq, status)) = self.device.handle_rpc_into(seq, opcode, reply_out) else {
+            return Err(GpuSdkError::RpcTimeout(seq));
         };
-        match mb.receive_response(req.seq, reply) {
-            Ok(valid) => {
+        match mb.complete_response_header(seq, reply_seq, reply_out.len()) {
+            Ok(()) => {
                 self.telemetry.rpc_completed += 1;
-                Ok(valid)
+                Ok((reply_seq, status))
             }
             Err(err) => {
                 self.telemetry.rpc_malformed += 1;
-                let fault = GpuFaultReason::MalformedFirmwareReply { seq: req.seq };
+                let fault = GpuFaultReason::MalformedFirmwareReply { seq };
                 self.enter_faulted(fault);
                 Err(err)
             }
         }
+    }
+
+    fn send_firmware_rpc_inner(
+        &mut self,
+        opcode: u16,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<GpuFirmwareRpcResponse, GpuSdkError> {
+        let mut reply_payload = Vec::with_capacity(8);
+        let (seq, status) =
+            self.send_firmware_rpc_into_inner(opcode, payload, now_ms, &mut reply_payload)?;
+        Ok(GpuFirmwareRpcResponse {
+            seq,
+            status,
+            payload: reply_payload,
+        })
     }
 
     fn push_receipt_parts(

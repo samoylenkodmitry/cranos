@@ -114,6 +114,39 @@ fn push_len_str_unchecked(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
+fn validate_spawn_fields(
+    program: &str,
+    home_subpath: &str,
+    mounts_csv: &str,
+    open_file: &str,
+    wine_exe: &str,
+    wine_workdir: &str,
+    wine_args: &str,
+) -> Result<usize, &'static str> {
+    if program.is_empty()
+        || program.len() > 48
+        || !program
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("invalid zygote program identifier");
+    }
+    for s in [program, home_subpath, mounts_csv, open_file] {
+        validate_zygote_str(s)?;
+    }
+    let mut len = 8 + program.len() + home_subpath.len() + mounts_csv.len() + open_file.len() + 4;
+    if !wine_exe.is_empty() || !wine_workdir.is_empty() || !wine_args.is_empty() {
+        for s in [wine_exe, wine_workdir, wine_args] {
+            validate_zygote_str(s)?;
+        }
+        len += 6 + wine_exe.len() + wine_workdir.len() + wine_args.len();
+    }
+    if ZYGOTE_HEADER_BYTES + len > MAX_ZYGOTE_MSG_BYTES {
+        return Err("zygote command exceeds max message size");
+    }
+    Ok(len)
+}
+
 fn encoded_command_payload_len(cmd: &ZygoteCommand) -> Result<usize, &'static str> {
     let payload_len = match cmd {
         ZygoteCommand::Spawn {
@@ -126,31 +159,15 @@ fn encoded_command_payload_len(cmd: &ZygoteCommand) -> Result<usize, &'static st
             wine_args,
             ..
         } => {
-            if program.is_empty()
-                || program.len() > 48
-                || !program
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            {
-                return Err("invalid zygote program identifier");
-            }
-            for s in [
-                program.as_str(),
-                home_subpath.as_str(),
-                mounts_csv.as_str(),
-                open_file.as_str(),
-            ] {
-                validate_zygote_str(s)?;
-            }
-            let mut len =
-                8 + program.len() + home_subpath.len() + mounts_csv.len() + open_file.len() + 4;
-            if !wine_exe.is_empty() || !wine_workdir.is_empty() || !wine_args.is_empty() {
-                for s in [wine_exe.as_str(), wine_workdir.as_str(), wine_args.as_str()] {
-                    validate_zygote_str(s)?;
-                }
-                len += 6 + wine_exe.len() + wine_workdir.len() + wine_args.len();
-            }
-            len
+            return validate_spawn_fields(
+                program,
+                home_subpath,
+                mounts_csv,
+                open_file,
+                wine_exe,
+                wine_workdir,
+                wine_args,
+            );
         }
         ZygoteCommand::Kill { .. } | ZygoteCommand::Focus { .. } | ZygoteCommand::Shutdown => 0,
         ZygoteCommand::OpenFile { grant_path, .. } => {
@@ -437,8 +454,9 @@ pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
     Ok(cmd)
 }
 
-/// Decodes a guest -> host [`ZygoteEvent`] sent via `HC_ZYGOTE_EVENT`.
-pub fn decode_event(frame: &[u8]) -> Result<ZygoteEvent, &'static str> {
+/// Decodes a guest -> host [`ZygoteEvent`] directly into `out`, reusing `Error.message`
+/// capacity for zero steady-state heap allocations.
+pub fn decode_event_into(frame: &[u8], out: &mut ZygoteEvent) -> Result<(), &'static str> {
     if frame.len() < ZYGOTE_HEADER_BYTES {
         return Err("zygote event frame too short");
     }
@@ -458,25 +476,56 @@ pub fn decode_event(frame: &[u8]) -> Result<ZygoteEvent, &'static str> {
     }
     let pay = &frame[ZYGOTE_HEADER_BYTES..ZYGOTE_HEADER_BYTES + pay_len];
     match op {
-        EVT_SPAWNED => Ok(ZygoteEvent::Spawned {
-            app_id,
-            guest_pid: arg0 as u32,
-            spawn_us: arg1,
-        }),
-        EVT_EXITED => Ok(ZygoteEvent::Exited {
-            app_id,
-            exit_code: arg0 as i32,
-        }),
+        EVT_SPAWNED => {
+            *out = ZygoteEvent::Spawned {
+                app_id,
+                guest_pid: arg0 as u32,
+                spawn_us: arg1,
+            };
+            Ok(())
+        }
+        EVT_EXITED => {
+            *out = ZygoteEvent::Exited {
+                app_id,
+                exit_code: arg0 as i32,
+            };
+            Ok(())
+        }
         EVT_ERROR => {
             let msg = core::str::from_utf8(pay).unwrap_or("zygote error");
-            Ok(ZygoteEvent::Error {
-                app_id,
-                errno: arg0 as i32,
-                message: String::from(msg),
-            })
+            match out {
+                ZygoteEvent::Error {
+                    app_id: d_id,
+                    errno,
+                    message,
+                } => {
+                    *d_id = app_id;
+                    *errno = arg0 as i32;
+                    message.clear();
+                    message.push_str(msg);
+                }
+                _ => {
+                    *out = ZygoteEvent::Error {
+                        app_id,
+                        errno: arg0 as i32,
+                        message: String::from(msg),
+                    };
+                }
+            }
+            Ok(())
         }
         _ => Err("unknown zygote event opcode"),
     }
+}
+
+/// Decodes a guest -> host [`ZygoteEvent`] sent via `HC_ZYGOTE_EVENT`.
+pub fn decode_event(frame: &[u8]) -> Result<ZygoteEvent, &'static str> {
+    let mut evt = ZygoteEvent::Exited {
+        app_id: 0,
+        exit_code: 0,
+    };
+    decode_event_into(frame, &mut evt)?;
+    Ok(evt)
 }
 
 /// Lifecycle state of one spawned application inside a shared Zygote host VM.
@@ -554,21 +603,48 @@ impl Default for ZygoteHostCaps {
 
 impl ZygoteHostCaps {
     pub fn from_entry(entry: &Entry) -> Self {
-        Self {
-            web: entry.web,
-            audio: entry.audio,
-            vfs_ro: entry.vfs_ro,
-            allow_grants: entry.allow_grants,
-            clipboard_policy: entry.clipboard_policy,
-            render: entry.render,
-            nvenc: entry.nvenc,
-            vrbus: entry.vrbus,
-            openvr: entry.openvr,
-            extra: entry.extra,
-            vr_grant: entry.vr_grant,
-            home_dir: entry.home_dir.clone(),
-            mounts: entry.mounts.clone(),
+        let mut caps = Self::default();
+        caps.copy_from_entry(entry);
+        caps
+    }
+
+    /// Copies all VM-level caps, home dir, and mounts from `entry` directly into `self`, reusing
+    /// existing `home_dir` and `mounts` capacities for zero steady-state heap allocations.
+    pub fn copy_from_entry(&mut self, entry: &Entry) {
+        self.web = entry.web;
+        self.audio = entry.audio;
+        self.vfs_ro = entry.vfs_ro;
+        self.allow_grants = entry.allow_grants;
+        self.clipboard_policy = entry.clipboard_policy;
+        self.render = entry.render;
+        self.nvenc = entry.nvenc;
+        self.vrbus = entry.vrbus;
+        self.openvr = entry.openvr;
+        self.extra = entry.extra;
+        self.vr_grant = entry.vr_grant;
+        match (&mut self.home_dir, &entry.home_dir) {
+            (Some(dst), Some(src)) => {
+                dst.clear();
+                dst.push_str(src);
+            }
+            (slot, Some(src)) => *slot = Some(String::from(src.as_str())),
+            (slot, None) => *slot = None,
         }
+        let target_len = entry.mounts.len();
+        self.mounts
+            .reserve(target_len.saturating_sub(self.mounts.len()));
+        for (i, src) in entry.mounts.iter().enumerate() {
+            if let Some(dst) = self.mounts.get_mut(i) {
+                dst.alias.clear();
+                dst.alias.push_str(&src.alias);
+                dst.host_path.clear();
+                dst.host_path.push_str(&src.host_path);
+                dst.mode = src.mode;
+            } else {
+                self.mounts.push(src.clone());
+            }
+        }
+        self.mounts.truncate(target_len);
     }
 
     /// Returns `true` strictly when `entry` matches all VM-level caps, home dir, and mounts
@@ -681,38 +757,186 @@ impl ZygoteGroupTable {
         }
     }
 
-    /// The state for the saved memory. `None` while the guest starts or ends a program: the copy would
-    /// miss it.
-    pub fn saved(&self) -> Option<SavedGroup> {
+    /// Captures the saveable group snapshot directly into `out`, reusing `out.apps` and inner
+    /// `SavedApp.{program, label}` `String` capacities for zero steady-state allocations.
+    /// Returns `false` without mutating `out` when the group is not cleanly saveable.
+    pub fn saved_into(&self, out: &mut SavedGroup) -> bool {
         if !self.ready || self.closing || !self.queue.is_empty() {
-            return None;
+            return false;
         }
         let mut active_count = 0usize;
         for app in &self.apps {
             if app.is_active() {
                 if app.state != ZygoteAppState::Running {
-                    return None;
+                    return false;
                 }
                 active_count += 1;
             }
         }
         if active_count == 0 {
-            return None;
+            return false;
         }
-        let mut apps = Vec::with_capacity(active_count);
+        out.capabilities = self.capabilities;
+        out.next_app_id = self.next_app_id;
+        out.apps
+            .reserve(active_count.saturating_sub(out.apps.len()));
+        let mut write = 0usize;
         for app in self.active_apps() {
-            apps.push(SavedApp {
-                app_id: app.app_id,
-                guest_pid: app.guest_pid,
-                program: app.program.clone(),
-                label: app.label.clone(),
-            });
+            if let Some(dst) = out.apps.get_mut(write) {
+                dst.app_id = app.app_id;
+                dst.guest_pid = app.guest_pid;
+                dst.program.clear();
+                dst.program.push_str(&app.program);
+                dst.label.clear();
+                dst.label.push_str(&app.label);
+            } else {
+                out.apps.push(SavedApp {
+                    app_id: app.app_id,
+                    guest_pid: app.guest_pid,
+                    program: app.program.clone(),
+                    label: app.label.clone(),
+                });
+            }
+            write += 1;
         }
-        Some(SavedGroup {
-            capabilities: self.capabilities,
-            next_app_id: self.next_app_id,
-            apps,
-        })
+        out.apps.truncate(write);
+        true
+    }
+
+    /// The state for the saved memory. `None` while the guest starts or ends a program: the copy would
+    /// miss it.
+    pub fn saved(&self) -> Option<SavedGroup> {
+        let mut out = SavedGroup::default();
+        self.saved_into(&mut out).then_some(out)
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::continue_from`] that reuses caller-provided
+    /// `scratch` and `self.apps` `ZygoteAppRecord` string capacities and stack-inline launch
+    /// tracking for up to [`MAX_ZYGOTE_APPS_PER_GROUP`] queued launches.
+    pub fn continue_from_into(
+        &mut self,
+        saved: &SavedGroup,
+        surface_id: u64,
+        prepared: bool,
+        scratch: &mut Vec<ZygoteAppRecord>,
+    ) -> Option<u32> {
+        let mut next = saved.next_app_id;
+        let old = saved.apps.len();
+        scratch.reserve(old.saturating_sub(scratch.len()));
+        for (i, app) in saved.apps.iter().enumerate() {
+            if let Some(dst) = scratch.get_mut(i) {
+                dst.app_id = app.app_id;
+                dst.surface_id = surface_id;
+                dst.catalog_index = None;
+                dst.program.clear();
+                dst.program.push_str(&app.program);
+                dst.label.clear();
+                dst.label.push_str(&app.label);
+                dst.guest_pid = app.guest_pid;
+                dst.spawn_us = 0;
+                dst.state = ZygoteAppState::Running;
+            } else {
+                scratch.push(ZygoteAppRecord {
+                    app_id: app.app_id,
+                    surface_id,
+                    catalog_index: None,
+                    program: app.program.clone(),
+                    label: app.label.clone(),
+                    guest_pid: app.guest_pid,
+                    spawn_us: 0,
+                    state: ZygoteAppState::Running,
+                });
+            }
+        }
+        scratch.truncate(old);
+
+        let mut asked_inline = [0u32; MAX_ZYGOTE_APPS_PER_GROUP];
+        let mut asked_inline_len = 0usize;
+        let mut asked_spill: Vec<u32> = Vec::new();
+        let mut numbers_inline = [(0u32, 0u32); MAX_ZYGOTE_APPS_PER_GROUP];
+        let mut numbers_inline_len = 0usize;
+        let mut numbers_spill: Vec<(u32, u32)> = Vec::new();
+        let mut shown = None;
+
+        let queued_len = self.queue.len();
+        for _ in 0..queued_len {
+            let Some(mut command) = self.queue.pop_front() else {
+                break;
+            };
+            match &mut command {
+                ZygoteCommand::Spawn {
+                    app_id,
+                    program,
+                    open_file,
+                    ..
+                } => {
+                    let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else {
+                        continue;
+                    };
+                    let mut record = self.apps.swap_remove(at);
+                    let running = scratch[..old]
+                        .iter_mut()
+                        .find(|app| app.program == *program);
+                    shown = running.as_ref().map(|running| running.app_id);
+                    if let Some(running) = running.filter(|_| open_file.is_empty()) {
+                        if asked_inline_len < MAX_ZYGOTE_APPS_PER_GROUP {
+                            asked_inline[asked_inline_len] = running.app_id;
+                            asked_inline_len += 1;
+                        } else {
+                            asked_spill.push(running.app_id);
+                        }
+                        if numbers_inline_len < MAX_ZYGOTE_APPS_PER_GROUP {
+                            numbers_inline[numbers_inline_len] = (*app_id, running.app_id);
+                            numbers_inline_len += 1;
+                        } else {
+                            numbers_spill.push((*app_id, running.app_id));
+                        }
+                        running.catalog_index = record.catalog_index;
+                        running.label = record.label;
+                        continue;
+                    }
+                    if numbers_inline_len < MAX_ZYGOTE_APPS_PER_GROUP {
+                        numbers_inline[numbers_inline_len] = (*app_id, next);
+                        numbers_inline_len += 1;
+                    } else {
+                        numbers_spill.push((*app_id, next));
+                    }
+                    (record.app_id, *app_id) = (next, next);
+                    next = next.saturating_add(1);
+                    scratch.push(record);
+                }
+                ZygoteCommand::Kill { app_id }
+                | ZygoteCommand::Focus { app_id }
+                | ZygoteCommand::OpenFile { app_id, .. } => {
+                    let mapped = numbers_inline[..numbers_inline_len]
+                        .iter()
+                        .chain(numbers_spill.iter())
+                        .find(|(before, _)| before == app_id)
+                        .map(|(_, new)| *new);
+                    let Some(new) = mapped else {
+                        continue;
+                    };
+                    *app_id = new;
+                }
+                ZygoteCommand::Shutdown => {}
+            }
+            self.queue.push_back(command);
+        }
+        if prepared {
+            // The new programs start first, because the guest ends with its last program.
+            for app in &scratch[..old] {
+                let id = app.app_id;
+                let was_asked =
+                    asked_inline[..asked_inline_len].contains(&id) || asked_spill.contains(&id);
+                if !was_asked {
+                    self.queue.push_back(ZygoteCommand::Kill { app_id: id });
+                }
+            }
+        }
+        core::mem::swap(&mut self.apps, scratch);
+        self.next_app_id = next;
+        self.mark_ready(saved.capabilities);
+        shown
     }
 
     /// The guest continues with these programs. A launch that waits for the guest gets a number after them.
@@ -725,77 +949,8 @@ impl ZygoteGroupTable {
         surface_id: u64,
         prepared: bool,
     ) -> Option<u32> {
-        let mut next = saved.next_app_id;
-        let mut apps: Vec<ZygoteAppRecord> = saved
-            .apps
-            .iter()
-            .map(|app| ZygoteAppRecord {
-                app_id: app.app_id,
-                surface_id,
-                catalog_index: None,
-                program: app.program.clone(),
-                label: app.label.clone(),
-                guest_pid: app.guest_pid,
-                spawn_us: 0,
-                state: ZygoteAppState::Running,
-            })
-            .collect();
-        let old = apps.len();
-        let mut asked = Vec::new();
-        let mut shown = None;
-        // The number of each waiting launch before and after.
-        let mut numbers = Vec::new();
-        for mut command in core::mem::take(&mut self.queue) {
-            match &mut command {
-                ZygoteCommand::Spawn {
-                    app_id,
-                    program,
-                    open_file,
-                    ..
-                } => {
-                    let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else {
-                        continue;
-                    };
-                    let mut record = self.apps.swap_remove(at);
-                    let running = apps[..old].iter_mut().find(|app| app.program == *program);
-                    shown = running.as_ref().map(|running| running.app_id);
-                    if let Some(running) = running.filter(|_| open_file.is_empty()) {
-                        asked.push(running.app_id);
-                        numbers.push((*app_id, running.app_id));
-                        running.catalog_index = record.catalog_index;
-                        running.label = record.label;
-                        continue;
-                    }
-                    numbers.push((*app_id, next));
-                    (record.app_id, *app_id) = (next, next);
-                    next = next.saturating_add(1);
-                    apps.push(record);
-                }
-                ZygoteCommand::Kill { app_id }
-                | ZygoteCommand::Focus { app_id }
-                | ZygoteCommand::OpenFile { app_id, .. } => {
-                    let Some((_, new)) = numbers.iter().find(|(before, _)| before == app_id) else {
-                        continue;
-                    };
-                    *app_id = *new;
-                }
-                ZygoteCommand::Shutdown => {}
-            }
-            self.queue.push_back(command);
-        }
-        if prepared {
-            // The new programs start first, because the guest ends with its last program.
-            let others = apps[..old]
-                .iter()
-                .map(|app| app.app_id)
-                .filter(|id| !asked.contains(id));
-            self.queue
-                .extend(others.map(|app_id| ZygoteCommand::Kill { app_id }));
-        }
-        self.apps = apps;
-        self.next_app_id = next;
-        self.mark_ready(saved.capabilities);
-        shown
+        let mut scratch = Vec::with_capacity(saved.apps.len());
+        self.continue_from_into(saved, surface_id, prepared, &mut scratch)
     }
 
     pub fn mark_ready(&mut self, capabilities: u32) {
@@ -918,6 +1073,16 @@ impl ZygoteGroupTable {
         if self.active_app_count() >= MAX_ZYGOTE_APPS_PER_GROUP {
             return Err("zygote group app limit reached");
         }
+        // Validate wire bounds before cloning `program` or bumping `next_app_id`.
+        let _ = validate_spawn_fields(
+            &program,
+            &home_subpath,
+            &mounts_csv,
+            &open_file,
+            &wine_exe,
+            &wine_workdir,
+            &wine_args,
+        )?;
         let app_id = self.next_app_id;
         self.next_app_id = self.next_app_id.saturating_add(1);
         let cmd = ZygoteCommand::Spawn {
@@ -933,8 +1098,6 @@ impl ZygoteGroupTable {
             wine_workdir,
             wine_args,
         };
-        // Validate wire encoding before mutating state without temporary payload allocations.
-        let _ = encoded_command_payload_len(&cmd)?;
         self.queue.push_back(cmd);
         self.apps.push(ZygoteAppRecord {
             app_id,

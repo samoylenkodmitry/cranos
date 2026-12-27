@@ -8,7 +8,7 @@ use std::rc::Rc;
 use cranpose::prelude::*;
 use cranpose::text::AnnotatedString;
 
-use crate::controls::{ButtonKind, PushButton, Separator};
+use crate::controls::{ButtonKind, PushButtonStr, Separator};
 use crate::theme::{code, palette, radius, size, space, strong, text};
 
 const MAX_BLOCKS: usize = 120;
@@ -42,15 +42,22 @@ enum RenderBlock {
         text: AnnotatedString,
     },
     Code {
+        #[cfg(test)]
         lang: Cow<'static, str>,
+        lang_label: AnnotatedString,
         runnable: bool,
         snippet: Rc<Snippet>,
         lines: Rc<[AnnotatedString]>,
     },
     Bullet {
+        #[cfg(test)]
         marker: BulletMarker,
+        marker_text: AnnotatedString,
+        #[cfg(test)]
         lead: Option<AnnotatedString>,
+        #[cfg(test)]
         body: AnnotatedString,
+        rendered: AnnotatedString,
     },
     Quote(AnnotatedString),
     Table {
@@ -327,7 +334,43 @@ fn split_bold_lead_annotated(
     (None, body)
 }
 
-fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
+fn build_bullet_block(
+    marker: BulletMarker,
+    lead: Option<AnnotatedString>,
+    body: AnnotatedString,
+    label_color: Color,
+    base: f32,
+) -> RenderBlock {
+    let marker_text = if marker.is_bullet() {
+        AnnotatedString::from("\u{2022}")
+    } else {
+        AnnotatedString::from(marker.as_str())
+    };
+    let rendered = if let Some(ref lead_text) = lead {
+        let mut line = AnnotatedString::builder()
+            .push_style(strong(label_color, base).span_style)
+            .append(lead_text.text())
+            .pop();
+        if !body.text().is_empty() {
+            line = line.append(" ");
+        }
+        line.append(body.text()).to_annotated_string()
+    } else {
+        body.clone()
+    };
+    RenderBlock::Bullet {
+        #[cfg(test)]
+        marker,
+        marker_text,
+        #[cfg(test)]
+        lead,
+        #[cfg(test)]
+        body,
+        rendered,
+    }
+}
+
+fn parse_markdown_render(src: &str, label_color: Color, base: f32) -> Vec<RenderBlock> {
     let mut lines = src.lines().peekable();
     let mut blocks = Vec::with_capacity(8);
     let mut scratch = String::with_capacity(128);
@@ -372,13 +415,20 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
                 _ => "cs",
             };
             let runnable = lang_is_runnable(&lang);
+            let lang_label = if lang.is_empty() {
+                AnnotatedString::from("code")
+            } else {
+                AnnotatedString::from(lang.as_ref())
+            };
             let snippet = Rc::new(Snippet {
                 code,
                 is_asm,
                 ending,
             });
             blocks.push(RenderBlock::Code {
+                #[cfg(test)]
                 lang,
+                lang_label,
                 runnable,
                 snippet,
                 lines: Rc::from(code_lines),
@@ -461,18 +511,20 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
             .or_else(|| trimmed.strip_prefix("+ "))
         {
             let (lead, body) = split_bold_lead_annotated(b, &mut scratch);
-            blocks.push(RenderBlock::Bullet {
-                marker: BulletMarker::BULLET,
+            blocks.push(build_bullet_block(
+                BulletMarker::BULLET,
                 lead,
                 body,
-            });
+                label_color,
+                base,
+            ));
             continue;
         }
 
         // Ordered numbered list (`1. `, `2) `)
         if let Some((marker, rest)) = parse_numbered_prefix(trimmed) {
             let (lead, body) = split_bold_lead_annotated(rest, &mut scratch);
-            blocks.push(RenderBlock::Bullet { marker, lead, body });
+            blocks.push(build_bullet_block(marker, lead, body, label_color, base));
             continue;
         }
 
@@ -518,7 +570,7 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
 
 #[cfg(test)]
 fn parse_markdown(src: &str) -> Vec<Block> {
-    parse_markdown_render(src)
+    parse_markdown_render(src, Color::WHITE, size::BODY)
         .into_iter()
         .map(|block| match block {
             RenderBlock::Heading { level, text } => Block::Heading {
@@ -529,7 +581,9 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 lang: lang.into_owned(),
                 code: snippet.code.clone(),
             },
-            RenderBlock::Bullet { marker, lead, body } => Block::Bullet {
+            RenderBlock::Bullet {
+                marker, lead, body, ..
+            } => Block::Bullet {
                 marker: String::from(marker.as_str()),
                 lead: lead.map(|l| String::from(l.text())),
                 body: String::from(body.text()),
@@ -720,23 +774,46 @@ pub struct CodeActions {
     pub open: Rc<dyn Fn(&Snippet)>,
 }
 
+struct DocumentCache {
+    source: String,
+    label_color: Color,
+    base_bits: u32,
+    blocks: Rc<[RenderBlock]>,
+}
+
 /// Document in the type size `base`.
 #[composable(no_skip)]
 pub fn Document(source: String, base: f32, actions: CodeActions) {
-    let cache = remember(|| RefCell::new(Option::<(String, Rc<[RenderBlock]>)>::None));
+    let label_color = palette().label;
+    let base_bits = base.to_bits();
+    let cache = remember(|| RefCell::new(Option::<DocumentCache>::None));
     let blocks = cache.with(|cell| {
         let mut slot = cell.borrow_mut();
         match slot.as_mut() {
-            Some((cached_src, cached_blocks)) if *cached_src == source => Rc::clone(cached_blocks),
-            Some((cached_src, cached_blocks)) => {
-                cached_src.clear();
-                cached_src.push_str(&source);
-                *cached_blocks = Rc::from(parse_markdown_render(&source));
-                Rc::clone(cached_blocks)
+            Some(cached)
+                if cached.source == source
+                    && cached.label_color == label_color
+                    && cached.base_bits == base_bits =>
+            {
+                Rc::clone(&cached.blocks)
+            }
+            Some(cached) => {
+                cached.source.clear();
+                cached.source.push_str(&source);
+                cached.label_color = label_color;
+                cached.base_bits = base_bits;
+                cached.blocks = Rc::from(parse_markdown_render(&source, label_color, base));
+                Rc::clone(&cached.blocks)
             }
             None => {
-                let parsed: Rc<[RenderBlock]> = Rc::from(parse_markdown_render(&source));
-                *slot = Some((source, Rc::clone(&parsed)));
+                let parsed: Rc<[RenderBlock]> =
+                    Rc::from(parse_markdown_render(&source, label_color, base));
+                *slot = Some(DocumentCache {
+                    source,
+                    label_color,
+                    base_bits,
+                    blocks: Rc::clone(&parsed),
+                });
                 parsed
             }
         }
@@ -777,35 +854,24 @@ fn draw(blocks: &Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeActio
                     .padding_each(space::XS, 0.0, 0.0, 0.0),
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
-                    let RenderBlock::Bullet { marker, lead, body } = &blocks[index] else {
+                    let RenderBlock::Bullet {
+                        marker_text,
+                        rendered,
+                        ..
+                    } = &blocks[index]
+                    else {
                         return;
                     };
-                    if marker.is_bullet() {
-                        Text("\u{2022}", Modifier::empty(), text(p.label_secondary, base));
-                    } else {
-                        Text(
-                            String::from(marker.as_str()),
-                            Modifier::empty(),
-                            text(p.label_secondary, base),
-                        );
-                    }
-                    if let Some(lead) = lead {
-                        let mut line = AnnotatedString::builder()
-                            .push_style(strong(p.label, base).span_style)
-                            .append(lead.text())
-                            .pop();
-                        if !body.text().is_empty() {
-                            line = line.append(" ");
-                        }
-                        let line = line.append(body.text()).to_annotated_string();
-                        Text(line, Modifier::empty().weight(1.0), text(p.label, base));
-                    } else {
-                        Text(
-                            body.clone(),
-                            Modifier::empty().weight(1.0),
-                            text(p.label, base),
-                        );
-                    }
+                    Text(
+                        marker_text.clone(),
+                        Modifier::empty(),
+                        text(p.label_secondary, base),
+                    );
+                    Text(
+                        rendered.clone(),
+                        Modifier::empty().weight(1.0),
+                        text(p.label, base),
+                    );
                 },
             );
         }
@@ -862,7 +928,7 @@ fn code_card(blocks: Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeA
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     let RenderBlock::Code {
-                        lang,
+                        lang_label,
                         runnable,
                         snippet,
                         ..
@@ -870,43 +936,21 @@ fn code_card(blocks: Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeA
                     else {
                         return;
                     };
-                    match lang {
-                        Cow::Borrowed("") => {
-                            Text(
-                                "code",
-                                Modifier::empty().weight(1.0),
-                                text(p.label_secondary, size::SMALL),
-                            );
-                        }
-                        Cow::Borrowed(static_lang) => {
-                            Text(
-                                *static_lang,
-                                Modifier::empty().weight(1.0),
-                                text(p.label_secondary, size::SMALL),
-                            );
-                        }
-                        Cow::Owned(custom_lang) => {
-                            Text(
-                                custom_lang.clone(),
-                                Modifier::empty().weight(1.0),
-                                text(p.label_secondary, size::SMALL),
-                            );
-                        }
-                    }
+                    Text(
+                        lang_label.clone(),
+                        Modifier::empty().weight(1.0),
+                        text(p.label_secondary, size::SMALL),
+                    );
                     if *runnable {
                         let (run, code) = (Rc::clone(&actions.run), Rc::clone(snippet));
-                        PushButton(
-                            "code:run".into(),
-                            "Run".into(),
-                            ButtonKind::Normal,
-                            true,
-                            move || run(&code),
-                        );
+                        PushButtonStr("code:run", "Run", ButtonKind::Normal, true, move || {
+                            run(&code)
+                        });
                     }
                     let (open, code) = (Rc::clone(&actions.open), Rc::clone(snippet));
-                    PushButton(
-                        "code:open".into(),
-                        "Open in Editor".into(),
+                    PushButtonStr(
+                        "code:open",
+                        "Open in Editor",
                         ButtonKind::Normal,
                         true,
                         move || open(&code),

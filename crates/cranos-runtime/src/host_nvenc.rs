@@ -18,26 +18,25 @@
 //!   (blocking `INIT` and `RENDERER_DRAIN` until explicit `FREE_HOST_SLOT` completes), and
 //!   unconditional handle invalidation on GPU-service VM loss before memory reclamation.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gpu_protocol::{
     AllocHostSlotRespRef, BitstreamPool, Frame, FrameHeader, FrameRef, InlineWireFrame,
-    MAX_HOST_NVENC_SLOT_BYTES, MAX_HOST_NVENC_SLOTS, MAX_PAYLOAD, NvencEncodeRespRef,
-    NvencInitReq, Opcode, ServiceBackingRegions, WireStatus, drain_inline_frames_into,
+    MAX_HOST_NVENC_SLOT_BYTES, MAX_HOST_NVENC_SLOTS, MAX_PAYLOAD, NvencEncodeRespRef, NvencInitReq,
+    Opcode, ServiceBackingRegions, WireStatus, drain_inline_frames_into,
     pack_nvenc_alloc_host_slot, pack_nvenc_encode_host_slot, pack_nvenc_free_host_slot,
     pack_nvenc_init, pack_nvenc_read_chunk, pack_nvenc_shutdown, push_hex_u64_prefixed,
     validate_host_slot_pfn_chunks,
 };
-use crate::openai_sse::push_u64_dec;
 use crate::gpu_service::{
-    HOST_NVENC_CHANNELS, host_nvenc_channel_gen, host_nvenc_channel_index,
-    is_host_nvenc_generation,
+    HOST_NVENC_CHANNELS, host_nvenc_channel_gen, host_nvenc_channel_index, is_host_nvenc_generation,
 };
 use crate::npt_plan::PAGE_4K;
 use crate::nvenc_bridge::{MAX_NVENC_BITSTREAM, NVENC_FLAG_FORCE_IDR};
+use crate::openai_sse::push_u64_dec;
 
 /// High-bit sequence prefix reserved exclusively for host NVENC channels on `"CGPU"`.
 ///
@@ -283,10 +282,7 @@ impl HostChannel {
     }
 
     fn has_active_writers(&self) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|slot| slot.writer_active)
+        self.slots.iter().flatten().any(|slot| slot.writer_active)
     }
 
     fn orphan_live_slots(&mut self) {
@@ -308,8 +304,8 @@ pub struct HostNvencPool {
     draining: bool,
     next_seq: u64,
     channels: [HostChannel; HOST_NVENC_CHANNELS],
-    pinned_ranges: BTreeMap<u64, Range<u64>>,
-    seen_slot_generations: BTreeSet<u64>,
+    pinned_ranges: Vec<Range<u64>>,
+    seen_slot_generations: Vec<u64>,
     tx_frames: VecDeque<InlineWireFrame>,
     events: VecDeque<HostNvencEvent>,
 }
@@ -336,8 +332,8 @@ impl HostNvencPool {
                 HostChannel::new(),
                 HostChannel::new(),
             ],
-            pinned_ranges: BTreeMap::new(),
-            seen_slot_generations: BTreeSet::new(),
+            pinned_ranges: Vec::new(),
+            seen_slot_generations: Vec::new(),
             tx_frames: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -495,10 +491,9 @@ impl HostNvencPool {
 
     /// Pops the oldest completion event matching `channel` (or `ServiceLost`).
     pub fn pop_channel_event(&mut self, channel: usize) -> Option<HostNvencEvent> {
-        let pos = self
-            .events
-            .iter()
-            .position(|ev| ev.channel() == Some(channel) || matches!(ev, HostNvencEvent::ServiceLost))?;
+        let pos = self.events.iter().position(|ev| {
+            ev.channel() == Some(channel) || matches!(ev, HostNvencEvent::ServiceLost)
+        })?;
         self.events.remove(pos)
     }
 
@@ -510,8 +505,7 @@ impl HostNvencPool {
         if !self.is_nvenc_available() {
             return Err(String::from("host NVENC co-processor is not available"));
         }
-        let cgen = host_nvenc_channel_gen(channel)
-            .ok_or_else(|| err_invalid_channel(channel))?;
+        let cgen = host_nvenc_channel_gen(channel).ok_or_else(|| err_invalid_channel(channel))?;
         if !valid_init_req(req) {
             return Err(String::from("invalid host NVENC init parameters"));
         }
@@ -546,8 +540,7 @@ impl HostNvencPool {
         if !self.is_nvenc_available() {
             return Err(String::from("host NVENC co-processor is not available"));
         }
-        let cgen = host_nvenc_channel_gen(channel)
-            .ok_or_else(|| err_invalid_channel(channel))?;
+        let cgen = host_nvenc_channel_gen(channel).ok_or_else(|| err_invalid_channel(channel))?;
         if slot_id >= MAX_HOST_NVENC_SLOTS {
             return Err(err_slot_exceeds(slot_id));
         }
@@ -625,7 +618,11 @@ impl HostNvencPool {
         if matches!(ch.pending, Some(PendingHostOp::Shutdown { .. })) {
             return Err(err_channel_msg(channel, " is shutting down"));
         }
-        if ch.pending.as_ref().is_some_and(|op| op.is_encoding_slot(slot_id)) {
+        if ch
+            .pending
+            .as_ref()
+            .is_some_and(|op| op.is_encoding_slot(slot_id))
+        {
             return Err(err_channel_slot_msg(
                 channel,
                 slot_id,
@@ -706,8 +703,7 @@ impl HostNvencPool {
         if !self.is_nvenc_available() {
             return Err(String::from("host NVENC co-processor is not available"));
         }
-        let cgen = host_nvenc_channel_gen(channel)
-            .ok_or_else(|| err_invalid_channel(channel))?;
+        let cgen = host_nvenc_channel_gen(channel).ok_or_else(|| err_invalid_channel(channel))?;
         if slot_id >= MAX_HOST_NVENC_SLOTS {
             return Err(err_slot_exceeds(slot_id));
         }
@@ -759,8 +755,7 @@ impl HostNvencPool {
         if self.service_dead {
             return Err(String::from("GPU-service micro-VM is dead"));
         }
-        let cgen = host_nvenc_channel_gen(channel)
-            .ok_or_else(|| err_invalid_channel(channel))?;
+        let cgen = host_nvenc_channel_gen(channel).ok_or_else(|| err_invalid_channel(channel))?;
         if slot_id >= MAX_HOST_NVENC_SLOTS {
             return Err(err_slot_exceeds(slot_id));
         }
@@ -808,8 +803,7 @@ impl HostNvencPool {
         if self.service_dead {
             return Err(String::from("GPU-service micro-VM is dead"));
         }
-        let cgen = host_nvenc_channel_gen(channel)
-            .ok_or_else(|| err_invalid_channel(channel))?;
+        let cgen = host_nvenc_channel_gen(channel).ok_or_else(|| err_invalid_channel(channel))?;
         let ch = &self.channels[channel];
         if ch.pending.is_some() {
             return Err(err_channel_msg(channel, " already has an op in flight"));
@@ -897,14 +891,29 @@ impl HostNvencPool {
             if let Some(op) = ch.pending.take() {
                 let err = String::from("GPU-service micro-VM exited");
                 match op {
-                    PendingHostOp::Init { .. } => self.events.push_back(
-                        HostNvencEvent::Initialized { channel, result: Err(err) },
-                    ),
-                    PendingHostOp::Alloc { slot_id, .. } => self.events.push_back(
-                        HostNvencEvent::SlotAllocated { channel, slot_id, result: Err(err) },
-                    ),
-                    PendingHostOp::Encode { slot_id, frame_index, .. }
-                    | PendingHostOp::EncodeChunks { slot_id, frame_index, .. } => {
+                    PendingHostOp::Init { .. } => {
+                        self.events.push_back(HostNvencEvent::Initialized {
+                            channel,
+                            result: Err(err),
+                        })
+                    }
+                    PendingHostOp::Alloc { slot_id, .. } => {
+                        self.events.push_back(HostNvencEvent::SlotAllocated {
+                            channel,
+                            slot_id,
+                            result: Err(err),
+                        })
+                    }
+                    PendingHostOp::Encode {
+                        slot_id,
+                        frame_index,
+                        ..
+                    }
+                    | PendingHostOp::EncodeChunks {
+                        slot_id,
+                        frame_index,
+                        ..
+                    } => {
                         self.events.push_back(HostNvencEvent::Encoded {
                             channel,
                             slot_id,
@@ -922,9 +931,12 @@ impl HostNvencPool {
                         slot_generation,
                         result: Err(err),
                     }),
-                    PendingHostOp::Shutdown { .. } => self.events.push_back(
-                        HostNvencEvent::Shutdown { channel, result: Err(err) },
-                    ),
+                    PendingHostOp::Shutdown { .. } => {
+                        self.events.push_back(HostNvencEvent::Shutdown {
+                            channel,
+                            result: Err(err),
+                        })
+                    }
                 }
             }
             ch.session = None;
@@ -1226,7 +1238,12 @@ impl HostNvencPool {
                 if status == Some(WireStatus::Ok) && frame.payload.is_empty() {
                     if let Some(slot) = self.channels[channel].slots[slot_id as usize].take() {
                         for range in &slot.host_ranges {
-                            self.pinned_ranges.remove(&range.start);
+                            if let Ok(pos) = self
+                                .pinned_ranges
+                                .binary_search_by_key(&range.start, |r| r.start)
+                            {
+                                self.pinned_ranges.remove(pos);
+                            }
                         }
                     }
                     let _ = page_hook(HostPageOp::Release {
@@ -1292,7 +1309,16 @@ impl HostNvencPool {
             .as_ref()
             .ok_or_else(|| String::from("GPU-service RAM backing not attached"))?;
         let resp = AllocHostSlotRespRef::decode(payload)?;
-        if self.seen_slot_generations.contains(&resp.slot_generation) {
+        let seen_dup = match self.seen_slot_generations.last() {
+            Some(&last) if resp.slot_generation > last => false,
+            Some(&last) if resp.slot_generation == last => true,
+            Some(_) => self
+                .seen_slot_generations
+                .binary_search(&resp.slot_generation)
+                .is_ok(),
+            None => false,
+        };
+        if seen_dup {
             let mut msg = String::with_capacity(56);
             msg.push_str("ALLOC_HOST_SLOT reused duplicate slot_generation ");
             push_u64_dec(&mut msg, resp.slot_generation);
@@ -1300,19 +1326,21 @@ impl HostNvencPool {
         }
         let host_ranges = validate_host_slot_pfn_chunks(backing, expected_size, &resp)?;
         for range in &host_ranges {
-            if let Some((_, existing)) = self.pinned_ranges.range(..range.end).next_back()
-                && existing.end > range.start
-            {
-                let mut msg = String::with_capacity(96);
-                msg.push_str("ALLOC_HOST_SLOT host range ");
-                push_hex_u64_prefixed(&mut msg, range.start);
-                msg.push_str("..");
-                push_hex_u64_prefixed(&mut msg, range.end);
-                msg.push_str(" overlaps existing host pin ");
-                push_hex_u64_prefixed(&mut msg, existing.start);
-                msg.push_str("..");
-                push_hex_u64_prefixed(&mut msg, existing.end);
-                return Err(msg);
+            let pos = self.pinned_ranges.partition_point(|r| r.start < range.end);
+            if pos > 0 {
+                let existing = &self.pinned_ranges[pos - 1];
+                if existing.end > range.start {
+                    let mut msg = String::with_capacity(96);
+                    msg.push_str("ALLOC_HOST_SLOT host range ");
+                    push_hex_u64_prefixed(&mut msg, range.start);
+                    msg.push_str("..");
+                    push_hex_u64_prefixed(&mut msg, range.end);
+                    msg.push_str(" overlaps existing host pin ");
+                    push_hex_u64_prefixed(&mut msg, existing.start);
+                    msg.push_str("..");
+                    push_hex_u64_prefixed(&mut msg, existing.end);
+                    return Err(msg);
+                }
             }
         }
         page_hook(HostPageOp::Reserve {
@@ -1321,10 +1349,27 @@ impl HostNvencPool {
             slot_generation: resp.slot_generation,
             host_ranges: &host_ranges,
         })?;
+        self.pinned_ranges.reserve(host_ranges.len());
         for range in &host_ranges {
-            self.pinned_ranges.insert(range.start, range.clone());
+            let pos = self
+                .pinned_ranges
+                .partition_point(|r| r.start < range.start);
+            self.pinned_ranges.insert(pos, range.clone());
         }
-        self.seen_slot_generations.insert(resp.slot_generation);
+        match self.seen_slot_generations.last() {
+            Some(&last) if resp.slot_generation > last => {
+                self.seen_slot_generations.push(resp.slot_generation);
+            }
+            None => self.seen_slot_generations.push(resp.slot_generation),
+            Some(_) => {
+                if let Err(pos) = self
+                    .seen_slot_generations
+                    .binary_search(&resp.slot_generation)
+                {
+                    self.seen_slot_generations.insert(pos, resp.slot_generation);
+                }
+            }
+        }
         let mapped_size = resp.map.mapped_size;
         let slot_generation = resp.slot_generation;
         self.channels[channel].slots[slot_id as usize] = Some(HostSlot {
@@ -1394,8 +1439,10 @@ impl HostNvencPool {
     fn push_op_error(&mut self, channel: usize, op: &PendingHostOp, err: String) {
         match op {
             PendingHostOp::Init { .. } => {
-                self.events
-                    .push_back(HostNvencEvent::Initialized { channel, result: Err(err) });
+                self.events.push_back(HostNvencEvent::Initialized {
+                    channel,
+                    result: Err(err),
+                });
             }
             PendingHostOp::Alloc { slot_id, .. } => {
                 self.events.push_back(HostNvencEvent::SlotAllocated {
@@ -1437,8 +1484,10 @@ impl HostNvencPool {
                 });
             }
             PendingHostOp::Shutdown { .. } => {
-                self.events
-                    .push_back(HostNvencEvent::Shutdown { channel, result: Err(err) });
+                self.events.push_back(HostNvencEvent::Shutdown {
+                    channel,
+                    result: Err(err),
+                });
             }
         }
     }
@@ -1488,7 +1537,9 @@ pub fn write_scatter_gather_rows(
         .ok_or_else(|| String::from("destination pixel size overflows usize"))?;
     let total_spans: u64 = host_ranges
         .iter()
-        .try_fold(0u64, |acc, r| acc.checked_add(r.end.saturating_sub(r.start)))
+        .try_fold(0u64, |acc, r| {
+            acc.checked_add(r.end.saturating_sub(r.start))
+        })
         .ok_or_else(|| String::from("host span total length overflows u64"))?;
     if (total_dst as u64) > total_spans {
         let mut msg = String::with_capacity(72);

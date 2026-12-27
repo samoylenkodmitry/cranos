@@ -159,6 +159,7 @@ pub mod vr_stream_policy;
 pub mod vtx_autonomous_loop_updates_tray;
 pub mod vtx_bootstrap_driver_sandbox;
 pub mod vtx_devices;
+pub mod vtx_direct_blk_eject_glx_gpuidle_gate;
 pub mod vtx_ept;
 pub mod vtx_fs_pool;
 pub mod vtx_gpu_shared_arbiter_capture;

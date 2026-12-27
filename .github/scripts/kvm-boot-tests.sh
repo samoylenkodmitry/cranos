@@ -269,6 +269,7 @@ programs() {
 
 workers() {
   queue_boot llm_offbsp "${efi[@]}"
+  queue_boot model_boot_activation "${efi[@]}"
   queue_boot system_config "${efi[@]}"
   queue_boot intents "${efi[@]}"
   drain_parallel 2

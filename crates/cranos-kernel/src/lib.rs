@@ -4336,6 +4336,7 @@ fn kernel_main(
         if active_api.is_none()
             && session.as_ref().is_some_and(|s| !s.is_busy())
             && let Some((conn_idx, req)) = net::take_pending_api_prompt()
+            && net::is_api_conn_alive(conn_idx)
             && let Some(sess) = session.as_mut()
         {
             let (default_think, default_max) = {

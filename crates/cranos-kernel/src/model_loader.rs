@@ -580,6 +580,10 @@ impl ActiveModelLoad {
         crate::render_cranpose_frame(ui, hw_fb, show_cursor);
         while loader.is_active() {
             cpu::poll_rate();
+            crate::ps2::poll();
+            crate::xhci::poll();
+            crate::i2c_hid::poll();
+            input::poll_serial();
             nvme::background::poll();
             let _ = tools::poll_guest();
             fb::pump_live_mid_inference();
@@ -688,8 +692,13 @@ impl ActiveModelLoad {
                         }
                         None => {
                             net::set_model_loading(false);
+                            net::set_queued_prompt_pending(false);
+                            if session.is_none() {
+                                net::cancel_pending_api_prompt("Model not found");
+                            }
                             {
                                 let mut s = shared.borrow_mut();
+                                s.queued_prompt.cancel();
                                 s.loading_progress = None;
                                 s.notify();
                             }

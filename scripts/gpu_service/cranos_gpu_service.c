@@ -58,6 +58,7 @@
 #include "venus_display.h"
 #include "display_link.h"
 #include "worker_user.h"
+#include "shader_store.h"
 #include "gpu_telemetry.h"
 
 static struct gpu_telemetry_state g_telemetry;
@@ -584,8 +585,10 @@ static bool display_drained(void) {
     return true;
 }
 
-static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint32_t offered) {
-    if (!take_user(WORKER_USER(client_gen))) {
+static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint32_t offered,
+                              const struct shader_store *shaders) {
+    if ((shaders && !shader_store_use(shaders))
+        || !take_user(shaders ? shader_store_user(shaders) : WORKER_USER(client_gen))) {
         perror("cranos_gpu_service: user of a worker");
         _exit(3);
     }
@@ -1002,6 +1005,7 @@ struct nvenc_link {
 
 struct client_slot {
     struct nvenc_link *encoder;
+    struct shader_store *shaders;
     struct host_pool *host;
     bool in_use;
     bool dead;
@@ -1360,6 +1364,13 @@ static bool nvenc_drain_complete(void) {
               && reply.status == CRANOS_NVENC_OK && reply.payload_len == 0;
     close(fd);
     return ok;
+}
+
+static bool shader_store_in_use(const struct shader_store *store) {
+    for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
+        if (g_clients[i].in_use && g_clients[i].shaders == store) return true;
+    }
+    return false;
 }
 
 static bool client_has_quarantined_worker(uint32_t gen) {
@@ -1757,7 +1768,7 @@ static int run_self_test(void) {
     if (pid < 0) { close(sv[0]); close(sv[1]); return 2; }
     if (pid == 0) {
         close(sv[0]);
-        run_client_worker(sv[1], 1u, -1, 0);
+        run_client_worker(sv[1], 1u, -1, 0, NULL);
     }
     close(sv[1]);
     int64_t deadline = deadline_after_ms(g_worker_init_timeout_ms);
@@ -1848,6 +1859,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--compute-worker-arg") == 0 && i + 1 < argc) {
             if (g_card.worker_argc >= CARD_MAX_WORKER_ARGS) return 1;
             g_card.worker_args[g_card.worker_argc++] = argv[++i];
+        } else if (strcmp(argv[i], "--shader-folder") == 0 && i + 1 < argc) {
+            g_shader_folder = argv[++i];
         } else if (strcmp(argv[i], "--test-hang-probe") == 0) {
             g_test_hang_probe = true;
         } else if (strcmp(argv[i], "--self-test") == 0) {
@@ -2144,6 +2157,9 @@ int main(int argc, char **argv) {
                 if (pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) < 0)
                     pipefd[0] = pipefd[1] = -1;
             }
+            struct cranos_gpu_client_open_req open_req = {0};
+            if (hdr.payload_len == sizeof(open_req)) memcpy(&open_req, req_buf, sizeof(open_req));
+            struct shader_store *shaders = shader_store_open(open_req.container);
             pid_t pid = fork();
             if (pid < 0) {
                 if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
@@ -2174,7 +2190,7 @@ int main(int argc, char **argv) {
                     close(scanout.fd);
                     scanout.fd = -1;
                 }
-                run_client_worker(sv[1], gen, pipefd[1], hdr.status_or_flags);
+                run_client_worker(sv[1], gen, pipefd[1], hdr.status_or_flags, shaders);
             }
             if (scanout.fd >= 0 && scanout.generation == gen) {
                 close(scanout.fd);
@@ -2207,6 +2223,7 @@ int main(int argc, char **argv) {
                     free_slot->generation = gen;
                     free_slot->pid = pid;
                     free_slot->sock_fd = -1;
+                    free_slot->shaders = shaders;
                 }
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
                 continue;
@@ -2220,6 +2237,7 @@ int main(int argc, char **argv) {
             free_slot->pid = pid;
             free_slot->sock_fd = sv[0];
             free_slot->events = pipefd[0];
+            free_slot->shaders = shaders;
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, gen, hdr.seq, resp_buf, init_hdr.payload_len);
             continue;
         }

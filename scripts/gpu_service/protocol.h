@@ -92,6 +92,12 @@ struct cranos_gpu_hello_resp {
 /* Arm the renderer watch before replying. The host retains a timed safety poll. */
 #define CRANOS_GPU_CLIENT_FLAG_EVENT_FIRST 8u
 
+/* The request can be empty. Else it names the container of the guest, see shader_store.h. An older service
+ * ignores it. */
+struct cranos_gpu_client_open_req {
+    uint64_t container;
+};
+
 struct cranos_gpu_client_open_resp {
     uint32_t worker_pid;
     uint32_t venus_capset_max_ver;

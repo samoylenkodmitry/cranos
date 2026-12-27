@@ -403,6 +403,32 @@ The first device of a process still takes 80 ms.
 [This test](../scripts/gpu_service/test_ready_instance.py) checks the
 order and the end of the processes with any Vulkan driver.
 
+### Compiled shaders
+
+The driver compiles the shaders of a program at its start. It can keep the
+result in files, but a worker had no place for them. So each start compiled
+the same shaders again. Now each container has a folder in the memory of the
+service ([shader_store.h](../scripts/gpu_service/shader_store.h)). The next
+start of the container reads the files of the last one. The caches in the
+home of a program do not replace them.
+
+Measured under Linux on an RTX 2070, through the same renderer: a GTK 4
+program with the Vulkan renderer needs 1.77 s for a picture without the files
+and 0.54 s with them. A browser engine needs 1.48 s and 1.13 s for one page.
+The files of each one have less than 400 KiB.
+
+The kernel names a container by a number when it opens a worker. A temporary
+start and a program that keeps no memory have no number, so they leave
+nothing. Each folder has a user of its own, and the worker of the container
+gets this user. No other worker can list, read or change the files. A second
+worker of the same container at the same time starts without a folder.
+
+The folders use at most a tenth of the service memory. The service empties
+the folder with the longest wait when less than a quarter of this place is
+free, or when the 33rd container needs one. The files end with the service.
+[This test](../scripts/gpu_service/test_shader_store.py) checks the use, the
+limits and the users with any Vulkan driver.
+
 ### Users in the service
 
 The service runs one worker for each program. A program sends commands and

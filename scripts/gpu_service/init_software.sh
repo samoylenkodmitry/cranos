@@ -23,6 +23,8 @@ insmod /mnt/modules/cranos_pfnmap.ko
 [[ -c /dev/udmabuf && -c /dev/hvc0 ]]
 # Each program has its own user in the service.
 chmod 666 /dev/udmabuf
-exec /usr/bin/cranos_gpu_service --device /dev/hvc0 \
+mkdir -p /run/shaders
+mount -n -t tmpfs -o size=10%,nr_inodes=64k,mode=711,nosuid,nodev,noexec tmpfs /run/shaders
+exec /usr/bin/cranos_gpu_service --device /dev/hvc0 --shader-folder /run/shaders \
     --compute-worker /usr/bin/cranos_compute_worker \
     --compute-worker-arg --software

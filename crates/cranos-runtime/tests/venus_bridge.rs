@@ -356,6 +356,28 @@ fn parallel_chrome_and_steam_venus_lifecycle_map_unmap_fences_and_crash_isolatio
 }
 
 #[test]
+fn a_guest_names_its_container_only_when_the_container_stays() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0);
+    let shm = || ShmWindow::new(0x2_4000_0000, 256 << 20).unwrap();
+    let kept = bridge.register_container(shm(), 64 << 20, 1280, 720, core::num::NonZeroU64::new(7)).unwrap();
+    let temporary = bridge.register_container(shm(), 64 << 20, 1280, 720, None).unwrap();
+    let mut frames = FrameDecoder::new();
+    frames.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+    for (grant, request) in [(kept, 7u64.to_le_bytes().to_vec()), (temporary, Vec::new())] {
+        let open = frames.next_frame().unwrap().unwrap();
+        assert_eq!(open.header.opcode, Opcode::ClientOpen);
+        assert_eq!(u64::from(open.header.client_generation), grant.client_generation);
+        assert_eq!(open.payload, request);
+    }
+}
+
+#[test]
 fn delayed_async_fence_polling_bar1_vram_mapping_quarantine_and_service_death() {
     let hcfg = VirtioGpuConfig::venus_headless();
     assert_eq!(hcfg.read_mmio_reg(0x108), 0); // headless render node

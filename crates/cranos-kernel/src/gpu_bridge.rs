@@ -15,6 +15,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use core::ops::{Deref, DerefMut, Range};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -1106,11 +1107,26 @@ fn has_all_clients() -> bool {
         if svc.bridge.as_ref().is_some_and(|b| b.active_client_count() >= MAX_VENUS_CLIENTS))
 }
 
+/// The names of the containers that had a card since the power-on. The place of a name is its number in the
+/// graphics service, so the service never sees a name and no name can stand for another container.
+static CONTAINERS: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+fn container_number(name: &str) -> Option<NonZeroU64> {
+    let mut names = CONTAINERS.lock();
+    let place = names.iter().position(|known| known == name).unwrap_or_else(|| {
+        names.push(String::from(name));
+        names.len() - 1
+    });
+    NonZeroU64::new(place as u64 + 1)
+}
+
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
 /// it is not already running. When `nvenc` is `true`, also registers the guest on `0xD000_5000`;
 /// when `vrbus` is `true`, also registers it on the `0xD000_6000` `"CVRB"` VR session bus.
+/// The service keeps compiled shaders for the next start of `container`. A temporary start has no name here.
 pub async fn acquire_venus_client(
     binding: Binding,
+    container: Option<&str>,
     scanout_w: u32,
     scanout_h: u32,
     nvenc: bool,
@@ -1201,8 +1217,13 @@ pub async fn acquire_venus_client(
                     .bridge
                     .as_mut()
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
-                let grant =
-                    bridge.register_client(shm, VENUS_CLIENT_QUOTA_BYTES, scanout_w, scanout_h)?;
+                let grant = bridge.register_container(
+                    shm,
+                    VENUS_CLIENT_QUOTA_BYTES,
+                    scanout_w,
+                    scanout_h,
+                    container.and_then(container_number),
+                )?;
                 if nvenc && let Err(err) = svc.nvenc.register_client(grant) {
                     let _ = bridge.close_client(grant);
                     return Err(err);

@@ -25,6 +25,7 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use core::ops::Range;
 
 use crate::gpu_protocol::displays::{self, DisplayInventory};
@@ -1218,6 +1219,19 @@ impl VenusBridge {
         scanout_w: u32,
         scanout_h: u32,
     ) -> Result<ClientGrant, String> {
+        self.register_container(shm, quota_bytes, scanout_w, scanout_h, None)
+    }
+
+    /// The same for a guest of a known container. The service keeps the compiled shaders of a container for its
+    /// next start. `None` stands for a start that must leave nothing.
+    pub fn register_container(
+        &mut self,
+        shm: ShmWindow,
+        quota_bytes: u64,
+        scanout_w: u32,
+        scanout_h: u32,
+        container: Option<NonZeroU64>,
+    ) -> Result<ClientGrant, String> {
         if !matches!(
             self.renderer_drain,
             RendererDrain::Legacy | RendererDrain::Available
@@ -1254,8 +1268,10 @@ impl VenusBridge {
         let seq = self.alloc_seq();
         let open_flags =
             CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
+        let number = container.map(|number| number.get().to_le_bytes());
+        let request = number.as_ref().map_or(&[][..], |bytes| &bytes[..]);
         self.tx_queue
-            .write_frame(Opcode::ClientOpen, open_flags, client_gen, seq, &[])?;
+            .write_frame(Opcode::ClientOpen, open_flags, client_gen, seq, &[request])?;
         self.clients.push(ClientState {
             grant,
             shm,

@@ -64,6 +64,7 @@ use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAG
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::read_blocks::ReadBlocks;
 use cranos_runtime::start_reads::end_of_start;
+use cranos_runtime::start_record::{Part, StartRecord, Step, Stop};
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::time_zone::Zone;
 use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
@@ -2959,11 +2960,18 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         surface: 0,
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
+    // Nobody waits for a preparation, also when a program is in the queue.
+    let start = Arc::new(StartRecord::of_other_system(
+        crate::win_agent_host::asked_ns()
+            .filter(|_| cfg.role == Role::Programs)
+            .unwrap_or(0),
+    ));
     let mut agent_host = WinAgentHost::new(
         session_id,
         win_binding,
         agent_mode,
         cfg.role != Role::Preparation,
+        start.clone(),
     );
     UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
@@ -3054,6 +3062,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             result: None,
         },
         processors,
+        start,
     );
     let in_pool = InPool::new(session_id);
     // The first processor starts the guest and wakes the other ones.

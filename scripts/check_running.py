@@ -304,7 +304,7 @@ class Live(Machine):
     def start_windows(self, exe, disk):
         if self.uefi()["running"]:
             raise NotRun("a Windows program runs")
-        self.other_windows, began = set(self.windows()), time.monotonic()
+        mark, self.other_windows, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         self.windows_runs = True
         reply = self.d.post("/vm/uefi/launch_app", dict(exe=exe, label="Check", disk=disk))
         assert reply["ok"], reply
@@ -321,6 +321,10 @@ class Live(Machine):
         seconds = time.monotonic() - began
         assert state["started_from"] == "copy", f"the start came from: {state['started_from']}"
         self.steps.note({key: state.get(key) for key in ("in_pool", "nvme_reads", "nvme_read_us", "unseen_events", "processors")})
+        log = self.log_after(mark)
+        for line in (START_STEPS, START_STOPS, START_WAITS):
+            if found := line.search(log):
+                self.steps.note(found[1])
         assert not state.get("unseen_events"), "an interrupt woke no processor"
         wait_for("Windows program in front", self.windows_in_front, 10)
         return seconds

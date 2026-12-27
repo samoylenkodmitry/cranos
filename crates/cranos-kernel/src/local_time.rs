@@ -263,6 +263,24 @@ pub fn follow_hardware_clock() {
     }
 }
 
+/// Re-syncs Unix wall time from the hardware clock immediately after ACPI S3 resume because
+/// monotonic uptime pauses during deep sleep while real wall-clock time advances.
+pub fn resume_after_s3() {
+    let now = cpu::now_nanos();
+    NEXT_LOOK_NS.store(
+        now.saturating_add(HARDWARE_CLOCK_STEP_NS),
+        Ordering::Relaxed,
+    );
+    *NETWORK_CLOCK.lock() = NetworkClock::new();
+    match hardware_clock::read() {
+        Some(unix) if CLOCK.follow(unix, cpu::now_nanos()) => {
+            kprintln!("[time] S3 resume hardware clock gives unix={unix}")
+        }
+        Some(_) => {}
+        None => kprintln!("[time] S3 resume hardware clock has no valid date"),
+    }
+}
+
 /// Current Unix time in seconds. This is the only source of the time. Every core can call it. It gives
 /// `None` while the hardware clock has no valid date and no time server answered.
 pub fn unix_now() -> Option<i64> {

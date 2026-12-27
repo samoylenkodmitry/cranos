@@ -754,13 +754,25 @@ pub enum BootReceiptReconciliation {
 }
 
 /// CRC32-authenticated `CRNWRM01` ledger storing pending receipt + 16-entry warm-reboot history ring.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct WarmHandoffLedger {
     pub generation: u64,
     pub next_handoff_id: u64,
     pub pending_receipt: Option<WarmHandoffReceipt>,
     pub history: Vec<WarmHandoffReceipt>,
+    recycled_slot_buf: String,
 }
+
+impl PartialEq for WarmHandoffLedger {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.next_handoff_id == other.next_handoff_id
+            && self.pending_receipt == other.pending_receipt
+            && self.history == other.history
+    }
+}
+
+impl Eq for WarmHandoffLedger {}
 
 impl Default for WarmHandoffLedger {
     fn default() -> Self {
@@ -776,6 +788,15 @@ impl WarmHandoffLedger {
             next_handoff_id: 1,
             pending_receipt: None,
             history: Vec::new(),
+            recycled_slot_buf: String::new(),
+        }
+    }
+
+    #[inline]
+    fn recycle_slot_buf(&mut self, mut buf: String) {
+        buf.clear();
+        if buf.capacity() > self.recycled_slot_buf.capacity() {
+            self.recycled_slot_buf = buf;
         }
     }
 
@@ -789,7 +810,8 @@ impl WarmHandoffLedger {
                 self.history.drain(0..overflow);
             }
             self.history.rotate_left(1);
-            *self.history.last_mut().unwrap() = receipt;
+            let evicted = core::mem::replace(self.history.last_mut().unwrap(), receipt);
+            self.recycle_slot_buf(evicted.target_slot);
         } else {
             self.history.push(receipt);
         }
@@ -854,11 +876,14 @@ impl WarmHandoffLedger {
         }
         self.generation = self.generation.saturating_add(1);
         self.next_handoff_id = self.next_handoff_id.max(rec.handoff_id).saturating_add(1);
+        let mut target_slot = core::mem::take(&mut self.recycled_slot_buf);
+        target_slot.clear();
+        target_slot.push_str(rec.target_slot);
         self.pending_receipt = Some(WarmHandoffReceipt {
             handoff_id: rec.handoff_id,
             source_kernel_sha256: rec.source_kernel_sha256,
             target_kernel_sha256: rec.target_kernel_sha256,
-            target_slot: String::from(rec.target_slot),
+            target_slot,
             quiesce_us: rec.quiesce_us,
             trampoline_to_entry_us: 0,
             watchdog_armed: rec.watchdog_armed,
@@ -877,8 +902,9 @@ impl WarmHandoffLedger {
         Self::validate_receipt_fields(rec.handoff_id, &rec.target_kernel_sha256, rec.target_slot)?;
         if let Some(pending) = &self.pending_receipt
             && pending.handoff_id == rec.handoff_id
+            && let Some(old) = self.pending_receipt.take()
         {
-            self.pending_receipt = None;
+            self.recycle_slot_buf(old.target_slot);
         }
         self.next_handoff_id = self.next_handoff_id.max(rec.handoff_id).saturating_add(1);
         self.generation = self.generation.saturating_add(1);
@@ -979,8 +1005,9 @@ impl WarmHandoffLedger {
         receipt.validate()?;
         if let Some(pending) = &self.pending_receipt
             && pending.handoff_id == receipt.handoff_id
+            && let Some(old) = self.pending_receipt.take()
         {
-            self.pending_receipt = None;
+            self.recycle_slot_buf(old.target_slot);
         }
         self.next_handoff_id = self
             .next_handoff_id
@@ -1122,10 +1149,17 @@ impl WarmHandoffLedger {
             }
         };
         let mut staged_pending = if has_pending {
-            let mut slot = self.pending_receipt.take().unwrap_or_else(empty_receipt);
+            let mut slot = self.pending_receipt.take().unwrap_or_else(|| {
+                let mut r = empty_receipt();
+                r.target_slot = core::mem::take(&mut self.recycled_slot_buf);
+                r
+            });
             decode_receipt_into(&mut cur, &mut slot)?;
             Some(slot)
         } else {
+            if let Some(old) = self.pending_receipt.take() {
+                self.recycle_slot_buf(old.target_slot);
+            }
             None
         };
         let hist_len = cur.u32()? as usize;

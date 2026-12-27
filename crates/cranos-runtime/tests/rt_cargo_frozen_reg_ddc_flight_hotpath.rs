@@ -1333,3 +1333,79 @@ fn paired_abab_release_benchmarks() {
         },
     );
 }
+
+#[test]
+fn warm_handoff_ledger_recycled_slot_buf_zero_alloc() {
+    use cranos_runtime::warm_handoff_quiesce::{
+        BorrowedWarmReceipt, WARM_LEDGER_RING_CAPACITY, WarmHandoffLedger, WarmHandoffOutcome,
+    };
+
+    let mut ledger = WarmHandoffLedger::new();
+    let mut diag = String::with_capacity(256);
+    let mut raw = Vec::with_capacity(4096);
+    let mut decoded = WarmHandoffLedger::new();
+    let src = [0x11u8; 32];
+    let dst = [0x22u8; 32];
+
+    // Fill the 16-entry ring + prime recycled_slot_buf and decode target.
+    for id in 1..=(WARM_LEDGER_RING_CAPACITY as u64 + 4) {
+        let rec = BorrowedWarmReceipt {
+            handoff_id: id,
+            source_kernel_sha256: src,
+            target_kernel_sha256: dst,
+            target_slot: "slot-b",
+            quiesce_us: 120,
+            trampoline_to_entry_us: 0,
+            watchdog_armed: true,
+        };
+        ledger.commit_pending_borrowed(rec).unwrap();
+        let out = ledger.reconcile_on_boot_into(dst, 80, false, &mut diag);
+        assert_eq!(out, Some(WarmHandoffOutcome::Completed));
+    }
+    ledger.encode_into(&mut raw).unwrap();
+    decoded.decode_into(&raw).unwrap();
+    assert_eq!(decoded, ledger);
+
+    let canary = measure_allocs(|| {
+        let bx = black_box(Box::new([0x5Au8; 64]));
+        black_box(&bx);
+        drop(black_box(bx));
+    })
+    .1;
+    assert!(canary.0 >= 1, "counting allocator canary failed");
+
+    let (_, counts) = measure_allocs(|| {
+        let base_id = WARM_LEDGER_RING_CAPACITY as u64 + 5;
+        for step in 0..512u64 {
+            let id = base_id + step;
+            let rec = BorrowedWarmReceipt {
+                handoff_id: id,
+                source_kernel_sha256: src,
+                target_kernel_sha256: dst,
+                target_slot: "slot-b",
+                quiesce_us: 120,
+                trampoline_to_entry_us: 0,
+                watchdog_armed: true,
+            };
+            ledger.commit_pending_borrowed(rec).unwrap();
+            if step % 4 == 0 {
+                let mut aborted = rec;
+                aborted.trampoline_to_entry_us = 10;
+                ledger.record_aborted_borrowed(aborted).unwrap();
+            } else {
+                let out = ledger.reconcile_on_boot_into(dst, 80, false, &mut diag);
+                assert_eq!(out, Some(WarmHandoffOutcome::Completed));
+            }
+            ledger.encode_into(&mut raw).unwrap();
+            decoded.decode_into(&raw).unwrap();
+        }
+    });
+    assert_eq!(
+        counts,
+        (0, 0, 0),
+        "steady-state warm-handoff ring rotation leaked heap allocs: {:?}",
+        counts
+    );
+    assert_eq!(decoded, ledger);
+    assert_eq!(ledger.history.len(), WARM_LEDGER_RING_CAPACITY);
+}

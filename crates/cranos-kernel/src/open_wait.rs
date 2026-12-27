@@ -4,12 +4,14 @@
 //! starts with the first program, so an open can come before it. The open then waits here. The
 //! desktop goes on in the meantime.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::intent::{IntentTarget, IntentVerb};
+use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
+    OpenWaitReadyBuf, write_open_wait_failed_toast_into, write_open_wait_hold_msg_into,
+};
 use cranos_runtime::linux_app::Entry;
 
 use crate::cpu::now_nanos;
@@ -19,7 +21,6 @@ use crate::svm_mmio::GuestDiskFile;
 use crate::sync::SpinMutex;
 use crate::{live_window, storage_bridge};
 
-/// The storage service starts in this time.
 const LIMIT_NS: u64 = 25_000_000_000;
 
 pub enum Open {
@@ -76,7 +77,9 @@ pub fn hold(entry: &Entry, open: Open, what: &str) -> Result<String, String> {
     // A person who opens the same file again while it waits wants it one time.
     waiting.retain(|w| !w.open.is_same(&open));
     waiting.push(Waiting { open, until_ns: now_nanos().saturating_add(LIMIT_NS) });
-    Ok(format!("{what} opens in {} as soon as the storage service runs.", entry.label))
+    let mut msg = String::with_capacity(what.len() + entry.label.len() + 48);
+    write_open_wait_hold_msg_into(what, &entry.label, &mut msg);
+    Ok(msg)
 }
 
 /// Opens what waited. The desktop loop calls this. Returns `true` when the desktop changed.
@@ -93,20 +96,27 @@ pub fn poll(shared: &Shared) -> bool {
     let now = now_nanos();
     // The look tells if a program takes links.
     let ended = if ready { !crate::disk_look::is_running() } else { !crate::tools::is_storage_service_running() };
-    let ready: Vec<Waiting> = WAITING.lock().extract_if(.., |w| ended || now >= w.until_ns).collect();
-    let changed = !ready.is_empty();
-    for waiting in ready {
-        match waiting.open {
-            Open::File { path, verb, target } => {
-                if let Err(reason) = crate::intents::open_after_wait(&path, verb, target, shared) {
-                    let mut s = shared.borrow_mut();
-                    s.files.status = reason.clone();
-                    s.desktop.show_toast(format!("The file did not open: {reason}"), now);
-                    s.notify();
-                }
-            }
-            Open::Link(question) => crate::links::open_after_wait(shared, &question),
+    let mut ready_buf = OpenWaitReadyBuf::<Waiting, 8>::new();
+    {
+        let mut waiting = WAITING.lock();
+        for item in waiting.extract_if(.., |w| ended || now >= w.until_ns) {
+            ready_buf.push(item);
         }
     }
+    let changed = !ready_buf.is_empty();
+    ready_buf.drain_into(|waiting| match waiting.open {
+        Open::File { path, verb, target } => {
+            if let Err(reason) = crate::intents::open_after_wait(&path, verb, target, shared) {
+                let mut s = shared.borrow_mut();
+                s.files.status.clear();
+                s.files.status.push_str(&reason);
+                let mut toast = String::with_capacity(reason.len() + 26);
+                write_open_wait_failed_toast_into(&reason, &mut toast);
+                s.desktop.show_toast(toast, now);
+                s.notify();
+            }
+        }
+        Open::Link(question) => crate::links::open_after_wait(shared, &question),
+    });
     changed
 }

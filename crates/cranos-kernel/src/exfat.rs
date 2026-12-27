@@ -63,6 +63,12 @@ struct ExfatVolume {
 static mut EXFAT_VOLUMES: Vec<ExfatVolume> = Vec::new();
 
 #[inline]
+fn volumes() -> &'static [ExfatVolume] {
+    let ptr = &raw const EXFAT_VOLUMES;
+    unsafe { &*ptr }
+}
+
+#[inline]
 fn le32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
@@ -84,7 +90,12 @@ impl FatCache {
         let byte_off = (cluster as u64) * 4;
         let page = byte_off >> 12;
         if self.page_idx != page {
-            block::read_bytes(vol.disk_idx, vol.fat_byte_start + (page << 12), &mut self.buf).ok()?;
+            block::read_bytes(
+                vol.disk_idx,
+                vol.fat_byte_start + (page << 12),
+                &mut self.buf,
+            )
+            .ok()?;
             self.page_idx = page;
         }
         let next = le32(&self.buf, (byte_off & 0xFFF) as usize);
@@ -140,7 +151,9 @@ impl ExfatVolume {
             (0, first_cluster)
         };
         while cur_idx < target_cluster {
-            cur = cache.next_cluster(self, cur).ok_or("exFAT chain ended early")?;
+            cur = cache
+                .next_cluster(self, cur)
+                .ok_or("exFAT chain ended early")?;
             cur_idx += 1;
             if let Some(cp_cell) = checkpoints
                 && cur_idx.is_multiple_of(CHECKPOINT_STRIDE)
@@ -179,7 +192,9 @@ impl ExfatVolume {
                 remaining -= take;
                 offset = 0;
                 if remaining > 0 {
-                    cur = cache.next_cluster(self, cur).ok_or("exFAT chain truncated")?;
+                    cur = cache
+                        .next_cluster(self, cur)
+                        .ok_or("exFAT chain truncated")?;
                 }
             }
         }
@@ -317,7 +332,10 @@ impl ExfatVolume {
     }
 
     fn resolve(&self, rel: &str) -> Result<Option<ExfatRawEntry>, &'static str> {
-        let mut parts = rel.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
+        let mut parts = rel
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .peekable();
         if parts.peek().is_none() {
             return Ok(None);
         }
@@ -409,11 +427,11 @@ pub fn init() -> usize {
 }
 
 pub fn volume_count() -> usize {
-    unsafe { (*(&raw const EXFAT_VOLUMES)).len() }
+    volumes().len()
 }
 
 pub fn summary_line() -> String {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
     let mut out = String::with_capacity(24 + vols.len() * 32);
     write_exfat_summary_line_into(
         vols.iter().map(|v| ExfatSummaryEntry {
@@ -439,7 +457,7 @@ fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
 
 /// Resolves `raw_path` to `(is_dir, size_bytes)` with zero heap or directory-listing allocations.
 pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
     let trimmed = raw_path.trim().trim_end_matches('/');
     if trimmed == "/exfat" || trimmed == "exfat" {
         return Ok((true, 0));
@@ -452,31 +470,38 @@ pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
     }
 }
 
-fn list_dir_in_vol(vols: &[ExfatVolume], idx: usize, rel: &str) -> Result<Vec<ExfatEntry>, &'static str> {
+fn list_dir_in_vol(
+    vols: &[ExfatVolume],
+    idx: usize,
+    rel: &str,
+) -> Result<Vec<ExfatEntry>, &'static str> {
     let vol = vols.get(idx).ok_or("exFAT volume not mounted")?;
     let (entries, _) = match vol.resolve(rel)? {
         None => vol.read_dir_clusters(vol.root_cluster, false, vol.cluster_size as usize)?,
-        Some(e) if e.is_dir => {
-            vol.read_dir_clusters(e.first_cluster, e.no_fat_chain, (e.size as usize).min(MAX_DIR_BYTES))?
-        }
+        Some(e) if e.is_dir => vol.read_dir_clusters(
+            e.first_cluster,
+            e.no_fat_chain,
+            (e.size as usize).min(MAX_DIR_BYTES),
+        )?,
         Some(_) => return Err("exFAT path is not a directory"),
     };
     Ok(entries)
 }
 
 pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
     let trimmed = raw_path.trim().trim_end_matches('/');
     if trimmed == "/exfat" || trimmed == "exfat" {
-        return Ok(vols
-            .iter()
-            .map(|v| ExfatEntry {
+        let mut out = Vec::with_capacity(vols.len());
+        for v in vols {
+            out.push(ExfatEntry {
                 name: format_vol_prefixed("exfat", v.vol_idx),
                 is_dir: true,
                 size: 0,
                 first_cluster: v.root_cluster,
-            })
-            .collect());
+            });
+        }
+        return Ok(out);
     }
     let (idx, rel) = parse_vol_path(raw_path)?;
     list_dir_in_vol(vols, idx, rel)
@@ -488,7 +513,7 @@ pub fn open_file(raw_path: &str) -> Result<ExfatFile, &'static str> {
 }
 
 pub fn open_on_disk_part(disk_idx: usize, part_num: usize, rel_path: &str) -> Option<ExfatFile> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
     let vol = vols
         .iter()
         .find(|v| v.disk_idx == disk_idx && (part_num == 0 || v.part_num == part_num))?;
@@ -496,7 +521,7 @@ pub fn open_on_disk_part(disk_idx: usize, part_num: usize, rel_path: &str) -> Op
 }
 
 fn open_on_volume(vol_idx: usize, rel: &str) -> Result<ExfatFile, &'static str> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
     let vol = vols.get(vol_idx).ok_or("exFAT volume not mounted")?;
     let entry = vol.resolve(rel)?.ok_or("exFAT path is a directory")?;
     if entry.is_dir {
@@ -520,7 +545,7 @@ impl ExfatFile {
         let want = (dst.len() as u64).min(self.size - offset) as usize;
         let valid_end = self.valid_size.saturating_sub(offset).min(want as u64) as usize;
         if valid_end > 0 {
-            let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+            let vols = volumes();
             let vol = vols.get(self.vol_idx).ok_or("exFAT volume not mounted")?;
             let mut pos = 0usize;
             vol.for_each_extent(
@@ -546,7 +571,7 @@ impl ExfatFile {
     pub fn collect_extents(
         &self,
     ) -> Result<(usize, Vec<cranos_runtime::model_load::DiskExtent>), &'static str> {
-        let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+        let vols = volumes();
         let vol = vols.get(self.vol_idx).ok_or("exFAT volume not mounted")?;
         let mut extents = Vec::with_capacity(8);
         let mut file_off = 0u64;
@@ -607,7 +632,9 @@ pub fn read_text_file(
     max_bytes: usize,
 ) -> Result<String, &'static str> {
     let (raw, total) = read_file_range(raw_path, 0, (max_bytes * 4).clamp(4096, 131_072))?;
-    Ok(format_text_slice(&raw, total, start_line, max_lines, max_bytes))
+    Ok(format_text_slice(
+        &raw, total, start_line, max_lines, max_bytes,
+    ))
 }
 
 pub(crate) fn format_text_slice(
@@ -623,7 +650,10 @@ pub(crate) fn format_text_slice(
 }
 
 pub fn discover_models() -> Vec<DiscoveredModel> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
+    if vols.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut hdr = Vec::new();
     for vol in vols {
@@ -632,7 +662,11 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 continue;
             };
             for e in entries {
-                if e.is_dir || e.size < 1024 * 1024 || e.name.len() <= 5 || !ends_with_ascii_case(&e.name, b".gguf") {
+                if e.is_dir
+                    || e.size < 1024 * 1024
+                    || e.name.len() <= 5
+                    || !ends_with_ascii_case(&e.name, b".gguf")
+                {
                     continue;
                 }
                 let mut rel = String::with_capacity(base.len() + 1 + e.name.len());
@@ -662,7 +696,10 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
 }
 
 pub fn discover_zims() -> Vec<(String, String)> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
+    if vols.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for vol in vols {
         for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {
@@ -684,7 +721,10 @@ pub fn discover_zims() -> Vec<(String, String)> {
 
 /// Returns top-level `cranos*.iso` images on mounted exFAT volumes for automatic ISO discovery.
 pub fn find_cranos_isos() -> Vec<(String, ExfatFile)> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let vols = volumes();
+    if vols.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut rel_buf = String::with_capacity(64);
     for vol in vols {

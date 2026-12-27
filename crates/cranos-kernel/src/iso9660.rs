@@ -76,8 +76,8 @@ impl IsoBacking {
                 }
                 let mut pos = 0usize;
                 while pos < dst.len() {
-                    let (img_s, disk_s, rlen) = find_ventoy_region(regions, offset)
-                        .ok_or("Ventoy ISO offset unmapped")?;
+                    let (img_s, disk_s, rlen) =
+                        find_ventoy_region(regions, offset).ok_or("Ventoy ISO offset unmapped")?;
                     let delta = offset - img_s;
                     let take = (rlen - delta).min((dst.len() - pos) as u64) as usize;
                     block::read_bytes(*disk_idx, disk_s + delta, &mut dst[pos..pos + take])?;
@@ -117,6 +117,18 @@ struct IsoVolume {
 
 static mut ISO_VOLUMES: Vec<IsoVolume> = Vec::new();
 static mut VENTOY_INFO: String = String::new();
+
+#[inline]
+fn volumes() -> &'static [IsoVolume] {
+    let ptr = &raw const ISO_VOLUMES;
+    unsafe { &*ptr }
+}
+
+#[inline]
+fn ventoy_info() -> &'static str {
+    let ptr = &raw const VENTOY_INFO;
+    unsafe { (*ptr).as_str() }
+}
 
 struct IsoRawEntry {
     is_dir: bool,
@@ -305,7 +317,10 @@ impl IsoVolume {
     }
 
     fn resolve(&self, rel: &str) -> Result<Option<IsoRawEntry>, &'static str> {
-        let mut parts = rel.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
+        let mut parts = rel
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .peekable();
         if parts.peek().is_none() {
             return Ok(None);
         }
@@ -347,14 +362,24 @@ fn mount_backing(source: String, backing: IsoBacking) -> Option<IsoVolume> {
     let mut has_rr = false;
     if hdr.root_len >= 68 {
         let mut rbuf = [0u8; 2048];
-        if vol.backing.read_exact_at(hdr.root_offset, &mut rbuf).is_ok() {
-            has_rr = rbuf.windows(2).any(|w| w == b"RR" || w == b"SP" || w == b"NM");
+        if vol
+            .backing
+            .read_exact_at(hdr.root_offset, &mut rbuf)
+            .is_ok()
+        {
+            has_rr = rbuf
+                .windows(2)
+                .any(|w| w == b"RR" || w == b"SP" || w == b"NM");
         }
     }
     if !has_rr {
         let mut vd = [0u8; 2048];
         for idx in 1..16u64 {
-            if vol.backing.read_exact_at(32_768 + idx * 2048, &mut vd).is_err() {
+            if vol
+                .backing
+                .read_exact_at(32_768 + idx * 2048, &mut vd)
+                .is_err()
+            {
                 break;
             }
             if vd[0] == 255 || &vd[1..6] != b"CD001" {
@@ -391,7 +416,7 @@ fn find_ventoy_disk(disk_guid: &[u8; 16], disk_sig: &[u8; 4], disk_size: u64) ->
         if block::read_bytes(idx, 0, &mut sec0).is_ok()
             && sec0[510] == 0x55
             && sec0[511] == 0xAA
-            && (&sec0[440..444] == disk_sig || &sec0[440..444] == &disk_guid[0..4])
+            && (&sec0[440..444] == disk_sig || sec0[440..444] == disk_guid[0..4])
         {
             return Some(idx);
         }
@@ -403,13 +428,15 @@ fn try_mount_ventoy(boot_info: &BootInfo) -> (Option<IsoVolume>, Option<String>)
     if boot_info.ventoy_os_param_addr == 0 || boot_info.ventoy_os_param_len < 512 {
         return (None, None);
     }
-    let raw = unsafe { core::slice::from_raw_parts(boot_info.ventoy_os_param_addr as *const u8, 512) };
+    let raw =
+        unsafe { core::slice::from_raw_parts(boot_info.ventoy_os_param_addr as *const u8, 512) };
     let Some(param) = parse_ventoy_os_param(raw, &VENTOY_GUID_BYTES) else {
         return (None, None);
     };
     let img_path = decode_trimmed_lossy(&raw[45..45 + param.img_path_len]);
 
-    let Some(disk_idx) = find_ventoy_disk(&param.disk_guid, &param.disk_sig, param.disk_size) else {
+    let Some(disk_idx) = find_ventoy_disk(&param.disk_guid, &param.disk_sig, param.disk_size)
+    else {
         let mut note = String::with_capacity(44 + img_path.len());
         write_iso_ventoy_unmatched_into(&img_path, &mut note);
         unsafe { VENTOY_INFO = note };
@@ -417,7 +444,9 @@ fn try_mount_ventoy(boot_info: &BootInfo) -> (Option<IsoVolume>, Option<String>)
     };
     if boot_info.ventoy_img_loc_addr != 0 && boot_info.ventoy_img_loc_len >= 28 {
         let loc_len = boot_info.ventoy_img_loc_len as usize;
-        let loc = unsafe { core::slice::from_raw_parts(boot_info.ventoy_img_loc_addr as *const u8, loc_len) };
+        let loc = unsafe {
+            core::slice::from_raw_parts(boot_info.ventoy_img_loc_addr as *const u8, loc_len)
+        };
         let mut regions = Vec::new();
         if parse_ventoy_img_loc_regions_into(loc, &VENTOY_GUID_BYTES, &mut regions) {
             let mut src = String::with_capacity(40 + img_path.len());
@@ -465,8 +494,16 @@ pub fn init(boot_info: &BootInfo) -> usize {
         if img_size < 65_536 {
             continue;
         }
-        if let Some(v) = mount_backing(info.name.clone(), IsoBacking::RawBlock { disk_idx, img_size }) {
-            kprintln!("[iso9660] Mounted /iso{} ('{}', raw {})", vols.len(), v.vol_id, info.name);
+        if let Some(v) = mount_backing(
+            info.name.clone(),
+            IsoBacking::RawBlock { disk_idx, img_size },
+        ) {
+            kprintln!(
+                "[iso9660] Mounted /iso{} ('{}', raw {})",
+                vols.len(),
+                v.vol_id,
+                info.name
+            );
             vols.push(v);
         }
     }
@@ -476,8 +513,13 @@ pub fn init(boot_info: &BootInfo) -> usize {
         {
             continue;
         }
-        if let Some(v) = mount_backing(full_path.clone(), IsoBacking::Exfat(file)) {
-            kprintln!("[iso9660] Mounted /iso{} ('{}', {})", vols.len(), v.vol_id, full_path);
+        if let Some(v) = mount_backing(full_path, IsoBacking::Exfat(file)) {
+            kprintln!(
+                "[iso9660] Mounted /iso{} ('{}', {})",
+                vols.len(),
+                v.vol_id,
+                v.source
+            );
             vols.push(v);
         }
     }
@@ -489,15 +531,15 @@ pub fn init(boot_info: &BootInfo) -> usize {
 }
 
 pub fn volume_count() -> usize {
-    unsafe { (*(&raw const ISO_VOLUMES)).len() }
+    volumes().len()
 }
 
 pub fn ventoy_status() -> String {
-    let s = unsafe { &*(&raw const VENTOY_INFO) };
+    let s = ventoy_info();
     if s.is_empty() {
         String::from("none")
     } else {
-        s.clone()
+        String::from(s)
     }
 }
 
@@ -513,7 +555,7 @@ fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
 
 /// Resolves `raw_path` to `(is_dir, size_bytes)` with zero directory-listing allocations.
 pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
-    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let vols = volumes();
     let trimmed = raw_path.trim().trim_end_matches('/');
     if trimmed == "/iso" || trimmed == "iso" {
         return Ok((true, 0));
@@ -526,7 +568,11 @@ pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
     }
 }
 
-fn list_dir_in_vol(vols: &[IsoVolume], idx: usize, rel: &str) -> Result<Vec<IsoEntry>, &'static str> {
+fn list_dir_in_vol(
+    vols: &[IsoVolume],
+    idx: usize,
+    rel: &str,
+) -> Result<Vec<IsoEntry>, &'static str> {
     let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
     match vol.resolve(rel)? {
         None => vol.read_dir(vol.root_offset, vol.root_len),
@@ -539,18 +585,18 @@ fn list_dir_in_vol(vols: &[IsoVolume], idx: usize, rel: &str) -> Result<Vec<IsoE
 }
 
 pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
-    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let vols = volumes();
     let trimmed = raw_path.trim().trim_end_matches('/');
     if trimmed == "/iso" || trimmed == "iso" {
-        return Ok(vols
-            .iter()
-            .enumerate()
-            .map(|(i, _)| IsoEntry {
+        let mut out = Vec::with_capacity(vols.len());
+        for i in 0..vols.len() {
+            out.push(IsoEntry {
                 name: format_vol_prefixed("iso", i),
                 is_dir: true,
                 size: 0,
-            })
-            .collect());
+            });
+        }
+        return Ok(out);
     }
     let (idx, rel) = parse_vol_path(raw_path)?;
     list_dir_in_vol(vols, idx, rel)
@@ -558,7 +604,7 @@ pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
 
 pub fn open_file(raw_path: &str) -> Result<IsoFile, &'static str> {
     let (idx, rel) = parse_vol_path(raw_path)?;
-    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let vols = volumes();
     let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
     let entry = vol.resolve(rel)?.ok_or("ISO path is a directory")?;
     if entry.is_dir {
@@ -581,7 +627,7 @@ impl IsoFile {
         if offset >= self.size || dst.is_empty() {
             return Ok(0);
         }
-        let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+        let vols = volumes();
         let vol = vols.get(self.vol_idx).ok_or("ISO volume not mounted")?;
         let want = (dst.len() as u64).min(self.size - offset) as usize;
         let mut pos = 0usize;
@@ -594,7 +640,8 @@ impl IsoFile {
             if offset < ext_end {
                 let delta = offset - cursor;
                 let take = (ext_len - delta).min((want - pos) as u64) as usize;
-                vol.backing.read_exact_at(ext_off + delta, &mut dst[pos..pos + take])?;
+                vol.backing
+                    .read_exact_at(ext_off + delta, &mut dst[pos..pos + take])?;
                 pos += take;
                 offset += take as u64;
             }
@@ -627,11 +674,16 @@ pub fn read_text_file(
     max_bytes: usize,
 ) -> Result<String, &'static str> {
     let (raw, total) = read_file_range(raw_path, 0, (max_bytes * 4).clamp(4096, 131_072))?;
-    Ok(exfat::format_text_slice(&raw, total, start_line, max_lines, max_bytes))
+    Ok(exfat::format_text_slice(
+        &raw, total, start_line, max_lines, max_bytes,
+    ))
 }
 
 pub fn discover_models() -> Vec<DiscoveredModel> {
-    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let vols = volumes();
+    if vols.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut hdr = Vec::new();
     for vol_idx in 0..vols.len() {
@@ -640,7 +692,11 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 continue;
             };
             for e in entries {
-                if e.is_dir || e.size < 1024 * 1024 || e.name.len() <= 5 || !ends_with_ascii_case(&e.name, b".gguf") {
+                if e.is_dir
+                    || e.size < 1024 * 1024
+                    || e.name.len() <= 5
+                    || !ends_with_ascii_case(&e.name, b".gguf")
+                {
                     continue;
                 }
                 let mut rel = String::with_capacity(base.len() + 1 + e.name.len());
@@ -680,7 +736,10 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
 }
 
 pub fn discover_zims() -> Vec<(String, String)> {
-    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let vols = volumes();
+    if vols.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for vol_idx in 0..vols.len() {
         for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {

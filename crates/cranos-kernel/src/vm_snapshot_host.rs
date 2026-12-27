@@ -5,25 +5,8 @@
 //! 2 MiB AMD NPT leaves (`NPT_WRITABLE = 0`). Any guest write traps `VMEXIT_NPF` (`P=1, W=1`),
 //! privatizes only the mutated 2 MiB chunk, upgrades the leaf to RW, and flushes the vCPU ASID.
 
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
-use crate::sync::SpinMutex;
-use crate::vm_snapshot_store::{Expected, save, wipe};
-use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
-use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::disk_header_manifest_len;
-use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
-    CowBenchCloneView, CowBenchParallelView, CowBenchSummaryView, write_cow_snapshot_bench_json_into,
-};
-use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
-    write_cookie_inject_err_into, write_disk_chunk_bounds_err_into, write_disk_chunk_oom_err_into,
-    write_snapshot_chunk_integrity_err_into, write_snapshot_oom_capture_err_into,
-};
-use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
     SAVE_CR4, SAVE_CS, SAVE_CSTAR, SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS,
@@ -35,18 +18,36 @@ use crate::svm::{
     get_or_alloc_pages, rd_u64, rdmsr, read_seg, require_svm_caps, wr_u8, wr_u32, wr_u64,
     write_seg, wrmsr,
 };
+use crate::sync::SpinMutex;
+use crate::vm_snapshot_store::{Expected, save, wipe};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
-use cranos_runtime::kept_memory::Rules;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::kept_memory::Rules;
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
+use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::disk_header_manifest_len;
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
+    CowBenchCloneView, CowBenchParallelView, CowBenchSummaryView,
+    write_cow_snapshot_bench_json_into,
+};
+use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
+    write_cookie_inject_err_into, write_disk_chunk_bounds_err_into, write_disk_chunk_oom_err_into,
+    write_snapshot_chunk_integrity_err_into, write_snapshot_oom_capture_err_into,
+};
 use cranos_runtime::linux_app::Entry;
+use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::storage_vfs_hotpath::{
     SnapshotHostEntryView, SnapshotSavingView, find_chunk_frame_hpa, matches_cache_name,
     write_snapshot_host_status_json,
 };
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
-    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
+    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot,
+    SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
     cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
     encode_manifest, memory_of_closed_programs, sha256_chunk, verify_disk_chunk,
 };
@@ -108,21 +109,22 @@ impl LiveVmSnapshot {
     ) -> Result<Arc<Self>, String> {
         let guest_ram_bytes = npt.total_ram_bytes();
         let mapped = npt.mapped_chunks();
+        let mut chunks = Vec::with_capacity(mapped.len());
+        for &(chunk_idx, gpa, _) in &mapped {
+            chunks.push(SnapshotChunkDesc {
+                chunk_idx: chunk_idx as u32,
+                gpa,
+                byte_len: PAGE_2M as u32,
+                sha256: [0; 32],
+            });
+        }
         let manifest = SnapshotManifest {
             name: String::from(name),
             mem_mib: (guest_ram_bytes / (1024 * 1024)) as u32,
             tsc_hz,
             vcpus,
             device,
-            chunks: mapped
-                .iter()
-                .map(|&(chunk_idx, gpa, _)| SnapshotChunkDesc {
-                    chunk_idx: chunk_idx as u32,
-                    gpa,
-                    byte_len: PAGE_2M as u32,
-                    sha256: [0; 32],
-                })
-                .collect(),
+            chunks,
             platform,
         };
         let encoded = encode_manifest(&manifest)
@@ -130,7 +132,10 @@ impl LiveVmSnapshot {
         let manifest = decode_manifest(&encoded)
             .map_err(|e| format_display_err("verify CRANSNP1 manifest decode failed: ", &e))?;
         let frames = if let Some(vm_id) = ended {
-            let kept: Vec<_> = mapped.iter().map(|&(chunk_idx, _, hpa)| (chunk_idx, hpa)).collect();
+            let mut kept = Vec::with_capacity(mapped.len());
+            for &(chunk_idx, _, hpa) in &mapped {
+                kept.push((chunk_idx, hpa));
+            }
             if mem::keep_guest_frames(vm_id, &kept) {
                 kept
             } else {
@@ -148,11 +153,7 @@ impl LiveVmSnapshot {
         )))
     }
 
-    /// The guest goes on, so the snapshot needs its own memory.
-    fn copy_chunks(
-        name: &str,
-        mapped: &[(usize, u64, u64)],
-    ) -> Result<Vec<(usize, u64)>, String> {
+    fn copy_chunks(name: &str, mapped: &[(usize, u64, u64)]) -> Result<Vec<(usize, u64)>, String> {
         let sparse_vm_id = mem::next_sparse_vm_id();
         let mut chunk_frames = Vec::with_capacity(mapped.len());
         for &(chunk_idx, _, _) in mapped {
@@ -165,7 +166,9 @@ impl LiveVmSnapshot {
             chunk_frames.push((chunk_idx, dst_hpa));
         }
 
-        let workers = crate::smp::physical_cores().clamp(1, 16).min(mapped.len().max(1));
+        let workers = crate::smp::physical_cores()
+            .clamp(1, 16)
+            .min(mapped.len().max(1));
         crate::smp::parallel_run(workers, &|worker, total| {
             for (&(_, _, src_hpa), &(_, dst_hpa)) in
                 mapped.iter().zip(&chunk_frames).skip(worker).step_by(total)
@@ -365,7 +368,13 @@ impl LiveVmSnapshot {
         chunk_frames: Vec<(usize, u64)>,
     ) -> Self {
         mem::keep_guest_frames(sparse_vm_id, &chunk_frames);
-        Self::with_kept_frames(name, guest_ram_bytes, manifest, manifest_bytes, chunk_frames)
+        Self::with_kept_frames(
+            name,
+            guest_ram_bytes,
+            manifest,
+            manifest_bytes,
+            chunk_frames,
+        )
     }
 
     fn with_kept_frames(
@@ -392,7 +401,6 @@ impl LiveVmSnapshot {
         self.prepared.store(prepared, Ordering::Release);
     }
 
-    /// The name of this snapshot in the store. See [`cache_name`].
     fn store_key(&self) -> &str {
         self.name.strip_prefix("app:").unwrap_or(&self.name)
     }
@@ -416,8 +424,7 @@ impl LiveVmSnapshot {
 /// All managed images use the same diskless guest.
 pub fn has_base_snapshot(_image: &str) -> bool {
     use cranos_runtime::linux_base::{KEY, ready};
-    get_snapshot(KEY).is_some_and(|s| ready(&s.manifest, s.cookie_version()))
-        || save::is_saved(KEY)
+    get_snapshot(KEY).is_some_and(|s| ready(&s.manifest, s.cookie_version())) || save::is_saved(KEY)
 }
 
 /// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
@@ -425,10 +432,14 @@ pub fn saved_home_seq(app_key: &str) -> Option<u64> {
     let Some(snap) = get_snapshot_for_slot(app_key) else {
         return crate::vm_snapshot_store::home_seq(app_key);
     };
-    Some(snap.manifest.platform.as_ref().map_or(0, |p| p.home_write_seq))
+    Some(
+        snap.manifest
+            .platform
+            .as_ref()
+            .map_or(0, |p| p.home_write_seq),
+    )
 }
 
-/// Returns the memory of a program or template from the RAM. The name alone proves nothing.
 fn in_ram(slot: &str, accept: impl Fn(&SnapshotManifest) -> bool) -> Option<Arc<LiveVmSnapshot>> {
     let snap = get_snapshot_for_slot(slot)?;
     if accept(&snap.manifest) {
@@ -462,9 +473,17 @@ pub async fn load_or_get_app_snapshot_checked(
         }
     }
     // When either layout is possible the manifest above makes the final decision.
-    let (mem_mib, vcpus) = if previous.is_some() { (0, 0) } else { (mem_mib, vcpus) };
-    let expected =
-        Expected { image_size: image.size, home_write_seq: home.unwrap_or(0), mem_mib, vcpus };
+    let (mem_mib, vcpus) = if previous.is_some() {
+        (0, 0)
+    } else {
+        (mem_mib, vcpus)
+    };
+    let expected = Expected {
+        image_size: image.size,
+        home_write_seq: home.unwrap_or(0),
+        mem_mib,
+        vcpus,
+    };
     let mut snap = crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await?;
     if let Some(inner) = Arc::get_mut(&mut snap) {
         inner.name = cache_name(slot);
@@ -530,7 +549,6 @@ fn tell(text: String) {
 
 /// A start of another program waits this long for the disk copy of a closed one.
 pub const SAVE_WAIT_NS: u64 = 5_000_000_000;
-/// Running guests take this much memory in a few passes of the main loop at most.
 const RESERVE: usize = 128 << 20;
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
@@ -620,9 +638,6 @@ pub fn keep(copy: save::Copy) {
     save::start(copy);
 }
 
-/// The person can change the switch "Keep programs after a close" of a container at any time. The copies
-/// of a container with the switch off leave the RAM here and the disk soon. The rule for a system with an old key
-/// also works without a list of containers.
 fn follow_catalog() {
     static SEEN: SpinMutex<(Option<Arc<[Entry]>>, bool)> = SpinMutex::new((None, false));
     let catalog = crate::live_window::saved_catalog();
@@ -632,18 +647,32 @@ fn follow_catalog() {
         crate::svm_uefi::save_stored_again();
     }
     let old_system = crate::store_key::has_old_system();
-    if seen.0.as_ref().map(Arc::as_ptr) == catalog.as_ref().map(Arc::as_ptr) && seen.1 == old_system {
+    if seen.0.as_ref().map(Arc::as_ptr) == catalog.as_ref().map(Arc::as_ptr) && seen.1 == old_system
+    {
         return;
     }
-    let rows = |entry: &Entry| crate::session_end::memory_names(entry).zip(core::iter::repeat(entry.keep_memory));
-    let mut rules = Rules::new(catalog.iter().flat_map(|list| list.iter()).flat_map(rows).collect());
+    let mut rule_rows = Vec::with_capacity(
+        catalog
+            .as_ref()
+            .map_or(0, |list| list.len().saturating_mul(2)),
+    );
+    if let Some(list) = catalog.as_ref() {
+        for entry in list.iter() {
+            for name in crate::session_end::memory_names(entry) {
+                rule_rows.push((name, entry.keep_memory));
+            }
+        }
+    }
+    let mut rules = Rules::new(rule_rows);
     if old_system {
         // The firmware had the key of this copy, and the copy can hold the sign-in of the person.
         rules = rules.without_system(cranos_runtime::kept_memory::WINDOWS);
     }
     *seen = (catalog, old_system);
     drop(seen);
-    SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
+    SNAPSHOTS
+        .lock()
+        .retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
     wipe::set_rules(rules);
 }
 
@@ -667,12 +696,19 @@ pub async fn make_room(own: &[&str], need: usize) {
         let list = SNAPSHOTS.lock();
         if own.len() <= own_stack.len() {
             for (dst, slot) in own_stack.iter_mut().zip(own.iter()) {
-                *dst = list.iter().find(|s| matches_cache_name(&s.name, slot)).cloned();
+                *dst = list
+                    .iter()
+                    .find(|s| matches_cache_name(&s.name, slot))
+                    .cloned();
             }
         } else {
             own_heap.reserve(own.len());
             for slot in own {
-                own_heap.push(list.iter().find(|s| matches_cache_name(&s.name, slot)).cloned());
+                own_heap.push(
+                    list.iter()
+                        .find(|s| matches_cache_name(&s.name, slot))
+                        .cloned(),
+                );
             }
         }
     }
@@ -688,7 +724,8 @@ pub async fn make_room(own: &[&str], need: usize) {
 /// Returns true when the copy of a closed program is on the disk after this time.
 pub fn saves_within(ns: u64) -> bool {
     let list = SNAPSHOTS.lock();
-    list.iter().any(|snap| save::time_left_ns(snap.store_key()).is_some_and(|left| left <= ns))
+    list.iter()
+        .any(|snap| save::time_left_ns(snap.store_key()).is_some_and(|left| left <= ns))
 }
 
 /// The memory for the way of these copies from the disk into the RAM.
@@ -706,15 +743,29 @@ pub fn has_copy(key: &str) -> bool {
 
 /// Deletes the copies that need a graphics card without a worker. The programs cannot continue.
 pub fn drop_copies_without_card() {
-    let is_lost = |snap: &&Arc<LiveVmSnapshot>| {
-        let card = snap.manifest.card(crate::svm_mmio::RENDER_BASE);
-        card.is_some_and(|token| !crate::gpu_bridge::parking::holds(&token))
-    };
-    let lost: Vec<_> = SNAPSHOTS.lock().iter().filter(is_lost).cloned().collect();
-    for snap in lost {
+    let mut lost_stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
+    let mut lost_heap = Vec::new();
+    let count = collect_matching_snapshots(
+        |snap| {
+            let card = snap.manifest.card(crate::svm_mmio::RENDER_BASE);
+            card.is_some_and(|token| !crate::gpu_bridge::parking::holds(&token))
+        },
+        &mut lost_stack,
+        &mut lost_heap,
+    );
+    let drop_one = |snap: &Arc<LiveVmSnapshot>| {
         delete_snapshot(&snap.name);
         crate::vm_snapshot_store::delete_slot(snap.store_key());
         tell_lost_card(snap.store_key());
+    };
+    if lost_heap.is_empty() {
+        for snap in lost_stack[..count].iter().flatten() {
+            drop_one(snap);
+        }
+    } else {
+        for snap in &lost_heap {
+            drop_one(snap);
+        }
     }
 }
 
@@ -733,7 +784,9 @@ pub fn tell_lost_card(slot: &str) {
 pub fn has_room(need: usize) -> Result<(), String> {
     match need.saturating_sub(mem::free_guest_ram_bytes()) {
         0 => Ok(()),
-        missing => Err(cranos_runtime::user_message::memory_is_missing(missing as u64)),
+        missing => Err(cranos_runtime::user_message::memory_is_missing(
+            missing as u64,
+        )),
     }
 }
 
@@ -742,15 +795,16 @@ pub fn has_room_for_linux(mem_mib: usize) -> Result<(), String> {
     has_room(mem_mib.min(512) << 20)
 }
 
-/// Takes one copy out of the RAM or waits for the disk. Returns false when no copy can leave. See
-/// [`memory_of_closed_programs`].
 fn take_memory(patience_ns: Option<u64>) -> bool {
     // A persisted system can leave RAM before a saved or unsaved program.
     // Keep the last usable copy when the disk is absent or a save failed.
     let key = cranos_runtime::linux_base::KEY;
     if save::is_saved(key) {
         let mut list = SNAPSHOTS.lock();
-        if let Some(index) = list.iter().position(|s| s.name == key && Arc::strong_count(s) == 1) {
+        if let Some(index) = list
+            .iter()
+            .position(|s| s.name == key && Arc::strong_count(s) == 1)
+        {
             let released = list.swap_remove(index);
             drop(list);
             drop(released);
@@ -775,11 +829,15 @@ fn take_memory(patience_ns: Option<u64>) -> bool {
     );
     let left = |snap: &Arc<LiveVmSnapshot>| {
         let key = snap.store_key();
-        save::time_left_ns(key).map(|ns| ns.max(1)).or(save::is_saved(key).then_some(0))
+        save::time_left_ns(key)
+            .map(|ns| ns.max(1))
+            .or(save::is_saved(key).then_some(0))
     };
     if copy_heap.is_empty() {
         copy_stack[..copy_count].sort_by_key(|snap| {
-            !snap.as_ref().is_some_and(|s| s.prepared.load(Ordering::Acquire))
+            !snap
+                .as_ref()
+                .is_some_and(|s| s.prepared.load(Ordering::Acquire))
         });
         let mut left_stack = [None; 16];
         for (dst, src) in left_stack[..copy_count]
@@ -802,7 +860,10 @@ fn take_memory(patience_ns: Option<u64>) -> bool {
         }
     } else {
         copy_heap.sort_by_key(|snap| !snap.prepared.load(Ordering::Acquire));
-        let left_heap: Vec<_> = copy_heap.iter().map(left).collect();
+        let mut left_heap = Vec::with_capacity(copy_heap.len());
+        for snap in &copy_heap {
+            left_heap.push(left(snap));
+        }
         match memory_of_closed_programs(&left_heap, patience_ns) {
             MemoryNeed::Take(index) => give_up(&copy_heap[index]),
             MemoryNeed::Wait => {}
@@ -813,7 +874,6 @@ fn take_memory(patience_ns: Option<u64>) -> bool {
     true
 }
 
-/// Takes the copy out of the RAM. Tells the person when the program cannot continue.
 fn give_up(snap: &Arc<LiveVmSnapshot>) {
     let mut list = SNAPSHOTS.lock();
     let count = list.len();
@@ -952,6 +1012,23 @@ pub fn clear_snapshots() -> usize {
     count
 }
 
+fn snapshot_entry_view(s: &LiveVmSnapshot) -> SnapshotHostEntryView<'_> {
+    let has_platform = s.manifest.platform.is_some();
+    SnapshotHostEntryView {
+        name: &s.name,
+        version: if has_platform { 2 } else { 1 },
+        has_platform,
+        cookie_gpa: s.manifest.platform.as_ref().map_or(0, |p| p.cookie_gpa),
+        ram_mib: s.manifest.mem_mib,
+        chunks: s.chunk_frames.len(),
+        manifest_bytes: s.manifest_bytes,
+        vcpus: s.manifest.vcpus.len(),
+        clones_spawned: s.clones_spawned.load(Ordering::Relaxed),
+        total_cow_faults: s.total_cow_faults.load(Ordering::Relaxed),
+        created_ms: s.created_ms,
+    }
+}
+
 pub fn status_json() -> String {
     const DUMMY_SNAP_VIEW: SnapshotHostEntryView<'static> = SnapshotHostEntryView {
         name: "",
@@ -974,76 +1051,20 @@ pub fn status_json() -> String {
     let mut snap_stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
     let mut snap_heap = Vec::new();
     let snap_count = collect_matching_snapshots(|_| true, &mut snap_stack, &mut snap_heap);
-    let snap_slice: Vec<Arc<LiveVmSnapshot>>;
-    let snaps_ref: &[Arc<LiveVmSnapshot>] = if snap_heap.is_empty() {
-        let mut view_stack = [DUMMY_SNAP_VIEW; 16];
+
+    let mut view_stack = [DUMMY_SNAP_VIEW; 16];
+    let mut view_heap = Vec::new();
+    let snap_views: &[SnapshotHostEntryView<'_>] = if snap_heap.is_empty() {
         for (i, s) in snap_stack[..snap_count].iter().flatten().enumerate() {
-            let has_platform = s.manifest.platform.is_some();
-            view_stack[i] = SnapshotHostEntryView {
-                name: &s.name,
-                version: if has_platform { 2 } else { 1 },
-                has_platform,
-                cookie_gpa: s.manifest.platform.as_ref().map_or(0, |p| p.cookie_gpa),
-                ram_mib: s.manifest.mem_mib,
-                chunks: s.chunk_frames.len(),
-                manifest_bytes: s.manifest_bytes,
-                vcpus: s.manifest.vcpus.len(),
-                clones_spawned: s.clones_spawned.load(Ordering::Relaxed),
-                total_cow_faults: s.total_cow_faults.load(Ordering::Relaxed),
-                created_ms: s.created_ms,
-            };
+            view_stack[i] = snapshot_entry_view(s);
         }
-        let store = crate::vm_snapshot_store::status_json();
-        let prepare = crate::prepare::status_json();
-        let busy = save::busy();
-        let ram_only = only_in_ram();
-        let (used, sparse, kept) = mem::guest_memory_usage();
-        let free = mem::free_guest_ram_bytes();
-        let loading = crate::vm_snapshot_store::load_percent();
-
-        let mut save_stack = [DUMMY_SAVE_VIEW; 16];
-        let mut save_heap = Vec::new();
-        let saving_views: &[SnapshotSavingView<'_>] = if busy.len() <= save_stack.len() {
-            for (dst, c) in save_stack.iter_mut().zip(busy.iter()) {
-                *dst = SnapshotSavingView {
-                    label: &c.label,
-                    done_mib: c.done_mib,
-                    total_mib: c.total_mib,
-                };
-            }
-            &save_stack[..busy.len()]
-        } else {
-            save_heap.extend(busy.iter().map(|c| SnapshotSavingView {
-                label: &c.label,
-                done_mib: c.done_mib,
-                total_mib: c.total_mib,
-            }));
-            &save_heap[..]
-        };
-
-        let est = 256
-            + snap_count.saturating_mul(224)
-            + saving_views.len().saturating_mul(64)
-            + prepare.len()
-            + store.len();
-        let mut out = String::with_capacity(est);
-        write_snapshot_host_status_json(
-            &mut out,
-            sparse,
-            used,
-            kept,
-            free,
-            &view_stack[..snap_count],
-            saving_views,
-            loading,
-            &ram_only,
-            &prepare,
-            &store,
-        );
-        return out;
+        &view_stack[..snap_count]
     } else {
-        snap_slice = snap_heap;
-        &snap_slice
+        view_heap.reserve(snap_heap.len());
+        for s in &snap_heap {
+            view_heap.push(snapshot_entry_view(s));
+        }
+        &view_heap
     };
 
     let store = crate::vm_snapshot_store::status_json();
@@ -1054,36 +1075,31 @@ pub fn status_json() -> String {
     let free = mem::free_guest_ram_bytes();
     let loading = crate::vm_snapshot_store::load_percent();
 
-    let views: Vec<SnapshotHostEntryView<'_>> = snaps_ref
-        .iter()
-        .map(|s| {
-            let has_platform = s.manifest.platform.is_some();
-            SnapshotHostEntryView {
-                name: &s.name,
-                version: if has_platform { 2 } else { 1 },
-                has_platform,
-                cookie_gpa: s.manifest.platform.as_ref().map_or(0, |p| p.cookie_gpa),
-                ram_mib: s.manifest.mem_mib,
-                chunks: s.chunk_frames.len(),
-                manifest_bytes: s.manifest_bytes,
-                vcpus: s.manifest.vcpus.len(),
-                clones_spawned: s.clones_spawned.load(Ordering::Relaxed),
-                total_cow_faults: s.total_cow_faults.load(Ordering::Relaxed),
-                created_ms: s.created_ms,
-            }
-        })
-        .collect();
-    let saving_views: Vec<SnapshotSavingView<'_>> = busy
-        .iter()
-        .map(|c| SnapshotSavingView {
-            label: &c.label,
-            done_mib: c.done_mib,
-            total_mib: c.total_mib,
-        })
-        .collect();
+    let mut save_stack = [DUMMY_SAVE_VIEW; 16];
+    let mut save_heap = Vec::new();
+    let saving_views: &[SnapshotSavingView<'_>] = if busy.len() <= save_stack.len() {
+        for (dst, c) in save_stack.iter_mut().zip(busy.iter()) {
+            *dst = SnapshotSavingView {
+                label: &c.label,
+                done_mib: c.done_mib,
+                total_mib: c.total_mib,
+            };
+        }
+        &save_stack[..busy.len()]
+    } else {
+        save_heap.reserve(busy.len());
+        for c in &busy {
+            save_heap.push(SnapshotSavingView {
+                label: &c.label,
+                done_mib: c.done_mib,
+                total_mib: c.total_mib,
+            });
+        }
+        &save_heap
+    };
 
     let est = 256
-        + views.len().saturating_mul(224)
+        + snap_views.len().saturating_mul(224)
         + saving_views.len().saturating_mul(64)
         + prepare.len()
         + store.len();
@@ -1094,8 +1110,8 @@ pub fn status_json() -> String {
         used,
         kept,
         free,
-        &views,
-        &saving_views,
+        snap_views,
+        saving_views,
         loading,
         &ram_only,
         &prepare,
@@ -1104,9 +1120,6 @@ pub fn status_json() -> String {
     out
 }
 
-/// Captures the full architectural state of one running AMD SVM vCPU from its VMCB save area
-/// and host-saved [`GuestRegs`]/[`XsaveState`]. Sets `rip = next_pc` and `rax = resume_rax` so
-/// restored CoW clones resume immediately after `HC_SNAPSHOT_READY` with `rax = 1`.
 pub(crate) unsafe fn capture_vcpu_from_vmcb(
     v: u64,
     regs: &GuestRegs,
@@ -1115,9 +1128,7 @@ pub(crate) unsafe fn capture_vcpu_from_vmcb(
     next_pc: u64,
     resume_rax: u64,
 ) -> VcpuSnapshot {
-    unsafe {
-        capture_vcpu_from_vmcb_id(0, v, regs, guest_fx, guest_xcr0, next_pc, resume_rax)
-    }
+    unsafe { capture_vcpu_from_vmcb_id(0, v, regs, guest_fx, guest_xcr0, next_pc, resume_rax) }
 }
 
 pub(crate) unsafe fn capture_vcpu_from_vmcb_id(
@@ -1196,16 +1207,86 @@ pub(crate) unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut 
     regs.r15 = vc.r15;
     let cpl = ((vc.cs.attrib >> 5) & 3) as u8;
     unsafe {
-        write_seg(v, SAVE_ES, vc.es.selector, vc.es.attrib, vc.es.limit, vc.es.base);
-        write_seg(v, SAVE_CS, vc.cs.selector, vc.cs.attrib, vc.cs.limit, vc.cs.base);
-        write_seg(v, SAVE_SS, vc.ss.selector, vc.ss.attrib, vc.ss.limit, vc.ss.base);
-        write_seg(v, SAVE_DS, vc.ds.selector, vc.ds.attrib, vc.ds.limit, vc.ds.base);
-        write_seg(v, SAVE_FS, vc.fs.selector, vc.fs.attrib, vc.fs.limit, vc.fs.base);
-        write_seg(v, SAVE_GS, vc.gs.selector, vc.gs.attrib, vc.gs.limit, vc.gs.base);
-        write_seg(v, SAVE_GDTR, vc.gdtr.selector, vc.gdtr.attrib, vc.gdtr.limit, vc.gdtr.base);
-        write_seg(v, SAVE_IDTR, vc.idtr.selector, vc.idtr.attrib, vc.idtr.limit, vc.idtr.base);
-        write_seg(v, SAVE_LDTR, vc.ldtr.selector, vc.ldtr.attrib, vc.ldtr.limit, vc.ldtr.base);
-        write_seg(v, SAVE_TR, vc.tr.selector, vc.tr.attrib, vc.tr.limit, vc.tr.base);
+        write_seg(
+            v,
+            SAVE_ES,
+            vc.es.selector,
+            vc.es.attrib,
+            vc.es.limit,
+            vc.es.base,
+        );
+        write_seg(
+            v,
+            SAVE_CS,
+            vc.cs.selector,
+            vc.cs.attrib,
+            vc.cs.limit,
+            vc.cs.base,
+        );
+        write_seg(
+            v,
+            SAVE_SS,
+            vc.ss.selector,
+            vc.ss.attrib,
+            vc.ss.limit,
+            vc.ss.base,
+        );
+        write_seg(
+            v,
+            SAVE_DS,
+            vc.ds.selector,
+            vc.ds.attrib,
+            vc.ds.limit,
+            vc.ds.base,
+        );
+        write_seg(
+            v,
+            SAVE_FS,
+            vc.fs.selector,
+            vc.fs.attrib,
+            vc.fs.limit,
+            vc.fs.base,
+        );
+        write_seg(
+            v,
+            SAVE_GS,
+            vc.gs.selector,
+            vc.gs.attrib,
+            vc.gs.limit,
+            vc.gs.base,
+        );
+        write_seg(
+            v,
+            SAVE_GDTR,
+            vc.gdtr.selector,
+            vc.gdtr.attrib,
+            vc.gdtr.limit,
+            vc.gdtr.base,
+        );
+        write_seg(
+            v,
+            SAVE_IDTR,
+            vc.idtr.selector,
+            vc.idtr.attrib,
+            vc.idtr.limit,
+            vc.idtr.base,
+        );
+        write_seg(
+            v,
+            SAVE_LDTR,
+            vc.ldtr.selector,
+            vc.ldtr.attrib,
+            vc.ldtr.limit,
+            vc.ldtr.base,
+        );
+        write_seg(
+            v,
+            SAVE_TR,
+            vc.tr.selector,
+            vc.tr.attrib,
+            vc.tr.limit,
+            vc.tr.base,
+        );
         wr_u8(v, SAVE_CPL, cpl);
         wr_u64(v, SAVE_EFER, vc.efer | EFER_SVME);
         wr_u64(v, SAVE_CR4, vc.cr4);
@@ -1227,7 +1308,6 @@ pub(crate) unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut 
     }
 }
 
-/// Restores VMCB, GPRs, XSAVE/FXSAVE state, and guest `XCR0` from `vc`.
 pub(crate) unsafe fn restore_vcpu_to_vmcb_full(
     v: u64,
     vc: &VcpuSnapshot,
@@ -1242,8 +1322,6 @@ pub(crate) unsafe fn restore_vcpu_to_vmcb_full(
     *guest_xcr0 = vc.xcr0.max(1);
 }
 
-/// Constructs a per-clone [`SnapshotCookie`] seeded with live UTC epoch seconds and fresh
-/// 256-bit entropy so every CoW clone gets unique TLS/UUID/machine-id state and target URL/file.
 pub(crate) fn make_fresh_cookie(
     restore_gen: u64,
     open_url: &str,
@@ -1251,7 +1329,9 @@ pub(crate) fn make_fresh_cookie(
 ) -> SnapshotCookie {
     let epoch_secs = crate::local_time::unix_or_built();
     let seed: [u8; 32] = crate::pal::random();
-    let rng64 = core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|byte| seed[i * 8 + byte])));
+    let rng64 = core::array::from_fn(|i| {
+        u64::from_le_bytes(core::array::from_fn(|byte| seed[i * 8 + byte]))
+    });
     SnapshotCookie {
         flags: 0,
         restore_gen,
@@ -1268,8 +1348,6 @@ pub(crate) fn make_fresh_cookie(
     }
 }
 
-/// Privatizes the 2 MiB CoW chunk containing `cookie_gpa` and writes the encoded v1 (1024 B) or
-/// v2 (2048 B) `CRNSCKY1` cookie matching `guest_cookie_version` into the clone's private RAM.
 pub(crate) fn inject_cookie(
     npt: &mut NptTable,
     mem_table: &GuestMemTable,
@@ -1292,7 +1370,7 @@ pub(crate) fn inject_cookie(
         flush_tlb,
     )?;
     if !unsafe { mem_table.write_bytes(cookie_gpa, &encoded) } {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_cookie_inject_err_into(&mut msg, cookie_gpa);
         return Err(msg);
     }
@@ -1490,8 +1568,16 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
         unsafe {
             core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
             core::ptr::write_bytes(v as *mut u8, 0, 4096);
-            wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, (1 << 8) | (1 << 13) | (1 << 14));
-            wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 0) | (1 << 1) | (1 << 24) | (1 << 31));
+            wr_u32(
+                v,
+                VMCB_INTERCEPT_EXCEPTIONS,
+                (1 << 8) | (1 << 13) | (1 << 14),
+            );
+            wr_u32(
+                v,
+                VMCB_INTERCEPT_MISC1,
+                (1 << 0) | (1 << 1) | (1 << 24) | (1 << 31),
+            );
             wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1));
             let safe_asid = asid.min(caps.nasid.saturating_sub(1)).max(1);
             wr_u32(v, VMCB_GUEST_ASID, safe_asid);
@@ -1514,7 +1600,13 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
         let mut exit_code = 0u64;
         for _ in 0..128u32 {
             unsafe {
-                execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
+                execute_vmrun_regs(
+                    v,
+                    pages.host_vmcb_pa,
+                    &mut regs,
+                    &mut host_fx,
+                    &mut guest_fx,
+                );
                 wr_u8(v, VMCB_TLB_CONTROL, 0);
             }
             exit_code = unsafe { rd_u64(v, VMCB_EXITCODE) };
@@ -1685,10 +1777,6 @@ struct ParallelCowReport {
     ok: bool,
 }
 
-/// Exercises concurrent unlocked 2 MiB CoW & demand-RAM commits plus lock-free `any_in_range_mapped`
-/// across physical cores: (1) distinct chunks in parallel, (2) simultaneous race on the same CoW
-/// chunk returning losing frames with exactly one extra allocated 2 MiB frame, (3) a write spanning
-/// a private chunk and a still-shared CoW chunk, and (4) simultaneous race on an unmapped demand chunk.
 fn verify_parallel_cow_races(snap: &LiveVmSnapshot) -> Result<ParallelCowReport, String> {
     struct SparseGuard(SparseVmId);
     impl Drop for SparseGuard {
@@ -1730,37 +1818,38 @@ fn verify_parallel_cow_races(snap: &LiveVmSnapshot) -> Result<ParallelCowReport,
     let diff_errs = AtomicU64::new(0);
     let diff_bar = AtomicU64::new(0);
     let diff_workers = AtomicU64::new(0);
-    let copy_and_commit_cow = |chunk_idx: usize, bar: Option<(&AtomicU64, u64)>| -> Result<bool, ()> {
-        let gpa = (chunk_idx as u64) * PAGE_2M;
-        let prep = (|| -> Result<u64, ()> {
-            let src_hpa = npt.lock().cow_source_hpa(gpa).ok_or(())?;
-            let dst_hpa = mem::alloc_sparse_guest_frame(clone_vm_id).ok_or(())?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src_hpa as *const u8,
-                    dst_hpa as *mut u8,
-                    PAGE_2M as usize,
-                );
+    let copy_and_commit_cow =
+        |chunk_idx: usize, bar: Option<(&AtomicU64, u64)>| -> Result<bool, ()> {
+            let gpa = (chunk_idx as u64) * PAGE_2M;
+            let prep = (|| -> Result<u64, ()> {
+                let src_hpa = npt.lock().cow_source_hpa(gpa).ok_or(())?;
+                let dst_hpa = mem::alloc_sparse_guest_frame(clone_vm_id).ok_or(())?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_hpa as *const u8,
+                        dst_hpa as *mut u8,
+                        PAGE_2M as usize,
+                    );
+                }
+                Ok(dst_hpa)
+            })();
+            if let Some((b, target)) = bar {
+                wait_barrier(b, target);
             }
-            Ok(dst_hpa)
-        })();
-        if let Some((b, target)) = bar {
-            wait_barrier(b, target);
-        }
-        let dst_hpa = prep?;
-        let res = npt.lock().commit_cow_frame(gpa, dst_hpa, || {});
-        match res {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
-                Ok(false)
+            let dst_hpa = prep?;
+            let res = npt.lock().commit_cow_frame(gpa, dst_hpa, || {});
+            match res {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
+                    Ok(false)
+                }
+                Err(_) => {
+                    let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
+                    Err(())
+                }
             }
-            Err(_) => {
-                let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
-                Err(())
-            }
-        }
-    };
+        };
     crate::smp::parallel_run(2, &|wid, total| {
         diff_workers.store(total as u64, Ordering::Relaxed);
         if total >= 2 {
@@ -1786,8 +1875,16 @@ fn verify_parallel_cow_races(snap: &LiveVmSnapshot) -> Result<ParallelCowReport,
         }
     });
     let diff_bytes = mem::sparse_guest_ram_bytes();
-    let snap4_hpa = snap.chunk_frames.iter().find(|&&(i, _)| i == 4).map(|&(_, h)| h);
-    let snap5_hpa = snap.chunk_frames.iter().find(|&&(i, _)| i == 5).map(|&(_, h)| h);
+    let snap4_hpa = snap
+        .chunk_frames
+        .iter()
+        .find(|&&(i, _)| i == 4)
+        .map(|&(_, h)| h);
+    let snap5_hpa = snap
+        .chunk_frames
+        .iter()
+        .find(|&&(i, _)| i == 5)
+        .map(|&(_, h)| h);
     let diff_ok = diff_wins.load(Ordering::Relaxed) == 2
         && diff_errs.load(Ordering::Relaxed) == 0
         && diff_bytes == base_bytes + 2 * (PAGE_2M as usize)
@@ -1832,8 +1929,16 @@ fn verify_parallel_cow_races(snap: &LiveVmSnapshot) -> Result<ParallelCowReport,
                 return;
             };
             unsafe {
-                core::ptr::copy_nonoverlapping(src_hpa as *const u8, d0 as *mut u8, PAGE_2M as usize);
-                core::ptr::copy_nonoverlapping(src_hpa as *const u8, d1 as *mut u8, PAGE_2M as usize);
+                core::ptr::copy_nonoverlapping(
+                    src_hpa as *const u8,
+                    d0 as *mut u8,
+                    PAGE_2M as usize,
+                );
+                core::ptr::copy_nonoverlapping(
+                    src_hpa as *const u8,
+                    d1 as *mut u8,
+                    PAGE_2M as usize,
+                );
             }
             for d in [d0, d1] {
                 match npt.lock().commit_cow_frame(gpa, d, || {}) {

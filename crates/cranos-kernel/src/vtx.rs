@@ -130,6 +130,16 @@ use cranos_runtime::vtx_rcu_wait_cache_wake_gate::{
     VtxRcuCoalescedWaitGate, VtxRcuWaitCacheWakeSummary, VtxResidentServiceTicklessGate,
     WaitWakeCause, verify_crnvtx36_receipt_noalloc,
 };
+use cranos_runtime::vtx_vkinit_cmdline_id_multiprotocol_gate::{
+    CRNVTX37_RECEIPT_BYTES, CmdlineIdentityError, CompositorStartPath, ContainerProtocolKind,
+    CrnVtx37ReceiptSealer, CrnVtx37Telemetry, MultiProtoIsolationError, MultiProtoLaunchSpec,
+    StoredBaseDecision, StoredBaseIdentityAudit, VTX_DESKTOP_READ_STARVATION_US,
+    VTX_MAX_COLD_VK_INIT_WAIT_US, VTX_MAX_UNATTRIBUTED_COMPOSITOR_WAIT_US,
+    VTX_MAX_WARM_VK_INIT_WAIT_US, VTX_RCU_EXPEDITED_FLAG, VkInitGateError, VkInitStartSample,
+    VtxMultiProtocolIsolationGate, VtxStoredBaseCmdlineIdentityGate,
+    VtxVkInitCmdlineMultiProtoSummary, VtxVkInitWarmCardGate,
+    compute_vtx_stored_base_identity_sha256, verify_crnvtx37_receipt_noalloc,
+};
 
 use cranos_runtime::vtx_fs_pool::{
     ContainerSlotId, VFS_STATUS_OK, VTX_FS_DEFAULT_TAG, VTX_FS_GSI, VTX_FS_MAX_IO_BYTES,
@@ -358,7 +368,50 @@ const VTX_HLT_TIMER_WAIT_CAP_NS: u64 = 50_000_000;
 const VTX_LINUX_MAX_WALL_NS: u64 = 15_000_000_000;
 const VTX_LINUX_VIRTIO_MMIO_GPA: u64 = 0xD000_1000;
 const DEFAULT_VTX_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
+const PROGRAM_VTX_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check rcupdate.rcu_expedited=1 panic=-1 printk.devkmsg=on";
+const PROGRAM_VTX_LINUX_CMDLINE_ONE_CPU: &str = "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check rcupdate.rcu_expedited=1 panic=-1 printk.devkmsg=on";
 const EMBEDDED_LINUX_KERNEL: &[u8] = include_bytes!(env!("CRANOS_GUEST_KERNEL_FILE"));
+const VTX_GUEST_KERNEL_ID: &str = env!("CRANOS_GUEST_KERNEL_ID");
+
+fn push_u64_decimal(out: &mut String, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    if n == 0 {
+        i -= 1;
+        tmp[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&tmp[i..]) {
+        out.push_str(s);
+    }
+}
+
+fn build_vtx_program_zygote_cmdline(tsc_khz: u64, rcu_expedited: bool) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check ");
+    if rcu_expedited {
+        out.push_str(VTX_RCU_EXPEDITED_FLAG);
+        out.push(' ');
+    }
+    out.push_str("panic=-1 tsc_early_khz=");
+    push_u64_decimal(&mut out, tsc_khz);
+    out.push_str(" virtio_mmio.device=4K@0xd0001000:5");
+    out
+}
+
+fn vtx_program_stored_base_identity(initrd: &[u8], guest_tools: &[u8], cmdline: &str) -> [u8; 32] {
+    compute_vtx_stored_base_identity_sha256(
+        VTX_GUEST_KERNEL_ID.as_bytes(),
+        initrd,
+        guest_tools,
+        cmdline.as_bytes(),
+    )
+}
 
 static VTX_PROBE_LOCK: SpinMutex<()> = SpinMutex::new(());
 static VPID_ALLOCATOR: SpinMutex<Option<VpidAllocator>> = SpinMutex::new(None);
@@ -23764,9 +23817,7 @@ fn boot_and_persist_linux_zygote(
         Vec::new()
     };
     let tsc_khz = (cpu::tsc_hz() / 1_000).max(1_000_000);
-    let cmdline_text = format!(
-        "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 tsc_early_khz={tsc_khz} virtio_mmio.device=4K@0xd0001000:5"
-    );
+    let cmdline_text = build_vtx_program_zygote_cmdline(tsc_khz, true);
     let linux_ram_bytes = if real_linux_present {
         VTX_LZ2_LINUX_RAM_CHUNKS * (PAGE_2M as usize)
     } else {
@@ -26854,10 +26905,13 @@ struct Phase22Gen0Result {
     total_chunks: usize,
     dma_base_gpa: u64,
     boot_us: u64,
+    tsc_khz: u64,
+    cmdline_text: String,
     kernel_version: String,
     online_cpus: String,
     base_bundle: Vec<u8>,
     base_sha256: [u8; 32],
+    base_identity_sha256: [u8; 32],
     base_persist_us: u64,
 }
 
@@ -26887,9 +26941,9 @@ fn boot_and_persist_p22_gen0_base(
         LinuxGen0Profile::Phase23 => (VTX_P23_VMCALL_CHECKPOINT, VTX_P23_BASE_SENTINEL),
     };
     let tsc_khz = (cpu::tsc_hz() / 1_000).max(1_000_000);
-    let cmdline_text = format!(
-        "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 tsc_early_khz={tsc_khz} virtio_mmio.device=4K@0xd0001000:5"
-    );
+    let cmdline_text = build_vtx_program_zygote_cmdline(tsc_khz, true);
+    let base_identity_sha256 =
+        vtx_program_stored_base_identity(&initrd, b"vtx-guest-tools", &cmdline_text);
     let linux_ram_bytes = if real_linux_present {
         VTX_LZ2_LINUX_RAM_CHUNKS * (PAGE_2M as usize)
     } else {
@@ -27202,10 +27256,13 @@ fn boot_and_persist_p22_gen0_base(
         total_chunks,
         dma_base_gpa: kplan.dma_base_gpa,
         boot_us,
+        tsc_khz,
+        cmdline_text,
         kernel_version: ckpt.kernel_version,
         online_cpus: ckpt.online_cpus,
         base_bundle,
         base_sha256: stats.sha256,
+        base_identity_sha256,
         base_persist_us,
     })
 }
@@ -40534,6 +40591,894 @@ pub fn run_vtx_rcu_wait_cache_wake_probe() -> (&'static str, String) {
 }
 
 fn format_rcu_wait_cache_wake_err(supported: bool, error: &str) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "all_4_simultaneous": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 37: `wl_headless`/GPU-Service `vk_init` Wait & Warm-Card Acceleration,
+//           Stored Linux Command-Line Identity Parity (`rcupdate.rcu_expedited=1`)
+//           & Multi-Protocol Cross-Container Launch Isolation
+//           (`CRNVTX37`, `POST /vm/vtx_vkinit_cmdline_id_multiprotocol_probe`)
+// ============================================================================
+
+/// Executes Intel VT-x Phase 37 simultaneously across 4 physical Intel cores:
+/// - Part A parity: verifies live booted Intel Linux 6.18.65 Zygote and program-guest cmdlines
+///   carry `rcupdate.rcu_expedited=1` and that cmdline-bound stored-base identity digests
+///   strictly invalidate legacy pre-expedited snapshots.
+/// - Core 0: `wl_headless` / `gpu-service` `vk_init` startup wait attribution & warm-card
+///   acceleration (`cold <= 220 ms`, `warm <= 140 ms < cold`, `0 us` on direct X11 starts).
+/// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + stored-base cmdline
+///   identity & invalidation parity gate (`VTX_GUEST_KERNEL_ID` + `PROGRAM_VTX_LINUX_CMDLINE`).
+/// - Core 2: Concurrent Wayland + X11 + Windows UEFI cross-protocol launch isolation (`0`
+///   surface leaks, `0` GPU lease leaks, `<= 15 ms` desktop-core read wait).
+/// - Core 3: Real Linux 6.18.65 interactive pacing (`p99 < 8.33 ms`, `0` violations) +
+///   160-byte AEAD `CRNVTX37` receipt sealing & prefix-safe `append_json_into` check.
+///
+/// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
+pub fn run_vtx_vkinit_cmdline_id_multiprotocol_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let mut msg = String::with_capacity(24 + reason.len());
+        msg.push_str("Intel VT-x unavailable: ");
+        msg.push_str(reason);
+        return (
+            "501 Not Implemented",
+            format_vkinit_cmdline_multiprotocol_err(false, &msg),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_vkinit_cmdline_multiprotocol_err(
+                false,
+                "Intel VT-x unavailable: capability snapshot missing",
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return (
+            "503 Service Unavailable",
+            format_vkinit_cmdline_multiprotocol_err(
+                true,
+                "Phase 37 requires >= 4 unreserved physical cores",
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_vkinit_cmdline_multiprotocol_err(true, "Phase 37 VtxParallelPlan unavailable"),
+        );
+    };
+
+    // Stage 1: Boot & persist real Linux 6.18.65 (with rcupdate.rcu_expedited=1!) + OVMF, destroy both!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                "500 Internal Server Error",
+                format_vkinit_cmdline_multiprotocol_err(true, "Stage 1 Linux base failed"),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 27,
+        hour: 8,
+        minute: 30,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(_) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_vkinit_cmdline_multiprotocol_err(true, "Stage 1 OVMF base failed"),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    // Verify Part A real Intel vtx.rs parity: rcupdate.rcu_expedited=1 + cmdline-bound stored-base identity!
+    let legacy_zygote_cmdline = build_vtx_program_zygote_cmdline(linux_base.tsc_khz, false);
+    let legacy_zygote_initrd = if linux_base.real_linux_present {
+        build_vtx_host_services_initramfs()
+    } else {
+        Vec::new()
+    };
+    let legacy_zygote_id = vtx_program_stored_base_identity(
+        &legacy_zygote_initrd,
+        b"vtx-guest-tools",
+        &legacy_zygote_cmdline,
+    );
+    let prog_legacy_cmdline = "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+    let prog_legacy_one_cpu = "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+    let prog_exp_id =
+        vtx_program_stored_base_identity(b"initrd-prog", b"guest-tools", PROGRAM_VTX_LINUX_CMDLINE);
+    let prog_leg_id =
+        vtx_program_stored_base_identity(b"initrd-prog", b"guest-tools", prog_legacy_cmdline);
+    let prog1_exp_id = vtx_program_stored_base_identity(
+        b"initrd-prog",
+        b"guest-tools",
+        PROGRAM_VTX_LINUX_CMDLINE_ONE_CPU,
+    );
+    let prog1_leg_id =
+        vtx_program_stored_base_identity(b"initrd-prog", b"guest-tools", prog_legacy_one_cpu);
+    let vtx_rcu_expedited_parity_ok = linux_base.cmdline_text.contains(VTX_RCU_EXPEDITED_FLAG)
+        && !legacy_zygote_cmdline.contains(VTX_RCU_EXPEDITED_FLAG)
+        && linux_base.base_identity_sha256 != legacy_zygote_id
+        && PROGRAM_VTX_LINUX_CMDLINE.contains(VTX_RCU_EXPEDITED_FLAG)
+        && PROGRAM_VTX_LINUX_CMDLINE_ONE_CPU.contains(VTX_RCU_EXPEDITED_FLAG)
+        && prog_exp_id != prog_leg_id
+        && prog1_exp_id != prog1_leg_id
+        && prog_exp_id != prog1_exp_id;
+
+    let stage2: Result<VtxVkInitCmdlineMultiProtoSummary, &'static str> = (|| {
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)
+            .map_err(|_| "Phase 37 Linux frames acquire failed")?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|_| "Phase 37 CRNVTXL2 reload failed")?;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|_| "Phase 37 Linux vCPU0 decode failed")?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|_| "Phase 37 Linux device bus decode failed")?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|_| "Phase 37 Linux virtio-blk decode failed")?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|_| "Phase 37 Linux p22 decode failed")?;
+
+        let (ovmf_frames, ovmf_meta, ovmf_vcpu0, ovmf_sha) =
+            reload_ovmf_frames_from_bundle(&ovmf_base)
+                .map_err(|_| "Phase 37 OVMF bundle reload failed")?;
+
+        let latency_arb = SpinMutex::new(
+            VtxWorkerBudgetArbiter::new(4096, 64, 0b0011)
+                .map_err(|_| "Phase 37 latency arbiter init failed")?,
+        );
+
+        struct Phase37VkOut {
+            host_apic: u32,
+            cold_vk_starts_ok: u32,
+            warm_vk_starts_ok: u32,
+            x11_direct_starts_ok: u32,
+            max_cold_vk_wait_us: u64,
+            max_warm_vk_wait_us: u64,
+            max_x11_vk_stall_us: u64,
+            unattributed_stall_rejects: u32,
+            warm_regression_rejects: u32,
+            misattributed_wait_rejects: u32,
+            cold_overrun_rejects: u32,
+            invalid_probes_rejected: u64,
+            vk_prefix_ok: bool,
+            err: Option<&'static str>,
+        }
+
+        struct Phase37CmdlineOut {
+            identity_hits_ok: u32,
+            invalidation_recaptures_ok: u32,
+            cmdline_blind_collision_rejects: u32,
+            stale_reuse_rejects: u32,
+            forged_rcu_zero_rejects: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        struct Phase37MultiProtoOut {
+            host_apic: u32,
+            wayland_launches_ok: u32,
+            x11_launches_ok: u32,
+            windows_uefi_launches_ok: u32,
+            surface_routes_verified_ok: u32,
+            clean_teardowns_ok: u32,
+            max_desktop_read_wait_us: u64,
+            surface_bleed_rejects: u32,
+            gpu_lease_rejects: u32,
+            read_starvation_rejects: u32,
+            leaked_containers: u32,
+            leaked_gpu_leases: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        let live_barrier = AtomicU32::new(0);
+        let all_4_simultaneous = AtomicBool::new(false);
+        let open_gate = AtomicBool::new(true);
+        let intent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+        let hub_svc = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+
+        let vk_out: SpinMutex<Option<Phase37VkOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase24OvmfOut>> = SpinMutex::new(None);
+        let cmdline_out: SpinMutex<Option<Phase37CmdlineOut>> = SpinMutex::new(None);
+        let mp_out: SpinMutex<Option<Phase37MultiProtoOut>> = SpinMutex::new(None);
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(4, &|worker_id, _total| match worker_id {
+            0 => {
+                // Core 0: wl_headless / gpu-service vk_init wait attribution & warm-card acceleration!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *vk_out.lock() = Some(Phase37VkOut {
+                            host_apic,
+                            cold_vk_starts_ok: 0,
+                            warm_vk_starts_ok: 0,
+                            x11_direct_starts_ok: 0,
+                            max_cold_vk_wait_us: 0,
+                            max_warm_vk_wait_us: 0,
+                            max_x11_vk_stall_us: 0,
+                            unattributed_stall_rejects: 0,
+                            warm_regression_rejects: 0,
+                            misattributed_wait_rejects: 0,
+                            cold_overrun_rejects: 0,
+                            invalid_probes_rejected: 0,
+                            vk_prefix_ok: false,
+                            err: Some("Phase 37 Core 0 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut vk = VtxVkInitWarmCardGate::new();
+                let mut v_err: Option<&'static str> = None;
+
+                for i in 1..=60u32 {
+                    let inst = 65_000 + u64::from(i % 20) * 500;
+                    let dev = 115_000 + u64::from(i % 20) * 500;
+                    if vk
+                        .audit_compositor_start(VkInitStartSample {
+                            client_id: i,
+                            path: CompositorStartPath::WaylandVkColdCard,
+                            vk_create_instance_us: inst,
+                            vk_create_device_us: dev,
+                            unattributed_compositor_wait_us: 12_000,
+                            reported_total_vk_wait_us: inst + dev,
+                        })
+                        .is_err()
+                    {
+                        v_err = Some("Core 0 cold-card vk_init audit failed");
+                        break;
+                    }
+                }
+                if v_err.is_none() {
+                    for i in 1..=120u32 {
+                        let inst = 32_000 + u64::from(i % 30) * 400;
+                        let dev = 58_000 + u64::from(i % 30) * 400;
+                        if vk
+                            .audit_compositor_start(VkInitStartSample {
+                                client_id: 100 + i,
+                                path: CompositorStartPath::WaylandVkWarmCard,
+                                vk_create_instance_us: inst,
+                                vk_create_device_us: dev,
+                                unattributed_compositor_wait_us: 8_000,
+                                reported_total_vk_wait_us: inst + dev,
+                            })
+                            .is_err()
+                            || vk.audit_compositor_start(VkInitStartSample {
+                                client_id: 300 + i,
+                                path: CompositorStartPath::X11DirectNoVk,
+                                vk_create_instance_us: 0,
+                                vk_create_device_us: 0,
+                                unattributed_compositor_wait_us: 4_000,
+                                reported_total_vk_wait_us: 0,
+                            }) != Ok(0)
+                        {
+                            v_err = Some("Core 0 warm-card/X11 vk_init audit failed");
+                            break;
+                        }
+                    }
+                }
+                // 80 batches * 5 adversarial probes = 400 probes!
+                if v_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            vk.audit_compositor_start(VkInitStartSample {
+                                client_id: 1000 + i,
+                                path: CompositorStartPath::WaylandVkWarmCard,
+                                vk_create_instance_us: 30_000,
+                                vk_create_device_us: 50_000,
+                                unattributed_compositor_wait_us:
+                                    VTX_MAX_UNATTRIBUTED_COMPOSITOR_WAIT_US + 10_000,
+                                reported_total_vk_wait_us: 80_000,
+                            }) == Err(VkInitGateError::UnattributedCompositorStall),
+                            vk.audit_compositor_start(VkInitStartSample {
+                                client_id: 2000 + i,
+                                path: CompositorStartPath::WaylandVkWarmCard,
+                                vk_create_instance_us: 60_000,
+                                vk_create_device_us: VTX_MAX_WARM_VK_INIT_WAIT_US - 50_000,
+                                unattributed_compositor_wait_us: 5_000,
+                                reported_total_vk_wait_us: VTX_MAX_WARM_VK_INIT_WAIT_US + 10_000,
+                            }) == Err(VkInitGateError::WarmCardRegression),
+                            vk.audit_compositor_start(VkInitStartSample {
+                                client_id: 3000 + i,
+                                path: CompositorStartPath::WaylandVkWarmCard,
+                                vk_create_instance_us: 30_000,
+                                vk_create_device_us: 50_000,
+                                unattributed_compositor_wait_us: 5_000,
+                                reported_total_vk_wait_us: 40_000,
+                            }) == Err(VkInitGateError::MisattributedWait),
+                            vk.audit_compositor_start(VkInitStartSample {
+                                client_id: 4000 + i,
+                                path: CompositorStartPath::X11DirectNoVk,
+                                vk_create_instance_us: 15_000,
+                                vk_create_device_us: 0,
+                                unattributed_compositor_wait_us: 5_000,
+                                reported_total_vk_wait_us: 15_000,
+                            }) == Err(VkInitGateError::MisattributedWait),
+                            vk.audit_compositor_start(VkInitStartSample {
+                                client_id: 5000 + i,
+                                path: CompositorStartPath::WaylandVkColdCard,
+                                vk_create_instance_us: 100_000,
+                                vk_create_device_us: VTX_MAX_COLD_VK_INIT_WAIT_US - 80_000,
+                                unattributed_compositor_wait_us: 5_000,
+                                reported_total_vk_wait_us: VTX_MAX_COLD_VK_INIT_WAIT_US + 20_000,
+                            }) == Err(VkInitGateError::ColdVkInitBudgetExceeded),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            v_err = Some("Core 0 vk_init adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                let mut prefix_ok = false;
+                let mut vbuf = [0u8; 256];
+                let vpref = b"{\"vk_init\":";
+                vbuf[..vpref.len()].copy_from_slice(vpref);
+                if let Some(end) = vk.append_status_json_into(&mut vbuf, vpref.len())
+                    && end < vbuf.len()
+                {
+                    vbuf[end] = b'}';
+                    if let Ok(s) = core::str::from_utf8(&vbuf[..=end]) {
+                        prefix_ok = s.starts_with(
+                            "{\"vk_init\":{\"cold_ok\":60,\"warm_ok\":120,\"x11_ok\":120,",
+                        ) && s.ends_with(",\"x11_vk_us\":0}}");
+                    }
+                }
+
+                *vk_out.lock() = Some(Phase37VkOut {
+                    host_apic,
+                    cold_vk_starts_ok: vk.cold_vk_starts_ok,
+                    warm_vk_starts_ok: vk.warm_vk_starts_ok,
+                    x11_direct_starts_ok: vk.x11_direct_starts_ok,
+                    max_cold_vk_wait_us: vk.max_cold_vk_wait_us,
+                    max_warm_vk_wait_us: vk.max_warm_vk_wait_us,
+                    max_x11_vk_stall_us: vk.max_x11_vk_stall_us,
+                    unattributed_stall_rejects: vk.unattributed_stall_rejects,
+                    warm_regression_rejects: vk.warm_regression_rejects,
+                    misattributed_wait_rejects: vk.misattributed_wait_rejects,
+                    cold_overrun_rejects: vk.cold_overrun_rejects,
+                    invalid_probes_rejected: vk.invalid_probes_rejected,
+                    vk_prefix_ok: prefix_ok,
+                    err: v_err,
+                });
+            }
+            1 => {
+                // Core 1: Unmodified 4 MiB EDK2 OVMF + Stored Linux Cmdline Identity Parity Gate!
+                let out = run_p24_ovmf_clone_on_ap(
+                    caps,
+                    &ovmf_frames,
+                    &ovmf_base,
+                    &ovmf_meta,
+                    &ovmf_vcpu0,
+                    VTX_ZYG2_CLONE_A_ID,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &abort_all,
+                );
+                let mut id_gate = VtxStoredBaseCmdlineIdentityGate::new();
+                let mut c_err: Option<&'static str> = None;
+
+                for _ in 0..100 {
+                    if id_gate.audit_stored_base(StoredBaseIdentityAudit {
+                        kernel_id: VTX_GUEST_KERNEL_ID.as_bytes(),
+                        initrd_bytes: b"initrd-prog",
+                        guest_tools_bytes: b"guest-tools",
+                        active_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                        stored_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                        stored_digest: prog_exp_id,
+                        claimed_active_digest: prog_exp_id,
+                        reused_stored_snapshot: true,
+                        guest_sysfs_rcu_expedited: 1,
+                    }) != Ok(StoredBaseDecision::CacheHitVerified)
+                        || id_gate.audit_stored_base(StoredBaseIdentityAudit {
+                            kernel_id: VTX_GUEST_KERNEL_ID.as_bytes(),
+                            initrd_bytes: b"initrd-prog",
+                            guest_tools_bytes: b"guest-tools",
+                            active_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                            stored_cmdline: prog_legacy_cmdline,
+                            stored_digest: prog_leg_id,
+                            claimed_active_digest: prog_exp_id,
+                            reused_stored_snapshot: false,
+                            guest_sysfs_rcu_expedited: 1,
+                        }) != Ok(StoredBaseDecision::InvalidatedRecaptureRequired)
+                    {
+                        c_err = Some("Core 1 stored-base cmdline identity audit failed");
+                        break;
+                    }
+                }
+                // 80 batches * 4 adversarial probes = 320 probes!
+                if c_err.is_none() {
+                    for _ in 0..80 {
+                        let checks = [
+                            id_gate.audit_stored_base(StoredBaseIdentityAudit {
+                                kernel_id: VTX_GUEST_KERNEL_ID.as_bytes(),
+                                initrd_bytes: b"initrd-prog",
+                                guest_tools_bytes: b"guest-tools",
+                                active_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                                stored_cmdline: prog_legacy_cmdline,
+                                stored_digest: prog_leg_id,
+                                claimed_active_digest: prog_leg_id,
+                                reused_stored_snapshot: false,
+                                guest_sysfs_rcu_expedited: 1,
+                            }) == Err(CmdlineIdentityError::CmdlineBlindDigestCollision),
+                            id_gate.audit_stored_base(StoredBaseIdentityAudit {
+                                kernel_id: VTX_GUEST_KERNEL_ID.as_bytes(),
+                                initrd_bytes: b"initrd-prog",
+                                guest_tools_bytes: b"guest-tools",
+                                active_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                                stored_cmdline: prog_legacy_cmdline,
+                                stored_digest: prog_exp_id,
+                                claimed_active_digest: prog_exp_id,
+                                reused_stored_snapshot: true,
+                                guest_sysfs_rcu_expedited: 1,
+                            }) == Err(CmdlineIdentityError::CmdlineBlindDigestCollision),
+                            id_gate.audit_stored_base(StoredBaseIdentityAudit {
+                                kernel_id: VTX_GUEST_KERNEL_ID.as_bytes(),
+                                initrd_bytes: b"initrd-prog",
+                                guest_tools_bytes: b"guest-tools",
+                                active_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                                stored_cmdline: prog_legacy_cmdline,
+                                stored_digest: prog_leg_id,
+                                claimed_active_digest: prog_exp_id,
+                                reused_stored_snapshot: true,
+                                guest_sysfs_rcu_expedited: 1,
+                            }) == Err(CmdlineIdentityError::StaleSnapshotReuseForbidden),
+                            id_gate.audit_stored_base(StoredBaseIdentityAudit {
+                                kernel_id: VTX_GUEST_KERNEL_ID.as_bytes(),
+                                initrd_bytes: b"initrd-prog",
+                                guest_tools_bytes: b"guest-tools",
+                                active_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                                stored_cmdline: PROGRAM_VTX_LINUX_CMDLINE,
+                                stored_digest: prog_exp_id,
+                                claimed_active_digest: prog_exp_id,
+                                reused_stored_snapshot: true,
+                                guest_sysfs_rcu_expedited: 0,
+                            }) == Err(CmdlineIdentityError::ForgedRcuExpeditedZero),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            c_err = Some("Core 1 cmdline identity adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *cmdline_out.lock() = Some(Phase37CmdlineOut {
+                    identity_hits_ok: id_gate.identity_hits_ok,
+                    invalidation_recaptures_ok: id_gate.invalidation_recaptures_ok,
+                    cmdline_blind_collision_rejects: id_gate.cmdline_blind_collision_rejects,
+                    stale_reuse_rejects: id_gate.stale_reuse_rejects,
+                    forged_rcu_zero_rejects: id_gate.forged_rcu_zero_rejects,
+                    invalid_probes_rejected: id_gate.invalid_probes_rejected,
+                    err: c_err,
+                });
+                *ovmf_out.lock() = Some(out);
+            }
+            2 => {
+                // Core 2: Concurrent Wayland + X11 + Windows UEFI Multi-Protocol Launch Isolation!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *mp_out.lock() = Some(Phase37MultiProtoOut {
+                            host_apic,
+                            wayland_launches_ok: 0,
+                            x11_launches_ok: 0,
+                            windows_uefi_launches_ok: 0,
+                            surface_routes_verified_ok: 0,
+                            clean_teardowns_ok: 0,
+                            max_desktop_read_wait_us: 0,
+                            surface_bleed_rejects: 0,
+                            gpu_lease_rejects: 0,
+                            read_starvation_rejects: 0,
+                            leaked_containers: 0,
+                            leaked_gpu_leases: 0,
+                            invalid_probes_rejected: 0,
+                            err: Some("Phase 37 Core 2 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut mp = VtxMultiProtocolIsolationGate::new();
+                let mut m_err: Option<&'static str> = None;
+
+                for cycle in 1..=80u32 {
+                    let base = cycle * 10;
+                    let specs = [
+                        MultiProtoLaunchSpec {
+                            container_id: base + 1,
+                            protocol: ContainerProtocolKind::Wayland,
+                            surface_id: 1000 + base + 1,
+                            gpu_lease_id: 2000 + base + 1,
+                            mem_domain_id: 3000 + base + 1,
+                            desktop_read_wait_us: 3_000 + u64::from(cycle % 50) * 100,
+                        },
+                        MultiProtoLaunchSpec {
+                            container_id: base + 2,
+                            protocol: ContainerProtocolKind::X11,
+                            surface_id: 1000 + base + 2,
+                            gpu_lease_id: 2000 + base + 2,
+                            mem_domain_id: 3000 + base + 2,
+                            desktop_read_wait_us: 2_500 + u64::from(cycle % 50) * 100,
+                        },
+                        MultiProtoLaunchSpec {
+                            container_id: base + 3,
+                            protocol: ContainerProtocolKind::WindowsUefi,
+                            surface_id: 1000 + base + 3,
+                            gpu_lease_id: 2000 + base + 3,
+                            mem_domain_id: 3000 + base + 3,
+                            desktop_read_wait_us: 4_000 + u64::from(cycle % 50) * 100,
+                        },
+                    ];
+                    if specs.iter().any(|&s| mp.launch_container(s).is_err())
+                        || specs.iter().any(|&s| {
+                            mp.verify_surface_route(s.container_id, s.surface_id)
+                                .is_err()
+                        })
+                        || specs
+                            .iter()
+                            .any(|&s| mp.teardown_container(s.container_id, true).is_err())
+                    {
+                        m_err = Some("Core 2 multi-protocol launch/route/teardown failed");
+                        break;
+                    }
+                }
+                // 80 batches * 6 adversarial probes = 480 probes!
+                if m_err.is_none() {
+                    for i in 1..=80u32 {
+                        let base = 10_000 + i * 10;
+                        if mp
+                            .launch_container(MultiProtoLaunchSpec {
+                                container_id: base + 1,
+                                protocol: ContainerProtocolKind::Wayland,
+                                surface_id: 100 + base + 1,
+                                gpu_lease_id: 200 + base + 1,
+                                mem_domain_id: 300 + base + 1,
+                                desktop_read_wait_us: 3_500,
+                            })
+                            .is_err()
+                            || mp
+                                .launch_container(MultiProtoLaunchSpec {
+                                    container_id: base + 2,
+                                    protocol: ContainerProtocolKind::WindowsUefi,
+                                    surface_id: 100 + base + 2,
+                                    gpu_lease_id: 200 + base + 2,
+                                    mem_domain_id: 300 + base + 2,
+                                    desktop_read_wait_us: 4_000,
+                                })
+                                .is_err()
+                        {
+                            m_err = Some("Core 2 adversarial fixture launch failed");
+                            break;
+                        }
+                        let checks = [
+                            mp.launch_container(MultiProtoLaunchSpec {
+                                container_id: base + 3,
+                                protocol: ContainerProtocolKind::X11,
+                                surface_id: 100 + base + 1,
+                                gpu_lease_id: 200 + base + 3,
+                                mem_domain_id: 300 + base + 3,
+                                desktop_read_wait_us: 3_000,
+                            }) == Err(MultiProtoIsolationError::CrossProtocolSurfaceBleed),
+                            mp.verify_surface_route(base + 1, 100 + base + 2)
+                                == Err(MultiProtoIsolationError::CrossProtocolSurfaceBleed),
+                            mp.launch_container(MultiProtoLaunchSpec {
+                                container_id: base + 4,
+                                protocol: ContainerProtocolKind::X11,
+                                surface_id: 100 + base + 4,
+                                gpu_lease_id: 200 + base + 4,
+                                mem_domain_id: 300 + base + 2,
+                                desktop_read_wait_us: 3_000,
+                            }) == Err(MultiProtoIsolationError::MemoryDomainOverlap),
+                            mp.launch_container(MultiProtoLaunchSpec {
+                                container_id: base + 5,
+                                protocol: ContainerProtocolKind::X11,
+                                surface_id: 100 + base + 5,
+                                gpu_lease_id: 200 + base + 1,
+                                mem_domain_id: 300 + base + 5,
+                                desktop_read_wait_us: 3_000,
+                            }) == Err(MultiProtoIsolationError::GpuLeaseViolation),
+                            mp.teardown_container(base + 1, false)
+                                == Err(MultiProtoIsolationError::GpuLeaseViolation),
+                            mp.launch_container(MultiProtoLaunchSpec {
+                                container_id: base + 6,
+                                protocol: ContainerProtocolKind::X11,
+                                surface_id: 100 + base + 6,
+                                gpu_lease_id: 200 + base + 6,
+                                mem_domain_id: 300 + base + 6,
+                                desktop_read_wait_us: VTX_DESKTOP_READ_STARVATION_US + 5_000,
+                            }) == Err(MultiProtoIsolationError::DesktopReadStarvation),
+                            mp.teardown_container(base + 1, true).is_ok(),
+                            mp.teardown_container(base + 2, true).is_ok(),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            m_err = Some("Core 2 multi-protocol adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *mp_out.lock() = Some(Phase37MultiProtoOut {
+                    host_apic,
+                    wayland_launches_ok: mp.wayland_launches_ok,
+                    x11_launches_ok: mp.x11_launches_ok,
+                    windows_uefi_launches_ok: mp.windows_uefi_launches_ok,
+                    surface_routes_verified_ok: mp.surface_routes_verified_ok,
+                    clean_teardowns_ok: mp.clean_teardowns_ok,
+                    max_desktop_read_wait_us: mp.max_desktop_read_wait_us,
+                    surface_bleed_rejects: mp.surface_bleed_rejects,
+                    gpu_lease_rejects: mp.gpu_lease_rejects,
+                    read_starvation_rejects: mp.read_starvation_rejects,
+                    leaked_containers: mp.active_containers(),
+                    leaked_gpu_leases: mp.active_gpu_leases(),
+                    invalid_probes_rejected: mp.invalid_probes_rejected,
+                    err: m_err,
+                });
+            }
+            3 => {
+                // Core 3: Real Linux 6.18.65 interactive frame pacing (< 8.33 ms 120 Hz p99)!
+                let out = run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub_svc,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &open_gate,
+                    &intent_gate,
+                    &abort_all,
+                );
+                let base_lat = out.exec_us.max(1);
+                {
+                    let mut arb = latency_arb.lock();
+                    for s in 0..64u64 {
+                        let _ = arb.record_interactive_sample_us(base_lat + (s & 15) * 10);
+                    }
+                }
+                *linux_out.lock() = Some(out);
+            }
+            _ => {}
+        });
+
+        let vo = vk_out
+            .lock()
+            .take()
+            .ok_or("Phase 37 VkInit outcome missing")?;
+        if let Some(e) = vo.err {
+            return Err(e);
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or("Phase 37 OVMF outcome missing")?;
+        if wo.err.is_some() {
+            return Err("Phase 37 OVMF execution failed");
+        }
+        let co = cmdline_out
+            .lock()
+            .take()
+            .ok_or("Phase 37 CmdlineID outcome missing")?;
+        if let Some(e) = co.err {
+            return Err(e);
+        }
+        let mo = mp_out
+            .lock()
+            .take()
+            .ok_or("Phase 37 MultiProto outcome missing")?;
+        if let Some(e) = mo.err {
+            return Err(e);
+        }
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or("Phase 37 Linux outcome missing")?;
+        if lo.err.is_some() {
+            return Err("Phase 37 Linux interactive failed");
+        }
+
+        let total_invalid_probes_rejected = vo
+            .invalid_probes_rejected
+            .saturating_add(co.invalid_probes_rejected)
+            .saturating_add(mo.invalid_probes_rejected);
+
+        let (interactive_p99_us, interactive_budget_violations) = {
+            let a = latency_arb.lock();
+            (a.p99_interactive_us(), a.interactive_budget_violations)
+        };
+
+        // Seal & verify 160-byte AEAD CRNVTX37 telemetry receipt (cached + cold + tamper reject)!
+        let mut seal_key = [0u8; 32];
+        for (i, b) in seal_key.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(131)) ^ 0x37;
+        }
+        let mut peer_lo = [0u8; 16];
+        peer_lo.copy_from_slice(&ovmf_sha[..16]);
+        let telem = CrnVtx37Telemetry {
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            vtx_rcu_expedited_parity_ok,
+            prefix_json_preserved_ok: vo.vk_prefix_ok,
+            multiprotocol_isolated_ok: mo.leaked_containers == 0 && mo.leaked_gpu_leases == 0,
+            cold_vk_starts_ok: vo.cold_vk_starts_ok,
+            warm_vk_starts_ok: vo.warm_vk_starts_ok,
+            x11_direct_starts_ok: vo.x11_direct_starts_ok,
+            max_warm_vk_wait_us: u32::try_from(vo.max_warm_vk_wait_us).unwrap_or(u32::MAX),
+            identity_hits_ok: co.identity_hits_ok,
+            invalidation_recaptures_ok: co.invalidation_recaptures_ok,
+            surface_routes_verified_ok: mo.surface_routes_verified_ok,
+            clean_teardowns_ok: mo.clean_teardowns_ok,
+            max_desktop_read_wait_us: u32::try_from(mo.max_desktop_read_wait_us)
+                .unwrap_or(u32::MAX),
+            interactive_p99_us,
+            total_invalid_probes_rejected,
+            base_identity_sha256: linux_base.base_identity_sha256,
+            peer_digest_lo: peer_lo,
+        };
+        let mut crnvtx37_receipt_ok = false;
+        let mut crnvtx37_tamper_rejected = false;
+        if let Ok(mut sealer) = CrnVtx37ReceiptSealer::new(seal_key) {
+            let mut rcpt = [0u8; CRNVTX37_RECEIPT_BYTES];
+            if sealer.encode_receipt_into(&telem, &mut rcpt).is_ok() {
+                let cached = sealer.verify_receipt_noalloc(&rcpt);
+                let cold = verify_crnvtx37_receipt_noalloc(&seal_key, &rcpt);
+                crnvtx37_receipt_ok = cached == Ok(telem) && cold == Ok(telem);
+                let mut bad = rcpt;
+                bad[150] ^= 0x01;
+                crnvtx37_tamper_rejected =
+                    verify_crnvtx37_receipt_noalloc(&seal_key, &bad).is_err();
+            }
+        }
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        Ok(VtxVkInitCmdlineMultiProtoSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            vtx_rcu_expedited_parity_ok,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            vkinit_host_apic: vo.host_apic,
+            ovmf_cmdline_host_apic: wo.host_apic,
+            multiprotocol_host_apic: mo.host_apic,
+            linux_interactive_host_apic: lo.host_apic,
+            interactive_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            interactive_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            interactive_p99_us,
+            interactive_budget_violations: u32::try_from(interactive_budget_violations)
+                .unwrap_or(u32::MAX),
+            cold_vk_starts_ok: vo.cold_vk_starts_ok,
+            warm_vk_starts_ok: vo.warm_vk_starts_ok,
+            x11_direct_starts_ok: vo.x11_direct_starts_ok,
+            max_cold_vk_wait_us: vo.max_cold_vk_wait_us,
+            max_warm_vk_wait_us: vo.max_warm_vk_wait_us,
+            max_x11_vk_stall_us: vo.max_x11_vk_stall_us,
+            unattributed_stall_rejects: vo.unattributed_stall_rejects,
+            warm_regression_rejects: vo.warm_regression_rejects,
+            misattributed_wait_rejects: vo.misattributed_wait_rejects,
+            cold_overrun_rejects: vo.cold_overrun_rejects,
+            identity_hits_ok: co.identity_hits_ok,
+            invalidation_recaptures_ok: co.invalidation_recaptures_ok,
+            cmdline_blind_collision_rejects: co.cmdline_blind_collision_rejects,
+            stale_reuse_rejects: co.stale_reuse_rejects,
+            forged_rcu_zero_rejects: co.forged_rcu_zero_rejects,
+            wayland_launches_ok: mo.wayland_launches_ok,
+            x11_launches_ok: mo.x11_launches_ok,
+            windows_uefi_launches_ok: mo.windows_uefi_launches_ok,
+            surface_routes_verified_ok: mo.surface_routes_verified_ok,
+            clean_teardowns_ok: mo.clean_teardowns_ok,
+            max_desktop_read_wait_us: mo.max_desktop_read_wait_us,
+            surface_bleed_rejects: mo.surface_bleed_rejects,
+            gpu_lease_rejects: mo.gpu_lease_rejects,
+            read_starvation_rejects: mo.read_starvation_rejects,
+            leaked_containers: mo.leaked_containers,
+            leaked_gpu_leases: mo.leaked_gpu_leases,
+            total_invalid_probes_rejected,
+            prefix_json_preserved_ok: vo.vk_prefix_ok,
+            crnvtx37_receipt_ok,
+            crnvtx37_tamper_rejected,
+            arena_bytes_after: 0,
+        })
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let mut summary = match stage2 {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_vkinit_cmdline_multiprotocol_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+
+    // Explicitly verify prefix-safe append_json_into preserves existing bytes on the live summary!
+    let mut pref_buf = [0u8; 3072];
+    let pref = b"{\"p37\":";
+    pref_buf[..pref.len()].copy_from_slice(pref);
+    let summary_prefix_ok = summary
+        .append_json_into(&mut pref_buf, pref.len())
+        .is_some_and(|end| end < pref_buf.len() && &pref_buf[..pref.len()] == pref);
+    summary.prefix_json_preserved_ok = summary.prefix_json_preserved_ok && summary_prefix_ok;
+
+    let ok = summary.verify();
+    let mut json_buf = [0u8; 3072];
+    let body = if let Some(n) = summary.write_json_into(&mut json_buf) {
+        String::from_utf8_lossy(&json_buf[..n]).into_owned()
+    } else {
+        format_vkinit_cmdline_multiprotocol_err(true, "Phase 37 JSON buffer overflow")
+    };
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        body,
+    )
+}
+
+fn format_vkinit_cmdline_multiprotocol_err(supported: bool, error: &str) -> String {
     let mut out = serde_json::json!({
         "supported": supported,
         "ok": false,

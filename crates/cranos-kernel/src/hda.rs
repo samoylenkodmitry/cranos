@@ -16,6 +16,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
+    HdaSynthStep, HdaSynthVoice, HdaSynthWave, InlineCopyVec, hda_note_name_to_hz,
+    hda_render_events_fast_into,
+};
 use cranos_runtime::kernel_io_drivers_hotpath::{
     HdaSummaryView, HdaVisitedSet, write_hda_summary_line_into,
 };
@@ -23,7 +27,7 @@ use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     HdaConnList, HdaPinCandidates, HdaWidgetPath,
 };
 use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
-    HdaSynthVoiceKind, hda_classify_voice_token, hda_decode_pci_bdf, hda_soft_clip_s16le,
+    HdaSynthVoiceKind, hda_classify_voice_token, hda_decode_pci_bdf,
     hda_sort_pci_indices_analog_first, hda_state_label,
 };
 use cranos_runtime::process::is_device_range;
@@ -118,6 +122,17 @@ impl WaveKind {
             Self::Sine
         }
     }
+
+    #[inline]
+    const fn to_synth(self) -> HdaSynthWave {
+        match self {
+            Self::Sine => HdaSynthWave::Sine,
+            Self::Square => HdaSynthWave::Square,
+            Self::Triangle => HdaSynthWave::Triangle,
+            Self::Saw => HdaSynthWave::Saw,
+            Self::Noise => HdaSynthWave::Noise,
+        }
+    }
 }
 
 struct HdaController {
@@ -129,11 +144,11 @@ struct HdaController {
     sd_in_base: Option<u64>,
     codec_addr: u8,
     codec_vendor: u32,
-    dac_nids: Vec<u8>,
-    dac_amps: Vec<(u8, u32)>,
-    pin_nids: Vec<u8>,
-    adc_nids: Vec<u8>,
-    mic_pin_nids: Vec<u8>,
+    dac_nids: InlineCopyVec<u8, 16>,
+    dac_amps: InlineCopyVec<(u8, u32), 16>,
+    pin_nids: InlineCopyVec<u8, 16>,
+    adc_nids: InlineCopyVec<u8, 16>,
+    mic_pin_nids: InlineCopyVec<u8, 16>,
     mic_channels: u8,
     mic_fmt: u16,
     /// The answered settings of the output and input paths. A controller reset clears them.
@@ -384,9 +399,13 @@ impl HdaController {
             return Some(HdaWidgetPath::empty());
         }
         let conns = self.get_conn_list(nid);
+        let mut child_types = [0xFFu8; 32];
         for (idx, &child) in conns.as_slice().iter().enumerate() {
             let c_wcaps = self.get_param(child, 0x09);
-            let c_type = (c_wcaps >> 20) & 0xF;
+            let c_type = ((c_wcaps >> 20) & 0xF) as u8;
+            if idx < child_types.len() {
+                child_types[idx] = c_type;
+            }
             if c_type == 0x0 {
                 // Direct Audio Output DAC (prefer analog over digital if possible)
                 if (c_wcaps & (1 << 9)) == 0 {
@@ -395,8 +414,11 @@ impl HdaController {
             }
         }
         for (idx, &child) in conns.as_slice().iter().enumerate() {
-            let c_wcaps = self.get_param(child, 0x09);
-            let c_type = (c_wcaps >> 20) & 0xF;
+            let c_type = if idx < child_types.len() && child_types[idx] != 0xFF {
+                child_types[idx]
+            } else {
+                ((self.get_param(child, 0x09) >> 20) & 0xF) as u8
+            };
             // Recurse through Audio Mixers (0x2) and Audio Selectors (0x3)
             if matches!(c_type, 0x2 | 0x3)
                 && let Some(mut sub) = self.find_dac_path(child, depth + 1, visited)
@@ -1020,11 +1042,11 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             sd_in_base,
             codec_addr: cad,
             codec_vendor: 0,
-            dac_nids: Vec::new(),
-            dac_amps: Vec::new(),
-            pin_nids: Vec::new(),
-            adc_nids: Vec::new(),
-            mic_pin_nids: Vec::new(),
+            dac_nids: InlineCopyVec::new_with(0),
+            dac_amps: InlineCopyVec::new_with((0, 0)),
+            pin_nids: InlineCopyVec::new_with(0),
+            adc_nids: InlineCopyVec::new_with(0),
+            mic_pin_nids: InlineCopyVec::new_with(0),
             mic_channels: 2,
             mic_fmt: FMT_48KHZ_16BIT_STEREO,
             setup: Vec::new(),
@@ -1498,212 +1520,32 @@ pub fn poll() {
     poll_mic();
 }
 
-fn synth_sample(wave: WaveKind, phase: f64, rng: &mut u32) -> f64 {
-    match wave {
-        WaveKind::Sine => libm::sin(phase * core::f64::consts::TAU),
-        WaveKind::Square => {
-            if phase < 0.5 {
-                0.75
-            } else {
-                -0.75
-            }
-        }
-        WaveKind::Triangle => {
-            if phase < 0.25 {
-                4.0 * phase
-            } else if phase < 0.75 {
-                2.0 - 4.0 * phase
-            } else {
-                4.0 * phase - 4.0
-            }
-        }
-        WaveKind::Saw => 2.0 * phase - 1.0,
-        WaveKind::Noise => {
-            *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-            ((*rng >> 16) as i16 as f64) / 32768.0
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SynthVoice {
-    Tone(f64, WaveKind),
-    Kick,
-    Snare,
-    HiHat,
-    Clap,
-    Tom,
-}
-
-#[derive(Clone, Copy)]
-struct StepEvent {
-    voices: [Option<SynthVoice>; 6],
-    count: usize,
-    ms: u32,
-}
-
-impl StepEvent {
-    fn empty(ms: u32) -> Self {
-        Self {
-            voices: [None; 6],
-            count: 0,
-            ms,
-        }
-    }
-
-    fn push(&mut self, v: SynthVoice) {
-        if self.count < self.voices.len() {
-            self.voices[self.count] = Some(v);
-            self.count += 1;
-        }
-    }
-}
-
 static HEADSET_SCALE_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
 static F32_PCM_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
 static SYNTH_PCM_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
 
 // Render synthesized events directly into `pcm`, returning duration in milliseconds.
-fn render_events_into(events: &[StepEvent], volume: f64, pcm: &mut Vec<u8>) -> u64 {
+fn render_events_into(events: &[HdaSynthStep], volume: f64, pcm: &mut Vec<u8>) -> u64 {
     let max_frames = (PCM_BUF_BYTES / 4).saturating_sub(512);
-    let mut total_frames = 0usize;
-    for ev in events {
-        let dur_ms = ev.ms.clamp(12, 2400);
-        let n = ((SAMPLE_RATE * dur_ms as usize) / 1000).min(max_frames.saturating_sub(total_frames));
-        if n == 0 {
-            break;
-        }
-        total_frames += n;
-    }
-    let tail_frames = SAMPLE_RATE * 12 / 1000;
-    let total_bytes = (total_frames + tail_frames) * 4;
-    pcm.clear();
-    pcm.resize(total_bytes, 0);
-    let mut frame_idx = 0usize;
-    let mut total_ms = 0u64;
-    let mut rng = 0x1234_5678u32;
-    let master_amp = volume.clamp(0.05, 0.9) * 19500.0;
-
-    for ev in events {
-        let dur_ms = ev.ms.clamp(12, 2400);
-        let n_frames = ((SAMPLE_RATE * dur_ms as usize) / 1000).min(max_frames.saturating_sub(frame_idx));
-        if n_frames == 0 {
-            break;
-        }
-        total_ms += dur_ms as u64;
-        let fade_in = (SAMPLE_RATE * 4 / 1000).min(n_frames / 4).max(1);
-        let fade_out = (SAMPLE_RATE * 8 / 1000).min(n_frames / 3).max(1);
-        let inv_sr = 1.0 / (SAMPLE_RATE as f64);
-        let mix_gain = if ev.count <= 1 {
-            1.0
-        } else {
-            1.0 / libm::sqrt(ev.count as f64)
-        };
-
-        let mut phases = [0.0f64; 6];
-        let mut prev_noise = [0.0f64; 6];
-        let (out_frames, _) = pcm[frame_idx * 4..(frame_idx + n_frames) * 4].as_chunks_mut::<4>();
-
-        for (i, dst_frame) in out_frames.iter_mut().enumerate() {
-            let t = (i as f64) * inv_sr;
-            let mut sum = 0.0f64;
-            for v_idx in 0..ev.count {
-                let Some(voice) = ev.voices[v_idx] else {
-                    continue;
-                };
-                match voice {
-                    SynthVoice::Tone(freq, wave) => {
-                        if freq > 20.0 {
-                            let env = if i < fade_in {
-                                (i as f64) / (fade_in as f64)
-                            } else if i + fade_out > n_frames {
-                                ((n_frames - i) as f64) / (fade_out as f64)
-                            } else {
-                                1.0
-                            };
-                            sum += synth_sample(wave, phases[v_idx], &mut rng) * env;
-                            phases[v_idx] += freq * inv_sr;
-                            if phases[v_idx] >= 1.0 {
-                                phases[v_idx] -= 1.0;
-                            }
-                        }
-                    }
-                    SynthVoice::Kick => {
-                        let f = 42.0 + 135.0 * libm::exp(-t * 28.0);
-                        let env = libm::exp(-t * 11.5);
-                        sum += libm::sin(phases[v_idx] * core::f64::consts::TAU) * env * 1.25;
-                        phases[v_idx] += f * inv_sr;
-                        if phases[v_idx] >= 1.0 {
-                            phases[v_idx] -= 1.0;
-                        }
-                    }
-                    SynthVoice::Snare => {
-                        let body = libm::sin(phases[v_idx] * core::f64::consts::TAU) * libm::exp(-t * 22.0);
-                        phases[v_idx] += 195.0 * inv_sr;
-                        if phases[v_idx] >= 1.0 {
-                            phases[v_idx] -= 1.0;
-                        }
-                        let n = synth_sample(WaveKind::Noise, 0.0, &mut rng);
-                        let hp = n - prev_noise[v_idx] * 0.65;
-                        prev_noise[v_idx] = n;
-                        sum += body * 0.55 + hp * 0.85 * libm::exp(-t * 17.0);
-                    }
-                    SynthVoice::HiHat => {
-                        let n = synth_sample(WaveKind::Noise, 0.0, &mut rng);
-                        let hp = n - prev_noise[v_idx];
-                        prev_noise[v_idx] = n;
-                        sum += hp * 0.55 * libm::exp(-t * 62.0);
-                    }
-                    SynthVoice::Clap => {
-                        let n = synth_sample(WaveKind::Noise, 0.0, &mut rng);
-                        let hp = n - prev_noise[v_idx] * 0.5;
-                        prev_noise[v_idx] = n;
-                        let burst = if t < 0.026 {
-                            let b = (t * 115.0) - libm::floor(t * 115.0);
-                            if b < 0.55 { 1.0 } else { 0.2 }
-                        } else {
-                            libm::exp(-(t - 0.026) * 24.0)
-                        };
-                        sum += hp * 0.85 * burst;
-                    }
-                    SynthVoice::Tom => {
-                        let f = 68.0 + 66.0 * libm::exp(-t * 16.0);
-                        let env = libm::exp(-t * 10.5);
-                        sum += libm::sin(phases[v_idx] * core::f64::consts::TAU) * env;
-                        phases[v_idx] += f * inv_sr;
-                        if phases[v_idx] >= 1.0 {
-                            phases[v_idx] -= 1.0;
-                        }
-                    }
-                }
-            }
-            // Gentle soft saturation keeps chords + drums punchy without clipping
-            let s = hda_soft_clip_s16le(sum * mix_gain, master_amp);
-            let [a, b] = s.to_le_bytes();
-            *dst_frame = [a, b, a, b];
-        }
-        frame_idx += n_frames;
-    }
-
-    total_ms
+    hda_render_events_fast_into(events, volume, SAMPLE_RATE, max_frames, pcm)
 }
 
-fn parse_voice(token: &str, wave: WaveKind) -> Option<SynthVoice> {
+fn parse_voice(token: &str, wave: WaveKind) -> Option<HdaSynthVoice> {
     match hda_classify_voice_token(token) {
         HdaSynthVoiceKind::Rest => None,
-        HdaSynthVoiceKind::Kick => Some(SynthVoice::Kick),
-        HdaSynthVoiceKind::Snare => Some(SynthVoice::Snare),
-        HdaSynthVoiceKind::HiHat => Some(SynthVoice::HiHat),
-        HdaSynthVoiceKind::Clap => Some(SynthVoice::Clap),
-        HdaSynthVoiceKind::Tom => Some(SynthVoice::Tom),
-        HdaSynthVoiceKind::Note => note_name_to_hz(token.trim())
+        HdaSynthVoiceKind::Kick => Some(HdaSynthVoice::Kick),
+        HdaSynthVoiceKind::Snare => Some(HdaSynthVoice::Snare),
+        HdaSynthVoiceKind::HiHat => Some(HdaSynthVoice::HiHat),
+        HdaSynthVoiceKind::Clap => Some(HdaSynthVoice::Clap),
+        HdaSynthVoiceKind::Tom => Some(HdaSynthVoice::Tom),
+        HdaSynthVoiceKind::Note => hda_note_name_to_hz(token)
             .filter(|&hz| hz > 20.0)
-            .map(|hz| SynthVoice::Tone(hz, wave)),
+            .map(|hz| HdaSynthVoice::Tone(hz, wave.to_synth())),
     }
 }
 
-fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> StepEvent {
-    let mut ev = StepEvent::empty(ms.clamp(15, 2200));
+fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> HdaSynthStep {
+    let mut ev = HdaSynthStep::empty(ms.clamp(15, 2200));
     for part in pitch_spec.split('+') {
         if let Some(v) = parse_voice(part, wave) {
             ev.push(v);
@@ -1863,9 +1705,9 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
 
 /// Fires a non-blocking hardware DMA sound effect (single tone).
 pub fn play_sfx_async(freq_hz: f64, ms: u32, wave: WaveKind) -> bool {
-    let mut ev = StepEvent::empty(ms.clamp(15, 2200));
+    let mut ev = HdaSynthStep::empty(ms.clamp(15, 2200));
     if freq_hz > 20.0 {
-        ev.push(SynthVoice::Tone(freq_hz, wave));
+        ev.push(HdaSynthVoice::Tone(freq_hz, wave.to_synth()));
     }
     play_event_async(ev)
 }
@@ -1884,7 +1726,7 @@ pub fn play_drum_async(kind: &str) -> bool {
     play_chord_async(kind, 180, WaveKind::Sine)
 }
 
-fn play_event_async(ev: StepEvent) -> bool {
+fn play_event_async(ev: HdaSynthStep) -> bool {
     if !audible() {
         return false;
     }
@@ -1897,7 +1739,7 @@ fn play_event_async(ev: StepEvent) -> bool {
     clip(&pcm, 0).is_ok()
 }
 
-fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static str> {
+fn play_events_blocking(events: &[HdaSynthStep]) -> Result<(usize, u64), &'static str> {
     if !is_ready() && !audible() {
         return Err("no Intel HDA audio device ready");
     }
@@ -1955,52 +1797,12 @@ fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static s
 }
 
 pub fn play_tone_blocking(freq_hz: f64, ms: u32, wave: WaveKind) -> Result<u64, &'static str> {
-    let mut ev = StepEvent::empty(ms.clamp(15, 2200));
+    let mut ev = HdaSynthStep::empty(ms.clamp(15, 2200));
     if freq_hz > 20.0 {
-        ev.push(SynthVoice::Tone(freq_hz, wave));
+        ev.push(HdaSynthVoice::Tone(freq_hz, wave.to_synth()));
     }
     let (_, dur) = play_events_blocking(&[ev])?;
     Ok(dur)
-}
-
-fn note_name_to_hz(token: &str) -> Option<f64> {
-    let t = token.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t.eq_ignore_ascii_case("R") || t.eq_ignore_ascii_case("REST") || t == "-" {
-        return Some(0.0);
-    }
-    if t.as_bytes()[0].is_ascii_digit() {
-        return t.parse::<f64>().ok().map(|f| f.clamp(0.0, 12000.0));
-    }
-    let bytes = t.as_bytes();
-    let base_semi: i32 = match bytes[0].to_ascii_uppercase() {
-        b'C' => 0,
-        b'D' => 2,
-        b'E' => 4,
-        b'F' => 5,
-        b'G' => 7,
-        b'A' => 9,
-        b'B' => 11,
-        _ => return None,
-    };
-    let mut i = 1usize;
-    let mut acc = 0i32;
-    if i < bytes.len() && (bytes[i] == b'#' || bytes[i] == b's' || bytes[i] == b'S') {
-        acc = 1;
-        i += 1;
-    } else if i < bytes.len() && (bytes[i] == b'b' || bytes[i] == b'B') {
-        acc = -1;
-        i += 1;
-    }
-    let octave: i32 = if i < bytes.len() {
-        t[i..].parse::<i32>().ok()?.clamp(1, 8)
-    } else {
-        4
-    };
-    let midi = (octave + 1) * 12 + base_semi + acc;
-    Some(440.0 * libm::pow(2.0, ((midi - 69) as f64) / 12.0))
 }
 
 /// Parses and plays polyphonic chords, drums, and melodies such as:
@@ -2023,7 +1825,7 @@ pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &
         }
     }
 
-    let mut events = [StepEvent::empty(180); 128];
+    let mut events = [HdaSynthStep::empty(180); 128];
     let mut event_count = 0usize;
     for raw_tok in body.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
         let tok = raw_tok.trim();

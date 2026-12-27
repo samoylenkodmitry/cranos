@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::collect_nvidia_slot_bdfs_by;
 use cranos_runtime::kernel_iommu_s3_handoff_hotpath::{
     IommuAmdDirect, IvrsIvhdHeader, decode_pci_bar_raw, gop_overlaps_ram_range, parse_ivrs_first_ivhd,
     parse_pci_bridge_bus_range, write_iommu_direct_status_json_into,
@@ -958,7 +959,7 @@ fn check_dmar_present() -> Result<(DmarTable, Vec<VtdRegSnapshot>), String> {
     let tbl = acpi::find_table_bytes(b"DMAR")
         .ok_or_else(|| String::from("ACPI DMAR table not advertised (Intel VT-d unavailable)"))?;
     let table = parse_dmar(&tbl)?;
-    let mut regs = Vec::new();
+    let mut regs = Vec::with_capacity(table.drhds.len());
     probe_dmar_regs(&table, &mut regs)?;
     Ok((table, regs))
 }
@@ -1584,22 +1585,12 @@ fn claimed_host_pci_bdfs() -> InlineBdfSet<64> {
         let _ = bdfs.insert_unique(loc);
     }
     // Protect all NVIDIA GPU slot functions managed by the kernel GPU arbiter / nvgpu.
-    let mut nv_slots = [(0u8, 0u8); 16];
-    let mut nv_count = 0usize;
-    for d in pci::devices() {
-        if d.vendor == NVIDIA_VENDOR_ID
-            && !nv_slots[..nv_count].contains(&(d.bus, d.dev))
-            && nv_count < nv_slots.len()
-        {
-            nv_slots[nv_count] = (d.bus, d.dev);
-            nv_count += 1;
-        }
-    }
-    for d in pci::devices() {
-        if nv_slots[..nv_count].contains(&(d.bus, d.dev)) {
-            let _ = bdfs.insert_unique((d.bus, d.dev, d.func));
-        }
-    }
+    collect_nvidia_slot_bdfs_by(
+        pci::devices(),
+        NVIDIA_VENDOR_ID,
+        |d| (d.bus, d.dev, d.func, d.vendor),
+        &mut bdfs,
+    );
     bdfs
 }
 
@@ -2841,7 +2832,7 @@ fn read_pci_target(bus: u8, dev: u8, func: u8) -> Option<PciDeviceTarget> {
 fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
     let lo = pci_read32(bus, dev, func, 0x10);
     if (lo & 1) != 0 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_pci_bar_error_into((bus, dev, func), "BAR", 0, " is I/O space, not MMIO", &mut msg);
         return Err(msg);
     }
@@ -2851,7 +2842,7 @@ fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
         base |= u64::from(hi) << 32;
     }
     if base == 0 {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_pci_bar_error_into((bus, dev, func), "BAR", 0, " is unassigned", &mut msg);
         return Err(msg);
     }

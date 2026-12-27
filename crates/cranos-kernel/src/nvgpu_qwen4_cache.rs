@@ -18,6 +18,9 @@ use cranos_runtime::expert_cache::{
     CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertSlabBackend,
     INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS, SHARED_CACHE_SLAB_BYTES,
 };
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
+    InlineCopyVec, select_expert_clock_victim,
+};
 use cranos_runtime::nvgpu_host_hotpath::select_top_missed_experts_by_freq;
 use cranos_runtime::vram_layout::{
     CacheLimit, PartClass, SHARED_CACHE_HEADROOM_MIB, divide_parts,
@@ -60,6 +63,19 @@ struct BucketQuantMeta {
     d_off: usize,
 }
 
+impl BucketQuantMeta {
+    const EMPTY: Self = Self {
+        g_ty: GgmlType::F32,
+        u_ty: GgmlType::F32,
+        d_ty: GgmlType::F32,
+        g_bytes: 0,
+        u_bytes: 0,
+        d_bytes: 0,
+        u_off: 0,
+        d_off: 0,
+    };
+}
+
 pub struct ExpertCacheStats {
     pub hits: u64,
     pub misses: u64,
@@ -89,7 +105,7 @@ impl ExpertCacheStats {
 
 pub struct ExpertVramCache {
     dir: ExpertCacheDirectory,
-    meta: Vec<BucketQuantMeta>,
+    meta: InlineCopyVec<BucketQuantMeta, MAX_LAYERS>,
     ram_gate_va: [u64; MAX_LAYERS],
     ram_up_va: [u64; MAX_LAYERS],
     ram_down_va: [u64; MAX_LAYERS],
@@ -131,7 +147,7 @@ pub struct ExpertCacheBuildJob {
     cache: Option<ExpertVramCache>,
     slot_counts: Vec<usize>,
     n_exp: usize,
-    init_copies: Vec<(u64, u64, usize)>,
+    init_copies: InlineCopyVec<(u64, u64, usize), 51>,
     phase: CacheBuildPhase,
 }
 
@@ -147,7 +163,8 @@ impl ExpertCacheBuildJob {
         let n_layers = model.layers.len().min(MAX_LAYERS);
         let mut layer_bucket = [u8::MAX; MAX_LAYERS];
         let mut buckets: Vec<CacheBucketState> = Vec::with_capacity(4);
-        let mut meta: Vec<BucketQuantMeta> = Vec::with_capacity(4);
+        let mut meta: InlineCopyVec<BucketQuantMeta, MAX_LAYERS> =
+            InlineCopyVec::new_with(BucketQuantMeta::EMPTY);
         let mut supported_layers = 0usize;
 
         for il in 0..n_layers {
@@ -342,7 +359,7 @@ impl ExpertCacheBuildJob {
             cache: Some(cache),
             slot_counts,
             n_exp: model.config.n_experts.min(MAX_EXPERTS),
-            init_copies: Vec::with_capacity(64),
+            init_copies: InlineCopyVec::new_with((0, 0, 0)),
             phase,
         })
     }
@@ -591,7 +608,7 @@ impl ExpertCacheBuildJob {
 
     fn log_summary(&self) {
         if let Some(cache) = self.cache.as_ref() {
-            for (bi, (b, m)) in cache.dir.buckets.iter().zip(&cache.meta).enumerate() {
+            for (bi, (b, m)) in cache.dir.buckets.iter().zip(cache.meta.as_slice()).enumerate() {
                 kprintln!(
                     "[q4-cache] bucket[{bi}] {:?}/{:?}/{:?}: {} layers, {} slots ({} MiB, {} KiB/exp)",
                     m.g_ty,
@@ -712,34 +729,19 @@ impl ExpertVramCache {
             }
             let cand_f = self.dir.freq[layer][eid];
             let b = &mut self.dir.buckets[bi_u];
-            let probe = n_slots.min(16);
-            let mut best_si: Option<usize> = None;
-            let mut best_f = u16::MAX;
-            let mut hand = b.clock_hand % n_slots;
-            for _ in 0..probe {
-                let ent = &mut b.slots[hand];
-                if ent.ready_sem != 0 && st.poll_copy_sem(ent.ready_sem) {
-                    ent.ready_sem = 0;
-                }
-                if ent.ready_sem == 0 && ent.last_step != cur_step {
-                    let vf = if ent.layer == u8::MAX {
-                        0
-                    } else {
-                        self.dir.freq[ent.layer as usize][ent.eid as usize]
-                    };
-                    if vf < best_f {
-                        best_f = vf;
-                        best_si = Some(hand);
-                        if vf == 0 {
-                            hand = (hand + 1) % n_slots;
-                            break;
-                        }
-                    }
-                }
-                hand = (hand + 1) % n_slots;
-            }
-            b.clock_hand = hand;
-            let Some(vsi) = best_si else { continue };
+            let victim = select_expert_clock_victim(
+                &mut b.slots,
+                n_slots,
+                b.clock_hand,
+                cur_step,
+                &self.dir.freq,
+                |sem| st.poll_copy_sem(sem),
+            );
+            b.clock_hand = victim.next_hand;
+            let Some(vsi) = victim.victim_slot else {
+                continue;
+            };
+            let best_f = victim.victim_freq;
             let is_cold_victim = best_f == 0;
             if !is_cold_victim {
                 if warm_promoted >= warm_cap

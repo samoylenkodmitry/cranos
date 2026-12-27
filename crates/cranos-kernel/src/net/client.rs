@@ -15,6 +15,10 @@ use cranos_runtime::kernel_client_tasks_tray_hotpath::{
 use cranos_runtime::kernel_core_loop_hotpath::{
     encode_dns_a_query_into, write_tcp_endpoint_error_into,
 };
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
+    InlineSlotPool, TcpClientRxDecision, compact_and_append_tx_buf, plan_tcp_client_rx_data,
+    tcp_client_ack_advances,
+};
 use cranos_runtime::net_iface::{EgressRoute, IfaceId};
 use cranos_runtime::net_tasks::parse_dns_a_record;
 use cranos_runtime::sntp::{self, SntpSample};
@@ -112,8 +116,8 @@ impl ClientTcpSlot {
 
 pub(super) struct ClientPool {
     next_id: u64,
-    dns: Vec<ClientDnsSlot>,
-    sntp: Vec<ClientSntpSlot>,
+    dns: InlineSlotPool<ClientDnsSlot, MAX_CLIENT_DNS>,
+    sntp: InlineSlotPool<ClientSntpSlot, MAX_CLIENT_SNTP>,
     tcp: Vec<ClientTcpSlot>,
 }
 
@@ -121,8 +125,8 @@ impl ClientPool {
     pub(super) fn new() -> Self {
         Self {
             next_id: 1,
-            dns: Vec::new(),
-            sntp: Vec::new(),
+            dns: InlineSlotPool::new(),
+            sntp: InlineSlotPool::new(),
             tcp: Vec::new(),
         }
     }
@@ -142,7 +146,7 @@ impl NetStack {
         let dport = u16::from_be_bytes([udp[2], udp[3]]);
         let dns_p = &udp[8..];
         let mut matched = false;
-        for slot in &mut self.client.dns {
+        self.client.dns.for_each_mut(|slot| {
             if slot.iface == iface && slot.sport == dport {
                 matched = true;
                 if slot.result.is_none()
@@ -152,7 +156,7 @@ impl NetStack {
                     slot.result = Some(res);
                 }
             }
-        }
+        });
         matched
     }
 
@@ -170,7 +174,7 @@ impl NetStack {
         let dport = u16::from_be_bytes([udp[2], udp[3]]);
         let payload = &udp[8..];
         let mut matched = false;
-        for slot in &mut self.client.sntp {
+        self.client.sntp.for_each_mut(|slot| {
             if slot.iface == iface
                 && slot.dst_ip == src_ip
                 && slot.dst_port == sport
@@ -193,7 +197,7 @@ impl NetStack {
                     }
                 }
             }
-        }
+        });
         matched
     }
 
@@ -252,9 +256,7 @@ impl NetStack {
                     } else {
                         if (fl & TCP_ACK) != 0 {
                             let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-                            if ack.wrapping_sub(slot.highest_ack) < 0x8000_0000
-                                && slot.our_seq.wrapping_sub(ack) < 0x8000_0000
-                            {
+                            if tcp_client_ack_advances(ack, slot.highest_ack, slot.our_seq) {
                                 slot.highest_ack = ack;
                             }
                         }
@@ -268,39 +270,36 @@ impl NetStack {
                             }
                             if !data.is_empty() {
                                 let unread = slot.rx_buf.len().saturating_sub(slot.rx_pos);
-                                let diff = rseq.wrapping_sub(slot.peer_seq) as i32;
-                                if diff == 0 {
-                                    if unread.saturating_add(data.len()) <= MAX_CLIENT_TCP_RX_BYTES {
-                                        slot.push_rx(data);
-                                        slot.peer_seq =
-                                            slot.peer_seq.wrapping_add(data.len() as u32);
-                                        slot.drain_ooo();
-                                        need_ack = true;
-                                    }
-                                } else if diff < 0 {
-                                    let overlap = (-diff) as usize;
-                                    if overlap < data.len() {
-                                        let tail = &data[overlap..];
-                                        if unread.saturating_add(tail.len())
-                                            <= MAX_CLIENT_TCP_RX_BYTES
-                                        {
-                                            slot.push_rx(tail);
-                                            slot.peer_seq =
-                                                slot.peer_seq.wrapping_add(tail.len() as u32);
-                                            slot.drain_ooo();
-                                            need_ack = true;
-                                        }
-                                    } else {
-                                        need_ack = true;
-                                    }
-                                } else if slot.ooo.insert(
+                                match plan_tcp_client_rx_data(
                                     rseq,
                                     slot.peer_seq,
-                                    data,
+                                    data.len(),
                                     unread,
                                     MAX_CLIENT_TCP_RX_BYTES,
                                 ) {
-                                    need_ack = true;
+                                    TcpClientRxDecision::Accept { skip_prefix } => {
+                                        let tail = &data[skip_prefix..];
+                                        slot.push_rx(tail);
+                                        slot.peer_seq =
+                                            slot.peer_seq.wrapping_add(tail.len() as u32);
+                                        slot.drain_ooo();
+                                        need_ack = true;
+                                    }
+                                    TcpClientRxDecision::AckDuplicateOnly => {
+                                        need_ack = true;
+                                    }
+                                    TcpClientRxDecision::InsertOoo => {
+                                        if slot.ooo.insert(
+                                            rseq,
+                                            slot.peer_seq,
+                                            data,
+                                            unread,
+                                            MAX_CLIENT_TCP_RX_BYTES,
+                                        ) {
+                                            need_ack = true;
+                                        }
+                                    }
+                                    TcpClientRxDecision::Drop => {}
                                 }
                             }
                             if let Some(fseq) = slot.fin_seq
@@ -401,7 +400,7 @@ struct DnsSlotGuard(u64);
 impl Drop for DnsSlotGuard {
     fn drop(&mut self) {
         if let Some(st) = NET_STATE.lock().as_mut()
-            && let Some(pos) = st.client.dns.iter().position(|s| s.id == self.0)
+            && let Some(pos) = st.client.dns.position(|s| s.id == self.0)
         {
             st.client.dns.swap_remove(pos);
         }
@@ -448,7 +447,7 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
         st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
         let txid = (0x5A00u16 ^ (cpu::now_nanos() as u16)).wrapping_add(id as u16);
         q[0..2].copy_from_slice(&txid.to_be_bytes());
-        st.client.dns.push(ClientDnsSlot {
+        let _ = st.client.dns.push(ClientDnsSlot {
             id,
             iface: route.iface,
             sport,
@@ -469,7 +468,7 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
         {
             let mut guard = NET_STATE.lock();
             let st = guard.as_mut().ok_or("NIC missing")?;
-            if let Some(slot) = st.client.dns.iter_mut().find(|s| s.id == slot_id)
+            if let Some(slot) = st.client.dns.find_mut(|s| s.id == slot_id)
                 && let Some(res) = slot.result.take()
             {
                 return res;
@@ -490,7 +489,7 @@ struct SntpSlotGuard(u64);
 impl Drop for SntpSlotGuard {
     fn drop(&mut self) {
         if let Some(st) = NET_STATE.lock().as_mut()
-            && let Some(pos) = st.client.sntp.iter().position(|s| s.id == self.0)
+            && let Some(pos) = st.client.sntp.position(|s| s.id == self.0)
         {
             st.client.sntp.swap_remove(pos);
         }
@@ -532,7 +531,7 @@ pub async fn sntp_query_async(
         let orig_secs = ((seed >> 32) as u32) | 1;
         let orig_frac = (seed as u32) | 1;
         let req = sntp::build_request(orig_secs, orig_frac);
-        st.client.sntp.push(ClientSntpSlot {
+        let _ = st.client.sntp.push(ClientSntpSlot {
             id,
             iface: route.iface,
             dst_ip,
@@ -553,7 +552,7 @@ pub async fn sntp_query_async(
             dst_port,
             &req,
         ) {
-            if let Some(pos) = st.client.sntp.iter().position(|s| s.id == id) {
+            if let Some(pos) = st.client.sntp.position(|s| s.id == id) {
                 st.client.sntp.swap_remove(pos);
             }
             return Err("SNTP transmit failed");
@@ -579,7 +578,7 @@ pub async fn sntp_query_async(
             {
                 return Err("network interface link down");
             }
-            let Some(slot) = st.client.sntp.iter_mut().find(|s| s.id == slot_id) else {
+            let Some(slot) = st.client.sntp.find_mut(|s| s.id == slot_id) else {
                 return Err("SNTP slot missing");
             };
             if let Some(sample) = slot.result.take() {
@@ -976,19 +975,14 @@ impl AsyncTcpStream {
         if data.is_empty() {
             return Ok(0);
         }
-        let pending = self.tx_buf.len().saturating_sub(self.tx_pos);
-        let avail = MAX_CLIENT_TCP_TX_QUEUE.saturating_sub(pending);
-        if avail == 0 {
-            return Err(TcpNonblockErr::WouldBlock);
-        }
-        if self.tx_pos >= 16_384 {
-            let rem = self.tx_buf.len() - self.tx_pos;
-            self.tx_buf.copy_within(self.tx_pos.., 0);
-            self.tx_buf.truncate(rem);
-            self.tx_pos = 0;
-        }
-        let accept = data.len().min(avail);
-        self.tx_buf.extend_from_slice(&data[..accept]);
+        let accept = compact_and_append_tx_buf(
+            &mut self.tx_buf,
+            &mut self.tx_pos,
+            data,
+            MAX_CLIENT_TCP_TX_QUEUE,
+            16_384,
+        )
+        .ok_or(TcpNonblockErr::WouldBlock)?;
         let _ = self.poll_tx()?;
         Ok(accept)
     }

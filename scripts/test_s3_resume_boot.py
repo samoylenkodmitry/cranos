@@ -79,18 +79,61 @@ class QmpClient:
             self.sock.close()
 
 
-def wait_http_json(client: CranosClient, path: str, *, timeout: float = 30.0) -> dict:
+def wait_http_json(
+    client: CranosClient,
+    path: str,
+    *,
+    timeout: float = 30.0,
+    probe_timeout: float = 0.5,
+) -> dict:
     deadline = time.monotonic() + timeout
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            body, _ = client.get(path)
+            body, _ = client.get(path, timeout=probe_timeout)
             return json.loads(body.decode("utf-8"))
         except Exception as err:
             last_err = err
             client.close()
-            time.sleep(0.1)
+            time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for GET {path}: {last_err}")
+
+
+def qmp_screendump_pixels(qmp: QmpClient, path: Path) -> bytes:
+    """Capture QEMU's live emulated VGA/GOP display output via QMP screendump (PPM P6)."""
+    reply = qmp.command("screendump", {"filename": str(path)})
+    assert "return" in reply, reply
+    data = path.read_bytes()
+    idx = 0
+    tokens = []
+    while len(tokens) < 4:
+        while idx < len(data) and data[idx] in b" \t\r\n":
+            idx += 1
+        start = idx
+        while idx < len(data) and data[idx] not in b" \t\r\n":
+            idx += 1
+        tokens.append(data[start:idx].decode("ascii"))
+    assert tokens[0] == "P6", f"unexpected screendump format: {tokens}"
+    pixels = data[idx + 1 :]
+    assert pixels and any(pixels), "QEMU VGA screendump is completely black"
+    return pixels
+
+
+def verify_pci_bars_mapped(qmp: QmpClient) -> None:
+    """Verify QEMU PCI VGA BAR0 and SATA AHCI BAR5 remain mapped after S3 resume."""
+    info = qmp.command("human-monitor-command", {"command-line": "info pci"})["return"]
+    vga_idx = info.find("1234:1111")
+    assert vga_idx != -1, f"missing VGA device in info pci:\n{info}"
+    vga_block = info[vga_idx : vga_idx + 260]
+    assert "BAR0: 32 bit prefetchable memory at 0x" in vga_block, (
+        f"VGA BAR0 unmapped after S3 resume:\n{vga_block}"
+    )
+    sata_idx = info.find("8086:2922")
+    if sata_idx != -1:
+        sata_block = info[sata_idx : sata_idx + 260]
+        assert "BAR5: 32 bit memory at 0x" in sata_block, (
+            f"SATA AHCI BAR5 unmapped after S3 resume:\n{sata_block}"
+        )
 
 
 def wait_qmp_status(qmp: QmpClient, expected: str, *, timeout: float = 20.0) -> dict:
@@ -203,15 +246,39 @@ def run_test(efi: Path, cycles: int, cpus: int, memory_mib: int, force_tcg: bool
                 assert status_after["last_woke_via_trampoline"] is True, status_after
                 assert status_after["last_result"] == "resumed", status_after
                 assert status_after["last_resume_ms"] is not None, status_after
+                if use_kvm:
+                    assert int(status_after["last_resume_ms"]) < 1000, (
+                        f"KVM kernel S3 resume exceeded 1000ms budget: {status_after}"
+                    )
+
+                # Confirm PCI VGA BAR0 + SATA AHCI BAR5 were restored across S3.
+                verify_pci_bars_mapped(qmp)
+
+                # Confirm all SMP AP cores returned online after S3 resume.
+                warm_st = wait_http_json(client, "/boot/warm-handoff/status", timeout=10.0)
+                assert warm_st["online_cores"] == cpus, (
+                    f"SMP core count mismatch after S3 cycle {cycle}: expected {cpus}, got {warm_st}"
+                )
 
                 # Confirm NVMe + FAT32 ESP remain readable immediately after resume.
                 esp_raw, _ = client.get("/esp/list")
                 assert b"EFI" in esp_raw, esp_raw[:200]
 
+                # Confirm desktop compositor and real VGA display output remain alive.
+                controls = wait_controls(
+                    client,
+                    lambda cs: any(c.get("tag") == "dock:launcher" for c in cs),
+                    f"cycle {cycle} desktop controls",
+                )
+                assert controls, controls
+                _ = fetch_bmp_pixels(client)
+                _ = qmp_screendump_pixels(qmp, tmp / f"vga-cycle-{cycle}.ppm")
+
                 print(
                     f"PASS S3 cycle {cycle}/{cycles}: wall_resume={wall_resume_ms}ms "
                     f"kernel_resume={status_after['last_resume_ms']}ms "
                     f"quiesce={status_after['last_quiesce_ms']}ms "
+                    f"cores={warm_st['online_cores']} "
                     f"woke_trampoline={status_after['last_woke_via_trampoline']}",
                     flush=True,
                 )
@@ -337,6 +404,7 @@ def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capt
             st_open = wait_http_json(client, "/power/sleep/status", timeout=10.0)
             assert st_open["locked"] is False, st_open
             unlocked_bmp = fetch_bmp_pixels(client)
+            unlocked_vga = qmp_screendump_pixels(qmp, tmp / "vga-unlocked.ppm")
 
             # Dry run must not lock an unlocked desktop.
             code_dry, raw_dry = client.post_json("/power/sleep", {"dry_run": True})
@@ -370,6 +438,10 @@ def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capt
             )
             assert all(c.get("tag", "").startswith("lock:") or not c.get("clickable") for c in wake_controls), wake_controls
             assert not any(c.get("tag") == "dock:launcher" for c in wake_controls), wake_controls
+            verify_pci_bars_mapped(qmp)
+            # Verify the real hardware VGA/GOP display output painted the non-black lock screen.
+            wake_vga = qmp_screendump_pixels(qmp, tmp / "vga-wake-locked.ppm")
+            assert wake_vga != unlocked_vga, "hardware VGA output still shows unlocked desktop"
 
             # Explicit full-screen repaint while locked must still paint the lock screen, never the desktop.
             rc_rep, _ = client.post_json("/desktop", {"action": "repaint"})
@@ -392,7 +464,9 @@ def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capt
             qmp_type_text(qmp, PASSWORD + "\n")
             wait_controls(client, lambda cs: any(c.get("tag") == "dock:launcher" for c in cs), "unlocked after wake")
             assert wait_http_json(client, "/power/sleep/status", timeout=10.0)["locked"] is False
-            print("PASS password-protected S3 wake-lock, repaint isolation, and locked-state sleep verified", flush=True)
+            reunlocked_vga = qmp_screendump_pixels(qmp, tmp / "vga-reunlocked.ppm")
+            assert reunlocked_vga != wake_vga, "hardware VGA output stayed stuck on lock screen after unlock"
+            print("PASS password-protected S3 wake-lock, repaint isolation, hardware VGA display, and locked-state sleep verified", flush=True)
         except Exception:
             tail = log.read_text(errors="replace")[-3000:]
             print("=== CranOS locked S3 serial log tail ===\n" + tail, flush=True)
@@ -415,7 +489,7 @@ def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capt
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
-    parser.add_argument("--cycles", type=int, default=2, help="Number of consecutive S3 sleep/resume cycles")
+    parser.add_argument("--cycles", type=int, default=3, help="Number of consecutive S3 sleep/resume cycles")
     parser.add_argument("--cpus", type=int, default=2, help="Guest vCPU count")
     parser.add_argument("--memory-mib", type=int, default=2048, help="Guest RAM in MiB")
     parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")

@@ -133,7 +133,7 @@ fn the_writes_keep_the_other_bits() {
     assert_eq!(sleep_writes(0x3C03, 0), [0x0003, 0x2003]);
 }
 
-/// The tables that CranOS builds for its own guests go through the same reader.
+// The tables that CranOS builds for its own guests go through the same reader.
 #[test]
 fn reads_the_tables_of_our_guests() {
     let ram = cranos_runtime::guest_memory::GuestRamLayout::new(4 << 30);
@@ -450,4 +450,62 @@ __s3_gdt_desc:
     std::fs::remove_dir(&dir).unwrap();
     let built = build_s3_trampoline(0x9000).unwrap();
     assert_eq!(&built[..], &expected[..]);
+}
+
+#[test]
+fn pci_s3_device_state_filters_chipset_bridges_and_masks_endpoint_bus_master() {
+    // Unpopulated slots, host bridge (06:00), ISA/LPC bridge (06:01), and CardBus (type 2) skip.
+    assert!(!PciS3DeviceState::should_save(0, 0, 0x03, 0x00));
+    assert!(!PciS3DeviceState::should_save(u32::MAX, 0, 0x03, 0x00));
+    assert!(!PciS3DeviceState::should_save(0x29C0_8086, 0, 0x06, 0x00));
+    assert!(!PciS3DeviceState::should_save(0x2918_8086, 0x80, 0x06, 0x01));
+    assert!(!PciS3DeviceState::should_save(0x1234_5678, 0x02, 0x06, 0x07));
+
+    // VGA, NVMe, AHCI, e1000, SMBus endpoints and PCI-to-PCI bridges (06:04) are saved.
+    assert!(PciS3DeviceState::should_save(0x1111_1234, 0x00, 0x03, 0x00));
+    assert!(PciS3DeviceState::should_save(0x2922_8086, 0x80, 0x01, 0x06));
+    assert!(PciS3DeviceState::should_save(0x2930_8086, 0x80, 0x0C, 0x05));
+    assert!(PciS3DeviceState::should_save(0x3420_8086, 0x01, 0x06, 0x04));
+
+    let vga = PciS3DeviceState {
+        bus: 0,
+        dev: 1,
+        func: 0,
+        header_type: PCI_HEADER_ENDPOINT,
+        class: 0x03,
+        subclass: 0x00,
+        vendor_device: 0x1111_1234,
+        command: PCI_CMD_IO_SPACE | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER | (1 << 10),
+        cache_latency: 0,
+        regs_10_to_30: [0x8000_0008, 0, 0x8106_1000, 0, 0, 0, 0, 0, 0],
+        intr_line_bridge_ctrl: 0,
+        pm_cap_offset: None,
+    };
+    assert!(!vga.is_bridge());
+    assert_eq!(
+        vga.restore_command(),
+        PCI_CMD_IO_SPACE | PCI_CMD_MEMORY_SPACE | (1 << 10)
+    );
+    assert_eq!(
+        PciS3DeviceState::disable_decode_command(vga.command),
+        1 << 10
+    );
+
+    let bridge = PciS3DeviceState {
+        header_type: PCI_HEADER_BRIDGE | 0x80,
+        class: 0x06,
+        subclass: 0x04,
+        command: PCI_CMD_IO_SPACE | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER,
+        ..vga
+    };
+    assert!(bridge.is_bridge());
+    assert_eq!(
+        bridge.restore_command(),
+        PCI_CMD_IO_SPACE | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER
+    );
+
+    // PMCSR D0 wake transitions only out of D1/D2/D3hot while preserving upper bits (PME_EN).
+    assert_eq!(PciS3DeviceState::pmcsr_wake_d0(0x0100), None);
+    assert_eq!(PciS3DeviceState::pmcsr_wake_d0(0x0103), Some(0x0100));
+    assert_eq!(PciS3DeviceState::pmcsr_wake_d0(0x0001), Some(0x0000));
 }

@@ -105,6 +105,8 @@ programs() {
     --capture "$tmp/frames"
   boot input "${efi[@]}" --app dist/input.elf --capture "$tmp/input"
   boot scheduler "${efi[@]}" --app dist/schedule.elf --stalled dist/stalled.elf --capture "$tmp/scheduling"
+  boot s3_resume "${efi[@]}" --cycles 3
+  boot warm_handoff "${efi[@]}" --kernel-elf "$kernel" --require-kvm
 }
 
 workers() {

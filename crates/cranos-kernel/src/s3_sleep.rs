@@ -34,8 +34,8 @@ use crate::pci::inw;
 use crate::sync::SpinMutex;
 use crate::{
     ahci, buttons, core_tls, cpu, fat32, fb, forensics, gdt, hda, hw_watchdog, i2c_hid, idt, iommu,
-    kprintln, local_time, net, nvgpu, nvme, power, ps2, serial, smp, svm, svm_smp, svm_uefi, wifi,
-    xhci,
+    kprintln, local_time, net, nvgpu, nvme, pci, power, ps2, serial, smp, svm, svm_smp, svm_uefi,
+    wifi, xhci,
 };
 
 static PML4_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -509,8 +509,10 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
         }
     };
 
+    // 6. Save active PCI/PCIe bridge windows & device BARs before shutting down DMA controllers.
+    let pci_saved = pci::save_state_for_s3();
     kprintln!(
-        "[s3] Entering ACPI S3 (PM1a={:#x} slp_typ=({},{}) FACS={:#x} v{} hwsig={:#x} tramp={:#x} parked_aps={} had_nvgpu={})",
+        "[s3] Entering ACPI S3 (PM1a={:#x} slp_typ=({},{}) FACS={:#x} v{} hwsig={:#x} tramp={:#x} parked_aps={} pci_saved={} had_nvgpu={})",
         plan.ports.control_a,
         plan.sleep.a,
         plan.sleep.b,
@@ -519,10 +521,11 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
         plan.facs.hardware_signature,
         trampoline_phys,
         parked_aps,
+        pci_saved,
         had_nvgpu
     );
 
-    // 6. Quiesce I/O DMA controllers in reverse dependency order.
+    // 7. Quiesce I/O DMA controllers in reverse dependency order.
     crate::input::keys_lost();
     wifi::shutdown_for_reboot();
     net::suspend_for_s3();
@@ -602,7 +605,7 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     cpu::reanchor_clock_after_resume(pre_sleep_ns);
     let t_resume_start = cpu::now_nanos();
 
-    let (cores_online, nvme_resumed, nics_resumed) = resume_hardware(
+    let resumed = resume_hardware(
         pml4_phys,
         plan.ports,
         t_resume_start,
@@ -633,17 +636,37 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     };
 
     kprintln!(
-        "[s3] Resume complete: woke_trampoline={} quiesce={}ms resume={}ms cores={} nvme={} nics={} cycles={}",
+        "[s3] Resume complete: woke_trampoline={} quiesce={}ms resume={}ms cores={} pci={} nvme={} nics={} stages_us[smp={} pci={} nvme={} ahci={} net={} fb={}] cycles={}",
         woke_via_trampoline,
         quiesce_ms,
         resume_ms,
-        cores_online,
-        nvme_resumed,
-        nics_resumed,
+        resumed.cores_online,
+        resumed.pci_restored,
+        resumed.nvme_resumed,
+        resumed.nics_resumed,
+        resumed.smp_us,
+        resumed.pci_us,
+        resumed.nvme_us,
+        resumed.ahci_us,
+        resumed.net_us,
+        resumed.fb_us,
         sleep_count
     );
 
     Ok(())
+}
+
+struct ResumeStats {
+    cores_online: usize,
+    pci_restored: usize,
+    nvme_resumed: usize,
+    nics_resumed: usize,
+    smp_us: u64,
+    pci_us: u64,
+    nvme_us: u64,
+    ahci_us: u64,
+    net_us: u64,
+    fb_us: u64,
 }
 
 fn resume_hardware(
@@ -652,7 +675,7 @@ fn resume_hardware(
     _t_resume_start: u64,
     woke_via_trampoline: bool,
     had_nvgpu: bool,
-) -> (usize, usize, usize) {
+) -> ResumeStats {
     serial::init();
     kprintln!(
         "[s3] Hardware resume starting (woke_trampoline={} had_nvgpu={})",
@@ -662,21 +685,52 @@ fn resume_hardware(
 
     let _ = acpi::enter_acpi_mode(ports);
     buttons::resume_after_s3();
+    let t_smp = cpu::now_nanos();
     let cores_online = smp::resume_after_s3(pml4_phys);
-    local_time::follow_hardware_clock();
+    let smp_us = cpu::now_nanos().saturating_sub(t_smp) / 1_000;
+
+    local_time::resume_after_s3();
     hw_watchdog::resume_after_s3();
 
+    let t_pci = cpu::now_nanos();
+    let pci_restored = pci::restore_state_after_s3();
+    let pci_us = cpu::now_nanos().saturating_sub(t_pci) / 1_000;
+
+    let t_nvme = cpu::now_nanos();
     let nvme_resumed = nvme::resume_after_s3();
+    let nvme_us = cpu::now_nanos().saturating_sub(t_nvme) / 1_000;
+
+    let t_ahci = cpu::now_nanos();
     let _ = ahci::resume_after_s3(pml4_phys);
+    let ahci_us = cpu::now_nanos().saturating_sub(t_ahci) / 1_000;
+
     ps2::resume_after_s3();
     i2c_hid::resume_after_s3(pml4_phys);
     xhci::resume_after_s3(pml4_phys);
     let _ = hda::resume_after_s3();
+
+    let t_net = cpu::now_nanos();
     let nics_resumed = net::resume_after_s3(pml4_phys);
+    let net_us = cpu::now_nanos().saturating_sub(t_net) / 1_000;
+
+    let t_fb = cpu::now_nanos();
     fb::flush_full_shadow_after_resume(pml4_phys);
+    let fb_us = cpu::now_nanos().saturating_sub(t_fb) / 1_000;
+
     power::apply_current_core_policy();
 
-    (cores_online, nvme_resumed, nics_resumed)
+    ResumeStats {
+        cores_online,
+        pci_restored,
+        nvme_resumed,
+        nics_resumed,
+        smp_us,
+        pci_us,
+        nvme_us,
+        ahci_us,
+        net_us,
+        fb_us,
+    }
 }
 
 #[unsafe(naked)]

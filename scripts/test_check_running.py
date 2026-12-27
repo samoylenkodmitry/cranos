@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import re
 import struct
 import sys
 import tempfile
@@ -383,6 +384,21 @@ def sources():
     return "a preparation beside a start"
 
 
+def slow_answer():
+    """One answer gets slow, and CranOS starts as fast as before. The table must show it."""
+    with tempfile.TemporaryDirectory() as name:
+        folder, words = Path(name), ("--linux", LINUX, "--need", "linux", "--starts", "3")
+        code, out = run(folder, Fake(version="a1"), *words)
+        assert code == 0, out
+        fake = Fake(version="b2")
+        answer = fake.get
+        fake.get = lambda path: (path == "/config" and WAIT(0.4), answer(path))[1]
+        code, out = run(folder, fake, *words)
+        assert code == 2 and "longest request during a start" in out.rpartition("WORSE ")[2], out
+        assert "the longest one asked for /config\n" in out, out
+    return "a slow answer"
+
+
 def versions():
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
@@ -480,7 +496,7 @@ def finds(fault, words, step, state, reason):
 
 def main():
     with ProcessPoolExecutor(4, initializer=hurry) as pool:
-        jobs = [pool.submit(job) for job in (compares, refuses, sources, versions)]
+        jobs = [pool.submit(job) for job in (compares, refuses, sources, slow_answer, versions)]
         jobs += [pool.submit(finds, *fault) for fault in FAULTS]
         for job in jobs:
             print("PASS", job.result(), flush=True)

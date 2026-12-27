@@ -39,8 +39,9 @@ pub fn is_running() -> bool {
     RUNNING.load(Ordering::Acquire)
 }
 
-/// Looks for programs because the person asked for it.
+/// Looks for programs because the person asked for it. This look trusts no earlier one.
 pub fn find_programs() {
+    crate::ext4::forget_images();
     TELL.store(true, Ordering::Relaxed);
     start();
 }

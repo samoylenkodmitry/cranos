@@ -145,11 +145,24 @@ pub struct Answers {
     service: Vec<(Request, Result<VfsMessage, i16>)>,
     open: Vec<Request>,
     bytes: usize,
+    failures: usize,
 }
 
 impl Answers {
+    /// The number of errors that readers got. The result of a reader is complete when this number did not
+    /// grow. A reader can keep going after an error, so its result does not show one.
+    pub fn failures(&self) -> usize {
+        self.failures
+    }
+
     /// Reads a range of a disk for the reader.
     pub fn read(&mut self, disk: usize, at: u64, out: &mut [u8]) -> Result<(), Error> {
+        let result = self.read_known(disk, at, out);
+        self.failures += usize::from(result.is_err());
+        result
+    }
+
+    fn read_known(&mut self, disk: usize, at: u64, out: &mut [u8]) -> Result<(), Error> {
         let mut missing = None;
         let mut done = 0;
         while done < out.len() {
@@ -213,23 +226,21 @@ impl Answers {
             if self.bytes <= MAX_BYTES && !self.open.contains(request) {
                 self.open.push(request.clone());
             }
+            self.failures += 1;
             return Err(STATUS_EIO);
         };
         match &self.service[pos].1 {
             Ok(reply) => Ok(reply),
-            Err(status) => Err(*status),
+            Err(status) => {
+                self.failures += 1;
+                Err(*status)
+            }
         }
     }
 
     /// Asks the storage service for the reader. The error is a status.
     pub fn ask(&mut self, request: Request) -> Result<VfsMessage, i16> {
-        if let Ok(pos) = self.service.binary_search_by(|(k, _)| k.cmp(&request)) {
-            return self.service[pos].1.clone();
-        }
-        if self.bytes <= MAX_BYTES && !self.open.contains(&request) {
-            self.open.push(request);
-        }
-        Err(STATUS_EIO)
+        self.ask_ref(&request).cloned()
     }
 
     /// Populates `out` (after clearing it) with the open disk and service questions, reusing `out`.
@@ -322,6 +333,44 @@ impl Answers {
             Ok(pos) => self.service[pos].1 = reply,
             Err(pos) => self.service.insert(pos, (request, reply)),
         }
+    }
+}
+
+/// What earlier looks found in files, each with a mark of the content. A changed file has another mark.
+pub struct Kept<M, T> {
+    found: Vec<(String, M, T)>,
+}
+
+impl<M: PartialEq, T> Kept<M, T> {
+    /// The file with the longest wait since its last look goes first.
+    pub const MOST: usize = 64;
+
+    pub const fn new() -> Self {
+        Self { found: Vec::new() }
+    }
+
+    pub fn get(&mut self, path: &str, mark: &M) -> Option<&T> {
+        let index = self.found.iter().position(|(known, content, _)| known == path && content == mark)?;
+        self.found[index..].rotate_left(1);
+        self.found.last().map(|(_, _, found)| found)
+    }
+
+    pub fn put(&mut self, path: &str, mark: M, found: T) {
+        self.found.retain(|(known, _, _)| known != path);
+        if self.found.len() == Self::MOST {
+            self.found.remove(0);
+        }
+        self.found.push((String::from(path), mark, found));
+    }
+
+    pub fn clear(&mut self) {
+        self.found.clear();
+    }
+}
+
+impl<M: PartialEq, T> Default for Kept<M, T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

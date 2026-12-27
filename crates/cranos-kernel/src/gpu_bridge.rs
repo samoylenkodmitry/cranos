@@ -3507,7 +3507,7 @@ pub fn status_json() -> String {
                     r#"],"active_spans":{spans},"pending_unmaps":{unmaps},"waiting_fences":{waiting_fences},"inflight":{inflight},"queued":{queued},"tx_bytes":{tx_bytes},"ready_completions":{ready_completions},"display_copies":{display_copies},"display_outputs":"#
                 );
                 if let Some(outputs) = svc.bridge.as_ref().and_then(|bridge| bridge.displays()) {
-                    outputs.write_json_into(&mut out);
+                    outputs.append_json_into(&mut out);
                 } else {
                     out.push_str("null");
                 }

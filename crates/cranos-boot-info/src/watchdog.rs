@@ -25,6 +25,7 @@ pub const TRIAL_WATCHDOG_TAG: u16 = 0x5754;
 /// Encodes a validated Slot B trial watchdog timeout into the retired `BootInfo` u32 slot.
 ///
 /// Returns `0` when disabled so older and newer kernels alike treat zero as no trial extension.
+#[inline]
 pub const fn encode_trial_watchdog_word(secs: u32) -> u32 {
     let clamped = clamp_trial_watchdog_secs(secs);
     if clamped == 0 {
@@ -36,6 +37,7 @@ pub const fn encode_trial_watchdog_word(secs: u32) -> u32 {
 
 /// Decodes a tagged trial watchdog handoff word. Returns `0` for `0` (old loaders), any unknown
 /// tag, or out-of-range seconds.
+#[inline]
 pub const fn decode_trial_watchdog_word(word: u32) -> u32 {
     if ((word >> 16) as u16) != TRIAL_WATCHDOG_TAG {
         return 0;
@@ -254,6 +256,7 @@ pub trait I6300EsbIo {
 }
 
 /// Validates PCI BAR0 for Intel 6300ESB (strictly 32-bit MMIO, non-zero, non-floating, page-aligned+).
+#[inline]
 pub const fn i6300esb_bar0_mmio_base(bar0: u32) -> Option<u64> {
     if bar0 == 0 || bar0 == u32::MAX {
         return None;
@@ -274,6 +277,7 @@ pub const fn i6300esb_bar0_mmio_base(bar0: u32) -> Option<u64> {
 }
 
 /// Splits a timeout in seconds (`1..=600`) evenly across 6300ESB Stage 1 and Stage 2 preload ticks.
+#[inline]
 pub const fn i6300esb_stage_preloads(timeout_secs: u32) -> (u32, u32) {
     let secs = if timeout_secs < 1 {
         1
@@ -303,6 +307,7 @@ pub const fn i6300esb_stage_preloads(timeout_secs: u32) -> (u32, u32) {
 }
 
 /// Returns `true` when the 6300ESB `ESB_RELOAD_REG` indicates a previous hardware watchdog reset.
+#[inline]
 pub const fn i6300esb_previous_reboot(reload_reg: u16) -> bool {
     reload_reg != u16::MAX
         && (reload_reg & (I6300ESB_RELOAD_TIMEOUT_FLAG | I6300ESB_RELOAD_TIMEOUT_COMPAT)) != 0
@@ -410,6 +415,7 @@ pub fn arm_i6300esb<I: I6300EsbIo>(
 }
 
 /// Resets the countdown back to Stage 1 (`pet`), optionally clearing the sticky previous-reboot latch.
+#[inline]
 pub fn pet_i6300esb<I: I6300EsbIo>(io: &mut I, clear_fired_flag: bool) {
     let mut val = I6300ESB_RELOAD_PING;
     if clear_fired_flag {

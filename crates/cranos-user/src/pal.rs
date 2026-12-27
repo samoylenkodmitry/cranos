@@ -1,8 +1,9 @@
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 pub static CLOCK: AtomicU64 = AtomicU64::new(1);
 static HEADLESS: AtomicBool = AtomicBool::new(false);
+static RDRAND_CAP: AtomicU8 = AtomicU8::new(0);
 
 /// Enables `INT 0x81` hosted worker syscalls for Rust `std` PAL hooks.
 /// GUI binaries leave this disabled so legacy `INT 0x80` framing stays unchanged.
@@ -116,19 +117,40 @@ fn try_rdrand_u64() -> Option<u64> {
     None
 }
 
+#[inline]
+fn has_rdrand() -> bool {
+    match RDRAND_CAP.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let ok = (core::arch::x86_64::__cpuid(1).ecx & (1 << 30)) != 0;
+            RDRAND_CAP.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn __getrandom_v03_custom(
     dst: *mut u8,
     len: usize,
 ) -> Result<(), getrandom::Error> {
-    if (core::arch::x86_64::__cpuid(1).ecx & (1 << 30)) == 0 {
+    if !has_rdrand() {
         return Err(getrandom::Error::UNSUPPORTED);
     }
-    for chunk in unsafe { core::slice::from_raw_parts_mut(dst, len) }.chunks_mut(8) {
+    let slice = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    let (chunks, rem) = slice.as_chunks_mut::<8>();
+    for chunk in chunks {
         let Some(word) = try_rdrand_u64() else {
             return Err(getrandom::Error::UNSUPPORTED);
         };
-        chunk.copy_from_slice(&word.to_ne_bytes()[..chunk.len()]);
+        *chunk = word.to_ne_bytes();
+    }
+    if !rem.is_empty() {
+        let Some(word) = try_rdrand_u64() else {
+            return Err(getrandom::Error::UNSUPPORTED);
+        };
+        rem.copy_from_slice(&word.to_ne_bytes()[..rem.len()]);
     }
     Ok(())
 }

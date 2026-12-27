@@ -41,38 +41,32 @@ fn panic(_info: &PanicInfo) -> ! {
     }
 }
 
-fn find_acpi_rsdp(st: &SystemTable) -> u64 {
+fn find_firmware_tables(st: &SystemTable) -> (u64, u64) {
     let tables = unsafe {
         core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
     };
+    let mut acpi20 = 0u64;
+    let mut acpi10 = 0u64;
+    let mut smbios3 = 0u64;
+    let mut smbios = 0u64;
     for t in tables {
-        if t.vendor_guid == ACPI_20_TABLE_GUID {
-            return t.vendor_table as u64;
+        if acpi20 == 0 && t.vendor_guid == ACPI_20_TABLE_GUID {
+            acpi20 = t.vendor_table as u64;
+        } else if acpi10 == 0 && t.vendor_guid == ACPI_10_TABLE_GUID {
+            acpi10 = t.vendor_table as u64;
+        } else if smbios3 == 0 && t.vendor_guid == SMBIOS3_TABLE_GUID {
+            smbios3 = t.vendor_table as u64;
+        } else if smbios == 0 && t.vendor_guid == SMBIOS_TABLE_GUID {
+            smbios = t.vendor_table as u64;
+        }
+        if acpi20 != 0 && smbios3 != 0 {
+            break;
         }
     }
-    for t in tables {
-        if t.vendor_guid == ACPI_10_TABLE_GUID {
-            return t.vendor_table as u64;
-        }
-    }
-    0
-}
-
-fn find_smbios_table(st: &SystemTable) -> u64 {
-    let tables = unsafe {
-        core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
-    };
-    for t in tables {
-        if t.vendor_guid == SMBIOS3_TABLE_GUID {
-            return t.vendor_table as u64;
-        }
-    }
-    for t in tables {
-        if t.vendor_guid == SMBIOS_TABLE_GUID {
-            return t.vendor_table as u64;
-        }
-    }
-    0
+    (
+        if acpi20 != 0 { acpi20 } else { acpi10 },
+        if smbios3 != 0 { smbios3 } else { smbios },
+    )
 }
 
 fn linear_format(info: &uefi::GraphicsOutputModeInformation) -> Option<PixelFormat> {
@@ -190,17 +184,31 @@ struct LoadedModel {
 }
 
 fn ascii_to_utf16(s: &str, out: &mut [u16; 64]) -> *const u16 {
-    let mut i = 0usize;
-    for b in s.bytes() {
-        if i + 1 >= out.len() {
-            break;
-        }
-        out[i] = b as u16;
-        i += 1;
+    let len = s.len().min(out.len() - 1);
+    for (dst, &b) in out[..len].iter_mut().zip(&s.as_bytes()[..len]) {
+        *dst = u16::from(b);
     }
-    out[i] = 0;
+    out[len] = 0;
     out.as_ptr()
 }
+
+const HIBERNATE_LOCATION_UTF16: [u16; 18] = [
+    b'H' as u16, b'i' as u16, b'b' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'a' as u16,
+    b't' as u16, b'e' as u16, b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b't' as u16,
+    b'i' as u16, b'o' as u16, b'n' as u16, 0,
+];
+const VENTOY_OS_PARAM_UTF16: [u16; 14] = [
+    b'V' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'o' as u16, b'y' as u16, b'O' as u16,
+    b's' as u16, b'P' as u16, b'a' as u16, b'r' as u16, b'a' as u16, b'm' as u16, 0,
+];
+const BOOT_CURRENT_UTF16: [u16; 12] = [
+    b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'C' as u16, b'u' as u16, b'r' as u16,
+    b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16, 0,
+];
+const BOOT_ORDER_UTF16: [u16; 10] = [
+    b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'O' as u16, b'r' as u16, b'd' as u16,
+    b'e' as u16, b'r' as u16, 0,
+];
 
 fn open_file_ro(dir: *mut FileProtocol, name: &str) -> Option<*mut FileProtocol> {
     let mut u16_name = [0u16; 64];
@@ -632,11 +640,10 @@ fn hibernate_location(st: &SystemTable) -> HibernateLocation {
         return HibernateLocation::NONE;
     }
     let rt = unsafe { &*st.runtime_services };
-    let mut name = [0u16; 64];
     let mut text = [0u8; 2048];
     let mut len = text.len();
     let status = (rt.get_variable)(
-        ascii_to_utf16("HibernateLocation", &mut name),
+        HIBERNATE_LOCATION_UTF16.as_ptr(),
         &SYSTEMD_GUID,
         &mut 0,
         &mut len,
@@ -669,12 +676,11 @@ fn collect_ventoy_os_param(bs: &BootServices, st: &SystemTable) -> (u64, u32, u6
         return (0, 0, 0, 0);
     }
     let rt = unsafe { &*st.runtime_services };
-    let mut name_buf = [0u16; 64];
     let mut raw = [0u8; 512];
     let mut sz = raw.len();
     let mut attr = 0u32;
     let status = (rt.get_variable)(
-        ascii_to_utf16("VentoyOsParam", &mut name_buf),
+        VENTOY_OS_PARAM_UTF16.as_ptr(),
         &VENTOY_GUID,
         &mut attr,
         &mut sz,
@@ -728,56 +734,47 @@ fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, 
         return (0, 0, 0);
     }
     let rt = unsafe { &*st.runtime_services };
-    let mut entries_phys = 0u64;
-    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut entries_phys) != EFI_SUCCESS {
-        return (0, 0, 0);
-    }
-    let out = unsafe { core::slice::from_raw_parts_mut(entries_phys as *mut UefiBootEntry, 32) };
-    for slot in out.iter_mut() {
-        *slot = UefiBootEntry::ZERO;
-    }
-
-    let mut cur_name = [0u16; 64];
     let mut boot_current = 0u16;
     let mut cur_sz = 2usize;
     let mut attr = 0u32;
     let _ = (rt.get_variable)(
-        ascii_to_utf16("BootCurrent", &mut cur_name),
+        BOOT_CURRENT_UTF16.as_ptr(),
         &EFI_GLOBAL_VARIABLE_GUID,
         &mut attr,
         &mut cur_sz,
         &mut boot_current as *mut u16 as *mut c_void,
     );
 
-    let mut order_name = [0u16; 64];
     let mut order = [0u16; 32];
     let mut order_sz = core::mem::size_of_val(&order);
     let st_order = (rt.get_variable)(
-        ascii_to_utf16("BootOrder", &mut order_name),
+        BOOT_ORDER_UTF16.as_ptr(),
         &EFI_GLOBAL_VARIABLE_GUID,
         &mut attr,
         &mut order_sz,
         order.as_mut_ptr() as *mut c_void,
     );
     if st_order != EFI_SUCCESS || order_sz < 2 {
-        return (boot_current, entries_phys, 0);
+        return (boot_current, 0, 0);
     }
+
+    let mut entries_phys = 0u64;
+    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut entries_phys) != EFI_SUCCESS {
+        return (boot_current, 0, 0);
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(entries_phys as *mut UefiBootEntry, 32) };
+    out.fill(UefiBootEntry::ZERO);
 
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let order_cnt = (order_sz / 2).min(32);
     let mut count = 0u32;
     let mut opt_buf = [0u8; 256];
+    let mut var_u16: [u16; 9] = [b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, 0, 0, 0, 0, 0];
     for &id in &order[..order_cnt] {
-        let mut var_u16 = [0u16; 16];
-        var_u16[0] = b'B' as u16;
-        var_u16[1] = b'o' as u16;
-        var_u16[2] = b'o' as u16;
-        var_u16[3] = b't' as u16;
         var_u16[4] = HEX[((id >> 12) & 0xF) as usize] as u16;
         var_u16[5] = HEX[((id >> 8) & 0xF) as usize] as u16;
         var_u16[6] = HEX[((id >> 4) & 0xF) as usize] as u16;
         var_u16[7] = HEX[(id & 0xF) as usize] as u16;
-        var_u16[8] = 0;
 
         let mut sz = opt_buf.len();
         let st_v = (rt.get_variable)(
@@ -795,10 +792,12 @@ fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, 
         entry.id = id;
         entry.active = u8::from((attrs & 1) != 0);
         // EFI_LOAD_OPTION: Attributes(4) + FilePathListLength(2) + UTF-16LE Description
-        let mut pos = 6usize;
         let mut nlen = 0usize;
-        while pos + 1 < sz && nlen < entry.name.len() {
-            let ch = u16::from_le_bytes([opt_buf[pos], opt_buf[pos + 1]]);
+        for &pair in opt_buf[6..sz].as_chunks::<2>().0 {
+            if nlen >= entry.name.len() {
+                break;
+            }
+            let ch = u16::from_le_bytes(pair);
             if ch == 0 {
                 break;
             }
@@ -808,7 +807,6 @@ fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, 
                 b'?'
             };
             nlen += 1;
-            pos += 2;
         }
         entry.name_len = nlen as u8;
         out[count as usize] = entry;
@@ -895,8 +893,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     };
     let gop_tsc = cranos_boot_info::timing::stamp();
 
-    let acpi_rsdp = find_acpi_rsdp(st);
-    let smbios_addr = find_smbios_table(st);
+    let (acpi_rsdp, smbios_addr) = find_firmware_tables(st);
     let uefi_rt_addr = st.runtime_services as u64;
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's

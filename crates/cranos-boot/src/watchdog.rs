@@ -128,6 +128,8 @@ impl I6300EsbIo for BootI6300Esb {
     }
 }
 
+const I6300ESB_PCI_ID: u32 = ((I6300ESB_DEVICE_ID as u32) << 16) | (I6300ESB_VENDOR_ID as u32);
+
 /// Scans PCI bus 0 for an Intel 6300ESB (`8086:25ab`) watchdog with a valid 32-bit MMIO BAR0.
 pub fn discover() -> Option<BootI6300Esb> {
     let bus = 0u8;
@@ -136,17 +138,24 @@ pub fn discover() -> Option<BootI6300Esb> {
         if (id0 & 0xFFFF) == 0xFFFF {
             continue;
         }
+        if id0 == I6300ESB_PCI_ID {
+            let bar0 = pci_read32(bus, dev, 0, 0x10);
+            if let Some(mmio_base) = i6300esb_bar0_mmio_base(bar0) {
+                return Some(BootI6300Esb {
+                    bus,
+                    dev,
+                    func: 0,
+                    mmio_base,
+                });
+            }
+        }
         let hdr = ((pci_read32(bus, dev, 0, 0x0C) >> 16) & 0xFF) as u8;
-        let max_func = if hdr != 0xFF && (hdr & 0x80) != 0 { 8 } else { 1 };
-        for func in 0u8..max_func {
-            let id = if func == 0 {
-                id0
-            } else {
-                pci_read32(bus, dev, func, 0x00)
-            };
-            let vendor = (id & 0xFFFF) as u16;
-            let device = ((id >> 16) & 0xFFFF) as u16;
-            if vendor == I6300ESB_VENDOR_ID && device == I6300ESB_DEVICE_ID {
+        if hdr == 0xFF || (hdr & 0x80) == 0 {
+            continue;
+        }
+        for func in 1u8..8 {
+            let id = pci_read32(bus, dev, func, 0x00);
+            if id == I6300ESB_PCI_ID {
                 let bar0 = pci_read32(bus, dev, func, 0x10);
                 if let Some(mmio_base) = i6300esb_bar0_mmio_base(bar0) {
                     return Some(BootI6300Esb {

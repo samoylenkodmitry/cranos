@@ -134,7 +134,7 @@ impl<'a> Image<'a> {
             let offset = (ph.vaddr - self.base) as usize;
             let count = ph.filesz as usize;
             unsafe {
-                if self.ordered {
+                if self.ordered && offset > cursor {
                     dst.add(cursor).write_bytes(0, offset - cursor);
                 }
                 let src = self.elf.as_ptr().add(ph.offset as usize);
@@ -142,7 +142,7 @@ impl<'a> Image<'a> {
             }
             cursor = offset + count;
         }
-        if self.ordered {
+        if self.ordered && self.size > cursor {
             unsafe { dst.add(cursor).write_bytes(0, self.size - cursor) };
         }
     }

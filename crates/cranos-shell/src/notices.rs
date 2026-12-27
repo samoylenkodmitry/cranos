@@ -1,5 +1,6 @@
 //! Messages of programs and of the desktop: the list of the last ones and the banner of a new one.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranpose::prelude::*;
@@ -84,7 +85,9 @@ impl NoticeRef {
 #[composable]
 fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
     Row(
-        Modifier::empty().fill_max_width().padding_symmetric(space::M, 10.0),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_symmetric(space::M, 10.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
             let notice = notice_ref.get();
@@ -101,13 +104,29 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
                     let p = palette();
                     let col_notice = col_ref.get();
                     let row_ref = col_ref.clone();
-                    Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
-                        let row_notice = row_ref.get();
-                        Label(row_notice.name.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty().weight(1.0));
-                        Label(row_notice.time.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty());
-                    });
+                    Row(
+                        Modifier::empty().fill_max_width(),
+                        RowSpec::default(),
+                        move || {
+                            let row_notice = row_ref.get();
+                            Label(
+                                row_notice.name.clone(),
+                                text(p.label_secondary, size::CAPTION),
+                                Modifier::empty().weight(1.0),
+                            );
+                            Label(
+                                row_notice.time.clone(),
+                                text(p.label_secondary, size::CAPTION),
+                                Modifier::empty(),
+                            );
+                        },
+                    );
                     if !col_notice.title.is_empty() {
-                        Label(col_notice.title.clone(), strong(p.label, size::BODY), Modifier::empty());
+                        Label(
+                            col_notice.title.clone(),
+                            strong(p.label, size::BODY),
+                            Modifier::empty(),
+                        );
                     }
                     if !col_notice.text.is_empty() {
                         BasicText(
@@ -123,7 +142,13 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
                     if let Some(show) = col_notice.show_files.clone() {
                         let tag = notice_tag("notice:files:", col_notice.id);
                         Spacer(Modifier::empty().height(space::XS));
-                        PushButton(tag, "Show in Files".into(), ButtonKind::Normal, true, move || show.run());
+                        PushButton(
+                            tag,
+                            "Show in Files".into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || show.run(),
+                        );
                     }
                 },
             );
@@ -131,7 +156,10 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
                 Image(
                     Painter::from_bitmap(picture),
                     None,
-                    Modifier::empty().size_points(PICTURE, PICTURE).rounded_corners(radius::ROW).clip_to_bounds(),
+                    Modifier::empty()
+                        .size_points(PICTURE, PICTURE)
+                        .rounded_corners(radius::ROW)
+                        .clip_to_bounds(),
                     Alignment::CENTER,
                     ContentScale::Fit,
                     1.0,
@@ -148,17 +176,28 @@ fn NoticeButton(tag: String, notice_ref: NoticeRef, lines: usize, modifier: Modi
     let modifier = modifier.fill_max_width().test_tag(tag);
     match notice_ref.get().open.clone() {
         Some(open) => {
-            Button(modifier, ButtonSpec::default(), move || open.run(), move || NoticeBody(notice_ref.clone(), lines));
+            Button(
+                modifier,
+                ButtonSpec::default(),
+                move || open.run(),
+                move || NoticeBody(notice_ref.clone(), lines),
+            );
         }
         None => {
-            Box(modifier, BoxSpec::default(), move || NoticeBody(notice_ref.clone(), lines));
+            Box(modifier, BoxSpec::default(), move || {
+                NoticeBody(notice_ref.clone(), lines)
+            });
         }
     }
 }
 
 /// Height of the banner for this message. The banner is `WIDTH` wide.
 pub fn banner_height(notice: &NoticeText) -> f32 {
-    let picture = if notice.picture.is_some() { PICTURE + space::M } else { 0.0 };
+    let picture = if notice.picture.is_some() {
+        PICTURE + space::M
+    } else {
+        0.0
+    };
     let width = WIDTH - 2.0 * space::M - ICON - space::M - picture - metric::CONTROL_H;
     let cap = banner_lines(notice);
     let mut wrapped = 0usize;
@@ -170,7 +209,11 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
         }
     }
     let lines = wrapped + usize::from(!notice.title.is_empty());
-    let button = if notice.show_files.is_some() { metric::CONTROL_H + space::XS + 4.0 } else { 0.0 };
+    let button = if notice.show_files.is_some() {
+        metric::CONTROL_H + space::XS + 4.0
+    } else {
+        0.0
+    };
     let text = 38.0 + 18.0 * lines as f32 + button;
     text.max(20.0 + picture)
 }
@@ -179,17 +222,28 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
 #[composable]
 pub fn NoticeBanner(notice: NoticeText, hide: Action) {
     let notice = Rc::new(notice);
-    Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
-        let id = notice.id;
-        let hide = hide.clone();
-        NoticeButton(
-            notice_tag("notice:banner:", id),
-            NoticeRef::Single(Rc::clone(&notice)),
-            banner_lines(&notice),
-            Modifier::empty().weight(1.0),
-        );
-        IconButton(notice_tag("notice:hide:", id), "Hide".into(), Symbol::Close, false, true, move || hide.run());
-    });
+    Row(
+        Modifier::empty().fill_max_size(),
+        RowSpec::default(),
+        move || {
+            let id = notice.id;
+            let hide = hide.clone();
+            NoticeButton(
+                notice_tag("notice:banner:", id),
+                NoticeRef::Single(Rc::clone(&notice)),
+                banner_lines(&notice),
+                Modifier::empty().weight(1.0),
+            );
+            IconButton(
+                notice_tag("notice:hide:", id),
+                "Hide".into(),
+                Symbol::Close,
+                false,
+                true,
+                move || hide.run(),
+            );
+        },
+    );
 }
 
 /// Content of the panel with the last messages. The newest one is the first.
@@ -197,39 +251,70 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
 pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let notices: Rc<[NoticeText]> = Rc::from(notices);
-    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        let clear = clear.clone();
-        let any = !notices.is_empty();
-        Row(
-            Modifier::empty().fill_max_width().height(48.0).padding_symmetric(space::M, 0.0),
-            RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-            move || {
-                Label("Messages".into(), strong(palette().label, size::HEADING), Modifier::empty().weight(1.0));
-                let clear = clear.clone();
-                if any {
-                    PushButton("notices:clear".into(), "Clear".into(), ButtonKind::Normal, true, move || clear.run());
-                }
-            },
-        );
-        Separator(0.0);
-        if any {
-            let notices = Rc::clone(&notices);
-            Column(
-                Modifier::empty().fill_max_width().weight(1.0).vertical_scroll(scroll, false),
-                ColumnSpec::default(),
+    Column(
+        Modifier::empty().fill_max_size(),
+        ColumnSpec::default(),
+        move || {
+            let clear = clear.clone();
+            let any = !notices.is_empty();
+            Row(
+                Modifier::empty()
+                    .fill_max_width()
+                    .height(48.0)
+                    .padding_symmetric(space::M, 0.0),
+                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    for (at, notice) in notices.iter().enumerate() {
-                        if at > 0 {
-                            Separator(space::M);
-                        }
-                        let tag = notice_tag("notice:", notice.id);
-                        NoticeButton(tag, NoticeRef::Panel(Rc::clone(&notices), at), LIST_LINES, Modifier::empty());
+                    Label(
+                        "Messages".into(),
+                        strong(palette().label, size::HEADING),
+                        Modifier::empty().weight(1.0),
+                    );
+                    let clear = clear.clone();
+                    if any {
+                        PushButton(
+                            "notices:clear".into(),
+                            "Clear".into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || clear.run(),
+                        );
                     }
                 },
             );
-        } else {
-            let detail = "The last messages of programs and of CranOS stay here.";
-            EmptyState(Symbol::Bell, "No Messages".into(), detail.into(), || {});
-        }
-    });
+            Separator(0.0);
+            if any {
+                let notices = Rc::clone(&notices);
+                let tag_buf =
+                    remember(|| Rc::new(RefCell::new(String::with_capacity(32)))).with(Rc::clone);
+                Column(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .weight(1.0)
+                        .vertical_scroll(scroll, false),
+                    ColumnSpec::default(),
+                    move || {
+                        for (at, notice) in notices.iter().enumerate() {
+                            if at > 0 {
+                                Separator(space::M);
+                            }
+                            let tag = {
+                                let mut buf = tag_buf.borrow_mut();
+                                notice_tag_into("notice:", notice.id, &mut buf);
+                                buf.clone()
+                            };
+                            NoticeButton(
+                                tag,
+                                NoticeRef::Panel(Rc::clone(&notices), at),
+                                LIST_LINES,
+                                Modifier::empty(),
+                            );
+                        }
+                    },
+                );
+            } else {
+                let detail = "The last messages of programs and of CranOS stay here.";
+                EmptyState(Symbol::Bell, "No Messages".into(), detail.into(), || {});
+            }
+        },
+    );
 }

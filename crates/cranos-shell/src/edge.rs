@@ -64,6 +64,16 @@ pub struct Corners {
     line_cover: Vec<f32>,
 }
 
+#[inline]
+fn blend_edge_px(px: &mut [u8; 4], ink: [f32; 3], cover: f32) {
+    if cover > 0.0 {
+        for (old, ink) in px[..3].iter_mut().zip(ink) {
+            *old = libm::roundf(f32::from(*old) + (ink - f32::from(*old)) * cover) as u8;
+        }
+    }
+    px[3] = 255;
+}
+
 impl Corners {
     pub fn radius(&self) -> u32 {
         self.radius
@@ -127,7 +137,14 @@ impl Corners {
 
     /// Draws the line of [`WindowEdge`](crate::chrome::WindowEdge) in `rows` of a window surface.
     /// These rows hold a new picture without this line. The result is opaque.
-    pub fn line(&self, rgba: &mut [u8], width: u32, height: u32, rows: core::ops::Range<u32>, line: Color) {
+    pub fn line(
+        &self,
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        rows: core::ops::Range<u32>,
+        line: Color,
+    ) {
         let r = self.radius;
         if width < 2 * r.max(1) || height < 2 * r.max(1) {
             return;
@@ -136,37 +153,75 @@ impl Corners {
         let alpha_line = line.a();
         let w_usize = width as usize;
         let r_usize = r as usize;
+        let half = w_usize / 2;
         let (pixels, _) = rgba.as_chunks_mut::<4>();
+        let pixels_len = pixels.len();
         for y in rows {
-            let from_edge = y.min(height - 1 - y);
             let row_off = y as usize * w_usize;
-            let side = if from_edge == 0 { width / 2 } else if from_edge < r { r } else { 1 };
-            let corner_row = if from_edge < r {
-                &self.line_cover[from_edge as usize * r_usize..(from_edge as usize + 1) * r_usize]
-            } else {
-                &[]
-            };
-            let mut draw = |x: u32| {
-                let mx = x.min(width - 1 - x);
-                let base_cover = if mx < r && from_edge < r {
-                    corner_row[mx as usize]
-                } else if mx == 0 || from_edge == 0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let cover = base_cover * alpha_line;
-                if let Some(px) = pixels.get_mut(row_off + x as usize) {
-                    if cover > 0.0 {
-                        for (old, ink) in px[..3].iter_mut().zip(ink) {
-                            *old = libm::roundf(f32::from(*old) + (ink - f32::from(*old)) * cover) as u8;
-                        }
+            if row_off >= pixels_len {
+                continue;
+            }
+            let row_end = pixels_len.min(row_off + w_usize);
+            let from_edge = y.min(height - 1 - y);
+            if from_edge >= r {
+                if from_edge == 0 {
+                    let row = &mut pixels[row_off..row_end];
+                    let left_end = half.min(row.len());
+                    for px in &mut row[..left_end] {
+                        blend_edge_px(px, ink, alpha_line);
                     }
-                    px[3] = 255;
+                    let right_start = (w_usize - half).min(row.len());
+                    for px in &mut row[right_start..] {
+                        blend_edge_px(px, ink, alpha_line);
+                    }
+                } else {
+                    if let Some(px) = pixels.get_mut(row_off) {
+                        blend_edge_px(px, ink, alpha_line);
+                    }
+                    if let Some(px) = pixels.get_mut(row_off + w_usize - 1) {
+                        blend_edge_px(px, ink, alpha_line);
+                    }
                 }
-            };
-            (0..side).for_each(&mut draw);
-            (width - side..width).for_each(&mut draw);
+                continue;
+            }
+            let corner_row =
+                &self.line_cover[from_edge as usize * r_usize..(from_edge as usize + 1) * r_usize];
+            let row = &mut pixels[row_off..row_end];
+            if from_edge == 0 {
+                let corner_n = r_usize.min(half);
+                for (x, &base_cover) in corner_row[..corner_n].iter().enumerate() {
+                    let cover = base_cover * alpha_line;
+                    if let Some(px) = row.get_mut(x) {
+                        blend_edge_px(px, ink, cover);
+                    }
+                    if let Some(px) = row.get_mut(w_usize - 1 - x) {
+                        blend_edge_px(px, ink, cover);
+                    }
+                }
+                let mid_l_end = half.min(row.len());
+                if corner_n < mid_l_end {
+                    for px in &mut row[corner_n..mid_l_end] {
+                        blend_edge_px(px, ink, alpha_line);
+                    }
+                }
+                let mid_r_start = (w_usize - half).min(row.len());
+                let mid_r_end = (w_usize - corner_n).min(row.len());
+                if mid_r_start < mid_r_end {
+                    for px in &mut row[mid_r_start..mid_r_end] {
+                        blend_edge_px(px, ink, alpha_line);
+                    }
+                }
+            } else {
+                for (x, &base_cover) in corner_row.iter().enumerate() {
+                    let cover = base_cover * alpha_line;
+                    if let Some(px) = row.get_mut(x) {
+                        blend_edge_px(px, ink, cover);
+                    }
+                    if let Some(px) = row.get_mut(w_usize - 1 - x) {
+                        blend_edge_px(px, ink, cover);
+                    }
+                }
+            }
         }
     }
 }
@@ -176,11 +231,122 @@ impl Corners {
 /// `start` and `end` are the edges of the window on this axis.
 pub fn density(start: i32, end: i32, range: core::ops::Range<i32>, scale: f32, out: &mut Vec<u8>) {
     out.clear();
+    if range.start >= range.end {
+        return;
+    }
+    let count = range.len();
+    if out.capacity() < count {
+        out.reserve(count - out.capacity());
+    }
     let soft = SOFTNESS * scale * core::f32::consts::SQRT_2;
-    let half = |distance: f32| 0.5 * (1.0 + libm::erff(distance / soft));
-    let fast_cutoff = if soft > 0.0 && soft.is_finite() { 5.0 * soft } else { f32::INFINITY };
+    let fast_cutoff = if soft > 0.0 && soft.is_finite() {
+        5.0 * soft
+    } else {
+        f32::INFINITY
+    };
     let start_f = start as f32;
     let end_f = end as f32;
+    if fast_cutoff.is_finite()
+        && count > 16
+        && start.abs() < 4_000_000
+        && end.abs() < 4_000_000
+        && range.start.abs() < 4_000_000
+        && range.end.abs() < 4_000_000
+        && fast_cutoff < 1_000_000.0
+    {
+        let mut inner_lo =
+            (libm::ceilf(start_f + fast_cutoff - 0.5) as i32).clamp(range.start, range.end);
+        while inner_lo > range.start && ((inner_lo - 1) as f32 + 0.5) - start_f >= fast_cutoff {
+            inner_lo -= 1;
+        }
+        while inner_lo < range.end && (inner_lo as f32 + 0.5) - start_f < fast_cutoff {
+            inner_lo += 1;
+        }
+        let mut inner_hi = (libm::floorf(end_f - fast_cutoff - 0.5) as i32)
+            .saturating_add(1)
+            .clamp(inner_lo, range.end);
+        while inner_hi < range.end && end_f - (inner_hi as f32 + 0.5) >= fast_cutoff {
+            inner_hi += 1;
+        }
+        while inner_hi > inner_lo && end_f - ((inner_hi - 1) as f32 + 0.5) < fast_cutoff {
+            inner_hi -= 1;
+        }
+        if inner_hi > inner_lo {
+            let mut left_zero_end = (libm::floorf(start_f - fast_cutoff - 0.5) as i32)
+                .saturating_add(1)
+                .clamp(range.start, inner_lo);
+            while left_zero_end < inner_lo && (left_zero_end as f32 + 0.5) - start_f <= -fast_cutoff
+            {
+                left_zero_end += 1;
+            }
+            while left_zero_end > range.start
+                && ((left_zero_end - 1) as f32 + 0.5) - start_f > -fast_cutoff
+            {
+                left_zero_end -= 1;
+            }
+            if left_zero_end > range.start {
+                out.resize(out.len() + (left_zero_end - range.start) as usize, 0);
+            }
+            out.extend((left_zero_end..inner_lo).map(|at| {
+                let d_left = (at as f32 + 0.5) - start_f;
+                let cover = 0.5 * (1.0 + libm::erff(d_left / soft)) + 1.0 - 1.0;
+                libm::roundf(cover.clamp(0.0, 1.0) * 255.0) as u8
+            }));
+            out.resize(out.len() + (inner_hi - inner_lo) as usize, 255);
+            let mirror_sum = start + end - 1;
+            let base_out_start = range.start;
+            let mirror_hi = (mirror_sum - range.start + 1).clamp(inner_hi, range.end);
+            let mirror_lo = (mirror_sum - (inner_lo - 1)).clamp(inner_hi, mirror_hi);
+            let mut at = inner_hi;
+            if mirror_lo > at {
+                out.extend((at..mirror_lo).map(|x| {
+                    let d_right = end_f - (x as f32 + 0.5);
+                    if d_right <= -fast_cutoff {
+                        return 0;
+                    }
+                    let cover = 1.0 + 0.5 * (1.0 + libm::erff(d_right / soft)) - 1.0;
+                    libm::roundf(cover.clamp(0.0, 1.0) * 255.0) as u8
+                }));
+                at = mirror_lo;
+            }
+            if mirror_hi > at {
+                let len = (mirror_hi - at) as usize;
+                let src_start = (mirror_sum - (mirror_hi - 1) - base_out_start) as usize;
+                let dst_start = out.len();
+                out.resize(dst_start + len, 0);
+                let (head, tail) = out.split_at_mut(dst_start);
+                let src = &head[src_start..src_start + len];
+                for (dst_b, &src_b) in tail.iter_mut().zip(src.iter().rev()) {
+                    *dst_b = src_b;
+                }
+                at = mirror_hi;
+            }
+            if range.end > at {
+                let mut right_zero_start =
+                    (libm::ceilf(end_f + fast_cutoff - 0.5) as i32).clamp(at, range.end);
+                while right_zero_start > at
+                    && end_f - ((right_zero_start - 1) as f32 + 0.5) <= -fast_cutoff
+                {
+                    right_zero_start -= 1;
+                }
+                while right_zero_start < range.end
+                    && end_f - (right_zero_start as f32 + 0.5) > -fast_cutoff
+                {
+                    right_zero_start += 1;
+                }
+                out.extend((at..right_zero_start).map(|x| {
+                    let d_right = end_f - (x as f32 + 0.5);
+                    let cover = 1.0 + 0.5 * (1.0 + libm::erff(d_right / soft)) - 1.0;
+                    libm::roundf(cover.clamp(0.0, 1.0) * 255.0) as u8
+                }));
+                if range.end > right_zero_start {
+                    out.resize(out.len() + (range.end - right_zero_start) as usize, 0);
+                }
+            }
+            return;
+        }
+    }
+    let half = |distance: f32| 0.5 * (1.0 + libm::erff(distance / soft));
     out.extend(range.map(|at| {
         let at_f = at as f32 + 0.5;
         let d_left = at_f - start_f;
@@ -203,7 +369,11 @@ pub fn drop_px(scale: f32) -> i32 {
 
 /// Opacity of the shadow below the window center, 0 to 255.
 pub fn strength(active: bool, level: WindowLevel) -> u32 {
-    if active || !matches!(level, WindowLevel::Normal) { ACTIVE } else { IDLE }
+    if active || !matches!(level, WindowLevel::Normal) {
+        ACTIVE
+    } else {
+        IDLE
+    }
 }
 
 /// The part of a picture (left, top, right, bottom) with something to see. A menu or a hover label of
@@ -225,10 +395,18 @@ pub fn visible_part(rgba: &[u8], width: u32, height: u32) -> (i32, i32, i32, i32
             let Some(first) = pixels.iter().position(|px| px[3] != 0) else {
                 continue;
             };
-            let after = pixels.iter().rposition(|px| px[3] != 0).map_or(0, |last| last as i32 + 1);
+            let after = pixels
+                .iter()
+                .rposition(|px| px[3] != 0)
+                .map_or(0, |last| last as i32 + 1);
             (first, after)
         };
-        part = (part.0.min(first as i32), part.1.min(y), part.2.max(after), y + 1);
+        part = (
+            part.0.min(first as i32),
+            part.1.min(y),
+            part.2.max(after),
+            y + 1,
+        );
     }
     if part.0 < part.2 { part } else { whole }
 }
@@ -338,10 +516,34 @@ pub fn shadow_bands_into(
     let side_down = &scratch.down[top_len..side_end];
     let bottom_down = &scratch.down[side_end..];
 
-    fill_band_alpha_into(full_x_range.clone(), top_y_range, full_across, top_down, &mut out[0]);
-    fill_band_alpha_into(left_x_range, side_y_range.clone(), left_across, side_down, &mut out[1]);
-    fill_band_alpha_into(right_x_range, side_y_range, right_across, side_down, &mut out[2]);
-    fill_band_alpha_into(full_x_range, bottom_y_range, full_across, bottom_down, &mut out[3]);
+    fill_band_alpha_into(
+        full_x_range.clone(),
+        top_y_range,
+        full_across,
+        top_down,
+        &mut out[0],
+    );
+    fill_band_alpha_into(
+        left_x_range,
+        side_y_range.clone(),
+        left_across,
+        side_down,
+        &mut out[1],
+    );
+    fill_band_alpha_into(
+        right_x_range,
+        side_y_range,
+        right_across,
+        side_down,
+        &mut out[2],
+    );
+    fill_band_alpha_into(
+        full_x_range,
+        bottom_y_range,
+        full_across,
+        bottom_down,
+        &mut out[3],
+    );
 }
 
 /// Shadow of a window of `width` x `height` pixels in four parts around it, for a compositor

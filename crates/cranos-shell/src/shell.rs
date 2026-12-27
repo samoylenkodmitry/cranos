@@ -207,18 +207,18 @@ pub fn dock_capacity(width: f32) -> usize {
 }
 
 const SEPARATOR_W: f32 = 9.0;
-/// Width of the place of one icon.
+// Width of the place of one icon.
 const DOCK_STEP: f32 = metric::DOCK_ICON + metric::DOCK_GAP;
 /// Height of the dock panel: icon, dot and padding.
 pub const DOCK_H: f32 = metric::DOCK_ICON + 16.0;
 
-/// The icon that the pointer pulls. It leaves a gap in the dock and follows the pointer.
+// The icon that the pointer pulls. It leaves a gap in the dock and follows the pointer.
 #[derive(Clone)]
 struct PulledIcon {
     tag: MutableState<Option<String>>,
-    /// Left edge. Only the layer of the icon reads it, so a pointer move composes nothing.
+    // Left edge. Only the layer of the icon reads it, so a pointer move composes nothing.
     left: MutableState<f32>,
-    /// Tags and left edges of the movable icons.
+    // Tags and left edges of the movable icons.
     places: Rc<RefCell<Vec<(String, f32)>>>,
 }
 
@@ -228,7 +228,7 @@ impl PartialEq for PulledIcon {
     }
 }
 
-/// Icons with their left edges in the dock.
+// Icons with their left edges in the dock.
 fn places(groups: &[Vec<DockItem>]) -> impl Iterator<Item = (&DockItem, f32)> {
     let mut next = DOCK_PAD;
     groups
@@ -377,10 +377,16 @@ fn DockRow(groups: Rc<Vec<Vec<DockItem>>>, sink: DockSink, pulled: PulledIcon) {
                 }
                 sep = true;
                 for ii in 0..group.len() {
-                    let (groups, sink, pulled) = (Rc::clone(&groups), sink.clone(), pulled.clone());
-                    let key_tag = groups[gi][ii].tag.clone();
-                    cranpose::key(key_tag, move || {
-                        DockIcon(Rc::clone(&groups), gi, ii, sink.clone(), pulled.clone());
+                    let (child_groups, sink, pulled) =
+                        (Rc::clone(&groups), sink.clone(), pulled.clone());
+                    cranpose::key(groups[gi][ii].tag.as_str(), move || {
+                        DockIcon(
+                            Rc::clone(&child_groups),
+                            gi,
+                            ii,
+                            sink.clone(),
+                            pulled.clone(),
+                        );
                     });
                 }
             }
@@ -401,22 +407,22 @@ pub fn dock_label(groups: &[Vec<DockItem>], tag: &str) -> Option<(String, f32)> 
     dock_label_str(groups, tag).map(|(name, cx)| (String::from(name), cx))
 }
 
-/// A longer way of the pointer is a pull. `clickable` has the same limit for a click.
+// A longer way of the pointer is a pull. `clickable` has the same limit for a click.
 const PULL_START: f32 = 8.0;
 
 struct Press {
-    /// Place of the pointer at the start.
+    // Place of the pointer at the start.
     x: f32,
-    /// Left edges of this icon and of the first and the last movable icon.
+    // Left edges of this icon and of the first and the last movable icon.
     left: f32,
     range: (f32, f32),
     pulls: bool,
-    /// Last reported number of places.
+    // Last reported number of places.
     reported: i32,
 }
 
-/// Reports the secondary button and the pull of an icon. The place of the icon changes during a
-/// pull, so the distance counts in the coordinates of the dock.
+// Reports the secondary button and the pull of an icon. The place of the icon changes during a
+// pull, so the distance counts in the coordinates of the dock.
 async fn dock_press(scope: PointerInputScope, tag: Rc<str>, sink: DockSink, pulled: PulledIcon) {
     scope
         .await_pointer_event_scope(|events| async move {
@@ -492,7 +498,14 @@ fn DockIcon(
 ) {
     let item = &groups[group_idx][item_idx];
     let p = palette();
-    let tag: Rc<str> = Rc::from(item.tag.as_str());
+    let tag_cache = remember(|| RefCell::new(Rc::<str>::from("")));
+    let tag: Rc<str> = tag_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &**slot != item.tag.as_str() {
+            *slot = Rc::from(item.tag.as_str());
+        }
+        Rc::clone(&slot)
+    });
     let (press, press_tag) = (sink.clone(), Rc::clone(&tag));
     let gap = pulled.tag.get().as_deref() == Some(&*tag);
     let open = item.open && !gap;
@@ -537,7 +550,7 @@ fn DockIcon(
     );
 }
 
-/// Picture of an icon with the dot of a running program.
+// Picture of an icon with the dot of a running program.
 #[composable]
 fn IconInDock(groups: Rc<Vec<Vec<DockItem>>>, group_idx: usize, item_idx: usize) {
     let ink = palette().label;
@@ -599,6 +612,8 @@ pub fn ControlTile(
     on_click: impl Fn() + 'static,
 ) {
     let p = palette();
+    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
+    *texts.borrow_mut() = (title, state);
     Button(
         Modifier::empty()
             .test_tag(tag)
@@ -611,7 +626,7 @@ pub fn ControlTile(
         ButtonSpec::default(),
         move || on_click(),
         move || {
-            let (title, state) = (title.clone(), state.clone());
+            let texts = Rc::clone(&texts);
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default()
@@ -619,20 +634,20 @@ pub fn ControlTile(
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     RoundSymbol(symbol, on, 30.0);
-                    let (title, state) = (title.clone(), state.clone());
+                    let texts = Rc::clone(&texts);
                     Column(
                         Modifier::empty().weight(1.0),
                         ColumnSpec::default()
                             .vertical_arrangement(LinearArrangement::spaced_by(1.0)),
                         move || {
-                            Label(
-                                title.clone(),
-                                strong(p.label, size::BODY),
-                                Modifier::empty(),
-                            );
+                            let (title, state) = {
+                                let guard = texts.borrow();
+                                (guard.0.clone(), guard.1.clone())
+                            };
+                            Label(title, strong(p.label, size::BODY), Modifier::empty());
                             if !state.is_empty() {
                                 Label(
-                                    state.clone(),
+                                    state,
                                     text(p.label_secondary, size::SMALL),
                                     Modifier::empty(),
                                 );

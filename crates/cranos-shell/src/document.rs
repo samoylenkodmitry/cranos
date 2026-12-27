@@ -13,6 +13,53 @@ use crate::theme::{code, palette, radius, size, space, strong, text};
 const MAX_BLOCKS: usize = 120;
 const MAX_CODE_LINES: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BulletMarker {
+    buf: [u8; 4],
+    len: u8,
+}
+
+impl BulletMarker {
+    const BULLET: Self = Self {
+        buf: [b'*', 0, 0, 0],
+        len: 1,
+    };
+
+    fn is_bullet(self) -> bool {
+        self.len == 1 && self.buf[0] == b'*'
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("*")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenderBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Code {
+        lang: String,
+        runnable: bool,
+        snippet: Rc<Snippet>,
+    },
+    Bullet {
+        marker: BulletMarker,
+        lead: Option<String>,
+        body: String,
+    },
+    Quote(String),
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Rule,
+    Paragraph(String),
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Block {
     Heading {
@@ -75,7 +122,7 @@ fn split_table_cells(line: &str) -> Vec<String> {
     out
 }
 
-fn parse_numbered_prefix(line: &str) -> Option<(String, &str)> {
+fn parse_numbered_prefix(line: &str) -> Option<(BulletMarker, &str)> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() && i < 3 && bytes[i].is_ascii_digit() {
@@ -86,10 +133,16 @@ fn parse_numbered_prefix(line: &str) -> Option<(String, &str)> {
         && (bytes[i] == b'.' || bytes[i] == b')')
         && bytes[i + 1] == b' '
     {
-        let mut marker = String::with_capacity(i + 1);
-        marker.push_str(&line[..i]);
-        marker.push('.');
-        return Some((marker, line[i + 2..].trim_start()));
+        let mut buf = [0u8; 4];
+        buf[..i].copy_from_slice(&bytes[..i]);
+        buf[i] = b'.';
+        return Some((
+            BulletMarker {
+                buf,
+                len: (i + 1) as u8,
+            },
+            line[i + 2..].trim_start(),
+        ));
     }
     None
 }
@@ -205,7 +258,7 @@ fn split_bold_lead(raw: &str) -> (Option<String>, String) {
     (None, strip_inline_md(t))
 }
 
-fn parse_markdown(src: &str) -> Vec<Block> {
+fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
     let mut lines = src.lines().peekable();
     let mut blocks = Vec::new();
     let mut inline_scratch = String::new();
@@ -243,27 +296,43 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                     line_count += 1;
                 }
             }
-            blocks.push(Block::Code { lang, code });
+            let is_asm = lang_is_asm(&lang);
+            let ending = match lang.as_str() {
+                _ if is_asm => "asm",
+                "rust" | "rs" => "rs",
+                _ => "cs",
+            };
+            let runnable = lang_is_runnable(&lang);
+            let snippet = Rc::new(Snippet {
+                code,
+                is_asm,
+                ending,
+            });
+            blocks.push(RenderBlock::Code {
+                lang,
+                runnable,
+                snippet,
+            });
             continue;
         }
 
         // Headings #, ##, ###
         if let Some(h) = trimmed.strip_prefix("### ") {
-            blocks.push(Block::Heading {
+            blocks.push(RenderBlock::Heading {
                 level: 3,
                 text: strip_inline_md(h.trim()),
             });
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("## ") {
-            blocks.push(Block::Heading {
+            blocks.push(RenderBlock::Heading {
                 level: 2,
                 text: strip_inline_md(h.trim()),
             });
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("# ") {
-            blocks.push(Block::Heading {
+            blocks.push(RenderBlock::Heading {
                 level: 1,
                 text: strip_inline_md(h.trim()),
             });
@@ -272,7 +341,7 @@ fn parse_markdown(src: &str) -> Vec<Block> {
 
         // Horizontal rule
         if is_rule_line(trimmed) {
-            blocks.push(Block::Rule);
+            blocks.push(RenderBlock::Rule);
             continue;
         }
 
@@ -292,7 +361,7 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 rows.push(split_table_cells(r));
                 lines.next();
             }
-            blocks.push(Block::Table { headers, rows });
+            blocks.push(RenderBlock::Table { headers, rows });
             continue;
         }
 
@@ -309,7 +378,7 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                     break;
                 }
             }
-            blocks.push(Block::Quote(joined));
+            blocks.push(RenderBlock::Quote(joined));
             continue;
         }
 
@@ -320,8 +389,8 @@ fn parse_markdown(src: &str) -> Vec<Block> {
             .or_else(|| trimmed.strip_prefix("+ "))
         {
             let (lead, body) = split_bold_lead(b);
-            blocks.push(Block::Bullet {
-                marker: String::from("*"),
+            blocks.push(RenderBlock::Bullet {
+                marker: BulletMarker::BULLET,
                 lead,
                 body,
             });
@@ -331,7 +400,7 @@ fn parse_markdown(src: &str) -> Vec<Block> {
         // Ordered numbered list (`1. `, `2) `)
         if let Some((marker, rest)) = parse_numbered_prefix(trimmed) {
             let (lead, body) = split_bold_lead(rest);
-            blocks.push(Block::Bullet { marker, lead, body });
+            blocks.push(RenderBlock::Bullet { marker, lead, body });
             continue;
         }
 
@@ -368,10 +437,33 @@ fn parse_markdown(src: &str) -> Vec<Block> {
             para.push_str(&inline_scratch);
             lines.next();
         }
-        blocks.push(Block::Paragraph(para));
+        blocks.push(RenderBlock::Paragraph(para));
     }
 
     blocks
+}
+
+#[cfg(test)]
+fn parse_markdown(src: &str) -> Vec<Block> {
+    parse_markdown_render(src)
+        .into_iter()
+        .map(|block| match block {
+            RenderBlock::Heading { level, text } => Block::Heading { level, text },
+            RenderBlock::Code { lang, snippet, .. } => Block::Code {
+                lang,
+                code: snippet.code.clone(),
+            },
+            RenderBlock::Bullet { marker, lead, body } => Block::Bullet {
+                marker: String::from(marker.as_str()),
+                lead,
+                body,
+            },
+            RenderBlock::Quote(q) => Block::Quote(q),
+            RenderBlock::Table { headers, rows } => Block::Table { headers, rows },
+            RenderBlock::Rule => Block::Rule,
+            RenderBlock::Paragraph(p) => Block::Paragraph(p),
+        })
+        .collect()
 }
 
 const fn op_tag2(b: [u8; 2]) -> u16 {
@@ -546,15 +638,23 @@ pub struct CodeActions {
 /// Document in the type size `base`.
 #[composable(no_skip)]
 pub fn Document(source: String, base: f32, actions: CodeActions) {
-    let cache = remember(|| RefCell::new((String::new(), Rc::<[Block]>::from([]))));
+    let cache = remember(|| RefCell::new(Option::<(String, Rc<[RenderBlock]>)>::None));
     let blocks = cache.with(|cell| {
-        let mut entry = cell.borrow_mut();
-        if entry.0 != source || entry.1.is_empty() {
-            entry.0.clear();
-            entry.0.push_str(&source);
-            entry.1 = Rc::from(parse_markdown(&source));
+        let mut slot = cell.borrow_mut();
+        match slot.as_mut() {
+            Some((cached_src, cached_blocks)) if *cached_src == source => Rc::clone(cached_blocks),
+            Some((cached_src, cached_blocks)) => {
+                cached_src.clear();
+                cached_src.push_str(&source);
+                *cached_blocks = Rc::from(parse_markdown_render(&source));
+                Rc::clone(cached_blocks)
+            }
+            None => {
+                let parsed: Rc<[RenderBlock]> = Rc::from(parse_markdown_render(&source));
+                *slot = Some((source, Rc::clone(&parsed)));
+                parsed
+            }
         }
-        Rc::clone(&entry.1)
     });
     Column(
         Modifier::empty().fill_max_width(),
@@ -567,10 +667,10 @@ pub fn Document(source: String, base: f32, actions: CodeActions) {
     );
 }
 
-fn draw(blocks: &Rc<[Block]>, index: usize, base: f32, actions: &CodeActions) {
+fn draw(blocks: &Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeActions) {
     let p = palette();
     match &blocks[index] {
-        Block::Heading { level, text: title } => {
+        RenderBlock::Heading { level, text: title } => {
             let size = match level {
                 1 => base + 7.0,
                 2 => base + 4.0,
@@ -583,8 +683,8 @@ fn draw(blocks: &Rc<[Block]>, index: usize, base: f32, actions: &CodeActions) {
                 strong(p.label, size),
             );
         }
-        Block::Code { lang, code } => code_card(lang, code, base, actions),
-        Block::Bullet { .. } => {
+        RenderBlock::Code { .. } => code_card(Rc::clone(blocks), index, base, actions),
+        RenderBlock::Bullet { .. } => {
             let blocks = Rc::clone(blocks);
             Row(
                 Modifier::empty()
@@ -592,35 +692,39 @@ fn draw(blocks: &Rc<[Block]>, index: usize, base: f32, actions: &CodeActions) {
                     .padding_each(space::XS, 0.0, 0.0, 0.0),
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
-                    let Block::Bullet { marker, lead, body } = &blocks[index] else {
+                    let RenderBlock::Bullet { marker, lead, body } = &blocks[index] else {
                         return;
                     };
-                    let mark = if marker == "*" {
-                        "\u{2022}"
+                    if marker.is_bullet() {
+                        Text("\u{2022}", Modifier::empty(), text(p.label_secondary, base));
                     } else {
-                        marker.as_str()
-                    };
-                    Text(
-                        mark.to_owned(),
-                        Modifier::empty(),
-                        text(p.label_secondary, base),
-                    );
-                    let mut line = AnnotatedString::builder();
+                        Text(
+                            String::from(marker.as_str()),
+                            Modifier::empty(),
+                            text(p.label_secondary, base),
+                        );
+                    }
                     if let Some(lead) = lead {
-                        line = line
+                        let mut line = AnnotatedString::builder()
                             .push_style(strong(p.label, base).span_style)
                             .append(lead)
                             .pop();
                         if !body.is_empty() {
                             line = line.append(" ");
                         }
+                        let line = line.append(body).to_annotated_string();
+                        Text(line, Modifier::empty().weight(1.0), text(p.label, base));
+                    } else {
+                        Text(
+                            body.clone(),
+                            Modifier::empty().weight(1.0),
+                            text(p.label, base),
+                        );
                     }
-                    let line = line.append(body).to_annotated_string();
-                    Text(line, Modifier::empty().weight(1.0), text(p.label, base));
                 },
             );
         }
-        Block::Quote(quote) => {
+        RenderBlock::Quote(quote) => {
             let quote = quote.clone();
             // The line at the left has the height of the quote.
             let line = Modifier::empty()
@@ -645,33 +749,16 @@ fn draw(blocks: &Rc<[Block]>, index: usize, base: f32, actions: &CodeActions) {
                 text(p.label_secondary, base),
             );
         }
-        Block::Table { .. } => table(Rc::clone(blocks), index, base),
-        Block::Rule => Separator(0.0),
-        Block::Paragraph(paragraph) => {
+        RenderBlock::Table { .. } => table(Rc::clone(blocks), index, base),
+        RenderBlock::Rule => Separator(0.0),
+        RenderBlock::Paragraph(paragraph) => {
             Text(paragraph.clone(), Modifier::empty(), text(p.label, base));
         }
     }
 }
 
-fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
+fn code_card(blocks: Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeActions) {
     let p = palette();
-    let is_asm = lang_is_asm(lang);
-    let ending = match lang {
-        _ if is_asm => "asm",
-        "rust" | "rs" => "rs",
-        _ => "cs",
-    };
-    let name = if lang.is_empty() {
-        String::from("code")
-    } else {
-        String::from(lang)
-    };
-    let runnable = lang_is_runnable(lang);
-    let snippet = Rc::new(Snippet {
-        code: String::from(code_text),
-        is_asm,
-        ending,
-    });
     let actions = actions.clone();
     Column(
         Modifier::empty()
@@ -682,20 +769,36 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
             .padding_symmetric(space::M, space::S),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
-            let (name, bar, actions) = (name.clone(), Rc::clone(&snippet), actions.clone());
+            let (header_blocks, actions) = (Rc::clone(&blocks), actions.clone());
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Text(
-                        name.clone(),
-                        Modifier::empty().weight(1.0),
-                        text(p.label_secondary, size::SMALL),
-                    );
-                    if runnable {
-                        let (run, code) = (Rc::clone(&actions.run), Rc::clone(&bar));
+                    let RenderBlock::Code {
+                        lang,
+                        runnable,
+                        snippet,
+                    } = &header_blocks[index]
+                    else {
+                        return;
+                    };
+                    if lang.is_empty() {
+                        Text(
+                            "code",
+                            Modifier::empty().weight(1.0),
+                            text(p.label_secondary, size::SMALL),
+                        );
+                    } else {
+                        Text(
+                            lang.clone(),
+                            Modifier::empty().weight(1.0),
+                            text(p.label_secondary, size::SMALL),
+                        );
+                    }
+                    if *runnable {
+                        let (run, code) = (Rc::clone(&actions.run), Rc::clone(snippet));
                         PushButton(
                             "code:run".into(),
                             "Run".into(),
@@ -704,7 +807,7 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
                             move || run(&code),
                         );
                     }
-                    let (open, code) = (Rc::clone(&actions.open), Rc::clone(&bar));
+                    let (open, code) = (Rc::clone(&actions.open), Rc::clone(snippet));
                     PushButton(
                         "code:open".into(),
                         "Open in Editor".into(),
@@ -714,18 +817,29 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
                     );
                 },
             );
-            let lines = Rc::clone(&snippet);
+            let lines_blocks = Rc::clone(&blocks);
             Column(
                 Modifier::empty().fill_max_width(),
                 ColumnSpec::default(),
                 move || {
-                    for line in lines.code.lines() {
-                        let shown = if line.is_empty() { " " } else { line };
-                        Text(
-                            shown.to_owned(),
-                            Modifier::empty(),
-                            code(code_color(line, is_asm), base - 1.0),
-                        );
+                    let RenderBlock::Code { snippet, .. } = &lines_blocks[index] else {
+                        return;
+                    };
+                    let is_asm = snippet.is_asm;
+                    for line in snippet.code.lines() {
+                        if line.is_empty() {
+                            Text(
+                                " ",
+                                Modifier::empty(),
+                                code(code_color(line, is_asm), base - 1.0),
+                            );
+                        } else {
+                            Text(
+                                line.to_owned(),
+                                Modifier::empty(),
+                                code(code_color(line, is_asm), base - 1.0),
+                            );
+                        }
                     }
                 },
             );
@@ -733,7 +847,7 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
     );
 }
 
-fn table(blocks: Rc<[Block]>, index: usize, base: f32) {
+fn table(blocks: Rc<[RenderBlock]>, index: usize, base: f32) {
     let p = palette();
     Column(
         Modifier::empty()
@@ -743,27 +857,43 @@ fn table(blocks: Rc<[Block]>, index: usize, base: f32) {
             .border(1.0, p.separator, RoundedCornerShape::uniform(radius::ROW)),
         ColumnSpec::default(),
         move || {
-            let Block::Table { headers, rows } = &blocks[index] else {
+            let RenderBlock::Table { rows, .. } = &blocks[index] else {
                 return;
             };
-            table_row(headers, strong(p.label, base - 1.0));
-            for row in rows {
+            table_row(Rc::clone(&blocks), index, None, strong(p.label, base - 1.0));
+            for row_idx in 0..rows.len() {
                 Separator(0.0);
-                table_row(row, text(p.label, base - 1.0));
+                table_row(
+                    Rc::clone(&blocks),
+                    index,
+                    Some(row_idx),
+                    text(p.label, base - 1.0),
+                );
             }
         },
     );
 }
 
-fn table_row(cells: &[String], style: TextStyle) {
-    let cells = cells.to_vec();
+fn table_row(
+    blocks: Rc<[RenderBlock]>,
+    block_index: usize,
+    row_index: Option<usize>,
+    style: TextStyle,
+) {
     Row(
         Modifier::empty()
             .fill_max_width()
             .padding_symmetric(space::M, 6.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
-            for cell in &cells {
+            let RenderBlock::Table { headers, rows } = &blocks[block_index] else {
+                return;
+            };
+            let cells = match row_index {
+                None => headers.as_slice(),
+                Some(r) => rows[r].as_slice(),
+            };
+            for cell in cells {
                 Text(cell.clone(), Modifier::empty().weight(1.0), style.clone());
             }
         },

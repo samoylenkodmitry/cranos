@@ -1,6 +1,6 @@
 //! Controls that every window shares: buttons, switches, segments, sliders, rows and groups.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -11,8 +11,22 @@ use cranpose_ui::text::{AnnotatedString, SpanStyle, TextLayoutOptions, prepare_t
 
 use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use crate::shell::text_width;
-use crate::text_mouse::{OnEdit, Shown, Spot, TextMouse, first_visible};
+use crate::text_mouse::{OnEdit, Spot, TextMouse, first_visible};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
+
+type SpotFn = Rc<dyn Fn(Point) -> Spot>;
+
+struct FieldMouseCache {
+    text: Rc<str>,
+    from: usize,
+    font_size: f32,
+    spot: SpotFn,
+}
+
+struct AreaMouseCache {
+    text: Rc<str>,
+    spot: SpotFn,
+}
 
 /// Callback that a value such as a dock item keeps. A clone shares it.
 #[derive(Clone)]
@@ -28,8 +42,8 @@ impl Action {
     }
 }
 
-/// Two actions are equal when they share one callback. A component that gets a new action
-/// composes again. A component that recomposes because of its own state keeps the old one.
+// Two actions are equal when they share one callback. A component that gets a new action
+// composes again. A component that recomposes because of its own state keeps the old one.
 impl PartialEq for Action {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
@@ -85,6 +99,8 @@ pub fn PushButton(
     } else {
         p.control
     };
+    let label_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    *label_slot.borrow_mut() = label;
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.enabled = enabled)
@@ -99,14 +115,13 @@ pub fn PushButton(
             }
         },
         move || {
+            let label_slot = Rc::clone(&label_slot);
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-                {
-                    let label = label.clone();
-                    move || {
-                        Text(label.clone(), Modifier::empty(), text(ink, size::BODY));
-                    }
+                move || {
+                    let text_val = label_slot.borrow().clone();
+                    Text(text_val, Modifier::empty(), text(ink, size::BODY));
                 },
             );
         },
@@ -209,12 +224,15 @@ pub fn popup_description_into(out: &mut String, name: &str, value: &str) {
 #[composable]
 pub fn Segments(
     tag: String,
-    labels: Vec<String>,
+    labels_in: Vec<String>,
     selected: usize,
     on_select: impl Fn(usize) + 'static,
 ) {
     let p = palette();
     let on_select = Rc::new(on_select);
+    let labels = remember(|| Rc::new(RefCell::new(Vec::<String>::new()))).with(Rc::clone);
+    *labels.borrow_mut() = labels_in;
+    let seg_tag = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
     Row(
         Modifier::empty()
             .height(metric::CONTROL_H)
@@ -223,14 +241,18 @@ pub fn Segments(
             .padding(2.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            let mut seg_tag = String::with_capacity(if tag.is_empty() { 0 } else { tag.len() + 8 });
-            for (index, label) in labels.iter().enumerate() {
-                let label = label.clone();
+            let count = labels.borrow().len();
+            for index in 0..count {
+                let labels = Rc::clone(&labels);
                 let choose = Rc::clone(&on_select);
                 let on = index == selected;
-                segment_tag_into(&mut seg_tag, &tag, index);
+                let modifier = {
+                    let mut buf = seg_tag.borrow_mut();
+                    segment_tag_into(&mut buf, &tag, index);
+                    tagged(Modifier::empty(), &buf)
+                };
                 Button(
-                    tagged(Modifier::empty(), &seg_tag)
+                    modifier
                         .semantics(move |c| c.selected = Some(on))
                         .fill_max_height()
                         .background(if on {
@@ -244,7 +266,8 @@ pub fn Segments(
                     move || choose(index),
                     move || {
                         let ink = if on { p.label } else { p.label_secondary };
-                        Text(label.clone(), Modifier::empty(), text(ink, size::CAPTION));
+                        let text_val = labels.borrow()[index].clone();
+                        Text(text_val, Modifier::empty(), text(ink, size::CAPTION));
                     },
                 );
             }
@@ -258,6 +281,8 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
     let p = palette();
     let mut desc = String::with_capacity(name.len() + value.len() + 2);
     popup_description_into(&mut desc, &name, &value);
+    let value_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    *value_slot.borrow_mut() = value;
     Button(
         tagged(Modifier::empty(), &tag)
             .content_description(desc)
@@ -268,15 +293,16 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
         ButtonSpec::default(),
         move || on_click(),
         move || {
-            let value = value.clone();
+            let value_slot = Rc::clone(&value_slot);
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
+                    let val = value_slot.borrow().clone();
                     Label(
-                        value.clone(),
+                        val,
                         text(p.label, size::BODY),
                         Modifier::empty().width_in(0.0, metric::POP_UP_MAX_W),
                     );
@@ -314,14 +340,17 @@ pub fn TextField(
     let focused = cursor.is_some();
     let edge = if focused { p.accent } else { p.outline };
     let width = if focused { 2.0 } else { 1.0 };
+    let desc = if value.is_empty() {
+        placeholder.clone()
+    } else {
+        value.clone()
+    };
+    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
+    *texts.borrow_mut() = (value, placeholder);
     let click = on_edit.clone();
     Button(
         tagged(modifier, &tag)
-            .content_description(if value.is_empty() {
-                placeholder.clone()
-            } else {
-                value.clone()
-            })
+            .content_description(desc)
             .height(metric::ROW_H)
             .background(p.field)
             .rounded_corners(radius::CONTROL)
@@ -331,8 +360,7 @@ pub fn TextField(
         // The keyboard, or a click beside the text.
         move || click.run(None),
         move || {
-            let (value, placeholder, on_edit) =
-                (value.clone(), placeholder.clone(), on_edit.clone());
+            let (texts, on_edit) = (Rc::clone(&texts), on_edit.clone());
             Row(
                 Modifier::empty().fill_max_width().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
@@ -342,14 +370,11 @@ pub fn TextField(
                         Spacer(Modifier::empty().width(space::XS + 2.0));
                     }
                     let place = Modifier::empty().weight(1.0);
-                    FieldText(
-                        value.clone(),
-                        placeholder.clone(),
-                        cursor,
-                        size::BODY,
-                        on_edit.clone(),
-                        place,
-                    );
+                    let (v, ph) = {
+                        let guard = texts.borrow();
+                        (guard.0.clone(), guard.1.clone())
+                    };
+                    FieldText(v, ph, cursor, size::BODY, on_edit.clone(), place);
                 },
             );
         },
@@ -434,20 +459,25 @@ pub(crate) fn FieldText(
 ) {
     let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
     let first = remember(|| Rc::new(Cell::new(0))).with(Rc::clone);
+    let empty_text: Rc<str> = remember(|| Rc::<str>::from("")).with(Rc::clone);
+    let empty_spot: SpotFn = remember(|| Rc::new(|_| Spot::default()) as SpotFn).with(Rc::clone);
+    let cache = remember(|| Rc::new(RefCell::new(Option::<FieldMouseCache>::None))).with(Rc::clone);
+    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
+    *texts.borrow_mut() = (value, placeholder);
     let place = modifier.fill_max_height().then(mouse.modifier());
     Row(
         place,
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let p = palette();
-            if value.is_empty() {
+            if texts.borrow().0.is_empty() {
                 first.set(0);
-                mouse.show(Shown {
-                    text: String::new(),
+                mouse.show_shared(
+                    Rc::clone(&empty_text),
                     edit,
-                    spot: Box::new(|_| Spot::default()),
-                    on_edit: on_edit.clone(),
-                });
+                    Rc::clone(&empty_spot),
+                    on_edit.clone(),
+                );
                 if edit.is_some() {
                     Box(
                         Modifier::empty()
@@ -457,46 +487,71 @@ pub(crate) fn FieldText(
                         || {},
                     );
                 }
-                Label(
-                    placeholder.clone(),
-                    text(p.label_tertiary, size),
-                    Modifier::empty(),
-                );
+                let ph = texts.borrow().1.clone();
+                Label(ph, text(p.label_tertiary, size), Modifier::empty());
                 return;
             }
-            let (value, on_edit, mouse, first) = (
-                value.clone(),
+            let (texts, on_edit, mouse, first, cache) = (
+                Rc::clone(&texts),
                 on_edit.clone(),
                 Rc::clone(&mouse),
                 Rc::clone(&first),
+                Rc::clone(&cache),
             );
             BoxWithConstraints(Modifier::empty(), move |field| {
                 let room = field.max_width().0 - space::S;
-                let edit = edit.map(|edit| edit.within(&value));
-                let from = edit.map_or(0, |edit| {
-                    first_visible(&value, first.get(), edit.cursor(), |part| {
-                        text_width(part, size) <= room
-                    })
-                });
-                first.set(from);
                 let style = text(p.label, size);
-                let (shown, look) = (String::from(&value[from..]), style.clone());
-                mouse.show(Shown {
-                    text: value.clone(),
-                    edit,
-                    spot: Box::new(move |at| {
-                        let line = AnnotatedString::from(shown.as_str());
-                        let layout =
-                            prepare_text_layout(&line, &look, TextLayoutOptions::default(), None);
-                        Spot::in_layout(&shown, &layout, Point { y: 0.0, ..at }).after(from)
-                    }),
-                    on_edit: on_edit.clone(),
-                });
+                let (shown_slice, edit, from, shared_text, shared_spot) = {
+                    let guard = texts.borrow();
+                    let val = guard.0.as_str();
+                    let edit = edit.map(|edit| edit.within(val));
+                    let from = edit.map_or(0, |edit| {
+                        first_visible(val, first.get(), edit.cursor(), |part| {
+                            text_width(part, size) <= room
+                        })
+                    });
+                    first.set(from);
+                    let mut slot = cache.borrow_mut();
+                    let rebuild = slot.as_ref().is_none_or(|c| {
+                        &*c.text != val || c.from != from || c.font_size.to_bits() != size.to_bits()
+                    });
+                    if rebuild {
+                        let text_rc: Rc<str> = Rc::from(val);
+                        let look = style.clone();
+                        let spot_text = Rc::clone(&text_rc);
+                        let spot: SpotFn = Rc::new(move |at| {
+                            let visible = &spot_text[from..];
+                            let line = AnnotatedString::from(visible);
+                            let layout = prepare_text_layout(
+                                &line,
+                                &look,
+                                TextLayoutOptions::default(),
+                                None,
+                            );
+                            Spot::in_layout(visible, &layout, Point { y: 0.0, ..at }).after(from)
+                        });
+                        *slot = Some(FieldMouseCache {
+                            text: text_rc,
+                            from,
+                            font_size: size,
+                            spot,
+                        });
+                    }
+                    let cached = slot.as_ref().expect("field mouse cache populated");
+                    (
+                        String::from(&val[from..]),
+                        edit,
+                        from,
+                        Rc::clone(&cached.text),
+                        Rc::clone(&cached.spot),
+                    )
+                };
+                mouse.show_shared(shared_text, edit, shared_spot, on_edit.clone());
                 let selected = edit.map_or(0..0, |edit| edit.selection());
                 let selected = selected.start.max(from) - from..selected.end.max(from) - from;
                 let cursor = edit.map(|edit| edit.cursor() - from);
                 CursorText(
-                    value[from..].into(),
+                    shown_slice,
                     selected,
                     cursor,
                     true,
@@ -668,6 +723,15 @@ pub fn ProgramRow(icon: AppIcon, title: String, detail: String, trailing: impl F
 fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: impl Fn() + 'static) {
     let p = palette();
     let trailing = Rc::new(trailing);
+    let data = remember(|| {
+        Rc::new(RefCell::new((
+            Option::<AppIcon>::None,
+            String::new(),
+            String::new(),
+        )))
+    })
+    .with(Rc::clone);
+    *data.borrow_mut() = (icon, title, detail);
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -676,18 +740,23 @@ fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: im
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            if let Some(icon) = icon.clone() {
+            let icon = data.borrow().0.clone();
+            if let Some(icon) = icon {
                 AppIconView(icon, 32.0, String::new());
             }
-            let (title, detail) = (title.clone(), detail.clone());
+            let data = Rc::clone(&data);
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    Text(title.clone(), Modifier::empty(), text(p.label, size::BODY));
+                    let (title, detail) = {
+                        let guard = data.borrow();
+                        (guard.1.clone(), guard.2.clone())
+                    };
+                    Text(title, Modifier::empty(), text(p.label, size::BODY));
                     if !detail.is_empty() {
                         Text(
-                            detail.clone(),
+                            detail,
                             Modifier::empty(),
                             text(p.label_secondary, size::CAPTION),
                         );
@@ -802,6 +871,8 @@ pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
 #[composable]
 pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() + 'static) {
     let p = palette();
+    let label_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    *label_slot.borrow_mut() = label;
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.toggled = Some(on.into()))
@@ -812,13 +883,14 @@ pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() +
         ButtonSpec::default(),
         move || on_toggle(),
         move || {
-            let label = label.clone();
+            let label_slot = Rc::clone(&label_slot);
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
+                    let label = label_slot.borrow().clone();
                     Text(
-                        label.clone(),
+                        label,
                         Modifier::empty(),
                         text(if on { p.on_accent } else { p.label }, size::BODY),
                     );
@@ -843,6 +915,9 @@ pub fn TextArea(
     let edge = if focused { p.accent } else { p.outline };
     let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
     let measured = remember(|| Rc::new(Cell::new(Size::default()))).with(Rc::clone);
+    let cache = remember(|| Rc::new(RefCell::new(Option::<AreaMouseCache>::None))).with(Rc::clone);
+    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
+    *texts.borrow_mut() = (value, placeholder);
     let click = on_edit.clone();
     Button(
         tagged(modifier, &tag)
@@ -858,39 +933,57 @@ pub fn TextArea(
         // The keyboard, or a click beside the text.
         move || click.run(None),
         move || {
-            let ink = if value.is_empty() {
-                p.label_tertiary
-            } else {
-                p.label
+            let (is_empty, edit, shown, shared_text, shared_spot, style) = {
+                let guard = texts.borrow();
+                let val = guard.0.as_str();
+                let is_empty = val.is_empty();
+                let ink = if is_empty { p.label_tertiary } else { p.label };
+                let style = text(ink, size::BODY);
+                let mut slot = cache.borrow_mut();
+                let rebuild = slot.as_ref().is_none_or(|c| &*c.text != val);
+                if rebuild {
+                    let text_rc: Rc<str> = Rc::from(val);
+                    let spot_text = Rc::clone(&text_rc);
+                    let look = style.clone();
+                    let measured = Rc::clone(&measured);
+                    let spot: SpotFn = Rc::new(move |at| {
+                        let line = AnnotatedString::from(&*spot_text);
+                        let layout = prepare_text_layout(
+                            &line,
+                            &look,
+                            TextLayoutOptions::default(),
+                            Some(measured.get().width),
+                        );
+                        Spot::in_layout(&spot_text, &layout, at)
+                    });
+                    *slot = Some(AreaMouseCache {
+                        text: text_rc,
+                        spot,
+                    });
+                }
+                let cached = slot.as_ref().expect("area mouse cache populated");
+                let edit = cursor.map(|edit| edit.within(val));
+                let shown = if is_empty {
+                    guard.1.clone()
+                } else {
+                    guard.0.clone()
+                };
+                (
+                    is_empty,
+                    edit,
+                    shown,
+                    Rc::clone(&cached.text),
+                    Rc::clone(&cached.spot),
+                    style,
+                )
             };
+            let _ = is_empty;
             let wide = Modifier::empty()
                 .fill_max_width()
                 .report_size(Rc::clone(&measured))
                 .then(mouse.modifier());
-            let style = text(ink, size::BODY);
-            let (shown, look, measured) = (value.clone(), style.clone(), Rc::clone(&measured));
-            mouse.show(Shown {
-                text: value.clone(),
-                edit: cursor,
-                spot: Box::new(move |at| {
-                    let line = AnnotatedString::from(shown.as_str());
-                    let layout = prepare_text_layout(
-                        &line,
-                        &look,
-                        TextLayoutOptions::default(),
-                        Some(measured.get().width),
-                    );
-                    Spot::in_layout(&shown, &layout, at)
-                }),
-                on_edit: on_edit.clone(),
-            });
+            mouse.show_shared(shared_text, cursor, shared_spot, on_edit.clone());
             // One element for each state. A new one would lose the press that gives it the keyboard.
-            let edit = cursor.map(|edit| edit.within(&value));
-            let shown = if value.is_empty() {
-                placeholder.clone()
-            } else {
-                value.clone()
-            };
             let selected = edit.map_or(0..0, |edit| edit.selection());
             CursorText(
                 shown,
@@ -915,6 +1008,9 @@ pub fn ResultRow(
     on_click: impl Fn() + 'static,
 ) {
     let p = palette();
+    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new(), String::new()))))
+        .with(Rc::clone);
+    *texts.borrow_mut() = (title, place, detail);
     Button(
         tagged(Modifier::empty(), &tag)
             .fill_max_width()
@@ -924,25 +1020,21 @@ pub fn ResultRow(
         ButtonSpec::default(),
         move || on_click(),
         move || {
-            let (title, place, detail) = (title.clone(), place.clone(), detail.clone());
+            let texts = Rc::clone(&texts);
             Column(
                 Modifier::empty().fill_max_width(),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    Label(
-                        title.clone(),
-                        strong(p.label, size::BODY),
-                        Modifier::empty(),
-                    );
+                    let (title, place, detail) = {
+                        let guard = texts.borrow();
+                        (guard.0.clone(), guard.1.clone(), guard.2.clone())
+                    };
+                    Label(title, strong(p.label, size::BODY), Modifier::empty());
                     if !detail.is_empty() {
-                        Text(
-                            detail.clone(),
-                            Modifier::empty(),
-                            text(p.label, size::CAPTION),
-                        );
+                        Text(detail, Modifier::empty(), text(p.label, size::CAPTION));
                     }
                     Label(
-                        place.clone(),
+                        place,
                         text(p.label_secondary, size::SMALL),
                         Modifier::empty(),
                     );
@@ -1035,25 +1127,41 @@ pub fn SidebarRowWithButton(
     button: RowButton,
 ) {
     let whole = Modifier::empty().fill_max_width().height(metric::ROW_H);
+    let data = remember(|| {
+        Rc::new(RefCell::new((
+            String::new(),
+            String::new(),
+            Option::<RowButton>::None,
+        )))
+    })
+    .with(Rc::clone);
+    *data.borrow_mut() = (tag, label, Some(button));
     Box(
         whole,
         BoxSpec::default().content_alignment(Alignment::CENTER_END),
         move || {
+            let (tag, label) = {
+                let guard = data.borrow();
+                (guard.0.clone(), guard.1.clone())
+            };
             SidebarLine(
-                tag.clone(),
+                tag,
                 symbol,
                 None,
-                label.clone(),
+                label,
                 selected,
                 ROW_BUTTON + 6.0,
                 on_click.clone(),
             );
+            let data = Rc::clone(&data);
             Box(
                 Modifier::empty().padding_each(0.0, 0.0, 4.0, 0.0),
                 BoxSpec::default(),
-                {
-                    let button = button.clone();
-                    move || SmallButton(button.clone(), selected)
+                move || {
+                    let button = data.borrow().2.clone();
+                    if let Some(button) = button {
+                        SmallButton(button, selected);
+                    }
                 },
             );
         },
@@ -1069,12 +1177,16 @@ fn SmallButton(button: RowButton, on_accent: bool) {
     } else {
         p.label_secondary
     };
-    let run = button.run.clone();
-    let symbol = button.symbol;
+    let RowButton {
+        tag,
+        name,
+        symbol,
+        run,
+    } = button;
     Button(
         Modifier::empty()
-            .test_tag(button.tag.clone())
-            .content_description(button.name.clone())
+            .test_tag(tag)
+            .content_description(name)
             .size_points(ROW_BUTTON, ROW_BUTTON)
             .background(if over.get() {
                 p.control_hover
@@ -1095,7 +1207,7 @@ fn SmallButton(button: RowButton, on_accent: bool) {
     );
 }
 
-/// `end` is the free space after the label.
+// `end` is the free space after the label.
 #[composable]
 fn SidebarLine(
     tag: String,
@@ -1108,6 +1220,8 @@ fn SidebarLine(
 ) {
     let p = palette();
     let ink = if selected { p.on_accent } else { p.label };
+    let label_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    *label_slot.borrow_mut() = label;
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.selected = Some(selected))
@@ -1123,7 +1237,7 @@ fn SidebarLine(
         ButtonSpec::default(),
         move || on_click.run(),
         move || {
-            let label = label.clone();
+            let label_slot = Rc::clone(&label_slot);
             Row(
                 Modifier::empty().fill_max_size(),
                 RowSpec::default()
@@ -1136,7 +1250,8 @@ fn SidebarLine(
                             SymbolView(symbol, 17.0, if selected { p.on_accent } else { p.accent })
                         }
                     }
-                    Label(label.clone(), text(ink, size::BODY), Modifier::empty());
+                    let label = label_slot.borrow().clone();
+                    Label(label, text(ink, size::BODY), Modifier::empty());
                 },
             );
         },

@@ -402,6 +402,23 @@ pub struct BlockIoProtocol {
     ) -> Status,
 }
 
+pub const fn utf16_const<const N: usize>(s: &str) -> [u16; N] {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() + 1 == N);
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+fn output_utf16(st: &SystemTable, ptr: *const u16) {
+    unsafe { ((*st.con_out).output_string)(st.con_out, ptr) };
+}
+
 pub fn print_ascii(st: &SystemTable, msg: &str) {
     let mut buf = [0u16; 128];
     let mut i = 0;
@@ -409,7 +426,7 @@ pub fn print_ascii(st: &SystemTable, msg: &str) {
         if b == b'\n' {
             if i + 2 >= buf.len() {
                 buf[i] = 0;
-                unsafe { ((*st.con_out).output_string)(st.con_out, buf.as_ptr()) };
+                output_utf16(st, buf.as_ptr());
                 i = 0;
             }
             buf[i] = b'\r' as u16;
@@ -419,7 +436,7 @@ pub fn print_ascii(st: &SystemTable, msg: &str) {
         } else {
             if i + 1 >= buf.len() {
                 buf[i] = 0;
-                unsafe { ((*st.con_out).output_string)(st.con_out, buf.as_ptr()) };
+                output_utf16(st, buf.as_ptr());
                 i = 0;
             }
             buf[i] = b as u16;
@@ -428,27 +445,22 @@ pub fn print_ascii(st: &SystemTable, msg: &str) {
     }
     if i > 0 {
         buf[i] = 0;
-        unsafe { ((*st.con_out).output_string)(st.con_out, buf.as_ptr()) };
+        output_utf16(st, buf.as_ptr());
     }
 }
 
 pub fn print_u64(st: &SystemTable, mut val: u64) {
-    let mut tmp = [0u8; 24];
-    let mut i = 0;
+    let mut buf = [0u16; 24];
+    let mut i = buf.len() - 1;
     if val == 0 {
-        print_ascii(st, "0");
-        return;
+        i -= 1;
+        buf[i] = b'0' as u16;
+    } else {
+        while val > 0 {
+            i -= 1;
+            buf[i] = u16::from(b'0' + (val % 10) as u8);
+            val /= 10;
+        }
     }
-    while val > 0 {
-        tmp[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-        i += 1;
-    }
-    let mut out = [0u8; 24];
-    for j in 0..i {
-        out[j] = tmp[i - 1 - j];
-    }
-    if let Ok(s) = core::str::from_utf8(&out[..i]) {
-        print_ascii(st, s);
-    }
+    output_utf16(st, buf[i..].as_ptr());
 }

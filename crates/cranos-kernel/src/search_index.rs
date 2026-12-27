@@ -17,6 +17,9 @@ use cranos_runtime::kernel_boot_s3_search_hotpath::{
     DocIndexScratch, InlinePostingLists, QueryTermsBuf, SearchHitTextView,
     find_best_matching_line_terms, score_bm25_into, write_search_hits_text_into,
 };
+use cranos_runtime::kernel_cranpose_clip_search_hotpath::{
+    is_probably_binary_fast, join_path_into, select_top_k_ranked_in_place, should_skip_search_dir,
+};
 use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 
 use crate::cpu;
@@ -24,23 +27,6 @@ use crate::ext4;
 use crate::ntfs;
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    "build",
-    "__pycache__",
-    ".cache",
-    "dist",
-    ".cargo",
-    "proc",
-    "sys",
-    "dev",
-    "run",
-    "$Recycle.Bin",
-    "System Volume Information",
-    "WinSxS",
-];
 
 struct IndexedDoc {
     path: String,
@@ -90,19 +76,11 @@ fn pack_trigram(a: u8, b: u8, c: u8) -> u32 {
 }
 
 fn is_probably_binary(bytes: &[u8]) -> bool {
-    let probe = &bytes[..bytes.len().min(512)];
-    if probe.contains(&0) {
-        return true;
-    }
-    let ctrl = probe
-        .iter()
-        .filter(|&&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
-        .count();
-    !probe.is_empty() && ctrl * 8 > probe.len()
+    is_probably_binary_fast(bytes)
 }
 
 fn should_skip_dir(name: &str) -> bool {
-    SKIP_DIRS.iter().any(|&s| s.eq_ignore_ascii_case(name))
+    should_skip_search_dir(name)
 }
 
 fn should_skip_ext(name: &str) -> bool {
@@ -137,23 +115,9 @@ fn index_doc(idx: &mut RamSearchIndex, scratch: &mut DocIndexScratch, path: Stri
 }
 
 fn join_path(dir: &str, name: &str) -> String {
-    if dir == "/" {
-        let mut out = String::with_capacity(1 + name.len());
-        out.push('/');
-        out.push_str(name);
-        out
-    } else if dir.ends_with('/') {
-        let mut out = String::with_capacity(dir.len() + name.len());
-        out.push_str(dir);
-        out.push_str(name);
-        out
-    } else {
-        let mut out = String::with_capacity(dir.len() + 1 + name.len());
-        out.push_str(dir);
-        out.push('/');
-        out.push_str(name);
-        out
-    }
+    let mut out = String::with_capacity(dir.len() + 1 + name.len());
+    join_path_into(&mut out, dir, name);
+    out
 }
 
 fn list_dir_entries(
@@ -162,15 +126,13 @@ fn list_dir_entries(
     is_other: bool,
 ) -> Result<Vec<(String, bool, u64)>, &'static str> {
     if is_ntfs {
-        ntfs::list_dir(dir)
-            .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+        ntfs::list_dir(dir).map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
     } else if is_other {
         crate::desktop::list_any_dir(dir)
             .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
             .map_err(|_| "the folder has no list")
     } else {
-        ext4::list_dir(dir)
-            .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+        ext4::list_dir(dir).map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
     }
 }
 
@@ -240,7 +202,11 @@ async fn yield_once() {
 /// and replaces the RAM-resident trigram + BM25 search index.
 pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexStats, String> {
     let t0 = cpu::now_nanos();
-    let root_norm = if root.trim().is_empty() { "/" } else { root.trim() };
+    let root_norm = if root.trim().is_empty() {
+        "/"
+    } else {
+        root.trim()
+    };
     let volume = cranos_runtime::volume_path::volume_kind(root_norm);
     let is_ntfs = volume == Some("ntfs");
     let is_other = volume.is_some() && !is_ntfs;
@@ -269,10 +235,9 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
             if name == "." || name == ".." {
                 continue;
             }
-            let child = join_path(&dir, &name);
             if is_dir {
                 if !should_skip_dir(&name) {
-                    stack.push((child, depth + 1));
+                    stack.push((join_path(&dir, &name), depth + 1));
                 }
                 continue;
             }
@@ -283,6 +248,7 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
                 idx.skipped += 1;
                 continue;
             }
+            let child = join_path(&dir, &name);
             let Ok((raw, _)) = crate::desktop::read_any_bytes(&child, size as usize) else {
                 idx.skipped += 1;
                 continue;
@@ -337,10 +303,9 @@ pub async fn build_index_later(
             if name == "." || name == ".." {
                 continue;
             }
-            let child = join_path(&dir, &name);
             if is_dir {
                 if !should_skip_dir(&name) {
-                    stack.push((child, depth + 1));
+                    stack.push((join_path(&dir, &name), depth + 1));
                 }
                 continue;
             }
@@ -351,9 +316,11 @@ pub async fn build_index_later(
                 idx.skipped += 1;
                 continue;
             }
-            let Ok((raw, _)) =
-                crate::read_later::read_later(|| crate::desktop::read_any_bytes(&child, size as usize))
-                    .await
+            let child = join_path(&dir, &name);
+            let Ok((raw, _)) = crate::read_later::read_later(|| {
+                crate::desktop::read_any_bytes(&child, size as usize)
+            })
+            .await
             else {
                 idx.skipped += 1;
                 continue;
@@ -397,15 +364,21 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
         return Err(String::from("empty search query"));
     }
     let lim = limit.clamp(1, 50);
-    let idx = unsafe { (*(&raw const INDEX)).as_ref() }
-        .ok_or_else(|| String::from("index not built (call index_files or POST /search/index first)"))?;
+    let idx = unsafe { (*(&raw const INDEX)).as_ref() }.ok_or_else(|| {
+        String::from("index not built (call index_files or POST /search/index first)")
+    })?;
     if idx.docs.is_empty() {
         return Ok((Vec::new(), cpu::now_nanos().saturating_sub(t0) / 1000));
     }
 
     if mode.eq_ignore_ascii_case("substr") || mode.eq_ignore_ascii_case("trigram") {
+        enum SubCands<'a> {
+            All,
+            Borrowed(&'a [u32]),
+            Owned(Vec<u32>),
+        }
         let nb = needle.as_bytes();
-        let mut candidates: Option<Vec<u32>> = None;
+        let mut candidates = SubCands::All;
         if nb.len() >= 3 {
             let mut lists = InlinePostingLists::new();
             for w in nb.windows(3) {
@@ -429,14 +402,18 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
             }
             let sorted = lists.sort_and_as_slice();
             if let Some((&first, rest)) = sorted.split_first() {
-                let mut acc = first.to_vec();
-                for &pl in rest {
-                    intersect_sorted_u32_in_place(&mut acc, pl);
-                    if acc.is_empty() {
-                        break;
+                if rest.is_empty() {
+                    candidates = SubCands::Borrowed(first);
+                } else {
+                    let mut acc = first.to_vec();
+                    for &pl in rest {
+                        intersect_sorted_u32_in_place(&mut acc, pl);
+                        if acc.is_empty() {
+                            break;
+                        }
                     }
+                    candidates = SubCands::Owned(acc);
                 }
-                candidates = Some(acc);
             }
         }
 
@@ -456,16 +433,26 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
             }
             false
         };
-        if let Some(cands) = candidates {
-            for did in cands {
-                if check_doc(did as usize) {
-                    break;
+        match candidates {
+            SubCands::Borrowed(cands) => {
+                for &did in cands {
+                    if check_doc(did as usize) {
+                        break;
+                    }
                 }
             }
-        } else {
-            for did in 0..idx.docs.len() {
-                if check_doc(did) {
-                    break;
+            SubCands::Owned(cands) => {
+                for did in cands {
+                    if check_doc(did as usize) {
+                        break;
+                    }
+                }
+            }
+            SubCands::All => {
+                for did in 0..idx.docs.len() {
+                    if check_doc(did) {
+                        break;
+                    }
                 }
             }
         }
@@ -524,8 +511,7 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
             *sc += 1.5;
         }
     }
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.truncate(lim);
+    select_top_k_ranked_in_place(&mut ranked, lim);
 
     let mut hits = Vec::with_capacity(ranked.len());
     for (did, sc) in ranked {

@@ -15,13 +15,13 @@ use cranos_runtime::kernel_boot_s3_search_hotpath::{
     write_sntp_verdict_error_into, write_web_loaded_status_into, write_web_loading_status_into,
     write_web_search_done_status_into, write_web_searching_status_into,
 };
+use cranos_runtime::kernel_cranpose_clip_search_hotpath::trim_string_in_place;
 use cranos_runtime::net_tasks::{BoundedTaskQueue, NetTaskSlot};
 use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Verdict};
 use cranos_runtime::user_message::NetFailure;
 
 use crate::{
-    app_installer, cpu, desktop, fat32, kprintln, local_time, net, system_config, ui::UiShared,
-    web,
+    app_installer, cpu, desktop, fat32, kprintln, local_time, net, system_config, ui::UiShared, web,
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
@@ -183,11 +183,30 @@ impl NetTasks {
     }
 
     /// Runs a long request while the desktop goes on. The answer is a JSON text.
-    pub fn spawn_http(&mut self, conn_idx: usize, job: impl Future<Output = Result<String, String>> + 'static) {
-        let Some(token) = net::http_conn_token(conn_idx) else { return };
-        if self.http_jobs.spawn((conn_idx, token), async move { HttpJobOutcome::Json(job.await) }).is_err() {
+    pub fn spawn_http(
+        &mut self,
+        conn_idx: usize,
+        job: impl Future<Output = Result<String, String>> + 'static,
+    ) {
+        let Some(token) = net::http_conn_token(conn_idx) else {
+            return;
+        };
+        if self
+            .http_jobs
+            .spawn(
+                (conn_idx, token),
+                async move { HttpJobOutcome::Json(job.await) },
+            )
+            .is_err()
+        {
             let body = b"{\"ok\":false,\"error\":\"too many requests run now\"}\n";
-            net::finish_http_response_for(conn_idx, token, "503 Service Unavailable", "application/json", body);
+            net::finish_http_response_for(
+                conn_idx,
+                token,
+                "503 Service Unavailable",
+                "application/json",
+                body,
+            );
         }
     }
 
@@ -210,16 +229,21 @@ impl NetTasks {
         }
     }
 
-    pub fn spawn_http_app_search(&mut self, conn_idx: usize, raw_query: String) {
+    pub fn spawn_http_app_search(&mut self, conn_idx: usize, mut raw_query: String) {
         let Some(token) = net::http_conn_token(conn_idx) else {
             return;
         };
-        let trimmed = raw_query.trim();
-        if trimmed.is_empty() {
-            app_installer::answer_search(net::HttpClient { conn_idx, token }, String::new(), Vec::new(), Vec::new());
+        trim_string_in_place(&mut raw_query);
+        if raw_query.is_empty() {
+            app_installer::answer_search(
+                net::HttpClient { conn_idx, token },
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+            );
             return;
         }
-        if trimmed.len() > 64 {
+        if raw_query.len() > 64 {
             let body = "{\"ok\":false,\"error\":\"Search query too long\"}\n";
             net::finish_http_response_for(
                 conn_idx,
@@ -230,7 +254,7 @@ impl NetTasks {
             );
             return;
         }
-        let query = String::from(trimmed);
+        let query = raw_query;
         let spawned = self.http_jobs.spawn((conn_idx, token), async move {
             let (hits, errors) = app_installer::fetch_packages_async(query.clone()).await;
             HttpJobOutcome::AppSearch {
@@ -310,90 +334,91 @@ impl NetTasks {
         self.http_jobs
             .retain_keys(|&(conn_idx, token)| net::http_conn_waiting(conn_idx, token));
 
-        self.http_jobs.poll_each(|(conn_idx, token), outcome| match outcome {
-            HttpJobOutcome::Json(result) => {
-                let body = match result {
-                    Ok(body) => body,
-                    Err(why) => {
-                        let mut buf = String::with_capacity(28 + why.len());
-                        write_json_error_strict_into(&mut buf, &why);
-                        buf
-                    }
-                };
-                net::finish_http_response_for(
-                    conn_idx,
-                    token,
-                    "200 OK",
-                    "application/json",
-                    body.as_bytes(),
-                );
-            }
-            HttpJobOutcome::WebSearch { query, result } => {
-                let (status, body) = match result {
-                    Ok((results, note)) => {
-                        ("200 OK", web::format_results_json(&query, &note, &results))
-                    }
-                    Err(e) => {
-                        let mut buf = String::with_capacity(28 + e.len());
-                        write_json_error_strict_into(&mut buf, &e);
-                        ("502 Bad Gateway", buf)
-                    }
-                };
-                net::finish_http_response_for(
-                    conn_idx,
-                    token,
-                    status,
-                    "application/json",
-                    body.as_bytes(),
-                );
-            }
-            HttpJobOutcome::WebFetch { result } => {
-                let (status, body) = match result {
-                    Ok((code, final_url, md)) => {
-                        let mut buf = String::with_capacity(48 + final_url.len() + md.len());
-                        write_web_fetch_json_into(&mut buf, code, &final_url, &md);
-                        ("200 OK", buf)
-                    }
-                    Err(e) => {
-                        let mut buf = String::with_capacity(28 + e.len());
-                        write_json_error_strict_into(&mut buf, &e);
-                        ("502 Bad Gateway", buf)
-                    }
-                };
-                net::finish_http_response_for(
-                    conn_idx,
-                    token,
-                    status,
-                    "application/json",
-                    body.as_bytes(),
-                );
-            }
-            HttpJobOutcome::AppSearch {
-                query,
-                hits,
-                errors,
-            } => {
-                if hits.is_empty() && !errors.is_empty() {
-                    let est: usize = errors.iter().map(|e| e.len() + 2).sum();
-                    let mut body = String::with_capacity(28 + est);
-                    write_json_error_joined_loose_into(&mut body, &errors);
+        self.http_jobs
+            .poll_each(|(conn_idx, token), outcome| match outcome {
+                HttpJobOutcome::Json(result) => {
+                    let body = match result {
+                        Ok(body) => body,
+                        Err(why) => {
+                            let mut buf = String::with_capacity(28 + why.len());
+                            write_json_error_strict_into(&mut buf, &why);
+                            buf
+                        }
+                    };
                     net::finish_http_response_for(
                         conn_idx,
                         token,
-                        "502 Bad Gateway",
+                        "200 OK",
                         "application/json",
                         body.as_bytes(),
                     );
-                } else {
-                    app_installer::answer_search(
-                        net::HttpClient { conn_idx, token },
-                        query,
-                        hits,
-                        errors,
+                }
+                HttpJobOutcome::WebSearch { query, result } => {
+                    let (status, body) = match result {
+                        Ok((results, note)) => {
+                            ("200 OK", web::format_results_json(&query, &note, &results))
+                        }
+                        Err(e) => {
+                            let mut buf = String::with_capacity(28 + e.len());
+                            write_json_error_strict_into(&mut buf, &e);
+                            ("502 Bad Gateway", buf)
+                        }
+                    };
+                    net::finish_http_response_for(
+                        conn_idx,
+                        token,
+                        status,
+                        "application/json",
+                        body.as_bytes(),
                     );
                 }
-            }
-        });
+                HttpJobOutcome::WebFetch { result } => {
+                    let (status, body) = match result {
+                        Ok((code, final_url, md)) => {
+                            let mut buf = String::with_capacity(48 + final_url.len() + md.len());
+                            write_web_fetch_json_into(&mut buf, code, &final_url, &md);
+                            ("200 OK", buf)
+                        }
+                        Err(e) => {
+                            let mut buf = String::with_capacity(28 + e.len());
+                            write_json_error_strict_into(&mut buf, &e);
+                            ("502 Bad Gateway", buf)
+                        }
+                    };
+                    net::finish_http_response_for(
+                        conn_idx,
+                        token,
+                        status,
+                        "application/json",
+                        body.as_bytes(),
+                    );
+                }
+                HttpJobOutcome::AppSearch {
+                    query,
+                    hits,
+                    errors,
+                } => {
+                    if hits.is_empty() && !errors.is_empty() {
+                        let est: usize = errors.iter().map(|e| e.len() + 2).sum();
+                        let mut body = String::with_capacity(28 + est);
+                        write_json_error_joined_loose_into(&mut body, &errors);
+                        net::finish_http_response_for(
+                            conn_idx,
+                            token,
+                            "502 Bad Gateway",
+                            "application/json",
+                            body.as_bytes(),
+                        );
+                    } else {
+                        app_installer::answer_search(
+                            net::HttpClient { conn_idx, token },
+                            query,
+                            hits,
+                            errors,
+                        );
+                    }
+                }
+            });
         local_time::follow_hardware_clock();
         self.poll_sntp(shared);
     }
@@ -408,7 +433,9 @@ impl NetTasks {
                     {
                         let mut s = shared.borrow_mut();
                         // The settings show the time of the last answer.
-                        if s.desktop.clock_text != clk || s.desktop.is_visible(desktop::AppId::Triage) {
+                        if s.desktop.clock_text != clk
+                            || s.desktop.is_visible(desktop::AppId::Triage)
+                        {
                             s.desktop.clock_text = clk;
                             s.notify();
                         }
@@ -463,7 +490,8 @@ impl NetTasks {
             if one_server {
                 servers.push(servers[0].clone());
             }
-            self.sntp.start(run_sntp_sync_async(servers, local_time::judge(one_server)));
+            self.sntp
+                .start(run_sntp_sync_async(servers, local_time::judge(one_server)));
         }
     }
 }
@@ -495,25 +523,33 @@ fn default_time_servers() -> Vec<NtpTarget> {
 
 /// Asks the servers in their order until an answer counts. [`Judge`] says when.
 async fn run_sntp_sync_async(servers: Vec<NtpTarget>, mut judge: Judge) -> SntpOutcome {
-    let mut last_err = String::from("no SNTP server reachable");
-    let mut asked = None;
-    for target in servers {
+    let mut last_err = String::new();
+    for i in 0..servers.len() {
         // A server can refuse a client that asks again at once.
-        if asked.as_ref() == Some(&target) {
+        if i > 0 && servers[i] == servers[i - 1] {
             let until = cpu::now_nanos() + SAME_SERVER_GAP_NS;
-            core::future::poll_fn(|_| if cpu::now_nanos() < until { Poll::Pending } else { Poll::Ready(()) }).await;
+            core::future::poll_fn(|_| {
+                if cpu::now_nanos() < until {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
         }
-        asked = Some(target.clone());
         if net::is_airgap() {
-            return SntpOutcome::Failed { reason: String::from("airgap mode active") };
+            return SntpOutcome::Failed {
+                reason: String::from("airgap mode active"),
+            };
         }
-        let (ip, port, server) = match target {
+        let (ip, port, server) = match &servers[i] {
             NtpTarget::Disabled => continue,
-            NtpTarget::Ip(ip, port) => (ip, port, format_ntp_endpoint(ip, port)),
-            NtpTarget::Host(host, port) => match net::dns_resolve_async(&host).await {
-                Ok(ip) => (ip, port, format_ntp_host(&host, port)),
+            &NtpTarget::Ip(ip, port) => (ip, port, format_ntp_endpoint(ip, port)),
+            NtpTarget::Host(host, port) => match net::dns_resolve_async(host).await {
+                Ok(ip) => (ip, *port, format_ntp_host(host, *port)),
                 Err(err) => {
-                    last_err = String::from(err);
+                    last_err.clear();
+                    last_err.push_str(err);
                     if matches!(
                         err,
                         "DNS query timed out"
@@ -530,7 +566,8 @@ async fn run_sntp_sync_async(servers: Vec<NtpTarget>, mut judge: Judge) -> SntpO
         let sample = match net::sntp_query_async(ip, port, SNTP_QUERY_TIMEOUT_MS).await {
             Ok(sample) => sample,
             Err(err) => {
-                last_err = String::from(err);
+                last_err.clear();
+                last_err.push_str(err);
                 continue;
             }
         };
@@ -545,6 +582,9 @@ async fn run_sntp_sync_async(servers: Vec<NtpTarget>, mut judge: Judge) -> SntpO
             }
         }
         kprintln!("[time] {last_err}");
+    }
+    if last_err.is_empty() {
+        last_err.push_str("no SNTP server reachable");
     }
     SntpOutcome::Failed { reason: last_err }
 }

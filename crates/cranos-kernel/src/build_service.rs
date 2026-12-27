@@ -7,6 +7,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use cranos_runtime::kernel_driver_build_intents_hotpath::{
     MacroWorkerExecErrView, NativeLinkerOutputErrKind, NativeRustcUnitErrView,
     append_archive_budget_provenance_into, format_errno_err, format_macro_worker_err,
@@ -56,6 +57,39 @@ pub const DEFAULT_LINUX_DISK_MIB: usize = 8;
 pub const DEFAULT_LINUX_MAX_EXITS: u32 = 6_000_000;
 
 static BUILDS: Mutex<Builds> = Mutex::new(Builds::new());
+static ACTIVE_LINUX_BUILDERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveLinuxBuilderGuard;
+
+impl ActiveLinuxBuilderGuard {
+    fn enter() -> Self {
+        ACTIVE_LINUX_BUILDERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveLinuxBuilderGuard {
+    fn drop(&mut self) {
+        ACTIVE_LINUX_BUILDERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Returns the number of ephemeral Linux builder guests currently executing.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn active_linux_builders() -> usize {
+    ACTIVE_LINUX_BUILDERS.load(Ordering::Acquire)
+}
+
+// Returns the active hardware virtualization backend name for ephemeral Linux builder guests.
+pub fn active_linux_guest_backend() -> Option<&'static str> {
+    if svm::is_supported() {
+        Some("svm")
+    } else if crate::vtx::is_supported() {
+        Some("vtx")
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct LinuxGuestConfig<'a> {
@@ -118,7 +152,7 @@ pub const fn default_backend() -> BuildBackend {
 pub fn backend_status(backend: BuildBackend) -> BackendStatus {
     match backend {
         BuildBackend::LinuxGuest => {
-            if svm::is_supported() {
+            if active_linux_guest_backend().is_some() {
                 BackendStatus::Available
             } else {
                 BackendStatus::Unsupported
@@ -720,18 +754,36 @@ pub async fn run_workspace(req: WorkspaceRequest<'_>) -> Result<BuildExecution, 
         .validate_mode(req.surface.is_some())
         .map_err(String::from)?;
     match req.backend {
-        BuildBackend::LinuxGuest => svm::workspace_job(
-            req.linux.kernel,
-            req.linux.initrd,
-            req.linux.blk,
-            req.linux.mem_mib,
-            req.linux.disk_mib,
-            req.linux.max_exits,
-            req.files,
-            req.surface,
-        )
-        .await
-        .map(from_linux_vm),
+        BuildBackend::LinuxGuest => {
+            let _guard = ActiveLinuxBuilderGuard::enter();
+            if svm::is_supported() {
+                svm::workspace_job(
+                    req.linux.kernel,
+                    req.linux.initrd,
+                    req.linux.blk,
+                    req.linux.mem_mib,
+                    req.linux.disk_mib,
+                    req.linux.max_exits,
+                    req.files,
+                    req.surface,
+                )
+                .await
+                .map(from_linux_vm)
+            } else if crate::vtx::is_supported() && req.surface.is_none() {
+                crate::vtx::exec_workspace_in_linux_vm(
+                    req.linux.kernel,
+                    req.linux.initrd,
+                    req.linux.blk,
+                    req.linux.mem_mib,
+                    req.linux.disk_mib,
+                    req.linux.max_exits,
+                    req.files,
+                )
+                .map(from_linux_vm)
+            } else {
+                Err(String::from("no hardware virtualization backend available"))
+            }
+        }
         BuildBackend::NativeProcess => run_native_workspace(req.files, req.native).await,
     }
 }
@@ -742,16 +794,34 @@ pub fn run_workspace_sync(req: WorkspaceRequest<'_>) -> Result<BuildExecution, S
         .validate_mode(req.surface.is_some())
         .map_err(String::from)?;
     match req.backend {
-        BuildBackend::LinuxGuest => svm::exec_workspace_in_linux_vm(
-            req.linux.kernel,
-            req.linux.initrd,
-            req.linux.blk,
-            req.linux.mem_mib,
-            req.linux.disk_mib,
-            req.linux.max_exits,
-            req.files,
-        )
-        .map(from_linux_vm),
+        BuildBackend::LinuxGuest => {
+            let _guard = ActiveLinuxBuilderGuard::enter();
+            if svm::is_supported() {
+                svm::exec_workspace_in_linux_vm(
+                    req.linux.kernel,
+                    req.linux.initrd,
+                    req.linux.blk,
+                    req.linux.mem_mib,
+                    req.linux.disk_mib,
+                    req.linux.max_exits,
+                    req.files,
+                )
+                .map(from_linux_vm)
+            } else if crate::vtx::is_supported() {
+                crate::vtx::exec_workspace_in_linux_vm(
+                    req.linux.kernel,
+                    req.linux.initrd,
+                    req.linux.blk,
+                    req.linux.mem_mib,
+                    req.linux.disk_mib,
+                    req.linux.max_exits,
+                    req.files,
+                )
+                .map(from_linux_vm)
+            } else {
+                Err(String::from("no hardware virtualization backend available"))
+            }
+        }
         BuildBackend::NativeProcess => Err(native_unavailable_error()),
     }
 }

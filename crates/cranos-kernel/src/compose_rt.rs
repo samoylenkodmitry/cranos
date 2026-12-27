@@ -1771,6 +1771,7 @@ struct HeadlessSession<'h> {
     next_sem_id: u64,
     next_sem_y: f32,
     draws: Vec<(Size, ScriptClosure)>,
+    shader_handles: Vec<u64>,
     dirty: u64,
     frame_time_s: f32,
 }
@@ -1794,6 +1795,7 @@ impl<'h> HeadlessSession<'h> {
             next_sem_id: 1,
             next_sem_y: 0.0,
             draws: Vec::new(),
+            shader_handles: Vec::new(),
             dirty: 0,
             frame_time_s,
         }
@@ -1852,6 +1854,7 @@ struct LiveBackendMeta {
     rights: AppRights,
     sync_name: String,
     sync_instance: Option<u64>,
+    owner_surface: Option<u64>,
     cb_arena: Rc<RefCell<FrameArena>>,
     cb_event_budget: Rc<ResourceBudget>,
     cb_draw_budget: Rc<ResourceBudget>,
@@ -1860,11 +1863,17 @@ struct LiveBackendMeta {
 }
 
 impl LiveBackendMeta {
-    fn new(rights: AppRights, sync_name: String, sync_instance: Option<u64>) -> Self {
+    fn new(
+        rights: AppRights,
+        sync_name: String,
+        sync_instance: Option<u64>,
+        owner_surface: Option<u64>,
+    ) -> Self {
         Self {
             rights,
             sync_name,
             sync_instance,
+            owner_surface,
             cb_arena: Rc::new(RefCell::new(FrameArena::default())),
             cb_event_budget: Rc::new(ResourceBudget::new(ResourceLimits::hosted_event())),
             cb_draw_budget: Rc::new(ResourceBudget::new(ResourceLimits::hosted_draw())),
@@ -4817,6 +4826,83 @@ impl ComposeHost<'_> {
                 }
                 Ok(Val::Null)
             }
+            "ShaderRect" => {
+                if let Err(e) = self.require_compose("ShaderRect") {
+                    return Some(Err(e));
+                }
+                let (modifier, handle_arg) = if args.len() >= 2 {
+                    let m = args
+                        .first()
+                        .and_then(|v| self.arena.borrow().get_mod(v))
+                        .unwrap_or_else(|| Modifier::empty().fill_max_width().height(120.0));
+                    (m, args.get(1))
+                } else {
+                    (
+                        Modifier::empty().fill_max_width().height(120.0),
+                        args.first(),
+                    )
+                };
+                let handle_id = match handle_arg.and_then(|v| v.as_i64().ok()) {
+                    Some(v) if v > 0 => v as u64,
+                    _ => {
+                        return Some(Err(String::from(
+                            "ShaderRect(modifier?, handle_id) requires a positive integer shader handle",
+                        )));
+                    }
+                };
+                match &mut self.backend {
+                    HostBackend::Headless(h) => {
+                        h.node_count += 1;
+                        h.shader_handles.push(handle_id);
+                        let mut label = String::with_capacity(32);
+                        write_prefixed_u64_into(&mut label, "ShaderRect#", handle_id);
+                        h.push_semantic(SemanticRole::Canvas, label, 160.0, 120.0, false, None);
+                    }
+                    HostBackend::Live(live) => {
+                        let owner_surface = live.meta.owner_surface.unwrap_or(0);
+                        #[cfg(feature = "wgpu-custom")]
+                        {
+                            match crate::wgpu_custom::render_session_shader_for_surface(
+                                owner_surface,
+                                handle_id,
+                                64,
+                                64,
+                            ) {
+                                Ok(rendered) => {
+                                    if let Ok(img) = cranpose_ui::ImageBitmap::from_rgba8(
+                                        rendered.width,
+                                        rendered.height,
+                                        rendered.rgba,
+                                    ) {
+                                        let nk = self.arena.borrow_mut().next_node_key();
+                                        cranpose::key(nk, move || {
+                                            let img_draw = img.clone();
+                                            Box(
+                                                modifier.clone().draw_behind(move |scope| {
+                                                    scope.draw_image(img_draw.clone());
+                                                }),
+                                                BoxSpec::default(),
+                                                || {},
+                                            );
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    self.arena.borrow_mut().record_error(err);
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "wgpu-custom"))]
+                        {
+                            let _ = (owner_surface, modifier);
+                            self.arena.borrow_mut().record_error(String::from(
+                                "ShaderRect requires the wgpu-custom feature",
+                            ));
+                        }
+                    }
+                }
+                Ok(Val::Null)
+            }
             "LazyColumn" => {
                 if let Err(e) = self.require_compose("LazyColumn") {
                     return Some(Err(e));
@@ -4923,6 +5009,7 @@ struct KernelComposeEvaluator<'c> {
     bound_revision: Option<(AppId, RevisionId)>,
     last_frame: EvaluatedFrame,
     last_semantics: Vec<PlacedSemanticNode>,
+    last_shader_handles: Vec<u64>,
     last_program: Option<Arc<ScriptProgram>>,
     arena: Rc<RefCell<FrameArena>>,
     last_stmt_count: usize,
@@ -4938,6 +5025,7 @@ impl<'c> KernelComposeEvaluator<'c> {
             bound_revision: None,
             last_frame: EvaluatedFrame::default(),
             last_semantics: Vec::new(),
+            last_shader_handles: Vec::new(),
             last_program: None,
             arena: Rc::new(RefCell::new(FrameArena::default())),
             last_stmt_count: 0,
@@ -4953,6 +5041,7 @@ impl<'c> KernelComposeEvaluator<'c> {
             bound_revision: None,
             last_frame: EvaluatedFrame::default(),
             last_semantics: Vec::new(),
+            last_shader_handles: Vec::new(),
             last_program: None,
             arena: Rc::new(RefCell::new(FrameArena::default())),
             last_stmt_count: 0,
@@ -5043,7 +5132,7 @@ impl AppEvaluator for KernelComposeEvaluator<'_> {
             .map_err(format_preview_err)?;
         }
 
-        let (frame, semantics) = match &mut compose_host.backend {
+        let (frame, semantics, shader_handles) = match &mut compose_host.backend {
             HostBackend::Headless(h) => (
                 EvaluatedFrame {
                     node_count: h.node_count,
@@ -5052,10 +5141,12 @@ impl AppEvaluator for KernelComposeEvaluator<'_> {
                     queries: h.snap.query_outputs.clone(),
                 },
                 core::mem::take(&mut h.semantics),
+                core::mem::take(&mut h.shader_handles),
             ),
-            HostBackend::Live(_) => (EvaluatedFrame::default(), Vec::new()),
+            HostBackend::Live(_) => (EvaluatedFrame::default(), Vec::new(), Vec::new()),
         };
         self.last_semantics = semantics;
+        self.last_shader_handles = shader_handles;
         self.last_frame = frame.clone();
         Ok(frame)
     }
@@ -5705,6 +5796,155 @@ pub fn leaf_status_json(app_raw: &str, func: &str) -> (bool, String) {
     (true, out)
 }
 
+pub fn render_app_shader_json(body: &str) -> (bool, String) {
+    #[cfg(not(feature = "wgpu-custom"))]
+    {
+        let _ = body;
+        (false, leaf_err_json("built without wgpu-custom feature"))
+    }
+    #[cfg(feature = "wgpu-custom")]
+    {
+        let width = crate::tools::extract_json_u64(body, "width").unwrap_or(64) as u32;
+        let height = crate::tools::extract_json_u64(body, "height").unwrap_or(64) as u32;
+        let requested_instance = crate::tools::extract_json_u64(body, "instance")
+            .or_else(|| crate::tools::extract_json_u64(body, "instance_id"));
+        let requested_surface = crate::tools::extract_json_u64(body, "surface")
+            .or_else(|| crate::tools::extract_json_u64(body, "surface_id"));
+        let requested_app = crate::tools::extract_json_str(body, "app")
+            .or_else(|| crate::tools::extract_json_str(body, "name"));
+
+        let (app_name, instance_id, surface_id, shader_handles) = {
+            let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let mgr = &mut *mgr_guard;
+            let (app_name, app_id, rev_id, code, mut state, rights, instance_id, surface_id) =
+                if let Some(inst_id) = requested_instance {
+                    let Some(inst) = mgr
+                        .registry
+                        .instances()
+                        .iter()
+                        .find(|i| i.status().run == Some(inst_id))
+                    else {
+                        return (false, leaf_err_json("compose instance not found"));
+                    };
+                    let surf = inst.status().surface.unwrap_or(0);
+                    if let Some(req_surf) = requested_surface
+                        && req_surf != surf
+                    {
+                        return (
+                            false,
+                            leaf_err_json("surface_id does not match compose instance"),
+                        );
+                    }
+                    (
+                        inst.title.clone(),
+                        inst.app_id,
+                        inst.current_revision.id,
+                        inst.current_revision.code.clone(),
+                        inst.state.clone(),
+                        inst.rights.clone(),
+                        inst_id,
+                        surf,
+                    )
+                } else if let Some(raw_app) = requested_app {
+                    let clean = match sanitize_name(&raw_app) {
+                        Ok(c) => c,
+                        Err(e) => return (false, leaf_err_json(&e)),
+                    };
+                    if let Err(e) = ensure_app_registered(mgr, &clean) {
+                        return (false, leaf_err_json(&e));
+                    }
+                    let app = mgr.registry.app(&clean).unwrap();
+                    let surf = requested_surface.unwrap_or(0);
+                    (
+                        app.name.clone(),
+                        app.id,
+                        app.current.id,
+                        app.current.code.clone(),
+                        app.live_state.clone(),
+                        app.rights.clone(),
+                        0,
+                        surf,
+                    )
+                } else {
+                    return (
+                        false,
+                        leaf_err_json("missing 'instance' or 'app' parameter"),
+                    );
+                };
+
+            let mut services = PreviewServices::new(
+                rights,
+                FakeClock::new(now_ms()),
+                RecordedTelemetry::default(),
+            );
+            let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
+            evaluator.bind_revision(app_id, rev_id);
+            let eval_res = evaluator.eval_frame(&code, &mut state, &mut services);
+            evaluator.unbind_revision();
+            if let Err(diag) = eval_res {
+                return (false, leaf_err_json(&preview_diagnostic_string(&diag)));
+            }
+            (
+                app_name,
+                instance_id,
+                surface_id,
+                evaluator.last_shader_handles,
+            )
+        };
+
+        if surface_id == 0 {
+            return (
+                false,
+                leaf_err_json("session shader render requires a non-zero surface_id"),
+            );
+        }
+        if shader_handles.is_empty() {
+            return (
+                false,
+                leaf_err_json("CranScript program emitted no ShaderRect nodes"),
+            );
+        }
+
+        let mut last_rendered = None;
+        for &hid in &shader_handles {
+            match crate::wgpu_custom::render_session_shader_for_surface(
+                surface_id, hid, width, height,
+            ) {
+                Ok(res) => last_rendered = Some(res),
+                Err(err) => return (false, leaf_err_json(&err)),
+            }
+        }
+        let Some(rendered) = last_rendered else {
+            return (false, leaf_err_json("no shader rendered"));
+        };
+        let mut out = String::with_capacity(384);
+        cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::write_session_shader_render_json_into(
+            &mut out,
+            &cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::SessionShaderRenderJsonView {
+                app: &app_name,
+                instance_id,
+                surface_id: rendered.surface_id,
+                handle_id: rendered.handle_id,
+                compiler_id: rendered.compiler_id,
+                sm: rendered.sm,
+                crnv_bytes: rendered.crnv_bytes,
+                width: rendered.width,
+                height: rendered.height,
+                non_blank_px: rendered.non_blank_px,
+                unique_colors: rendered.unique_colors,
+                corner: rendered.corner,
+                center: rendered.center,
+                frame_fnv1a64: rendered.frame_fnv1a64,
+                hw_0xc597: rendered.hw_0xc597,
+                render_passes: rendered.render_passes,
+                draws: rendered.draws,
+                shader_nodes: shader_handles.len(),
+            },
+        );
+        (true, out)
+    }
+}
+
 /// Renders the Cranpose Apps desktop window containing a switcher strip and live script tree.
 #[composable]
 pub fn ComposeAppsView(host_rev: u64) {
@@ -5741,7 +5981,12 @@ pub fn ComposeAppsView(host_rev: u64) {
                     .registry
                     .app(target)
                     .map_or_else(AppRights::standard_ui, |app| app.rights.clone());
-                let fresh = Rc::new(LiveBackendMeta::new(rights, String::from(app_name), None));
+                let fresh = Rc::new(LiveBackendMeta::new(
+                    rights,
+                    String::from(app_name),
+                    None,
+                    None,
+                ));
                 *cache = Some((rev, sgen, Rc::clone(&fresh)));
                 fresh
             }
@@ -6034,20 +6279,41 @@ pub fn ComposeAppsView(host_rev: u64) {
 }
 
 fn close_instance_surface(instance: u64, surface: u64) {
-    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = mgr.registry.close_surface(
-        cranos_runtime::lifecycle::InstanceId(instance),
-        cranos_runtime::lifecycle::SurfaceId(surface),
-    );
+    {
+        let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = mgr.registry.close_surface(
+            cranos_runtime::lifecycle::InstanceId(instance),
+            cranos_runtime::lifecycle::SurfaceId(surface),
+        );
+    }
+    #[cfg(feature = "wgpu-custom")]
+    {
+        let _ = crate::wgpu_custom::revoke_surface_shaders(surface);
+    }
     WINDOW_REV.fetch_add(1, Ordering::AcqRel);
     NEEDS_RECOMPOSE.store(true, Ordering::Release);
 }
 
 fn stop_instance_run(instance: u64) {
-    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = mgr
-        .registry
-        .stop_instance(cranos_runtime::lifecycle::InstanceId(instance));
+    let closed_surface = {
+        let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        let surf = mgr
+            .registry
+            .instances()
+            .iter()
+            .find(|inst| inst.status().run == Some(instance))
+            .and_then(|inst| inst.status().surface);
+        let _ = mgr
+            .registry
+            .stop_instance(cranos_runtime::lifecycle::InstanceId(instance));
+        surf
+    };
+    #[cfg(feature = "wgpu-custom")]
+    if let Some(surface) = closed_surface {
+        let _ = crate::wgpu_custom::revoke_surface_shaders(surface);
+    }
+    #[cfg(not(feature = "wgpu-custom"))]
+    let _ = closed_surface;
     WINDOW_REV.fetch_add(1, Ordering::AcqRel);
     NEEDS_RECOMPOSE.store(true, Ordering::Release);
 }
@@ -6147,7 +6413,12 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                         *meta_slot = Some((
                             rev_id,
                             instance_gen,
-                            Rc::new(LiveBackendMeta::new(rights, String::new(), Some(run))),
+                            Rc::new(LiveBackendMeta::new(
+                                rights,
+                                String::new(),
+                                Some(run),
+                                Some(surface),
+                            )),
                         ));
                     }
                 }
@@ -6159,6 +6430,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                             AppRights::standard_ui(),
                             String::new(),
                             Some(run),
+                            Some(surface),
                         ))
                     });
                 let running = st.advance_clock();

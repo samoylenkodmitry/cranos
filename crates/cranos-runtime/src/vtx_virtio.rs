@@ -195,6 +195,15 @@ impl VtxMemDisk {
         }
     }
 
+    /// Overrides the 20-byte `VIRTIO_BLK_T_GET_ID` serial string reported to guest Linux.
+    pub fn with_device_id(mut self, id: &str) -> Self {
+        self.device_id = [0u8; 20];
+        let raw = id.as_bytes();
+        let n = raw.len().min(self.device_id.len());
+        self.device_id[..n].copy_from_slice(&raw[..n]);
+        self
+    }
+
     /// Total capacity in 512-byte sectors.
     pub fn capacity_sectors(&self) -> u64 {
         (self.data.len() / VIRTIO_BLK_SECTOR_BYTES) as u64
@@ -339,11 +348,48 @@ pub enum VtxVirtioSnapshotError {
     CapacityMismatch { expected: u64, actual: u64 },
 }
 
+/// Storage backing interface consumed by [`VtxVirtioBlk`].
+pub trait VtxBlkStorage {
+    /// Total disk capacity in bytes (512-byte aligned).
+    fn byte_len(&self) -> u64;
+    /// Returns `true` when writes are rejected (`VIRTIO_BLK_F_RO`).
+    fn is_read_only(&self) -> bool;
+    /// 20-byte ASCII serial identifier returned for `VIRTIO_BLK_T_GET_ID`.
+    fn device_id(&self) -> &[u8; 20];
+    /// Reads `dst.len()` bytes starting at byte `offset`.
+    fn read_range(&mut self, offset: u64, dst: &mut [u8]) -> bool;
+    /// Writes `src.len()` bytes starting at byte `offset`.
+    fn write_range(&mut self, offset: u64, src: &[u8]) -> bool;
+}
+
+impl VtxBlkStorage for VtxMemDisk {
+    fn byte_len(&self) -> u64 {
+        VtxMemDisk::byte_len(self)
+    }
+
+    fn is_read_only(&self) -> bool {
+        VtxMemDisk::is_read_only(self)
+    }
+
+    fn device_id(&self) -> &[u8; 20] {
+        &self.device_id
+    }
+
+    fn read_range(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+        VtxMemDisk::read_range(self, offset, dst)
+    }
+
+    fn write_range(&mut self, offset: u64, src: &[u8]) -> bool {
+        VtxMemDisk::write_range(self, offset, src)
+    }
+}
+
 /// Modern VirtIO 1.2 `virtio-mmio` v2 Block Device for Intel VT-x guests.
 #[derive(Clone, Debug)]
-pub struct VtxVirtioBlk {
+pub struct VtxVirtioBlk<S = VtxMemDisk> {
     mmio_base: u64,
     gsi: u8,
+    read_only: bool,
     device_features_sel: u32,
     driver_features_sel: u32,
     driver_features: u64,
@@ -357,16 +403,93 @@ pub struct VtxVirtioBlk {
     used_addr: u64,
     last_avail_idx: u16,
     config_generation: u32,
-    disk: VtxMemDisk,
+    disk: S,
     stats: VtxVirtioBlkStats,
 }
 
-impl VtxVirtioBlk {
+impl VtxVirtioBlk<VtxMemDisk> {
     /// Creates a new modern VirtIO 1.2 block device at `mmio_base` wired to IOAPIC `gsi`.
     pub fn new(mmio_base: u64, gsi: u8, disk: VtxMemDisk) -> Self {
+        Self::with_storage(mmio_base, gsi, disk)
+    }
+
+    /// Read-only access to the backing [`VtxMemDisk`].
+    pub const fn disk(&self) -> &VtxMemDisk {
+        &self.disk
+    }
+
+    /// Mutable access to the backing [`VtxMemDisk`].
+    pub fn disk_mut(&mut self) -> &mut VtxMemDisk {
+        &mut self.disk
+    }
+
+    /// Captures a serializable [`VtxVirtioBlkSnapshot`] (`CRNVTXV1`).
+    pub fn capture_snapshot(&self) -> VtxVirtioBlkSnapshot {
+        VtxVirtioBlkSnapshot {
+            mmio_base: self.mmio_base,
+            gsi: self.gsi,
+            capacity_sectors: self.disk.capacity_sectors(),
+            read_only: self.disk.is_read_only(),
+            device_features_sel: self.device_features_sel,
+            driver_features_sel: self.driver_features_sel,
+            driver_features: self.driver_features,
+            queue_sel: self.queue_sel,
+            queue_num: self.queue_num,
+            queue_ready: self.queue_ready,
+            interrupt_status: self.interrupt_status,
+            status: self.status,
+            desc_addr: self.desc_addr,
+            avail_addr: self.avail_addr,
+            used_addr: self.used_addr,
+            last_avail_idx: self.last_avail_idx,
+            config_generation: self.config_generation,
+            dirty_sectors: self.disk.dirty_sectors().to_vec(),
+            dirty_sector_digest: self.disk.dirty_sector_digest(),
+            full_disk_crc32: self.disk.full_disk_crc32(),
+            stats: self.stats,
+        }
+    }
+
+    /// Restores VirtIO transport registers, queue ring pointers/indices, and counters from `snap`.
+    pub fn restore_snapshot(
+        &mut self,
+        snap: &VtxVirtioBlkSnapshot,
+    ) -> Result<(), VtxVirtioSnapshotError> {
+        if self.disk.capacity_sectors() != snap.capacity_sectors {
+            return Err(VtxVirtioSnapshotError::CapacityMismatch {
+                expected: snap.capacity_sectors,
+                actual: self.disk.capacity_sectors(),
+            });
+        }
+        self.mmio_base = snap.mmio_base;
+        self.gsi = snap.gsi;
+        self.read_only = self.disk.is_read_only();
+        self.device_features_sel = snap.device_features_sel;
+        self.driver_features_sel = snap.driver_features_sel;
+        self.driver_features = snap.driver_features;
+        self.queue_sel = snap.queue_sel;
+        self.queue_num = snap.queue_num;
+        self.queue_ready = snap.queue_ready;
+        self.interrupt_status = snap.interrupt_status;
+        self.status = snap.status;
+        self.desc_addr = snap.desc_addr;
+        self.avail_addr = snap.avail_addr;
+        self.used_addr = snap.used_addr;
+        self.last_avail_idx = snap.last_avail_idx;
+        self.config_generation = snap.config_generation;
+        self.stats = snap.stats;
+        Ok(())
+    }
+}
+
+impl<S: VtxBlkStorage> VtxVirtioBlk<S> {
+    /// Creates a new modern VirtIO 1.2 block device backed by a custom [`VtxBlkStorage`].
+    pub fn with_storage(mmio_base: u64, gsi: u8, disk: S) -> Self {
+        let read_only = disk.is_read_only();
         Self {
             mmio_base,
             gsi,
+            read_only,
             device_features_sel: 0,
             driver_features_sel: 0,
             driver_features: 0,
@@ -383,6 +506,16 @@ impl VtxVirtioBlk {
             disk,
             stats: VtxVirtioBlkStats::default(),
         }
+    }
+
+    /// Read-only access to the backing storage implementation.
+    pub const fn storage(&self) -> &S {
+        &self.disk
+    }
+
+    /// Mutable access to the backing storage implementation.
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.disk
     }
 
     /// Configured MMIO window base GPA (4 KiB wide).
@@ -417,27 +550,13 @@ impl VtxVirtioBlk {
 
     /// Offered 64-bit VirtIO 1.2 feature mask.
     pub const fn device_features(&self) -> u64 {
-        let ro_bit = if self.disk.is_read_only() {
-            VIRTIO_BLK_F_RO
-        } else {
-            0
-        };
+        let ro_bit = if self.read_only { VIRTIO_BLK_F_RO } else { 0 };
         VIRTIO_F_VERSION_1
             | VIRTIO_BLK_F_SIZE_MAX
             | VIRTIO_BLK_F_SEG_MAX
             | VIRTIO_BLK_F_BLK_SIZE
             | VIRTIO_BLK_F_FLUSH
             | ro_bit
-    }
-
-    /// Read-only access to the backing [`VtxMemDisk`].
-    pub const fn disk(&self) -> &VtxMemDisk {
-        &self.disk
-    }
-
-    /// Mutable access to the backing [`VtxMemDisk`].
-    pub fn disk_mut(&mut self) -> &mut VtxMemDisk {
-        &mut self.disk
     }
 
     /// Cumulative MMIO, request, and interrupt counters.
@@ -677,63 +796,6 @@ impl VtxVirtioBlk {
         res
     }
 
-    /// Captures a serializable [`VtxVirtioBlkSnapshot`] (`CRNVTXV1`).
-    pub fn capture_snapshot(&self) -> VtxVirtioBlkSnapshot {
-        VtxVirtioBlkSnapshot {
-            mmio_base: self.mmio_base,
-            gsi: self.gsi,
-            capacity_sectors: self.disk.capacity_sectors(),
-            read_only: self.disk.is_read_only(),
-            device_features_sel: self.device_features_sel,
-            driver_features_sel: self.driver_features_sel,
-            driver_features: self.driver_features,
-            queue_sel: self.queue_sel,
-            queue_num: self.queue_num,
-            queue_ready: self.queue_ready,
-            interrupt_status: self.interrupt_status,
-            status: self.status,
-            desc_addr: self.desc_addr,
-            avail_addr: self.avail_addr,
-            used_addr: self.used_addr,
-            last_avail_idx: self.last_avail_idx,
-            config_generation: self.config_generation,
-            dirty_sectors: self.disk.dirty_sectors().to_vec(),
-            dirty_sector_digest: self.disk.dirty_sector_digest(),
-            full_disk_crc32: self.disk.full_disk_crc32(),
-            stats: self.stats,
-        }
-    }
-
-    /// Restores VirtIO transport registers, queue ring pointers/indices, and counters from `snap`.
-    pub fn restore_snapshot(
-        &mut self,
-        snap: &VtxVirtioBlkSnapshot,
-    ) -> Result<(), VtxVirtioSnapshotError> {
-        if self.disk.capacity_sectors() != snap.capacity_sectors {
-            return Err(VtxVirtioSnapshotError::CapacityMismatch {
-                expected: snap.capacity_sectors,
-                actual: self.disk.capacity_sectors(),
-            });
-        }
-        self.mmio_base = snap.mmio_base;
-        self.gsi = snap.gsi;
-        self.device_features_sel = snap.device_features_sel;
-        self.driver_features_sel = snap.driver_features_sel;
-        self.driver_features = snap.driver_features;
-        self.queue_sel = snap.queue_sel;
-        self.queue_num = snap.queue_num;
-        self.queue_ready = snap.queue_ready;
-        self.interrupt_status = snap.interrupt_status;
-        self.status = snap.status;
-        self.desc_addr = snap.desc_addr;
-        self.avail_addr = snap.avail_addr;
-        self.used_addr = snap.used_addr;
-        self.last_avail_idx = snap.last_avail_idx;
-        self.config_generation = snap.config_generation;
-        self.stats = snap.stats;
-        Ok(())
-    }
-
     fn execute_chain<R, W>(
         &mut self,
         head: u16,
@@ -878,14 +940,15 @@ impl VtxVirtioBlk {
                     req.advance(0, true);
                 }
                 BlkStep::Identify { len } => {
-                    let take = len.min(self.disk.device_id.len());
+                    let dev_id = *self.disk.device_id();
+                    let take = len.min(dev_id.len());
                     let mut ok = true;
                     let mut pos = 0usize;
                     for (gpa, seg_len) in req.memory(len) {
                         let mut chunk = vec![0u8; seg_len];
                         if pos < take {
                             let n = (take - pos).min(seg_len);
-                            chunk[..n].copy_from_slice(&self.disk.device_id[pos..pos + n]);
+                            chunk[..n].copy_from_slice(&dev_id[pos..pos + n]);
                         }
                         if !write_gpa(gpa, &chunk) {
                             ok = false;
@@ -953,7 +1016,8 @@ impl VtxVirtioBlk {
 
     fn read_config(&self, cfg_off: u64, width: u8) -> u32 {
         let mut cfg = [0u8; 32];
-        cfg[0..8].copy_from_slice(&self.disk.capacity_sectors().to_le_bytes());
+        let capacity_sectors = self.disk.byte_len() / (VIRTIO_BLK_SECTOR_BYTES as u64);
+        cfg[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
         cfg[8..12].copy_from_slice(&(65_536u32).to_le_bytes()); // size_max
         cfg[12..16].copy_from_slice(&((VTX_VIRTIO_MAX_CHAIN_LEN - 2) as u32).to_le_bytes()); // seg_max
         cfg[20..24].copy_from_slice(&(VIRTIO_BLK_SECTOR_BYTES as u32).to_le_bytes()); // blk_size

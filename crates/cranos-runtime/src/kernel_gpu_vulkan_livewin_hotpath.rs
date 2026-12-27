@@ -770,6 +770,155 @@ pub fn write_wgsl_http_response_into(out: &mut String, v: &WgslHttpResponseView<
     append_wgsl_http_response_into(out, v);
 }
 
+/// Borrowed view for `POST /gpu/compile_wgsl` session shader compilation including opaque handle
+/// and ephemeral builder-guest teardown proof fields.
+#[derive(Clone, Copy, Debug)]
+pub struct WgslSessionCompileResponseView<'a> {
+    pub base: WgslHttpResponseView<'a>,
+    pub handle_id: u64,
+    pub guest_backend: &'a str,
+    pub guest_reclaimed: bool,
+    pub guest_arena_before: u64,
+    pub guest_arena_after: u64,
+    pub active_builders_after: usize,
+}
+
+/// Appends the extended `POST /gpu/compile_wgsl` HTTP 200 JSON line onto `out`.
+pub fn append_wgsl_session_response_into(out: &mut String, v: &WgslSessionCompileResponseView<'_>) {
+    let b = &v.base;
+    out.reserve(
+        420 + b.stage_arg.len() + b.entry.len() + b.policy_str.len() + v.guest_backend.len(),
+    );
+    out.push_str("{\"ok\":true,\"pack_id\":");
+    write_u64_dec_into(out, b.pack_id);
+    out.push_str(",\"handle_id\":");
+    write_u64_dec_into(out, v.handle_id);
+    out.push_str(",\"surface_id\":");
+    write_u64_dec_into(out, b.surface_id);
+    out.push_str(",\"handle_bound\":true,\"sm\":");
+    write_u64_dec_into(out, u64::from(b.sm));
+    out.push_str(",\"stage\":\"");
+    out.push_str(b.stage_arg);
+    out.push_str("\",\"entry\":\"");
+    json_escape_into(b.entry, out);
+    out.push_str("\",\"policy\":\"");
+    out.push_str(b.policy_str);
+    out.push_str("\",\"wgsl_hash\":\"");
+    push_hex_u64_0x16(out, b.wgsl_hash);
+    out.push_str("\",\"naga_hash\":\"");
+    push_hex_u64_0x16(out, b.naga_hash);
+    out.push_str("\",\"compiler_id\":\"");
+    push_hex_u64_0x16(out, b.compiler_id);
+    out.push_str("\",\"spirv_bytes\":");
+    write_u64_dec_into(out, b.spirv_bytes as u64);
+    out.push_str(",\"crnv_bytes\":");
+    write_u64_dec_into(out, b.crnv_bytes as u64);
+    out.push_str(",\"guest_backend\":\"");
+    out.push_str(v.guest_backend);
+    out.push_str("\",\"guest_reclaimed\":");
+    push_bool(out, v.guest_reclaimed);
+    out.push_str(",\"guest_arena_before\":");
+    write_u64_dec_into(out, v.guest_arena_before);
+    out.push_str(",\"guest_arena_after\":");
+    write_u64_dec_into(out, v.guest_arena_after);
+    out.push_str(",\"active_builders_after\":");
+    write_u64_dec_into(out, v.active_builders_after as u64);
+    out.push_str("}\n");
+}
+
+/// Writes the extended `POST /gpu/compile_wgsl` HTTP 200 JSON line into `out`.
+pub fn write_wgsl_session_response_into(out: &mut String, v: &WgslSessionCompileResponseView<'_>) {
+    out.clear();
+    append_wgsl_session_response_into(out, v);
+}
+
+/// Borrowed view for `POST /compose/shader/render` JSON response.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionShaderRenderJsonView<'a> {
+    pub app: &'a str,
+    pub instance_id: u64,
+    pub surface_id: u64,
+    pub handle_id: u64,
+    pub compiler_id: u64,
+    pub sm: u32,
+    pub crnv_bytes: usize,
+    pub width: u32,
+    pub height: u32,
+    pub non_blank_px: usize,
+    pub unique_colors: usize,
+    pub corner: [u8; 4],
+    pub center: [u8; 4],
+    pub frame_fnv1a64: u64,
+    pub hw_0xc597: bool,
+    pub render_passes: u64,
+    pub draws: u64,
+    pub shader_nodes: usize,
+}
+
+/// Writes the `POST /compose/shader/render` HTTP 200 JSON line into `out`.
+pub fn write_session_shader_render_json_into(
+    out: &mut String,
+    v: &SessionShaderRenderJsonView<'_>,
+) {
+    out.clear();
+    out.reserve(384 + v.app.len());
+    out.push_str("{\"ok\":true,\"app\":\"");
+    json_escape_into(v.app, out);
+    out.push_str("\",\"instance_id\":");
+    write_u64_dec_into(out, v.instance_id);
+    out.push_str(",\"surface_id\":");
+    write_u64_dec_into(out, v.surface_id);
+    out.push_str(",\"handle_id\":");
+    write_u64_dec_into(out, v.handle_id);
+    out.push_str(",\"compiler_id\":\"");
+    push_hex_u64_0x16(out, v.compiler_id);
+    out.push_str("\",\"sm\":");
+    write_u64_dec_into(out, u64::from(v.sm));
+    out.push_str(",\"crnv_bytes\":");
+    write_u64_dec_into(out, v.crnv_bytes as u64);
+    out.push_str(",\"width\":");
+    write_u64_dec_into(out, u64::from(v.width));
+    out.push_str(",\"height\":");
+    write_u64_dec_into(out, u64::from(v.height));
+    out.push_str(",\"non_blank_px\":");
+    write_u64_dec_into(out, v.non_blank_px as u64);
+    out.push_str(",\"unique_colors\":");
+    write_u64_dec_into(out, v.unique_colors as u64);
+    out.push_str(",\"corner\":");
+    push_rgba_u8_array(out, v.corner);
+    out.push_str(",\"center\":");
+    push_rgba_u8_array(out, v.center);
+    out.push_str(",\"frame_fnv1a64\":\"");
+    push_hex_u64_0x16(out, v.frame_fnv1a64);
+    out.push_str("\",\"hw_0xc597\":");
+    push_bool(out, v.hw_0xc597);
+    out.push_str(",\"render_passes\":");
+    write_u64_dec_into(out, v.render_passes);
+    out.push_str(",\"draws\":");
+    write_u64_dec_into(out, v.draws);
+    out.push_str(",\"shader_nodes\":");
+    write_u64_dec_into(out, v.shader_nodes as u64);
+    out.push_str("}\n");
+}
+
+/// Writes the `POST /gpu/revoke_surface` HTTP 200 JSON line into `out`.
+pub fn write_surface_revoke_json_into(
+    out: &mut String,
+    surface_id: u64,
+    handles_revoked: usize,
+    active_handles_after: usize,
+) {
+    out.clear();
+    out.reserve(128);
+    out.push_str("{\"ok\":true,\"surface_id\":");
+    write_u64_dec_into(out, surface_id);
+    out.push_str(",\"handles_revoked\":");
+    write_u64_dec_into(out, handles_revoked as u64);
+    out.push_str(",\"active_handles_after\":");
+    write_u64_dec_into(out, active_handles_after as u64);
+    out.push_str("}\n");
+}
+
 #[inline]
 fn push_rgba_u8_array(out: &mut String, px: [u8; 4]) {
     out.push('[');

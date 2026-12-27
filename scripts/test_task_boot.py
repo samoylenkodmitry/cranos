@@ -606,8 +606,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                 assert time.monotonic() < end, status
                 time.sleep(0.05)
         assert vm(cmd="true").startswith("error:")
-        svm_ready = request("/vm/status")["ready_for_vmrun"]
-        expected_linux = "available" if svm_ready else "unsupported"
+        virt_ready = bool(request("/vm/virt/status")["hardware_virt_ready"])
+        expected_linux = "available" if virt_ready else "unsupported"
         assert vm(action="backends") == f"default=linux_guest backends=linux_guest({expected_linux}),native_process(not_installed)"
         schemas_raw = request("/tool", {"name": "find_tools", "args": {"names": "rust_app,vm_exec"}})["result"]
         for tool_name in ("rust_app", "vm_exec"):

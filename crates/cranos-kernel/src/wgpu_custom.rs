@@ -67,9 +67,10 @@ use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
 };
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     ByteBufferPool, WgpuExtProbeJsonView, WgpuProbeJsonView, WgslHttpResponseView,
-    copy_strided_rows, format_debug_err, format_display_err, strip_row_padding,
-    write_nak_compile_script_into, write_slm_alloc_err_into, write_wgpu_ext_probe_json_into,
-    write_wgpu_probe_json_into, write_wgsl_http_response_into,
+    WgslSessionCompileResponseView, copy_strided_rows, format_debug_err, format_display_err,
+    strip_row_padding, write_nak_compile_script_into, write_slm_alloc_err_into,
+    write_surface_revoke_json_into, write_wgpu_ext_probe_json_into, write_wgpu_probe_json_into,
+    write_wgsl_session_response_into,
 };
 use cranos_runtime::shader_handles::{
     CrnpHeader, OpaqueShaderHandle, ResolveStageError, ShaderHandleAttribution,
@@ -167,11 +168,18 @@ const fn parse_u64_const(s: &str) -> u64 {
 
 const PINNED_COMPILER_ID: u64 = parse_u64_const(env!("CRANOS_PINNED_COMPILER_ID"));
 
+#[derive(Clone, Debug, Default)]
+struct RegistryStagePayload {
+    uploaded: Option<UploadedStage>,
+    shadow_frag: Option<Arc<wgsl_compiler::CompiledFragmentShadow>>,
+    crnv_bytes: usize,
+}
+
 static EXPECTED_COMPILER_ID: AtomicU64 = AtomicU64::new(PINNED_COMPILER_ID);
 static TRUSTED_PASSTHROUGH_NONCE: AtomicU64 = AtomicU64::new(0);
 static NEXT_PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROBE_SURFACE: AtomicU64 = AtomicU64::new(1);
-static SHADER_REGISTRY: Mutex<Option<ShaderHandleRegistry<Option<UploadedStage>>>> =
+static SHADER_REGISTRY: Mutex<Option<ShaderHandleRegistry<RegistryStagePayload>>> =
     Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,7 +229,7 @@ fn allocate_probe_surface_id() -> SurfaceId {
 }
 
 fn with_shader_registry<R>(
-    f: impl FnOnce(&mut ShaderHandleRegistry<Option<UploadedStage>>) -> R,
+    f: impl FnOnce(&mut ShaderHandleRegistry<RegistryStagePayload>) -> R,
 ) -> Result<R, &'static str> {
     let active_sm = crate::gpu_hal::active_nvidia_sm();
     let mut guard = SHADER_REGISTRY
@@ -251,9 +259,9 @@ fn reclaim_uploaded_stage(stage: UploadedStage) {
     }
 }
 
-fn reclaim_uploaded_stages(reclaimed: Vec<(ShaderHandleAttribution, Option<UploadedStage>)>) {
-    for (_, stage_opt) in reclaimed {
-        if let Some(stage) = stage_opt {
+fn reclaim_uploaded_stages(reclaimed: Vec<(ShaderHandleAttribution, RegistryStagePayload)>) {
+    for (_, payload) in reclaimed {
+        if let Some(stage) = payload.uploaded {
             reclaim_uploaded_stage(stage);
         }
     }
@@ -392,6 +400,31 @@ pub fn revoke_surface_shaders(surface_id: u64) -> usize {
     revoked
 }
 
+pub fn active_shader_handle_count() -> usize {
+    with_shader_registry(|reg| reg.handle_count()).unwrap_or(0)
+}
+
+pub fn revoke_surface_http_request(path_or_query: &str, body: &str) -> Result<String, String> {
+    let from_query = path_or_query.split_once('?').and_then(|(_, q)| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "surface_id" || k == "surface").then(|| v.trim().parse::<u64>().ok())?
+        })
+    });
+    let surface_id = from_query
+        .or_else(|| crate::tools::extract_json_u64(body, "surface_id"))
+        .or_else(|| crate::tools::extract_json_u64(body, "surface"))
+        .unwrap_or(0);
+    if surface_id == 0 {
+        return Err(String::from("missing non-zero surface_id parameter"));
+    }
+    let revoked = revoke_surface_shaders(surface_id);
+    let active_after = active_shader_handle_count();
+    let mut out = String::with_capacity(128);
+    write_surface_revoke_json_into(&mut out, surface_id, revoked, active_after);
+    Ok(out)
+}
+
 /// Replaces the `Base` scope `CRNP` shader archive, populating `EXPECTED_COMPILER_ID` from
 /// pinned v2 metadata and rejecting mismatched packs fail-closed once pinned.
 pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
@@ -427,6 +460,7 @@ pub fn load_shader_pack_from_path(path: &str) -> Result<usize, String> {
 #[derive(Clone, Debug)]
 pub struct CompiledWgslSessionShader {
     pub pack_id: u64,
+    pub handle_id: u64,
     pub surface_id: u64,
     pub sm: u32,
     pub wgsl_hash: u64,
@@ -437,6 +471,11 @@ pub struct CompiledWgslSessionShader {
     pub stage: ShaderStage,
     pub entry: String,
     pub policy: ShaderCompilePolicy,
+    pub guest_backend: &'static str,
+    pub guest_reclaimed: bool,
+    pub guest_arena_before: u64,
+    pub guest_arena_after: u64,
+    pub active_builders_after: usize,
 }
 
 fn run_nak_builder_guest(
@@ -479,7 +518,8 @@ fn bind_crnv_session_stage(
     validated: &cranos_runtime::wgsl_pipeline::ValidatedWgslRequest<'_>,
     naga_hash: Option<u64>,
     crnv: &[u8],
-) -> Result<(u64, u64), WgslPipelineError> {
+    shadow_frag: Option<wgsl_compiler::CompiledFragmentShadow>,
+) -> Result<(u64, u64, u64), WgslPipelineError> {
     let parsed = nvgpu_3d::parse_crnv(crnv).ok_or(WgslPipelineError::Registry(
         ShaderRegistryError::InvalidCrnvBlob,
     ))?;
@@ -489,13 +529,19 @@ fn bind_crnv_session_stage(
         None
     };
     let mut stage_slot = Some(uploaded);
+    let mut shadow_slot = shadow_frag.map(Arc::new);
+    let crnv_len = crnv.len();
     let validated = cranos_runtime::wgsl_pipeline::ValidatedWgslRequest {
         source: "",
         ..*validated
     };
     let bind_res = with_shader_registry(|reg| {
         bind_session_shader(reg, &validated, naga_hash, crnv, |_| {
-            Ok::<Option<UploadedStage>, WgslPipelineError>(stage_slot.take().flatten())
+            Ok::<RegistryStagePayload, WgslPipelineError>(RegistryStagePayload {
+                uploaded: stage_slot.take().flatten(),
+                shadow_frag: shadow_slot.take(),
+                crnv_bytes: crnv_len,
+            })
         })
     });
     if let Some(Some(unused_stage)) = stage_slot {
@@ -511,7 +557,11 @@ fn bind_crnv_session_stage(
         }
     };
     reclaim_uploaded_stages(reclaimed);
-    Ok((binding.pack_id.raw(), binding.compiler_id))
+    Ok((
+        binding.pack_id.raw(),
+        binding.handle.id(),
+        binding.compiler_id,
+    ))
 }
 
 /// Validates WGSL source and lowers it to verified SPIR-V 1.3 bytes via in-kernel `naga`.
@@ -553,10 +603,17 @@ pub fn compile_wgsl_in_builder_guest(
     )?;
     let lowering =
         wgsl_compiler::compile_wgsl_to_spirv(req.source, req.stage, req.entry, req.policy)?;
+    let guest_arena_before = crate::mem::vm_arena_used_bytes() as u64;
+    let guest_backend = crate::build_service::active_linux_guest_backend().unwrap_or("none");
     let crnv = run_nak_builder_guest(req.target_sm, req.stage, req.entry, &lowering.spirv)?;
-    let (pack_id, compiler_id) = bind_crnv_session_stage(&req, Some(lowering.naga_hash), &crnv)?;
+    let guest_arena_after = crate::mem::vm_arena_used_bytes() as u64;
+    let active_builders_after = crate::build_service::active_linux_builders();
+    let guest_reclaimed = guest_arena_after == guest_arena_before && active_builders_after == 0;
+    let (pack_id, handle_id, compiler_id) =
+        bind_crnv_session_stage(&req, Some(lowering.naga_hash), &crnv, lowering.shadow_frag)?;
     Ok(CompiledWgslSessionShader {
         pack_id,
+        handle_id,
         surface_id: req.owner.get(),
         sm: req.target_sm,
         wgsl_hash: req.wgsl_hash,
@@ -567,6 +624,11 @@ pub fn compile_wgsl_in_builder_guest(
         stage: req.stage,
         entry: String::from(req.entry),
         policy: req.policy,
+        guest_backend,
+        guest_reclaimed,
+        guest_arena_before,
+        guest_arena_after,
+        active_builders_after,
     })
 }
 
@@ -585,21 +647,29 @@ pub fn compile_wgsl_http_request(
         input.sm,
         input.policy,
     )?;
-    let mut out = String::with_capacity(256);
-    write_wgsl_http_response_into(
+    let mut out = String::with_capacity(420);
+    write_wgsl_session_response_into(
         &mut out,
-        &WgslHttpResponseView {
-            pack_id: compiled.pack_id,
-            surface_id: compiled.surface_id,
-            sm: compiled.sm,
-            stage_arg: compiled.stage.nak_arg(),
-            entry: &compiled.entry,
-            policy_str: compiled.policy.as_str(),
-            wgsl_hash: compiled.wgsl_hash,
-            naga_hash: compiled.naga_hash,
-            compiler_id: compiled.compiler_id,
-            spirv_bytes: compiled.spirv_bytes,
-            crnv_bytes: compiled.crnv_bytes,
+        &WgslSessionCompileResponseView {
+            base: WgslHttpResponseView {
+                pack_id: compiled.pack_id,
+                surface_id: compiled.surface_id,
+                sm: compiled.sm,
+                stage_arg: compiled.stage.nak_arg(),
+                entry: &compiled.entry,
+                policy_str: compiled.policy.as_str(),
+                wgsl_hash: compiled.wgsl_hash,
+                naga_hash: compiled.naga_hash,
+                compiler_id: compiled.compiler_id,
+                spirv_bytes: compiled.spirv_bytes,
+                crnv_bytes: compiled.crnv_bytes,
+            },
+            handle_id: compiled.handle_id,
+            guest_backend: compiled.guest_backend,
+            guest_reclaimed: compiled.guest_reclaimed,
+            guest_arena_before: compiled.guest_arena_before,
+            guest_arena_after: compiled.guest_arena_after,
+            active_builders_after: compiled.active_builders_after,
         },
     );
     Ok(out)
@@ -636,8 +706,8 @@ pub fn compile_spirv_in_builder_guest(
         target_sm,
         policy: ShaderCompilePolicy::Standard,
     };
-    let (pack_id, _) =
-        bind_crnv_session_stage(&validated, None, &crnv).map_err(|e| format_display_err("", &e))?;
+    let (pack_id, _, _) = bind_crnv_session_stage(&validated, None, &crnv, None)
+        .map_err(|e| format_display_err("", &e))?;
     Ok((pack_id, target_sm, crnv.len()))
 }
 
@@ -1144,7 +1214,7 @@ fn authorize_stage_handle(
     handle: OpaqueShaderHandle,
     requester: SurfaceScope,
 ) -> Option<Option<UploadedStage>> {
-    match with_shader_registry(|reg| reg.authorize(handle, requester).map(|(_, &stage)| stage)) {
+    match with_shader_registry(|reg| reg.authorize(handle, requester).map(|(_, p)| p.uploaded)) {
         Ok(Ok(stage)) => Some(stage),
         Ok(Err(err)) => {
             if matches!(
@@ -1176,8 +1246,8 @@ fn authorize_stage_pair(
         return (None, None);
     }
     let Ok((vs_res, fs_res)) = with_shader_registry(|reg| {
-        let v = vs_handle.map(|h| reg.authorize(h, requester).map(|(_, &st)| st));
-        let f = fs_handle.map(|h| reg.authorize(h, requester).map(|(_, &st)| st));
+        let v = vs_handle.map(|h| reg.authorize(h, requester).map(|(_, p)| p.uploaded));
+        let f = fs_handle.map(|h| reg.authorize(h, requester).map(|(_, p)| p.uploaded));
         (v, f)
     }) else {
         return (None, None);
@@ -1218,6 +1288,19 @@ fn authorize_stage_pair(
         }
     }
     (live_vs, live_fs)
+}
+
+fn authorize_shadow_fragment(
+    handle: OpaqueShaderHandle,
+    requester: SurfaceScope,
+) -> Option<Arc<wgsl_compiler::CompiledFragmentShadow>> {
+    with_shader_registry(|reg| {
+        reg.authorize(handle, requester)
+            .ok()
+            .and_then(|(_, p)| p.shadow_frag.clone())
+    })
+    .ok()
+    .flatten()
 }
 
 fn record_cross_surface_denial() {
@@ -1297,7 +1380,10 @@ fn resolve_packed_stage_with_key_for_surface(
         );
         match res {
             Ok(StageLookupResult::Cached { handle }) => {
-                let stage = reg.authorize(handle, requester).map(|(_, &st)| st).ok();
+                let stage = reg
+                    .authorize(handle, requester)
+                    .map(|(_, p)| p.uploaded)
+                    .ok();
                 Ok(Some((Some(handle), stage, Vec::new())))
             }
             Ok(StageLookupResult::Uncached { crnv_bytes }) => Ok(Some((None, None, crnv_bytes))),
@@ -1334,6 +1420,7 @@ fn resolve_packed_stage_with_key_for_surface(
     };
 
     let mut stage_slot = Some(uploaded);
+    let raw_len = raw.len();
     let minted = with_shader_registry(|reg| {
         reg.resolve_and_mint(
             requester,
@@ -1343,7 +1430,13 @@ fn resolve_packed_stage_with_key_for_surface(
             entry,
             entry_key,
             target_sm,
-            |_| Ok::<Option<UploadedStage>, ()>(stage_slot.take().unwrap_or(None)),
+            |_| {
+                Ok::<RegistryStagePayload, ()>(RegistryStagePayload {
+                    uploaded: stage_slot.take().unwrap_or(None),
+                    shadow_frag: None,
+                    crnv_bytes: raw_len,
+                })
+            },
         )
     });
     // If another thread cached this stage while we uploaded speculatively without the lock,
@@ -3065,7 +3158,11 @@ impl DeviceInterface for CranosDevice {
                         TrustedShaderOrigin::InternalKernelProbe,
                         &raw,
                         key,
-                        uploaded,
+                        RegistryStagePayload {
+                            uploaded,
+                            shadow_frag: None,
+                            crnv_bytes: raw.len(),
+                        },
                     )
                 }) {
                     Ok(Ok(h)) => Some(h),
@@ -4310,6 +4407,277 @@ fn execute_quad_composite_shadow_pass(rt: &TextureInner, cmds: &[PassCmd]) {
     }
 }
 
+fn execute_session_shader_shadow_pass(
+    device_surface: SurfaceScope,
+    rt: &TextureInner,
+    cmds: &[PassCmd],
+) {
+    let mut cur_fs_handle: Option<OpaqueShaderHandle> = None;
+    for cmd in cmds {
+        match cmd {
+            PassCmd::SetPipeline(p) => {
+                cur_fs_handle = if p.owner_surface == device_surface {
+                    p.fs_handle
+                } else {
+                    None
+                };
+            }
+            PassCmd::Draw { .. } | PassCmd::DrawIndexed { .. } => {
+                if let Some(fs_h) = cur_fs_handle
+                    && let Some(frag) = authorize_shadow_fragment(fs_h, device_surface)
+                    && let Ok(mut sh) = rt.shadow.lock()
+                {
+                    frag.render_rgba8(rt.width, rt.height, &mut sh, rt.pitch_bytes as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct SessionShaderRenderResult {
+    pub surface_id: u64,
+    pub handle_id: u64,
+    pub compiler_id: u64,
+    pub sm: u32,
+    pub crnv_bytes: usize,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub non_blank_px: usize,
+    pub unique_colors: usize,
+    pub corner: [u8; 4],
+    pub center: [u8; 4],
+    pub frame_fnv1a64: u64,
+    pub hw_0xc597: bool,
+    pub render_passes: u64,
+    pub draws: u64,
+}
+
+const SESSION_FULLSCREEN_VS_WGSL: &str = "\
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {\n\
+    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;\n\
+    let y = f32(idx & 2u) * 2.0 - 1.0;\n\
+    return vec4<f32>(x, y, 0.0, 1.0);\n\
+}\n";
+
+pub fn render_session_shader_for_surface(
+    surface_id: u64,
+    handle_id: u64,
+    width: u32,
+    height: u32,
+) -> Result<SessionShaderRenderResult, String> {
+    let sid = SurfaceId::new(surface_id)
+        .ok_or_else(|| String::from("session shader render requires a non-zero surface_id"))?;
+    let w = width.clamp(1, 512);
+    let h = height.clamp(1, 512);
+
+    let (handle, attr, shadow_frag, crnv_bytes) = match with_shader_registry(|reg| {
+        reg.lookup_owned_handle(handle_id, SurfaceScope::Surface(sid))
+            .map(|(h, &a, p)| (h, a, p.shadow_frag.clone(), p.crnv_bytes))
+    }) {
+        Ok(Ok(quad)) => quad,
+        Ok(Err(err)) => {
+            if matches!(
+                err,
+                ShaderRegistryError::CrossSurfaceAccessDenied { .. }
+                    | ShaderRegistryError::InvalidOrRevokedHandle
+            ) {
+                record_cross_surface_denial();
+            }
+            return Err(String::from(registry_err_msg(err)));
+        }
+        Err(msg) => return Err(String::from(msg)),
+    };
+
+    let Some(frag) = shadow_frag else {
+        return Err(String::from(
+            "session shader render requires a compiled fragment shader handle",
+        ));
+    };
+
+    let (_inst, _adp, device, queue) = create_gpu_context_for_surface(surface_id)?;
+    let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("cranos_session_fullscreen_vs"),
+        source: wgpu::ShaderSource::Wgsl(alloc::borrow::Cow::Borrowed(SESSION_FULLSCREEN_VS_WGSL)),
+    });
+    let fs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("cranos_session_wgsl_fs"),
+        source: wgpu::ShaderSource::Wgsl(alloc::borrow::Cow::Borrowed(frag.wgsl_source())),
+    });
+    let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("cranos_session_shader_pipe"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &vs_mod,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fs_mod,
+            entry_point: Some(frag.entry()),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let bound_fs = pipe
+        .as_custom::<CranosRenderPipeline>()
+        .and_then(|p| p.fs_handle);
+    if bound_fs != Some(handle) {
+        return Err(String::from(
+            "session shader pipeline did not bind the authorized opaque handle",
+        ));
+    }
+
+    let rt = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cranos_session_shader_rt"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = rt.create_view(&wgpu::TextureViewDescriptor::default());
+    let bpr = (w * 4).div_ceil(256) * 256;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cranos_session_shader_readback"),
+        size: u64::from(bpr) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let passes_before = GLOBAL_STATS.render_passes.load(Ordering::Relaxed);
+    let draws_before = GLOBAL_STATS.draws.load(Ordering::Relaxed);
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("cranos_session_shader_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipe);
+        pass.draw(0..3, 0..1);
+    }
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &rt,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let _ = queue.submit([enc.finish()]);
+    let render_passes = GLOBAL_STATS
+        .render_passes
+        .load(Ordering::Relaxed)
+        .saturating_sub(passes_before);
+    let draws = GLOBAL_STATS
+        .draws
+        .load(Ordering::Relaxed)
+        .saturating_sub(draws_before);
+
+    let slice = staging.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format_debug_err("session shader readback map: ", &e))?;
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let row_bytes = (w as usize) * 4;
+    for y in 0..(h as usize) {
+        let src_off = y * (bpr as usize);
+        let dst_off = y * row_bytes;
+        if let Some(src) = mapped.get(src_off..src_off + row_bytes) {
+            rgba[dst_off..dst_off + row_bytes].copy_from_slice(src);
+        }
+    }
+    drop(mapped);
+    staging.unmap();
+
+    let mut non_blank_px = 0usize;
+    let mut palette_seen: Vec<u32> = Vec::with_capacity(64);
+    for px in rgba.as_chunks::<4>().0 {
+        if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+            non_blank_px += 1;
+        }
+        let packed = u32::from_le_bytes(*px);
+        if palette_seen.len() < 4096
+            && let Err(pos) = palette_seen.binary_search(&packed)
+        {
+            palette_seen.insert(pos, packed);
+        }
+    }
+    let corner = [
+        rgba.first().copied().unwrap_or(0),
+        rgba.get(1).copied().unwrap_or(0),
+        rgba.get(2).copied().unwrap_or(0),
+        rgba.get(3).copied().unwrap_or(0),
+    ];
+    let center_idx = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+    let center = [
+        rgba.get(center_idx).copied().unwrap_or(0),
+        rgba.get(center_idx + 1).copied().unwrap_or(0),
+        rgba.get(center_idx + 2).copied().unwrap_or(0),
+        rgba.get(center_idx + 3).copied().unwrap_or(0),
+    ];
+    let frame_fnv1a64 = nvgpu_3d::fnv1a64(&rgba);
+    let hw_0xc597 = nvgpu_exec::is_compute_ready();
+    Ok(SessionShaderRenderResult {
+        surface_id,
+        handle_id,
+        compiler_id: attr.compiler_id,
+        sm: attr.target_sm,
+        crnv_bytes,
+        width: w,
+        height: h,
+        rgba,
+        non_blank_px,
+        unique_colors: palette_seen.len(),
+        corner,
+        center,
+        frame_fnv1a64,
+        hw_0xc597,
+        render_passes,
+        draws,
+    })
+}
+
 fn execute_render_pass_0xc597(
     device_surface: SurfaceScope,
     rt_opt: Option<&TextureInner>,
@@ -4351,6 +4719,7 @@ fn execute_render_pass_0xc597(
         }
         if let Some(rt) = rt_opt {
             execute_quad_composite_shadow_pass(rt, cmds);
+            execute_session_shader_shadow_pass(device_surface, rt, cmds);
         }
         return;
     }

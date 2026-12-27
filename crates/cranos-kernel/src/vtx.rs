@@ -351,8 +351,8 @@ use cranos_runtime::vtx_virtio::{
     VIRTIO_MMIO_VERSION_MODERN, VTX_VIO_PROBE_DISK_SECTORS, VTX_VIO_RAM_BYTES,
     VTX_VIO_READ_SEC2_BUF_GPA, VTX_VIO_SCRATCH_GPA, VTX_VIO_SECTOR0_MAGIC, VTX_VIO_VMCALL_REPORT,
     VTX_VIO_WRITE_BUF_GPA, VTX_VIO_WRITE_SIGNATURE, VTX_VIRTIO_GSI, VTX_VIRTIO_MMIO_GPA,
-    VtxVirtioBlk, VtxVirtioBlkSnapshot, build_vtx_virtio_probe_disk, populate_vtx_virtio_probe_ram,
-    virtio_probe_guest_state,
+    VtxBlkStorage, VtxVirtioBlk, VtxVirtioBlkSnapshot, build_vtx_virtio_probe_disk,
+    populate_vtx_virtio_probe_ram, virtio_probe_guest_state,
 };
 use cranos_runtime::vtx_virtio_dual_os::{
     VIRTIO_PCI_DEV_BLK, VIRTIO_PCI_DEV_GPU, VIRTIO_PCI_DEV_NET, VIRTIO_PCI_VENDOR_ID,
@@ -392,6 +392,11 @@ use cranos_runtime::win_platform::{
 
 use crate::sync::SpinMutex;
 use crate::{core_tls, cpu, idt, mem, ring0, svm};
+
+#[path = "vtx_workspace.rs"]
+mod workspace;
+
+pub use workspace::exec_workspace_in_linux_vm;
 
 const MAX_EPT_TABLE_PAGES: usize = 4096;
 const VTX_PROBE_MAX_EXITS: u32 = 64;
@@ -3130,9 +3135,9 @@ impl VtxVcpu {
         true
     }
 
-    fn dispatch_virtio_mmio(
+    fn dispatch_virtio_mmio<S: VtxBlkStorage>(
         &mut self,
-        virtio: &mut VtxVirtioBlk,
+        virtio: &mut VtxVirtioBlk<S>,
         bus: &mut VtxDeviceBus,
         gpa: u64,
         guest_rip: u64,

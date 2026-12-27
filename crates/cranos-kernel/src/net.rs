@@ -3742,6 +3742,25 @@ impl NetStack {
                 "application/json",
                 "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
             );
+        } else if method == "POST" && path_base == "/gpu/revoke_surface" {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                match crate::wgpu_custom::revoke_surface_http_request(path, body_part) {
+                    Ok(body) => {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                    }
+                    Err(err) => {
+                        self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err)
+                    }
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/bench_keys" {
             #[cfg(feature = "wgpu-custom")]
             {
@@ -5722,6 +5741,14 @@ impl NetStack {
             let func = query_param_cow(path, "func").unwrap_or_default();
             let (ok, body) = crate::compose_rt::leaf_status_json(&app, &func);
             let status = if ok { "200 OK" } else { "404 Not Found" };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/compose/shader/render" {
+            let (ok, body) = crate::compose_rt::render_app_shader_json(body_part);
+            let status = if ok {
+                "200 OK"
+            } else {
+                "422 Unprocessable Entity"
+            };
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/persist/load" {
             match crate::persist::load_ram_state() {

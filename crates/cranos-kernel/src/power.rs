@@ -460,11 +460,14 @@ fn apply_policy_all_cores(pstate: u8, boost: bool, force: bool) {
         return;
     }
     POLICY_EPOCH.fetch_add(1, Ordering::Release);
+    // Wake reserved dedicated APs BEFORE parallel_run so both dedicated and pooled cores
+    // transition P-state domains together instead of leaving pooled cores observing a stale
+    // higher-voltage domain PStateStat while dedicated APs are still at P0/P1.
+    smp::wake_reserved_dedicated_aps();
     let cores = smp::physical_cores();
     smp::parallel_run(cores, &|_wid, _total| {
         apply_current_core_policy();
     });
-    smp::wake_reserved_dedicated_aps();
 }
 
 fn interpolate_curve_shifted(temp_c: u8, ts: &[u8; 7], ds: &[u8; 7], shift_down: u8) -> u8 {

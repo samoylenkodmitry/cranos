@@ -83,6 +83,7 @@ const AP_IDLE_SPINS: u32 = 16_000;
 struct CoreIdleSlot {
     apic_id: AtomicU32,
     flags: AtomicU32,
+    sleep_entry_tsc: AtomicU64,
     sleep_returns: AtomicU64,
     sleep_tsc: AtomicU64,
     last_hw_state: AtomicU32,
@@ -96,6 +97,7 @@ impl CoreIdleSlot {
         Self {
             apic_id: AtomicU32::new(u32::MAX),
             flags: AtomicU32::new(0),
+            sleep_entry_tsc: AtomicU64::new(0),
             sleep_returns: AtomicU64::new(0),
             sleep_tsc: AtomicU64::new(0),
             last_hw_state: AtomicU32::new(0),
@@ -111,12 +113,16 @@ impl CoreIdleSlot {
 static CORE_IDLE: [CoreIdleSlot; MAX_WORKERS] = [const { CoreIdleSlot::new() }; MAX_WORKERS];
 static NEXT_LOGICAL_SLOT: AtomicUsize = AtomicUsize::new(1);
 
-// Reads AMD Zen hardware P-state status (0xC001_0063) and HWCR.CpbDis (0xC001_0015 bit 25)
-// locally on the calling thread and stores the packed state in CORE_IDLE[logical_slot].
+// Reads AMD Zen hardware P-state control/status (0xC001_0062, 0xC001_0063) and HWCR.CpbDis
+// (0xC001_0015 bit 25) locally on the calling thread and stores the packed state in
+// CORE_IDLE[logical_slot].
 pub fn record_local_hw_clock_state() {
     if !crate::power::has_amd_pstates() && AMD_IDLE_MAX_PSTATE.load(Ordering::Relaxed) == u32::MAX {
         return;
     }
+    let Some(ctl) = crate::idt::safe_rdmsr_local(MSR_AMD_PSTATE_CTL) else {
+        return;
+    };
     let Some(sts) = crate::idt::safe_rdmsr_local(MSR_AMD_PSTATE_STS) else {
         return;
     };
@@ -124,6 +130,7 @@ pub fn record_local_hw_clock_state() {
         return;
     };
     let packed = cranos_runtime::core_idle::pack_hw_clock_state(
+        (ctl & 0x7) as u8,
         (sts & 0x7) as u8,
         (hwcr & HWCR_CPB_DIS) != 0,
     );
@@ -134,10 +141,29 @@ pub fn record_local_hw_clock_state() {
 }
 
 #[inline]
+fn record_sleep_enter(entry_tsc: u64) {
+    let slot = LOGICAL_SLOT.with(Cell::get);
+    if slot < MAX_WORKERS {
+        CORE_IDLE[slot]
+            .sleep_entry_tsc
+            .store(entry_tsc.max(1), Ordering::Release);
+    }
+}
+
+#[inline]
+fn clear_sleep_enter() {
+    let slot = LOGICAL_SLOT.with(Cell::get);
+    if slot < MAX_WORKERS {
+        CORE_IDLE[slot].sleep_entry_tsc.store(0, Ordering::Release);
+    }
+}
+
+#[inline]
 fn record_sleep_return(elapsed_tsc: u64) {
     let slot = LOGICAL_SLOT.with(Cell::get);
     if slot < MAX_WORKERS {
         let entry = &CORE_IDLE[slot];
+        entry.sleep_entry_tsc.store(0, Ordering::Release);
         entry.sleep_returns.fetch_add(1, Ordering::Relaxed);
         entry.sleep_tsc.fetch_add(elapsed_tsc, Ordering::Relaxed);
     }
@@ -195,6 +221,7 @@ fn throttle_parked_ap_pstate() {
 pub fn enter_deep_idle_sti() {
     let port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    record_sleep_enter(t0);
     if port != 0 {
         unsafe {
             asm!(
@@ -225,6 +252,7 @@ fn park_forever_deep() -> ! {
     let port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
     loop {
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        record_sleep_enter(t0);
         if port != 0 {
             unsafe {
                 asm!(
@@ -508,6 +536,8 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 }
                 AP_IN_CC6[primary_slot].store(false, Ordering::Release);
             } else if use_mwait {
+                let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+                record_sleep_enter(t0);
                 let addr = &DISPATCH.epoch as *const AtomicU64 as u64;
                 unsafe {
                     asm!(
@@ -533,6 +563,10 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                             options(nostack, preserves_flags),
                         );
                     }
+                    let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+                    record_sleep_return(dt);
+                } else {
+                    clear_sleep_enter();
                 }
             } else {
                 for _ in 0..64 {
@@ -1170,11 +1204,14 @@ pub fn append_core_idle_field_to_vm_status_json(out: &mut alloc::string::String)
     };
 
     let tsc_hz = cpu::tsc_hz();
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let total = online_cores().min(MAX_WORKERS);
     let mut samples = [CoreIdleSample {
         id: 0,
         apic_id: 0,
         primary: true,
+        asleep_now: false,
+        current_sleep_us: 0,
         sleep_returns: 0,
         sleep_us: 0,
         hw_clock: None,
@@ -1186,10 +1223,19 @@ pub fn append_core_idle_field_to_vm_status_json(out: &mut alloc::string::String)
             continue;
         }
         let apic_id = slot.apic_id.load(Ordering::Relaxed);
+        let entry_tsc = slot.sleep_entry_tsc.load(Ordering::Acquire);
+        let asleep_now = entry_tsc != 0;
+        let current_sleep_us = if asleep_now {
+            tsc_ticks_to_us(now_tsc.saturating_sub(entry_tsc), tsc_hz)
+        } else {
+            0
+        };
         samples[count] = CoreIdleSample {
             id: idx as u8,
             apic_id: if apic_id == u32::MAX { 0 } else { apic_id },
             primary: (flags & CORE_IDLE_PRIMARY_BIT) != 0 || idx == 0,
+            asleep_now,
+            current_sleep_us,
             sleep_returns: slot.sleep_returns.load(Ordering::Relaxed),
             sleep_us: tsc_ticks_to_us(slot.sleep_tsc.load(Ordering::Relaxed), tsc_hz),
             hw_clock: unpack_hw_clock_state(slot.last_hw_state.load(Ordering::Relaxed)),

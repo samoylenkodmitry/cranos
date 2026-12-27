@@ -92,7 +92,7 @@ pub fn status_json() -> String {
 
 /// Lifts a desktop or containerized window into its own 3D VR panel (`POST /vr/workspace/lift`).
 pub fn lift_json(body: &str) -> (&'static str, String) {
-    let mut json_scratch = String::new();
+    let mut json_scratch = String::with_capacity(256);
     let Ok(req) = parse_spatial_lift_json(body, &mut json_scratch) else {
         return (
             "400 Bad Request",
@@ -120,7 +120,7 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
     let req_h = req.height.and_then(|n| u32::try_from(n).ok());
     let req_curvature = req.curvature_rad.map(|f| f as f32);
 
-    let local_win = if req_title.is_none()
+    let mut local_win = if req_title.is_none()
         || req_container.is_none()
         || req_w.is_none()
         || req_h.is_none()
@@ -132,24 +132,6 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
         None
     };
 
-    let title = req_title
-        .map(String::from)
-        .or_else(|| local_win.as_ref().map(|w| w.title.clone()))
-        .unwrap_or_else(|| {
-            let mut s = String::with_capacity(18);
-            write_window_fallback_title_into(&mut s, window_id);
-            s
-        });
-    let container_key = req_container.map(String::from).or_else(|| {
-        local_win.as_ref().and_then(|w| match w.identity {
-            WindowIdentity::LiveSurface(_) | WindowIdentity::HostWindow(_)
-                if !w.owner.is_empty() =>
-            {
-                Some(w.owner.clone())
-            }
-            _ => None,
-        })
-    });
     let size_px = [
         req_w
             .or_else(|| local_win.as_ref().map(|w| w.bounds.width))
@@ -158,6 +140,24 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
             .or_else(|| local_win.as_ref().map(|w| w.bounds.height))
             .unwrap_or(720),
     ];
+    let title = req_title
+        .map(String::from)
+        .or_else(|| local_win.as_mut().map(|w| core::mem::take(&mut w.title)))
+        .unwrap_or_else(|| {
+            let mut s = String::with_capacity(18);
+            write_window_fallback_title_into(&mut s, window_id);
+            s
+        });
+    let container_key = req_container.map(String::from).or_else(|| {
+        local_win.as_mut().and_then(|w| match w.identity {
+            WindowIdentity::LiveSurface(_) | WindowIdentity::HostWindow(_)
+                if !w.owner.is_empty() =>
+            {
+                Some(core::mem::take(&mut w.owner))
+            }
+            _ => None,
+        })
+    });
 
     let mut guard = VR_SPATIAL_STATE.lock();
     let st = guard.get_or_insert_with(VrSpatialKernelState::new);
@@ -210,7 +210,7 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
 
 /// Docks a lifted 3D VR window panel back to its host (`POST /vr/workspace/dock`).
 pub fn dock_json(body: &str) -> (&'static str, String) {
-    let mut json_scratch = String::new();
+    let mut json_scratch = String::with_capacity(256);
     let Ok(req) = parse_spatial_dock_json(body, &mut json_scratch) else {
         return (
             "400 Bad Request",

@@ -18,20 +18,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "accesskit_atspi_common"
-version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49d8189d4f4ea662799d2ecfc5274643d6c00ae0537f3b117e59cb71674ebb0a"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
- "atspi-common",
- "phf",
- "serde",
- "zvariant",
-]
-
-[[package]]
 name = "accesskit_consumer"
 version = "0.39.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -53,24 +39,6 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit",
  "objc2-foundation 0.2.2",
-]
-
-[[package]]
-name = "accesskit_unix"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3306042385f495780540ed0689c8caf3b976b13a6caccda93be9b745417060e"
-dependencies = [
- "accesskit",
- "accesskit_atspi_common",
- "async-channel",
- "async-executor",
- "async-task",
- "atspi",
- "futures-lite",
- "futures-util",
- "serde",
- "zbus",
 ]
 
 [[package]]
@@ -244,186 +212,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-broadcast"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
-name = "async-channel"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
-dependencies = [
- "concurrent-queue",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
-name = "async-executor"
-version = "1.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
-dependencies = [
- "async-task",
- "concurrent-queue",
- "fastrand",
- "futures-lite",
- "pin-project-lite",
- "slab",
-]
-
-[[package]]
-name = "async-io"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2e652d45e3db18e801f4895dee115f87caeffee0b3b991606756c2c8a950087"
-dependencies = [
- "autocfg",
- "cfg-if",
- "concurrent-queue",
- "futures-io",
- "futures-lite",
- "parking",
- "polling",
- "rustix",
- "slab",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "async-lock"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "pin-project-lite",
-]
-
-[[package]]
-name = "async-process"
-version = "2.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d70bec07044e0c42fcd4189783da1f378c3664e63145570fe43599b76a7dfba"
-dependencies = [
- "async-channel",
- "async-io",
- "async-lock",
- "async-signal",
- "async-task",
- "blocking",
- "cfg-if",
- "event-listener",
- "futures-lite",
- "rustix",
-]
-
-[[package]]
-name = "async-recursion"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "async-signal"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "779776577c3b472c39320a898d999b19e3d31f416bfb5818df71c2f50dc5b17b"
-dependencies = [
- "async-io",
- "async-lock",
- "atomic-waker",
- "cfg-if",
- "futures-core",
- "futures-io",
- "rustix",
- "signal-hook-registry",
- "slab",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "async-task"
-version = "4.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
-
-[[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "atomic-polyfill"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
 dependencies = [
  "critical-section",
-]
-
-[[package]]
-name = "atomic-waker"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
-
-[[package]]
-name = "atspi"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c77886257be21c9cd89a4ae7e64860c6f0eefca799bb79127913052bd0eefb3d"
-dependencies = [
- "atspi-common",
- "atspi-proxies",
-]
-
-[[package]]
-name = "atspi-common"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20c5617155740c98003016429ad13fe43ce7a77b007479350a9f8bf95a29f63d"
-dependencies = [
- "enumflags2",
- "serde",
- "static_assertions",
- "zbus",
- "zbus-lockstep",
- "zbus-lockstep-macros",
- "zbus_names",
- "zvariant",
-]
-
-[[package]]
-name = "atspi-proxies"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2230e48787ed3eb4088996eab66a32ca20c0b67bbd4fd6cdfe79f04f1f04c9fc"
-dependencies = [
- "atspi-common",
- "serde",
- "zbus",
 ]
 
 [[package]]
@@ -505,19 +299,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
  "objc2 0.6.5",
-]
-
-[[package]]
-name = "blocking"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a70e4329df6cb94385eed412ec92375c3cdd8a6e502493d1229b6414e4036dfa"
-dependencies = [
- "async-channel",
- "async-task",
- "futures-io",
- "futures-lite",
- "piper",
 ]
 
 [[package]]
@@ -737,7 +518,7 @@ dependencies = [
 [[package]]
 name = "coroflow"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "futures-core",
  "log",
@@ -774,8 +555,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-client"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "crangram-crypto",
  "crangram-mtproto",
@@ -791,8 +572,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-crypto"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "aes 0.8.4",
  "hmac 0.12.1",
@@ -809,8 +590,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-mtproto"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "crangram-crypto",
  "crangram-tl",
@@ -821,8 +602,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-secret"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "crangram-crypto",
  "crangram-tl",
@@ -833,8 +614,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-tl"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "miniz_oxide 0.8.9",
  "thiserror 2.0.24",
@@ -842,8 +623,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-ui"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "coroflow",
  "crangram-client",
@@ -860,8 +641,8 @@ dependencies = [
 
 [[package]]
 name = "crangram-voip"
-version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=64dc06e422f37c7c9b54397b981e6efaa7f32ac3#64dc06e422f37c7c9b54397b981e6efaa7f32ac3"
+version = "0.1.3"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=331a985b8011e788073dd77cb11fc8ad2bcad56d#331a985b8011e788073dd77cb11fc8ad2bcad56d"
 dependencies = [
  "aes 0.8.4",
  "crangram-crypto",
@@ -1009,10 +790,9 @@ dependencies = [
 [[package]]
 name = "cranpose"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "accesskit_macos",
- "accesskit_unix",
  "accesskit_windows",
  "android-activity",
  "android_logger",
@@ -1052,7 +832,7 @@ dependencies = [
 [[package]]
 name = "cranpose-animation"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-core",
  "cranpose-ui-graphics",
@@ -1061,7 +841,7 @@ dependencies = [
 [[package]]
 name = "cranpose-app-shell"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-core",
  "cranpose-foundation",
@@ -1077,7 +857,7 @@ dependencies = [
 [[package]]
 name = "cranpose-audio"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-services",
  "log",
@@ -1087,7 +867,7 @@ dependencies = [
 [[package]]
 name = "cranpose-capabilities"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "fluent-syntax",
 ]
@@ -1095,7 +875,7 @@ dependencies = [
 [[package]]
 name = "cranpose-core"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "dispatch2",
  "event-listener",
@@ -1116,7 +896,7 @@ dependencies = [
 [[package]]
 name = "cranpose-coroflow"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "coroflow",
  "cranpose-core",
@@ -1128,7 +908,7 @@ dependencies = [
 [[package]]
 name = "cranpose-foundation"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-core",
  "cranpose-macros",
@@ -1143,7 +923,7 @@ dependencies = [
 [[package]]
 name = "cranpose-gl-templates"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-naga",
  "cranpose-shader-passes",
@@ -1152,7 +932,7 @@ dependencies = [
 [[package]]
 name = "cranpose-liquid"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -1168,7 +948,7 @@ dependencies = [
 [[package]]
 name = "cranpose-macros"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1179,7 +959,7 @@ dependencies = [
 [[package]]
 name = "cranpose-naga"
 version = "31.0.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -1205,7 +985,7 @@ dependencies = [
 [[package]]
 name = "cranpose-navigation"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -1217,7 +997,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-common"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -1235,7 +1015,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-pixels"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "bytemuck",
  "cranpose-core",
@@ -1249,7 +1029,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-wgpu"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "bytemuck",
  "cranpose-core",
@@ -1273,7 +1053,7 @@ dependencies = [
 [[package]]
 name = "cranpose-runtime-std"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-core",
  "web-time",
@@ -1282,7 +1062,7 @@ dependencies = [
 [[package]]
 name = "cranpose-services"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-core",
  "cranpose-macros",
@@ -1317,7 +1097,7 @@ dependencies = [
 [[package]]
 name = "cranpose-shader-passes"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-naga",
  "log",
@@ -1326,7 +1106,7 @@ dependencies = [
 [[package]]
 name = "cranpose-shader-precompile"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-gl-templates",
  "cranpose-naga",
@@ -1339,7 +1119,7 @@ dependencies = [
 [[package]]
 name = "cranpose-text"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "ab_glyph_rasterizer",
  "compact_str",
@@ -1359,7 +1139,7 @@ dependencies = [
 [[package]]
 name = "cranpose-tiny-skia"
 version = "0.12.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -1372,7 +1152,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -1394,7 +1174,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui-graphics"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "arrayvec",
  "bytemuck",
@@ -1407,7 +1187,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui-layout"
 version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-core",
  "cranpose-ui-graphics",
@@ -1416,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu"
 version = "31.0.6"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -1445,7 +1225,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core"
 version = "31.0.5"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -1481,7 +1261,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-apple"
 version = "31.0.4"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1489,7 +1269,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-emscripten"
 version = "31.0.4"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1497,7 +1277,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-linux-android-bsd"
 version = "31.0.4"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1505,7 +1285,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-wasm"
 version = "31.0.4"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1513,7 +1293,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-core-deps-windows"
 version = "31.0.4"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
@@ -1521,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-hal"
 version = "31.0.4"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -1577,7 +1357,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-naga-bridge"
 version = "31.0.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "cranpose-naga",
  "wgpu-types",
@@ -1849,7 +1629,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 [[package]]
 name = "desktop-app"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "anyhow",
  "cranpose",
@@ -2159,33 +1939,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "endi"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
-
-[[package]]
-name = "enumflags2"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
-dependencies = [
- "enumflags2_derive",
- "serde",
-]
-
-[[package]]
-name = "enumflags2_derive"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "env_filter"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2217,16 +1970,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
  "parking",
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener",
  "pin-project-lite",
 ]
 
@@ -2345,25 +2088,6 @@ name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
-
-[[package]]
-name = "futures-io"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
-
-[[package]]
-name = "futures-lite"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
-dependencies = [
- "fastrand",
- "futures-core",
- "futures-io",
- "parking",
- "pin-project-lite",
-]
 
 [[package]]
 name = "futures-macro"
@@ -2620,12 +2344,6 @@ dependencies = [
  "hash32 0.3.1",
  "stable_deref_trait",
 ]
-
-[[package]]
-name = "hermit-abi"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hex"
@@ -3175,15 +2893,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "memoffset"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
-dependencies = [
- "autocfg",
-]
-
-[[package]]
 name = "midly"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3674,16 +3383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ordered-stream"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e27344bab6bd370563c941d3bc338c1af8c6b93245abbe4a9a75f7c03a8c41f"
-dependencies = [
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
 name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3797,7 +3496,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "perf-compare-cranpose"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "console_error_panic_hook",
  "cranpose",
@@ -3814,52 +3513,9 @@ dependencies = [
 [[package]]
 name = "perf-data"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=795c0c9652509d8bef6d0e92d141df7e95dd631d#795c0c9652509d8bef6d0e92d141df7e95dd631d"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=ce39516e41eaaf0d0f388881b90a9ad905237ecc#ce39516e41eaaf0d0f388881b90a9ad905237ecc"
 dependencies = [
  "log",
-]
-
-[[package]]
-name = "phf"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
-dependencies = [
- "phf_macros",
- "phf_shared",
- "serde",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
-dependencies = [
- "fastrand",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_macros"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fa8d0ca26d424d27630da600c6624696e7dec8bf7b3b492b383c5dc49e5e085"
-dependencies = [
- "phf_generator",
- "phf_shared",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
-dependencies = [
- "siphasher",
 ]
 
 [[package]]
@@ -3867,17 +3523,6 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
-
-[[package]]
-name = "piper"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c835479a4443ded371d6c535cbfd8d31ad92c5d23ae9770a61bc155e4992a3c1"
-dependencies = [
- "atomic-waker",
- "fastrand",
- "futures-io",
-]
 
 [[package]]
 name = "pkcs1"
@@ -3927,20 +3572,6 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
-]
-
-[[package]]
-name = "polling"
-version = "3.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ef68681b8567f8908e84dbaf3e0ca8d6200671d9c4b6b791b6ced20341465bb"
-dependencies = [
- "cfg-if",
- "concurrent-queue",
- "hermit-abi",
- "pin-project-lite",
- "rustix",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4471,17 +4102,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_repr"
-version = "0.1.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "serdect"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4553,16 +4173,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "signal-hook-registry"
-version = "1.4.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
-dependencies = [
- "errno",
- "libc",
-]
-
-[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4602,12 +4212,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "siphasher"
-version = "1.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "skrifa"
@@ -4970,17 +4574,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "uds_windows"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
-dependencies = [
- "memoffset",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5068,11 +4661,6 @@ name = "uuid"
 version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
-dependencies = [
- "js-sys",
- "serde_core",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "version_check"
@@ -5514,112 +5102,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zbus"
-version = "5.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
-dependencies = [
- "async-broadcast",
- "async-executor",
- "async-io",
- "async-lock",
- "async-process",
- "async-recursion",
- "async-task",
- "async-trait",
- "blocking",
- "enumflags2",
- "event-listener",
- "futures-core",
- "futures-lite",
- "hex",
- "libc",
- "ordered-stream",
- "rustix",
- "serde",
- "serde_repr",
- "tracing",
- "uds_windows",
- "uuid",
- "windows-sys 0.61.2",
- "winnow",
- "zbus_macros",
- "zbus_names",
- "zvariant",
-]
-
-[[package]]
-name = "zbus-lockstep"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6998de05217a084b7578728a9443d04ea4cd80f2a0839b8d78770b76ccd45863"
-dependencies = [
- "zbus_xml",
- "zvariant",
-]
-
-[[package]]
-name = "zbus-lockstep-macros"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10da05367f3a7b7553c8cdf8fa91aee6b64afebe32b51c95177957efc47ca3a0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "zbus-lockstep",
- "zbus_xml",
- "zvariant",
-]
-
-[[package]]
-name = "zbus_macros"
-version = "5.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
- "zbus_names",
- "zvariant",
- "zvariant_utils",
-]
-
-[[package]]
-name = "zbus_names"
-version = "4.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
-dependencies = [
- "serde",
- "winnow",
- "zvariant",
-]
-
-[[package]]
-name = "zbus_xml"
-version = "5.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1586c021a01ca0a9216dcd874e546382e156a5cbab5fab6cb5f10087e22682a"
-dependencies = [
- "serde",
- "winnow",
- "zbus_names",
- "zvariant",
-]
-
-[[package]]
-name = "zcheapstr"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5759,45 +5241,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
 dependencies = [
  "zune-core",
-]
-
-[[package]]
-name = "zvariant"
-version = "5.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
-dependencies = [
- "endi",
- "enumflags2",
- "serde",
- "winnow",
- "zcheapstr",
- "zvariant_derive",
- "zvariant_utils",
-]
-
-[[package]]
-name = "zvariant_derive"
-version = "5.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
- "zvariant_utils",
-]
-
-[[package]]
-name = "zvariant_utils"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde",
- "syn 3.0.10",
- "winnow",
 ]

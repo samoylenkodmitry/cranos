@@ -1246,6 +1246,42 @@ fn a_cancelled_request_keeps_its_memory_until_the_answer() {
     assert!(device().events.is_empty());
 }
 
+/// The queue of the disk sends no interrupt, so the desktop core can sleep only when no answer comes soon.
+#[test]
+fn the_desktop_core_sleeps_only_without_an_answer() {
+    let _machine = boot();
+    device().look = 10_000;
+    let disk = OpenDisk::new(0).unwrap();
+    let mut sleeps = Vec::new();
+    // An answer after 0.1 ms, an answer while other work runs, and one after 2 ms.
+    for (wait, works) in [(100_000, false), (100_000, true), (2 * MS, false)] {
+        let mut data = [0; 4096];
+        let mut request = pin!(background::transfer(&disk, 3 * 4096, &mut data, false));
+        (device().hold, device().held_until) = (Some(2), device().now + wait);
+        assert!(poll(&mut request).is_pending());
+        let mut slept = 0;
+        if works {
+            while !background::poll() {}
+        }
+        loop {
+            if !background::ready_before_idle() {
+                // The timer tick ends the sleep.
+                device().now += 4 * MS;
+                background::poll();
+                slept += 1;
+            }
+            if let Poll::Ready(result) = poll(&mut request) {
+                break result.unwrap();
+            }
+        }
+        sleeps.push(slept);
+        // The core looks one more time at most. Then it can rest.
+        background::ready_before_idle();
+        assert!(!background::ready_before_idle());
+    }
+    assert_eq!(sleeps, [0, 0, 1]);
+}
+
 /// Polls a job like the desktop. Each poll must be short.
 fn finish(mut job: Job) -> (OpenDisk, Result<Vec<u8>, &'static str>, u64) {
     let start = device().now;

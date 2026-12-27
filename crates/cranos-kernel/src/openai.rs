@@ -7,6 +7,10 @@ use cranos_llm::{ChatMessage, ChatRole, ChatToolCall};
 use cranos_runtime::desktop_host_openai_hotpath::{
     JsonArena, JsonRef, parse_qwen_xml_tool_call_into, write_tool_call_id_into,
 };
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    openai_completion_json_cap, openai_sse_content_cap, openai_sse_done_cap, openai_sse_role_cap,
+    openai_sse_tool_call_cap, scan_inline_tool_calls,
+};
 use cranos_runtime::openai_sse::{
     SseToolCall, SseUsage, push_json_escape_strict, write_completion_json_into,
     write_sse_content_chunk_into, write_sse_done_into, write_sse_role_chunk_into,
@@ -414,35 +418,25 @@ pub fn extract_inline_tool_calls(
     id_prefix: u64,
     start_idx: usize,
 ) -> (String, Vec<EmittedToolCall>) {
-    if !text.contains("<tool_call>") {
-        return (String::from(text), Vec::new());
-    }
     let mut visible = String::with_capacity(text.len());
     let mut calls = Vec::new();
-    let mut rest = text;
     let mut idx = start_idx;
-    while let Some(open) = rest.find("<tool_call>") {
-        visible.push_str(&rest[..open]);
-        let after = &rest[open + 11..];
-        let Some(close) = after.find("</tool_call>") else {
-            visible.push_str(&rest[open..]);
-            rest = "";
-            break;
-        };
-        let inner = &after[..close];
-        if let Some((name, arguments_json)) = parse_single_tool_call_body(inner) {
-            let mut id = String::with_capacity(28);
-            write_tool_call_id_into(&mut id, id_prefix, idx);
-            calls.push(EmittedToolCall {
-                id,
-                name,
-                arguments_json,
-            });
-            idx += 1;
-        }
-        rest = &after[close + 12..];
-    }
-    visible.push_str(rest);
+    scan_inline_tool_calls(
+        text,
+        |vis| visible.push_str(vis),
+        |inner| {
+            if let Some((name, arguments_json)) = parse_single_tool_call_body(inner) {
+                let mut id = String::with_capacity(28);
+                write_tool_call_id_into(&mut id, id_prefix, idx);
+                calls.push(EmittedToolCall {
+                    id,
+                    name,
+                    arguments_json,
+                });
+                idx += 1;
+            }
+        },
+    );
     (visible, calls)
 }
 
@@ -482,7 +476,13 @@ pub fn format_completion_json(
         name: "",
         arguments_json: "",
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(openai_completion_json_cap(
+        req_id.len(),
+        model.len(),
+        content.len(),
+        tool_calls.len(),
+        token_ids.map_or(0, <[u32]>::len),
+    ));
     if tool_calls.is_empty() {
         write_completion_json_into(
             &mut out,
@@ -541,14 +541,15 @@ pub fn format_completion_json(
 
 /// Formats the initial SSE chunk announcing `delta.role = "assistant"`.
 pub fn format_sse_role_chunk(req_id: &str, created: u64, model: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(openai_sse_role_cap(req_id.len(), model.len()));
     write_sse_role_chunk_into(&mut out, req_id, created, model);
     out
 }
 
 /// Formats one incremental SSE `delta.content` chunk.
 pub fn format_sse_content_chunk(req_id: &str, created: u64, model: &str, text: &str) -> String {
-    let mut out = String::new();
+    let mut out =
+        String::with_capacity(openai_sse_content_cap(req_id.len(), model.len(), text.len()));
     write_sse_content_chunk_into(&mut out, req_id, created, model, text);
     out
 }
@@ -561,7 +562,13 @@ pub fn format_sse_tool_call_chunk(
     tc_index: usize,
     tc: &EmittedToolCall,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(openai_sse_tool_call_cap(
+        req_id.len(),
+        model.len(),
+        tc.id.len(),
+        tc.name.len(),
+        tc.arguments_json.len(),
+    ));
     write_sse_tool_call_chunk_into(
         &mut out,
         req_id,
@@ -585,7 +592,11 @@ pub fn format_sse_done(
     finish_reason: &str,
     usage: Option<UsageStats>,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(openai_sse_done_cap(
+        req_id.len(),
+        model.len(),
+        usage.is_some(),
+    ));
     write_sse_done_into(
         &mut out,
         req_id,

@@ -6,6 +6,10 @@ use cranos_shell::controls::ToggleButton;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    TaskInvokeSummary, write_task_invoke_action_into, write_task_published_action_into,
+    write_task_removed_into, write_task_toggle_tag_into, write_task_window_detail_into,
+};
 use cranos_runtime::kernel_services_hotpath::{
     truncate_task_label_prefix, write_task_actions_into, write_task_list_into,
     write_task_sources_into, write_task_window_numbers_into,
@@ -182,9 +186,11 @@ fn apply_only(r: &mut Registry, name: &str, action: Action<'_>) -> Result<(), &'
 
 fn apply(r: &mut Registry, name: &str, action: Action<'_>) -> Result<String, &'static str> {
     apply_only(r, name, action)?;
-    Ok(r.get(name)
-        .map(Task::report)
-        .unwrap_or_else(|_| format!("removed {name}")))
+    Ok(r.get(name).map(Task::report).unwrap_or_else(|_| {
+        let mut out = String::with_capacity(8 + name.len());
+        write_task_removed_into(&mut out, name);
+        out
+    }))
 }
 
 fn entry(task: &Task) -> Entry {
@@ -300,7 +306,9 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
         "publish_action" => {
             let key = if name.is_empty() { "default" } else { name };
             let id = publish_action(key, key, key, source, true)?;
-            return Ok(format!("published action_id={} key={key}", id.0));
+            let mut out = String::with_capacity(32 + key.len());
+            write_task_published_action_into(&mut out, id.0, key);
+            return Ok(out);
         }
         "invoke_action" => {
             let id = if let Ok(raw) = name.parse::<u64>() {
@@ -312,14 +320,18 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
             };
             let open_surface = source.eq_ignore_ascii_case("open");
             let launch = invoke_action(id, ActionCaller::Chat, open_surface)?;
-            return Ok(format!(
-                "action_id={} task={} instance={} reused_sampler={} visible={}",
-                launch.action_id.0,
-                launch.task_name,
-                launch.instance.0,
-                launch.reused_sampler,
-                launch.surface.is_some()
-            ));
+            let mut out = String::with_capacity(72 + launch.task_name.len());
+            write_task_invoke_action_into(
+                &mut out,
+                TaskInvokeSummary {
+                    action_id: launch.action_id.0,
+                    task: &launch.task_name,
+                    instance: launch.instance.0,
+                    reused_sampler: launch.reused_sampler,
+                    visible: launch.surface.is_some(),
+                },
+            );
+            return Ok(out);
         }
         "query" => return registry().get(name).map(Task::report),
         "run" => {
@@ -346,12 +358,14 @@ pub fn TaskLauncher(revision: u64) {
     let _ = revision;
     let tasks: Vec<_> =
         registry().tasks().iter().map(|t| (t.name().to_owned(), t.surface().is_some(), t.status().handle)).collect();
-    for row in tasks.chunks(3).map(<[_]>::to_vec) {
+    let mut iter = tasks.into_iter();
+    while let Some(first) = iter.next() {
+        let row = [Some(first), iter.next(), iter.next()];
         Row(
             Modifier::empty().fill_max_width(),
             RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
             move || {
-                for (name, visible, handle) in &row {
+                for (name, visible, handle) in row.iter().flatten() {
                     let handle = *handle;
                     let label = match truncate_task_label_prefix(name) {
                         Some(prefix) => {
@@ -362,7 +376,9 @@ pub fn TaskLauncher(revision: u64) {
                         }
                         None => name.clone(),
                     };
-                    ToggleButton(format!("task:{handle}"), label, *visible, move || {
+                    let mut tag = String::with_capacity(26);
+                    write_task_toggle_tag_into(&mut tag, handle);
+                    ToggleButton(tag, label, *visible, move || {
                         let _ = crate::applications::open(handle);
                     });
                 }
@@ -403,10 +419,12 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
             let mut numbers = String::with_capacity(48);
             write_task_window_numbers_into(latest, peak, program.sensor.unit(), &mut numbers);
             let stop = Rc::new(move || view_action(id, Action::Stop));
+            let mut detail = String::with_capacity(program.sensor.key().len() + 20);
+            write_task_window_detail_into(&mut detail, program.sensor.key(), program.mean);
             let window = AppWindow {
                 id: name.clone(),
                 title: name.clone(),
-                detail: format!("{}, mean of {}", program.sensor.key(), program.mean),
+                detail,
                 state,
                 active: front == Some(state),
                 limits: None,

@@ -1,13 +1,16 @@
 //! Cooperative disk work for Kiwix, file search indexing, and built-in terminal commands.
 use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    write_tools_found_archives_into, write_tools_indexing_status_into,
+    write_tools_prefixed_status_into,
+};
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     select_default_kiwix_archive, write_json_error_strict_into, write_kiwix_open_status_into,
     write_kiwix_search_status_into, write_search_indexed_status_into,
@@ -16,7 +19,7 @@ use cranos_runtime::kernel_apps_bridge_hotpath::{
 use crate::read_later::Look;
 use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiShared};
-use crate::{desktop, net, search_index, ui_kit, zim};
+use crate::{desktop, net, search_index, zim};
 
 enum KiwixUiOutcome {
     Discover {
@@ -80,7 +83,8 @@ static HTTP_QUEUE: SpinMutex<VecDeque<HttpJob>> = SpinMutex::new(VecDeque::new()
 pub fn kiwix_discover(shared: &Rc<RefCell<UiShared>>, force: bool) {
     {
         let mut s = shared.borrow_mut();
-        s.kiwix.status = String::from("Scanning archives...");
+        s.kiwix.status.clear();
+        s.kiwix.status.push_str("Scanning archives...");
         s.notify();
     }
     KIWIX_UI.lock().start(async move {
@@ -107,7 +111,8 @@ pub fn kiwix_discover_silent(force: bool) {
 pub fn kiwix_search(shared: &Rc<RefCell<UiShared>>, query: String, archive: String, mode: String) {
     {
         let mut s = shared.borrow_mut();
-        s.kiwix.status = String::from("Searching...");
+        s.kiwix.status.clear();
+        s.kiwix.status.push_str("Searching...");
         s.notify();
     }
     KIWIX_UI.lock().start(async move {
@@ -126,7 +131,8 @@ pub fn kiwix_open(
 ) {
     {
         let mut s = shared.borrow_mut();
-        s.kiwix.status = String::from("Loading article...");
+        s.kiwix.status.clear();
+        s.kiwix.status.push_str("Loading article...");
         s.notify();
     }
     KIWIX_UI.lock().start(async move {
@@ -143,7 +149,7 @@ pub fn kiwix_open(
 pub fn start_search_index(shared: &Rc<RefCell<UiShared>>, path: String) {
     {
         let mut s = shared.borrow_mut();
-        s.files.status = format!("Indexing {path}...");
+        write_tools_indexing_status_into(&mut s.files.status, &path);
         s.files.reading = true;
         s.notify();
     }
@@ -333,26 +339,25 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                 update_status,
             } => {
                 if s.kiwix.catalog.is_empty() {
-                    s.kiwix.selected_archive = String::from(select_default_kiwix_archive(
+                    let default = select_default_kiwix_archive(
                         list.iter().map(|z| z.filename.as_str()),
-                    ));
+                    );
+                    s.kiwix.selected_archive.clear();
+                    s.kiwix.selected_archive.push_str(default);
                 }
                 if update_status {
-                    s.kiwix.status =
-                        format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
+                    write_tools_found_archives_into(&mut s.kiwix.status, list.len());
                 }
                 s.kiwix.catalog = list;
             }
             KiwixUiOutcome::Search(Ok((hits, used, us))) => {
-                let mut status = String::with_capacity(48 + used.len());
-                write_kiwix_search_status_into(&mut status, hits.len(), us, &used);
-                s.kiwix.status = status;
+                write_kiwix_search_status_into(&mut s.kiwix.status, hits.len(), us, &used);
                 s.kiwix.hits = hits;
                 s.kiwix.article_text.clear();
                 s.scroll_app_to_top(desktop::AppId::Kiwix);
             }
             KiwixUiOutcome::Search(Err(e)) => {
-                s.kiwix.status = format!("Error: {}", e);
+                write_tools_prefixed_status_into(&mut s.kiwix.status, "Error: ", &e);
             }
             KiwixUiOutcome::Open {
                 result: Ok((art, us)),
@@ -372,16 +377,15 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                     }
                     s.kiwix.history.push((pa, pp, pt));
                 }
-                s.kiwix.selected_archive = art.archive.clone();
+                s.kiwix.selected_archive.clear();
+                s.kiwix.selected_archive.push_str(&art.archive);
                 s.kiwix.article_title = art.title;
                 s.kiwix.article_archive = art.archive;
                 s.kiwix.article_path = art.path;
                 s.kiwix.article_text = art.content;
                 s.kiwix.article_offset = art.offset;
                 s.kiwix.article_total = art.total_chars;
-                let mut status = String::with_capacity(48);
-                write_kiwix_open_status_into(&mut status, is_back, us, art.total_chars);
-                s.kiwix.status = status;
+                write_kiwix_open_status_into(&mut s.kiwix.status, is_back, us, art.total_chars);
                 s.scroll_app_to_top(desktop::AppId::Kiwix);
             }
             KiwixUiOutcome::Open {
@@ -390,7 +394,7 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                 ..
             } => {
                 if !is_back {
-                    s.kiwix.status = format!("Read error: {}", e);
+                    write_tools_prefixed_status_into(&mut s.kiwix.status, "Read error: ", &e);
                 }
             }
         }
@@ -407,15 +411,18 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         s.files.reading = false;
         match result {
             Ok(st) => {
-                let mut status = String::with_capacity(40 + st.root.len());
-                write_search_indexed_status_into(&mut status, st.docs, &st.root, st.elapsed_ms);
-                s.files.status = status;
+                write_search_indexed_status_into(
+                    &mut s.files.status,
+                    st.docs,
+                    &st.root,
+                    st.elapsed_ms,
+                );
                 if rerun && !s.files.search_query.trim().is_empty() {
                     s.actions.push(UiAction::FilesQuery);
                 }
             }
             Err(e) => {
-                s.files.status = format!("Index error: {}", e);
+                write_tools_prefixed_status_into(&mut s.files.status, "Index error: ", &e);
             }
         }
         s.notify();

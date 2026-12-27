@@ -8,6 +8,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    AdbSyncStatusBuf, adb_next_stream_id, adb_rsa_pub_exponent_le, adb_sync_chunk_cap,
+    remaining_timeout_ms, utf8_vec_to_string_lossy, write_adb_banner_lossy_into,
+};
 use cranos_runtime::kernel_aux_hotpath::{
     AdbStatusView, encode_sync_data_into, encode_sync_send_into, write_adb_status_json_into,
 };
@@ -108,16 +112,14 @@ fn parse_key_pair(
         let trimmed = core::str::from_utf8(raw_pub)
             .map_err(|_| String::from("adbkey.pub is not UTF-8"))?
             .trim();
-        let mut out = trimmed.as_bytes().to_vec();
+        let mut out = Vec::with_capacity(trimmed.len() + 1);
+        out.extend_from_slice(trimmed.as_bytes());
         out.push(0);
         out
     } else {
         let n_be = private.n().to_bytes_be();
         let e_le = private.e().to_bytes_le();
-        let mut e_buf = [0u8; 4];
-        let copy_len = e_le.len().min(4);
-        e_buf[..copy_len].copy_from_slice(&e_le[..copy_len]);
-        let exp = u32::from_le_bytes(e_buf);
+        let exp = adb_rsa_pub_exponent_le(&e_le);
         encode_android_rsa_pubkey(&n_be, exp, "cranos@baremetal").map_err(String::from)?
     };
     Ok(AdbKeyMaterial {
@@ -225,13 +227,11 @@ fn read_exact_into(dst: &mut [u8], timeout_ms: u64) -> Result<(), String> {
     let mut zero_packets = 0u8;
     let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
     while got < len {
-        let now = crate::cpu::now_nanos();
-        if now >= deadline {
+        let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
             let mut msg = String::new();
             write_adb_read_timeout_err_into(got, len, &mut msg);
             return Err(msg);
-        }
-        let rem_ms = ((deadline - now) / 1_000_000).max(1);
+        };
         let n = crate::xhci::adb_read(&mut dst[got..], rem_ms)?;
         if n == 0 {
             // Android adbd / FunctionFS may emit a trailing USB ZLP after a payload
@@ -328,8 +328,7 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
     let mut tokens_seen = 0u32;
     let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
     loop {
-        let now = crate::cpu::now_nanos();
-        if now >= deadline {
+        let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
             let mut msg = String::new();
             if sent_pub {
                 msg.push_str("awaiting USB debugging authorization tap on device");
@@ -338,8 +337,7 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
             }
             st.last_error = msg.clone();
             return Err(msg);
-        }
-        let rem_ms = ((deadline - now) / 1_000_000).max(1);
+        };
         let hdr = match recv_pkt_into(&mut st.rx_scratch, ADB_MAX_DATA, rem_ms) {
             Ok(v) => v,
             Err(err) => {
@@ -358,9 +356,7 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
         match hdr.command {
             A_CNXN => {
                 st.max_data = hdr.arg1.clamp(4096, ADB_MAX_DATA);
-                st.banner = String::from_utf8_lossy(&st.rx_scratch)
-                    .trim_matches('\0')
-                    .into();
+                write_adb_banner_lossy_into(&st.rx_scratch, &mut st.banner);
                 if sig_idx > 0 && sig_idx <= st.keys.len() {
                     st.active_key_idx = sig_idx - 1;
                 } else {
@@ -450,7 +446,7 @@ fn open_stream_locked(
     timeout_ms: u64,
 ) -> Result<(u32, u32), String> {
     let local_id = st.next_local_id;
-    st.next_local_id = st.next_local_id.wrapping_add(1).max(1);
+    st.next_local_id = adb_next_stream_id(st.next_local_id);
     let raw = dest.as_bytes();
     if raw.len() < 256 {
         let mut stack_payload = [0u8; 256];
@@ -466,13 +462,11 @@ fn open_stream_locked(
 
     let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
     loop {
-        let now = crate::cpu::now_nanos();
-        if now >= deadline {
+        let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
             let mut msg = String::new();
             write_storage_text_parts_into("ADB OPEN '", dest, "' timed out", &mut msg);
             return Err(msg);
-        }
-        let rem_ms = ((deadline - now) / 1_000_000).max(1);
+        };
         let max_data = st.max_data;
         let hdr = recv_pkt_into(&mut st.rx_scratch, max_data, rem_ms)?;
         match hdr.command {
@@ -514,12 +508,10 @@ pub fn shell(cmd: &str, timeout_ms: u64) -> Result<String, String> {
     let max_data = st.max_data;
     let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms.max(500) * 1_000_000);
     loop {
-        let now = crate::cpu::now_nanos();
-        if now >= deadline {
+        let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
             let _ = send_pkt(A_CLSE, local_id, remote_id, &[], out_mps, 1_000);
             break;
-        }
-        let rem_ms = ((deadline - now) / 1_000_000).max(1);
+        };
         let hdr = match recv_pkt_into(&mut st.rx_scratch, max_data, rem_ms) {
             Ok(v) => v,
             Err(_) if !out.is_empty() => {
@@ -544,7 +536,7 @@ pub fn shell(cmd: &str, timeout_ms: u64) -> Result<String, String> {
             _ => {}
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(utf8_vec_to_string_lossy(out))
 }
 
 fn sync_write_and_ack(
@@ -563,11 +555,9 @@ fn sync_write_and_ack(
         send_pkt(A_WRTE, local_id, remote_id, chunk, out_mps, timeout_ms)?;
         let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
         loop {
-            let now = crate::cpu::now_nanos();
-            if now >= deadline {
+            let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
                 return Err(String::from("ADB sync WRTE ACK timed out"));
-            }
-            let rem_ms = ((deadline - now) / 1_000_000).max(1);
+            };
             let hdr = recv_pkt_into(rx_scratch, max_data, rem_ms)?;
             if hdr.command == A_OKAY && hdr.arg1 == local_id {
                 break;
@@ -607,7 +597,7 @@ pub fn push_bytes(
             5_000,
         )?;
 
-        let chunk_cap = SYNC_DATA_MAX.min((max_data as usize).saturating_sub(8).max(4096));
+        let chunk_cap = adb_sync_chunk_cap(max_data, SYNC_DATA_MAX);
         sync_pkt.reserve(8 + chunk_cap.min(data.len()));
         let mut off = 0usize;
         while off < data.len() {
@@ -636,16 +626,14 @@ pub fn push_bytes(
             5_000,
         )?;
 
-        // Read sync status reply (OKAY / FAIL).
-        let mut status_buf = Vec::with_capacity(64);
+        // Read sync status reply (OKAY / FAIL) on stack without heap allocation.
+        let mut status_buf = AdbSyncStatusBuf::new();
         let deadline = crate::cpu::now_nanos().saturating_add(10_000 * 1_000_000);
         while status_buf.len() < 8 {
-            let now = crate::cpu::now_nanos();
-            if now >= deadline {
+            let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
                 let _ = send_pkt(A_CLSE, local_id, remote_id, &[], out_mps, 1_000);
                 return Err(String::from("ADB sync status timed out"));
-            }
-            let rem_ms = ((deadline - now) / 1_000_000).max(1);
+            };
             let hdr = recv_pkt_into(&mut rx_scratch, max_data, rem_ms)?;
             if hdr.command == A_WRTE && hdr.arg1 == local_id {
                 status_buf.extend_from_slice(&rx_scratch);
@@ -664,7 +652,7 @@ pub fn push_bytes(
             2_000,
         );
         let _ = send_pkt(A_CLSE, local_id, remote_id, &[], out_mps, 1_000);
-        parse_sync_status(&status_buf)?;
+        parse_sync_status(status_buf.as_slice())?;
         Ok(data.len())
     })();
 

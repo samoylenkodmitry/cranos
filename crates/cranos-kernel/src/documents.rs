@@ -7,6 +7,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::document::{SECRET_FILE_NAME, grant_number};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    StackBindingQueue, document_rpc_path_capacity, format_esp_secret_path_stack,
+};
 use cranos_runtime::kernel_session_docs_hotpath::{
     format_document_old_bridge_toast_into, format_document_status_into, format_document_taken_into,
     format_prefixed_text_into, format_service_rel_path_into, host_vfs_service_parts,
@@ -98,14 +101,22 @@ pub fn number_of(host_path: &str) -> u64 {
 fn secret() -> [u8; 32] {
     static SECRET: SpinMutex<Option<[u8; 32]>> = SpinMutex::new(None);
     *SECRET.lock().get_or_insert_with(|| {
-        let mut path = String::new();
-        format_prefixed_text_into("/esp/EFI/cranos/", SECRET_FILE_NAME, &mut path);
-        if let Some(stored) = crate::fat32::read_file(&path, 33).ok().and_then(|file| file.try_into().ok()) {
+        let mut stack = [0u8; 64];
+        let mut heap_path = String::new();
+        let path: &str = match format_esp_secret_path_stack(SECRET_FILE_NAME, &mut stack) {
+            Some(p) => p,
+            None => {
+                heap_path.reserve(16 + SECRET_FILE_NAME.len());
+                format_prefixed_text_into("/esp/EFI/cranos/", SECRET_FILE_NAME, &mut heap_path);
+                &heap_path
+            }
+        };
+        if let Some(stored) = crate::fat32::read_file(path, 33).ok().and_then(|file| file.try_into().ok()) {
             return stored;
         }
         let mut secret = [0; 32];
         if getrandom::fill(&mut secret).is_ok()
-            && let Err(reason) = crate::fat32::save(&path, &secret)
+            && let Err(reason) = crate::fat32::save(path, &secret)
         {
             crate::kprintln!("[documents] the secret for addresses is new after each start: {reason}");
         }
@@ -115,11 +126,13 @@ fn secret() -> [u8; 32] {
 
 /// Tells the person what the program can do with the file.
 pub fn status(path: &str, program: &str, access: &Access) -> String {
-    let mut out = String::new();
     let why = match access {
         Access::Read(why) => Some(why.as_str()),
         _ => None,
     };
+    let mut out = String::with_capacity(
+        path.len() + program.len() + why.map_or(0, str::len) + 48,
+    );
     format_document_status_into(path, program, why, &mut out);
     out
 }
@@ -129,7 +142,7 @@ pub fn status(path: &str, program: &str, access: &Access) -> String {
 fn taken(target: &HostVfsTarget, guest: Option<Binding>) -> Option<String> {
     let writer = vfs_ro::writer_of(target).filter(|writer| Some(*writer) != guest)?;
     let label = live_window::trusted_label(writer, 0);
-    let mut out = String::new();
+    let mut out = String::with_capacity(label.len() + 48);
     format_document_taken_into(&label, &mut out);
     Some(out)
 }
@@ -157,7 +170,7 @@ const MAX_CLEAN: usize = 64;
 
 struct Queue {
     /// Guests with an older bridge. The person already read that the program can change the file.
-    old: Vec<Binding>,
+    old: StackBindingQueue<16>,
     /// The last change of a document ended after the person took the right back.
     ended: bool,
     clean: VecDeque<Clean>,
@@ -165,8 +178,12 @@ struct Queue {
 }
 
 /// The processors of guests take this lock too. Its holder takes no other lock.
-static QUEUE: SpinMutex<Queue> =
-    SpinMutex::new(Queue { old: Vec::new(), ended: false, clean: VecDeque::new(), ticket: None });
+static QUEUE: SpinMutex<Queue> = SpinMutex::new(Queue {
+    old: StackBindingQueue::new(),
+    ended: false,
+    clean: VecDeque::new(),
+    ticket: None,
+});
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// The first message said that the program can change the file. This one corrects it.
@@ -213,15 +230,15 @@ pub fn poll(shared: &Shared) -> bool {
     let (old, ended) = {
         let mut queue = QUEUE.lock();
         BUSY.store(!queue.clean.is_empty(), Ordering::Release);
-        (core::mem::take(&mut queue.old), core::mem::take(&mut queue.ended))
+        (queue.old.take_all(), core::mem::take(&mut queue.ended))
     };
     if ended {
         shared.borrow_mut().notify();
     }
-    for &guest in &old {
+    for guest in old.iter() {
         let mut s = shared.borrow_mut();
         let label = live_window::trusted_label(guest, 0);
-        let mut text = String::new();
+        let mut text = String::with_capacity(label.len() + OLD_BRIDGE.len() + 4);
         format_document_old_bridge_toast_into(&label, OLD_BRIDGE, &mut text);
         s.desktop.show_toast(text, now_nanos());
         s.notify();
@@ -269,12 +286,12 @@ fn poll_clean() {
     let base = job.folder.len() as u32;
     let next = match &mut job.work {
         Work::Remove(names) => names.pop().map(|name| {
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity(document_rpc_path_capacity(&job.folder, &name));
             join_folder_child_bytes_into(&job.folder, &name, &mut bytes);
             (OP_UNLINK, 0, bytes, base)
         }),
         Work::Check { document, .. } => {
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity(document_rpc_path_capacity(&job.folder, document));
             join_folder_child_bytes_into(&job.folder, document, &mut bytes);
             Some((OP_STAT, 0, bytes, base))
         }
@@ -296,7 +313,7 @@ fn keep(job: Clean, ticket: Option<RpcTicket>) {
 
 /// Splits a file on a volume into the volume, the folder in the service and the name.
 pub fn place(target: &HostVfsTarget) -> Option<(String, String, String)> {
-    let mut folder = String::new();
+    let mut folder = String::with_capacity(64);
     let (vol, name) = split_service_document_place(target, &mut folder)?;
     Some((String::from(vol), folder, String::from(name)))
 }

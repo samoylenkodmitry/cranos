@@ -6,7 +6,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -18,6 +17,9 @@ use cranos_runtime::host_desktop::DesktopPixelFormat;
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     set_rgbx_alpha_opaque_in_place, swizzle_bgrx_to_rgba_in_place, write_capture_filename_into,
     write_lowercase_ext_into, write_string_map_json_into,
+};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    write_prefixed_display_into, write_prefixed_str_into,
 };
 use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranpose_services::{
@@ -95,7 +97,11 @@ fn capture_framebuffer_rgba_bitmap() -> Result<ImageBitmap, String> {
         DesktopPixelFormat::Bgrx8 => swizzle_bgrx_to_rgba_in_place(&mut pixels),
         DesktopPixelFormat::Rgbx8 => set_rgbx_alpha_opaque_in_place(&mut pixels),
     }
-    ImageBitmap::from_rgba8(w, h, pixels).map_err(|e| format!("bitmap build failed: {e}"))
+    ImageBitmap::from_rgba8(w, h, pixels).map_err(|e| {
+        let mut msg = String::with_capacity(48);
+        write_prefixed_display_into(&mut msg, "bitmap build failed: ", &e);
+        msg
+    })
 }
 
 struct CranosScreenCapture;
@@ -292,7 +298,9 @@ pub fn take_cached_capture(uri: &str) -> Result<ImageBitmap, String> {
     {
         return Ok(bmp);
     }
-    Err(format!("capture image unavailable: {uri}"))
+    let mut msg = String::with_capacity(27 + uri.len());
+    write_prefixed_str_into(&mut msg, "capture image unavailable: ", uri);
+    Err(msg)
 }
 
 /// Encodes an RGBA8 [`ImageBitmap`] as PNG and publishes it to the CranOS host clipboard.

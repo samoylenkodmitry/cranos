@@ -9,6 +9,9 @@ use alloc::vec::Vec;
 use core::future::Future;
 
 use cranos_runtime::checkpoint;
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    TcpOooQueue, parse_tcp_mss_opt, push_rx_bounded,
+};
 use cranos_runtime::kernel_core_loop_hotpath::{
     encode_dns_a_query_into, write_tcp_endpoint_error_into,
 };
@@ -28,8 +31,6 @@ const MAX_CLIENT_TCP_RX_BYTES: usize = 512 * 1024;
 const MAX_CLIENT_TCP_TX_QUEUE: usize = 64 * 1024;
 const TCP_TX_RTO_NS: u64 = 350_000_000;
 const TCP_TX_MAX_RETRIES: u8 = 8;
-const MAX_CLIENT_TCP_OOO_SEGS: usize = 32;
-const MAX_CLIENT_TCP_OOO_WINDOW: usize = 131_072;
 
 struct ClientDnsSlot {
     id: u64,
@@ -70,45 +71,28 @@ struct ClientTcpSlot {
     peer_mss: usize,
     rx_buf: Vec<u8>,
     rx_pos: usize,
-    ooo: Vec<(u32, Vec<u8>)>,
+    ooo: TcpOooQueue,
     fin_seq: Option<u32>,
     peer_closed: bool,
 }
 
 impl ClientTcpSlot {
     fn drain_ooo(&mut self) {
-        loop {
-            let mut progressed = false;
-            let mut i = 0usize;
-            while i < self.ooo.len() {
-                let diff = self.ooo[i].0.wrapping_sub(self.peer_seq) as i32;
-                if diff <= 0 {
-                    let (_, seg) = self.ooo.swap_remove(i);
-                    let overlap = (-diff) as usize;
-                    if overlap < seg.len() {
-                        let tail = &seg[overlap..];
-                        self.push_rx(tail);
-                        self.peer_seq = self.peer_seq.wrapping_add(tail.len() as u32);
-                        progressed = true;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
+        let _ = self.ooo.drain_into(
+            &mut self.peer_seq,
+            &mut self.rx_buf,
+            &mut self.rx_pos,
+            MAX_CLIENT_TCP_RX_BYTES,
+        );
     }
 
     fn push_rx(&mut self, bytes: &[u8]) {
-        let unread = self.rx_buf.len().saturating_sub(self.rx_pos);
-        let avail = MAX_CLIENT_TCP_RX_BYTES.saturating_sub(unread);
-        if avail == 0 {
-            return;
-        }
-        let take = bytes.len().min(avail);
-        self.rx_buf.extend_from_slice(&bytes[..take]);
+        let _ = push_rx_bounded(
+            &mut self.rx_buf,
+            &mut self.rx_pos,
+            bytes,
+            MAX_CLIENT_TCP_RX_BYTES,
+        );
     }
 
     fn take_rx(&mut self, out: &mut [u8]) -> usize {
@@ -148,34 +132,6 @@ impl ClientPool {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         id
     }
-}
-
-fn parse_tcp_mss(tcp: &[u8]) -> usize {
-    let mut peer_mss = TCP_MSS;
-    let doff = ((tcp[12] >> 4) as usize) * 4;
-    if doff > 20 && doff <= tcp.len() {
-        let opts = &tcp[20..doff];
-        let mut o = 0usize;
-        while o < opts.len() {
-            match opts[o] {
-                0 => break,
-                1 => o += 1,
-                k if o + 1 < opts.len() => {
-                    let ol = opts[o + 1] as usize;
-                    if ol < 2 || o + ol > opts.len() {
-                        break;
-                    }
-                    if k == 2 && ol == 4 {
-                        let m = u16::from_be_bytes([opts[o + 2], opts[o + 3]]) as usize;
-                        peer_mss = m.clamp(536, TCP_MSS);
-                    }
-                    o += ol;
-                }
-                _ => break,
-            }
-        }
-    }
-    peer_mss
 }
 
 impl NetStack {
@@ -275,7 +231,7 @@ impl NetStack {
                             slot.our_seq = expected_ack;
                             slot.highest_ack = expected_ack;
                             slot.peer_seq = pseq;
-                            slot.peer_mss = parse_tcp_mss(tcp);
+                            slot.peer_mss = parse_tcp_mss_opt(tcp, TCP_MSS);
                             slot.state = ClientTcpState::Established;
                             Some((slot.tuple, slot.our_seq, slot.peer_seq))
                         } else {
@@ -337,14 +293,13 @@ impl NetStack {
                                     } else {
                                         need_ack = true;
                                     }
-                                } else if (diff as usize) < MAX_CLIENT_TCP_OOO_WINDOW
-                                    && slot.ooo.len() < MAX_CLIENT_TCP_OOO_SEGS
-                                    && unread.saturating_add(diff as usize).saturating_add(data.len())
-                                        <= MAX_CLIENT_TCP_RX_BYTES
-                                {
-                                    if !slot.ooo.iter().any(|(s, _)| *s == rseq) {
-                                        slot.ooo.push((rseq, data.to_vec()));
-                                    }
+                                } else if slot.ooo.insert(
+                                    rseq,
+                                    slot.peer_seq,
+                                    data,
+                                    unread,
+                                    MAX_CLIENT_TCP_RX_BYTES,
+                                ) {
                                     need_ack = true;
                                 }
                             }
@@ -717,7 +672,7 @@ impl AsyncTcpStream {
                 peer_mss: TCP_MSS,
                 rx_buf: Vec::new(),
                 rx_pos: 0,
-                ooo: Vec::new(),
+                ooo: TcpOooQueue::new(),
                 fin_seq: None,
                 peer_closed: false,
             });
@@ -1027,7 +982,9 @@ impl AsyncTcpStream {
             return Err(TcpNonblockErr::WouldBlock);
         }
         if self.tx_pos >= 16_384 {
-            self.tx_buf.drain(..self.tx_pos);
+            let rem = self.tx_buf.len() - self.tx_pos;
+            self.tx_buf.copy_within(self.tx_pos.., 0);
+            self.tx_buf.truncate(rem);
             self.tx_pos = 0;
         }
         let accept = data.len().min(avail);

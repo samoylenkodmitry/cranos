@@ -16,7 +16,8 @@ use cranos_runtime::kernel_core_loop_hotpath::{
     LocalTimeStatusSnapshot, write_local_time_status_json_into, write_menu_clock_text_into,
     write_utc_datetime_into, write_zone_label_into,
 };
-use cranos_runtime::sntp::{self, Judge, NetworkClock, SntpSample};
+use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::append_local_time_source_text_into;
+use cranos_runtime::sntp::{Judge, NetworkClock, SntpSample};
 use cranos_runtime::time_zone::{self, DateTime, Zone};
 use cranos_runtime::unix_clock::UnixClock;
 use cranos_runtime::vfs_bridge::{OP_READDIR, OP_READLINK, STATUS_OK};
@@ -286,8 +287,17 @@ pub fn guest_answer(question: u64) -> u64 {
 /// Text of the settings about the source of the time.
 pub fn source_text() -> String {
     let answer = NETWORK_CLOCK.lock().sample().map(|sample| sample.unix_secs());
-    let at = answer.map(|at| system_config::time().clock.time(&DateTime::local(at, zone())));
-    sntp::source_text(system_config::time().network, !NO_SERVERS.load(Ordering::Relaxed), at.as_deref())
+    let cfg = system_config::time();
+    let answer_local = answer.map(|at| DateTime::local(at, zone()));
+    let mut out = String::with_capacity(80);
+    append_local_time_source_text_into(
+        cfg.network,
+        !NO_SERVERS.load(Ordering::Relaxed),
+        answer_local.as_ref(),
+        cfg.clock,
+        &mut out,
+    );
+    out
 }
 
 /// `net.cfg` turns the time servers off.

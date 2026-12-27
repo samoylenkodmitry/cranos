@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use std::net::Ipv4Addr;
 
 use cranos_runtime::audio::{AudioConfig, OutputSink};
+use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::vr_menu_json_buffer_cap;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     vr_floor_height_cm_from_offset_mm, vr_scale_pct_from_f32, write_prefixed_err_into,
     write_vr_desktop_label_into, write_vr_lan_label_into, write_vr_pairing_title_into,
@@ -100,7 +101,7 @@ pub fn save_vr_settings(settings: &AppSettings) -> Result<(), String> {
         .and_then(|bytes| String::from_utf8(bytes).ok());
     let text = settings.file_text(existing.as_deref())?;
     fat32::save(VR_SETTINGS_ESP_PATH, text.as_bytes()).map_err(|e| {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(34 + e.len());
         write_prefixed_err_into(&mut msg, "ESP CranVR settings write failed: ", e);
         msg
     })
@@ -373,7 +374,16 @@ pub fn build_menu_json(
             val["pages"] = pages_val;
         }
     }
-    serde_json::to_string(&val).unwrap_or_default()
+    let cap = vr_menu_json_buffer_cap(
+        pending_approval.is_some(),
+        model.games.len(),
+        model.desktop_windows.len(),
+    );
+    let mut buf = Vec::with_capacity(cap);
+    match serde_json::to_writer(&mut buf, &val) {
+        Ok(()) => String::from_utf8(buf).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Builds a [`LinkSnapshot`] from live session state for [`crate::vr_bench::RecommendBench`].

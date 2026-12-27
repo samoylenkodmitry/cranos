@@ -9,13 +9,15 @@
 //! writes one GPFIFO entry, rings the `NV_USERMODE` doorbell, and awaits one sysmem semaphore.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use core::task::Poll;
 use cranos_llm::Model;
+use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::{
+    append_invalid_q8_len_err_into, append_vram_shortfall_err_into,
+};
 use cranos_runtime::nvgpu_host_hotpath::write_dense_llm_status_line_into;
 
 mod forward;
@@ -210,19 +212,23 @@ fn f32_slab_bytes(len: usize) -> u64 {
 }
 
 #[inline]
-fn q8_slab_bytes(raw: &[u8]) -> Result<u64, String> {
-    if (raw.len() % 34) != 0 {
-        return Err(format!("invalid Q8_0 byte length {}", raw.len()));
+fn q8_block_count(raw: &[u8]) -> Result<u64, String> {
+    if !raw.len().is_multiple_of(34) {
+        let mut msg = String::with_capacity(44);
+        append_invalid_q8_len_err_into(raw.len(), &mut msg);
+        return Err(msg);
     }
-    let blocks = (raw.len() / 34) as u64;
+    Ok((raw.len() / 34) as u64)
+}
+
+#[inline]
+fn q8_slab_bytes(raw: &[u8]) -> Result<u64, String> {
+    let blocks = q8_block_count(raw)?;
     Ok(align256(blocks * 32) + align256(blocks * 2))
 }
 
 fn alloc_q8_in_slab(slab: &mut VramSlab, raw: &[u8]) -> Result<Q8MatGpu, String> {
-    if (raw.len() % 34) != 0 {
-        return Err(format!("invalid Q8_0 byte length {}", raw.len()));
-    }
-    let blocks = (raw.len() / 34) as u64;
+    let blocks = q8_block_count(raw)?;
     let qs_va = slab.alloc(blocks * 32, 256)?;
     let ds_va = slab.alloc(blocks * 2, 256)?;
     Ok(Q8MatGpu { qs_va, ds_va })
@@ -343,10 +349,9 @@ impl<'a> GraphBuilder<'a> {
                 self.err = Some(e);
             }
         }
-        if let Some(ref e) = self.err {
-            Err(e.clone())
-        } else {
-            Ok(self.count)
+        match self.err {
+            Some(e) => Err(e),
+            None => Ok(self.count),
         }
     }
 
@@ -611,12 +616,14 @@ impl DenseUploadJob {
                                 + 32;
                         let ui_budget = crate::vram_arbiter::current_ui_vram_budget();
                         if need_mib > st.vram_free_mib() {
-                            return Err(format!(
-                                "model needs ~{} MiB VRAM, only {} MiB free (ui_reserve={}MiB)",
+                            let mut msg = String::with_capacity(80);
+                            append_vram_shortfall_err_into(
                                 need_mib,
                                 st.vram_free_mib(),
-                                ui_budget.ui_reserve_mib()
-                            ));
+                                ui_budget.ui_reserve_mib(),
+                                &mut msg,
+                            );
+                            return Err(msg);
                         }
                         st.set_perf_boost(true);
                         self.boosted = true;

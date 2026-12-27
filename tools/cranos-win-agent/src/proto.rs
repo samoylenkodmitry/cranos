@@ -1,5 +1,6 @@
 //! Framed binary wire protocol shared with `cranos-runtime::win_agent_proto` and
 //! `cranos-runtime::window_protocol_v2` (zero external dependencies).
+#![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -165,14 +166,23 @@ pub fn copy_c_utf8<const N: usize>(s: &str) -> [u8; N] {
     out
 }
 
-fn push_proof(out: &mut Vec<u8>, p: WindowContinuityProof) {
-    out.extend_from_slice(&p.hwnd.to_le_bytes());
-    out.extend_from_slice(&p.pid.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&p.process_create_time_100ns.to_le_bytes());
-    out.extend_from_slice(&p.win_token_prop.to_le_bytes());
+#[inline]
+fn write_proof(out: &mut [u8; 32], p: WindowContinuityProof) {
+    out[0..8].copy_from_slice(&p.hwnd.to_le_bytes());
+    out[8..12].copy_from_slice(&p.pid.to_le_bytes());
+    out[12..16].copy_from_slice(&0u32.to_le_bytes());
+    out[16..24].copy_from_slice(&p.process_create_time_100ns.to_le_bytes());
+    out[24..32].copy_from_slice(&p.win_token_prop.to_le_bytes());
 }
 
+#[inline]
+fn push_proof(out: &mut Vec<u8>, p: WindowContinuityProof) {
+    let mut buf = [0u8; 32];
+    write_proof(&mut buf, p);
+    out.extend_from_slice(&buf);
+}
+
+#[inline]
 fn push_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let len = bytes.len().min(u16::MAX as usize);
@@ -180,13 +190,49 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&bytes[..len]);
 }
 
-fn wrap_frame(msg_type: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FRAME_HDR_BYTES + payload.len());
-    out.extend_from_slice(&msg_type.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
-    out
+#[inline]
+fn write_frame_hdr(dst: &mut [u8], msg_type: u16, payload_len: usize) {
+    dst[0..2].copy_from_slice(&msg_type.to_le_bytes());
+    dst[2..4].copy_from_slice(&0u16.to_le_bytes());
+    dst[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+}
+
+/// Encodes a `MSG_HELLO` control frame directly into `out` in a single pass without intermediate
+/// payload allocation.
+pub fn encode_hello_into(
+    out: &mut Vec<u8>,
+    win_session_id: u32,
+    user_sid_hash: u64,
+    agent_boot_nonce: u64,
+    live_windows: &[(u64, WindowContinuityProof)],
+    completed_receipts: &[u64],
+) {
+    out.clear();
+    let wcnt = live_windows.len().min(128);
+    let rcnt = completed_receipts.len().min(256);
+    let payload_len = 32 + wcnt * 40 + rcnt * 8;
+    let total = FRAME_HDR_BYTES + payload_len;
+    if out.capacity() < total {
+        out.reserve(total);
+    }
+    let mut hdr = [0u8; FRAME_HDR_BYTES + 32];
+    write_frame_hdr(&mut hdr[..FRAME_HDR_BYTES], MSG_HELLO, payload_len);
+    hdr[8..10].copy_from_slice(&AGENT_PROTO_VERSION.to_le_bytes());
+    hdr[10..12].copy_from_slice(&0u16.to_le_bytes());
+    hdr[12..16].copy_from_slice(&FIRST_PROOF_AGENT_CAPS.to_le_bytes());
+    hdr[16..20].copy_from_slice(&win_session_id.to_le_bytes());
+    hdr[20..22].copy_from_slice(&(wcnt as u16).to_le_bytes());
+    hdr[22..24].copy_from_slice(&(rcnt as u16).to_le_bytes());
+    hdr[24..32].copy_from_slice(&user_sid_hash.to_le_bytes());
+    hdr[32..40].copy_from_slice(&agent_boot_nonce.to_le_bytes());
+    out.extend_from_slice(&hdr);
+    for &(run_id, proof) in live_windows.iter().take(128) {
+        out.extend_from_slice(&run_id.to_le_bytes());
+        push_proof(out, proof);
+    }
+    for &req_id in completed_receipts.iter().take(256) {
+        out.extend_from_slice(&req_id.to_le_bytes());
+    }
 }
 
 pub fn encode_hello(
@@ -196,25 +242,31 @@ pub fn encode_hello(
     live_windows: &[(u64, WindowContinuityProof)],
     completed_receipts: &[u64],
 ) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&AGENT_PROTO_VERSION.to_le_bytes());
-    payload.extend_from_slice(&0u16.to_le_bytes());
-    payload.extend_from_slice(&FIRST_PROOF_AGENT_CAPS.to_le_bytes());
-    payload.extend_from_slice(&win_session_id.to_le_bytes());
-    let wcnt = live_windows.len().min(128) as u16;
-    let rcnt = completed_receipts.len().min(256) as u16;
-    payload.extend_from_slice(&wcnt.to_le_bytes());
-    payload.extend_from_slice(&rcnt.to_le_bytes());
-    payload.extend_from_slice(&user_sid_hash.to_le_bytes());
-    payload.extend_from_slice(&agent_boot_nonce.to_le_bytes());
-    for &(run_id, proof) in live_windows.iter().take(128) {
-        payload.extend_from_slice(&run_id.to_le_bytes());
-        push_proof(&mut payload, proof);
-    }
-    for &req_id in completed_receipts.iter().take(256) {
-        payload.extend_from_slice(&req_id.to_le_bytes());
-    }
-    wrap_frame(MSG_HELLO, &payload)
+    let mut out = Vec::new();
+    encode_hello_into(
+        &mut out,
+        win_session_id,
+        user_sid_hash,
+        agent_boot_nonce,
+        live_windows,
+        completed_receipts,
+    );
+    out
+}
+
+/// Encodes `MSG_SESSION_STATE` into a stack-resident 24-byte frame with zero heap allocation.
+#[inline]
+pub fn encode_session_state_bytes(
+    state: GuestSessionState,
+    win_session_id: u32,
+    user_sid_hash: u64,
+) -> [u8; FRAME_HDR_BYTES + 16] {
+    let mut out = [0u8; FRAME_HDR_BYTES + 16];
+    write_frame_hdr(&mut out, MSG_SESSION_STATE, 16);
+    out[8] = state as u8;
+    out[12..16].copy_from_slice(&win_session_id.to_le_bytes());
+    out[16..24].copy_from_slice(&user_sid_hash.to_le_bytes());
+    out
 }
 
 pub fn encode_session_state(
@@ -222,19 +274,26 @@ pub fn encode_session_state(
     win_session_id: u32,
     user_sid_hash: u64,
 ) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(16);
-    payload.push(state as u8);
-    payload.extend_from_slice(&[0u8; 3]);
-    payload.extend_from_slice(&win_session_id.to_le_bytes());
-    payload.extend_from_slice(&user_sid_hash.to_le_bytes());
-    wrap_frame(MSG_SESSION_STATE, &payload)
+    encode_session_state_bytes(state, win_session_id, user_sid_hash).to_vec()
+}
+
+/// Encodes `MSG_WIN_META` into a stack-resident 240-byte frame with zero heap allocation.
+#[inline]
+pub fn encode_win_meta_bytes(
+    meta: &WindowMetaV2,
+    proof: WindowContinuityProof,
+) -> [u8; FRAME_HDR_BYTES + 232] {
+    let mut out = [0u8; FRAME_HDR_BYTES + 232];
+    write_frame_hdr(&mut out, MSG_WIN_META, 232);
+    out[8..208].copy_from_slice(&meta.encode_200());
+    let mut proof_bytes = [0u8; 32];
+    write_proof(&mut proof_bytes, proof);
+    out[208..240].copy_from_slice(&proof_bytes);
+    out
 }
 
 pub fn encode_win_meta(meta: &WindowMetaV2, proof: WindowContinuityProof) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(200 + 32);
-    payload.extend_from_slice(&meta.encode_200());
-    push_proof(&mut payload, proof);
-    wrap_frame(MSG_WIN_META, &payload)
+    encode_win_meta_bytes(meta, proof).to_vec()
 }
 
 /// Stack-allocated outbound pixel-frame header supporting both legacy `MSG_WIN_FRAME` (40 bytes)
@@ -415,73 +474,150 @@ pub fn encode_win_frame_v2(
     out
 }
 
+/// Encodes `MSG_LAUNCH_RESULT` (started) into a stack-resident 32-byte frame.
+#[inline]
+pub fn encode_launch_started_bytes(
+    req_id: u64,
+    run_id: u64,
+    pid: u32,
+) -> [u8; FRAME_HDR_BYTES + 24] {
+    let mut out = [0u8; FRAME_HDR_BYTES + 24];
+    write_frame_hdr(&mut out, MSG_LAUNCH_RESULT, 24);
+    out[8..16].copy_from_slice(&req_id.to_le_bytes());
+    out[16..24].copy_from_slice(&run_id.to_le_bytes());
+    out[24] = 0;
+    out[28..32].copy_from_slice(&pid.to_le_bytes());
+    out
+}
+
 pub fn encode_launch_started(req_id: u64, run_id: u64, pid: u32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(24);
-    payload.extend_from_slice(&req_id.to_le_bytes());
-    payload.extend_from_slice(&run_id.to_le_bytes());
-    payload.push(0);
-    payload.extend_from_slice(&[0u8; 3]);
-    payload.extend_from_slice(&pid.to_le_bytes());
-    wrap_frame(MSG_LAUNCH_RESULT, &payload)
+    encode_launch_started_bytes(req_id, run_id, pid).to_vec()
+}
+
+/// Encodes `MSG_LAUNCH_RESULT` (failed) directly into `out` with zero intermediate payload `Vec`.
+pub fn encode_launch_failed_into(
+    out: &mut Vec<u8>,
+    req_id: u64,
+    run_id: u64,
+    code: u32,
+    message: &str,
+) {
+    out.clear();
+    let msg_len = message.len().min(u16::MAX as usize);
+    let payload_len = 26 + msg_len;
+    let total = FRAME_HDR_BYTES + payload_len;
+    if out.capacity() < total {
+        out.reserve(total);
+    }
+    let mut hdr = [0u8; FRAME_HDR_BYTES + 24];
+    write_frame_hdr(&mut hdr[..FRAME_HDR_BYTES], MSG_LAUNCH_RESULT, payload_len);
+    hdr[8..16].copy_from_slice(&req_id.to_le_bytes());
+    hdr[16..24].copy_from_slice(&run_id.to_le_bytes());
+    hdr[24] = 2;
+    hdr[28..32].copy_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&hdr);
+    push_str(out, message);
 }
 
 pub fn encode_launch_failed(req_id: u64, run_id: u64, code: u32, message: &str) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(32 + message.len());
-    payload.extend_from_slice(&req_id.to_le_bytes());
-    payload.extend_from_slice(&run_id.to_le_bytes());
-    payload.push(2);
-    payload.extend_from_slice(&[0u8; 3]);
-    payload.extend_from_slice(&code.to_le_bytes());
-    push_str(&mut payload, message);
-    wrap_frame(MSG_LAUNCH_RESULT, &payload)
+    let mut out = Vec::new();
+    encode_launch_failed_into(&mut out, req_id, run_id, code, message);
+    out
+}
+
+/// Encodes `MSG_RUN_EXITED` into a stack-resident 20-byte frame.
+#[inline]
+pub fn encode_run_exited_bytes(run_id: u64, exit_code: i32) -> [u8; FRAME_HDR_BYTES + 12] {
+    let mut out = [0u8; FRAME_HDR_BYTES + 12];
+    write_frame_hdr(&mut out, MSG_RUN_EXITED, 12);
+    out[8..16].copy_from_slice(&run_id.to_le_bytes());
+    out[16..20].copy_from_slice(&exit_code.to_le_bytes());
+    out
 }
 
 pub fn encode_run_exited(run_id: u64, exit_code: i32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(12);
-    payload.extend_from_slice(&run_id.to_le_bytes());
-    payload.extend_from_slice(&exit_code.to_le_bytes());
-    wrap_frame(MSG_RUN_EXITED, &payload)
+    encode_run_exited_bytes(run_id, exit_code).to_vec()
+}
+
+/// Encodes a clock heartbeat frame into a stack-resident 16-byte buffer.
+#[inline]
+pub fn encode_clock_bytes(millis: u64) -> [u8; FRAME_HDR_BYTES + 8] {
+    let mut out = [0u8; FRAME_HDR_BYTES + 8];
+    write_frame_hdr(&mut out, MSG_HEARTBEAT, 8);
+    out[8..16].copy_from_slice(&millis.to_le_bytes());
+    out
 }
 
 /// Tells the clock of this Windows in milliseconds since 1970.
 pub fn encode_clock(millis: u64) -> Vec<u8> {
-    wrap_frame(MSG_HEARTBEAT, &millis.to_le_bytes())
+    encode_clock_bytes(millis).to_vec()
+}
+
+/// Encodes a heartbeat acknowledgement frame into a stack-resident 16-byte buffer.
+#[inline]
+pub fn encode_heartbeat_ack_bytes(millis: u64) -> [u8; FRAME_HDR_BYTES + 8] {
+    let mut out = [0u8; FRAME_HDR_BYTES + 8];
+    write_frame_hdr(&mut out, MSG_HEARTBEAT_ACK, 8);
+    out[8..16].copy_from_slice(&millis.to_le_bytes());
+    out
 }
 
 pub fn encode_heartbeat_ack(millis: u64) -> Vec<u8> {
-    wrap_frame(MSG_HEARTBEAT_ACK, &millis.to_le_bytes())
+    encode_heartbeat_ack_bytes(millis).to_vec()
 }
 
-/// Bounded RLE encoder returning `None` as soon as encoded output would exceed `max_bytes`,
-/// avoiding excess allocation and encoding work on incompressible frames that fall back to RawBgra.
-fn encode_rle_bgra_bounded(bgra: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    if !bgra.len().is_multiple_of(4) || bgra.is_empty() || max_bytes < 5 {
-        return None;
+/// Bounded zero-bounds-check RLE encoder writing directly into `out`, returning `false` as soon
+/// as encoded output would exceed `max_bytes`.
+#[inline]
+pub fn encode_rle_bgra_bounded_into(bgra: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let (pixels, rem) = bgra.as_chunks::<4>();
+    if !rem.is_empty() || pixels.is_empty() || max_bytes < 5 {
+        return false;
     }
-    let mut out = Vec::with_capacity((bgra.len() / 8 + 16).min(max_bytes));
+    let want = (bgra.len() / 8 + 16).min(max_bytes);
+    if out.capacity() < want {
+        out.reserve(want);
+    }
     let mut i = 0usize;
-    while i < bgra.len() {
-        let px = [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]];
+    let total = pixels.len();
+    while i < total {
+        let px = pixels[i];
+        let px_word = u32::from_ne_bytes(px);
+        let limit = (i + 256).min(total);
         let mut run = 1usize;
-        while run < 256
-            && i + run * 4 + 4 <= bgra.len()
-            && bgra[i + run * 4..i + run * 4 + 4] == px
-        {
+        for &next in &pixels[i + 1..limit] {
+            if u32::from_ne_bytes(next) != px_word {
+                break;
+            }
             run += 1;
         }
         if out.len() + 5 > max_bytes {
-            return None;
+            out.clear();
+            return false;
         }
-        out.push((run - 1) as u8);
-        out.extend_from_slice(&px);
-        i += run * 4;
+        out.extend_from_slice(&[(run - 1) as u8, px[0], px[1], px[2], px[3]]);
+        i += run;
     }
-    Some(out)
+    true
+}
+
+/// Encodes tightly packed BGRA8 pixels directly into `out` reusing capacity.
+#[inline]
+pub fn encode_rle_bgra_into(bgra: &[u8], out: &mut Vec<u8>) {
+    let _ = encode_rle_bgra_bounded_into(bgra, usize::MAX, out);
+}
+
+fn encode_rle_bgra_bounded(bgra: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_rle_bgra_bounded_into(bgra, max_bytes, &mut out).then_some(out)
 }
 
 /// Encodes tightly packed BGRA8 pixels into bounded 5-byte RLE spans `[count-1, B, G, R, A]`.
 pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
-    encode_rle_bgra_bounded(bgra, usize::MAX).unwrap_or_default()
+    let mut out = Vec::new();
+    encode_rle_bgra_into(bgra, &mut out);
+    out
 }
 
 /// Returns the deterministic transmitted raster dimensions `(wire_w, wire_h)` for a given raw
@@ -508,49 +644,91 @@ pub fn wire_raster_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
     None
 }
 
-/// 2×2 box-average downsampler (rounding half-up, handling odd trailing columns/rows by averaging
-/// only in-bounds source pixels so 1-px hairlines and alternating lines are retained).
-pub fn downsample_bgra_box2x2(width: u32, height: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+/// 2×2 box-average downsampler writing directly into `out` reusing capacity, with a branchless
+/// division-free `(a + b + c + d + 2) >> 2` interior loop and exact rounding on odd edges.
+pub fn downsample_bgra_box2x2_into(
+    width: u32,
+    height: u32,
+    src: &[u8],
+    out: &mut Vec<u8>,
+) -> (u32, u32) {
+    out.clear();
     let w = width as usize;
     let h = height as usize;
+    if w == 0 || h == 0 {
+        return (0, 0);
+    }
+    let Some(expected) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return (0, 0);
+    };
+    if src.len() < expected {
+        return (0, 0);
+    }
     let nw = width.div_ceil(2).max(1) as usize;
     let nh = height.div_ceil(2).max(1) as usize;
     let stride = w * 4;
-    let mut out = Vec::with_capacity(nw * nh * 4);
-    for oy in 0..nh {
-        let y0 = oy * 2;
-        let y1 = (y0 + 1).min(h - 1);
-        let has_y1 = y0 + 1 < h;
-        for ox in 0..nw {
-            let x0 = ox * 2;
-            let x1 = (x0 + 1).min(w - 1);
-            let has_x1 = x0 + 1 < w;
-            let mut acc = [0u32; 4];
-            let mut count = 0u32;
-            let coords = [
-                (x0, y0, true),
-                (x1, y0, has_x1),
-                (x0, y1, has_y1),
-                (x1, y1, has_x1 && has_y1),
-            ];
-            for (sx, sy, valid) in coords {
-                if valid {
-                    let off = sy * stride + sx * 4;
-                    acc[0] += u32::from(src[off]);
-                    acc[1] += u32::from(src[off + 1]);
-                    acc[2] += u32::from(src[off + 2]);
-                    acc[3] += u32::from(src[off + 3]);
-                    count += 1;
-                }
-            }
-            let half = count / 2;
-            out.push(((acc[0] + half) / count) as u8);
-            out.push(((acc[1] + half) / count) as u8);
-            out.push(((acc[2] + half) / count) as u8);
-            out.push(((acc[3] + half) / count) as u8);
+    let out_bytes = nw * nh * 4;
+    if out.capacity() < out_bytes {
+        out.reserve(out_bytes);
+    }
+
+    let even_w_pairs = w / 2;
+    let odd_w = w & 1 == 1;
+    let even_h_pairs = h / 2;
+    let odd_h = h & 1 == 1;
+    let even_row_bytes = even_w_pairs * 8;
+
+    for oy in 0..even_h_pairs {
+        let r0_start = (oy * 2) * stride;
+        let r1_start = r0_start + stride;
+        let (r0_pairs, _) = src[r0_start..r0_start + even_row_bytes].as_chunks::<8>();
+        let (r1_pairs, _) = src[r1_start..r1_start + even_row_bytes].as_chunks::<8>();
+        for (&a, &b) in r0_pairs.iter().zip(r1_pairs.iter()) {
+            let b0 = ((u32::from(a[0]) + u32::from(a[4]) + u32::from(b[0]) + u32::from(b[4]) + 2)
+                >> 2) as u8;
+            let b1 = ((u32::from(a[1]) + u32::from(a[5]) + u32::from(b[1]) + u32::from(b[5]) + 2)
+                >> 2) as u8;
+            let b2 = ((u32::from(a[2]) + u32::from(a[6]) + u32::from(b[2]) + u32::from(b[6]) + 2)
+                >> 2) as u8;
+            let b3 = ((u32::from(a[3]) + u32::from(a[7]) + u32::from(b[3]) + u32::from(b[7]) + 2)
+                >> 2) as u8;
+            out.extend_from_slice(&[b0, b1, b2, b3]);
+        }
+        if odd_w {
+            let p0 = &src[r0_start + even_row_bytes..r0_start + stride];
+            let p1 = &src[r1_start + even_row_bytes..r1_start + stride];
+            let b0 = ((u32::from(p0[0]) + u32::from(p1[0]) + 1) >> 1) as u8;
+            let b1 = ((u32::from(p0[1]) + u32::from(p1[1]) + 1) >> 1) as u8;
+            let b2 = ((u32::from(p0[2]) + u32::from(p1[2]) + 1) >> 1) as u8;
+            let b3 = ((u32::from(p0[3]) + u32::from(p1[3]) + 1) >> 1) as u8;
+            out.extend_from_slice(&[b0, b1, b2, b3]);
         }
     }
-    (nw as u32, nh as u32, out)
+
+    if odd_h {
+        let r0_start = (even_h_pairs * 2) * stride;
+        let (r0_pairs, _) = src[r0_start..r0_start + even_row_bytes].as_chunks::<8>();
+        for &a in r0_pairs {
+            let b0 = ((u32::from(a[0]) + u32::from(a[4]) + 1) >> 1) as u8;
+            let b1 = ((u32::from(a[1]) + u32::from(a[5]) + 1) >> 1) as u8;
+            let b2 = ((u32::from(a[2]) + u32::from(a[6]) + 1) >> 1) as u8;
+            let b3 = ((u32::from(a[3]) + u32::from(a[7]) + 1) >> 1) as u8;
+            out.extend_from_slice(&[b0, b1, b2, b3]);
+        }
+        if odd_w {
+            out.extend_from_slice(&src[r0_start + even_row_bytes..r0_start + stride]);
+        }
+    }
+
+    (nw as u32, nh as u32)
+}
+
+/// 2×2 box-average downsampler (rounding half-up, handling odd trailing columns/rows by averaging
+/// only in-bounds source pixels so 1-px hairlines and alternating lines are retained).
+pub fn downsample_bgra_box2x2(width: u32, height: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut out = Vec::new();
+    let (nw, nh) = downsample_bgra_box2x2_into(width, height, src, &mut out);
+    (nw, nh, out)
 }
 
 /// Selects a deterministic, bounded wire frame guaranteed to satisfy
@@ -561,7 +739,9 @@ pub fn select_wire_frame(
     height: u32,
     bgra: &[u8],
 ) -> Option<(u32, u32, FrameEncoding, Vec<u8>)> {
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     if width == 0 || height == 0 || bgra.len() != expected {
         return None;
     }
@@ -690,7 +870,9 @@ pub fn encode_changed_frame(
     bgra: &[u8],
     last_sig: Option<FrameSignature>,
 ) -> Option<EncodedFrame> {
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     if width == 0 || height == 0 || bgra.len() != expected {
         return None;
     }
@@ -1037,7 +1219,133 @@ pub const DEFAULT_EVENT_BATCH_LIMIT: usize = 32;
 
 /// Returns `true` when `evdev_code` is a Linux evdev modifier key (Shift, Ctrl, Alt, Meta).
 pub const fn is_modifier_evdev_key(evdev_code: u32) -> bool {
-    matches!(evdev_code, 42 | 54 | 29 | 97 | 56 | 100 | 125 | 126)
+    modifier_bit(evdev_code) != 0
+}
+
+#[inline]
+const fn modifier_bit(evdev_code: u32) -> u8 {
+    match evdev_code {
+        42 => 1 << 0,
+        54 => 1 << 1,
+        29 => 1 << 2,
+        97 => 1 << 3,
+        56 => 1 << 4,
+        100 => 1 << 5,
+        125 => 1 << 6,
+        126 => 1 << 7,
+        _ => 0,
+    }
+}
+
+/// Encodes a compile-time ASCII byte literal into a NUL-terminated UTF-16 array with zero heap
+/// allocation.
+#[inline]
+pub const fn ascii_to_utf16_nul<const N: usize>(ascii: &[u8]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0usize;
+    while i < ascii.len() && i + 1 < N {
+        out[i] = ascii[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+/// Compares a UTF-16 code-unit slice against an ASCII byte slice case-insensitively with zero
+/// heap allocation.
+#[inline]
+pub fn utf16_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
+    if wide.len() != ascii.len() {
+        return false;
+    }
+    for (&u, &b) in wide.iter().zip(ascii.iter()) {
+        if u > 0x7F || !(u as u8).eq_ignore_ascii_case(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compares a UTF-16 code-unit slice against an exact ASCII byte slice with zero heap allocation.
+#[inline]
+pub fn utf16_eq_ascii(wide: &[u16], ascii: &[u8]) -> bool {
+    if wide.len() != ascii.len() {
+        return false;
+    }
+    for (&u, &b) in wide.iter().zip(ascii.iter()) {
+        if u != u16::from(b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `wide` matches one of the Windows shell chrome window classes excluded
+/// from CranOS window enumeration, performing zero heap allocations.
+#[inline]
+pub fn is_ignored_shell_class_utf16(wide: &[u16]) -> bool {
+    const IGNORED: [&[u8]; 8] = [
+        b"Progman",
+        b"WorkerW",
+        b"Shell_TrayWnd",
+        b"Shell_SecondaryTrayWnd",
+        b"DV2ControlHost",
+        b"Windows.UI.Core.CoreWindow",
+        b"EdgeUiInputTopWndClass",
+        b"CranOsWinAgentSessionMon",
+    ];
+    for name in IGNORED {
+        if utf16_eq_ascii(wide, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the filename suffix of a UTF-16 Windows/POSIX path without allocating the full path.
+#[inline]
+pub fn utf16_basename_slice(path: &[u16]) -> &[u16] {
+    let mut idx = path.len();
+    while idx > 0 {
+        idx -= 1;
+        if path[idx] == u16::from(b'\\') || path[idx] == u16::from(b'/') {
+            return &path[idx + 1..];
+        }
+    }
+    path
+}
+
+/// Formats `[{elapsed_ms:>8}ms] {msg}` directly into `out` without `core::fmt`.
+#[inline]
+pub fn format_log_line_into(out: &mut String, elapsed_ms: u128, msg: &str) {
+    out.clear();
+    let mut digits = [0u8; 39];
+    let mut di = digits.len();
+    let mut v = elapsed_ms;
+    if v == 0 {
+        di -= 1;
+        digits[di] = b'0';
+    } else {
+        while v > 0 {
+            di -= 1;
+            digits[di] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let dlen = digits.len() - di;
+    let pad = 8usize.saturating_sub(dlen);
+    let need = 5 + pad + dlen + msg.len();
+    if out.capacity() < need {
+        out.reserve(need);
+    }
+    out.push('[');
+    for _ in 0..pad {
+        out.push(' ');
+    }
+    if let Ok(num) = core::str::from_utf8(&digits[di..]) {
+        out.push_str(num);
+    }
+    out.push_str("ms] ");
+    out.push_str(msg);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1219,69 +1527,98 @@ impl WinEventQueue {
         }
     }
 
-    /// Clears all queued events on disconnect or session lock and returns deduplicated modifier
-    /// key-up evdev codes for all currently-held dispatched modifiers (plus any queued bare
-    /// releases not preceded by an undispatched press in the same queue).
-    pub fn take_all_modifier_releases(&mut self) -> Vec<u32> {
+    /// Clears all queued events on disconnect or session lock and writes deduplicated modifier
+    /// key-up evdev codes into `out` reusing capacity.
+    pub fn take_all_modifier_releases_into(&mut self, out: &mut Vec<u32>) {
+        out.clear();
         self.last_non_mod_key_dispatch = None;
-        let mut releases = Vec::new();
+        if self.dispatched_mods.is_empty() && self.queue.is_empty() {
+            return;
+        }
+        let mut out_mask = 0u8;
         for (_, code) in self.dispatched_mods.drain(..) {
-            if !releases.contains(&code) {
-                releases.push(code);
+            let bit = modifier_bit(code);
+            if bit != 0 && (out_mask & bit) == 0 {
+                out_mask |= bit;
+                out.push(code);
             }
         }
         let mut undispatched_downs: Vec<(u32, u32)> = Vec::new();
         for ev in self.queue.drain(..) {
-            if ev.kind == EV_KEY && is_modifier_evdev_key(ev.a) {
+            let bit = if ev.kind == EV_KEY {
+                modifier_bit(ev.a)
+            } else {
+                0
+            };
+            if bit != 0 {
                 if ev.b != 0 {
                     if !undispatched_downs.contains(&(ev.local_win_id, ev.a)) {
                         undispatched_downs.push((ev.local_win_id, ev.a));
                     }
-                } else if !undispatched_downs.contains(&(ev.local_win_id, ev.a))
-                    && !releases.contains(&ev.a)
-                {
-                    releases.push(ev.a);
+                } else if !undispatched_downs.contains(&(ev.local_win_id, ev.a)) {
+                    if (out_mask & bit) == 0 {
+                        out_mask |= bit;
+                        out.push(ev.a);
+                    }
                 } else {
                     undispatched_downs.retain(|&(w, c)| !(w == ev.local_win_id && c == ev.a));
                 }
             }
         }
+    }
+
+    /// Clears all queued events on disconnect or session lock and returns deduplicated modifier
+    /// key-up evdev codes for all currently-held dispatched modifiers (plus any queued bare
+    /// releases not preceded by an undispatched press in the same queue).
+    pub fn take_all_modifier_releases(&mut self) -> Vec<u32> {
+        let mut releases = Vec::new();
+        self.take_all_modifier_releases_into(&mut releases);
         releases
     }
 
-    /// Removes queued events for an unmapped window and returns deduplicated modifier key-up
-    /// evdev codes (held for that window or bare-queued for it, excluding modifiers still held by
-    /// a surviving window) so global Win32 modifier state never sticks when a window closes.
-    pub fn take_window_modifier_releases(&mut self, local_win_id: u32) -> Vec<u32> {
+    /// Removes queued events for an unmapped window and writes deduplicated modifier key-up
+    /// evdev codes into `out` with zero temporary heap allocation.
+    pub fn take_window_modifier_releases_into(&mut self, local_win_id: u32, out: &mut Vec<u32>) {
+        out.clear();
         if self
             .last_non_mod_key_dispatch
             .is_some_and(|(wid, _, _)| wid == local_win_id)
         {
             self.last_non_mod_key_dispatch = None;
         }
-        let mut candidates = Vec::new();
+        let mut cand_mask = 0u8;
+        let mut surviving_mask = 0u8;
         self.dispatched_mods.retain(|&(wid, code)| {
+            let bit = modifier_bit(code);
             if wid == local_win_id {
-                if !candidates.contains(&code) {
-                    candidates.push(code);
+                if bit != 0 && (cand_mask & bit) == 0 {
+                    cand_mask |= bit;
+                    out.push(code);
                 }
                 false
             } else {
+                surviving_mask |= bit;
                 true
             }
         });
-        let mut undispatched_downs: Vec<u32> = Vec::new();
+        let mut undispatched_mask = 0u8;
         self.queue.retain(|ev| {
             if ev.local_win_id == local_win_id {
-                if ev.kind == EV_KEY && is_modifier_evdev_key(ev.a) {
+                let bit = if ev.kind == EV_KEY {
+                    modifier_bit(ev.a)
+                } else {
+                    0
+                };
+                if bit != 0 {
                     if ev.b != 0 {
-                        if !undispatched_downs.contains(&ev.a) {
-                            undispatched_downs.push(ev.a);
+                        undispatched_mask |= bit;
+                    } else if (undispatched_mask & bit) == 0 {
+                        if (cand_mask & bit) == 0 {
+                            cand_mask |= bit;
+                            out.push(ev.a);
                         }
-                    } else if !undispatched_downs.contains(&ev.a) && !candidates.contains(&ev.a) {
-                        candidates.push(ev.a);
                     } else {
-                        undispatched_downs.retain(|&c| c != ev.a);
+                        undispatched_mask &= !bit;
                     }
                 }
                 false
@@ -1289,7 +1626,17 @@ impl WinEventQueue {
                 true
             }
         });
-        candidates.retain(|code| !self.dispatched_mods.iter().any(|&(_, c)| c == *code));
+        if surviving_mask != 0 {
+            out.retain(|&code| (surviving_mask & modifier_bit(code)) == 0);
+        }
+    }
+
+    /// Removes queued events for an unmapped window and returns deduplicated modifier key-up
+    /// evdev codes (held for that window or bare-queued for it, excluding modifiers still held by
+    /// a surviving window) so global Win32 modifier state never sticks when a window closes.
+    pub fn take_window_modifier_releases(&mut self, local_win_id: u32) -> Vec<u32> {
+        let mut candidates = Vec::new();
+        self.take_window_modifier_releases_into(local_win_id, &mut candidates);
         candidates
     }
 
@@ -1329,15 +1676,14 @@ impl WinEventQueue {
             && ev.resize_request() == 0
             && old.resize_request() != 0
         {
-            ev.state_flags = (ev.state_flags & 0xFFFF_FFFF)
-                | (u64::from(old.resize_request()) << REQUEST_SHIFT);
+            ev.state_flags =
+                (ev.state_flags & 0xFFFF_FFFF) | (u64::from(old.resize_request()) << REQUEST_SHIFT);
         }
         if self.queue.len() >= MAX_QUEUED_WIN_EVENTS {
             if let Some(pos) = self.queue.iter().position(|e| e.kind == EV_MOTION) {
                 self.queue.remove(pos);
             } else if let Some(pos) = self.queue.iter().position(|e| {
-                e.kind != EV_RESIZE
-                    && !(e.kind == EV_KEY && e.b == 0 && is_modifier_evdev_key(e.a))
+                e.kind != EV_RESIZE && !(e.kind == EV_KEY && e.b == 0 && is_modifier_evdev_key(e.a))
             }) {
                 self.queue.remove(pos);
             } else {
@@ -1352,23 +1698,16 @@ impl WinEventQueue {
         self.pop_tick_batch_at(max_events, Instant::now(), Duration::ZERO)
     }
 
-    /// Pops one tick's ordered batch (at most `max_events`) at timestamp `now`, honoring an
-    /// optional non-blocking `mod_release_dwell` anchored strictly at the last non-modifier key
-    /// dispatch on the same `(local_win_id, host_token)`.
-    ///
-    /// Strict global FIFO ordering is always preserved:
-    /// - Same-window keys queued behind a held `Mod UP` wait behind it (never pass it).
-    /// - Any waiting different-target event or non-key event (focus, click, wheel, motion, close,
-    ///   resize) flushes the leading `Mod UP`(s) immediately so held modifiers never leak onto a
-    ///   sibling window or pointer action.
-    /// - Repeated polls never extend the deadline; if `Mod UP` arrives at or after `last + dwell`,
-    ///   it dispatches immediately with zero added delay.
-    pub fn pop_tick_batch_at(
+    /// Pops one tick's ordered batch (at most `max_events`) into reusable `out` at timestamp `now`,
+    /// performing zero steady-state heap allocation.
+    pub fn pop_tick_batch_into(
         &mut self,
         max_events: usize,
         now: Instant,
         mod_release_dwell: Duration,
-    ) -> Vec<QueuedWinEvent> {
+        out: &mut Vec<QueuedWinEvent>,
+    ) {
+        out.clear();
         if !mod_release_dwell.is_zero()
             && let Some((last_win, last_tok, last_at)) = self.last_non_mod_key_dispatch
             && let Some(&front) = self.queue.front()
@@ -1380,8 +1719,6 @@ impl WinEventQueue {
             if front_is_same_mod_up {
                 let elapsed = now.saturating_duration_since(last_at);
                 if elapsed < mod_release_dwell {
-                    // Flush immediately if any non-key event or different-target event waits behind
-                    // the leading modifier release(s) so held Shift can never leak across targets.
                     let needs_immediate_flush = self
                         .queue
                         .iter()
@@ -1396,7 +1733,7 @@ impl WinEventQueue {
                                 || (e.local_win_id, e.host_token) != (last_win, last_tok)
                         });
                     if !needs_immediate_flush {
-                        return Vec::new();
+                        return;
                     }
                 }
                 self.last_non_mod_key_dispatch = None;
@@ -1404,7 +1741,6 @@ impl WinEventQueue {
         }
 
         let limit = max_events.max(1);
-        let mut out = Vec::new();
         let mut dispatched_non_mod_key = false;
         let mut dispatched_any_key = false;
         let mut dispatched_non_key = false;
@@ -1450,8 +1786,52 @@ impl WinEventQueue {
                 out.push(self.queue.pop_front().unwrap());
             }
         }
+    }
+
+    /// Pops one tick's ordered batch (at most `max_events`) at timestamp `now`, honoring an
+    /// optional non-blocking `mod_release_dwell` anchored strictly at the last non-modifier key
+    /// dispatch on the same `(local_win_id, host_token)`.
+    pub fn pop_tick_batch_at(
+        &mut self,
+        max_events: usize,
+        now: Instant,
+        mod_release_dwell: Duration,
+    ) -> Vec<QueuedWinEvent> {
+        let mut out = Vec::new();
+        self.pop_tick_batch_into(max_events, now, mod_release_dwell, &mut out);
         out
     }
+}
+
+/// Appends `line` (ensuring a trailing `\n`) directly onto `buf` in-place while bounding byte
+/// length `<= max_bytes` without allocating a second `String`.
+pub fn append_bounded_log_into(buf: &mut String, line: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        buf.clear();
+        return;
+    }
+    if !buf.is_empty() && !buf.ends_with('\n') {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+    if !line.ends_with('\n') {
+        buf.push('\n');
+    }
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let excess = buf.len() - max_bytes;
+    let mut cut = excess;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let drop_prefix = if let Some(nl_rel) = buf[cut..].find('\n') {
+        let after_nl = cut + nl_rel + 1;
+        if after_nl < buf.len() { after_nl } else { cut }
+    } else {
+        cut
+    };
+    buf.drain(..drop_prefix);
 }
 
 /// Appends `line` (ensuring a trailing `\n`) to `existing` while keeping the resulting byte count
@@ -1463,32 +1843,40 @@ pub fn append_bounded_log(existing: &str, line: &str, max_bytes: usize) -> Strin
     }
     let mut combined = String::with_capacity(existing.len() + line.len() + 2);
     combined.push_str(existing);
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        combined.push('\n');
-    }
-    combined.push_str(line);
-    if !line.ends_with('\n') {
-        combined.push('\n');
-    }
-    if combined.len() <= max_bytes {
-        return combined;
-    }
-    let excess = combined.len() - max_bytes;
-    let mut cut = excess;
-    while cut < combined.len() && !combined.is_char_boundary(cut) {
-        cut += 1;
-    }
-    if let Some(nl_rel) = combined[cut..].find('\n') {
-        let after_nl = cut + nl_rel + 1;
-        if after_nl < combined.len() {
-            return String::from(&combined[after_nl..]);
+    append_bounded_log_into(&mut combined, line, max_bytes);
+    combined
+}
+
+const INLINE_CONTROL_CAP: usize = 48;
+
+enum ControlBuf {
+    Inline {
+        bytes: [u8; INLINE_CONTROL_CAP],
+        len: u8,
+    },
+    Heap(Vec<u8>),
+}
+
+impl ControlBuf {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
         }
     }
-    String::from(&combined[cut..])
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
+        }
+    }
 }
 
 enum TxPayload {
-    Control(Vec<u8>),
+    Control(ControlBuf),
     WinFrame {
         header: WinFrameHeader,
         data: Vec<u8>,
@@ -1496,16 +1884,18 @@ enum TxPayload {
 }
 
 impl TxPayload {
+    #[inline]
     fn len(&self) -> usize {
         match self {
-            Self::Control(bytes) => bytes.len(),
+            Self::Control(buf) => buf.len(),
             Self::WinFrame { header, data } => header.len() + data.len(),
         }
     }
 
+    #[inline]
     fn remaining_slice(&self, offset: usize) -> &[u8] {
         match self {
-            Self::Control(bytes) => &bytes[offset..],
+            Self::Control(buf) => &buf.as_slice()[offset..],
             Self::WinFrame { header, data } => {
                 let hdr_len = header.len();
                 if offset < hdr_len {
@@ -1523,13 +1913,14 @@ impl TxPayload {
 ///
 /// - Eliminates `O(N)` `Vec::drain(..n)` shifts on partial TCP writes (`O(1)` offset advance).
 /// - Streams pixel frames zero-copy from their 40- or 44-byte wire header + worker-encoded payload.
+/// - Stores control frames `<= 48` bytes inline without heap allocation (`push_control_slice`).
 /// - Never splits or drops an already-started `in_flight` TCP frame (preserving wire framing
 ///   across session lock, window unmap, and backpressure).
 /// - Keeps at most one unsent pixel frame per `local_win_id` (updated in place to preserve FIFO
 ///   fairness across sibling windows) within `max_queued_frame_bytes`.
 pub struct OutboundTxQueue {
     in_flight: Option<(TxPayload, usize)>,
-    control: VecDeque<Vec<u8>>,
+    control: VecDeque<ControlBuf>,
     frames: VecDeque<(u32, WinFrameHeader, Vec<u8>)>,
     queued_frame_bytes: usize,
     max_queued_frame_bytes: usize,
@@ -1550,9 +1941,28 @@ impl OutboundTxQueue {
         }
     }
 
+    /// Enqueues a control frame from a slice, storing frames `<= 48` bytes inline with zero heap
+    /// allocation (e.g., stream magic, heartbeats, clock sync, session state, run exit, launch ack).
+    #[inline]
+    pub fn push_control_slice(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() <= INLINE_CONTROL_CAP {
+            let mut inline = [0u8; INLINE_CONTROL_CAP];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            self.control.push_back(ControlBuf::Inline {
+                bytes: inline,
+                len: bytes.len() as u8,
+            });
+        } else {
+            self.control.push_back(ControlBuf::Heap(bytes.to_vec()));
+        }
+    }
+
     pub fn push_control(&mut self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            self.control.push_back(bytes);
+            self.control.push_back(ControlBuf::Heap(bytes));
         }
     }
 
@@ -1568,7 +1978,11 @@ impl OutboundTxQueue {
     ) -> bool {
         let header = header.into();
         let new_len = header.len() + data.len();
-        if let Some(slot) = self.frames.iter_mut().find(|(id, _, _)| *id == local_win_id) {
+        if let Some(slot) = self
+            .frames
+            .iter_mut()
+            .find(|(id, _, _)| *id == local_win_id)
+        {
             let old_len = slot.1.len() + slot.2.len();
             let projected = self.queued_frame_bytes - old_len + new_len;
             if projected > self.max_queued_frame_bytes {
@@ -1675,7 +2089,8 @@ impl OutboundTxQueue {
             }
 
             if let Some(front) = self.control.front() {
-                match try_write(writer, &front[..front.len().min(budget)])? {
+                let slice = front.as_slice();
+                match try_write(writer, &slice[..slice.len().min(budget)])? {
                     Attempt::Wrote(n) => {
                         let ctrl = self.control.pop_front().unwrap();
                         written += n;

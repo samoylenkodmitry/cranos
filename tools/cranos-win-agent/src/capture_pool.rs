@@ -4,6 +4,7 @@
 //! worker would stall frame capture for every healthy sibling window. Running a bounded worker
 //! pool (default 4 threads) and skipping any HWND that already has an in-flight capture isolates
 //! hung windows to at most one worker slot while healthy siblings keep streaming smoothly.
+#![forbid(unsafe_code)]
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
@@ -93,11 +94,20 @@ where
         lock.lock().unwrap().in_flight.contains(&key)
     }
 
-    /// Non-blockingly drains completed capture results `(key, seq, result)`.
-    pub fn drain_completed(&self) -> Vec<(K, u64, R)> {
+    /// Non-blockingly drains completed capture results `(key, seq, result)` into a reusable
+    /// buffer, avoiding per-tick `Vec` allocation on the main loop.
+    pub fn drain_completed_into(&self, out: &mut Vec<(K, u64, R)>) {
+        out.clear();
         let (lock, _) = &*self.state;
         let mut st = lock.lock().unwrap();
-        st.completed.drain(..).collect()
+        out.extend(st.completed.drain(..));
+    }
+
+    /// Non-blockingly drains completed capture results `(key, seq, result)`.
+    pub fn drain_completed(&self) -> Vec<(K, u64, R)> {
+        let mut out = Vec::new();
+        self.drain_completed_into(&mut out);
+        out
     }
 
     /// Removes any queued (unstarted) job and any unconsumed completed frame for `key` (e.g., on

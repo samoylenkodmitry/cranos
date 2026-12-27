@@ -1,11 +1,11 @@
 //! Kernel status and selftest endpoints for the offline incremental build graph and feature
 //! unifier (`GET /build/graph/status` and `POST /build/graph/selftest`, `#173` / `#7`).
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
-use cranos_runtime::build_graph::{
-    BuildGraphSelftestReport, DEFAULT_MAX_CFGS, DEFAULT_MAX_ENVS, DEFAULT_MAX_RERUN_PATHS,
-    MAX_WORKSPACE_PACKAGES, run_selftest,
+use cranos_runtime::build_graph::{BuildGraphSelftestReport, run_selftest};
+use cranos_runtime::kernel_svmuefi_syscfg_policies_hotpath::{
+    append_build_graph_selftest_json_into, append_build_graph_status_json_into,
 };
 
 use crate::sync::SpinMutex;
@@ -25,22 +25,14 @@ static BUILD_GRAPH_STATE: SpinMutex<BuildGraphKernelState> =
 // Returns read-only JSON status for `GET /build/graph/status`.
 pub(crate) fn status_json() -> String {
     let guard = BUILD_GRAPH_STATE.lock();
-    let selftest_json = match &guard.last_report {
-        Some(rep) => {
-            let trimmed = rep.to_json();
-            String::from(trimmed.trim_end())
-        }
-        None => String::from("null"),
-    };
-    format!(
-        "{{\"ok\":true,\"offline_only\":true,\"host_target_isolation\":true,\"sandboxed_build_scripts\":true,\"sandboxed_proc_macros\":true,\"max_workspace_packages\":{},\"limits\":{{\"max_cfgs\":{},\"max_envs\":{},\"max_rerun_paths\":{}}},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-        MAX_WORKSPACE_PACKAGES,
-        DEFAULT_MAX_CFGS,
-        DEFAULT_MAX_ENVS,
-        DEFAULT_MAX_RERUN_PATHS,
-        guard.runs,
-        selftest_json,
-    )
+    let mut out = String::with_capacity(
+        256 + guard
+            .last_report
+            .as_ref()
+            .map_or(4, |rep| 240 + rep.detail.len()),
+    );
+    append_build_graph_status_json_into(&mut out, guard.runs, guard.last_report.as_ref());
+    out
 }
 
 // Runs `cranos_runtime::build_graph::run_selftest` inside kernel space, caches the verified
@@ -48,16 +40,13 @@ pub(crate) fn status_json() -> String {
 pub(crate) fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let ok = report.ok;
-    let json = report.to_json();
-    let runs = {
+    let mut out = String::with_capacity(240 + report.detail.len());
+    {
         let mut guard = BUILD_GRAPH_STATE.lock();
         guard.runs = guard.runs.saturating_add(1);
+        let runs = guard.runs;
+        append_build_graph_selftest_json_into(&mut out, &report, Some(runs), true);
         guard.last_report = Some(report);
-        guard.runs
-    };
-    let with_runs = match json.trim_end().strip_suffix('}') {
-        Some(prefix) => format!("{prefix},\"runs\":{runs}}}\n"),
-        None => json,
-    };
-    if ok { Ok(with_runs) } else { Err(with_runs) }
+    }
+    if ok { Ok(out) } else { Err(out) }
 }

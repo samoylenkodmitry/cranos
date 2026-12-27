@@ -11,6 +11,9 @@ use cranos_runtime::fs_hotpath::{
     iso9660_ascii_name_eq_ignore_ascii_case, iso9660_joliet_name_eq_ignore_ascii_case,
     iso9660_parse_rr_su_chunk, iso9660_rr_name_eq_ignore_ascii_case, parse_iso9660_dir_record,
 };
+use cranos_runtime::kernel_pass3_vfs_npt_fs_hotpath::{
+    decode_trimmed_lossy, parse_prefixed_vol_path,
+};
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
     parse_iso9660_joliet_svd, parse_iso9660_pvd, parse_ventoy_img_loc_regions_into,
     parse_ventoy_os_param, write_fs_joined_path_into, write_iso_ventoy_exfat_src_into,
@@ -127,24 +130,30 @@ fn decode_utf16be(raw: &[u8]) -> String {
 }
 
 impl IsoVolume {
+    #[inline]
     fn parse_rock_ridge_name_into(&self, initial: &[u8], name_buf: &mut [u8; 256]) -> usize {
+        let mut name_len = 0usize;
+        if let Some((ce_off, next_len)) =
+            iso9660_parse_rr_su_chunk(initial, self.block_size, name_buf, &mut name_len)
+        {
+            self.parse_rock_ridge_ce_slow(ce_off, next_len, name_buf, &mut name_len);
+        }
+        name_len
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_rock_ridge_ce_slow(
+        &self,
+        mut ce_off: u64,
+        mut next_len: usize,
+        name_buf: &mut [u8; 256],
+        name_len: &mut usize,
+    ) {
         let mut stack_ce = [0u8; 2048];
         let mut heap_ce = Vec::new();
-        let mut ce_source: u8 = 0; // 0 = initial, 1 = stack_ce, 2 = heap_ce
-        let mut ce_len = 0usize;
-        let mut name_len = 0usize;
-        for _ in 0..8 {
-            let slice = match ce_source {
-                0 => initial,
-                1 => &stack_ce[..ce_len],
-                _ => &heap_ce[..ce_len],
-            };
-            let Some((ce_off, next_len)) =
-                iso9660_parse_rr_su_chunk(slice, self.block_size, name_buf, &mut name_len)
-            else {
-                break;
-            };
-            if next_len <= stack_ce.len() {
+        for _ in 0..7 {
+            let slice: &[u8] = if next_len <= stack_ce.len() {
                 if self
                     .backing
                     .read_exact_at(ce_off, &mut stack_ce[..next_len])
@@ -152,17 +161,22 @@ impl IsoVolume {
                 {
                     break;
                 }
-                ce_source = 1;
+                &stack_ce[..next_len]
             } else {
                 heap_ce.resize(next_len, 0);
                 if self.backing.read_exact_at(ce_off, &mut heap_ce).is_err() {
                     break;
                 }
-                ce_source = 2;
-            }
-            ce_len = next_len;
+                &heap_ce[..next_len]
+            };
+            let Some((next_off, next_ce_len)) =
+                iso9660_parse_rr_su_chunk(slice, self.block_size, name_buf, name_len)
+            else {
+                break;
+            };
+            ce_off = next_off;
+            next_len = next_ce_len;
         }
-        name_len
     }
 
     fn find_entry_in_dir(
@@ -243,7 +257,7 @@ impl IsoVolume {
         }
         let mut sec = [0u8; 2048];
         let mut rr_buf = [0u8; 256];
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(16);
         let mut pending_size = 0u64;
         let mut sec_off = 0usize;
         while sec_off < total {
@@ -319,7 +333,7 @@ fn mount_backing(source: String, backing: IsoBacking) -> Option<IsoVolume> {
     let mut pvd = [0u8; 2048];
     backing.read_exact_at(32_768, &mut pvd).ok()?;
     let hdr = parse_iso9660_pvd(&pvd)?;
-    let vol_id = String::from(String::from_utf8_lossy(&pvd[40..72]).trim());
+    let vol_id = decode_trimmed_lossy(&pvd[40..72]);
     let mut vol = IsoVolume {
         source,
         vol_id,
@@ -393,7 +407,7 @@ fn try_mount_ventoy(boot_info: &BootInfo) -> (Option<IsoVolume>, Option<String>)
     let Some(param) = parse_ventoy_os_param(raw, &VENTOY_GUID_BYTES) else {
         return (None, None);
     };
-    let img_path = String::from(String::from_utf8_lossy(&raw[45..45 + param.img_path_len]).trim());
+    let img_path = decode_trimmed_lossy(&raw[45..45 + param.img_path_len]);
 
     let Some(disk_idx) = find_ventoy_disk(&param.disk_guid, &param.disk_sig, param.disk_size) else {
         let mut note = String::with_capacity(44 + img_path.len());
@@ -488,15 +502,28 @@ pub fn ventoy_status() -> String {
 }
 
 fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
-    let s = raw.trim().trim_start_matches('/');
-    let rest = s.strip_prefix("iso").ok_or("expected /isoN/... path")?;
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return Err("missing ISO volume index");
+    parse_prefixed_vol_path(
+        raw,
+        "iso",
+        "expected /isoN/... path",
+        "missing ISO volume index",
+        "invalid ISO index",
+    )
+}
+
+/// Resolves `raw_path` to `(is_dir, size_bytes)` with zero directory-listing allocations.
+pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
+    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    if trimmed == "/iso" || trimmed == "iso" {
+        return Ok((true, 0));
     }
-    let idx = rest[..digits].parse::<usize>().map_err(|_| "invalid ISO index")?;
-    let tail = rest[digits..].strip_prefix(':').unwrap_or(&rest[digits..]);
-    Ok((idx, if tail.is_empty() { "/" } else { tail }))
+    let (idx, rel) = parse_vol_path(raw_path)?;
+    let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
+    match vol.resolve(rel)? {
+        None => Ok((true, 0)),
+        Some(e) => Ok((e.is_dir, if e.is_dir { 0 } else { e.size })),
+    }
 }
 
 fn list_dir_in_vol(vols: &[IsoVolume], idx: usize, rel: &str) -> Result<Vec<IsoEntry>, &'static str> {

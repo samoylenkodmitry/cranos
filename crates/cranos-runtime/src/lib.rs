@@ -119,6 +119,7 @@ pub mod kernel_io_drivers_hotpath;
 pub mod kernel_iommu_s3_handoff_hotpath;
 pub mod kernel_json_worker_fileops_vr_tasks_hotpath;
 pub mod kernel_lib_npt_pass2_hotpath;
+pub mod kernel_pass3_vfs_npt_fs_hotpath;
 pub mod kernel_llm_loader_audio_idt_hotpath;
 pub mod kernel_naga_net_input_pal_hotpath;
 pub mod kernel_net_process_hotpath;
@@ -226,6 +227,7 @@ pub mod io_qos_scheduler;
 pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_aux_hotpath;
+pub mod kernel_pass3_net_snap_nvexec_ext4_hotpath;
 pub mod kernel_cfg_winbase_hotpath;
 pub mod kernel_comp_fb_nvgpu_vr_hotpath;
 pub mod kernel_boot_s3_search_hotpath;
@@ -238,6 +240,7 @@ pub mod kernel_mmio_snap_tls_hotpath;
 pub mod kernel_io_fs_xhci_ax200_hotpath;
 pub mod kernel_lib_spine_hotpath;
 pub mod kernel_io_pass2_fs_hda_uefi_hotpath;
+pub mod kernel_pass3_svm_uefi_hw_hotpath;
 pub mod kernel_session_docs_hotpath;
 pub mod kernel_storage_nvme_zim_elf_hotpath;
 pub mod kernel_sysui_fs_intents_hotpath;
@@ -400,6 +403,7 @@ pub mod xhci_quirks;
 pub mod zim_core;
 pub mod zone_search;
 pub mod zygote;
+pub mod kernel_60hz_pass4_ui_clone_hotpath;
 
 /// The caller must deliver the completed effects even when continuation is impossible.
 pub fn continuation_fits(capacity: usize, used: usize, result: usize) -> bool {

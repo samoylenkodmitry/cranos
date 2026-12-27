@@ -475,13 +475,13 @@ fn scripts(state: &Rc<EditorUiState>, shared: &Shared) {
 #[derive(Clone)]
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
-    pub scripts: Vec<String>,
+    pub scripts: Rc<Vec<String>>,
     pub draft: String,
     pub phase: SessionPhase,
     pub thinking: bool,
     pub tools_enabled: bool,
     pub loop_label: &'static str,
-    pub sys: SystemSummary,
+    pub sys: Rc<SystemSummary>,
     pub cursor: Option<TextEdit>,
 }
 
@@ -668,10 +668,10 @@ fn composer(state: &Rc<ChatState>, shared: &Shared) {
 /// What the Models window shows.
 #[derive(Clone)]
 pub struct ModelsState {
-    pub models: Vec<DiscoveredModel>,
+    pub models: Rc<Vec<DiscoveredModel>>,
     pub active: Option<usize>,
     pub gpu_ready: bool,
-    pub gpu_status: String,
+    pub gpu_status: Rc<str>,
     pub loading: Option<ModelLoadProgress>,
     pub error: Option<String>,
     pub scanned: bool,
@@ -685,7 +685,7 @@ pub fn ModelsView(state: Rc<ModelsState>, scroll: ScrollState, shared: Shared) {
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
         PageTitle(AppId::Models.name().into(), move || {
             if !st.models.is_empty() {
-                Badge(st.gpu_status.clone(), if st.gpu_ready { palette().green } else { palette().gray });
+                Badge(String::from(&*st.gpu_status), if st.gpu_ready { palette().green } else { palette().gray });
                 PushButton("models:scan".into(), "Scan Again".into(), ButtonKind::Normal, true, act(&sh, UiAction::RescanModels));
             }
         });

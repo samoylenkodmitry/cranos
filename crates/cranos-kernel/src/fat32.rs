@@ -25,6 +25,9 @@ use cranos_runtime::kernel_core_npt_fat32_hotpath::{
     fat32_delete_entries, fat32_is_valid_dir_entry, fat32_lfn_checksum, fat32_used_entries,
     write_fat32_backup_note_into, write_fat32_data_mount_into, write_fat32_write_receipt_into,
 };
+use cranos_runtime::kernel_pass3_vfs_npt_fs_hotpath::{
+    Fat32ShortNameBuf, format_fat32_full_path_stack,
+};
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
     fat32_cluster_disk_byte, parse_fat32_bpb,
 };
@@ -234,13 +237,15 @@ impl Fat32Volume {
     async fn free_bytes(&self, io: &mut Io) -> Result<u64> {
         use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::fat32_scan_buf_len;
         let mut free = 0u64;
-        let mut page = vec![0; fat32_scan_buf_len(self.total_clusters, SCAN)];
+        let buf_len = fat32_scan_buf_len(self.total_clusters, SCAN);
+        let mut page = ClusterBuf::new(buf_len);
+        let page_slice = page.as_mut_slice();
         let max = self.total_clusters + 2;
         for base in (0..max).step_by(SCAN / 4) {
             let off = self.fat_byte_start + base as u64 * 4;
             let entries = (max as usize - base as usize).min(SCAN / 4);
-            io.read(off, &mut page[..entries * 4]).await?;
-            free += fat32_count_free_in_page(base, &page, entries);
+            io.read(off, &mut page_slice[..entries * 4]).await?;
+            free += fat32_count_free_in_page(base, page_slice, entries);
         }
         Ok(free.saturating_mul(self.cluster_bytes as u64))
     }
@@ -253,11 +258,14 @@ impl Fat32Volume {
         (self.total_clusters as u64).saturating_mul(self.cluster_bytes as u64)
     }
 
-    async fn existing_short_names(&self, io: &mut Io, dir_cluster: u32) -> Result<Vec<[u8; 11]>> {
-        let chain = self.cluster_chain(io, dir_cluster, MAX_FOLDER_CLUSTERS).await?;
-        let mut out = Vec::with_capacity(16);
+    async fn existing_short_names_in_chain(
+        &self,
+        io: &mut Io,
+        chain: &[u32],
+    ) -> Result<Fat32ShortNameBuf<64>> {
+        let mut out = Fat32ShortNameBuf::<64>::new();
         let mut cbuf = ClusterBuf::new(self.cluster_bytes);
-        for &cl in &chain {
+        for &cl in chain {
             let base = self.cluster_disk_byte(cl)?;
             io.read(base, cbuf.as_mut_slice()).await?;
             let (slots, _) = cbuf.as_slice().as_chunks::<32>();
@@ -275,6 +283,11 @@ impl Fat32Volume {
         Ok(out)
     }
 
+    async fn existing_short_names(&self, io: &mut Io, dir_cluster: u32) -> Result<Fat32ShortNameBuf<64>> {
+        let chain = self.cluster_chain(io, dir_cluster, MAX_FOLDER_CLUSTERS).await?;
+        self.existing_short_names_in_chain(io, &chain).await
+    }
+
     // The single ESP writer gathers all free clusters before touching the
     // FAT. An out-of-space failure leaves the old chain and free list intact.
     async fn free_clusters(&self, io: &mut Io, count: usize) -> Result<Vec<u32>> {
@@ -283,13 +296,15 @@ impl Fat32Volume {
             return Ok(Vec::new());
         }
         let mut chain = Vec::with_capacity(count);
-        let mut page = vec![0; fat32_scan_buf_len(self.total_clusters, SCAN)];
+        let buf_len = fat32_scan_buf_len(self.total_clusters, SCAN);
+        let mut page = ClusterBuf::new(buf_len);
+        let page_slice = page.as_mut_slice();
         let max = self.total_clusters + 2;
         for base in (0..max).step_by(SCAN / 4) {
             let off = self.fat_byte_start + base as u64 * 4;
             let entries = (max as usize - base as usize).min(SCAN / 4);
-            io.read(off, &mut page[..entries * 4]).await?;
-            if fat32_collect_free_in_page(base, &page, entries, count, &mut chain) {
+            io.read(off, &mut page_slice[..entries * 4]).await?;
+            if fat32_collect_free_in_page(base, page_slice, entries, count, &mut chain) {
                 return Ok(chain);
             }
         }
@@ -408,20 +423,38 @@ impl Fat32Volume {
         Ok(None)
     }
 
-    async fn list_dir_cluster(&self, io: &mut Io, dir_cluster: u32) -> Result<Vec<FatDirEntry>> {
+    async fn visit_dir_cluster(
+        &self,
+        io: &mut Io,
+        dir_cluster: u32,
+        mut emit: impl FnMut(FatDirEntry),
+    ) -> Result<()> {
         let chain = self.cluster_chain(io, dir_cluster, MAX_FOLDER_CLUSTERS).await?;
-        let mut entries = Vec::with_capacity(16);
         let mut lfn = Fat32LfnAccum::new();
         let mut cbuf = ClusterBuf::new(self.cluster_bytes);
 
         for &cl in &chain {
             let base = self.cluster_disk_byte(cl)?;
             io.read(base, cbuf.as_mut_slice()).await?;
-            if Self::decode_directory_fast(base, cbuf.as_slice(), &mut entries, &mut lfn) {
+            if Self::decode_directory_fast_with(base, cbuf.as_slice(), &mut lfn, &mut emit) {
                 break;
             }
         }
+        Ok(())
+    }
+
+    async fn list_dir_cluster(&self, io: &mut Io, dir_cluster: u32) -> Result<Vec<FatDirEntry>> {
+        let mut entries = Vec::with_capacity(16);
+        self.visit_dir_cluster(io, dir_cluster, |e| entries.push(e))
+            .await?;
         Ok(entries)
+    }
+
+    async fn list_dir_tuples(&self, io: &mut Io, dir_cluster: u32) -> Result<Vec<(String, bool, u32)>> {
+        let mut items = Vec::with_capacity(16);
+        self.visit_dir_cluster(io, dir_cluster, |e| items.push((e.name, e.is_dir, e.size)))
+            .await?;
+        Ok(items)
     }
 
     fn decode_directory_fast(
@@ -429,6 +462,15 @@ impl Fat32Volume {
         cbuf: &[u8],
         entries: &mut Vec<FatDirEntry>,
         lfn: &mut Fat32LfnAccum,
+    ) -> bool {
+        Self::decode_directory_fast_with(base, cbuf, lfn, |e| entries.push(e))
+    }
+
+    fn decode_directory_fast_with(
+        base: u64,
+        cbuf: &[u8],
+        lfn: &mut Fat32LfnAccum,
+        mut emit: impl FnMut(FatDirEntry),
     ) -> bool {
         let (slots, _) = cbuf.as_chunks::<32>();
         for (idx, d) in slots.iter().enumerate() {
@@ -460,7 +502,7 @@ impl Fat32Volume {
                 let lo = le16(d, 26) as u32;
                 let first_cluster = (hi << 16) | lo;
                 let size = le32(d, 28);
-                entries.push(FatDirEntry {
+                emit(FatDirEntry {
                     name,
                     is_dir: (attr & 0x10) != 0,
                     first_cluster,
@@ -514,7 +556,9 @@ impl Fat32Volume {
                 lfn_parts.clear();
                 continue;
             }
-            let name = if !lfn_parts.is_empty() {
+            let name = if lfn_parts.len() == 1 {
+                lfn_parts.pop().map_or_else(String::new, |(_, s)| s)
+            } else if !lfn_parts.is_empty() {
                 lfn_parts.sort_by_key(|p| p.0);
                 let total_len: usize = lfn_parts.iter().map(|(_, s)| s.len()).sum();
                 let mut full = String::with_capacity(total_len);
@@ -625,8 +669,9 @@ impl Fat32Volume {
         if name.encode_utf16().count() > 255 {
             return Err("the file name has more than 255 characters");
         }
-        let existing_shorts = self.existing_short_names(io, folder).await?;
-        let short11 = make_unique_short_name(name, &existing_shorts);
+        let chain = self.cluster_chain(io, folder, MAX_FOLDER_CLUSTERS).await?;
+        let existing_shorts = self.existing_short_names_in_chain(io, &chain).await?;
+        let short11 = make_unique_short_name(name, existing_shorts.as_slice());
         let need_lfn = !is_strict_83(name)
             || existing_shorts.contains(&short11)
             || !fat32_short_name_eq_ignore_ascii_case(&short11, name);
@@ -642,7 +687,6 @@ impl Fat32Volume {
         entries[entry_count][0..11].copy_from_slice(&short11);
         entry_count += 1;
 
-        let chain = self.cluster_chain(io, folder, MAX_FOLDER_CLUSTERS).await?;
         let mut bytes = ClusterBuf::new(self.cluster_bytes);
         let slots = self.cluster_bytes / 32;
         let mut changed = false;
@@ -846,7 +890,7 @@ impl Fat32Volume {
                 if start == at {
                     return Ok(None);
                 }
-                short11 = make_unique_short_name(&file.name, &shorts);
+                short11 = make_unique_short_name(&file.name, shorts.as_slice());
                 data[at..at + 11].copy_from_slice(&short11);
                 for part in data[start..at].chunks_mut(32) {
                     part[13] = lfn_checksum(&short11);
@@ -1244,15 +1288,31 @@ fn resolve_esp(raw: &str) -> Result<(&'static Fat32Volume, String)> {
     Ok((vol, String::from(rel)))
 }
 
-fn full_path(volume: &Fat32Volume, rel: &str) -> String {
-    let place = |list: *const Vec<Fat32Volume>| unsafe { &*list }.iter().position(|v| core::ptr::eq(v, volume));
-    let (kind, index) = match place(&raw const DATA_VOLUMES) {
+fn volume_kind_index(volume: &Fat32Volume) -> (&'static str, usize) {
+    let place =
+        |list: *const Vec<Fat32Volume>| unsafe { &*list }.iter().position(|v| core::ptr::eq(v, volume));
+    match place(&raw const DATA_VOLUMES) {
         Some(index) => ("data", index),
         None => ("esp", place(&raw const ESP_VOLUMES).unwrap_or(0)),
-    };
+    }
+}
+
+fn full_path(volume: &Fat32Volume, rel: &str) -> String {
+    let (kind, index) = volume_kind_index(volume);
     let mut path = String::with_capacity(12 + rel.len());
     write_fat32_full_path_into(kind, index, rel, &mut path);
     path
+}
+
+fn with_full_path<R>(volume: &Fat32Volume, rel: &str, f: impl FnOnce(&str) -> R) -> R {
+    let (kind, index) = volume_kind_index(volume);
+    let mut stack = [0u8; 256];
+    if let Some(path) = format_fat32_full_path_stack(kind, index, rel, &mut stack) {
+        f(path)
+    } else {
+        let owned = full_path(volume, rel);
+        f(&owned)
+    }
 }
 
 fn split_name(rel: &str) -> Result<(&str, &str)> {
@@ -1365,22 +1425,39 @@ impl Fat32Volume {
     }
 }
 
+/// Resolves `path` on an ESP or FAT32 data volume to `(is_dir, size_bytes)` without listing the
+/// parent directory or allocating per-entry `String`s.
+pub fn stat_path(path: &str) -> Result<(bool, u32)> {
+    let (vol, rel) = resolve_esp_borrowed(path)?;
+    match with_full_path(vol, rel, queue::newest_state) {
+        Some(queue::Queued::Data(data)) => return Ok((false, data.len() as u32)),
+        Some(queue::Queued::Removed) => return Err(NOT_FOUND),
+        None => {}
+    }
+    now(async {
+        let mut io = Io::new(vol, true)?;
+        match vol.resolve_path(&mut io, rel).await? {
+            None => Ok((true, 0)),
+            Some(entry) => Ok((entry.is_dir, if entry.is_dir { 0 } else { entry.size })),
+        }
+    })
+}
+
 pub fn list_dir(path: &str) -> Result<Vec<(String, bool, u32)>> {
     let (vol, rel) = resolve_esp_borrowed(path)?;
-    let entries = now(async {
+    let mut items = now(async {
         let mut io = Io::new(vol, true)?;
         let folder = vol.folder(&mut io, rel, NOT_FOUND).await?;
-        vol.list_dir_cluster(&mut io, folder).await
+        vol.list_dir_tuples(&mut io, folder).await
     })?;
-    let mut items: Vec<(String, bool, u32)> = entries.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect();
-    queue::show_changes(&full_path(vol, rel), &mut items);
+    with_full_path(vol, rel, |full| queue::show_changes(full, &mut items));
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(items)
 }
 
 pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let (vol, rel) = resolve_esp_borrowed(path)?;
-    match queue::newest_state(&full_path(vol, rel)) {
+    match with_full_path(vol, rel, queue::newest_state) {
         Some(queue::Queued::Data(data)) => return Ok(data[..data.len().min(max_bytes)].to_vec()),
         Some(queue::Queued::Removed) => return Err(NOT_FOUND),
         None => {}
@@ -1419,7 +1496,7 @@ pub fn ensure_dir(path: &str) -> Result<()> {
 
 pub(crate) fn read_complete(path: &str, limit: usize) -> Result<Vec<u8>> {
     let (vol, rel) = resolve_esp_borrowed(path)?;
-    match queue::newest_state(&full_path(vol, rel)) {
+    match with_full_path(vol, rel, queue::newest_state) {
         Some(queue::Queued::Data(data)) => {
             return if data.len() > limit { Err("ESP file exceeds size limit") } else { Ok(data.to_vec()) };
         }

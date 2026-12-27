@@ -229,8 +229,8 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
         address: &question.request.link.address,
         ready,
     };
-    let cache = remember(|| Rc::new(RefCell::new(None::<CachedQuestionView>))).with(Rc::clone);
-    let (text, answers) = {
+    let cache = remember(|| Rc::new(RefCell::new(None::<Rc<CachedQuestionView>>))).with(Rc::clone);
+    let view = {
         let mut slot = cache.borrow_mut();
         let reuse = slot.as_ref().is_some_and(|c| {
             link_dialog_cache_matches(
@@ -240,30 +240,37 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
             )
         });
         if !reuse {
-            let make_answer = |allow: bool| {
-                let shared = Rc::clone(shared);
-                Action::new(move || {
-                    let mut s = shared.borrow_mut();
-                    if !s.desktop.link_question.as_ref().is_some_and(|q| takes_press(&q.gate)) {
-                        return;
-                    }
-                    let Some(question) = s.desktop.link_question.take() else {
-                        return;
-                    };
-                    s.desktop.close_popovers();
-                    s.actions.push(UiAction::OpenLink { question, allow });
-                    s.notify();
-                })
-            };
             let existing_strings = slot.as_ref().is_some_and(|c| {
                 (c.sender_surface, c.launch_id) == (meta.sender_surface, meta.launch_id)
                     && (&*c.text.sender, &*c.text.program, &*c.text.place, &*c.text.address)
                         == (meta.sender_name, meta.program, meta.place, meta.address)
             });
-            if existing_strings && let Some(c) = slot.as_mut() {
-                c.answers.ready = ready;
+            if existing_strings && let Some(c) = slot.as_ref() {
+                let mut answers = c.answers.clone();
+                answers.ready = ready;
+                *slot = Some(Rc::new(CachedQuestionView {
+                    sender_surface: c.sender_surface,
+                    launch_id: c.launch_id,
+                    text: c.text.clone(),
+                    answers,
+                }));
             } else {
-                *slot = Some(CachedQuestionView {
+                let make_answer = |allow: bool| {
+                    let shared = Rc::clone(shared);
+                    Action::new(move || {
+                        let mut s = shared.borrow_mut();
+                        if !s.desktop.link_question.as_ref().is_some_and(|q| takes_press(&q.gate)) {
+                            return;
+                        }
+                        let Some(question) = s.desktop.link_question.take() else {
+                            return;
+                        };
+                        s.desktop.close_popovers();
+                        s.actions.push(UiAction::OpenLink { question, allow });
+                        s.notify();
+                    })
+                };
+                *slot = Some(Rc::new(CachedQuestionView {
                     sender_surface: meta.sender_surface,
                     launch_id: meta.launch_id,
                     text: LinkText {
@@ -278,11 +285,12 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
                         open: make_answer(false),
                         allow: make_answer(true),
                     },
-                });
+                }));
             }
         }
-        let c = slot.as_ref().expect("populated above");
-        (c.text.clone(), c.answers.clone())
+        Rc::clone(slot.as_ref().expect("populated above"))
     };
-    Popover("__link", place, move || cranos_shell::link::LinkQuestion(text.clone(), answers.clone()));
+    Popover("__link", place, move || {
+        cranos_shell::link::LinkQuestion(view.text.clone(), view.answers.clone())
+    });
 }

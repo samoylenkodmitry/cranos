@@ -34,7 +34,11 @@ impl UefiDiskSet {
     /// Lets Windows open the agent instead of its desktop.
     pub(super) fn write_settings(&mut self) -> Result<(), String> {
         let disk = self.namespaces.first_mut().ok_or("the guest has no disk")?;
-        let layer = Layer(RefCell::new((disk, &mut self.budget)));
+        let layer = Layer(RefCell::new(LayerState {
+            disk,
+            budget: &mut self.budget,
+            scratch: Vec::new(),
+        }));
         for start in partitions(|sector, to| (&layer).read(sector * NVME_SECTOR_BYTES, to).is_ok())? {
             let Some(software) = places(&layer, start, SOFTWARE)? else { continue };
             // Windows writes the last settings when it closes its disk.
@@ -59,8 +63,14 @@ impl UefiDiskSet {
     }
 }
 
+struct LayerState<'a> {
+    disk: &'a mut GuestDisk,
+    budget: &'a mut CowBudget,
+    scratch: Vec<u8>,
+}
+
 /// A disk of the guest with its changed blocks.
-struct Layer<'a>(RefCell<(&'a mut GuestDisk, &'a mut CowBudget)>);
+struct Layer<'a>(RefCell<LayerState<'a>>);
 
 const STACK_SECTOR_BYTES: usize = 4096;
 
@@ -68,21 +78,32 @@ impl Layer<'_> {
     fn write(&self, at: u64, from: &[u8]) -> Result<(), &'static str> {
         let (first, skip, bytes) = uefi_sector_span(at, from.len(), NVME_SECTOR_BYTES)
             .ok_or("CranOS cannot read the disk of the guest")?;
+        let mut state = self.0.borrow_mut();
+        let LayerState {
+            disk,
+            budget,
+            scratch,
+        } = &mut *state;
         if bytes <= STACK_SECTOR_BYTES {
             let mut stack = [0u8; STACK_SECTOR_BYTES];
             let sectors = &mut stack[..bytes];
-            self.read(first * NVME_SECTOR_BYTES, sectors)?;
+            if !disk.read_sectors(first, sectors, Blocks::Now) {
+                return Err("CranOS cannot read the disk of the guest");
+            }
             sectors[skip..skip + from.len()].copy_from_slice(from);
-            let (disk, budget) = &mut *self.0.borrow_mut();
             return disk
                 .write_sectors_budgeted(first, sectors, budget, Blocks::Now)
                 .map_err(|_| "CranOS has no memory for the settings of Windows");
         }
-        let mut sectors = alloc::vec![0u8; bytes];
-        self.read(first * NVME_SECTOR_BYTES, &mut sectors)?;
+        if scratch.len() < bytes {
+            scratch.resize(bytes, 0);
+        }
+        let sectors = &mut scratch[..bytes];
+        if !disk.read_sectors(first, sectors, Blocks::Now) {
+            return Err("CranOS cannot read the disk of the guest");
+        }
         sectors[skip..skip + from.len()].copy_from_slice(from);
-        let (disk, budget) = &mut *self.0.borrow_mut();
-        disk.write_sectors_budgeted(first, &sectors, budget, Blocks::Now)
+        disk.write_sectors_budgeted(first, sectors, budget, Blocks::Now)
             .map_err(|_| "CranOS has no memory for the settings of Windows")
     }
 }
@@ -91,17 +112,22 @@ impl Disk for &Layer<'_> {
     fn read(&self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
         let (first, skip, bytes) = uefi_sector_span(at, to.len(), NVME_SECTOR_BYTES)
             .ok_or("CranOS cannot read the disk of the guest")?;
+        let mut state = self.0.borrow_mut();
         if bytes <= STACK_SECTOR_BYTES {
             let mut stack = [0u8; STACK_SECTOR_BYTES];
             let sectors = &mut stack[..bytes];
-            if !self.0.borrow_mut().0.read_sectors(first, sectors, Blocks::Now) {
+            if !state.disk.read_sectors(first, sectors, Blocks::Now) {
                 return Err("CranOS cannot read the disk of the guest");
             }
             to.copy_from_slice(&sectors[skip..skip + to.len()]);
             return Ok(());
         }
-        let mut sectors = alloc::vec![0u8; bytes];
-        if !self.0.borrow_mut().0.read_sectors(first, &mut sectors, Blocks::Now) {
+        let LayerState { disk, scratch, .. } = &mut *state;
+        if scratch.len() < bytes {
+            scratch.resize(bytes, 0);
+        }
+        let sectors = &mut scratch[..bytes];
+        if !disk.read_sectors(first, sectors, Blocks::Now) {
             return Err("CranOS cannot read the disk of the guest");
         }
         to.copy_from_slice(&sectors[skip..skip + to.len()]);

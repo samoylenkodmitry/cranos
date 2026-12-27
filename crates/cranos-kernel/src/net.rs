@@ -52,6 +52,12 @@ use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
     write_net_summary_unroutable_into, write_net_tcp_refused_err_into,
     write_net_tcp_scan_summary_into, write_net_tcp_timeout_err_into,
 };
+use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
+    parse_net_clipboard_req, parse_net_opt_bool_field, parse_net_opt_str_field,
+    parse_net_snapshot_app_req, parse_net_storage_vfs_req, parse_net_uefi_launch_app_req,
+    parse_net_vulkan_venus_req, parse_net_zygote_kill_req, parse_net_zygote_spawn_req,
+    parse_net_zygote_stop_req, parse_net_zygote_warm_req,
+};
 use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 use cranos_runtime::net_irq::{
     ArmOutcome, E1000_IMS_MASK_RX, E1000_ITR_250US, E1000_REG_ICR, E1000_REG_IMC, E1000_REG_IMS,
@@ -2627,10 +2633,7 @@ impl NetStack {
             }
             let payload = extract_json_object_field(body_part, "args")
                 .unwrap_or_else(|| String::from(body_part));
-            let as_llm = serde_json::from_str::<serde_json::Value>(body_part)
-                .ok()
-                .and_then(|v| v.get("as_llm").and_then(|b| b.as_bool()))
-                .unwrap_or(false);
+            let as_llm = parse_net_opt_bool_field(body_part, "as_llm", false);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::Tool {
                 conn_idx,
@@ -3776,28 +3779,29 @@ impl NetStack {
         } else if method == "POST" && path_base == "/clipboard" {
             let mut body = core::mem::take(&mut self.api_body_scratch);
             let body_res: Result<(), String> = (|| {
-                let val: serde_json::Value =
-                    serde_json::from_str(body_part).map_err(|_| String::from("invalid JSON"))?;
-                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                let mut json_scratch = String::new();
+                let req = parse_net_clipboard_req(body_part, &mut json_scratch)
+                    .map_err(|_| String::from("invalid JSON"))?;
+                if let Some(text) = req.text.map(|s| s.resolve(&json_scratch)) {
                     let g = crate::clipboard::set_host_text("API", text)
                         .map_err(String::from)?;
                     write_net_clipboard_gen_json_into(g, &mut body);
                     return Ok(());
                 }
-                match val.get("action").and_then(|v| v.as_str()) {
+                match req.action.map(|s| s.resolve(&json_scratch)) {
                     Some("approve") => {
                         let binding = crate::live_window::active_binding()
                             .ok_or_else(|| String::from("no active container"))?;
-                        let shown = val.get("generation").and_then(|v| v.as_u64());
+                        let shown = req.generation;
                         let (g, label) = crate::clipboard::approve_container(binding, shown)
                             .map_err(String::from)?;
                         write_net_clipboard_approve_json_into(g, &label, &mut body);
                         Ok(())
                     }
                     Some("policy") => {
-                        let mode = val
-                            .get("mode")
-                            .and_then(|v| v.as_str())
+                        let mode = req
+                            .mode
+                            .map(|s| s.resolve(&json_scratch))
                             .and_then(cranos_runtime::clipboard::ClipboardPolicy::parse)
                             .ok_or_else(|| String::from("expected mode: manual or auto"))?;
                         let binding = crate::live_window::active_binding()
@@ -5451,17 +5455,26 @@ impl NetStack {
                 Err(why) => self.send_api_serde_err(conn_idx, "200 OK", true, &why, true),
             }
         } else if method == "POST" && path_base == "/storage/vfs" {
-            match serde_json::from_str::<serde_json::Value>(body_part) {
+            let mut json_scratch = String::new();
+            match parse_net_storage_vfs_req(body_part, &mut json_scratch) {
                 Ok(v) => {
-                    let field = |name: &str| v.get(name).and_then(|x| x.as_str()).map(String::from);
-                    let action = field("action").unwrap_or_default();
-                    let path = field("path").unwrap_or_default();
+                    let action = String::from(v.action.map_or("", |x| x.resolve(&json_scratch)));
+                    let path = String::from(v.path.map_or("", |x| x.resolve(&json_scratch)));
                     // The disk can be slow. The desktop goes on until the answer comes.
                     self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
                     self.pending_http_actions.push(if action == "write" {
-                        PendingHttpAction::WriteText { conn_idx, path, text: field("text").unwrap_or_default() }
+                        PendingHttpAction::WriteText {
+                            conn_idx,
+                            path,
+                            text: String::from(v.text.map_or("", |x| x.resolve(&json_scratch))),
+                        }
                     } else {
-                        PendingHttpAction::Files { conn_idx, action, path, dst: field("dst") }
+                        PendingHttpAction::Files {
+                            conn_idx,
+                            action,
+                            path,
+                            dst: v.dst.map(|x| String::from(x.resolve(&json_scratch))),
+                        }
                     });
                 }
                 Err(_) => self.send_api_http_response(
@@ -5523,12 +5536,13 @@ impl NetStack {
             let status = crate::zygote_bridge::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
         } else if method == "POST" && path_base == "/zygote/warm" {
-            match serde_json::from_str::<serde_json::Value>(body_part) {
+            let mut json_scratch = String::new();
+            match parse_net_zygote_warm_req(body_part, &mut json_scratch) {
                 Ok(v) => {
-                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
-                    let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("venus");
-                    let venus = v.get("venus").and_then(|x| x.as_bool()).unwrap_or(true);
-                    let web = v.get("web").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let group = v.group.map_or("desktop", |x| x.resolve(&json_scratch));
+                    let image = v.image.map_or("venus", |x| x.resolve(&json_scratch));
+                    let venus = v.venus.unwrap_or(true);
+                    let web = v.web.unwrap_or(true);
                     match crate::tools::start_zygote_group_vm(group, image, venus, web) {
                         Ok(surface) => {
                             let z = crate::zygote_bridge::status_json();
@@ -5552,15 +5566,16 @@ impl NetStack {
                 ),
             }
         } else if method == "POST" && path_base == "/zygote/spawn" {
-            match serde_json::from_str::<serde_json::Value>(body_part) {
+            let mut json_scratch = String::new();
+            match parse_net_zygote_spawn_req(body_part, &mut json_scratch) {
                 Ok(v) => {
-                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
-                    let program = v.get("program").and_then(|x| x.as_str()).unwrap_or("");
-                    let label = v.get("label").and_then(|x| x.as_str()).unwrap_or(program);
-                    let web = v.get("web").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let venus = v.get("venus").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let x11 = v.get("x11").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let open_file = v.get("open_file").and_then(|x| x.as_str()).unwrap_or("");
+                    let group = v.group.map_or("desktop", |x| x.resolve(&json_scratch));
+                    let program = v.program.map_or("", |x| x.resolve(&json_scratch));
+                    let label = v.label.map_or(program, |x| x.resolve(&json_scratch));
+                    let web = v.web.unwrap_or(false);
+                    let venus = v.venus.unwrap_or(false);
+                    let x11 = v.x11.unwrap_or(false);
+                    let open_file = v.open_file.map_or("", |x| x.resolve(&json_scratch));
                     let mut flags = 0u32;
                     if venus {
                         flags |= cranos_runtime::zygote::SPAWN_FLAG_WAYLAND
@@ -5597,10 +5612,11 @@ impl NetStack {
                 ),
             }
         } else if method == "POST" && path_base == "/zygote/kill" {
-            match serde_json::from_str::<serde_json::Value>(body_part) {
+            let mut json_scratch = String::new();
+            match parse_net_zygote_kill_req(body_part, &mut json_scratch) {
                 Ok(v) => {
-                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
-                    let app_id = v.get("app_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    let group = v.group.map_or("desktop", |x| x.resolve(&json_scratch));
+                    let app_id = v.app_id.unwrap_or(0) as u32;
                     match crate::zygote_bridge::enqueue_kill(group, app_id) {
                         Ok(()) => self.send_api_http_response(
                             conn_idx,
@@ -5619,9 +5635,10 @@ impl NetStack {
                 ),
             }
         } else if method == "POST" && path_base == "/zygote/stop" {
-            match serde_json::from_str::<serde_json::Value>(body_part) {
+            let mut json_scratch = String::new();
+            match parse_net_zygote_stop_req(body_part, &mut json_scratch) {
                 Ok(v) => {
-                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
+                    let group = v.map_or("desktop", |x| x.resolve(&json_scratch));
                     match crate::zygote_bridge::enqueue_shutdown(group) {
                         Ok(()) => self.send_api_http_response(
                             conn_idx,
@@ -5695,11 +5712,9 @@ impl NetStack {
             body.push_str("]}\n");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/warm_base" {
-            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
-            let image = parsed
-                .as_ref()
-                .and_then(|v| v.get("image").and_then(|x| x.as_str()))
-                .unwrap_or("chrome");
+            let mut json_scratch = String::new();
+            let image_slot = parse_net_opt_str_field(body_part, "image", &mut json_scratch);
+            let image = image_slot.map_or("chrome", |x| x.resolve(&json_scratch));
             match crate::tools::warm_base_container(image) {
                 Ok(msg) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
@@ -5726,10 +5741,7 @@ impl NetStack {
             let status = crate::vm_snapshot_host::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
         } else if method == "POST" && path_base == "/vm/snapshot/bench" {
-            let keep = serde_json::from_str::<serde_json::Value>(body_part)
-                .ok()
-                .and_then(|v| v.get("keep").and_then(|x| x.as_bool()))
-                .unwrap_or(true);
+            let keep = parse_net_opt_bool_field(body_part, "keep", true);
             match crate::vm_snapshot_host::run_cow_snapshot_hardware_bench(keep) {
                 Ok(json) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &json),
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
@@ -5785,32 +5797,20 @@ impl NetStack {
             let _ = write!(body, "{{\"ok\":true,\"graceful_shutdown\":{sent}}}\n");
             self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
         } else if method == "POST" && path_base == "/vm/uefi/launch_app" {
-            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
-            let exe = parsed
-                .as_ref()
-                .and_then(|v| v.get("exe").and_then(|x| x.as_str()))
-                .unwrap_or("");
-            let label = parsed
-                .as_ref()
-                .and_then(|v| v.get("label").and_then(|x| x.as_str()))
-                .unwrap_or("");
-            let cwd = parsed
-                .as_ref()
-                .and_then(|v| v.get("cwd").and_then(|x| x.as_str()))
-                .unwrap_or("");
-            let args: Vec<String> = parsed
-                .as_ref()
-                .and_then(|v| v.get("args").and_then(|x| x.as_array()))
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut json_scratch = String::new();
+            let mut args: Vec<String> = Vec::new();
+            let req = parse_net_uefi_launch_app_req(body_part, &mut json_scratch, &mut args);
+            let exe = req.exe.map_or("", |x| x.resolve(&json_scratch));
+            let label = req.label.map_or("", |x| x.resolve(&json_scratch));
+            let cwd = req.cwd.map_or("", |x| x.resolve(&json_scratch));
             // With a disk the call does the same as a click on a program of this Windows.
-            let disk = parsed.as_ref().and_then(|v| v.get("disk")?.as_str()).map(String::from);
+            let disk = req
+                .disk
+                .map(|x| String::from(x.resolve(&json_scratch)));
             let opens = disk.is_some();
-            let network = parsed.as_ref().and_then(|v| crate::svm_uefi::GuestNetwork::parse(v.get("network")?.as_str()?));
+            let network = req
+                .network
+                .and_then(|x| crate::svm_uefi::GuestNetwork::parse(x.resolve(&json_scratch)));
             let container = disk.map(|disk| {
                 let mut container = crate::svm_uefi::UefiVmLaunchConfig::programs(disk, None, None);
                 container.network = network.unwrap_or(container.network);
@@ -5838,10 +5838,7 @@ impl NetStack {
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
         } else if method == "POST" && path_base == "/vm/uefi/recovery_desktop" {
-            let open = serde_json::from_str::<serde_json::Value>(body_part)
-                .ok()
-                .and_then(|v| v.get("open").and_then(|x| x.as_bool()))
-                .unwrap_or(true);
+            let open = parse_net_opt_bool_field(body_part, "open", true);
             match crate::win_agent_host::set_recovery_desktop(open) {
                 Ok(()) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);
@@ -5858,14 +5855,9 @@ impl NetStack {
                 payload: String::from(body_part),
             });
         } else if method == "POST" && path_base == "/vm/snapshot/app" {
-            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
-            let exit_after = parsed
-                .as_ref()
-                .and_then(|v| v.get("exit").and_then(|x| x.as_bool()))
-                .unwrap_or(false);
-            let surface_req = parsed
-                .as_ref()
-                .and_then(|v| v.get("surface_id").and_then(|x| x.as_u64()));
+            let req = parse_net_snapshot_app_req(body_part);
+            let exit_after = req.exit;
+            let surface_req = req.surface_id;
             let triggered = surface_req
                 .or_else(crate::svm_smp::active_app_surface)
                 .or_else(crate::svm::active_single_vcpu_surface)
@@ -5888,10 +5880,11 @@ impl NetStack {
                 ),
             }
         } else if method == "DELETE" && path_base == "/vm/snapshots" {
-            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
-            let cleared = if let Some(ref v) = parsed
-                && let Some(name) = v.get("name").and_then(|x| x.as_str())
-                && !name.is_empty()
+            let mut json_scratch = String::new();
+            let name_slot = parse_net_opt_str_field(body_part, "name", &mut json_scratch);
+            let cleared = if let Some(name) = name_slot
+                .map(|x| x.resolve(&json_scratch))
+                .filter(|n| !n.is_empty())
             {
                 if name == cranos_runtime::linux_base::KEY {
                     crate::svm::linux_base::request();
@@ -5919,18 +5912,16 @@ impl NetStack {
             let status = crate::vulkan_host::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
         } else if method == "POST" && path_base == "/vulkan/bench" {
-            let present = serde_json::from_str::<serde_json::Value>(body_part)
-                .ok()
-                .and_then(|v| v.get("present").and_then(|x| x.as_bool()))
-                .unwrap_or(true);
+            let present = parse_net_opt_bool_field(body_part, "present", true);
             match crate::vulkan_host::run_vulkan_hardware_bench(present) {
                 Ok(json) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &json),
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
             }
         } else if method == "POST" && path_base == "/vulkan/venus" {
-            match serde_json::from_str::<serde_json::Value>(body_part) {
+            let mut json_scratch = String::new();
+            match parse_net_vulkan_venus_req(body_part, &mut json_scratch) {
                 Ok(v) => {
-                    let hex = v.get("stream_hex").and_then(|x| x.as_str()).unwrap_or("");
+                    let hex = v.map_or("", |x| x.resolve(&json_scratch));
                     match crate::vulkan_host::execute_venus_hex(hex) {
                         Ok(json) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &json),
                         Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),

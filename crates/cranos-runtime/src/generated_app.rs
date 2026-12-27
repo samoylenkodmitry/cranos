@@ -2,6 +2,7 @@
 //! Sandboxed generated-app registry, capability grants, staged preview, and
 //! atomic code+state commit and rollback.
 
+use crate::builder::BuildBackend;
 use crate::lifecycle::{
     ActionId, Command, Grant, InstanceId, Lifecycle, Status, SurfaceId, allocate_id,
 };
@@ -1796,6 +1797,23 @@ pub trait AppEvaluator {
         ))
     }
 
+    /// Evaluates a pure numeric leaf function with scalar `i64` arguments and zero live side effects.
+    fn invoke_leaf_function(
+        &mut self,
+        _code: &str,
+        function_name: &str,
+        _args: &[i64],
+    ) -> Result<i64, PreviewDiagnostic> {
+        let mut msg = String::with_capacity(32 + function_name.len());
+        msg.push_str("unsupported leaf function '");
+        msg.push_str(function_name);
+        msg.push('\'');
+        Err(PreviewDiagnostic::interaction(
+            Some(String::from(function_name)),
+            msg,
+        ))
+    }
+
     fn query_output(
         &mut self,
         code: &str,
@@ -2068,13 +2086,558 @@ pub fn validate_app_name_str(raw: &str) -> Result<&str, PreviewDiagnostic> {
     Ok(clean)
 }
 
+/// Maximum number of recorded baseline `(args, output)` samples kept per pure leaf function.
+pub const MAX_LEAF_SAMPLES: usize = 64;
+
+/// Maximum scalar integer arguments supported by the Ring-3 System V leaf ABI (`rdi..rcx`).
+pub const MAX_LEAF_ARGS: usize = 4;
+
+/// Maximum static ELF64 byte length permitted for a Ring-3 pure leaf artifact.
+pub const MAX_LEAF_ELF_BYTES: usize = 128 * 1024;
+
+/// Active execution backend for a generated app's pure leaf computation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafBackendKind {
+    CranScript,
+    CompiledLeaf,
+}
+
+impl LeafBackendKind {
+    /// Returns the stable machine-readable backend identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CranScript => "cranscript",
+            Self::CompiledLeaf => "compiled_leaf",
+        }
+    }
+}
+
+/// Deterministic recorded `(args, expected)` baseline sample captured from CranScript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafSample {
+    pub args: [i64; MAX_LEAF_ARGS],
+    pub arg_count: u8,
+    pub expected: i64,
+}
+
+impl LeafSample {
+    /// Builds a validated leaf sample for up to [`MAX_LEAF_ARGS`] scalar arguments.
+    pub fn new(args: &[i64], expected: i64) -> Result<Self, PreviewDiagnostic> {
+        if args.len() > MAX_LEAF_ARGS {
+            return Err(PreviewDiagnostic::interaction(
+                None,
+                "pure leaf function accepts at most 4 scalar arguments",
+            ));
+        }
+        let mut packed = [0i64; MAX_LEAF_ARGS];
+        packed[..args.len()].copy_from_slice(args);
+        Ok(Self {
+            args: packed,
+            arg_count: args.len() as u8,
+            expected,
+        })
+    }
+
+    /// Returns the active argument slice recorded for this sample.
+    pub fn arg_slice(&self) -> &[i64] {
+        &self.args[..usize::from(self.arg_count).min(MAX_LEAF_ARGS)]
+    }
+
+    /// Returns the raw 4-register System V Ring-3 argument vector (`rdi, rsi, rdx, rcx`).
+    pub fn raw_u64_args(&self) -> [u64; MAX_LEAF_ARGS] {
+        [
+            self.args[0] as u64,
+            self.args[1] as u64,
+            self.args[2] as u64,
+            self.args[3] as u64,
+        ]
+    }
+}
+
+/// Execution failure reported by a Ring-3 leaf sandbox runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeafExecError {
+    Fault { vector: u8, message: String },
+    Timeout,
+    InvalidAbi(String),
+    ElfRejected(String),
+}
+
+impl fmt::Display for LeafExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fault { vector, message } => {
+                write!(f, "ring-3 fault vector {vector:#x}: {message}")
+            }
+            Self::Timeout => f.write_str("ring-3 leaf execution timed out"),
+            Self::InvalidAbi(msg) => write!(f, "invalid leaf ABI: {msg}"),
+            Self::ElfRejected(msg) => write!(f, "ELF rejected: {msg}"),
+        }
+    }
+}
+
+/// Execution boundary targeting CranOS's small Ring-3 `W^X` sandbox for pure leaf functions.
+///
+/// Only scalar arguments (`a0..a3`) and a scalar return value cross this boundary; Rust closures
+/// and Cranpose composition internals remain strictly inside their owning process.
+pub trait LeafSandboxRunner {
+    /// Validates ELF structure and `W^X` / address-space bounds before executing any sample.
+    fn validate_elf(&self, elf: &[u8]) -> Result<(), LeafExecError>;
+
+    /// Executes a validated static ELF64 pure leaf with `args` in Ring 3 and returns `rax`.
+    fn run_leaf(&mut self, elf: &[u8], args: [u64; MAX_LEAF_ARGS]) -> Result<u64, LeafExecError>;
+}
+
+/// Durable parity receipt returned when a compiled Rust leaf matches 100% of recorded samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafParityReceipt {
+    pub app_name: String,
+    pub function_name: String,
+    pub build_backend: BuildBackend,
+    pub artifact_sha256: [u8; 32],
+    pub elf_bytes: usize,
+    pub samples_verified: usize,
+    pub parity_passed: bool,
+    pub active_backend: LeafBackendKind,
+}
+
+/// Fail-closed diagnostic returned whenever a candidate leaf backend cannot be promoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeafParityMismatch {
+    AppNotFound(String),
+    NotPureLeaf(String),
+    EmptySamples,
+    ElfTooLarge {
+        bytes: usize,
+        max: usize,
+    },
+    InvalidElf(String),
+    SandboxFault {
+        sample_index: usize,
+        args: [i64; MAX_LEAF_ARGS],
+        error: LeafExecError,
+    },
+    OutputMismatch {
+        sample_index: usize,
+        args: [i64; MAX_LEAF_ARGS],
+        expected: i64,
+        actual: i64,
+    },
+}
+
+impl LeafParityMismatch {
+    /// Returns a stable machine-readable error code for structured diagnostics.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::AppNotFound(_) => "app_not_found",
+            Self::NotPureLeaf(_) => "not_pure_leaf",
+            Self::EmptySamples => "empty_samples",
+            Self::ElfTooLarge { .. } => "elf_too_large",
+            Self::InvalidElf(_) => "invalid_elf",
+            Self::SandboxFault { .. } => "sandbox_fault",
+            Self::OutputMismatch { .. } => "output_mismatch",
+        }
+    }
+}
+
+impl fmt::Display for LeafParityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AppNotFound(name) => write!(f, "compose app '{name}' not found"),
+            Self::NotPureLeaf(reason) => write!(f, "not a pure leaf function: {reason}"),
+            Self::EmptySamples => {
+                f.write_str("cannot switch backend without at least one recorded baseline sample")
+            }
+            Self::ElfTooLarge { bytes, max } => {
+                write!(f, "leaf ELF ({bytes} bytes) exceeds limit ({max} bytes)")
+            }
+            Self::InvalidElf(msg) => write!(f, "invalid leaf ELF: {msg}"),
+            Self::SandboxFault {
+                sample_index,
+                error,
+                ..
+            } => write!(f, "sandbox fault on sample #{sample_index}: {error}"),
+            Self::OutputMismatch {
+                sample_index,
+                expected,
+                actual,
+                ..
+            } => write!(
+                f,
+                "parity mismatch on sample #{sample_index}: expected {expected}, got {actual}"
+            ),
+        }
+    }
+}
+
+/// Snapshot of a generated app's pure-leaf backend state and verification metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafBackendStatus {
+    pub active_backend: LeafBackendKind,
+    pub recorded_samples: usize,
+    pub promoted_backend: Option<BuildBackend>,
+    pub artifact_sha256: Option<[u8; 32]>,
+    pub elf_bytes: usize,
+    pub samples_verified: usize,
+    pub rollback_available: bool,
+    pub last_mismatch: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PromotedLeafArtifact {
+    build_backend: BuildBackend,
+    elf: Vec<u8>,
+    sha256: [u8; 32],
+    samples_verified: usize,
+}
+
+#[derive(Clone, Debug)]
+struct LeafBackendBinding {
+    app_id: AppId,
+    function_name: String,
+    samples: Vec<LeafSample>,
+    active_backend: LeafBackendKind,
+    promoted: Option<PromotedLeafArtifact>,
+    previous: Option<PromotedLeafArtifact>,
+    last_mismatch: Option<String>,
+}
+
+const IMPURE_LEAF_IDENTIFIERS: &[&str] = &[
+    "Box",
+    "Button",
+    "Canvas",
+    "Card",
+    "Checkbox",
+    "Column",
+    "LazyColumn",
+    "ProgressBar",
+    "Row",
+    "Slider",
+    "Switch",
+    "Text",
+    "TextField",
+    "animatable",
+    "animate_color",
+    "animate_float",
+    "cpu_mhz",
+    "derived_state",
+    "fan_cpu",
+    "fan_gpu",
+    "invoke_action",
+    "launched_effect",
+    "mutable_state",
+    "query_set",
+    "remember",
+    "remember_scroll_state",
+    "remember_text_state",
+    "sensor_value",
+    "task_value",
+    "temp_cpu",
+    "temp_gpu",
+    "timer_after",
+    "timer_every",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ident(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > bytes.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(needle) {
+        let idx = pos + rel;
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let end = idx + nb.len();
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn extract_cranscript_fn_body<'a>(code: &'a str, function_name: &str) -> Option<&'a str> {
+    let bytes = code.as_bytes();
+    let fn_bytes = function_name.as_bytes();
+    if fn_bytes.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel = code[pos..].find("fn")?;
+        let idx = pos + rel;
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after_fn = idx + 2;
+        if left_ok && after_fn < bytes.len() && bytes[after_fn].is_ascii_whitespace() {
+            let mut cursor = after_fn;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if code[cursor..].starts_with(function_name) {
+                let after_name = cursor + fn_bytes.len();
+                let mut paren = after_name;
+                while paren < bytes.len() && bytes[paren].is_ascii_whitespace() {
+                    paren += 1;
+                }
+                if paren < bytes.len() && bytes[paren] == b'(' {
+                    let mut p_depth = 0usize;
+                    let mut scan = paren;
+                    while scan < bytes.len() {
+                        match bytes[scan] {
+                            b'(' => p_depth += 1,
+                            b')' => {
+                                p_depth = p_depth.saturating_sub(1);
+                                if p_depth == 0 {
+                                    scan += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        scan += 1;
+                    }
+                    while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+                        scan += 1;
+                    }
+                    if scan < bytes.len() && bytes[scan] == b'{' {
+                        let body_start = scan + 1;
+                        let mut depth = 1usize;
+                        let mut i = body_start;
+                        let mut in_str = false;
+                        let mut escaped = false;
+                        while i < bytes.len() {
+                            let ch = bytes[i];
+                            if in_str {
+                                if escaped {
+                                    escaped = false;
+                                } else if ch == b'\\' {
+                                    escaped = true;
+                                } else if ch == b'"' {
+                                    in_str = false;
+                                }
+                            } else {
+                                match ch {
+                                    b'"' => in_str = true,
+                                    b'{' => depth += 1,
+                                    b'}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            return Some(&code[body_start..i]);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        pos = idx + 2;
+    }
+    None
+}
+
+/// Validates that `function_name` inside CranScript `code` is a pure value leaf computation with
+/// zero UI constructors, closures, reactive state, timers, actions, or ambient primitives.
+pub fn validate_pure_cranscript_leaf(
+    code: &str,
+    function_name: &str,
+) -> Result<(), LeafParityMismatch> {
+    let clean = function_name.trim();
+    if clean.is_empty() || clean.len() > 64 || !clean.bytes().all(is_ident_byte) || clean == "App" {
+        return Err(LeafParityMismatch::NotPureLeaf(String::from(
+            "leaf function name must be a non-App CranScript identifier",
+        )));
+    }
+    let body = extract_cranscript_fn_body(code, clean).ok_or_else(|| {
+        let mut msg = String::with_capacity(32 + clean.len());
+        msg.push_str("function '");
+        msg.push_str(clean);
+        msg.push_str("' not found in app source");
+        LeafParityMismatch::NotPureLeaf(msg)
+    })?;
+    if body.contains("||") {
+        let mut idx = 0usize;
+        let b = body.as_bytes();
+        while let Some(rel) = body[idx..].find("||") {
+            let p = idx + rel;
+            let mut look = p + 2;
+            while look < b.len() && b[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < b.len() && b[look] == b'{' {
+                return Err(LeafParityMismatch::NotPureLeaf(String::from(
+                    "closures must remain inside the owning Cranpose process, not the Ring-3 leaf sandbox",
+                )));
+            }
+            idx = p + 2;
+        }
+    }
+    for forbidden in IMPURE_LEAF_IDENTIFIERS {
+        if contains_ident(body, forbidden) {
+            let mut msg = String::with_capacity(64 + forbidden.len());
+            msg.push_str("UI/stateful/effect call '");
+            msg.push_str(forbidden);
+            msg.push_str("' is forbidden in a pure Ring-3 leaf");
+            return Err(LeafParityMismatch::NotPureLeaf(msg));
+        }
+    }
+    for ambient in AMBIENT_DENIED_PRIMITIVES {
+        if contains_ident(body, ambient) {
+            let mut msg = String::with_capacity(56 + ambient.len());
+            msg.push_str("ambient primitive '");
+            msg.push_str(ambient);
+            msg.push_str("' is forbidden in a pure Ring-3 leaf");
+            return Err(LeafParityMismatch::NotPureLeaf(msg));
+        }
+    }
+    Ok(())
+}
+
+/// Wraps a safe pure Rust `pub fn compute(...) -> i64` leaf source inside a `#![no_std]` Ring-3
+/// compilation unit enforcing `#![forbid(unsafe_code)]` on the user's computation module and
+/// exposing the 4-register System V `_start(a0, a1, a2, a3) -> i64` entry point.
+pub fn wrap_pure_rust_leaf_source(
+    rust_fn_source: &str,
+    arg_count: u8,
+) -> Result<String, LeafParityMismatch> {
+    if usize::from(arg_count) > MAX_LEAF_ARGS {
+        return Err(LeafParityMismatch::NotPureLeaf(String::from(
+            "pure leaf function accepts at most 4 scalar arguments",
+        )));
+    }
+    let trimmed = rust_fn_source.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err(LeafParityMismatch::NotPureLeaf(String::from(
+            "Rust leaf source must be 1..=8192 bytes",
+        )));
+    }
+    for forbidden in [
+        "unsafe",
+        "extern",
+        "asm!",
+        "global_asm!",
+        "cranpose",
+        "link_section",
+        "no_mangle",
+        "#[",
+        "#![",
+        "core::ptr",
+        "core::mem::transmute",
+        "std::",
+    ] {
+        if trimmed.contains(forbidden) {
+            let mut msg = String::with_capacity(56 + forbidden.len());
+            msg.push_str("forbidden token '");
+            msg.push_str(forbidden);
+            msg.push_str("' in pure Rust leaf source");
+            return Err(LeafParityMismatch::NotPureLeaf(msg));
+        }
+    }
+    if !contains_ident(trimmed, "compute") {
+        return Err(LeafParityMismatch::NotPureLeaf(String::from(
+            "Rust leaf source must define `pub fn compute(...) -> i64`",
+        )));
+    }
+    let call_args = match arg_count {
+        0 => "",
+        1 => "a0",
+        2 => "a0, a1",
+        3 => "a0, a1, a2",
+        _ => "a0, a1, a2, a3",
+    };
+    let mut out = String::with_capacity(512 + trimmed.len());
+    out.push_str("#![no_std]\n\n");
+    out.push_str("#[panic_handler]\n");
+    out.push_str("fn panic(_: &core::panic::PanicInfo) -> ! {\n");
+    out.push_str("    #[cfg(target_arch = \"x86_64\")]\n");
+    out.push_str("    unsafe { core::arch::asm!(\"ud2\", options(noreturn)) }\n");
+    out.push_str("    #[cfg(not(target_arch = \"x86_64\"))]\n");
+    out.push_str("    loop { core::hint::spin_loop(); }\n");
+    out.push_str("}\n\n");
+    out.push_str("mod leaf_impl {\n");
+    out.push_str("    #![forbid(unsafe_code)]\n");
+    out.push_str(trimmed);
+    out.push_str("\n}\n\n");
+    out.push_str("#[unsafe(no_mangle)]\n");
+    out.push_str("pub extern \"C\" fn _start(a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {\n");
+    out.push_str("    let _ = (a0, a1, a2, a3);\n");
+    out.push_str("    leaf_impl::compute(");
+    out.push_str(call_args);
+    out.push_str(")\n}\n");
+    Ok(out)
+}
+
+/// Parses a JSON `"args": [i64, ...]` array into `out` without heap allocation, returning the
+/// parsed argument count (`0..=MAX_LEAF_ARGS`).
+pub fn parse_leaf_args_json_into(
+    json: &str,
+    out: &mut [i64; MAX_LEAF_ARGS],
+) -> Result<usize, PreviewDiagnostic> {
+    *out = [0; MAX_LEAF_ARGS];
+    let Some(key_pos) = json.find("\"args\"") else {
+        return Ok(0);
+    };
+    let rest = &json[key_pos + 6..];
+    let Some(colon) = rest.find(':') else {
+        return Err(PreviewDiagnostic::parse("malformed 'args' field"));
+    };
+    let after_colon = rest[colon + 1..].trim_start();
+    let Some(after_open) = after_colon.strip_prefix('[') else {
+        return Err(PreviewDiagnostic::parse("'args' must be a JSON array"));
+    };
+    let Some(close) = after_open.find(']') else {
+        return Err(PreviewDiagnostic::parse("unterminated 'args' JSON array"));
+    };
+    let inner = after_open[..close].trim();
+    if inner.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for raw in inner.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            return Err(PreviewDiagnostic::parse("empty element in 'args' array"));
+        }
+        if count >= MAX_LEAF_ARGS {
+            return Err(PreviewDiagnostic::parse(
+                "pure leaf accepts at most 4 arguments",
+            ));
+        }
+        out[count] = tok
+            .parse::<i64>()
+            .map_err(|_| PreviewDiagnostic::parse("each leaf argument must be an i64 integer"))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Formats a 32-byte SHA-256 digest as 64 lowercase hexadecimal ASCII characters into `out`.
+pub fn push_sha256_hex_into(digest: &[u8; 32], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(64);
+    for &byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+}
+
 /// Owns generated app definitions, same-title running instances, action bindings,
-/// candidate previews, and atomic code+state commits with undo.
+/// candidate previews, pure-leaf second backends, and atomic code+state commits with undo.
 #[derive(Clone, Debug, Default)]
 pub struct AppRegistry {
     apps: Vec<AppDefinition>,
     instances: Vec<RunningAppInstance>,
     actions: Vec<DeclaredAppAction>,
+    leaf_backends: Vec<LeafBackendBinding>,
     next_rev: u64,
 }
 
@@ -2131,6 +2694,7 @@ impl AppRegistry {
             apps: Vec::new(),
             instances: Vec::new(),
             actions: Vec::new(),
+            leaf_backends: Vec::new(),
             next_rev: 0,
         }
     }
@@ -2636,6 +3200,13 @@ impl AppRegistry {
             existing.previous_state = Some(prev_state);
 
             let app_id = existing.id;
+            for binding in self.leaf_backends.iter_mut().filter(|b| b.app_id == app_id) {
+                binding.active_backend = LeafBackendKind::CranScript;
+                binding.samples.clear();
+                binding.promoted = None;
+                binding.previous = None;
+                binding.last_mismatch = None;
+            }
             for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
                 if let Some(prev_rev) = inst.previous_revision.as_mut() {
                     core::mem::swap(&mut inst.current_revision, prev_rev);
@@ -2717,6 +3288,13 @@ impl AppRegistry {
         core::mem::swap(&mut app.live_state, app.previous_state.as_mut().unwrap());
 
         let app_id = app.id;
+        for binding in self.leaf_backends.iter_mut().filter(|b| b.app_id == app_id) {
+            binding.active_backend = LeafBackendKind::CranScript;
+            binding.samples.clear();
+            binding.promoted = None;
+            binding.previous = None;
+            binding.last_mismatch = None;
+        }
         for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
             if let (Some(inst_prev_rev), Some(inst_prev_state)) = (
                 inst.previous_revision.as_mut(),
@@ -2767,6 +3345,7 @@ impl AppRegistry {
             inst.grants = None;
         }
         self.instances.retain(|i| i.app_id != app_id);
+        self.leaf_backends.retain(|b| b.app_id != app_id);
         true
     }
 
@@ -3677,5 +4256,290 @@ impl AppRegistry {
         };
         ctx.pop();
         final_outcome
+    }
+
+    /// Evaluates a pure CranScript leaf function on `args`, records the deterministic baseline
+    /// `(args, expected)` sample (bounded to [`MAX_LEAF_SAMPLES`]), and returns the recorded sample.
+    pub fn record_leaf_sample(
+        &mut self,
+        app_name: &str,
+        function_name: &str,
+        args: &[i64],
+        evaluator: &mut dyn AppEvaluator,
+    ) -> Result<LeafSample, PreviewDiagnostic> {
+        if args.len() > MAX_LEAF_ARGS {
+            return Err(PreviewDiagnostic::interaction(
+                Some(String::from(function_name)),
+                "pure leaf function accepts at most 4 scalar arguments",
+            ));
+        }
+        let app_idx = self
+            .apps
+            .iter()
+            .position(|a| a.name == app_name)
+            .ok_or_else(|| compose_app_not_found_err(app_name))?;
+        let app_id = self.apps[app_idx].id;
+        let rev_id = self.apps[app_idx].current.id;
+        validate_pure_cranscript_leaf(&self.apps[app_idx].current.code, function_name).map_err(
+            |mismatch| {
+                let mut msg = String::new();
+                let _ = fmt::write(&mut msg, format_args!("{mismatch}"));
+                PreviewDiagnostic::rights(msg).with_control(String::from(function_name))
+            },
+        )?;
+        evaluator.bind_revision(app_id, rev_id);
+        let eval_res =
+            evaluator.invoke_leaf_function(&self.apps[app_idx].current.code, function_name, args);
+        evaluator.unbind_revision();
+        let expected = eval_res?;
+        let sample = LeafSample::new(args, expected)?;
+        self.push_leaf_sample(app_id, function_name, sample);
+        Ok(sample)
+    }
+
+    fn push_leaf_sample(&mut self, app_id: AppId, function_name: &str, sample: LeafSample) {
+        let binding = if let Some(existing) = self
+            .leaf_backends
+            .iter_mut()
+            .find(|b| b.app_id == app_id && b.function_name == function_name)
+        {
+            existing
+        } else {
+            self.leaf_backends.push(LeafBackendBinding {
+                app_id,
+                function_name: String::from(function_name),
+                samples: Vec::new(),
+                active_backend: LeafBackendKind::CranScript,
+                promoted: None,
+                previous: None,
+                last_mismatch: None,
+            });
+            self.leaf_backends.last_mut().unwrap()
+        };
+        if let Some(slot) = binding
+            .samples
+            .iter_mut()
+            .find(|s| s.arg_count == sample.arg_count && s.args == sample.args)
+        {
+            slot.expected = sample.expected;
+            return;
+        }
+        if binding.samples.len() >= MAX_LEAF_SAMPLES {
+            binding.samples.remove(0);
+        }
+        binding.samples.push(sample);
+    }
+
+    /// Returns recorded CranScript baseline samples for `(app_name, function_name)`.
+    pub fn leaf_samples(&self, app_name: &str, function_name: &str) -> &[LeafSample] {
+        let Some(app_id) = self.apps.iter().find(|a| a.name == app_name).map(|a| a.id) else {
+            return &[];
+        };
+        self.leaf_backends
+            .iter()
+            .find(|b| b.app_id == app_id && b.function_name == function_name)
+            .map_or(&[], |b| b.samples.as_slice())
+    }
+
+    /// Validates a compiled Ring-3 Rust leaf ELF across every recorded CranScript baseline sample
+    /// and atomically switches the active backend to [`LeafBackendKind::CompiledLeaf`] strictly
+    /// on 100% bit-for-bit parity. On any mismatch, fault, ABI error, or empty sample set, the
+    /// original CranScript backend remains untouched.
+    pub fn verify_and_promote_leaf(
+        &mut self,
+        app_name: &str,
+        function_name: &str,
+        build_backend: BuildBackend,
+        elf: Vec<u8>,
+        runner: &mut dyn LeafSandboxRunner,
+    ) -> Result<LeafParityReceipt, LeafParityMismatch> {
+        let Some(app_idx) = self.apps.iter().position(|a| a.name == app_name) else {
+            return Err(LeafParityMismatch::AppNotFound(String::from(app_name)));
+        };
+        let app_id = self.apps[app_idx].id;
+        validate_pure_cranscript_leaf(&self.apps[app_idx].current.code, function_name)?;
+
+        let binding_idx = self
+            .leaf_backends
+            .iter()
+            .position(|b| b.app_id == app_id && b.function_name == function_name);
+        let Some(b_idx) = binding_idx else {
+            return Err(LeafParityMismatch::EmptySamples);
+        };
+        if self.leaf_backends[b_idx].samples.is_empty() {
+            return Err(LeafParityMismatch::EmptySamples);
+        }
+
+        let failure = (|| -> Result<(), LeafParityMismatch> {
+            if elf.is_empty() || elf.len() > MAX_LEAF_ELF_BYTES {
+                return Err(LeafParityMismatch::ElfTooLarge {
+                    bytes: elf.len(),
+                    max: MAX_LEAF_ELF_BYTES,
+                });
+            }
+            runner.validate_elf(&elf).map_err(|err| {
+                let mut msg = String::new();
+                let _ = fmt::write(&mut msg, format_args!("{err}"));
+                LeafParityMismatch::InvalidElf(msg)
+            })?;
+            for (sample_index, sample) in self.leaf_backends[b_idx].samples.iter().enumerate() {
+                let raw = runner
+                    .run_leaf(&elf, sample.raw_u64_args())
+                    .map_err(|error| LeafParityMismatch::SandboxFault {
+                        sample_index,
+                        args: sample.args,
+                        error,
+                    })?;
+                let actual = raw as i64;
+                if actual != sample.expected {
+                    return Err(LeafParityMismatch::OutputMismatch {
+                        sample_index,
+                        args: sample.args,
+                        expected: sample.expected,
+                        actual,
+                    });
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(mismatch) = failure {
+            let mut diag = String::new();
+            let _ = fmt::write(&mut diag, format_args!("{mismatch}"));
+            self.leaf_backends[b_idx].last_mismatch = Some(diag);
+            return Err(mismatch);
+        }
+
+        let sha256 = cranos_boot_info::digest::sha256(&elf);
+        let elf_bytes = elf.len();
+        let samples_verified = self.leaf_backends[b_idx].samples.len();
+        let binding = &mut self.leaf_backends[b_idx];
+        binding.previous = binding.promoted.replace(PromotedLeafArtifact {
+            build_backend,
+            elf,
+            sha256,
+            samples_verified,
+        });
+        binding.active_backend = LeafBackendKind::CompiledLeaf;
+        binding.last_mismatch = None;
+
+        Ok(LeafParityReceipt {
+            app_name: String::from(app_name),
+            function_name: String::from(function_name),
+            build_backend,
+            artifact_sha256: sha256,
+            elf_bytes,
+            samples_verified,
+            parity_passed: true,
+            active_backend: LeafBackendKind::CompiledLeaf,
+        })
+    }
+
+    /// Invokes a pure leaf computation using whichever backend is currently active:
+    /// - On [`LeafBackendKind::CranScript`], evaluates via CranScript and records the sample.
+    /// - On [`LeafBackendKind::CompiledLeaf`], executes the promoted Ring-3 ELF via `runner`.
+    pub fn invoke_leaf(
+        &mut self,
+        app_name: &str,
+        function_name: &str,
+        args: &[i64],
+        evaluator: &mut dyn AppEvaluator,
+        runner: &mut dyn LeafSandboxRunner,
+    ) -> Result<(i64, LeafBackendKind), PreviewDiagnostic> {
+        if args.len() > MAX_LEAF_ARGS {
+            return Err(PreviewDiagnostic::interaction(
+                Some(String::from(function_name)),
+                "pure leaf function accepts at most 4 scalar arguments",
+            ));
+        }
+        let app_idx = self
+            .apps
+            .iter()
+            .position(|a| a.name == app_name)
+            .ok_or_else(|| compose_app_not_found_err(app_name))?;
+        let app_id = self.apps[app_idx].id;
+
+        if let Some(binding) = self
+            .leaf_backends
+            .iter()
+            .find(|b| b.app_id == app_id && b.function_name == function_name)
+            && binding.active_backend == LeafBackendKind::CompiledLeaf
+            && let Some(ref promoted) = binding.promoted
+        {
+            let mut raw_args = [0u64; MAX_LEAF_ARGS];
+            for (dst, &src) in raw_args.iter_mut().zip(args.iter()) {
+                *dst = src as u64;
+            }
+            let raw = runner.run_leaf(&promoted.elf, raw_args).map_err(|err| {
+                let mut msg = String::new();
+                let _ = fmt::write(&mut msg, format_args!("{err}"));
+                PreviewDiagnostic::interaction(Some(String::from(function_name)), msg)
+            })?;
+            return Ok((raw as i64, LeafBackendKind::CompiledLeaf));
+        }
+
+        let sample = self.record_leaf_sample(app_name, function_name, args, evaluator)?;
+        Ok((sample.expected, LeafBackendKind::CranScript))
+    }
+
+    /// Atomically rolls back the active pure-leaf backend to [`LeafBackendKind::CranScript`],
+    /// preserving recorded baseline samples so future candidates can be verified cleanly.
+    pub fn rollback_leaf_backend(
+        &mut self,
+        app_name: &str,
+        function_name: &str,
+    ) -> Result<LeafBackendKind, PreviewDiagnostic> {
+        let app_id = self
+            .apps
+            .iter()
+            .find(|a| a.name == app_name)
+            .ok_or_else(|| compose_app_not_found_err(app_name))?
+            .id;
+        let binding = self
+            .leaf_backends
+            .iter_mut()
+            .find(|b| b.app_id == app_id && b.function_name == function_name)
+            .ok_or_else(|| {
+                PreviewDiagnostic::commit("no leaf backend state recorded for function")
+            })?;
+        binding.active_backend = LeafBackendKind::CranScript;
+        binding.promoted = None;
+        binding.previous = None;
+        Ok(LeafBackendKind::CranScript)
+    }
+
+    /// Returns the current backend status and parity metadata for `(app_name, function_name)`.
+    pub fn leaf_backend_status(
+        &self,
+        app_name: &str,
+        function_name: &str,
+    ) -> Option<LeafBackendStatus> {
+        let app_id = self.apps.iter().find(|a| a.name == app_name)?.id;
+        let Some(binding) = self
+            .leaf_backends
+            .iter()
+            .find(|b| b.app_id == app_id && b.function_name == function_name)
+        else {
+            return Some(LeafBackendStatus {
+                active_backend: LeafBackendKind::CranScript,
+                recorded_samples: 0,
+                promoted_backend: None,
+                artifact_sha256: None,
+                elf_bytes: 0,
+                samples_verified: 0,
+                rollback_available: false,
+                last_mismatch: None,
+            });
+        };
+        Some(LeafBackendStatus {
+            active_backend: binding.active_backend,
+            recorded_samples: binding.samples.len(),
+            promoted_backend: binding.promoted.as_ref().map(|p| p.build_backend),
+            artifact_sha256: binding.promoted.as_ref().map(|p| p.sha256),
+            elf_bytes: binding.promoted.as_ref().map_or(0, |p| p.elf.len()),
+            samples_verified: binding.promoted.as_ref().map_or(0, |p| p.samples_verified),
+            rollback_available: binding.active_backend == LeafBackendKind::CompiledLeaf,
+            last_mismatch: binding.last_mismatch.clone(),
+        })
     }
 }

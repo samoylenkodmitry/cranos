@@ -146,7 +146,7 @@ fn the_program_gets_its_data_from_the_memory() {
         (4 * PIECE, 4096),
         (4 * PIECE + 12288, 116 << 10),
     ] {
-        assert_eq!(ahead.read(at, len), Answer::Data(disk(at, len)));
+        assert_eq!(ahead.read(at, len), Answer::Data(disk(at, len).into()));
     }
     // Each byte left the memory after its read.
     assert_eq!(ahead.read(0, 4096), Answer::None);
@@ -168,11 +168,11 @@ fn a_read_waits_for_its_piece() {
     assert_eq!(ahead.read(piece(7), 4096), Answer::Soon);
     // The disk answers in another order.
     ahead.came(piece(2), Some(disk(piece(2), 4096)));
-    assert_eq!(ahead.read(piece(2), 4096), Answer::Data(disk(piece(2), 4096)));
+    assert_eq!(ahead.read(piece(2), 4096), Answer::Data(disk(piece(2), 4096).into()));
     assert_eq!(ahead.next(), Some((piece(7), 4096)));
     assert_eq!(ahead.next(), None);
     ahead.came(piece(7), Some(disk(piece(7), 4096)));
-    assert_eq!(ahead.read(piece(7), 4096), Answer::Data(disk(piece(7), 4096)));
+    assert_eq!(ahead.read(piece(7), 4096), Answer::Data(disk(piece(7), 4096).into()));
     assert_eq!(ahead.next(), Some((piece(4), 4096)));
     // No part of the list has these bytes.
     assert_eq!(ahead.read(PIECE, 4096), Answer::None);
@@ -194,7 +194,7 @@ fn an_error_ends_the_list() {
         assert!(!ahead.is_done());
         for at in [2 * PIECE, 4 * PIECE, 6 * PIECE] {
             ahead.came(at, Some(disk(at, 4096)));
-            assert_eq!(ahead.read(at, 4096), Answer::Data(disk(at, 4096)));
+            assert_eq!(ahead.read(at, 4096), Answer::Data(disk(at, 4096).into()));
         }
         assert!(ahead.is_done());
     }
@@ -225,22 +225,22 @@ fn the_memory_has_a_limit() {
     for n in 0..3 {
         assert_eq!(
             ahead.read(piece(n), PIECE as usize),
-            Answer::Data(disk(piece(n), PIECE as usize))
+            Answer::Data(disk(piece(n), PIECE as usize).into())
         );
     }
     assert_eq!(
         ahead.read(piece(3), 1000 << 10),
-        Answer::Data(disk(piece(3), 1000 << 10))
+        Answer::Data(disk(piece(3), 1000 << 10).into())
     );
     assert_eq!(
         ahead.read(piece(4), 4096),
-        Answer::Data(disk(piece(4), 4096))
+        Answer::Data(disk(piece(4), 4096).into())
     );
     assert_eq!(fill(&mut ahead), 4);
     assert_eq!(ahead.read(piece(3), 4096), Answer::None);
     assert_eq!(
         ahead.read(piece(4), 4096),
-        Answer::Data(disk(piece(4), 4096))
+        Answer::Data(disk(piece(4), 4096).into())
     );
 
     // Pieces on their way take their place in the memory too.
@@ -252,12 +252,12 @@ fn the_memory_has_a_limit() {
     assert!(answer(&mut ahead));
     assert_eq!(
         ahead.read(piece(90), 4096),
-        Answer::Data(disk(piece(90), 4096))
+        Answer::Data(disk(piece(90), 4096).into())
     );
     assert_eq!(ahead.read(piece(4), 4096), Answer::None);
     assert_eq!(
         ahead.read(piece(5), 4096),
-        Answer::Data(disk(piece(5), 4096))
+        Answer::Data(disk(piece(5), 4096).into())
     );
 }
 
@@ -275,7 +275,7 @@ fn a_long_start_gets_all_its_data_from_the_memory() {
             for n in [2 * pair, 2 * pair + 1] {
                 while answer(&mut ahead) {}
                 let at = 2 * n * PIECE + step * (128 << 10);
-                assert_eq!(ahead.read(at, 124 << 10), Answer::Data(disk(at, 124 << 10)));
+                assert_eq!(ahead.read(at, 124 << 10), Answer::Data(disk(at, 124 << 10).into()));
             }
         }
     }
@@ -288,4 +288,22 @@ fn a_start_ends_also_without_a_picture() {
     assert_eq!(end_of_start(SECOND, Some(5 * SECOND)), 6 * SECOND);
     assert_eq!(end_of_start(SECOND, None), 31 * SECOND);
     assert_eq!(end_of_start(SECOND, Some(40 * SECOND)), 31 * SECOND);
+}
+
+#[test]
+fn a_copy_of_the_data_has_only_the_asked_part() {
+    let list = reads(&[(0, 16 << 10)]);
+    let mut ahead = Ahead::new(&list, PIECE);
+    assert!(answer(&mut ahead));
+    let mut part = |at: u64, len: usize| match ahead.read(at, len) {
+        Answer::Data(data) => data,
+        other => panic!("{other:?}"),
+    };
+    // The memory still holds the piece.
+    assert_eq!(part(4096, 4096).into_vec(), disk(4096, 4096));
+    // The last reader owns the piece.
+    let (middle, rest) = (part(8192, 4096), part(0, 8192));
+    assert_eq!(&*middle, disk(8192, 4096));
+    assert_eq!(middle.into_vec(), disk(8192, 4096));
+    assert_eq!(rest.into_vec(), disk(0, 8192));
 }

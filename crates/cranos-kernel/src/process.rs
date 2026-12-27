@@ -596,6 +596,7 @@ impl Process {
             files::READ
                 | files::WRITE
                 | files::WRITE_LATER
+                | files::DELETE
                 | files::READ_SELECTED
                 | audio::PLAY
                 | audio::STREAM
@@ -609,7 +610,11 @@ impl Process {
             let len = (reply & service::LENGTH) as usize;
             let is_file = matches!(
                 op,
-                files::READ | files::WRITE | files::WRITE_LATER | files::READ_SELECTED
+                files::READ
+                    | files::WRITE
+                    | files::WRITE_LATER
+                    | files::DELETE
+                    | files::READ_SELECTED
             );
             if is_file && !self.save.is_none() {
                 work.event = files::BUSY;

@@ -143,6 +143,38 @@ mod guest_volume {
     }
 }
 
+/// The parts of an image that are in the memory.
+mod start_reads {
+    use super::*;
+    pub use cranos_runtime::start_reads::Bytes;
+    use cranos_runtime::start_reads::{Ahead, Answer, Reads};
+
+    pub struct StartReads(Mutex<Ahead>);
+
+    impl StartReads {
+        pub fn of(image: &[u8], parts: &[(u64, usize)]) -> Arc<Self> {
+            let mut list = Reads::default();
+            parts.iter().for_each(|&(at, len)| list.add(at, len));
+            let mut ahead = Ahead::new(&list, image.len() as u64);
+            while let Some((at, len)) = ahead.next() {
+                ahead.came(at, Some(image[at as usize..][..len].to_vec()));
+            }
+            Arc::new(Self(Mutex::new(ahead)))
+        }
+        pub fn look(&self, at: u64, len: usize) -> Option<Bytes> {
+            match self.0.try_lock().ok()?.read(at, len) {
+                Answer::Data(data) => Some(data),
+                _ => None,
+            }
+        }
+        /// The desktop core uses the parts.
+        pub fn hold(&self, work: impl FnOnce()) {
+            let _held = self.0.lock().unwrap();
+            work();
+        }
+    }
+}
+
 #[path = "."]
 mod svm_mmio {
     use super::*;
@@ -405,6 +437,7 @@ mod svm_mmio {
 }
 
 use guest_volume::Volume;
+use start_reads::StartReads;
 use svm_mmio::{BlkBacking, Guest, GuestDiskFile};
 
 const READ: u32 = 0;
@@ -768,6 +801,7 @@ fn a_guest_with_one_cpu_waits_for_the_desktop_core() {
         let backing = BlkBacking::ApProxy {
             len: 8192,
             channel: &channel,
+            start: None,
             waits: true,
         };
         let mut guest = Guest::new(backing);
@@ -919,6 +953,7 @@ fn a_read_gives_only_its_own_bytes() {
         let image = BlkBacking::ApProxy {
             len: 8192,
             channel: &channel,
+            start: None,
             waits: false,
         };
         let mut guest = Guest::new(image);
@@ -937,6 +972,49 @@ fn a_read_gives_only_its_own_bytes() {
         let expected = [vec![0xBB; 512], vec![0xEE; 7680]].concat();
         assert_eq!(run(&mut guest, &mut other, 512), (0, 513, expected));
     }
+}
+
+#[test]
+fn known_data_needs_no_desktop_core() {
+    let image: Vec<u8> = (0..4 * MIB).map(|i| (i / 7) as u8).collect();
+    let channel = ApBlkChannel::new();
+    let mut file = GuestDiskFile::new(image.clone(), false);
+    let start = StartReads::of(&image, &[(0, 8192), (2 * MIB as u64, MIB)]);
+    let mut guest = Guest::new(BlkBacking::ApProxy {
+        len: image.len() as u64,
+        channel: &channel,
+        start: Some(start.clone()),
+        waits: false,
+    });
+    let known = guest.put(READ, 2, 0, 1024);
+    guest.notify();
+    assert!(!channel.has_pending() && guest.irq() && !guest.is_fast());
+    assert_eq!((guest.status(known), guest.answer(0)), (0, (0, 1025)));
+    assert_eq!(guest.data(0, 1024), image[2 * SECTOR..][..1024]);
+
+    // A read of known data waits for the one before it. The disk has only the first part of the third read.
+    let other = guest.put(READ, 100, 4096, 512);
+    let known = guest.put(READ, 4, 8192, 512);
+    let long = guest.put(READ, (MIB / SECTOR) as u64, MIB as u64, 2 * MIB);
+    guest.notify();
+    assert!(channel.has_pending());
+    assert_eq!((guest.status(other), guest.status(known)), (0xFF, 0xFF));
+    assert!(channel.service_once(&mut file));
+    guest.pump(true);
+    assert_eq!((guest.status(other), guest.status(known), guest.status(long)), (0, 0, 0xFF));
+    assert!(channel.service_once(&mut file) && guest.pump(true));
+    assert_eq!((guest.status(long), guest.answers()), (0, 4));
+    assert_eq!(guest.data(4096, 512), image[100 * SECTOR..][..512]);
+    assert_eq!(guest.data(8192, 512), image[4 * SECTOR..][..512]);
+    assert_eq!(guest.data(MIB as u64, 2 * MIB), image[MIB..3 * MIB]);
+    assert!(!channel.has_pending() && !channel.has_reply());
+    assert_eq!(guest.counters(), (4, 0, 0));
+
+    // The desktop core uses the parts now, so this read takes the usual way.
+    let busy = guest.put(READ, 1, 0, 512);
+    start.hold(|| guest.notify());
+    assert!(channel.has_pending() && channel.service_once(&mut file) && guest.pump(true));
+    assert_eq!(guest.status(busy), 0);
 }
 
 const US: u64 = 1000;
@@ -1299,6 +1377,31 @@ fn a_slow_disk_gets_no_more_waits_until_it_is_fast() {
     assert_eq!(run(5000 * US), (false, false));
     assert_eq!(run(100 * US), (false, false));
     assert_eq!(run(100 * US), (true, true));
+}
+
+#[test]
+fn known_data_says_nothing_about_the_disk() {
+    let image = vec![5; 8192];
+    let mut file = GuestDiskFile::new(image.clone(), false);
+    let channel = ApBlkChannel::new();
+    let mut guest = Guest::new(BlkBacking::ApProxy {
+        len: 8192,
+        channel: &channel,
+        start: Some(StartReads::of(&image, &[(0, 2048)])),
+        waits: false,
+    });
+    guest.put(READ, 8, 0, 512);
+    guest.notify();
+    assert!(guest.is_fast());
+    cpu::pass(5000 * US);
+    assert!(channel.service_once(&mut file) && guest.pump(true));
+    guest.put(READ, 0, 0, 512);
+    guest.notify();
+    assert_eq!(guest.answers(), 2);
+    guest.put(READ, 8, 0, 512);
+    guest.notify();
+    assert!(!guest.is_fast(), "the disk is still slow");
+    assert!(channel.service_once(&mut file) && guest.pump(true));
 }
 
 #[test]

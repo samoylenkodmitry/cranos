@@ -28,11 +28,13 @@ pub const WRITE: u64 = 0x4352_4649_0002_0000;
 pub const READ_SELECTED: u64 = 0x4352_4649_0003_0000;
 /// A new desktop grant or a revocation prompts a fresh service request.
 pub const SELECTION_CHANGED: u64 = 0x4352_4649_0004_0000;
+/// Atomically deletes one named file from the caller's private namespace, reclaiming quota and slots.
+pub const DELETE: u64 = 0x4352_4649_0005_0000;
 /// A write that returns at once. `OK` says that CranOS has a copy of the data. The event [`SAVED`] brings the
 /// result. Until then each other file request of the program gets `BUSY`.
-pub const WRITE_LATER: u64 = 0x4352_4649_0005_0000;
+pub const WRITE_LATER: u64 = 0x4352_4649_0006_0000;
 /// The end of a [`WRITE_LATER`]. [`saved`] gives its result.
-pub const SAVED: u64 = 0x4352_4649_0006_0000;
+pub const SAVED: u64 = 0x4352_4649_0007_0000;
 pub const EXISTS: u64 = 0x4653_0009_0000_0000;
 pub const BUSY: u64 = 0x4653_0008_0000_0000;
 pub use crate::service::{
@@ -279,6 +281,15 @@ impl Directory {
         }
         Ok(())
     }
+
+    fn remove(&mut self, key: &str) -> Result<usize> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.name == key)
+            .ok_or(MISSING)?;
+        Ok(self.entries.remove(pos).bytes.len())
+    }
 }
 
 impl Namespace {
@@ -417,8 +428,8 @@ impl Namespace {
     ) -> Result<usize> {
         if buf.len() < FRAME
             || len > MAX_FILE
-            || !(op == WRITE || op == READ)
-            || (op == READ && len != 0)
+            || !(op == WRITE || op == READ || op == DELETE)
+            || ((op == READ || op == DELETE) && len != 0)
         {
             return Err(INVALID);
         }
@@ -428,7 +439,9 @@ impl Namespace {
             return Err(INVALID);
         }
         let key = name(&raw[..n])?;
-        let _writer = (op == WRITE).then(|| self.writer()).transpose()?;
+        let _writer = (op == WRITE || op == DELETE)
+            .then(|| self.writer())
+            .transpose()?;
         let mut scratch = vec![0; BANK];
         let mut dir = self.load_with(disk, &mut scratch).await?;
         if op == READ {
@@ -436,6 +449,11 @@ impl Namespace {
             let n = entry.bytes.len();
             payload[..n].copy_from_slice(&entry.bytes);
             return Ok(n);
+        }
+        if op == DELETE {
+            let freed = dir.remove(key)?;
+            self.commit_with(disk, dir, &mut scratch).await?;
+            return Ok(freed);
         }
         dir.put(key, &payload[..len])?;
         self.commit_with(disk, dir, &mut scratch).await?;

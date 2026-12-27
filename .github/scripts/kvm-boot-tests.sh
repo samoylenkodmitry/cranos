@@ -175,6 +175,7 @@ devices() {
 storage() {
   boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
+  boot personal_volume_quota "${efi[@]}"
   boot settings_save "${efi[@]}"
   boot diagnostics_slow_disk "${efi[@]}"
   timed stored_memory "${efi[@]}"
@@ -248,6 +249,7 @@ toolchain() {
   rm -rf "$ten_gen_dir"
 
   if (( setup_ok )); then
+    queue_boot leaf_parity "${efi[@]}"
     queue_boot native_driver "${efi[@]}" --volume "$volume" --pin "$pin" --scan-only
     queue_boot autonomous_drivers "${efi[@]}" --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
     queue_boot toolchain "${efi[@]}" --volume "$volume" --pin "$pin" --worker "$worker"

@@ -4,8 +4,8 @@ use alloc::string::String;
 
 use cranos_runtime::battery_power_policy::{
     AcPowerPreferences, BatteryCriticalMonitor, BatteryPowerPolicyConfig,
-    BatteryPowerSelftestReport, ChargeGovernor, LidCloseStateMachine, PowerProfileArbiter,
-    PowerSource, run_selftest,
+    BatteryPowerSelftestReport, ChargeGovernor, LidAction, LidCloseStateMachine,
+    PowerProfileArbiter, PowerSource, run_selftest,
 };
 use cranos_runtime::kernel_policy_tail_hotpath::{
     BatteryPolicyKernelView, write_battery_policy_selftest_json, write_battery_policy_status_json,
@@ -51,6 +51,33 @@ impl KernelBatteryPolicyState {
 }
 
 static BATTERY_POLICY_STATE: SpinMutex<Option<KernelBatteryPolicyState>> = SpinMutex::new(None);
+
+/// Evaluates an ACPI lid notification against the active clamshell-aware lid policy and live
+/// AC/battery power source.
+pub fn on_lid_event(external_display_connected: bool) -> LidAction {
+    let ac_plugged = battery::supply().is_none_or(|s| s.plugged);
+    let source = PowerSource::from_plugged(ac_plugged);
+    let mut guard = BATTERY_POLICY_STATE.lock();
+    let st = guard.get_or_insert_with(KernelBatteryPolicyState::new);
+    st.lid_state
+        .evaluate(
+            true,
+            source,
+            external_display_connected,
+            &st.config.lid_policy,
+        )
+        .action
+}
+
+/// Clears clamshell lid latch state after ACPI S3 wake.
+pub fn reset_lid_after_wake() {
+    let mut guard = BATTERY_POLICY_STATE.lock();
+    if let Some(st) = guard.as_mut() {
+        let _ = st
+            .lid_state
+            .evaluate(false, PowerSource::AcPlugged, false, &st.config.lid_policy);
+    }
+}
 
 /// Evaluates current read-only battery/AC/brightness telemetry against the active battery &
 /// power policy and formats `GET /power/battery/policy` JSON.

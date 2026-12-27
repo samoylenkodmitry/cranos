@@ -585,6 +585,27 @@ fn sync_cover(
     true
 }
 
+fn run_sleep_request(shared: &shell_ui::Shared, idle: &mut Idle, fallback_lock_and_blank: bool) {
+    {
+        let mut s = shared.borrow_mut();
+        s.desktop.close_popovers();
+        s.notify();
+    }
+    if let Err(err) = s3_sleep::enter_s3() {
+        kprintln!("[s3] Sleep refused: {}", err);
+        if fallback_lock_and_blank {
+            let _ = lock_screen::lock();
+            idle.darken();
+        }
+        if !lock_screen::is_shown() {
+            let mut s = shared.borrow_mut();
+            s.desktop
+                .show_toast(join2("Cannot sleep: ", &err), cpu::now_nanos());
+            s.notify();
+        }
+    }
+}
+
 fn write_controls_json_into(out: &mut String, controls: &[cranpose_host::ScreenControl]) {
     out.clear();
     out.reserve(controls.len() * 160 + 24);
@@ -6967,6 +6988,10 @@ fn kernel_main(
                         }
                     }
                 }
+                UiAction::Sleep => {
+                    run_sleep_request(&shared, &mut idle, false);
+                    input_triggered_render = true;
+                }
                 UiAction::AskEnd(goal) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close_popovers();
@@ -7289,18 +7314,37 @@ fn kernel_main(
         match button {
             Some(Event::Brighter) => brightness_key = Some(true),
             Some(Event::Darker) => brightness_key = Some(false),
-            Some(Event::PowerButton) if !lock_screen::is_shown() => {
-                shared
-                    .borrow_mut()
-                    .actions
-                    .push(UiAction::AskEnd(Goal::PowerOff));
-            }
-            Some(Event::SleepButton) => {
-                if let Err(err) = s3_sleep::enter_s3() {
-                    kprintln!("[buttons] S3 sleep refused: {}", err);
+            Some(event) => {
+                let lid_action = if event == Event::Lid {
+                    let external_display = vram_arbiter::live_scanout_geometry().2 > 1;
+                    battery_power_policy::on_lid_event(external_display)
+                } else {
+                    cranos_runtime::battery_power_policy::LidAction::Ignore
+                };
+                match cranos_runtime::acpi_sleep::route_hardware_button_event(
+                    event,
+                    lock_screen::is_shown(),
+                    lid_action,
+                ) {
+                    cranos_runtime::acpi_sleep::HardwareButtonAction::AskPowerOff => {
+                        shared
+                            .borrow_mut()
+                            .actions
+                            .push(UiAction::AskEnd(Goal::PowerOff));
+                    }
+                    cranos_runtime::acpi_sleep::HardwareButtonAction::SleepS3 => {
+                        run_sleep_request(&shared, &mut idle, event == Event::Lid);
+                        force_render = true;
+                    }
+                    cranos_runtime::acpi_sleep::HardwareButtonAction::LockAndBlank => {
+                        let _ = lock_screen::lock();
+                        idle.darken();
+                        force_render = true;
+                    }
+                    cranos_runtime::acpi_sleep::HardwareButtonAction::None => {}
                 }
             }
-            Some(Event::PowerButton | Event::Lid) | None => {}
+            None => {}
         }
         if s3_sleep::take_resume_repaint() {
             idle.used(cpu::now_nanos());

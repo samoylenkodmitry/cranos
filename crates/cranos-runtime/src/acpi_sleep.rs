@@ -44,6 +44,7 @@ pub const S3_WAKE_WOKE_FLAG_OFFSET: u32 = S3_WAKE_STATE_OFFSET + 0xBC;
 pub const S3_WAKE_MAGIC: u64 = 0x5333_5741_4B45_5550;
 
 const FLAG_CONTROL_METHOD_BUTTON: u32 = 1 << 4;
+const FLAG_CONTROL_METHOD_SLEEP_BUTTON: u32 = 1 << 5;
 const FLAG_HARDWARE_REDUCED: u32 = 1 << 20;
 
 /// The sleep types (`SLP_TYPa`, `SLP_TYPb`) for the two PM1 control registers.
@@ -98,6 +99,8 @@ pub struct PowerPorts {
     pub enable: Option<(u16, u8)>,
     /// The power button sets a bit in `PM1_STS`. Without it the button needs byte code.
     pub fixed_button: bool,
+    /// The sleep button sets `SLEEP_BUTTON_STATUS` in `PM1_STS` when FADT `SLP_BUTTON` is clear.
+    pub fixed_sleep_button: bool,
 }
 
 /// Two-step (`prepare` then `trigger`) PM1 control register writes for one PM1 block.
@@ -145,6 +148,7 @@ pub fn power_ports(fadt: &[u8]) -> Option<PowerPorts> {
         status_b: status(60, 160),
         enable,
         fixed_button: status_a.is_some() && flags & FLAG_CONTROL_METHOD_BUTTON == 0,
+        fixed_sleep_button: status_a.is_some() && flags & FLAG_CONTROL_METHOD_SLEEP_BUTTON == 0,
     })
 }
 
@@ -634,5 +638,54 @@ impl PciS3DeviceState {
         } else {
             None
         }
+    }
+}
+
+/// Resolved kernel action for a hardware ACPI button or laptop lid event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareButtonAction {
+    /// Ignore the event (for example power button while locked, or lid in AC clamshell mode).
+    None,
+    /// Open the confirmation dialog to shut down the computer.
+    AskPowerOff,
+    /// Enter ACPI S3 deep sleep (locking first when a password is set).
+    SleepS3,
+    /// Lock the desktop and blank the internal display without entering S3.
+    LockAndBlank,
+}
+
+/// Routes a hardware ACPI [`crate::acpi_events::Event`] against lock-screen state and evaluated
+/// [`crate::battery_power_policy::LidAction`].
+#[inline]
+pub const fn route_hardware_button_event(
+    event: crate::acpi_events::Event,
+    locked: bool,
+    lid_action: crate::battery_power_policy::LidAction,
+) -> HardwareButtonAction {
+    use crate::acpi_events::Event;
+    use crate::battery_power_policy::LidAction;
+
+    match event {
+        Event::PowerButton => {
+            if locked {
+                HardwareButtonAction::None
+            } else {
+                HardwareButtonAction::AskPowerOff
+            }
+        }
+        Event::SleepButton => HardwareButtonAction::SleepS3,
+        Event::Lid => match lid_action {
+            LidAction::SuspendS3 => HardwareButtonAction::SleepS3,
+            LidAction::LockAndBlankInternal => HardwareButtonAction::LockAndBlank,
+            LidAction::PowerOff => {
+                if locked {
+                    HardwareButtonAction::LockAndBlank
+                } else {
+                    HardwareButtonAction::AskPowerOff
+                }
+            }
+            LidAction::ClamshellKeepAwake | LidAction::Ignore => HardwareButtonAction::None,
+        },
+        Event::Brighter | Event::Darker => HardwareButtonAction::None,
     }
 }

@@ -19,9 +19,10 @@ use cranos_runtime::clock_rate::Moment;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
-    stored_guest_hash_buf_cap, write_disk_no_stamp_err_into,
-    write_stored_guest_proc_mismatch_err_into, write_win_snapshot_error_into,
+    write_disk_no_stamp_err_into, write_stored_guest_proc_mismatch_err_into,
+    write_win_snapshot_error_into,
 };
+use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::WinSnapshotSha256;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     StoredGuestStatusView, disk_rev_tag_path, encode_hex_16_stack, push_own_disk_tag_into,
     write_disk_rev_tag_into, write_prefixed_err_into, write_stored_guest_describe_into,
@@ -146,14 +147,14 @@ fn disk_stamp(disk: usize) -> Result<String, String> {
         read
     };
     let starts = partitions(&mut first)?;
-    let mut sums = Vec::with_capacity(512 + starts.len().saturating_mul(8192));
-    sums.extend_from_slice(&table);
+    let mut hasher = WinSnapshotSha256::new();
+    hasher.update(&table);
     for start in starts {
         if let Some(pages) = crate::ntfs::restart_pages(disk, start) {
-            sums.extend_from_slice(&pages);
+            hasher.update(&pages);
         }
     }
-    let sum = sha256_bytes(&sums);
+    let sum = hasher.finalize();
     let head: [u8; 16] = core::array::from_fn(|i| sum[i]);
     let hex = encode_hex_16_stack(&head);
     Ok(String::from(core::str::from_utf8(&hex).unwrap_or("")))
@@ -224,14 +225,19 @@ pub(super) fn keep(
         blob.into_vec()
     };
     let mapped = guest.npt.mapped_chunks();
-    let ram: Vec<_> = mapped.iter().map(|&(index, _, hpa)| (index, hpa)).collect();
-    let picture: Vec<_> = guest.picture.iter().copied().enumerate().collect();
     let piece = |index: usize, gpa: u64| WinChunkDesc {
         chunk_idx: index as u32,
         gpa,
         byte_len: PAGE_2M as u32,
         sha256: [0; 32],
     };
+    let mut ram = Vec::with_capacity(mapped.len());
+    let mut ram_chunks = Vec::with_capacity(mapped.len());
+    for (index, gpa, hpa) in mapped {
+        ram.push((index, hpa));
+        ram_chunks.push(piece(index, gpa));
+    }
+    let picture: Vec<_> = guest.picture.iter().copied().enumerate().collect();
     let manifest = WinSnapshotManifest {
         source,
         clock: WinClockAnchor {
@@ -257,7 +263,7 @@ pub(super) fn keep(
         ps2_blob: exec.legacy.ps2.encode_snapshot(),
         fw_cfg_blob: exec.fw_cfg.encode_snapshot(),
         legacy_misc_blob: kernel_devices,
-        ram_chunks: mapped.iter().map(|&(index, gpa, _)| piece(index, gpa)).collect(),
+        ram_chunks,
         fb_chunks: (0..BOCHS_FB_FRAMES)
             .map(|index| piece(index, guest.picture_gpa + index as u64 * PAGE_2M))
             .collect(),
@@ -512,20 +518,16 @@ impl StoredGuest {
 
     /// One number for all bytes of the copy. A test proves with it that no container writes here.
     fn hash(&self) -> [u8; 32] {
-        let mut sums = Vec::with_capacity(stored_guest_hash_buf_cap(
-            self.ram.len(),
-            self.picture.len(),
-            self.changed_pages(),
-        ));
+        let mut hasher = WinSnapshotSha256::new();
         for &(_, frame) in self.ram.iter().chain(&self.picture) {
             let bytes = unsafe { core::slice::from_raw_parts(frame as *const u8, PAGE_2M as usize) };
-            sums.extend_from_slice(&sha256_bytes(bytes));
+            hasher.update(&sha256_bytes(bytes));
         }
         for (index, page) in self.disks.iter().flat_map(|disk| disk.pages()) {
-            sums.extend_from_slice(&index.to_le_bytes());
-            sums.extend_from_slice(&sha256_bytes(page));
+            hasher.update(&index.to_le_bytes());
+            hasher.update(&sha256_bytes(page));
         }
-        sha256_bytes(&sums)
+        hasher.finalize()
     }
 }
 

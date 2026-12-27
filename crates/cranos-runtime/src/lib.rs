@@ -115,6 +115,7 @@ pub mod kernel_gpu_vulkan_livewin_hotpath;
 pub mod kernel_io_drivers_hotpath;
 pub mod kernel_iommu_s3_handoff_hotpath;
 pub mod kernel_lib_npt_pass2_hotpath;
+pub mod kernel_llm_loader_audio_idt_hotpath;
 pub mod kernel_naga_net_input_pal_hotpath;
 pub mod kernel_net_process_hotpath;
 pub mod kernel_services_hotpath;

@@ -42,7 +42,7 @@ static WAITS_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 /// The stored set for the first start of a container after a power-on.
 pub async fn of(container: &str) -> Option<Arc<[u8]>> {
     let limit = now_nanos() + START_WAIT_NS;
-    while !IS_LOADED.load(Ordering::Acquire) && now_nanos() < limit {
+    while !IS_LOADED.load(Ordering::Acquire) && vm_snapshot_store::is_open() && now_nanos() < limit {
         checkpoint().await;
     }
     SETS.lock().start(container)
@@ -80,7 +80,8 @@ pub fn step() {
 }
 
 fn step_load() {
-    if !vm_snapshot_store::has_answered() || !store_key::is_settled() {
+    // Before that the disk seems to have no record.
+    if !vm_snapshot_store::is_open() || !store_key::is_settled() {
         return;
     }
     // The load looks at the store, so it runs without a lock.

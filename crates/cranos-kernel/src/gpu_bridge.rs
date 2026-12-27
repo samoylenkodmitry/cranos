@@ -1146,10 +1146,10 @@ pub fn take_ready_shaders() -> Option<(String, Vec<u8>)> {
     Some((name.cloned().unwrap_or_default(), set))
 }
 
-/// A container runs or its compiled shaders are on their way.
+/// A container runs or its compiled shaders are on their way. A service that ends sends them first.
 pub fn waits_for_shaders() -> bool {
     matches!(&*lock_state_ro(), ServiceState::Active(svc)
-        if svc.service_vm_alive && !svc.stopping && svc.failed.is_none()
+        if svc.service_vm_alive && svc.failed.is_none()
             && svc.bridge.as_ref().is_some_and(VenusBridge::waits_for_shaders))
 }
 

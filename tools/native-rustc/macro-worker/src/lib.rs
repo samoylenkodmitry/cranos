@@ -7,6 +7,7 @@ extern crate self as intern;
 
 use rustc_proc_macro::bridge::{client::Client, server::SAME_THREAD};
 use std::fmt::{self, Write};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 // The builder supplies the pinned Rust lexer and rust-analyzer SpanId server.
@@ -15,15 +16,113 @@ use server_impl::token_id::{SpanId, SpanIdServer};
 use token_stream::TokenStream;
 
 // The process handles a single expansion. It needs no global symbol cache.
+// Common Rust keywords and primitive tokens resolve to static `&'static str`
+// slots with zero heap allocations and zero atomic refcount updates.
+#[derive(Clone)]
+enum SymbolRepr {
+    Static(&'static str),
+    Owned(Arc<str>),
+}
+
 // Interned identifier symbol used by the pinned proc-macro token stream server.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct Symbol(Arc<str>);
+#[derive(Clone)]
+pub struct Symbol(SymbolRepr);
+
+fn static_symbol(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "pub" => "pub",
+        "fn" => "fn",
+        "struct" => "struct",
+        "enum" => "enum",
+        "impl" => "impl",
+        "trait" => "trait",
+        "let" => "let",
+        "mut" => "mut",
+        "const" => "const",
+        "static" => "static",
+        "use" => "use",
+        "mod" => "mod",
+        "type" => "type",
+        "where" => "where",
+        "if" => "if",
+        "else" => "else",
+        "match" => "match",
+        "for" => "for",
+        "in" => "in",
+        "while" => "while",
+        "loop" => "loop",
+        "return" => "return",
+        "break" => "break",
+        "continue" => "continue",
+        "as" => "as",
+        "ref" => "ref",
+        "self" => "self",
+        "Self" => "Self",
+        "super" => "super",
+        "crate" => "crate",
+        "true" => "true",
+        "false" => "false",
+        "unsafe" => "unsafe",
+        "extern" => "extern",
+        "dyn" => "dyn",
+        "async" => "async",
+        "await" => "await",
+        "move" => "move",
+        "str" => "str",
+        "bool" => "bool",
+        "u8" => "u8",
+        "u16" => "u16",
+        "u32" => "u32",
+        "u64" => "u64",
+        "usize" => "usize",
+        "i8" => "i8",
+        "i16" => "i16",
+        "i32" => "i32",
+        "i64" => "i64",
+        "isize" => "isize",
+        "f32" => "f32",
+        "f64" => "f64",
+        "Option" => "Option",
+        "Result" => "Result",
+        "Some" => "Some",
+        "None" => "None",
+        "Ok" => "Ok",
+        "Err" => "Err",
+        "Vec" => "Vec",
+        "String" => "String",
+        _ => return None,
+    })
+}
+
 impl Symbol {
     fn intern(s: &str) -> Self {
-        Self(Arc::from(s))
+        if let Some(static_str) = static_symbol(s) {
+            Self(SymbolRepr::Static(static_str))
+        } else {
+            Self(SymbolRepr::Owned(Arc::from(s)))
+        }
     }
     fn as_str(&self) -> &str {
-        &self.0
+        match &self.0 {
+            SymbolRepr::Static(s) => s,
+            SymbolRepr::Owned(s) => s,
+        }
+    }
+}
+impl PartialEq for Symbol {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+impl Eq for Symbol {}
+impl Hash for Symbol {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+impl fmt::Debug for Symbol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Symbol").field(&self.as_str()).finish()
     }
 }
 impl fmt::Display for Symbol {
@@ -67,50 +166,72 @@ impl ExpandedParts {
     }
 }
 
-struct Output(String);
+fn format_usize_dec(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[idx..]
+}
 
-impl Output {
+struct Output<'a>(&'a mut String);
+
+impl<'a> Output<'a> {
     #[inline]
-    fn with_capacity(cap: usize) -> Self {
-        Self(String::with_capacity(cap.min(MAX_REPLY)))
+    fn new(buf: &'a mut String, min_cap: usize) -> Self {
+        buf.clear();
+        let target_cap = min_cap.min(MAX_REPLY);
+        if buf.capacity() < target_cap {
+            buf.reserve(target_cap - buf.capacity());
+        }
+        Self(buf)
+    }
+
+    #[inline]
+    fn check_append(&self, extra: usize) -> Result<(), &'static str> {
+        if extra > MAX_REPLY - self.0.len() {
+            return Err("reply too large");
+        }
+        Ok(())
     }
 
     #[inline]
     fn push_str(&mut self, s: &str) -> Result<(), &'static str> {
-        if s.len() > MAX_REPLY - self.0.len() {
-            return Err("reply too large");
-        }
+        self.check_append(s.len())?;
         self.0.push_str(s);
         Ok(())
     }
 
     #[inline]
-    fn push_ascii(&mut self, b: u8) -> Result<(), &'static str> {
-        if 1 > MAX_REPLY - self.0.len() {
-            return Err("reply too large");
-        }
-        self.0.push(b as char);
-        Ok(())
+    fn push_ascii_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let s = core::str::from_utf8(bytes).map_err(|_| "reply too large")?;
+        self.push_str(s)
     }
 
     #[inline]
-    fn push_usize(&mut self, mut n: usize) -> Result<(), &'static str> {
-        let mut buf = [0u8; 20];
-        let mut idx = buf.len();
+    fn push_usize_ln(&mut self, n: usize) -> Result<(), &'static str> {
+        let mut buf = [0u8; 21];
+        let mut idx = 20;
+        let mut val = n;
         loop {
             idx -= 1;
-            buf[idx] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
+            buf[idx] = b'0' + (val % 10) as u8;
+            val /= 10;
+            if val == 0 {
                 break;
             }
         }
-        let s = core::str::from_utf8(&buf[idx..]).map_err(|_| "reply too large")?;
-        self.push_str(s)
+        buf[20] = b'\n';
+        self.push_ascii_bytes(&buf[idx..])
     }
 }
 
-impl Write for Output {
+impl Write for Output<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if s.len() > MAX_REPLY - self.0.len() {
             return Err(fmt::Error);
@@ -125,20 +246,10 @@ fn format_reply_header(v2: bool, body_len: usize) -> ([u8; 24], usize) {
     let prefix = if v2 { b"CRNMAC2\n" } else { b"CRNMAC1\n" };
     header[..prefix.len()].copy_from_slice(prefix);
     let mut pos = prefix.len();
-    let mut digits = [0u8; 20];
-    let mut d = digits.len();
-    let mut n = body_len;
-    loop {
-        d -= 1;
-        digits[d] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let dlen = digits.len() - d;
-    header[pos..pos + dlen].copy_from_slice(&digits[d..]);
-    pos += dlen;
+    let mut digits_buf = [0u8; 20];
+    let digits = format_usize_dec(body_len, &mut digits_buf);
+    header[pos..pos + digits.len()].copy_from_slice(digits);
+    pos += digits.len();
     header[pos] = b'\n';
     pos += 1;
     (header, pos)
@@ -179,7 +290,17 @@ fn span_code(span: SpanId) -> u8 {
     }
 }
 
-fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output) -> Result<(), &'static str> {
+#[inline]
+fn write_usize_buf(mut n: usize, dst: &mut [u8], pos: &mut usize) {
+    let mut tmp = [0u8; 20];
+    let digits = format_usize_dec(n, &mut tmp);
+    let _ = &mut n;
+    dst[*pos..*pos + digits.len()].copy_from_slice(digits);
+    *pos += digits.len();
+}
+
+fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output<'_>) -> Result<(), &'static str> {
+    let mut rec = [0u8; 80];
     for tt in stream.iter() {
         match tt {
             bridge::TokenTree::Group(g) => {
@@ -189,18 +310,27 @@ fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output) -> Result<(),
                     rustc_proc_macro::Delimiter::Bracket => b'2',
                     rustc_proc_macro::Delimiter::None => b'3',
                 };
-                let open = b'0' + span_code(g.span.open);
-                let close = b'0' + span_code(g.span.close);
-                let hdr = [b'G', b' ', delim, b' ', open, b' ', close, b' '];
-                out.push_str(core::str::from_utf8(&hdr).map_err(|_| "reply too large")?)?;
+                rec[0] = b'G';
+                rec[1] = b' ';
+                rec[2] = delim;
+                rec[3] = b' ';
+                rec[4] = b'0' + span_code(g.span.open);
+                rec[5] = b' ';
+                rec[6] = b'0' + span_code(g.span.close);
+                rec[7] = b' ';
+                let mut pos = 8usize;
                 match &g.stream {
                     Some(inner) => {
-                        out.push_usize(inner.len())?;
-                        out.push_ascii(b'\n')?;
+                        write_usize_buf(inner.len(), &mut rec, &mut pos);
+                        rec[pos] = b'\n';
+                        pos += 1;
+                        out.push_ascii_bytes(&rec[..pos])?;
                         encode_v2_items(inner, out)?;
                     }
                     None => {
-                        out.push_str("0\n")?;
+                        rec[8] = b'0';
+                        rec[9] = b'\n';
+                        out.push_ascii_bytes(&rec[..10])?;
                     }
                 }
             }
@@ -212,21 +342,33 @@ fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output) -> Result<(),
                     bridge::IdentKind::ForcedKeyword => b'2',
                 };
                 let sym = id.sym.as_str();
-                let hdr = [b'I', b' ', sp, b' ', kind, b' '];
-                out.push_str(core::str::from_utf8(&hdr).map_err(|_| "reply too large")?)?;
-                out.push_usize(sym.len())?;
-                out.push_ascii(b'\n')?;
-                out.push_str(sym)?;
-                out.push_ascii(b'\n')?;
+                rec[0] = b'I';
+                rec[1] = b' ';
+                rec[2] = sp;
+                rec[3] = b' ';
+                rec[4] = kind;
+                rec[5] = b' ';
+                let mut pos = 6usize;
+                write_usize_buf(sym.len(), &mut rec, &mut pos);
+                rec[pos] = b'\n';
+                pos += 1;
+                out.check_append(pos + sym.len() + 1)?;
+                out.push_str(core::str::from_utf8(&rec[..pos]).map_err(|_| "reply too large")?)?;
+                out.0.push_str(sym);
+                out.0.push('\n');
             }
             bridge::TokenTree::Punct(p) => {
-                let sp = b'0' + span_code(p.span);
-                let joint = b'0' + u8::from(p.joint);
-                let hdr = [b'P', b' ', sp, b' '];
-                out.push_str(core::str::from_utf8(&hdr).map_err(|_| "reply too large")?)?;
-                out.push_usize(usize::from(p.ch))?;
-                let tail = [b' ', joint, b'\n'];
-                out.push_str(core::str::from_utf8(&tail).map_err(|_| "reply too large")?)?;
+                rec[0] = b'P';
+                rec[1] = b' ';
+                rec[2] = b'0' + span_code(p.span);
+                rec[3] = b' ';
+                let mut pos = 4usize;
+                write_usize_buf(usize::from(p.ch), &mut rec, &mut pos);
+                rec[pos] = b' ';
+                rec[pos + 1] = b'0' + u8::from(p.joint);
+                rec[pos + 2] = b'\n';
+                pos += 3;
+                out.push_ascii_bytes(&rec[..pos])?;
             }
             bridge::TokenTree::Literal(lit) => {
                 let sp = b'0' + span_code(lit.span);
@@ -245,30 +387,41 @@ fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output) -> Result<(),
                 };
                 let sym = lit.symbol.as_str();
                 let suf = lit.suffix.as_ref().map_or("", Symbol::as_str);
-                let hdr = [b'L', b' ', sp, b' ', kind_tag, b' '];
-                out.push_str(core::str::from_utf8(&hdr).map_err(|_| "reply too large")?)?;
-                out.push_usize(usize::from(hashes))?;
-                out.push_ascii(b' ')?;
-                out.push_usize(sym.len())?;
-                out.push_ascii(b' ')?;
-                out.push_usize(suf.len())?;
-                out.push_ascii(b'\n')?;
-                out.push_str(sym)?;
-                out.push_str(suf)?;
-                out.push_ascii(b'\n')?;
+                rec[0] = b'L';
+                rec[1] = b' ';
+                rec[2] = sp;
+                rec[3] = b' ';
+                rec[4] = kind_tag;
+                rec[5] = b' ';
+                let mut pos = 6usize;
+                write_usize_buf(usize::from(hashes), &mut rec, &mut pos);
+                rec[pos] = b' ';
+                pos += 1;
+                write_usize_buf(sym.len(), &mut rec, &mut pos);
+                rec[pos] = b' ';
+                pos += 1;
+                write_usize_buf(suf.len(), &mut rec, &mut pos);
+                rec[pos] = b'\n';
+                pos += 1;
+                out.check_append(pos + sym.len() + suf.len() + 1)?;
+                out.push_str(core::str::from_utf8(&rec[..pos]).map_err(|_| "reply too large")?)?;
+                out.0.push_str(sym);
+                out.0.push_str(suf);
+                out.0.push('\n');
             }
         }
     }
     Ok(())
 }
 
-// Executes one proc-macro expansion request and returns its header and payload parts separately
-// so the standalone worker can stream both without copying up to `MAX_REPLY` bytes.
-pub fn expand_parts(
+// Executes one proc-macro expansion request, writing the serialized body into `out_body`
+// (reusing any existing heap capacity) and returning `(header_bytes, header_len)`.
+pub fn expand_parts_into(
     request: &[u8],
     slots: &[(&str, bool)],
     clients: &[Client],
-) -> Result<ExpandedParts, &'static str> {
+    out_body: &mut String,
+) -> Result<([u8; 24], usize), &'static str> {
     if request.len() > MAX_REQUEST || slots.len() != clients.len() {
         return Err("invalid request or registry");
     }
@@ -310,24 +463,32 @@ pub fn expand_parts(
         clients[i].run1(&SAME_THREAD, server, parse(input)?, false)
     }
     .map_err(|_| "macro panic")?;
-    let mut out = if v2 {
+    if v2 {
         let cap = stream.len().saturating_mul(24).saturating_add(32).max(256);
-        let mut out = Output::with_capacity(cap);
-        out.push_usize(stream.len())?;
-        out.push_ascii(b'\n')?;
+        let mut out = Output::new(out_body, cap);
+        out.push_usize_ln(stream.len())?;
         encode_v2_items(&stream, &mut out)?;
-        out
     } else {
         let cap = request.len().max(256);
-        let mut out = Output::with_capacity(cap);
+        let mut out = Output::new(out_body, cap);
         write!(out, "{stream}").map_err(|_| "reply too large")?;
-        out
-    };
-    let (header, header_len) = format_reply_header(v2, out.0.len());
+    }
+    Ok(format_reply_header(v2, out_body.len()))
+}
+
+// Executes one proc-macro expansion request and returns its header and payload parts separately
+// so the standalone worker can stream both without copying up to `MAX_REPLY` bytes.
+pub fn expand_parts(
+    request: &[u8],
+    slots: &[(&str, bool)],
+    clients: &[Client],
+) -> Result<ExpandedParts, &'static str> {
+    let mut body = String::new();
+    let (header, header_len) = expand_parts_into(request, slots, clients, &mut body)?;
     Ok(ExpandedParts {
         header,
         header_len,
-        body: core::mem::take(&mut out.0),
+        body,
     })
 }
 

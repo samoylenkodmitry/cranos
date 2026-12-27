@@ -64,6 +64,17 @@ class LiveClient(SafeClient):
     ALLOWED = ("/input", "/desktop", "/vr/desktop/grant", "/vr/desktop/revoke", "/vr/menu/request",
                "/vm/uefi/launch_app", "/vm/uefi/stop", "/models/load", "/models/unload", "/config/containers")
 
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.times = []
+
+    def _request(self, *args, **options):
+        began = time.monotonic()
+        try:
+            return super()._request(*args, **options)
+        finally:
+            self.times.append(time.monotonic() - began)
+
     def post_json(self, path, obj, timeout=30):
         own = path != "/config/containers" or obj.get("action") == "remove" or (
             obj.get("label") == OWN_ENTRY and "index" not in obj and "home_dir" not in obj)
@@ -212,6 +223,7 @@ class Live(Machine):
             raise NotRun("a headset uses the desktop")
         sessions = self.sessions()
         mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
+        before = len(self.d.client.times)
         try:
             surface = start_entry(self.d, found[0])
         except AssertionError:
@@ -230,6 +242,10 @@ class Live(Machine):
 
         host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
+        # The seconds hold these requests. On a slow network they grow without a change of the start.
+        times = self.d.client.times[before:]
+        self.steps.value("one request during a start", statistics.median(times) * 1000, "ms")
+        self.steps.note(f"{len(times)} requests took {sum(times) * 1000:.0f} ms of the {seconds * 1000:.0f} ms")
         log = self.log_after(mark)
         # `/vm/status` counts the stops of all guests together, also of the storage service.
         for more in (START_STOPS, START_WAITS):

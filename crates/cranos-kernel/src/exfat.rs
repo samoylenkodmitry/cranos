@@ -9,8 +9,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use cranos_runtime::fs_hotpath::{
-    ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, exfat_find_volume_label,
-    push_coalesced_disk_extent,
+    ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, push_coalesced_disk_extent,
+};
+use cranos_runtime::kernel_pass3_vfs_npt_fs_hotpath::{
+    ExfatLabelScan, exfat_scan_volume_label_chunk, format_text_slice_into, parse_prefixed_vol_path,
 };
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
     ExfatSummaryEntry, parse_exfat_vbr, write_exfat_summary_line_into, write_fs_joined_path_into,
@@ -18,7 +20,6 @@ use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
 };
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     ExfatDirListScanner, ends_with_ascii_case, format_vol_prefixed, is_cranos_iso_filename,
-    write_numbered_line_into,
 };
 
 use crate::block;
@@ -188,15 +189,19 @@ impl ExfatVolume {
     fn find_volume_label(&self) -> Option<String> {
         let cs = (self.cluster_size as usize).min(64 * 1024);
         let off = self.cluster_offset(self.root_cluster).ok()?;
-        if cs <= 4096 {
-            let mut stack_buf = [0u8; 4096];
-            block::read_bytes(self.disk_idx, off, &mut stack_buf[..cs]).ok()?;
-            exfat_find_volume_label(&stack_buf[..cs])
-        } else {
-            let mut buf = vec![0u8; cs];
-            block::read_bytes(self.disk_idx, off, &mut buf).ok()?;
-            exfat_find_volume_label(&buf)
+        let mut stack_buf = [0u8; 4096];
+        let mut pos = 0usize;
+        while pos < cs {
+            let take = (cs - pos).min(stack_buf.len());
+            block::read_bytes(self.disk_idx, off + pos as u64, &mut stack_buf[..take]).ok()?;
+            match exfat_scan_volume_label_chunk(&stack_buf[..take]) {
+                ExfatLabelScan::Found(label) => return Some(label),
+                ExfatLabelScan::EndOfDir => return None,
+                ExfatLabelScan::Continue => {}
+            }
+            pos += take;
         }
+        None
     }
 
     fn find_entry_in_dir(
@@ -209,9 +214,9 @@ impl ExfatVolume {
         let cs = self.cluster_size as usize;
         let cap = max_len.clamp(cs, MAX_DIR_BYTES);
         let mut scanner = ExfatDirScanner::new();
+        let mut stack_buf = [0u8; 4096];
         if no_fat_chain {
             let base = self.cluster_offset(first_cluster)?;
-            let mut stack_buf = [0u8; 4096];
             let mut pos = 0usize;
             while pos < cap {
                 let take = (cap - pos).min(stack_buf.len());
@@ -229,26 +234,21 @@ impl ExfatVolume {
         let mut cache = FatCache::new();
         let mut cur = first_cluster;
         let mut read_total = 0usize;
-        let mut stack_buf = [0u8; 4096];
-        let mut heap_buf = if cs > stack_buf.len() {
-            vec![0u8; cs]
-        } else {
-            Vec::new()
-        };
         while read_total < cap {
             let off = self.cluster_offset(cur)?;
-            let slice = if cs <= stack_buf.len() {
-                &mut stack_buf[..cs]
-            } else {
-                &mut heap_buf[..cs]
-            };
-            block::read_bytes(self.disk_idx, off, slice)?;
-            match scanner.scan_cluster(slice, target) {
-                ExfatDirSearch::Found(e) => return Ok(Some(e)),
-                ExfatDirSearch::EndOfDir => return Ok(None),
-                ExfatDirSearch::Continue => {}
+            let cluster_lim = (cap - read_total).min(cs);
+            let mut pos = 0usize;
+            while pos < cluster_lim {
+                let take = (cluster_lim - pos).min(stack_buf.len());
+                block::read_bytes(self.disk_idx, off + pos as u64, &mut stack_buf[..take])?;
+                match scanner.scan_cluster(&stack_buf[..take], target) {
+                    ExfatDirSearch::Found(e) => return Ok(Some(e)),
+                    ExfatDirSearch::EndOfDir => return Ok(None),
+                    ExfatDirSearch::Continue => {}
+                }
+                pos += take;
             }
-            read_total += cs;
+            read_total += cluster_lim;
             let Some(next) = cache.next_cluster(self, cur) else {
                 break;
             };
@@ -266,7 +266,7 @@ impl ExfatVolume {
         let cs = self.cluster_size as usize;
         let cap = max_len.clamp(cs, MAX_DIR_BYTES);
         let mut scanner = ExfatDirListScanner::new();
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(16);
         let mut push_entry = |name: String, is_dir: bool, size: u64, first_cluster: u32| {
             entries.push(ExfatEntry {
                 name,
@@ -275,10 +275,10 @@ impl ExfatVolume {
                 first_cluster,
             });
         };
+        let mut stack_buf = [0u8; 4096];
 
         if no_fat_chain {
             let base = self.cluster_offset(first_cluster)?;
-            let mut stack_buf = [0u8; 4096];
             let mut pos = 0usize;
             while pos < cap {
                 let take = (cap - pos).min(stack_buf.len());
@@ -292,24 +292,19 @@ impl ExfatVolume {
             let mut cache = FatCache::new();
             let mut cur = first_cluster;
             let mut read_total = 0usize;
-            let mut stack_buf = [0u8; 4096];
-            let mut heap_buf = if cs > stack_buf.len() {
-                vec![0u8; cs]
-            } else {
-                Vec::new()
-            };
-            while read_total < cap {
+            'clusters: while read_total < cap {
                 let off = self.cluster_offset(cur)?;
-                let slice = if cs <= stack_buf.len() {
-                    &mut stack_buf[..cs]
-                } else {
-                    &mut heap_buf[..cs]
-                };
-                block::read_bytes(self.disk_idx, off, slice)?;
-                if scanner.scan_cluster(slice, &mut push_entry) {
-                    break;
+                let cluster_lim = (cap - read_total).min(cs);
+                let mut pos = 0usize;
+                while pos < cluster_lim {
+                    let take = (cluster_lim - pos).min(stack_buf.len());
+                    block::read_bytes(self.disk_idx, off + pos as u64, &mut stack_buf[..take])?;
+                    if scanner.scan_cluster(&stack_buf[..take], &mut push_entry) {
+                        break 'clusters;
+                    }
+                    pos += take;
                 }
-                read_total += cs;
+                read_total += cluster_lim;
                 let Some(next) = cache.next_cluster(self, cur) else {
                     break;
                 };
@@ -433,15 +428,28 @@ pub fn summary_line() -> String {
 }
 
 fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
-    let s = raw.trim().trim_start_matches('/');
-    let rest = s.strip_prefix("exfat").ok_or("expected /exfatN/... path")?;
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return Err("missing exFAT volume index");
+    parse_prefixed_vol_path(
+        raw,
+        "exfat",
+        "expected /exfatN/... path",
+        "missing exFAT volume index",
+        "invalid exFAT index",
+    )
+}
+
+/// Resolves `raw_path` to `(is_dir, size_bytes)` with zero heap or directory-listing allocations.
+pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
+    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    if trimmed == "/exfat" || trimmed == "exfat" {
+        return Ok((true, 0));
     }
-    let idx = rest[..digits].parse::<usize>().map_err(|_| "invalid exFAT index")?;
-    let tail = rest[digits..].strip_prefix(':').unwrap_or(&rest[digits..]);
-    Ok((idx, if tail.is_empty() { "/" } else { tail }))
+    let (idx, rel) = parse_vol_path(raw_path)?;
+    let vol = vols.get(idx).ok_or("exFAT volume not mounted")?;
+    match vol.resolve(rel)? {
+        None => Ok((true, 0)),
+        Some(e) => Ok((e.is_dir, if e.is_dir { 0 } else { e.size })),
+    }
 }
 
 fn list_dir_in_vol(vols: &[ExfatVolume], idx: usize, rel: &str) -> Result<Vec<ExfatEntry>, &'static str> {
@@ -540,7 +548,7 @@ impl ExfatFile {
     ) -> Result<(usize, Vec<cranos_runtime::model_load::DiskExtent>), &'static str> {
         let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
         let vol = vols.get(self.vol_idx).ok_or("exFAT volume not mounted")?;
-        let mut extents = Vec::new();
+        let mut extents = Vec::with_capacity(8);
         let mut file_off = 0u64;
         if self.valid_size > 0 {
             vol.for_each_extent(
@@ -609,21 +617,8 @@ pub(crate) fn format_text_slice(
     max_lines: usize,
     max_bytes: usize,
 ) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let skip = start_line.saturating_sub(1);
     let mut out = String::with_capacity(raw.len().min(max_bytes));
-    for (idx, line) in text.lines().skip(skip).take(max_lines).enumerate() {
-        let prev_len = out.len();
-        write_numbered_line_into(&mut out, skip + idx + 1, line);
-        if out.len() > max_bytes && prev_len > 0 {
-            out.truncate(prev_len);
-            out.push_str("... (truncated)\n");
-            break;
-        }
-    }
-    if out.is_empty() && total == 0 {
-        out.push_str("(empty file)\n");
-    }
+    format_text_slice_into(raw, total, start_line, max_lines, max_bytes, &mut out);
     out
 }
 

@@ -30,6 +30,9 @@ use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
     fmt_npt_sparse_frame_align_err, fmt_npt_sparse_ram_align_err, fmt_npt_unexpected_1g_leaf_err,
     fmt_npt_untracked_table_page_err,
 };
+use cranos_runtime::kernel_pass3_vfs_npt_fs_hotpath::{
+    npt_range_word_masks, npt_unmap_2m_batch_run, npt_visit_set_bits_in_word,
+};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 use cranos_runtime::page_change;
 use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
@@ -182,19 +185,10 @@ impl DemandRamBitmap {
             return true;
         }
         let last = ((start_off + len - 1) >> 21).min(self.chunk_count - 1);
-        let w_first = first >> 6;
-        let w_last = last >> 6;
+        let (w_first, w_last, head_mask, tail_mask) = npt_range_word_masks(first, last);
         if w_first == w_last {
-            let lo = first & 63;
-            let count = (last - first) + 1;
-            let mask = if count >= 64 {
-                u64::MAX
-            } else {
-                ((1u64 << count) - 1) << lo
-            };
-            return (self.bits[w_first].load(Ordering::Acquire) & mask) == mask;
+            return (self.bits[w_first].load(Ordering::Acquire) & head_mask) == head_mask;
         }
-        let head_mask = u64::MAX << (first & 63);
         if (self.bits[w_first].load(Ordering::Acquire) & head_mask) != head_mask {
             return false;
         }
@@ -203,12 +197,6 @@ impl DemandRamBitmap {
                 return false;
             }
         }
-        let tail_bits = (last & 63) + 1;
-        let tail_mask = if tail_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << tail_bits) - 1
-        };
         (self.bits[w_last].load(Ordering::Acquire) & tail_mask) == tail_mask
     }
 
@@ -227,19 +215,10 @@ impl DemandRamBitmap {
             return false;
         }
         let last = ((start_off + len - 1) >> 21).min(self.chunk_count - 1);
-        let w_first = first >> 6;
-        let w_last = last >> 6;
+        let (w_first, w_last, head_mask, tail_mask) = npt_range_word_masks(first, last);
         if w_first == w_last {
-            let lo = first & 63;
-            let count = (last - first) + 1;
-            let mask = if count >= 64 {
-                u64::MAX
-            } else {
-                ((1u64 << count) - 1) << lo
-            };
-            return (self.bits[w_first].load(Ordering::Acquire) & mask) != 0;
+            return (self.bits[w_first].load(Ordering::Acquire) & head_mask) != 0;
         }
-        let head_mask = u64::MAX << (first & 63);
         if (self.bits[w_first].load(Ordering::Acquire) & head_mask) != 0 {
             return true;
         }
@@ -248,12 +227,6 @@ impl DemandRamBitmap {
                 return true;
             }
         }
-        let tail_bits = (last & 63) + 1;
-        let tail_mask = if tail_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << tail_bits) - 1
-        };
         (self.bits[w_last].load(Ordering::Acquire) & tail_mask) != 0
     }
 }
@@ -572,17 +545,12 @@ impl NptTable {
     pub fn visit_mapped_chunks(&self, mut visitor: impl FnMut(usize, u64, u64)) {
         let total = (self.ram.total_bytes() / PAGE_2M) as usize;
         let low_chunks = (self.ram.low_bytes() / PAGE_2M) as usize;
-        for chunk_idx in 0..total {
-            if let Some(ref bm) = self.demand
-                && !bm.is_chunk_mapped(chunk_idx)
-            {
-                continue;
-            }
+        let mut emit = |chunk_idx: usize| {
             let Some(hpa) = self.mem_table.chunk_hpa(chunk_idx) else {
-                continue;
+                return;
             };
             if hpa == 0 {
-                continue;
+                return;
             }
             let gpa = if chunk_idx < low_chunks {
                 (chunk_idx as u64) * PAGE_2M
@@ -590,6 +558,16 @@ impl NptTable {
                 HIGH_RAM_GPA_BASE + ((chunk_idx - low_chunks) as u64) * PAGE_2M
             };
             visitor(chunk_idx, gpa, hpa);
+        };
+        if let Some(ref bm) = self.demand {
+            let limit = total.min(bm.chunk_count);
+            for (word_idx, word) in bm.bits.iter().enumerate() {
+                npt_visit_set_bits_in_word(word_idx, word.load(Ordering::Acquire), limit, &mut emit);
+            }
+        } else {
+            for chunk_idx in 0..total {
+                emit(chunk_idx);
+            }
         }
     }
 
@@ -709,7 +687,7 @@ impl NptTable {
         let start = gpa & !(PAGE_2M - 1);
         // The steps that can fail come first.
         let pd = self.ensure_pd_pa(start, None)?;
-        self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, None)?;
+        let pt_pa = self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, None)?;
         let mut took_frame = false;
         let counted = || alloc_frame().inspect(|_| took_frame = true);
         let has_place = self.small.as_mut().ok_or(NO_TABLE)?.reserve(pages.len(), counted);
@@ -721,7 +699,7 @@ impl NptTable {
             let to = self.small.as_mut().ok_or(NO_TABLE)?.take(piece, page).ok_or_else(|| String::from(NO_MEMORY))?;
             copy_page(&self.mem_table, piece, page, to)?;
             let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
-            self.install_4k_leaf(start + page as u64 * PAGE_4K, entry, None)?;
+            self.page_mut(pt_pa)?[page] = entry;
             self.mem_table.set_page_hpa(piece, page, to);
         }
         fence(Ordering::SeqCst);
@@ -770,7 +748,13 @@ impl NptTable {
         };
         for (piece, pages) in parts.pieces() {
             let table = in_directory(piece) & NPT_ADDR_MASK;
-            for page in pages.into_iter().filter(|&page| entry(table, page) & NPT_DIRTY != 0) {
+            let Some(pt) = self.pages.get(&table) else {
+                continue;
+            };
+            for page in pages
+                .into_iter()
+                .filter(|&page| unsafe { core::ptr::read_volatile(&pt.0[page]) } & NPT_DIRTY != 0)
+            {
                 changed.insert(piece, page);
             }
         }
@@ -1036,6 +1020,17 @@ impl NptTable {
         mut flush_tlb: impl FnMut(),
     ) -> Result<(), String> {
         if len == 0 {
+            return Ok(());
+        }
+        if self
+            .demand
+            .as_ref()
+            .is_none_or(|bitmap| bitmap.is_range_mapped(gpa, len))
+            && self
+                .cow_shared
+                .as_ref()
+                .is_none_or(|cbm| !cbm.any_in_range_mapped(gpa, len))
+        {
             return Ok(());
         }
         let Some(start_off) = self.ram.gpa_to_offset(gpa, len) else {
@@ -1394,20 +1389,6 @@ impl NptTable {
         Ok(())
     }
 
-    fn install_4k_leaf(
-        &mut self,
-        gpa: u64,
-        leaf_entry: u64,
-        mut pool: Option<&mut Vec<Box<NptPage>>>,
-    ) -> Result<(), String> {
-        let pd_pa = self.ensure_pd_pa(gpa, pool.as_deref_mut())?;
-        let i2 = ((gpa >> 21) & 0x1FF) as usize;
-        let i1 = ((gpa >> 12) & 0x1FF) as usize;
-        let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
-        self.page_mut(pt_pa)?[i1] = leaf_entry;
-        Ok(())
-    }
-
     fn map_span(
         &mut self,
         span: NptSpan,
@@ -1472,6 +1453,7 @@ impl NptTable {
         mut pool: Option<&mut Vec<Box<NptPage>>>,
     ) -> Result<(), String> {
         let mut cur = range.start;
+        let mut removed_pts = [0u64; 512];
         while cur < range.end {
             let rem = range.end - cur;
             let Some(pd_pa) = self.lookup_pd_pa(cur) else {
@@ -1480,19 +1462,37 @@ impl NptTable {
                 continue;
             };
             let i2 = ((cur >> 21) & 0x1FF) as usize;
+            if cur.is_multiple_of(PAGE_2M) && rem >= PAGE_2M {
+                let run = npt_unmap_2m_batch_run(i2, rem);
+                let mut removed_count = 0usize;
+                let mut cleared_any = false;
+                {
+                    let pd = self.page_mut(pd_pa)?;
+                    for slot in &mut pd[i2..i2 + run] {
+                        let old = *slot;
+                        if (old & NPT_PRESENT) != 0 {
+                            *slot = 0;
+                            cleared_any = true;
+                            if (old & NPT_PS_HUGE) == 0 {
+                                removed_pts[removed_count] = old & NPT_ADDR_MASK;
+                                removed_count += 1;
+                            }
+                        }
+                    }
+                }
+                for &old_pt in &removed_pts[..removed_count] {
+                    self.take_out(old_pt);
+                }
+                if cleared_any {
+                    self.prune_empty_ancestors(cur);
+                }
+                cur += (run as u64) * PAGE_2M;
+                continue;
+            }
             let pde = self.page_mut(pd_pa)?[i2];
             if (pde & NPT_PRESENT) == 0 {
                 let next_2m = (cur & !(PAGE_2M - 1)).saturating_add(PAGE_2M);
                 cur = next_2m.min(range.end);
-                continue;
-            }
-            if cur.is_multiple_of(PAGE_2M) && rem >= PAGE_2M {
-                self.page_mut(pd_pa)?[i2] = 0;
-                if (pde & NPT_PS_HUGE) == 0 {
-                    self.take_out(pde & NPT_ADDR_MASK);
-                }
-                self.prune_empty_ancestors(cur);
-                cur += PAGE_2M;
                 continue;
             }
             let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool.as_deref_mut())?;
@@ -1500,11 +1500,10 @@ impl NptTable {
             let sub_end = range.end.min(next_2m);
             let pt = self.page_mut(pt_pa)?;
             let page_gpa = cur;
-            while cur < sub_end {
-                let i1 = ((cur >> 12) & 0x1FF) as usize;
-                pt[i1] = 0;
-                cur += PAGE_4K;
-            }
+            let i1_start = ((cur >> 12) & 0x1FF) as usize;
+            let count = ((sub_end - cur) >> 12) as usize;
+            pt[i1_start..i1_start + count].fill(0);
+            cur = sub_end;
             if pt.iter().all(|&e| (e & NPT_PRESENT) == 0) {
                 self.page_mut(pd_pa)?[i2] = 0;
                 self.take_out(pt_pa);

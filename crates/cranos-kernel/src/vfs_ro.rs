@@ -19,7 +19,10 @@ use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     CompactVolName, vfs_ancestor_folder, vfs_checked_read_end, vfs_pack_two_bases,
-    vfs_path_buf_capacity, vfs_slice_bounds, vfs_split_parent_name, vfs_stat_reply_flags,
+    vfs_path_buf_capacity, vfs_slice_bounds, vfs_stat_reply_flags,
+};
+use cranos_runtime::kernel_pass3_vfs_npt_fs_hotpath::{
+    pack_readdir_names_page_into, vfs_needs_lease_snapshot, vfs_replace_payload_capacity,
 };
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
     write_vfs_doc_path_into, write_vfs_doc_payload_into, write_vfs_doc_replace_payload_into,
@@ -67,7 +70,7 @@ impl PendingGrant {
     /// The path of this file in the guest that starts with it.
     pub fn guest_path(&self) -> String {
         let name = sanitize_grant_display_name(&self.host_path, self.is_dir);
-        let mut out = String::new();
+        let mut out = String::with_capacity(30 + name.len());
         write_vfs_grant_path_into(self.number, &name, &mut out);
         out
     }
@@ -213,10 +216,13 @@ impl Lease {
             if matches!(target, HostVfsTarget::VirtualRoot) {
                 return Err(String::from("cannot grant virtual filesystem root"));
             }
-            initial_guest_path = Some(pending.guest_path());
+            let display_name = sanitize_grant_display_name(&pending.host_path, pending.is_dir);
+            let mut guest_path = String::with_capacity(30 + display_name.len());
+            write_vfs_grant_path_into(pending.number, &display_name, &mut guest_path);
+            initial_guest_path = Some(guest_path);
             grants.push(DynamicGrant {
                 id: pending.number,
-                display_name: sanitize_grant_display_name(&pending.host_path, pending.is_dir),
+                display_name,
                 target,
                 is_dir: pending.is_dir,
                 writable: false,
@@ -352,16 +358,30 @@ pub struct OpenFile {
 /// Lists the files that the person opened in running guests.
 pub fn open_files() -> Vec<OpenFile> {
     let guard = GRANTS.lock();
-    let files = guard.iter().flat_map(|s| s.grants.iter().filter(|g| !g.is_dir).map(move |g| (s, g)));
-    files
-        .map(|(s, g)| {
-            let mut path = String::new();
-            if let Some((vol, tail)) = target_vol_and_tail(&g.target) {
-                write_vfs_service_path_into(vol, tail, &mut path);
-            }
-            OpenFile { guest: s.id, grant: g.id, name: g.display_name.clone(), path, change: s.changes(g.id) }
-        })
-        .collect()
+    let count: usize = guard
+        .iter()
+        .map(|s| s.grants.iter().filter(|g| !g.is_dir).count())
+        .sum();
+    let mut out = Vec::with_capacity(count);
+    for s in guard.iter() {
+        for g in s.grants.iter().filter(|g| !g.is_dir) {
+            let path = if let Some((vol, tail)) = target_vol_and_tail(&g.target) {
+                let mut p = String::with_capacity(2 + vol.len() + tail.len());
+                write_vfs_service_path_into(vol, tail, &mut p);
+                p
+            } else {
+                String::new()
+            };
+            out.push(OpenFile {
+                guest: s.id,
+                grant: g.id,
+                name: g.display_name.clone(),
+                path,
+                change: s.changes(g.id),
+            });
+        }
+    }
+    out
 }
 
 /// Returns `true` when the bridge of this guest cannot save a document.
@@ -403,7 +423,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         .find(|g| g.target == target && g.is_dir == is_dir)
     {
         let grant = existing.id;
-        let mut path = String::new();
+        let mut path = String::with_capacity(30 + existing.display_name.len());
         write_vfs_grant_path_into(existing.id, &existing.display_name, &mut path);
         if change {
             sess.allow_changes(grant);
@@ -421,7 +441,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         sess.stop_changes(sess.grants[at].id);
         sess.grants.remove(at);
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(30 + display_name.len());
     write_vfs_grant_path_into(gid, &display_name, &mut out);
     sess.grants.push(DynamicGrant {
         id: gid,
@@ -938,8 +958,11 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
                 }
                 _ => false,
             };
-            let snap = matches!(req, Vfs2Request::ReadDir { .. })
-                .then(|| snapshot_from_lease(sess));
+            let snap = vfs_needs_lease_snapshot(
+                matches!(req, Vfs2Request::ReadDir { .. }),
+                matches!(acc.target, ScopedVfsTarget::Host(_)),
+            )
+            .then(|| snapshot_from_lease(sess));
             drop(guard);
             let request = LocalRequest {
                 snap,
@@ -977,13 +1000,21 @@ fn read_on_host(
             let (flags, mode) = if is_dir { (FLAG_IS_DIR, 0o040555) } else { (0, 0o100444) };
             done(size, flags, mode, Vec::new())
         }),
-        Vfs2Request::ReadDir { cursor, .. } => snap
-            .ok_or(STATUS_EACCES)
-            .and_then(|s| list_scoped(s, acc))
-            .map(|entries| {
-                let (packed, next) = pack_readdir_page(&entries, cursor, max_pay);
-                done(0, next, 0, packed)
-            }),
+        Vfs2Request::ReadDir { cursor, .. } => match &acc.target {
+            ScopedVfsTarget::Host(target) => check_direct_read(acc)
+                .and_then(|()| list_host_target(target))
+                .map(|entries| {
+                    let (packed, next) = pack_readdir_page(&entries, cursor, max_pay);
+                    done(0, next, 0, packed)
+                }),
+            _ => snap
+                .ok_or(STATUS_EACCES)
+                .and_then(|s| list_scoped(s, acc))
+                .map(|entries| {
+                    let (packed, next) = pack_readdir_page(&entries, cursor, max_pay);
+                    done(0, next, 0, packed)
+                }),
+        },
         Vfs2Request::Read { offset, max_len, .. } => match &acc.target {
             ScopedVfsTarget::Host(target) => check_direct_read(acc)
                 .and_then(|()| read_host_target(target, offset, (max_len as usize).min(max_pay)))
@@ -1280,9 +1311,11 @@ fn prepare_document_locked(
         return match req {
             Vfs2Request::Stat { .. } => reply(FLAG_IS_DIR | FLAG_WRITABLE, 0o040755, Vec::new()),
             Vfs2Request::ReadDir { cursor, .. } => {
-                let file = |name: &str| VfsDirEntry { name: name.into(), is_dir: false, size: 0 };
-                let files: Vec<_> = open.rules.list().into_iter().map(file).collect();
-                let (packed, next) = pack_readdir_page(&files, *cursor, max_pay);
+                let names = open.rules.list();
+                let mut packed = Vec::with_capacity(
+                    max_pay.min(names.len().saturating_mul(40).saturating_add(16)),
+                );
+                let next = pack_readdir_names_page_into(names, *cursor, max_pay, &mut packed);
                 reply(next, 0, packed)
             }
             // The folder has nothing of its own that needs a flush.
@@ -1358,7 +1391,11 @@ fn prepare_document_locked(
         ),
         Step::Replace { ref hidden, keep_old } => {
             let keep = if keep_old { REPLACE_KEEP_OLD } else { 0 };
-            let mut payload = Vec::new();
+            let mut payload = Vec::with_capacity(vfs_replace_payload_capacity(
+                open.folder.len(),
+                hidden.len(),
+                document.len(),
+            ));
             let aux0 = write_vfs_doc_replace_payload_into(&open.folder, hidden, document, &mut payload);
             StorageVfsForward {
                 vol,
@@ -1660,44 +1697,14 @@ fn stat_host_target(target: &HostVfsTarget) -> Result<(bool, u64), i16> {
                 .map(|_| (true, 0))
                 .map_err(|_| STATUS_ENOENT)
         }
-        HostVfsTarget::Ntfs { path, is_root } => {
-            if *is_root {
-                return crate::ntfs::list_dir(path)
-                    .map(|_| (true, 0))
-                    .map_err(|_| STATUS_ENOENT);
-            }
-            if let Ok((_, total)) = crate::ntfs::read_file_range(path, 0, 0) {
-                return Ok((false, total));
-            }
-            crate::ntfs::list_dir(path)
-                .map(|_| (true, 0))
-                .map_err(|_| STATUS_ENOENT)
+        HostVfsTarget::Ntfs { path, .. } => {
+            crate::ntfs::stat_path(path).map_err(|_| STATUS_ENOENT)
         }
-        HostVfsTarget::Exfat { path, is_root } => {
-            if *is_root {
-                return crate::exfat::list_dir(path)
-                    .map(|_| (true, 0))
-                    .map_err(|_| STATUS_ENOENT);
-            }
-            if let Ok((_, total)) = crate::exfat::read_file_range(path, 0, 0) {
-                return Ok((false, total));
-            }
-            crate::exfat::list_dir(path)
-                .map(|_| (true, 0))
-                .map_err(|_| STATUS_ENOENT)
+        HostVfsTarget::Exfat { path, .. } => {
+            crate::exfat::stat_path(path).map_err(|_| STATUS_ENOENT)
         }
-        HostVfsTarget::Iso { path, is_root } => {
-            if *is_root {
-                return crate::iso9660::list_dir(path)
-                    .map(|_| (true, 0))
-                    .map_err(|_| STATUS_ENOENT);
-            }
-            if let Ok((_, total)) = crate::iso9660::read_file_range(path, 0, 0) {
-                return Ok((false, total));
-            }
-            crate::iso9660::list_dir(path)
-                .map(|_| (true, 0))
-                .map_err(|_| STATUS_ENOENT)
+        HostVfsTarget::Iso { path, .. } => {
+            crate::iso9660::stat_path(path).map_err(|_| STATUS_ENOENT)
         }
         HostVfsTarget::Btrfs { .. }
         | HostVfsTarget::Xfs { .. }
@@ -1705,24 +1712,13 @@ fn stat_host_target(target: &HostVfsTarget) -> Result<(bool, u64), i16> {
         | HostVfsTarget::F2fs { .. } => Err(STATUS_ENOENT),
         // The stick is gone. A program can still have files or folders of it open.
         HostVfsTarget::Usb { .. } => Err(STATUS_EIO),
-        HostVfsTarget::Esp { rel, is_root } | HostVfsTarget::Data { rel, is_root } => {
+        HostVfsTarget::Esp { rel, .. } | HostVfsTarget::Data { rel, .. } => {
             if crate::wifi::is_restricted_secret_path(rel) {
                 return Err(STATUS_EACCES);
             }
-            if *is_root {
-                return crate::fat32::list_dir(rel)
-                    .map(|_| (true, 0))
-                    .map_err(|_| STATUS_ENOENT);
-            }
-            let (parent, name) = split_parent_name(rel);
-            let list = crate::fat32::list_dir(parent).map_err(|_| STATUS_ENOENT)?;
-            let Some((_, is_dir, size)) = list
-                .into_iter()
-                .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-            else {
-                return Err(STATUS_ENOENT);
-            };
-            Ok((is_dir, size as u64))
+            crate::fat32::stat_path(rel)
+                .map(|(is_dir, size)| (is_dir, size as u64))
+                .map_err(|_| STATUS_ENOENT)
         }
         HostVfsTarget::Ram { path, is_root } => {
             if *is_root {
@@ -1798,8 +1794,4 @@ fn read_host_target(target: &HostVfsTarget, offset: u64, cap: usize) -> Result<V
             Ok(raw[start..end].to_vec())
         }
     }
-}
-
-fn split_parent_name(rel: &str) -> (&str, &str) {
-    vfs_split_parent_name(rel)
 }

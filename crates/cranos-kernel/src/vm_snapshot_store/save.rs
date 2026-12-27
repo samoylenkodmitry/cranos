@@ -22,8 +22,8 @@
 
 use super::pack::{Chunks, Memory, Packed};
 use super::{
-    NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for, close,
-    ensure_store_open, run, wipe, write_index,
+    NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking,
+    cancel_prefetch_for, close, ensure_store_open, run, wipe, write_index,
 };
 use crate::chunk_writer::ChunkWriter;
 use crate::cpu::now_nanos;
@@ -52,9 +52,9 @@ use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
     open_packed_snapshot_span_uniform, sealed_snapshot_span_blocks, sealed_snapshot_span_lens,
     sealed_snapshot_span_uniform,
 };
-use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::linux_base;
 use cranos_runtime::packed_chunk::CHUNK;
+use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::session_end::Hold;
 use cranos_runtime::store_keys::Kind;
 use cranos_runtime::vm_snapshot::{
@@ -62,13 +62,9 @@ use cranos_runtime::vm_snapshot::{
     encode_packed_header,
 };
 
-/// One step gives this many bytes to the disk. This takes less than a millisecond.
 pub(super) const PIECE: usize = 512 * 1024;
-/// A flush of some GiB can take longer than the limit of a flush. A flush after so many bytes stays short.
 pub(super) const FLUSH_BYTES: usize = 256 << 20;
-/// The store can open late, for example when the storage service must start first.
 const OPEN_LIMIT_NS: u64 = 30_000_000_000;
-/// The expected time for 1 MiB before the first measurement.
 const NS_PER_MIB: u64 = 1_000_000;
 
 /// The memory of a closed program and what the index says about it.
@@ -103,21 +99,16 @@ pub struct Saving {
 
 struct Job {
     key: String,
-    /// The name of a system. The catalog has the names of the programs.
     label: Option<&'static str>,
-    /// CranOS made the copy without a person, so a restart does not wait for it.
     prepared: bool,
     total_mib: u64,
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
 
-
-/// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
-/// The jobs of these copies failed. The disk can still have an older copy of the same program.
 static FAILED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
-/// Removed entries that are not on the disk yet.
-static REMOVALS: SpinMutex<Vec<Pin<Box<dyn Future<Output = bool> + Send>>>> = SpinMutex::new(Vec::new());
+static REMOVALS: SpinMutex<Vec<Pin<Box<dyn Future<Output = bool> + Send>>>> =
+    SpinMutex::new(Vec::new());
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 
@@ -152,7 +143,6 @@ pub fn start_system(system: System) {
     });
 }
 
-/// Runs the work that takes entries out of the index. It does not wait for the copies.
 pub(super) fn remove_later(work: impl Future<Output = bool> + Send + 'static) {
     REMOVALS.lock().push(Box::pin(work));
 }
@@ -175,7 +165,11 @@ pub fn step() -> bool {
     let removing = if removals.is_empty() {
         false
     } else {
-        removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        removals.retain_mut(|work| {
+            work.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        });
         if !removals.is_empty() {
             REMOVALS.lock().splice(0..0, removals);
             true
@@ -201,12 +195,20 @@ pub fn step() -> bool {
         }
         super::find_lost();
         // The store closes for the growth and then forgets the heads of removed copies, so this work comes last.
-        return creating || super::closed::step() || close::step() || wipe::step(false) || super::grow::step();
+        return creating
+            || super::closed::step()
+            || close::step()
+            || wipe::step(false)
+            || super::grow::step();
     };
     // The copy can take a block that gets zeros or an older copy now.
     close::stop();
     wipe::stop();
-    match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+    match job
+        .work
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
         Poll::Pending => JOBS.lock().push_front(job),
         Poll::Ready(Ok(())) => {}
         Poll::Ready(Err(error)) => {
@@ -217,12 +219,12 @@ pub fn step() -> bool {
     true
 }
 
-/// The copies on their way to the disk. The first one runs.
 fn copies() -> Vec<Saving> {
     let mut done = DONE_MIB.load(Ordering::Relaxed);
-    JOBS.lock()
-        .iter()
-        .map(|job| Saving {
+    let jobs = JOBS.lock();
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs.iter() {
+        out.push(Saving {
             label: job
                 .label
                 .map(String::from)
@@ -230,8 +232,9 @@ fn copies() -> Vec<Saving> {
                 .unwrap_or_else(|| job.key.clone()),
             done_mib: core::mem::take(&mut done).min(job.total_mib),
             total_mib: job.total_mib,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 /// Lists the copies that a restart would lose now.
@@ -254,18 +257,21 @@ pub fn time_left_ns(key: &str) -> Option<u64> {
     let elapsed_ns = now_nanos().saturating_sub(BEGAN_NS.load(Ordering::Relaxed));
     let jobs = JOBS.lock();
     let position = jobs.iter().position(|job| job.key == key)?;
-    let total: u64 = jobs.iter().take(position + 1).map(|job| job.total_mib).sum();
+    let total: u64 = jobs
+        .iter()
+        .take(position + 1)
+        .map(|job| job.total_mib)
+        .sum();
     Some(estimate_snapshot_save_remaining_ns(
-        done,
-        total,
-        elapsed_ns,
-        NS_PER_MIB,
+        done, total, elapsed_ns, NS_PER_MIB,
     ))
 }
 
 /// Returns true when the newest copy of `key` is on the disk.
 pub fn is_saved(key: &str) -> bool {
-    time_left_ns(key).is_none() && !FAILED.lock().iter().any(|failed| failed == key) && super::has_slot(key)
+    time_left_ns(key).is_none()
+        && !FAILED.lock().iter().any(|failed| failed == key)
+        && super::has_slot(key)
 }
 
 /// Ends the job of `key`. The caller deletes the copy or has a newer one.
@@ -278,7 +284,6 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
-/// Like [`cancel`] for all copies with such a name.
 pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
     let mut cancelled_keys: InlineList<String, 8> = InlineList::new();
     {
@@ -342,7 +347,10 @@ pub fn holds(service_runs: bool) -> Vec<Hold> {
         holds.extend((!REMOVALS.lock().is_empty()).then_some(Hold::List));
         holds.extend(wipe::has_heads().then_some(Hold::OldMemory));
     }
-    holds.extend((service_runs && (super::create::is_running() || super::grow::is_away())).then_some(Hold::File));
+    holds.extend(
+        (service_runs && (super::create::is_running() || super::grow::is_away()))
+            .then_some(Hold::File),
+    );
     holds.extend(crate::prepare::is_running().then_some(Hold::Prepared));
     holds
 }
@@ -369,25 +377,25 @@ fn failed(error: &'static str) -> String {
     prefixed_err("write CRANDSK3: ", error)
 }
 
-/// What the save knows about the memory.
 enum About {
-    Program(SnapshotManifest),
+    Program(Box<SnapshotManifest>),
     System(Vec<u8>),
 }
 
-/// What stands before the chunks.
 enum Head {
-    Open(SnapshotManifest),
+    Open(Box<SnapshotManifest>),
     Sealed(sealed::Save, Vec<u8>),
 }
 
 impl Head {
-    /// Waits for a key that comes soon. This save is the only user of the key of its copy.
     async fn new(key: &str, about: About) -> Result<Self, &'static str> {
         Ok(match about {
-            About::System(about) => {
-                Self::Sealed(crate::store_key::new_save(Kind::Systems).await?.ok_or("it has no key")?, about)
-            }
+            About::System(about) => Self::Sealed(
+                crate::store_key::new_save(Kind::Systems)
+                    .await?
+                    .ok_or("it has no key")?,
+                about,
+            ),
             About::Program(manifest) if key == linux_base::KEY => Self::Open(manifest),
             About::Program(manifest) => match crate::store_key::new_save(Kind::Programs).await? {
                 Some(save) => Self::Sealed(save, encode_manifest(&manifest)?),
@@ -445,7 +453,6 @@ fn header(manifest: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u
     encode_packed_header(manifest, stored).map_err(|e| prefixed_err("encode CRANDSK3 header: ", e))
 }
 
-/// The copy may take these places in the store.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rank {
     Person,
@@ -453,25 +460,36 @@ enum Rank {
     System,
 }
 
-/// The work of one job.
 struct Source {
     memory: Arc<dyn Memory>,
     about: About,
     rank: Rank,
     only_free: bool,
     version: u64,
-    /// The entry for the index. Its place comes later.
     entry: SnapshotStoreSlot,
 }
 
 impl Source {
     fn program(copy: Copy) -> Self {
-        let Copy { snap, key, image_size, home_write_seq, prepared } = copy;
+        let Copy {
+            snap,
+            key,
+            image_size,
+            home_write_seq,
+            prepared,
+        } = copy;
         let manifest = snap.manifest.clone();
         Self {
-            rank: if prepared { Rank::Prepared } else { Rank::Person },
+            rank: if prepared {
+                Rank::Prepared
+            } else {
+                Rank::Person
+            },
             only_free: false,
-            version: manifest.platform.as_ref().map_or(0, |platform| platform.image.version()),
+            version: manifest
+                .platform
+                .as_ref()
+                .map_or(0, |platform| platform.image.version()),
             entry: SnapshotStoreSlot {
                 app_key: key,
                 image_size,
@@ -481,13 +499,21 @@ impl Source {
                 vcpu_count: manifest.vcpus.len() as u8,
                 ..SnapshotStoreSlot::default()
             },
-            about: About::Program(manifest),
+            about: About::Program(Box::new(manifest)),
             memory: snap,
         }
     }
 
     fn system(system: System) -> Self {
-        let System { memory, key, about, mem_mib, vcpus, only_free, .. } = system;
+        let System {
+            memory,
+            key,
+            about,
+            mem_mib,
+            vcpus,
+            only_free,
+            ..
+        } = system;
         Self {
             rank: Rank::System,
             only_free,
@@ -506,7 +532,14 @@ impl Source {
 }
 
 async fn write(source: Source) -> Result<(), String> {
-    let Source { memory, about, rank, only_free, version, entry } = source;
+    let Source {
+        memory,
+        about,
+        rank,
+        only_free,
+        version,
+        entry,
+    } = source;
     let key = entry.app_key.clone();
     let began = now_nanos();
     BEGAN_NS.store(began, Ordering::Relaxed);
@@ -534,8 +567,11 @@ async fn write(source: Source) -> Result<(), String> {
     let (first, most_bytes) = head.span_uniform(count, CHUNK as u32)?;
     let find = |index: &mut SnapshotStoreIndex, capacity: u64| {
         // The memory of a person stays when a prepared program has the same version.
-        let is_refused = rank == Rank::Prepared && index.has_version(&key, version) && !index.is_prepared(&key);
-        (!is_refused).then(|| index.free_place(capacity, most_bytes, &key, rank == Rank::System)).flatten()
+        let is_refused =
+            rank == Rank::Prepared && index.has_version(&key, version) && !index.is_prepared(&key);
+        (!is_refused)
+            .then(|| index.free_place(capacity, most_bytes, &key, rank == Rank::System))
+            .flatten()
     };
     let mut place = None;
     let can_free_place = out.store(|store| {
@@ -552,7 +588,9 @@ async fn write(source: Source) -> Result<(), String> {
             )
     })?;
     if can_free_place {
-        place = out.change_index(|store| find(&mut store.index, store.capacity)).await?;
+        place = out
+            .change_index(|store| find(&mut store.index, store.capacity))
+            .await?;
     }
     let has_older = rank == Rank::System && super::has_slot(&key);
     let mut size_ms = 0;
@@ -571,7 +609,11 @@ async fn write(source: Source) -> Result<(), String> {
             size_ms = now_nanos().saturating_sub(began) / 1_000_000;
             loads_end().await;
             let byte_len = head.span_lens(&stored)?.1;
-            (make_room(&out, rank, &key, version, byte_len).await?, byte_len, 1)
+            (
+                make_room(&out, rank, &key, version, byte_len).await?,
+                byte_len,
+                1,
+            )
         }
     };
 
@@ -605,7 +647,9 @@ async fn write(source: Source) -> Result<(), String> {
             if at + u64::from(len) > room {
                 return Err(String::from("the memory of the copy changed"));
             }
-            writer.add(out.ranges(place + at, len as usize)?, packed).map_err(failed)?;
+            writer
+                .add(out.ranges(place + at, len as usize)?, packed)
+                .map_err(failed)?;
             blocks.push(Block { len, sha256 });
             at = next_snapshot_chunk_offset(at, len, DISK_SNAPSHOT_ALIGN as u64);
             unsafe_bytes += len as usize;
@@ -631,8 +675,14 @@ async fn write(source: Source) -> Result<(), String> {
     out.flush().await?;
 
     let (vcpus, home_seq) = (entry.vcpu_count, entry.home_write_seq);
-    let entry = SnapshotStoreSlot { offset: place, byte_len, ..entry };
-    let named = out.change_index(|store| store.index.add_copy(entry, version, rank == Rank::Prepared)).await;
+    let entry = SnapshotStoreSlot {
+        offset: place,
+        byte_len,
+        ..entry
+    };
+    let named = out
+        .change_index(|store| store.index.add_copy(entry, version, rank == Rank::Prepared))
+        .await;
     if named.is_err() {
         // The drive can lose this entry. The next change of the index removes it for sure.
         out.store(|store| store.remove(&key))?;
@@ -648,15 +698,24 @@ async fn write(source: Source) -> Result<(), String> {
     Ok(())
 }
 
-/// Takes older copies out of the index until the new one fits. Returns its place.
-async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: u64) -> Result<u64, String> {
+async fn make_room(
+    out: &Output,
+    rank: Rank,
+    key: &str,
+    version: u64,
+    byte_len: u64,
+) -> Result<u64, String> {
     Ok(match rank {
         Rank::Prepared => {
             let place = out.change_index(|store| {
-                store.index.make_room_for_prepared(store.capacity, byte_len, key, version)
+                store
+                    .index
+                    .make_room_for_prepared(store.capacity, byte_len, key, version)
             });
             let Some((place, _)) = place.await? else {
-                super::change_note(key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
+                super::change_note(key, |note| {
+                    (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32)
+                });
                 return Err(String::from("no free place for a prepared program"));
             };
             place
@@ -664,7 +723,9 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
         Rank::System => {
             let place = out.change_index(|store| {
                 let (index, capacity) = (&mut store.index, store.capacity);
-                [true, false].into_iter().find_map(|keeps_old| index.make_room_for_system(capacity, byte_len, key, keeps_old))
+                [true, false].into_iter().find_map(|keeps_old| {
+                    index.make_room_for_system(capacity, byte_len, key, keeps_old)
+                })
             });
             place
                 .await?
@@ -691,13 +752,14 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
                 write_snapshot_mib_err_into(&mut msg, &prefix, byte_len);
                 msg
             })?;
-            removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
+            removed
+                .iter()
+                .for_each(|key| vm_snapshot_host::tell_removed(key));
             place
         }
     })
 }
 
-/// The open store of one job. It ends when the store opens again, because the index can be another one.
 pub(super) struct Output {
     pub(super) number: u64,
     disk: nvme::OpenDisk,
@@ -708,7 +770,10 @@ impl Output {
         let mut limit = now_nanos() + OPEN_LIMIT_NS;
         loop {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
-                return Ok(Self { number: store.number, disk: store.disk });
+                return Ok(Self {
+                    number: store.number,
+                    disk: store.disk,
+                });
             }
             if super::create::is_running() || super::grow::is_away() {
                 limit = now_nanos() + OPEN_LIMIT_NS;
@@ -734,16 +799,22 @@ impl Output {
     pub(super) fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
-        store.map(act).ok_or_else(|| prefixed_err(STORE_FILE_PATH, " opened again"))
+        store
+            .map(act)
+            .ok_or_else(|| prefixed_err(STORE_FILE_PATH, " opened again"))
     }
 
-    /// Changes the index and waits until the change is on the disk.
-    pub(super) async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) async fn change_index<T>(
+        &self,
+        change: impl FnOnce(&mut StoreBacking) -> T,
+    ) -> Result<T, String> {
         let value = self.store(|store| {
             store.changes += 1;
             change(store)
         })?;
-        write_index(self.number).await.map_err(|error| prefixed_err("write CRANIDX1 bank: ", error))?;
+        write_index(self.number)
+            .await
+            .map_err(|error| prefixed_err("write CRANIDX1 bank: ", error))?;
         Ok(value)
     }
 
@@ -765,7 +836,8 @@ impl Output {
             checkpoint().await;
         }
         let ranges = self.ranges(at, data.len())?;
-        self.command(nvme::Job::write(self.disk, ranges, data.to_vec())).await
+        self.command(nvme::Job::write(self.disk, ranges, data.to_vec()))
+            .await
     }
 
     pub(super) async fn flush(&mut self) -> Result<(), String> {

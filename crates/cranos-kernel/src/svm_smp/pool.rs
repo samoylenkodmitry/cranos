@@ -16,8 +16,8 @@ use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
     InlineCopyBuf, VcpuPoolStatsJsonView, with_initial_vcpu_states, write_vcpu_pool_stats_json_into,
 };
 use cranos_runtime::vcpu_sched::{
-    CoreWaits, DEFAULT_COMPUTE_POOL_FLOOR, DEFAULT_SLICE_US, InitialVcpuState, MAX_POOL_APS, MAX_POOL_SLOTS,
-    PickDecision, PoolScheduler, YieldOutcome,
+    CoreWaits, DEFAULT_COMPUTE_POOL_FLOOR, DEFAULT_SLICE_US, InitialVcpuState, MAX_POOL_APS,
+    MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
 };
 
 use crate::mem;
@@ -30,34 +30,26 @@ use crate::svm_smp::{
 };
 use crate::sync::SpinMutex;
 
-/// A guest that brings its own way to run a processor.
 pub(crate) trait PooledGuest: Sync {
-    /// Runs one processor until it sleeps, until it ends or until [`Turn::must_leave`]. The pool runs a
-    /// processor on one core at a time.
     fn run(&self, vcpu_id: usize, turn: &mut Turn) -> YieldOutcome;
-    /// Each [`Self::run`] returns [`YieldOutcome::Exited`] from now on.
     fn stop(&self);
 }
 
-/// The core of one turn.
 pub(crate) struct Turn {
-    /// `None` is the desktop core, outside the pool.
     pub(crate) worker: Option<usize>,
     pub(crate) apic_id: u32,
     pub(crate) hsave_pa: u64,
     pub(crate) host_vmcb_pa: u64,
     pub(crate) asid: u32,
-    /// Another guest can have left addresses under the same `asid`.
     pub(crate) flush: bool,
 }
 
 impl Turn {
-    /// Another processor or another part of CranOS needs the core. A processor keeps it for 2 ms before
-    /// another one takes it.
     pub(crate) fn must_leave(&self, ran_ns: u64) -> bool {
         self.worker.is_some_and(|worker| {
             is_worker_draining_fast(worker)
-                || ran_ns >= DEFAULT_SLICE_US * 1000 && needs_worker(unsafe { core::arch::x86_64::_rdtsc() })
+                || ran_ns >= DEFAULT_SLICE_US * 1000
+                    && needs_worker(unsafe { core::arch::x86_64::_rdtsc() })
         })
     }
 }
@@ -72,7 +64,6 @@ pub(super) enum PooledVm {
 }
 
 impl PooledVm {
-    /// Each processor of the guest leaves its core soon and does not come back.
     unsafe fn stop(self) {
         match self {
             Self::Linux { shared, .. } => unsafe { &*shared }.stop.store(true, Ordering::Release),
@@ -89,8 +80,6 @@ struct PooledVmEntry {
 unsafe impl Send for PooledVmEntry {}
 unsafe impl Sync for PooledVmEntry {}
 
-/// An idle worker looks at the vCPUs again after this time, also without an alarm. Each event for an
-/// idle worker comes with an interrupt, so this is only a limit for a mistake.
 const MAX_SLEEP_MS: u32 = 100;
 
 struct PoolInner {
@@ -116,10 +105,12 @@ impl PoolInner {
         }
     }
 
-    /// Publishes what [`needs_worker`] reads. Call it after each change of the vCPUs or the workers.
     fn publish_demand(&self) {
         POOL_RUNNABLE.store(self.sched.runnable_count(), Ordering::Release);
-        POOL_NEXT_DEADLINE.store(self.sched.next_deadline().unwrap_or(u64::MAX), Ordering::Release);
+        POOL_NEXT_DEADLINE.store(
+            self.sched.next_deadline().unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     fn publish_workers(&self) {
@@ -167,8 +158,6 @@ fn with_pool<R>(f: impl FnOnce(&mut PoolInner) -> R) -> R {
     f(inner)
 }
 
-/// Returns `true` when another vCPU waits for a worker, either in the queue or with a timer that is
-/// due at `now`.
 #[inline]
 pub(super) fn needs_worker(now: u64) -> bool {
     POOL_RUNNABLE.load(Ordering::Relaxed) > 0 || now >= POOL_NEXT_DEADLINE.load(Ordering::Relaxed)
@@ -191,19 +180,15 @@ pub fn shared_pool_capacity_aps() -> usize {
     avail.saturating_add(pool_total)
 }
 
-/// Time that all processors of the pool spent in guests, and time that they were awake without one.
 static GUEST_TICKS: AtomicU64 = AtomicU64::new(0);
 static LOOK_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Adds the ticks since `since` to `total` and returns the time of now.
 fn count_ticks(total: &AtomicU64, since: u64) -> u64 {
     let now = unsafe { core::arch::x86_64::_rdtsc() };
     total.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
     now
 }
 
-/// Returns JSON telemetry for `/vm/status`. `empty_looks` counts how often a processor found nothing to
-/// run and went to sleep.
 pub(crate) fn vcpu_pool_stats_json() -> String {
     let stats = {
         let guard = POOL.lock();
@@ -249,7 +234,10 @@ impl Drop for DedicatedApClaim {
         let avail = crate::smp::available_dedicated_aps();
         let need_regrow = with_pool(|inner| {
             inner.sched.release_dedicated_demand(self.reserved);
-            inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail) > 0
+            inner
+                .sched
+                .pool_grow_count(inner.total_registered_vcpus(), avail)
+                > 0
         });
         self.reserved = 0;
         if need_regrow {
@@ -335,7 +323,10 @@ impl Drop for LlmComputePoolClaim {
         let avail = crate::smp::available_dedicated_aps();
         let need_regrow = with_pool(|inner| {
             inner.sched.release_compute_demand(self.reserved);
-            inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail) > 0
+            inner
+                .sched
+                .pool_grow_count(inner.total_registered_vcpus(), avail)
+                > 0
         });
         self.reserved = 0;
         if need_regrow {
@@ -433,13 +424,14 @@ pub async fn reclaim_pool_aps_for_dedicated(needed: usize) -> DedicatedApClaim {
     claim
 }
 
-/// Takes free cores for the waiting programs.
 pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     let _ = reap_drained_workers_inner(false);
     let avail = crate::smp::available_dedicated_aps();
     let (current_workers, add_count) = with_pool(|inner| {
         let current = inner.sched.active_worker_count();
-        let add = inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail);
+        let add = inner
+            .sched
+            .pool_grow_count(inner.total_registered_vcpus(), avail);
         (current, add)
     });
     if add_count == 0 {
@@ -460,11 +452,12 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
         return Ok(current_workers);
     };
 
-    let mut dispatch = InlineCopyBuf::<(ApHandle, extern "C" fn(*mut ()), *mut ()), MAX_POOL_APS>::new((
-        seed_handle,
-        pool_ap_entry as extern "C" fn(*mut ()),
-        core::ptr::null_mut(),
-    ));
+    let mut dispatch =
+        InlineCopyBuf::<(ApHandle, extern "C" fn(*mut ()), *mut ()), MAX_POOL_APS>::new((
+            seed_handle,
+            pool_ap_entry as extern "C" fn(*mut ()),
+            core::ptr::null_mut(),
+        ));
     let res: Result<(), String> = with_pool(|inner| {
         for handle in new_handles[..new_count].iter().flatten() {
             let Some(ap_idx) = inner.sched.add_worker(handle.apic_id) else {
@@ -521,8 +514,6 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     Ok(POOL_ACTIVE_WORKERS.load(Ordering::Acquire))
 }
 
-/// Non-blockingly reaps any draining pool AP workers whose physical thread has finished exiting,
-/// and regrows pool workers if active guest demand rose above the current active worker count.
 pub(crate) fn reap_drained_workers() -> usize {
     let reaped = reap_drained_workers_inner(true);
     if needs_more_workers() {
@@ -531,9 +522,6 @@ pub(crate) fn reap_drained_workers() -> usize {
     reaped
 }
 
-/// Non-blockingly reaps any draining pool AP workers that have finished exiting without regrowing
-/// the pool. Fast-paths to a single atomic load when no workers are draining, so Core 0 can call
-/// it from the desktop idle loop and power reconciliation path at near-zero cost.
 #[inline]
 pub(crate) fn reap_drained_workers_if_any() -> usize {
     if POOL_DRAINING_WORKERS.load(Ordering::Acquire) == 0 {
@@ -542,10 +530,10 @@ pub(crate) fn reap_drained_workers_if_any() -> usize {
     reap_drained_workers_inner(false)
 }
 
-/// A vCPU waits, and the pool has fewer workers than vCPUs.
 fn needs_more_workers() -> bool {
     POOL_RUNNABLE.load(Ordering::Relaxed) > 0
-        && POOL_ACTIVE_WORKERS.load(Ordering::Acquire) < POOL_REGISTERED_VCPUS.load(Ordering::Acquire)
+        && POOL_ACTIVE_WORKERS.load(Ordering::Acquire)
+            < POOL_REGISTERED_VCPUS.load(Ordering::Acquire)
 }
 
 fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
@@ -582,7 +570,11 @@ fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
         }
         inner.publish_workers();
         inner.publish_demand();
-        allow_regrow && inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail) > 0
+        allow_regrow
+            && inner
+                .sched
+                .pool_grow_count(inner.total_registered_vcpus(), avail)
+                > 0
     });
     if need_regrow {
         let _ = ensure_pool_workers_for_demand();
@@ -638,8 +630,6 @@ fn wake_draining_workers() {
     }
 }
 
-/// Waits synchronously for all draining workers to exit when ZERO pooled VMs remain active
-/// (`active_vm_count() == 0`), so 100% of physical APs return to `parallel_run` immediately.
 fn wait_and_reap_all_draining_when_empty() {
     let mut spins = 0u32;
     while POOL_DRAINING_WORKERS.load(Ordering::Acquire) > 0 {
@@ -656,7 +646,6 @@ fn wait_and_reap_all_draining_when_empty() {
     }
 }
 
-/// The place of a [`PooledGuest`] on the shared cores. No core runs the guest after the drop.
 pub(crate) struct Attached<'a> {
     slot_idx: usize,
     guest: PhantomData<&'a dyn PooledGuest>,
@@ -669,14 +658,22 @@ impl Drop for Attached<'_> {
 }
 
 impl<'a> Attached<'a> {
-    /// Starts the processors. It fails when CranOS has no core beside the desktop core.
-    pub(crate) fn new(slot_idx: usize, states: &[InitialVcpuState], guest: &'a dyn PooledGuest) -> Result<Self, String> {
+    pub(crate) fn new(
+        slot_idx: usize,
+        states: &[InitialVcpuState],
+        guest: &'a dyn PooledGuest,
+    ) -> Result<Self, String> {
         // SAFETY: only the lifetime changes. The drop ends each use of the pointer.
         let pointer = unsafe {
-            core::mem::transmute::<*const (dyn PooledGuest + 'a), *const (dyn PooledGuest + 'static)>(guest)
+            core::mem::transmute::<*const (dyn PooledGuest + 'a), *const (dyn PooledGuest + 'static)>(
+                guest,
+            )
         };
         attach_guest(slot_idx, states, PooledVm::Other(pointer))?;
-        Ok(Self { slot_idx, guest: PhantomData })
+        Ok(Self {
+            slot_idx,
+            guest: PhantomData,
+        })
     }
 
     pub(crate) fn set_background(&self, background: bool) {
@@ -684,8 +681,6 @@ impl<'a> Attached<'a> {
     }
 }
 
-/// Attaches a pooled multi-vCPU VM to `slot_idx`, growing the shared AP worker pool elastically
-/// to meet demand and queueing vCPU 0 to run immediately.
 pub(super) fn attach_pooled_vm(
     slot_idx: usize,
     vcpu_count: usize,
@@ -697,8 +692,6 @@ pub(super) fn attach_pooled_vm(
     })
 }
 
-/// Attaches a pooled multi-vCPU VM with explicit per-vCPU initial scheduling states (used for
-/// restoring multi-vCPU `CRANSNP2`/`v3` snapshots where secondary vCPUs are already running/halted).
 pub(super) fn attach_pooled_vm_with_states(
     slot_idx: usize,
     vcpu_states: &[InitialVcpuState],
@@ -708,7 +701,11 @@ pub(super) fn attach_pooled_vm_with_states(
     attach_guest(slot_idx, vcpu_states, PooledVm::Linux { shared, vcpus })
 }
 
-fn attach_guest(slot_idx: usize, vcpu_states: &[InitialVcpuState], guest: PooledVm) -> Result<(), String> {
+fn attach_guest(
+    slot_idx: usize,
+    vcpu_states: &[InitialVcpuState],
+    guest: PooledVm,
+) -> Result<(), String> {
     if slot_idx >= MAX_POOL_SLOTS {
         return Err(String::from("invalid pooled SMP app slot"));
     }
@@ -745,10 +742,6 @@ fn attach_guest(slot_idx: usize, vcpu_states: &[InitialVcpuState], guest: Pooled
     Ok(())
 }
 
-/// Freezes pooled VM `slot_idx` and spins briefly until zero AP workers are executing its vCPUs
-/// so BSP can atomically snapshot every vCPU, NPT, and VirtIO device with zero concurrency.
-/// `pump_bsp` services any in-flight `ApBlkChannel` / `BspVmProxy` calls so blocked APs finish
-/// immediately and never deadlock against the freeze barrier.
 pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
     if slot_idx >= MAX_POOL_SLOTS {
         return;
@@ -774,7 +767,9 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
         spins = spins.wrapping_add(1);
         if (spins & 0x3FFF) == 0 {
             let apics = with_pool(|inner| {
-                inner.sched.running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
+                inner
+                    .sched
+                    .running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
                 let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
                 apics.extend_from_slice_capped(&inner.apic_scratch);
                 apics
@@ -787,7 +782,6 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
     }
 }
 
-/// Like [`freeze_pooled_vm`] without a wait, or the opposite.
 pub(super) fn set_still(slot_idx: usize, still: bool) {
     let apics = with_pool(|inner| {
         let sched = &mut inner.sched;
@@ -811,7 +805,6 @@ pub(super) fn set_background(slot_idx: usize, background: bool) {
     with_pool(|inner| inner.sched.set_vm_background(slot_idx, background));
 }
 
-/// Resumes a frozen pooled VM `slot_idx` after BSP finishes snapshot capture.
 pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
     if slot_idx >= MAX_POOL_SLOTS {
         return;
@@ -830,8 +823,6 @@ pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
     }
 }
 
-/// Stops every vCPU of pooled VM `slot_idx`, waits until zero AP workers are touching its state,
-/// unregisters the VM slot, and drains all pool APs back to `parallel_run` if no pooled VMs remain.
 pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
     if slot_idx >= MAX_POOL_SLOTS {
         return;
@@ -866,7 +857,9 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
         spins = spins.wrapping_add(1);
         if (spins & 0x3FFF) == 0 {
             let apics = with_pool(|inner| {
-                inner.sched.running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
+                inner
+                    .sched
+                    .running_apics_for_vm_into(slot_idx, None, &mut inner.apic_scratch);
                 let mut apics = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
                 apics.extend_from_slice_capped(&inner.apic_scratch);
                 apics
@@ -909,13 +902,10 @@ pub(super) fn deliver_vm_sipi(slot_idx: usize, vcpu_id: usize) {
     }
 }
 
-/// Wakes `(slot_idx, vcpu_id)` if `slot_idx` is registered in the shared AP pool.
-/// Returns `true` if the slot belongs to the pool.
 pub(crate) fn wake_vm_vcpu(slot_idx: usize, vcpu_id: usize) -> bool {
     wake_with(slot_idx, vcpu_id, PoolScheduler::wake_vcpu_at)
 }
 
-/// An event waits for a vCPU that looks for its events itself, see [`PoolScheduler::wake_sleeper`].
 pub(crate) fn wake_sleeper(slot_idx: usize, vcpu_id: usize) {
     wake_with(slot_idx, vcpu_id, PoolScheduler::wake_sleeper);
 }
@@ -929,7 +919,9 @@ fn wake_with(
         if slot_idx >= MAX_POOL_SLOTS || inner.vms[slot_idx].is_none() {
             return (false, None);
         }
-        let w = wake(&mut inner.sched, slot_idx, vcpu_id, unsafe { core::arch::x86_64::_rdtsc() });
+        let w = wake(&mut inner.sched, slot_idx, vcpu_id, unsafe {
+            core::arch::x86_64::_rdtsc()
+        });
         inner.publish_demand();
         (true, w)
     });
@@ -942,9 +934,12 @@ fn wake_with(
     in_pool
 }
 
-/// How long the processors of a guest waited for a core after each event.
 pub(crate) fn core_waits_json(slot_idx: usize) -> serde_json::Value {
-    let CoreWaits { count, sum_tsc, longest_tsc } = with_pool(|inner| inner.sched.core_waits(slot_idx));
+    let CoreWaits {
+        count,
+        sum_tsc,
+        longest_tsc,
+    } = with_pool(|inner| inner.sched.core_waits(slot_idx));
     let mhz = (crate::cpu::tsc_hz() / 1_000_000).max(1);
     serde_json::json!({ "count": count, "us": sum_tsc / mhz, "longest_us": longest_tsc / mhz })
 }
@@ -1016,19 +1011,22 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
         loop {
             crate::power::sync_current_core_policy(&mut ap.policy_epoch);
             let now = core::arch::x86_64::_rdtsc();
-            let (pick, extra_wake): ((PickDecision, Option<PooledVm>), Option<u32>) = with_pool(|inner| {
-                let dec = inner.sched.pick_next(ap_idx, now);
-                inner.publish_demand();
-                let guest = match dec {
-                    PickDecision::Run { key, .. } => inner.vms[key.slot as usize].as_ref().map(|vm| vm.guest),
-                    PickDecision::Sleep { .. } | PickDecision::ExitWorker => None,
-                };
-                let extra = match dec {
-                    PickDecision::Sleep { .. } => None,
-                    _ => inner.sched.worker_to_wake(),
-                };
-                ((dec, guest), extra)
-            });
+            let (pick, extra_wake): ((PickDecision, Option<PooledVm>), Option<u32>) =
+                with_pool(|inner| {
+                    let dec = inner.sched.pick_next(ap_idx, now);
+                    inner.publish_demand();
+                    let guest = match dec {
+                        PickDecision::Run { key, .. } => {
+                            inner.vms[key.slot as usize].as_ref().map(|vm| vm.guest)
+                        }
+                        PickDecision::Sleep { .. } | PickDecision::ExitWorker => None,
+                    };
+                    let extra = match dec {
+                        PickDecision::Sleep { .. } => None,
+                        _ => inner.sched.worker_to_wake(),
+                    };
+                    ((dec, guest), extra)
+                });
             if let Some(other_apic) = extra_wake {
                 crate::smp::wake_ap(other_apic);
             }
@@ -1072,7 +1070,9 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                             }
                             match run_vcpu_slice(vc, &*shared, &mut ap, Some(ap_idx)) {
                                 VcpuSliceResult::Preempted => YieldOutcome::Preempted,
-                                VcpuSliceResult::Halted { deadline_tsc } => YieldOutcome::Halted { deadline_tsc },
+                                VcpuSliceResult::Halted { deadline_tsc } => {
+                                    YieldOutcome::Halted { deadline_tsc }
+                                }
                                 VcpuSliceResult::Exited => YieldOutcome::Exited,
                             }
                         }
@@ -1098,7 +1098,9 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     awake_since = count_ticks(&GUEST_TICKS, began);
                     if let PooledVm::Linux { shared, .. } = guest {
                         let mhz = (tsc_hz / 1_000_000).max(1);
-                        (*shared).start.ran(awake_since.saturating_sub(began).saturating_mul(1000) / mhz);
+                        (*shared)
+                            .start
+                            .ran(awake_since.saturating_sub(began).saturating_mul(1000) / mhz);
                     }
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
                         let w = inner.sched.yield_vcpu(ap_idx, key, outcome);

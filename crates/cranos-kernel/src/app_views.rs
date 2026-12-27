@@ -40,8 +40,19 @@ fn excerpt(value: &str) -> String {
     String::from(cranos_runtime::app_config_bridge_hotpath::excerpt_str(value, EXCERPT))
 }
 
-fn ask_ai(shared: &Shared, title: &str, body: &str) -> impl Fn() + 'static {
-    act(shared, UiAction::AskAiAbout { title: title.into(), excerpt: excerpt(body) })
+fn ask_ai_lazy<T: 'static>(
+    shared: &Shared,
+    state: &Rc<T>,
+    fields: impl Fn(&T) -> (&str, &str) + 'static,
+) -> impl Fn() + 'static {
+    let st = Rc::clone(state);
+    edit(shared, move |s| {
+        let (title, body) = fields(&st);
+        s.actions.push(UiAction::AskAiAbout {
+            title: String::from(title),
+            excerpt: excerpt(body),
+        });
+    })
 }
 
 fn window(content: impl Fn() + 'static) {
@@ -62,14 +73,16 @@ fn document(source: String, shared: &Shared) {
     let (run, open) = (Rc::clone(shared), Rc::clone(shared));
     let actions = CodeActions {
         run: Rc::new(move |snippet: &Snippet| {
-            let action = UiAction::RunCodeSnippet { code: snippet.code.clone(), is_asm: snippet.is_asm };
-            act(&run, action)();
+            let mut s = run.borrow_mut();
+            s.actions.push(UiAction::RunCodeSnippet { code: snippet.code.clone(), is_asm: snippet.is_asm });
+            s.notify();
         }),
         open: Rc::new(move |snippet: &Snippet| {
             let mut name = String::with_capacity(8 + snippet.ending.len());
             write_prefixed_str_into(&mut name, "snippet.", &snippet.ending);
-            let action = UiAction::OpenSnippetInEditor { name, code: snippet.code.clone(), is_asm: snippet.is_asm };
-            act(&open, action)();
+            let mut s = open.borrow_mut();
+            s.actions.push(UiAction::OpenSnippetInEditor { name, code: snippet.code.clone(), is_asm: snippet.is_asm });
+            s.notify();
         }),
     };
     Document(source, size::BODY + 1.0, actions);
@@ -104,7 +117,7 @@ pub fn KiwixView(state: KiwixUiState, typing: Option<TextEdit>, has_model: bool,
             const MODES: [(&str, &str); 3] = [("auto", "Best"), ("fulltext", "Text"), ("prefix", "Title")];
             let at = MODES.iter().position(|(key, _)| *key == st.mode).unwrap_or(0);
             let sh2 = Rc::clone(&sh);
-            Segments("library:mode".into(), MODES.map(|(_, name)| name.into()).to_vec(), at, move |index| {
+            Segments("library:mode".into(), Vec::from(MODES.map(|(_, name)| String::from(name))), at, move |index| {
                 edit(&sh2, move |s| s.kiwix.mode = MODES[index].0.into())();
             });
             PushButton("library:search".into(), "Search".into(), ButtonKind::Primary, true, act(&sh, UiAction::KiwixSearch));
@@ -121,12 +134,21 @@ pub fn KiwixView(state: KiwixUiState, typing: Option<TextEdit>, has_model: bool,
                 EmptyState(Symbol::Search, "Offline Library".into(), help.into(), || {});
             } else {
                 for (index, hit) in st.hits.iter().enumerate() {
-                    let open = UiAction::KiwixOpen { archive: hit.archive.clone(), path: hit.path.clone(), offset: 0 };
+                    let st_hit = Rc::clone(&st);
+                    let open = edit(&sh, move |s| {
+                        if let Some(h) = st_hit.hits.get(index) {
+                            s.actions.push(UiAction::KiwixOpen {
+                                archive: h.archive.clone(),
+                                path: h.path.clone(),
+                                offset: 0,
+                            });
+                        }
+                    });
                     let mut place = String::with_capacity(hit.archive.len() + hit.path.len() + hit.source.len() + 6);
                     write_library_hit_place_into(&mut place, &hit.archive, &hit.path, &hit.source);
                     let mut tag = String::with_capacity(20);
                     write_prefixed_u64_into(&mut tag, "library:hit:", index as u64);
-                    ResultRow(tag, hit.title.clone(), place, String::new(), index % 2 == 1, act(&sh, open));
+                    ResultRow(tag, hit.title.clone(), place, String::new(), index % 2 == 1, open);
                 }
             }
         });
@@ -152,21 +174,30 @@ fn split_window<T: 'static>(
 
 fn archives(state: &Rc<KiwixUiState>, shared: &Shared) {
     SidebarHeader("Library".into());
-    let pick = |name: String| edit(shared, move |s| s.kiwix.selected_archive.clone_from(&name));
     let all = state.selected_archive == "all";
-    SidebarRow("library:all".into(), Symbol::Grid, None, "Newest Archives".into(), all, pick("all".into()));
+    let pick_all = edit(shared, |s| {
+        s.kiwix.selected_archive.clear();
+        s.kiwix.selected_archive.push_str("all");
+    });
+    SidebarRow("library:all".into(), Symbol::Grid, None, "Newest Archives".into(), all, pick_all);
     SidebarRow("library:scan".into(), Symbol::Restart, None, "Scan Disks".into(), false, act(shared, UiAction::KiwixRescan));
     if !state.catalog.is_empty() {
         let mut hdr = String::with_capacity(20);
         write_counted_header_into(&mut hdr, "Archives", state.catalog.len());
         SidebarHeader(hdr);
     }
-    for archive in &state.catalog {
+    for (index, archive) in state.catalog.iter().enumerate() {
         let name = archive.filename.strip_suffix(".zim").unwrap_or(&archive.filename);
         let selected = state.selected_archive == archive.filename;
         let mut tag = String::with_capacity(16 + name.len());
         write_prefixed_str_into(&mut tag, "library:archive:", name);
-        SidebarRow(tag, Symbol::Document, None, name.into(), selected, pick(archive.filename.clone()));
+        let st_arch = Rc::clone(state);
+        let pick = edit(shared, move |s| {
+            if let Some(a) = st_arch.catalog.get(index) {
+                s.kiwix.selected_archive.clone_from(&a.filename);
+            }
+        });
+        SidebarRow(tag, Symbol::Document, None, name.into(), selected, pick);
     }
 }
 
@@ -176,22 +207,31 @@ fn article(state: &Rc<KiwixUiState>, has_model: bool, shared: &Shared) {
     ContentBar(st.article_title.clone(), move || {
         if st.article_total > PAGE {
             let end = (st.article_offset + st.article_text.chars().count()).min(st.article_total);
-            let part = |offset| UiAction::KiwixOpen {
-                archive: st.article_archive.clone(),
-                path: st.article_path.clone(),
-                offset,
-            };
             let mut shown = String::with_capacity(32);
             write_article_range_into(&mut shown, st.article_offset + 1, end, st.article_total);
             Text(shown, Modifier::empty(), text(palette().label_secondary, size::CAPTION));
             let (at, total) = (st.article_offset, st.article_total);
-            let previous = act(&sh, part(at.saturating_sub(PAGE)));
+            let st_prev = Rc::clone(&st);
+            let previous = edit(&sh, move |s| {
+                s.actions.push(UiAction::KiwixOpen {
+                    archive: st_prev.article_archive.clone(),
+                    path: st_prev.article_path.clone(),
+                    offset: at.saturating_sub(PAGE),
+                });
+            });
             IconButton("library:previous".into(), "Previous part".into(), Symbol::Up, false, at > 0, previous);
-            let next = act(&sh, part(at + PAGE));
+            let st_next = Rc::clone(&st);
+            let next = edit(&sh, move |s| {
+                s.actions.push(UiAction::KiwixOpen {
+                    archive: st_next.article_archive.clone(),
+                    path: st_next.article_path.clone(),
+                    offset: at + PAGE,
+                });
+            });
             IconButton("library:next".into(), "Next part".into(), Symbol::Down, false, at + PAGE < total, next);
         }
         if has_model {
-            let ask = ask_ai(&sh, &st.article_title, &st.article_text);
+            let ask = ask_ai_lazy(&sh, &st, |s| (&s.article_title, &s.article_text));
             PushButton("library:ask".into(), "Ask AI".into(), ButtonKind::Normal, true, ask);
         }
         let results = edit(&sh, |s| s.kiwix.article_text.clear());
@@ -230,7 +270,7 @@ pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scr
                         "Ask AI".into(),
                         ButtonKind::Normal,
                         true,
-                        ask_ai(&sh_bar, &st_bar.page_url, &st_bar.page_text),
+                        ask_ai_lazy(&sh_bar, &st_bar, |s| (&s.page_url, &s.page_text)),
                     );
                 }
             });
@@ -245,22 +285,28 @@ pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scr
                 document(st.page_text.clone(), &sh);
             } else {
                 if st.results.is_empty() {
-                    match st.failure.clone() {
-                        Some(failure) => {
-                            let sh = Rc::clone(&sh);
-                            EmptyState(Symbol::Globe, failure.text.into(), String::new(), move || NetworkHelp(&sh, "web", &failure));
-                        }
-                        None => {
-                            let help = "Type some words or an address. Each page opens as text.";
-                            EmptyState(Symbol::Globe, AppId::Web.name().into(), help.into(), || {});
-                        }
+                    if let Some(failure) = &st.failure {
+                        let (sh, st_fail) = (Rc::clone(&sh), Rc::clone(&st));
+                        EmptyState(Symbol::Globe, failure.text.into(), String::new(), move || {
+                            if let Some(failure) = &st_fail.failure {
+                                NetworkHelp(&sh, "web", failure);
+                            }
+                        });
+                    } else {
+                        let help = "Type some words or an address. Each page opens as text.";
+                        EmptyState(Symbol::Globe, AppId::Web.name().into(), help.into(), || {});
                     }
                 } else if let Some(failure) = &st.failure {
                     Note(failure.text.into(), palette().orange);
                     NetworkHelp(&sh, "web", failure);
                 }
                 for (index, hit) in st.results.iter().enumerate() {
-                    let open = act(&sh, UiAction::WebFetch(hit.url.clone()));
+                    let st_hit = Rc::clone(&st);
+                    let open = edit(&sh, move |s| {
+                        if let Some(h) = st_hit.results.get(index) {
+                            s.actions.push(UiAction::WebFetch(h.url.clone()));
+                        }
+                    });
                     let mut tag = String::with_capacity(16);
                     write_prefixed_u64_into(&mut tag, "web:hit:", index as u64);
                     ResultRow(tag, hit.title.clone(), hit.url.clone(), hit.snippet.clone(), index % 2 == 1, open);
@@ -287,13 +333,13 @@ pub fn TerminalView(state: TerminalUiState, typing: Option<TextEdit>, scroll: Sc
         let sh = Rc::clone(&shared);
         Toolbar(move || {
             for (label, command) in [("Help", "help"), ("System", "sys"), ("Disk Health", "smart")] {
-                let run = act(&sh, UiAction::TerminalExec(command.into()));
+                let run = edit(&sh, move |s| s.actions.push(UiAction::TerminalExec(String::from(command))));
                 let mut tag = String::with_capacity(9 + command.len());
                 write_prefixed_str_into(&mut tag, "terminal:", command);
                 PushButton(tag, label.into(), ButtonKind::Normal, true, run);
             }
             Spacer(Modifier::empty().weight(1.0));
-            let clear = act(&sh, UiAction::TerminalExec("clear".into()));
+            let clear = edit(&sh, |s| s.actions.push(UiAction::TerminalExec(String::from("clear"))));
             PushButton("terminal:clear".into(), "Clear".into(), ButtonKind::Normal, true, clear);
         });
         let st = Rc::clone(&state);
@@ -342,7 +388,7 @@ pub fn EditorView(
             let name = "Name of the file".into();
             TextField("editor:name".into(), Some(Symbol::Document), st.filename.clone(), name, typing_name, field, focus);
             let sh2 = Rc::clone(&sh);
-            let kinds = ["Script", "x86"].map(String::from).to_vec();
+            let kinds = Vec::from(["Script", "x86"].map(String::from));
             Segments("editor:kind".into(), kinds, usize::from(st.is_asm), move |index| {
                 edit(&sh2, move |s| {
                     s.editor.is_asm = index == 1;
@@ -381,10 +427,10 @@ pub fn EditorView(
             ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::XS)),
             move || {
                 let p = palette();
-                let status = st.status.clone();
+                let st_row = Rc::clone(&st);
                 Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
                     Label("Output".into(), strong(p.label_secondary, size::SMALL), Modifier::empty().weight(1.0));
-                    Text(status.clone(), Modifier::empty(), text(p.label_secondary, size::SMALL));
+                    Text(st_row.status.clone(), Modifier::empty(), text(p.label_secondary, size::SMALL));
                 });
                 let ink = if st.output_ok { p.label } else { p.red };
                 Text(st.output.clone(), Modifier::empty(), code(ink, size::CAPTION));
@@ -397,18 +443,29 @@ fn scripts(state: &Rc<EditorUiState>, shared: &Shared) {
     SidebarRow("editor:new".into(), Symbol::Plus, None, "New File".into(), false, act(shared, UiAction::EditorNew));
     SidebarHeader("Templates".into());
     for &(name, is_asm, source) in &EDITOR_TEMPLATES {
-        let open = UiAction::OpenSnippetInEditor { name: name.into(), code: source.into(), is_asm };
+        let open = edit(shared, move |s| {
+            s.actions.push(UiAction::OpenSnippetInEditor {
+                name: String::from(name),
+                code: String::from(source),
+                is_asm,
+            });
+        });
         let symbol = if is_asm { Symbol::Chip } else { Symbol::Document };
         let mut tag = String::with_capacity(16 + name.len());
         write_prefixed_str_into(&mut tag, "editor:template:", name);
-        SidebarRow(tag, symbol, None, name.into(), state.filename == name, act(shared, open));
+        SidebarRow(tag, symbol, None, name.into(), state.filename == name, open);
     }
     SidebarHeader("Memory".into());
-    for (path, bytes) in &state.ram_files {
+    for (index, (path, bytes)) in state.ram_files.iter().enumerate() {
         let name = path.trim_start_matches("/ram/");
         let mut label = String::with_capacity(name.len() + 18);
         write_file_size_label_into(&mut label, name, *bytes as u64);
-        let open = act(shared, UiAction::EditorOpen(path.clone()));
+        let st_row = Rc::clone(state);
+        let open = edit(shared, move |s| {
+            if let Some((path, _)) = st_row.ram_files.get(index) {
+                s.actions.push(UiAction::EditorOpen(path.clone()));
+            }
+        });
         let mut tag = String::with_capacity(12 + name.len());
         write_prefixed_str_into(&mut tag, "editor:file:", name);
         SidebarRow(tag, Symbol::Document, None, label, state.filename == name, open);
@@ -506,7 +563,7 @@ fn suggestions(state: &Rc<ChatState>, shared: &Shared) {
             }
             let sh = Rc::clone(&sh);
             GroupRow(name.into(), prompt.into(), move || {
-                let send = act(&sh, UiAction::SendPrompt(prompt.into()));
+                let send = edit(&sh, move |s| s.actions.push(UiAction::SendPrompt(String::from(prompt))));
                 let mut tag = String::with_capacity(16);
                 write_prefixed_u64_into(&mut tag, "chat:prompt:", index as u64);
                 PushButton(tag, "Send".into(), ButtonKind::Normal, true, send);
@@ -569,7 +626,12 @@ fn saved_scripts(state: &Rc<ChatState>, shared: &Shared) {
                 let Some(path) = st_row.scripts.get(index) else {
                     return;
                 };
-                let run = act(&sh_row, UiAction::RunRamScript(path.clone()));
+                let st_btn = Rc::clone(&st_row);
+                let run = edit(&sh_row, move |s| {
+                    if let Some(p) = st_btn.scripts.get(index) {
+                        s.actions.push(UiAction::RunRamScript(p.clone()));
+                    }
+                });
                 let mut tag = String::with_capacity(12 + path.len());
                 write_prefixed_str_into(&mut tag, "chat:script:", path);
                 PushButton(tag, "Run".into(), ButtonKind::Normal, true, run);
@@ -591,7 +653,10 @@ fn composer(state: &Rc<ChatState>, shared: &Shared) {
             TextArea("chat:draft".into(), st.draft.clone(), "Message".into(), st.cursor, field, focus);
             if st.phase == SessionPhase::Idle {
                 let ready = !st.draft.trim().is_empty();
-                let send = act(&sh, UiAction::SendPrompt(st.draft.clone()));
+                let st_send = Rc::clone(&st);
+                let send = edit(&sh, move |s| {
+                    s.actions.push(UiAction::SendPrompt(st_send.draft.clone()));
+                });
                 PushButton("chat:send".into(), "Send".into(), ButtonKind::Primary, ready, send);
             } else {
                 let stop = act(&sh, UiAction::StopGeneration);
@@ -626,13 +691,17 @@ pub fn ModelsView(state: ModelsState, scroll: ScrollState, shared: Shared) {
                 PushButton("models:scan".into(), "Scan Again".into(), ButtonKind::Normal, true, act(&sh, UiAction::RescanModels));
             }
         });
-        if let Some(loading) = &state.loading {
-            progress(loading);
+        if state.loading.is_some() {
+            progress(&state);
         }
-        if let Some(error) = &state.error {
+        if state.error.is_some() {
             Note("The model did not load.".into(), p.red);
-            let error = error.clone();
-            Details("models:details".into(), move || Note(error.clone(), palette().label_secondary));
+            let st_err = Rc::clone(&state);
+            Details("models:details".into(), move || {
+                if let Some(error) = &st_err.error {
+                    Note(error.clone(), palette().label_secondary);
+                }
+            });
         }
         if state.models.is_empty() {
             let (title, help, label) = if state.scanned {
@@ -650,13 +719,19 @@ pub fn ModelsView(state: ModelsState, scroll: ScrollState, shared: Shared) {
     });
 }
 
-fn progress(loading: &ModelLoadProgress) {
-    let loading = loading.clone();
+fn progress(state: &Rc<ModelsState>) {
+    let Some(loading) = &state.loading else {
+        return;
+    };
     let part = (loading.done_bytes as f32 / loading.total_bytes.max(1) as f32).clamp(0.0, 1.0);
     let mut title = String::with_capacity(8 + loading.title.len());
     write_prefixed_str_into(&mut title, "Loading ", &loading.title);
     SectionTitle(title);
+    let st = Rc::clone(state);
     Group(move || {
+        let Some(loading) = &st.loading else {
+            return;
+        };
         let mut speed = String::with_capacity(48 + loading.stage.len());
         write_model_loading_speed_into(
             &mut speed,
@@ -855,10 +930,15 @@ fn closed(state: &Rc<ContainersState>, shared: &Shared) {
             if row > 0 {
                 Separator(0.0);
             }
-            let (sh, key) = (Rc::clone(&sh), program.key.clone());
+            let (st_row, sh) = (Rc::clone(&st), Rc::clone(&sh));
             let icon = crate::program_icons::icon(None, &program.label);
             ProgramRow(icon, program.label.clone(), bytes_text(program.bytes), move || {
-                let quit = act(&sh, UiAction::QuitClosed(key.clone()));
+                let st_btn = Rc::clone(&st_row);
+                let quit = edit(&sh, move |s| {
+                    if let Some(p) = st_btn.closed.get(row) {
+                        s.actions.push(UiAction::QuitClosed(p.key.clone()));
+                    }
+                });
                 let mut tag = String::with_capacity(24);
                 write_prefixed_u64_into(&mut tag, "guest:quit-closed:", row as u64);
                 PushButton(tag, "Quit".into(), ButtonKind::Normal, true, quit);
@@ -890,13 +970,17 @@ fn catalog(state: &Rc<ContainersState>, shared: &Shared) {
                 let Some(c) = st_row.containers.get(row) else {
                     return;
                 };
-                let (key, enabled) = (c.key.clone(), !c.at_start);
-                let at_start = crate::system_config::ConfigChange::SetBootOnStart {
-                    app: cranos_runtime::system_config::BootApp::Container(key),
-                    enabled,
-                };
+                let st_sw = Rc::clone(&st_row);
                 Text("Boot on start", Modifier::empty(), text(palette().label_secondary, size::CAPTION));
-                let toggle = act(&sh, UiAction::UpdateConfig(at_start));
+                let toggle = edit(&sh, move |s| {
+                    if let Some(c) = st_sw.containers.get(row) {
+                        let at_start = crate::system_config::ConfigChange::SetBootOnStart {
+                            app: cranos_runtime::system_config::BootApp::Container(c.key.clone()),
+                            enabled: !c.at_start,
+                        };
+                        s.actions.push(UiAction::UpdateConfig(at_start));
+                    }
+                });
                 let mut boot_tag = String::with_capacity(20);
                 write_prefixed_u64_into(&mut boot_tag, "guest:boot:", c.index as u64);
                 let mut boot_label = String::with_capacity(18 + c.name.len());

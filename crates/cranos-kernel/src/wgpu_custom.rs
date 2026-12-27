@@ -57,10 +57,13 @@ use crate::nvgpu_3d::{
     TicDesc, TscDesc,
 };
 use crate::nvgpu_3d_shaders;
+use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
+    quote_to_single_quote_cow, resolve_stage_entry_key, write_nak_sm_mismatch_err_into,
+};
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     ByteBufferPool, WgpuExtProbeJsonView, WgpuProbeJsonView, WgslHttpResponseView,
     copy_strided_rows, format_debug_err, format_display_err, strip_row_padding,
-    write_nak_compile_script_into, write_slm_alloc_err_into, write_stage_tag_into,
+    write_nak_compile_script_into, write_slm_alloc_err_into,
     write_wgpu_ext_probe_json_into, write_wgpu_probe_json_into, write_wgsl_http_response_into,
 };
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
@@ -79,7 +82,7 @@ use cranos_runtime::shader_handles::{
 pub use cranos_runtime::shader_handles::{ShaderPackId, ShaderPackScope};
 use cranos_runtime::wgpu_batch::{
     CbufBindingCache, DynOffsets, PassBatchScratch, RenderPassStateTracker, SSBO_SNAP_BYTES,
-    TEX_POOL_BYTES, encode_spirv_words_le, resolve_buffer_binding, semantic_entry_key,
+    TEX_POOL_BYTES, encode_spirv_words_le, resolve_buffer_binding,
 };
 use cranos_runtime::wgsl_pipeline::{
     ShaderCompilePolicy, ShaderStage, WgslCompileRequest, WgslPipelineError, bind_session_shader,
@@ -450,13 +453,7 @@ fn run_nak_builder_guest(
     })?;
     if parsed.sm != target_sm {
         let mut msg = String::with_capacity(64);
-        let _ = core::fmt::write(
-            &mut msg,
-            format_args!(
-                "builder guest emitted SM {} instead of requested SM {target_sm}",
-                parsed.sm
-            ),
-        );
+        write_nak_sm_mismatch_err_into(&mut msg, parsed.sm, target_sm);
         return Err(WgslPipelineError::BuilderCompilationFailed(msg));
     }
     Ok(crnv.to_vec())
@@ -1283,22 +1280,16 @@ fn authorize_stage_pair(
     (live_vs, live_fs)
 }
 
-fn resolve_packed_stage_for_surface(
+fn resolve_packed_stage_with_key_for_surface(
     requester: SurfaceScope,
     label: &str,
     source_kind: ShaderSourceKind,
     source_hash: u64,
     entry: &str,
+    entry_key: &str,
     constants: &[(&str, f64)],
 ) -> Option<(OpaqueShaderHandle, Option<UploadedStage>)> {
     let target_sm = crate::gpu_hal::active_nvidia_sm().unwrap_or(75);
-    let entry_key_owned: String;
-    let entry_key: &str = if constants.is_empty() || entry == "fullscreen_vs" {
-        entry
-    } else {
-        entry_key_owned = semantic_entry_key(entry, constants);
-        &entry_key_owned
-    };
 
     let probe = with_shader_registry(|reg| {
         let res = reg.resolve_cached_stage(
@@ -2879,42 +2870,61 @@ impl DeviceInterface for CranosDevice {
     }
     fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
         GLOBAL_STATS.render_pipelines.fetch_add(1, Ordering::Relaxed);
-        let resolve = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| -> Option<(OpaqueShaderHandle, Option<UploadedStage>)> {
-            let s = m.as_custom::<CranosShader>()?;
-            if let Some(handle) = s.handle {
-                return authorize_stage_handle(handle, self.owner_surface)
-                    .map(|stage| (handle, stage));
-            }
-            let (kind, source_hash) = s.source?;
-            resolve_packed_stage_for_surface(
-                self.owner_surface,
-                &s.label,
-                kind,
-                source_hash,
-                ep?,
-                constants,
-            )
+        let resolve_and_tag =
+            |m: &wgpu::ShaderModule,
+             ep: Option<&str>,
+             constants: &[(&str, f64)],
+             entry_key_buf: &mut String|
+             -> (String, Option<(OpaqueShaderHandle, Option<UploadedStage>)>) {
+                let s = m.as_custom::<CranosShader>();
+                let lbl = s.map_or("?", |sh| sh.label.as_str());
+                let entry_key = match ep {
+                    Some(entry) => resolve_stage_entry_key(entry, constants, entry_key_buf),
+                    None => "?",
+                };
+                let mut tag = String::with_capacity(lbl.len() + 1 + entry_key.len());
+                tag.push_str(lbl);
+                tag.push(':');
+                tag.push_str(entry_key);
+                let resolved = s.and_then(|sh| {
+                    if let Some(handle) = sh.handle {
+                        return authorize_stage_handle(handle, self.owner_surface)
+                            .map(|stage| (handle, stage));
+                    }
+                    let (kind, source_hash) = sh.source?;
+                    resolve_packed_stage_with_key_for_surface(
+                        self.owner_surface,
+                        &sh.label,
+                        kind,
+                        source_hash,
+                        ep?,
+                        entry_key,
+                        constants,
+                    )
+                });
+                (tag, resolved)
+            };
+        let mut entry_key_buf = String::new();
+        let (vs_tag, vs_resolved) = resolve_and_tag(
+            desc.vertex.module,
+            desc.vertex.entry_point,
+            desc.vertex.compilation_options.constants,
+            &mut entry_key_buf,
+        );
+        let (fs_tag, fs_resolved) = match desc.fragment.as_ref() {
+            Some(f) => resolve_and_tag(
+                f.module,
+                f.entry_point,
+                f.compilation_options.constants,
+                &mut entry_key_buf,
+            ),
+            None => (String::new(), None),
         };
-        let stage_tag = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| {
-            let lbl = m.as_custom::<CranosShader>().map_or("?", |s| s.label.as_str());
-            let mut out = String::new();
-            write_stage_tag_into(&mut out, lbl, ep.unwrap_or("?"), constants);
-            out
-        };
-        let vs_tag = stage_tag(desc.vertex.module, desc.vertex.entry_point, desc.vertex.compilation_options.constants);
-        let fs_tag = desc
-            .fragment
-            .as_ref()
-            .map_or_else(String::new, |f| stage_tag(f.module, f.entry_point, f.compilation_options.constants));
-        let (vs_handle, vs) = match resolve(desc.vertex.module, desc.vertex.entry_point, desc.vertex.compilation_options.constants) {
+        let (vs_handle, vs) = match vs_resolved {
             Some((h, st)) => (Some(h), st),
             None => (None, None),
         };
-        let (fs_handle, fs) = match desc
-            .fragment
-            .as_ref()
-            .and_then(|f| resolve(f.module, f.entry_point, f.compilation_options.constants))
-        {
+        let (fs_handle, fs) = match fs_resolved {
             Some((h, st)) => (Some(h), st),
             None => (None, None),
         };
@@ -4504,13 +4514,8 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
         .ok()
         .and_then(|mut g| g.take())
         .unwrap_or_default();
-    let nd_err_escaped: String;
-    let nd_err: &str = if raw_nd_err.contains('"') {
-        nd_err_escaped = raw_nd_err.replace('"', "'");
-        &nd_err_escaped
-    } else {
-        &raw_nd_err
-    };
+    let mut nd_err_escaped = String::new();
+    let nd_err = quote_to_single_quote_cow(&raw_nd_err, &mut nd_err_escaped);
     let nd_center = {
         let s = readback.slice(..);
         s.map_async(wgpu::MapMode::Read, |_| {});
@@ -4588,13 +4593,8 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     let _ = unregister_shader_pack(pack_id);
 
     let last_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
-    let err_escaped: String;
-    let err_esc: &str = if last_err.contains('"') {
-        err_escaped = last_err.replace('"', "'");
-        &err_escaped
-    } else {
-        &last_err
-    };
+    let mut err_escaped = String::new();
+    let err_esc = quote_to_single_quote_cow(&last_err, &mut err_escaped);
     let pack_hits_delta = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) - hits_before;
     let bg_u8 = [16u8, 24, 48, 255];
     let ok = if hw {

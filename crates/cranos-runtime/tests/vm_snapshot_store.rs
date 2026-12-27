@@ -3710,6 +3710,7 @@ fn start_system_in(fill: u8, only_free: bool) {
         mem_mib: 6,
         vcpus: 2,
         only_free,
+        ends_first: false,
     });
 }
 

@@ -53,6 +53,10 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_CARD_CLOSE             = 38,
     CRANOS_GPU_OP_CARD_LOST              = 39,
     CRANOS_GPU_OP_GPU_TELEMETRY          = 40,
+    /* The files of a container from an earlier power-on. The next CLIENT_OPEN of this container uses them. */
+    CRANOS_GPU_OP_SHADERS_GIVE           = 41,
+    /* The files of a container after the end of its worker. */
+    CRANOS_GPU_OP_SHADERS_TAKE           = 42,
 };
 
 enum cranos_gpu_status {
@@ -91,6 +95,32 @@ struct cranos_gpu_hello_resp {
 #define CRANOS_GPU_CLIENT_FLAG_SUBMIT_FENCED 4u
 /* Arm the renderer watch before replying. The host retains a timed safety poll. */
 #define CRANOS_GPU_CLIENT_FLAG_EVENT_FIRST 8u
+
+/* The request can be empty. Else it names the container of the guest, see shader_store.h. An older service
+ * ignores it. */
+struct cranos_gpu_client_open_req {
+    uint64_t container;
+};
+
+/* The files of one container, see shader_files.h. A larger set stays only in the service. */
+#define CRANOS_GPU_MAX_SHADER_FILES (32u * 1024u * 1024u)
+
+/* The bytes follow. The offset 0 starts a new set. */
+struct cranos_gpu_shaders_give_req {
+    uint64_t container;
+    uint64_t offset;
+};
+
+/* The offset 0 reads the files again. The answer has the size of the set and then its bytes from this offset. The
+ * size is 0 when there is nothing, while a worker of the container runs and when the set is too large. */
+struct cranos_gpu_shaders_take_req {
+    uint64_t container;
+    uint64_t offset;
+};
+
+struct cranos_gpu_shaders_take_resp {
+    uint64_t size;
+};
 
 struct cranos_gpu_client_open_resp {
     uint32_t worker_pid;

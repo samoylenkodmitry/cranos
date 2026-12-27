@@ -134,6 +134,12 @@ if [[ -f /mnt/etc/cranos-check-console || -f /etc/cranos-check-console ]]; then
     fi
 fi
 
+# The compiled shaders of the containers, see shader_store.h. Without this place each start compiles them again.
+shader_args=()
+if mkdir -p /run/shaders && mount -n -t tmpfs -o size=10%,nr_inodes=64k,mode=711,nosuid,nodev,noexec tmpfs /run/shaders; then
+    shader_args=(--shader-folder /run/shaders)
+fi
+
 if [[ -c /dev/hvc0 ]]; then
     nvenc_pid=
     cleanup_nvenc() {
@@ -160,7 +166,8 @@ if [[ -c /dev/hvc0 ]]; then
     if [[ -x /usr/bin/cranos_compute_worker ]]; then
         compute_args=(--compute-worker /usr/bin/cranos_compute_worker)
     fi
-    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}" "${display_args[@]}" "${compute_args[@]}"
+    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}" "${display_args[@]}" "${compute_args[@]}" \
+        "${shader_args[@]}"
     exit $?
 fi
 

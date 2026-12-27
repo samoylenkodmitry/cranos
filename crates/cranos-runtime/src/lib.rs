@@ -40,6 +40,7 @@ pub mod compositor;
 pub mod config_backup_policy;
 pub mod container_mount_policy;
 pub mod container_net_firewall;
+pub mod container_shaders;
 pub mod controller_input_policy;
 pub mod core_idle;
 pub mod cow_snapshot_pool;

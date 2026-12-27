@@ -6072,8 +6072,10 @@ pub async fn run_installed_with_handoff_mode(
         None
     };
     let wants_card = target.render == Some(cranos_runtime::render::Backend::Venus);
-    let new_card =
-        || crate::gpu_bridge::acquire_venus_client(id, 1280, 720, target.nvenc, target.vrbus);
+    let container = (target.keep_memory && !ephemeral).then_some(app_key.as_str());
+    let new_card = || {
+        crate::gpu_bridge::acquire_venus_client(id, container, 1280, 720, target.nvenc, target.vrbus)
+    };
     // The program can have its own card from the last time. A Temporary start leaves it to the saved one.
     let mut venus_lease =
         if wants_card && (ephemeral || !crate::gpu_bridge::parking::waits_for(&app_key)) {

@@ -30,6 +30,30 @@ pub trait Memory: Send + Sync {
     }
 }
 
+/// A small record with zeros behind it.
+pub struct Bytes(Vec<u8>);
+
+impl Bytes {
+    pub fn new(mut bytes: Vec<u8>) -> Self {
+        bytes.resize(bytes.len().next_multiple_of(CHUNK).max(CHUNK), 0);
+        Self(bytes)
+    }
+
+    pub fn mib(&self) -> u32 {
+        (self.0.len() >> 20) as u32
+    }
+}
+
+impl Memory for Bytes {
+    fn chunks(&self) -> usize {
+        self.0.len() / CHUNK
+    }
+
+    fn chunk(&self, number: usize) -> Option<&[u8]> {
+        self.0.chunks_exact(CHUNK).nth(number)
+    }
+}
+
 impl Memory for LiveVmSnapshot {
     fn chunks(&self) -> usize {
         self.chunk_frames.len()

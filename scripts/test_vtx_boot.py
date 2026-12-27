@@ -1746,6 +1746,84 @@ def run_test(
                     flush=True,
                 )
 
+            # 28. Intel VT-x Phase 29: 4-Core Dual-Transport 120 Hz XR Federation, Dynamic-Quota
+            #     Linux+Windows Zygote CoW Fork Engine & Shared-Heatsink Power Arbiter (CRNVTX29)!
+            p29_code, raw_p29 = client.post_json("/vm/vtx_vr_zygote_dual_workload_probe", {})
+            p29_resp = json.loads(raw_p29)
+            print(
+                f"POST /vm/vtx_vr_zygote_dual_workload_probe -> HTTP {p29_code}: {json.dumps(p29_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p29_code == 200, (p29_code, p29_resp)
+                assert p29_resp["supported"] is True, p29_resp
+                assert p29_resp["ok"] is True, p29_resp
+                assert p29_resp["error"] is None, p29_resp
+                assert p29_resp["arena_bytes_mid"] == 0, p29_resp
+                assert p29_resp["all_4_simultaneous"] is True, p29_resp
+                p29_apics = [
+                    p29_resp["interactive_host_apic"],
+                    p29_resp["ovmf_host_apic"],
+                    p29_resp["zygote_cow_host_apic"],
+                    p29_resp["xr_power_host_apic"],
+                ]
+                assert len(set(p29_apics)) == 4, p29_resp
+                assert p29_resp["interactive_vpid"] > 0, p29_resp
+                assert p29_resp["ovmf_vpid"] > 0, p29_resp
+                assert p29_resp["interactive_vpid"] != p29_resp["ovmf_vpid"], p29_resp
+                assert p29_resp["interactive_ok"] is True, p29_resp
+                assert p29_resp["ovmf_ok"] is True, p29_resp
+                assert p29_resp["ovmf_pid"] == 4001, p29_resp
+                assert 0 < p29_resp["interactive_p99_us"] < 8_333, p29_resp
+                assert p29_resp["interactive_budget_violations"] == 0, p29_resp
+                assert p29_resp["stereo_frames_120hz_ok"] >= 120, p29_resp
+                assert p29_resp["dropped_120hz_frames"] == 0, p29_resp
+                assert p29_resp["eye_captures_ok"] >= 60, p29_resp
+                assert p29_resp["flat_capture_rejected"] is True, p29_resp
+                assert p29_resp["single_controller_clicks_ok"] >= 60, p29_resp
+                assert p29_resp["cross_host_surface_leaks"] == 0, p29_resp
+                assert p29_resp["leaked_lifted_windows"] == 0, p29_resp
+                assert p29_resp["cow_fork_teardown_cycles_ok"] >= 100, p29_resp
+                assert p29_resp["cow_invalid_probes_rejected"] >= 1000, p29_resp
+                assert p29_resp["cow_unauthorized_accesses"] == 0, p29_resp
+                assert p29_resp["leaked_cow_pages"] == 0, p29_resp
+                assert p29_resp["crnvtx29_receipt_ok"] is True, p29_resp
+                assert p29_resp["crnvtx29_tamper_rejected"] is True, p29_resp
+                assert p29_resp["co_resident_steps_ok"] >= 120, p29_resp
+                assert p29_resp["total_reclaimed_cpu_mw"] > 0, p29_resp
+                assert p29_resp["max_package_mw"] > 0, p29_resp
+                assert p29_resp["llm_unscheduled_stalls"] == 0, p29_resp
+                assert p29_resp["wattage_breaches"] == 0, p29_resp
+                assert p29_resp["power_fault_recoveries_ok"] >= 100, p29_resp
+                assert p29_resp["xr_crash_trapped"] is True, p29_resp
+                assert p29_resp["leaked_power_leases"] == 0, p29_resp
+                assert p29_resp["arena_bytes_after"] == 0, p29_resp
+                print(
+                    f"PASS Intel VT-x Phase 29 Dual-Transport 120Hz XR + Zygote CoW + Power Arbiter (CRNVTX29): "
+                    f"real_linux={p29_resp['real_linux_present']} ovmf={p29_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p29_apics}) p99={p29_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"xr=(120hz:{p29_resp['stereo_frames_120hz_ok']},eye_cap:{p29_resp['eye_captures_ok']},"
+                    f"flat_rej:True,clicks:{p29_resp['single_controller_clicks_ok']},leaks:0/0) "
+                    f"cow=(cycles:{p29_resp['cow_fork_teardown_cycles_ok']},rej:{p29_resp['cow_invalid_probes_rejected']},"
+                    f"breaches:0,leaks:0,rcpt:True) "
+                    f"pwr=(steps:{p29_resp['co_resident_steps_ok']},reclaimed_mw:{p29_resp['total_reclaimed_cpu_mw']},"
+                    f"max_mw:{p29_resp['max_package_mw']},rec:{p29_resp['power_fault_recoveries_ok']},"
+                    f"crash:True,leaks:0) arena=(mid:{p29_resp['arena_bytes_mid']},after:{p29_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p29_code == 501, (p29_code, p29_resp)
+                assert p29_resp["supported"] is False, p29_resp
+                assert p29_resp["ok"] is False, p29_resp
+                assert isinstance(p29_resp["error"], str) and p29_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p29_resp
+                print(
+                    f"PASS Intel VT-x Phase 29 XR/Zygote/Power probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p29_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

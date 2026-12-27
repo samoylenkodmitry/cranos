@@ -16,7 +16,7 @@ use cranos_runtime::kernel_boot_s3_search_hotpath::{
     write_web_search_done_status_into, write_web_searching_status_into,
 };
 use cranos_runtime::kernel_cranpose_clip_search_hotpath::trim_string_in_place;
-use cranos_runtime::net_tasks::{BoundedTaskQueue, NetTaskSlot};
+use cranos_runtime::net_tasks::{BoundedTaskQueue, CoalescedTask, NetTaskSlot};
 use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Verdict};
 use cranos_runtime::user_message::NetFailure;
 
@@ -25,6 +25,7 @@ use crate::{
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
+const MAX_CONFIG_STATUS_WAITERS: usize = 24;
 const SNTP_QUERY_TIMEOUT_MS: u64 = 4_500;
 const SAME_SERVER_GAP_NS: u64 = 2_000_000_000;
 const NET_CFG_ESP_PATH: &str = "/esp/EFI/cranos/NET.CFG";
@@ -72,6 +73,7 @@ pub struct NetTasks {
     web_reader: NetTaskSlot<WebReaderOutcome>,
     installer_search: NetTaskSlot<InstallerSearchOutcome>,
     http_jobs: BoundedTaskQueue<(usize, u64), HttpJobOutcome, MAX_CONCURRENT_HTTP_JOBS>,
+    config_status: CoalescedTask<(usize, u64), Result<String, String>, MAX_CONFIG_STATUS_WAITERS>,
     sntp: NetTaskSlot<SntpOutcome>,
     sntp_schedule: SntpSchedule,
     sntp_cfg_loaded: bool,
@@ -84,6 +86,7 @@ impl NetTasks {
             web_reader: NetTaskSlot::new(),
             installer_search: NetTaskSlot::new(),
             http_jobs: BoundedTaskQueue::new(),
+            config_status: CoalescedTask::new(),
             sntp: NetTaskSlot::new(),
             sntp_schedule: SntpSchedule::new(),
             sntp_cfg_loaded: false,
@@ -152,6 +155,43 @@ impl NetTasks {
         }
     }
 
+    fn prune_disconnected_http_jobs(&mut self) {
+        self.http_jobs
+            .retain_keys(|&(conn_idx, token)| net::http_conn_waiting(conn_idx, token));
+    }
+
+    fn enqueue_config_status(&mut self, conn_idx: usize, restart: bool) {
+        let Some(token) = net::http_conn_token(conn_idx) else {
+            return;
+        };
+        let keep = |&(idx, tok): &(usize, u64)| net::http_conn_waiting(idx, tok);
+        let result = if restart {
+            self.config_status
+                .restart_with((conn_idx, token), keep, system_config::status_reply)
+        } else {
+            self.config_status
+                .attach_or_start((conn_idx, token), keep, system_config::status_reply)
+        };
+        if result.is_err() {
+            let body = b"{\"ok\":false,\"error\":\"too many requests run now\"}\n";
+            net::finish_http_response_for(
+                conn_idx,
+                token,
+                "503 Service Unavailable",
+                "application/json",
+                body,
+            );
+        }
+    }
+
+    pub fn spawn_config_status(&mut self, conn_idx: usize) {
+        self.enqueue_config_status(conn_idx, false);
+    }
+
+    pub fn refresh_config_status(&mut self, conn_idx: usize) {
+        self.enqueue_config_status(conn_idx, true);
+    }
+
     pub fn spawn_http_web_search(
         &mut self,
         conn_idx: usize,
@@ -162,6 +202,7 @@ impl NetTasks {
         let Some(token) = net::http_conn_token(conn_idx) else {
             return;
         };
+        self.prune_disconnected_http_jobs();
         let q_for_reply = query.clone();
         let spawned = self.http_jobs.spawn((conn_idx, token), async move {
             let result = web::web_search_async(query, limit, engine).await;
@@ -190,6 +231,7 @@ impl NetTasks {
         let Some(token) = net::http_conn_token(conn_idx) else {
             return;
         };
+        self.prune_disconnected_http_jobs();
         if self
             .http_jobs
             .spawn(
@@ -213,6 +255,7 @@ impl NetTasks {
         let Some(token) = net::http_conn_token(conn_idx) else {
             return;
         };
+        self.prune_disconnected_http_jobs();
         let spawned = self.http_jobs.spawn((conn_idx, token), async move {
             let result = web::web_fetch_markdown_async(url, max_chars).await;
             HttpJobOutcome::WebFetch { result }
@@ -253,6 +296,7 @@ impl NetTasks {
             );
             return;
         }
+        self.prune_disconnected_http_jobs();
         let query = raw_query;
         let spawned = self.http_jobs.spawn((conn_idx, token), async move {
             let (hits, errors) = app_installer::fetch_packages_async(&query).await;
@@ -330,20 +374,27 @@ impl NetTasks {
         }
 
         // Prune disconnected HTTP API clients immediately so their TCP/DNS slots release.
-        self.http_jobs
-            .retain_keys(|&(conn_idx, token)| net::http_conn_waiting(conn_idx, token));
+        self.prune_disconnected_http_jobs();
+        self.config_status
+            .retain_waiters(|&(conn_idx, token)| net::http_conn_waiting(conn_idx, token));
+
+        self.config_status.poll_into(|waiters, result| {
+            let body = format_json_result(result);
+            for &(conn_idx, token) in waiters {
+                net::finish_http_response_for(
+                    conn_idx,
+                    token,
+                    "200 OK",
+                    "application/json",
+                    body.as_bytes(),
+                );
+            }
+        });
 
         self.http_jobs
             .poll_each(|(conn_idx, token), outcome| match outcome {
                 HttpJobOutcome::Json(result) => {
-                    let body = match result {
-                        Ok(body) => body,
-                        Err(why) => {
-                            let mut buf = String::with_capacity(28 + why.len());
-                            write_json_error_strict_into(&mut buf, &why);
-                            buf
-                        }
-                    };
+                    let body = format_json_result(result);
                     net::finish_http_response_for(
                         conn_idx,
                         token,
@@ -491,6 +542,17 @@ impl NetTasks {
             }
             self.sntp
                 .start(run_sntp_sync_async(servers, local_time::judge(one_server)));
+        }
+    }
+}
+
+fn format_json_result(result: Result<String, String>) -> String {
+    match result {
+        Ok(body) => body,
+        Err(why) => {
+            let mut buf = String::with_capacity(28 + why.len());
+            write_json_error_strict_into(&mut buf, &why);
+            buf
         }
     }
 }

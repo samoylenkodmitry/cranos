@@ -205,6 +205,120 @@ impl<K, T, const CAP: usize> BoundedTaskQueue<K, T, CAP> {
     }
 }
 
+/// Single-flight cooperative task shared by multiple keyed waiters (for example concurrent
+/// read-only `GET /config` clients).
+///
+/// Concurrent callers attach to the in-flight future instead of duplicating work or exhausting
+/// [`BoundedTaskQueue`]. When every waiter disconnects, the in-flight future is cancelled and
+/// dropped immediately. A state-mutating caller can call [`Self::restart_with`] to cancel any
+/// pre-mutation snapshot and deliver the newer result to all remaining waiters.
+pub struct CoalescedTask<K, T, const MAX_WAITERS: usize> {
+    slot: NetTaskSlot<T>,
+    waiters: Vec<K>,
+}
+
+impl<K, T, const MAX_WAITERS: usize> Default for CoalescedTask<K, T, MAX_WAITERS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, T, const MAX_WAITERS: usize> CoalescedTask<K, T, MAX_WAITERS> {
+    /// Creates an idle coalesced task with no waiters.
+    pub const fn new() -> Self {
+        Self {
+            slot: NetTaskSlot::new(),
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when an underlying future is currently in flight.
+    pub fn is_busy(&self) -> bool {
+        self.slot.is_busy()
+    }
+
+    /// Returns the number of currently attached waiters.
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.len()
+    }
+
+    /// Removes waiters that fail `keep` and cancels the in-flight future if none remain.
+    pub fn retain_waiters(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.waiters.retain(|k| keep(k));
+        if self.waiters.is_empty() && self.slot.is_busy() {
+            self.slot.cancel();
+        }
+    }
+
+    fn attach_waiter(&mut self, key: K, keep: impl FnMut(&K) -> bool) -> Result<(), TaskQueueFull>
+    where
+        K: PartialEq,
+    {
+        self.retain_waiters(keep);
+        if !self.waiters.contains(&key) {
+            if self.waiters.len() >= MAX_WAITERS {
+                return Err(TaskQueueFull);
+            }
+            if self.waiters.capacity() == 0 {
+                self.waiters.reserve(MAX_WAITERS.min(24));
+            }
+            self.waiters.push(key);
+        }
+        Ok(())
+    }
+
+    /// Prunes disconnected waiters, attaches `key`, and starts `make_fut()` only if no future is
+    /// already in flight.
+    pub fn attach_or_start<F>(
+        &mut self,
+        key: K,
+        keep: impl FnMut(&K) -> bool,
+        make_fut: impl FnOnce() -> F,
+    ) -> Result<(), TaskQueueFull>
+    where
+        K: PartialEq,
+        F: Future<Output = T> + 'static,
+    {
+        self.attach_waiter(key, keep)?;
+        if !self.slot.is_busy() {
+            self.slot.start(make_fut());
+        }
+        Ok(())
+    }
+
+    /// Prunes disconnected waiters, attaches `key`, and unconditionally restarts the in-flight
+    /// future with `make_fut()` so all waiters observe post-mutation state.
+    pub fn restart_with<F>(
+        &mut self,
+        key: K,
+        keep: impl FnMut(&K) -> bool,
+        make_fut: impl FnOnce() -> F,
+    ) -> Result<(), TaskQueueFull>
+    where
+        K: PartialEq,
+        F: Future<Output = T> + 'static,
+    {
+        self.attach_waiter(key, keep)?;
+        self.slot.start(make_fut());
+        Ok(())
+    }
+
+    /// Polls the in-flight future once; when ready, delivers the output alongside all currently
+    /// attached waiters and clears the waiter list while retaining its buffer capacity.
+    pub fn poll_into(&mut self, mut on_done: impl FnMut(&[K], T)) {
+        if self.waiters.is_empty() {
+            if self.slot.is_busy() {
+                self.slot.cancel();
+            }
+            return;
+        }
+        if let Some((_, out)) = self.slot.poll() {
+            on_done(&self.waiters, out);
+            self.waiters.clear();
+        }
+    }
+}
+
 /// Parses an RFC 1035 DNS reply payload matching `expected_txid` and extracts the first IPv4 A record.
 ///
 /// Returns `None` if the payload is shorter than the 12-byte DNS header or has a different transaction ID.

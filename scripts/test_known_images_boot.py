@@ -8,9 +8,12 @@ guest that writes to it: other bytes inside and another superblock, without a ch
 Another disk has a FAT32 volume with a million small clusters. Each answer counts its free clusters, which takes more
 than 60 reads one after another. The desktop core rests between two answers, and it must not sleep between two reads."""
 import argparse
+import concurrent.futures
 import json
 from pathlib import Path
+import socket
 import statistics
+import struct
 import subprocess
 import tempfile
 import time
@@ -60,17 +63,26 @@ def make_volume(tmp):
     return volume
 
 
-def change(disk, name):
+def change(disk, name, old_script=b"before0.sh", new_script=b"after_0.sh"):
     """Give the program of the first image another name."""
     data = disk.read_bytes()
-    assert data.count(b"before0.sh") == 1, "the name is not unique"
+    assert data.count(old_script) == 1, f"the name {old_script!r} is not unique"
     superblock = data.index(name.bytes) - UUID
     written = int.from_bytes(data[superblock + WRITE_TIME:][:4], "little")
     with disk.open("r+b") as file:
-        file.seek(data.index(b"before0.sh"))
-        file.write(b"after_0.sh")
+        file.seek(data.index(old_script))
+        file.write(new_script)
         file.seek(superblock + WRITE_TIME)
         file.write((written + 60).to_bytes(4, "little"))
+
+
+def drop_config_client(port, abort_rst):
+    """Send GET /config and immediately leave mid-answer via RST or FIN."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        if abort_rst:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.sendall(b"GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        time.sleep(0.01)
 
 
 def exercise(port, disk, names):
@@ -98,6 +110,26 @@ def exercise(port, disk, names):
     assert found == expected | {"pkg_0": ["after_0"]}, found
     assert programs()[0] == found
     assert known < 0.4, "CranOS read the images again, or it slept between two reads"
+
+    # Trigger another real slow image rescan, then have 20 clients disconnect mid-GET /config
+    # (10 RST + 10 FIN) and immediately fire 12 concurrent live GET /config requests: none may
+    # receive 503 Service Unavailable.
+    change(disk, names[0], b"after_0.sh", b"after_1.sh")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+        futs = [pool.submit(drop_config_client, port, i % 2 == 0) for i in range(20)]
+        for fut in futs:
+            fut.result()
+
+    def live_config(_):
+        body, _headers = CranosClient("127.0.0.1", port).get("/config", timeout=60)
+        parsed = json.loads(body)
+        return {image["image"]: image["programs"] for image in parsed["discovered_images"]}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        live_results = list(pool.map(live_config, range(12)))
+    expected_after_drop = expected | {"pkg_0": ["after_1"]}
+    assert all(res == expected_after_drop for res in live_results), live_results
+    print("PASS 20 dropped GET /config clients followed by 12 live concurrent requests returned 12/12 HTTP 200 (0x 503)")
     print("PASS the known images answer at once, and a changed image is read again")
 
 

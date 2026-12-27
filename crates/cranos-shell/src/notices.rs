@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, EmptyState, IconButton, Label, PushButton, Separator};
+use crate::controls::{
+    Action, ButtonKind, CachedText, EmptyState, IconButton, LabelAnnotated, PushButton, Separator,
+};
 use crate::files::push_u64;
 use crate::icons::{AppIcon, AppIconView, Symbol};
 use crate::shell::{RoundSymbol, text_width};
@@ -17,15 +19,17 @@ const PICTURE: f32 = 44.0;
 const BANNER_LINES: usize = 3;
 const LIST_LINES: usize = 8;
 
+/// Appends `<prefix><id>` directly into `out` without clearing existing content or invoking `std::fmt`.
+pub fn append_notice_tag_into(prefix: &str, id: u64, out: &mut String) {
+    out.reserve(prefix.len() + 20);
+    out.push_str(prefix);
+    push_u64(out, id);
+}
+
 /// Formats `<prefix><id>` into `out` reusing `out`'s buffer without `std::fmt`.
 pub fn notice_tag_into(prefix: &str, id: u64, out: &mut String) {
     out.clear();
-    let need = prefix.len() + 20;
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
-    }
-    out.push_str(prefix);
-    push_u64(out, id);
+    append_notice_tag_into(prefix, id, out);
 }
 
 fn notice_tag(prefix: &str, id: u64) -> String {
@@ -84,6 +88,24 @@ impl NoticeRef {
 
 #[composable]
 fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
+    let text_cache = remember(|| {
+        RefCell::new((
+            CachedText::new(),
+            CachedText::new(),
+            CachedText::new(),
+            CachedText::new(),
+        ))
+    });
+    let (name_text, time_text, title_text, body_text) = text_cache.with(|cell| {
+        let n = notice_ref.get();
+        let mut slot = cell.borrow_mut();
+        (
+            slot.0.update_str(&n.name),
+            slot.1.update_str(&n.time),
+            slot.2.update_str(&n.title),
+            slot.3.update_str(&n.text),
+        )
+    });
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -97,40 +119,45 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
                 AppIconView(AppIcon::Letter(notice.name.clone()), ICON, String::new());
             }
             let col_ref = notice_ref.clone();
+            let (name_text, time_text, title_text, body_text) = (
+                name_text.clone(),
+                time_text.clone(),
+                title_text.clone(),
+                body_text.clone(),
+            );
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
                     let p = palette();
                     let col_notice = col_ref.get();
-                    let row_ref = col_ref.clone();
+                    let (name_text, time_text) = (name_text.clone(), time_text.clone());
                     Row(
                         Modifier::empty().fill_max_width(),
                         RowSpec::default(),
                         move || {
-                            let row_notice = row_ref.get();
-                            Label(
-                                row_notice.name.clone(),
+                            LabelAnnotated(
+                                name_text.clone(),
                                 text(p.label_secondary, size::CAPTION),
                                 Modifier::empty().weight(1.0),
                             );
-                            Label(
-                                row_notice.time.clone(),
+                            LabelAnnotated(
+                                time_text.clone(),
                                 text(p.label_secondary, size::CAPTION),
                                 Modifier::empty(),
                             );
                         },
                     );
-                    if !col_notice.title.is_empty() {
-                        Label(
-                            col_notice.title.clone(),
+                    if !title_text.text().is_empty() {
+                        LabelAnnotated(
+                            title_text.clone(),
                             strong(p.label, size::BODY),
                             Modifier::empty(),
                         );
                     }
-                    if !col_notice.text.is_empty() {
+                    if !body_text.text().is_empty() {
                         BasicText(
-                            col_notice.text.clone(),
+                            body_text.clone(),
                             Modifier::empty(),
                             text(p.label, size::BODY),
                             TextOverflow::Ellipsis,
@@ -172,8 +199,14 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
 
 // A message that a click can open.
 #[composable]
-fn NoticeButton(tag: String, notice_ref: NoticeRef, lines: usize, modifier: Modifier) {
-    let modifier = modifier.fill_max_width().test_tag(tag);
+fn NoticeButton(prefix: &'static str, notice_ref: NoticeRef, lines: usize, modifier: Modifier) {
+    let tag_buf = remember(|| RefCell::new(String::with_capacity(32)));
+    let id = notice_ref.get().id;
+    let modifier = tag_buf.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        notice_tag_into(prefix, id, &mut buf);
+        modifier.fill_max_width().test_tag(buf.as_str())
+    });
     match notice_ref.get().open.clone() {
         Some(open) => {
             Button(
@@ -229,7 +262,7 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
             let id = notice.id;
             let hide = hide.clone();
             NoticeButton(
-                notice_tag("notice:banner:", id),
+                "notice:banner:",
                 NoticeRef::Single(Rc::clone(&notice)),
                 banner_lines(&notice),
                 Modifier::empty().weight(1.0),
@@ -264,10 +297,14 @@ pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
                     .padding_symmetric(space::M, 0.0),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Label(
-                        "Messages".into(),
-                        strong(palette().label, size::HEADING),
+                    BasicText(
+                        "Messages",
                         Modifier::empty().weight(1.0),
+                        strong(palette().label, size::HEADING),
+                        TextOverflow::Ellipsis,
+                        false,
+                        1,
+                        1,
                     );
                     let clear = clear.clone();
                     if any {
@@ -284,8 +321,6 @@ pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
             Separator(0.0);
             if any {
                 let notices = Rc::clone(&notices);
-                let tag_buf =
-                    remember(|| Rc::new(RefCell::new(String::with_capacity(32)))).with(Rc::clone);
                 Column(
                     Modifier::empty()
                         .fill_max_width()
@@ -293,17 +328,12 @@ pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
                         .vertical_scroll(scroll, false),
                     ColumnSpec::default(),
                     move || {
-                        for (at, notice) in notices.iter().enumerate() {
+                        for at in 0..notices.len() {
                             if at > 0 {
                                 Separator(space::M);
                             }
-                            let tag = {
-                                let mut buf = tag_buf.borrow_mut();
-                                notice_tag_into("notice:", notice.id, &mut buf);
-                                buf.clone()
-                            };
                             NoticeButton(
-                                tag,
+                                "notice:",
                                 NoticeRef::Panel(Rc::clone(&notices), at),
                                 LIST_LINES,
                                 Modifier::empty(),

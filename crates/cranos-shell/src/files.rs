@@ -10,9 +10,9 @@ use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
 use crate::controls::{
-    Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton,
-    ResultRow, RowButton, Separator, Sidebar, SidebarHeader, SidebarRow, SidebarRowWithButton,
-    TextField, Toolbar,
+    Action, ButtonKind, CachedText, ContentBar, FieldText, IconButton, Label, LabelAnnotated,
+    PopUpButton, PushButton, ResultRow, RowButton, Separator, Sidebar, SidebarHeader, SidebarRow,
+    SidebarRowWithButton, TextField, Toolbar,
 };
 use crate::icons::{FileIconView, FileKind, Symbol, SymbolView};
 use crate::text_mouse::OnEdit;
@@ -250,11 +250,11 @@ pub fn crumbs(path: &str, root: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Formats `bytes` into `out` as a human-readable file size without intermediate allocations.
+/// Appends `bytes` as a human-readable file size directly into `out` without clearing existing
+/// content or invoking `core::fmt`.
 #[inline]
-pub fn bytes_text_into(bytes: u64, out: &mut String) {
+pub fn append_bytes_text_into(bytes: u64, out: &mut String) {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
-    out.clear();
     let (mut value, mut unit) = (bytes, 0);
     let mut tenths = 0;
     while value >= 1000 && unit + 1 < UNITS.len() {
@@ -269,6 +269,83 @@ pub fn bytes_text_into(bytes: u64, out: &mut String) {
     }
     out.push(' ');
     out.push_str(UNITS[unit]);
+}
+
+/// Formats `bytes` into `out` as a human-readable file size without intermediate allocations.
+#[inline]
+pub fn bytes_text_into(bytes: u64, out: &mut String) {
+    out.clear();
+    append_bytes_text_into(bytes, out);
+}
+
+/// Appends `"files:item:<name>"` into `out` without clearing existing content.
+#[inline]
+pub fn append_item_tag_into(name: &str, out: &mut String) {
+    out.push_str("files:item:");
+    out.push_str(name);
+}
+
+/// Formats `"files:item:<name>"` into reusable buffer `out` (clearing `out` first).
+#[inline]
+pub fn item_tag_into(name: &str, out: &mut String) {
+    out.clear();
+    append_item_tag_into(name, out);
+}
+
+/// Appends `"files:hit:<index>"` into `out` without clearing existing content.
+#[inline]
+pub fn append_hit_tag_into(index: usize, out: &mut String) {
+    out.push_str("files:hit:");
+    push_u64(out, index as u64);
+}
+
+/// Formats `"files:hit:<index>"` into reusable buffer `out` (clearing `out` first).
+#[inline]
+pub fn hit_tag_into(index: usize, out: &mut String) {
+    out.clear();
+    append_hit_tag_into(index, out);
+}
+
+/// Appends `"files:path:<index>"` into `out` without clearing existing content.
+#[inline]
+pub fn append_path_tag_into(index: usize, out: &mut String) {
+    out.push_str("files:path:");
+    push_u64(out, index as u64);
+}
+
+/// Formats `"files:path:<index>"` into reusable buffer `out` (clearing `out` first).
+#[inline]
+pub fn path_tag_into(index: usize, out: &mut String) {
+    out.clear();
+    append_path_tag_into(index, out);
+}
+
+/// Appends `"<tag>:eject"` into `out` without clearing existing content.
+#[inline]
+pub fn append_eject_tag_into(tag: &str, out: &mut String) {
+    out.push_str(tag);
+    out.push_str(":eject");
+}
+
+/// Formats `"<tag>:eject"` into reusable buffer `out` (clearing `out` first).
+#[inline]
+pub fn eject_tag_into(tag: &str, out: &mut String) {
+    out.clear();
+    append_eject_tag_into(tag, out);
+}
+
+/// Appends `"Eject <name>"` into `out` without clearing existing content.
+#[inline]
+pub fn append_eject_name_into(name: &str, out: &mut String) {
+    out.push_str("Eject ");
+    out.push_str(name);
+}
+
+/// Formats `"Eject <name>"` into reusable buffer `out` (clearing `out` first).
+#[inline]
+pub fn eject_name_into(name: &str, out: &mut String) {
+    out.clear();
+    append_eject_name_into(name, out);
 }
 
 /// Size of a file as people read it.
@@ -379,11 +456,9 @@ fn PlaceRow(state: Rc<Browser>, group_index: usize, place_index: usize) {
     match &place.eject {
         Some(run) => {
             let mut tag = String::with_capacity(place.tag.len() + 6);
-            tag.push_str(&place.tag);
-            tag.push_str(":eject");
+            eject_tag_into(&place.tag, &mut tag);
             let mut name = String::with_capacity(place.name.len() + 6);
-            name.push_str("Eject ");
-            name.push_str(&place.name);
+            eject_name_into(&place.name, &mut name);
             let button = RowButton {
                 tag,
                 name,
@@ -555,10 +630,34 @@ fn ListHeader(kinds: bool) {
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let style = || strong(p.label_secondary, size::SMALL);
-            Label("Name".into(), style(), Modifier::empty().weight(1.0));
-            Label("Size".into(), style(), Modifier::empty().width(SIZE_W));
+            BasicText(
+                "Name",
+                Modifier::empty().weight(1.0),
+                style(),
+                TextOverflow::Ellipsis,
+                false,
+                1,
+                1,
+            );
+            BasicText(
+                "Size",
+                Modifier::empty().width(SIZE_W),
+                style(),
+                TextOverflow::Ellipsis,
+                false,
+                1,
+                1,
+            );
             if kinds {
-                Label("Kind".into(), style(), Modifier::empty().width(KIND_W));
+                BasicText(
+                    "Kind",
+                    Modifier::empty().width(KIND_W),
+                    style(),
+                    TextOverflow::Ellipsis,
+                    false,
+                    1,
+                    1,
+                );
             }
         },
     );
@@ -605,18 +704,61 @@ fn ItemList(
     });
 }
 
+struct ItemRowCache {
+    name_key: Rc<str>,
+    name_text: CachedText,
+    tag_buf: String,
+    bytes_key: Option<Option<u64>>,
+    bytes_buf: String,
+    bytes_text: CachedText,
+}
+
+impl ItemRowCache {
+    fn new() -> Self {
+        Self {
+            name_key: Rc::from(""),
+            name_text: CachedText::new(),
+            tag_buf: String::with_capacity(32),
+            bytes_key: None,
+            bytes_buf: String::with_capacity(16),
+            bytes_text: CachedText::new(),
+        }
+    }
+}
+
 #[composable]
 fn ItemRow(rows: Rc<[Item]>, index: usize, kinds: bool, odd: bool, on_row: OnRow) {
     let item = &rows[index];
     let p = palette();
     let held = remember(|| Rc::new(Cell::new(Pick::One))).with(Rc::clone);
-    let name_key_cache = remember(|| RefCell::new(Rc::<str>::from("")));
-    let name_key: Rc<str> = name_key_cache.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if &**slot != item.name.as_str() {
-            *slot = Rc::from(item.name.as_str());
+    let row_cache = remember(|| RefCell::new(ItemRowCache::new()));
+    let (name_key, name_text, bytes_text_val, tag_mod) = row_cache.with(|cell| {
+        let cache = &mut *cell.borrow_mut();
+        if &*cache.name_key != item.name.as_str() {
+            cache.name_key = Rc::from(item.name.as_str());
+            item_tag_into(&item.name, &mut cache.tag_buf);
         }
-        Rc::clone(&slot)
+        let name_text = cache.name_text.update_str(&item.name);
+        if cache.bytes_key != Some(item.bytes) {
+            cache.bytes_key = Some(item.bytes);
+            match item.bytes {
+                Some(b) => {
+                    bytes_text_into(b, &mut cache.bytes_buf);
+                    let _ = cache.bytes_text.update_str(&cache.bytes_buf);
+                }
+                None => {
+                    let _ = cache.bytes_text.update_str("--");
+                }
+            }
+        }
+        let bytes_text_val = cache.bytes_text.clone_shared();
+        let tag_mod = Modifier::empty().test_tag(cache.tag_buf.as_str());
+        (
+            Rc::clone(&cache.name_key),
+            name_text,
+            bytes_text_val,
+            tag_mod,
+        )
     });
     let fill = match (item.selected, odd) {
         (true, _) => p.accent,
@@ -629,17 +771,13 @@ fn ItemRow(rows: Rc<[Item]>, index: usize, kinds: bool, odd: bool, on_row: OnRow
         (p.label, p.label_secondary)
     };
     let selected = item.selected;
-    let mut item_tag = String::with_capacity(11 + item.name.len());
-    item_tag.push_str("files:item:");
-    item_tag.push_str(&item.name);
     let click = on_row.clone();
     let click_rows = Rc::clone(&rows);
     let menu_rows = Rc::clone(&rows);
     let body_rows = Rc::clone(&rows);
     let click_held = Rc::clone(&held);
     Button(
-        Modifier::empty()
-            .test_tag(item_tag)
+        tag_mod
             .semantics(move |c| c.selected = Some(selected))
             .fill_max_width()
             .height(ROW_H)
@@ -660,6 +798,8 @@ fn ItemRow(rows: Rc<[Item]>, index: usize, kinds: bool, odd: bool, on_row: OnRow
         move || (click.0)(&click_rows[index].name, Press::Pick(click_held.take())),
         move || {
             let row_items = Rc::clone(&body_rows);
+            let name_text = name_text.clone();
+            let bytes_text_val = bytes_text_val.clone();
             Row(
                 Modifier::empty().fill_max_size(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
@@ -673,19 +813,22 @@ fn ItemRow(rows: Rc<[Item]>, index: usize, kinds: bool, odd: bool, on_row: OnRow
                     if item.edit.is_some() {
                         NameField(Rc::clone(&row_items), index, place);
                     } else {
-                        Label(item.name.clone(), text(ink, size::BODY), place);
+                        LabelAnnotated(name_text.clone(), text(ink, size::BODY), place);
                     }
-                    let bytes = item.bytes.map_or_else(|| String::from("--"), bytes_text);
-                    Label(
-                        bytes,
+                    LabelAnnotated(
+                        bytes_text_val.clone(),
                         text(faint, size::CAPTION),
                         Modifier::empty().width(SIZE_W),
                     );
                     if kinds {
-                        Label(
-                            item.kind_name.into(),
-                            text(faint, size::CAPTION),
+                        BasicText(
+                            item.kind_name,
                             Modifier::empty().width(KIND_W),
+                            text(faint, size::CAPTION),
+                            TextOverflow::Ellipsis,
+                            false,
+                            1,
+                            1,
                         );
                     }
                 },
@@ -781,8 +924,7 @@ fn SearchResult(state: Rc<Browser>, modifier: Modifier) {
                             if let Some(hit) = rows.get(index) {
                                 let open = hit.open.clone();
                                 let mut tag = String::with_capacity(16);
-                                tag.push_str("files:hit:");
-                                push_u64(&mut tag, index as u64);
+                                hit_tag_into(index, &mut tag);
                                 ResultRow(
                                     tag,
                                     hit.name.clone(),
@@ -964,16 +1106,16 @@ fn push_count(out: &mut String, number: usize, one: &str, many: &str) {
     out.push_str(if number == 1 { one } else { many });
 }
 
-/// Formats the bottom status bar text into `out` without intermediate heap allocations.
+/// Appends the bottom status bar text directly into `out` without clearing existing content
+/// or invoking `core::fmt`.
 #[inline]
-pub fn footer_into(
+pub fn append_footer_into(
     rows: usize,
     hidden: usize,
     selected: usize,
     matches: Option<usize>,
     out: &mut String,
 ) {
-    out.clear();
     if let Some(matches) = matches {
         push_count(out, matches, "match", "matches");
         return;
@@ -991,6 +1133,19 @@ pub fn footer_into(
         push_u64(out, hidden as u64);
         out.push_str(" hidden");
     }
+}
+
+/// Formats the bottom status bar text into `out` without intermediate heap allocations.
+#[inline]
+pub fn footer_into(
+    rows: usize,
+    hidden: usize,
+    selected: usize,
+    matches: Option<usize>,
+    out: &mut String,
+) {
+    out.clear();
+    append_footer_into(rows, hidden, selected, matches, out);
 }
 
 /// Text at the bottom of the window. It counts what the window shows: the matches of a search, or the rows.
@@ -1030,9 +1185,7 @@ fn PathBar(state: Rc<Browser>) {
                         let (crumb_state, open) = (Rc::clone(&path_state), open.clone());
                         let place = {
                             let mut buf = tag_buf.borrow_mut();
-                            buf.clear();
-                            buf.push_str("files:path:");
-                            push_u64(&mut buf, index as u64);
+                            path_tag_into(index, &mut buf);
                             Modifier::empty().test_tag(&**buf)
                         };
                         Button(

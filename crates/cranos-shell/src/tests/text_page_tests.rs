@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn each_byte_belongs_to_one_line() {
-    assert_eq!(line_ranges(""), [0..0]);
+    assert_eq!(line_ranges(""), [Range { start: 0, end: 0 }]);
     assert_eq!(line_ranges("a\n\nжb\n"), [0..1, 2..2, 3..6, 7..7]);
 }
 

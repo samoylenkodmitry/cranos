@@ -1,7 +1,6 @@
 //! Application icons and one-color symbols. All of them are drawn, so they fit any size.
 
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use cranpose::prelude::*;
@@ -1258,23 +1257,20 @@ impl AppIcon {
 /// Icon with an optional number that separates two windows with one name.
 #[composable]
 pub fn AppIconView(icon: AppIcon, side: f32, badge: String) {
-    let badge_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    let badge_slot = remember(|| RefCell::new(crate::controls::CachedText::new()));
     let has_badge = !badge.is_empty();
-    if has_badge {
-        let mut slot = badge_slot.borrow_mut();
-        if *slot != badge {
-            slot.clear();
-            slot.push_str(&badge);
-        }
-    }
+    let badge_text = if has_badge {
+        Some(badge_slot.with(|cell| cell.borrow_mut().update_owned(badge)))
+    } else {
+        None
+    };
     Box(
         Modifier::empty()
             .size_points(side, side)
             .draw_behind(move |scope| icon.draw(scope, 0.0, 0.0, side)),
         BoxSpec::default().content_alignment(Alignment::BOTTOM_END),
         move || {
-            if has_badge {
-                let badge_slot = Rc::clone(&badge_slot);
+            if let Some(badge_text) = badge_text.clone() {
                 Box(
                     Modifier::empty()
                         .background(palette().accent)
@@ -1282,9 +1278,8 @@ pub fn AppIconView(icon: AppIcon, side: f32, badge: String) {
                         .padding_symmetric(5.0, 1.0),
                     BoxSpec::default(),
                     move || {
-                        let text_str = badge_slot.borrow().clone();
                         Text(
-                            text_str,
+                            badge_text.clone(),
                             Modifier::empty(),
                             theme::strong(palette().on_accent, theme::size::SMALL),
                         );

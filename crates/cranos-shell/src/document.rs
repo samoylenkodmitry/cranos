@@ -1,6 +1,7 @@
 //! Markdown document with code cards. The chat, the library and the web reader show their text
 //! with it. The editor takes the color of its lines from here.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -34,29 +35,30 @@ impl BulletMarker {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum RenderBlock {
     Heading {
         level: u8,
-        text: String,
+        text: AnnotatedString,
     },
     Code {
-        lang: String,
+        lang: Cow<'static, str>,
         runnable: bool,
         snippet: Rc<Snippet>,
+        lines: Rc<[AnnotatedString]>,
     },
     Bullet {
         marker: BulletMarker,
-        lead: Option<String>,
-        body: String,
+        lead: Option<AnnotatedString>,
+        body: AnnotatedString,
     },
-    Quote(String),
+    Quote(AnnotatedString),
     Table {
-        headers: Vec<String>,
-        rows: Vec<Vec<String>>,
+        headers: Vec<AnnotatedString>,
+        rows: Vec<Vec<AnnotatedString>>,
     },
     Rule,
-    Paragraph(String),
+    Paragraph(AnnotatedString),
 }
 
 #[cfg(test)]
@@ -100,26 +102,69 @@ fn is_table_sep(s: &str) -> bool {
         && s.contains('-')
 }
 
-fn strip_table_cell(raw: &str) -> String {
-    let cell = raw.trim();
-    if !cell
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'[' | b'*' | b'_' | b'`'))
-    {
-        return String::from(cell);
-    }
-    strip_inline_md(cell)
+/// Appends a trimmed table cell with inline Markdown delimiters stripped into `out` without
+/// clearing existing content.
+#[inline]
+pub fn append_strip_table_cell_into(raw: &str, out: &mut String) {
+    append_strip_inline_md_into(raw.trim(), out);
 }
 
-fn split_table_cells(line: &str) -> Vec<String> {
+/// Formats a trimmed table cell with inline Markdown delimiters stripped into `out` (clearing first).
+#[inline]
+pub fn strip_table_cell_into(raw: &str, out: &mut String) {
+    out.clear();
+    append_strip_table_cell_into(raw, out);
+}
+
+fn split_table_cells_annotated(line: &str, scratch: &mut String) -> Vec<AnnotatedString> {
     let trimmed = line.trim().trim_matches('|');
     let count = trimmed.as_bytes().iter().filter(|&&b| b == b'|').count() + 1;
     let mut out = Vec::with_capacity(count);
     for cell in trimmed.split('|') {
-        out.push(strip_table_cell(cell));
+        strip_table_cell_into(cell, scratch);
+        out.push(if scratch.is_empty() {
+            AnnotatedString::default()
+        } else {
+            AnnotatedString::from(scratch.as_str())
+        });
     }
     out
+}
+
+fn canonical_code_lang(raw: &str) -> Cow<'static, str> {
+    if raw.is_empty() {
+        return Cow::Borrowed("");
+    }
+    const KNOWN: [&str; 18] = [
+        "rust",
+        "rs",
+        "asm",
+        "x86",
+        "x86_64",
+        "nasm",
+        "intel",
+        "s",
+        "cranscript",
+        "cs",
+        "script",
+        "js",
+        "json",
+        "sh",
+        "bash",
+        "python",
+        "c",
+        "cpp",
+    ];
+    for &lang in &KNOWN {
+        if raw.eq_ignore_ascii_case(lang) {
+            return Cow::Borrowed(lang);
+        }
+    }
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(raw.to_ascii_lowercase())
+    } else {
+        Cow::Owned(String::from(raw))
+    }
 }
 
 fn parse_numbered_prefix(line: &str) -> Option<(BulletMarker, &str)> {
@@ -158,9 +203,9 @@ fn push_stripped_link_label(label: &str, out: &mut String) {
     out.push_str(&label[copy_from..]);
 }
 
-/// Strips inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`) into `out`.
-pub fn strip_inline_md_into(raw: &str, out: &mut String) {
-    out.clear();
+/// Appends `raw` with inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`)
+/// stripped directly into `out` without clearing existing content.
+pub fn append_strip_inline_md_into(raw: &str, out: &mut String) {
     let bytes = raw.as_bytes();
     if !bytes
         .iter()
@@ -228,15 +273,24 @@ pub fn strip_inline_md_into(raw: &str, out: &mut String) {
     out.push_str(&raw[copy_from..]);
 }
 
+/// Strips inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`) into `out`.
+pub fn strip_inline_md_into(raw: &str, out: &mut String) {
+    out.clear();
+    append_strip_inline_md_into(raw, out);
+}
+
 /// Strips inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`) cleanly.
 pub fn strip_inline_md(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    strip_inline_md_into(raw, &mut out);
+    append_strip_inline_md_into(raw, &mut out);
     out
 }
 
 // Splits a leading `**Bold Title:** rest` span for highlighted list headers.
-fn split_bold_lead(raw: &str) -> (Option<String>, String) {
+fn split_bold_lead_annotated(
+    raw: &str,
+    scratch: &mut String,
+) -> (Option<AnnotatedString>, AnnotatedString) {
     let t = raw.trim_start();
     if let Some(after) = t.strip_prefix("**")
         && let Some(end) = after.find("**")
@@ -244,24 +298,39 @@ fn split_bold_lead(raw: &str) -> (Option<String>, String) {
         let lead_raw = after[..end].trim();
         let rest_raw = after[end + 2..].trim_start();
         if !lead_raw.is_empty() && lead_raw.len() <= 84 {
-            let mut lead = String::with_capacity(lead_raw.len() + 1);
-            strip_inline_md_into(lead_raw, &mut lead);
+            scratch.clear();
+            append_strip_inline_md_into(lead_raw, scratch);
             let rest = if let Some(r) = rest_raw.strip_prefix(':') {
-                lead.push(':');
+                scratch.push(':');
                 r.trim_start()
             } else {
                 rest_raw
             };
-            return (Some(lead), strip_inline_md(rest));
+            let lead = AnnotatedString::from(scratch.as_str());
+            scratch.clear();
+            append_strip_inline_md_into(rest, scratch);
+            let body = if scratch.is_empty() {
+                AnnotatedString::default()
+            } else {
+                AnnotatedString::from(scratch.as_str())
+            };
+            return (Some(lead), body);
         }
     }
-    (None, strip_inline_md(t))
+    scratch.clear();
+    append_strip_inline_md_into(t, scratch);
+    let body = if scratch.is_empty() {
+        AnnotatedString::default()
+    } else {
+        AnnotatedString::from(scratch.as_str())
+    };
+    (None, body)
 }
 
 fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
     let mut lines = src.lines().peekable();
-    let mut blocks = Vec::new();
-    let mut inline_scratch = String::new();
+    let mut blocks = Vec::with_capacity(8);
+    let mut scratch = String::with_capacity(128);
 
     while blocks.len() < MAX_BLOCKS {
         let Some(raw) = lines.next() else {
@@ -275,14 +344,9 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
         // Fenced code block ```lang
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
             let raw_lang = fence_rest.split_whitespace().next().unwrap_or("");
-            let lang = if raw_lang.is_empty() {
-                String::new()
-            } else if raw_lang.bytes().any(|b| b.is_ascii_uppercase()) {
-                raw_lang.to_ascii_lowercase()
-            } else {
-                String::from(raw_lang)
-            };
+            let lang = canonical_code_lang(raw_lang);
             let mut code = String::new();
+            let mut code_lines = Vec::new();
             let mut line_count = 0;
             for code_line in lines.by_ref() {
                 if code_line.trim_start().starts_with("```") {
@@ -293,11 +357,16 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
                         code.push('\n');
                     }
                     code.push_str(code_line);
+                    code_lines.push(if code_line.is_empty() {
+                        AnnotatedString::default()
+                    } else {
+                        AnnotatedString::from(code_line)
+                    });
                     line_count += 1;
                 }
             }
             let is_asm = lang_is_asm(&lang);
-            let ending = match lang.as_str() {
+            let ending = match lang.as_ref() {
                 _ if is_asm => "asm",
                 "rust" | "rs" => "rs",
                 _ => "cs",
@@ -312,29 +381,33 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
                 lang,
                 runnable,
                 snippet,
+                lines: Rc::from(code_lines),
             });
             continue;
         }
 
         // Headings #, ##, ###
         if let Some(h) = trimmed.strip_prefix("### ") {
+            strip_inline_md_into(h.trim(), &mut scratch);
             blocks.push(RenderBlock::Heading {
                 level: 3,
-                text: strip_inline_md(h.trim()),
+                text: AnnotatedString::from(scratch.as_str()),
             });
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("## ") {
+            strip_inline_md_into(h.trim(), &mut scratch);
             blocks.push(RenderBlock::Heading {
                 level: 2,
-                text: strip_inline_md(h.trim()),
+                text: AnnotatedString::from(scratch.as_str()),
             });
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("# ") {
+            strip_inline_md_into(h.trim(), &mut scratch);
             blocks.push(RenderBlock::Heading {
                 level: 1,
-                text: strip_inline_md(h.trim()),
+                text: AnnotatedString::from(scratch.as_str()),
             });
             continue;
         }
@@ -347,7 +420,7 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
 
         // Markdown pipe table (header + separator + rows)
         if trimmed.contains('|') && lines.peek().is_some_and(|next| is_table_sep(next.trim())) {
-            let headers = split_table_cells(trimmed);
+            let headers = split_table_cells_annotated(trimmed, &mut scratch);
             lines.next();
             let mut rows = Vec::new();
             while rows.len() < 16 {
@@ -358,7 +431,7 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
                 if r.is_empty() || !r.contains('|') {
                     break;
                 }
-                rows.push(split_table_cells(r));
+                rows.push(split_table_cells_annotated(r, &mut scratch));
                 lines.next();
             }
             blocks.push(RenderBlock::Table { headers, rows });
@@ -367,18 +440,17 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
 
         // Blockquote `> `
         if let Some(q) = trimmed.strip_prefix("> ") {
-            let mut joined = strip_inline_md(q.trim());
+            strip_inline_md_into(q.trim(), &mut scratch);
             while let Some(next_raw) = lines.peek() {
                 if let Some(q2) = next_raw.trim().strip_prefix("> ") {
-                    strip_inline_md_into(q2.trim(), &mut inline_scratch);
-                    joined.push('\n');
-                    joined.push_str(&inline_scratch);
+                    scratch.push('\n');
+                    append_strip_inline_md_into(q2.trim(), &mut scratch);
                     lines.next();
                 } else {
                     break;
                 }
             }
-            blocks.push(RenderBlock::Quote(joined));
+            blocks.push(RenderBlock::Quote(AnnotatedString::from(scratch.as_str())));
             continue;
         }
 
@@ -388,7 +460,7 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "))
         {
-            let (lead, body) = split_bold_lead(b);
+            let (lead, body) = split_bold_lead_annotated(b, &mut scratch);
             blocks.push(RenderBlock::Bullet {
                 marker: BulletMarker::BULLET,
                 lead,
@@ -399,14 +471,14 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
 
         // Ordered numbered list (`1. `, `2) `)
         if let Some((marker, rest)) = parse_numbered_prefix(trimmed) {
-            let (lead, body) = split_bold_lead(rest);
+            let (lead, body) = split_bold_lead_annotated(rest, &mut scratch);
             blocks.push(RenderBlock::Bullet { marker, lead, body });
             continue;
         }
 
         // Plain paragraph (coalesce consecutive non-special lines)
-        let mut para = strip_inline_md(trimmed);
-        while para.len() < 900 {
+        strip_inline_md_into(trimmed, &mut scratch);
+        while scratch.len() < 900 {
             let Some(next_raw) = lines.peek() else {
                 break;
             };
@@ -432,12 +504,13 @@ fn parse_markdown_render(src: &str) -> Vec<RenderBlock> {
                     break;
                 }
             }
-            strip_inline_md_into(nxt, &mut inline_scratch);
-            para.push(' ');
-            para.push_str(&inline_scratch);
+            scratch.push(' ');
+            append_strip_inline_md_into(nxt, &mut scratch);
             lines.next();
         }
-        blocks.push(RenderBlock::Paragraph(para));
+        blocks.push(RenderBlock::Paragraph(AnnotatedString::from(
+            scratch.as_str(),
+        )));
     }
 
     blocks
@@ -448,20 +521,32 @@ fn parse_markdown(src: &str) -> Vec<Block> {
     parse_markdown_render(src)
         .into_iter()
         .map(|block| match block {
-            RenderBlock::Heading { level, text } => Block::Heading { level, text },
+            RenderBlock::Heading { level, text } => Block::Heading {
+                level,
+                text: String::from(text.text()),
+            },
             RenderBlock::Code { lang, snippet, .. } => Block::Code {
-                lang,
+                lang: lang.into_owned(),
                 code: snippet.code.clone(),
             },
             RenderBlock::Bullet { marker, lead, body } => Block::Bullet {
                 marker: String::from(marker.as_str()),
-                lead,
-                body,
+                lead: lead.map(|l| String::from(l.text())),
+                body: String::from(body.text()),
             },
-            RenderBlock::Quote(q) => Block::Quote(q),
-            RenderBlock::Table { headers, rows } => Block::Table { headers, rows },
+            RenderBlock::Quote(q) => Block::Quote(String::from(q.text())),
+            RenderBlock::Table { headers, rows } => Block::Table {
+                headers: headers
+                    .into_iter()
+                    .map(|c| String::from(c.text()))
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|c| String::from(c.text())).collect())
+                    .collect(),
+            },
             RenderBlock::Rule => Block::Rule,
-            RenderBlock::Paragraph(p) => Block::Paragraph(p),
+            RenderBlock::Paragraph(p) => Block::Paragraph(String::from(p.text())),
         })
         .collect()
 }
@@ -707,12 +792,12 @@ fn draw(blocks: &Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeActio
                     if let Some(lead) = lead {
                         let mut line = AnnotatedString::builder()
                             .push_style(strong(p.label, base).span_style)
-                            .append(lead)
+                            .append(lead.text())
                             .pop();
-                        if !body.is_empty() {
+                        if !body.text().is_empty() {
                             line = line.append(" ");
                         }
-                        let line = line.append(body).to_annotated_string();
+                        let line = line.append(body.text()).to_annotated_string();
                         Text(line, Modifier::empty().weight(1.0), text(p.label, base));
                     } else {
                         Text(
@@ -780,22 +865,33 @@ fn code_card(blocks: Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeA
                         lang,
                         runnable,
                         snippet,
+                        ..
                     } = &header_blocks[index]
                     else {
                         return;
                     };
-                    if lang.is_empty() {
-                        Text(
-                            "code",
-                            Modifier::empty().weight(1.0),
-                            text(p.label_secondary, size::SMALL),
-                        );
-                    } else {
-                        Text(
-                            lang.clone(),
-                            Modifier::empty().weight(1.0),
-                            text(p.label_secondary, size::SMALL),
-                        );
+                    match lang {
+                        Cow::Borrowed("") => {
+                            Text(
+                                "code",
+                                Modifier::empty().weight(1.0),
+                                text(p.label_secondary, size::SMALL),
+                            );
+                        }
+                        Cow::Borrowed(static_lang) => {
+                            Text(
+                                *static_lang,
+                                Modifier::empty().weight(1.0),
+                                text(p.label_secondary, size::SMALL),
+                            );
+                        }
+                        Cow::Owned(custom_lang) => {
+                            Text(
+                                custom_lang.clone(),
+                                Modifier::empty().weight(1.0),
+                                text(p.label_secondary, size::SMALL),
+                            );
+                        }
                     }
                     if *runnable {
                         let (run, code) = (Rc::clone(&actions.run), Rc::clone(snippet));
@@ -822,22 +918,22 @@ fn code_card(blocks: Rc<[RenderBlock]>, index: usize, base: f32, actions: &CodeA
                 Modifier::empty().fill_max_width(),
                 ColumnSpec::default(),
                 move || {
-                    let RenderBlock::Code { snippet, .. } = &lines_blocks[index] else {
+                    let RenderBlock::Code { snippet, lines, .. } = &lines_blocks[index] else {
                         return;
                     };
                     let is_asm = snippet.is_asm;
-                    for line in snippet.code.lines() {
-                        if line.is_empty() {
+                    for line in lines.iter() {
+                        if line.text().is_empty() {
                             Text(
                                 " ",
                                 Modifier::empty(),
-                                code(code_color(line, is_asm), base - 1.0),
+                                code(code_color("", is_asm), base - 1.0),
                             );
                         } else {
                             Text(
-                                line.to_owned(),
+                                line.clone(),
                                 Modifier::empty(),
-                                code(code_color(line, is_asm), base - 1.0),
+                                code(code_color(line.text(), is_asm), base - 1.0),
                             );
                         }
                     }

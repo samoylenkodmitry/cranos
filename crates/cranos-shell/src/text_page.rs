@@ -74,21 +74,22 @@ pub fn line_ranges_into(source: &str, out: &mut Vec<Range<usize>>) {
     }
 }
 
-/// Formats `<tag>:<one_based_line>` into `out` reusing `out`'s buffer.
-pub fn line_tag_into(tag: &str, one_based_line: usize, out: &mut String) {
-    out.clear();
-    let need = tag.len() + 1 + 20;
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
-    }
+/// Appends `<tag>:<one_based_line>` directly into `out` without clearing existing content.
+pub fn append_line_tag_into(tag: &str, one_based_line: usize, out: &mut String) {
+    out.reserve(tag.len() + 1 + 20);
     out.push_str(tag);
     out.push(':');
     push_u64(out, one_based_line as u64);
 }
 
-/// Formats a 1-based line number string into `out` reusing `out`'s buffer.
-pub fn line_number_into(one_based_line: usize, out: &mut String) {
+/// Formats `<tag>:<one_based_line>` into `out` reusing `out`'s buffer.
+pub fn line_tag_into(tag: &str, one_based_line: usize, out: &mut String) {
     out.clear();
+    append_line_tag_into(tag, one_based_line, out);
+}
+
+/// Appends a 1-based line number string directly into `out` without clearing existing content.
+pub fn append_line_number_into(one_based_line: usize, out: &mut String) {
     if let Some(&s) = one_based_line
         .checked_sub(1)
         .and_then(|i| SMALL_LINE_NUMBERS.get(i))
@@ -97,6 +98,12 @@ pub fn line_number_into(one_based_line: usize, out: &mut String) {
         return;
     }
     push_u64(out, one_based_line as u64);
+}
+
+/// Formats a 1-based line number string into `out` reusing `out`'s buffer.
+pub fn line_number_into(one_based_line: usize, out: &mut String) {
+    out.clear();
+    append_line_number_into(one_based_line, out);
 }
 
 // Bytes of each line without its line end.
@@ -220,10 +227,8 @@ pub fn TextPage(
                             let size = Rc::clone(&sizes.borrow()[index]);
                             let (mouse, on_edit) = (Rc::clone(&taken), on_edit.clone());
                             let end = TextEdit::at(&source_rc, range.end);
-                            let mut line_tag = String::new();
-                            line_tag_into(&tag_rc, index + 1, &mut line_tag);
                             CodeLine(
-                                line_tag,
+                                Rc::clone(&tag_rc),
                                 index,
                                 range.start,
                                 range.end,
@@ -294,7 +299,7 @@ fn follow(
 #[composable]
 #[allow(clippy::too_many_arguments)]
 fn CodeLine(
-    tag: String,
+    tag_prefix: Rc<str>,
     index: usize,
     start: usize,
     end: usize,
@@ -306,6 +311,15 @@ fn CodeLine(
     on_key: impl Fn() + 'static,
 ) {
     let p = palette();
+    let tag_buf = remember(|| RefCell::new(String::with_capacity(24)));
+    let tag_mod = tag_buf.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        line_tag_into(&tag_prefix, index + 1, &mut buf);
+        Modifier::empty()
+            .fill_max_width()
+            .report_size(measured)
+            .test_tag(buf.as_str())
+    });
     let cursor = edit
         .map(|edit| edit.cursor())
         .filter(|at| (start..=end).contains(at));
@@ -315,10 +329,7 @@ fn CodeLine(
     let sel_end = selected.end.clamp(start, end) - start;
     let cursor = cursor.filter(|_| caret).map(|at| at - start);
     Button(
-        Modifier::empty()
-            .fill_max_width()
-            .report_size(measured)
-            .test_tag(tag)
+        tag_mod
             .background(if here { p.group } else { Color::TRANSPARENT })
             .padding_symmetric(space::M, LINE_PAD),
         ButtonSpec::default(),
@@ -337,24 +348,40 @@ fn CodeLine(
                             code(number, size::CAPTION),
                         );
                     } else {
-                        let mut line_num = String::new();
-                        line_number_into(index + 1, &mut line_num);
+                        let num_buf = remember(|| RefCell::new(String::with_capacity(16)));
+                        let num_text = num_buf.with(|cell| {
+                            let mut buf = cell.borrow_mut();
+                            line_number_into(index + 1, &mut buf);
+                            AnnotatedString::from(buf.as_str())
+                        });
                         Text(
-                            line_num,
+                            num_text,
                             Modifier::empty().width(NUMBER_W),
                             code(number, size::CAPTION),
                         );
                     }
                     let line = &source[start..end];
                     if line.is_empty() {
-                        CursorText(
-                            " ".into(),
-                            sel_start..sel_end,
-                            cursor,
-                            false,
-                            Modifier::empty(),
-                            code(ink, size::BODY),
-                        );
+                        if cursor.is_none() && sel_start == sel_end {
+                            BasicText(
+                                " ",
+                                Modifier::empty(),
+                                code(ink, size::BODY),
+                                TextOverflow::Clip,
+                                true,
+                                usize::MAX,
+                                1,
+                            );
+                        } else {
+                            CursorText(
+                                " ".into(),
+                                sel_start..sel_end,
+                                cursor,
+                                false,
+                                Modifier::empty(),
+                                code(ink, size::BODY),
+                            );
+                        }
                     } else {
                         CursorText(
                             String::from(line),

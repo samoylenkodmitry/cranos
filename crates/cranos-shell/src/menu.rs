@@ -4,8 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranpose::prelude::*;
+use cranpose::text::AnnotatedString;
 
-use crate::controls::{Action, Label, hover};
+use crate::controls::{Action, CachedText, LabelAnnotated, hover};
 use crate::icons::{Symbol, SymbolView};
 use crate::shell::text_width;
 use crate::theme::{metric, palette, radius, size, space, strong, text};
@@ -354,11 +355,19 @@ fn MenuRow(items: Rc<[MenuItem]>, index: usize, gutter: bool) {
         (true, false) => p.label,
     };
     let hint_ink = if hot { p.on_accent } else { p.label_secondary };
+    let text_cache = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (label_text, hint_text) = text_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (
+            slot.0.update_str(&command.label),
+            slot.1.update_str(&command.hint),
+        )
+    });
     let run = command.run.clone();
     let place = if command.tag.is_empty() {
         Modifier::empty()
     } else {
-        Modifier::empty().test_tag(command.tag.clone())
+        Modifier::empty().test_tag(command.tag.as_str())
     };
     Row(
         place
@@ -397,14 +406,14 @@ fn MenuRow(items: Rc<[MenuItem]>, index: usize, gutter: bool) {
                     );
                 }
             }
-            Label(
-                command.label.clone(),
+            LabelAnnotated(
+                label_text.clone(),
                 text(ink, size::BODY),
                 Modifier::empty().weight(1.0),
             );
-            if !command.hint.is_empty() {
+            if !hint_text.text().is_empty() {
                 Text(
-                    command.hint.clone(),
+                    hint_text.clone(),
                     Modifier::empty(),
                     text(hint_ink, size::CAPTION),
                 );
@@ -415,6 +424,14 @@ fn MenuRow(items: Rc<[MenuItem]>, index: usize, gutter: bool) {
 
 #[composable]
 fn MenuTitle(items: Rc<[MenuItem]>, index: usize) {
+    let title_cache = remember(|| RefCell::new(CachedText::new()));
+    let title_text = title_cache.with(|cell| {
+        if let MenuItem::Title(label) = &items[index] {
+            cell.borrow_mut().update_str(label)
+        } else {
+            AnnotatedString::default()
+        }
+    });
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -422,9 +439,9 @@ fn MenuTitle(items: Rc<[MenuItem]>, index: usize) {
             .padding_symmetric(space::S, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            if let MenuItem::Title(label) = &items[index] {
-                Label(
-                    label.clone(),
+            if !title_text.text().is_empty() {
+                LabelAnnotated(
+                    title_text.clone(),
                     strong(palette().label_secondary, size::SMALL),
                     Modifier::empty(),
                 );
@@ -436,7 +453,8 @@ fn MenuTitle(items: Rc<[MenuItem]>, index: usize) {
 struct NoteCache {
     note: String,
     width_bits: u32,
-    lines: Vec<String>,
+    scratch_lines: Vec<String>,
+    lines: Vec<AnnotatedString>,
 }
 
 #[composable]
@@ -448,12 +466,13 @@ fn MenuNote(items: Rc<[MenuItem]>, index: usize, menu_width: f32) {
         Rc::new(RefCell::new(NoteCache {
             note: String::new(),
             width_bits: u32::MAX,
+            scratch_lines: Vec::new(),
             lines: Vec::new(),
         }))
     })
     .with(Rc::clone);
     {
-        let mut entry = cache.borrow_mut();
+        let entry = &mut *cache.borrow_mut();
         let width_bits = menu_width.to_bits();
         if entry.width_bits != width_bits || entry.note != *note {
             entry.note.clear();
@@ -463,8 +482,12 @@ fn MenuNote(items: Rc<[MenuItem]>, index: usize, menu_width: f32) {
                 note,
                 menu_width - 2.0 * (PAD + space::S),
                 |line| text_width(line, size::SMALL),
-                &mut entry.lines,
+                &mut entry.scratch_lines,
             );
+            entry.lines.clear();
+            for line in &entry.scratch_lines {
+                entry.lines.push(AnnotatedString::from(line.as_str()));
+            }
         }
     }
     Column(
@@ -476,7 +499,7 @@ fn MenuNote(items: Rc<[MenuItem]>, index: usize, menu_width: f32) {
             let count = cache.borrow().lines.len();
             for line_idx in 0..count {
                 let line = cache.borrow().lines[line_idx].clone();
-                Label(
+                LabelAnnotated(
                     line,
                     text(palette().label_secondary, size::SMALL),
                     Modifier::empty().height(NOTE_LINE_H),

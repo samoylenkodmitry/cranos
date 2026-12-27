@@ -10,7 +10,7 @@ python3 scripts/check_running.py --host ADDRESS --folder ~/cranos-checks \
   --model model.gguf --need linux,windows,model
 ```
 
-The script leaves out a part without its argument. `--prepare` also measures the click on a program that CranOS prepared, see below. `--need` makes a part that did not run a failure. `--card` names a Linux program that draws with the graphics card. It opens beside the model. `--folder` holds the numbers of all runs. It must be outside of the repository, because the evidence of a failed step has names of windows and lines of the log.
+The script leaves out a part without its argument. `--prepare` names a Linux program for the click on a prepared program, see below. `--need` makes a part that did not run a failure. `--card` names a Linux program that draws with the graphics card. It opens beside the model. `--folder` holds the numbers of all runs. It must be outside of the repository, because the evidence of a failed step has names of windows and lines of the log.
 
 ## Steps
 
@@ -33,7 +33,7 @@ Each start of a Linux program has a line with its steps: when the guest ran, its
 
 The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts. The time of a start holds the requests of the script. A desktop at rest answers them later, so these requests can take 0.7 s. The number "by the log of CranOS" is the time from the start of the container to the first picture.
 
-CranOS starts a program that a person uses before the next click and keeps its memory. `--prepare` measures this click with the program of `--linux`. When this program has a home, the script adds the entry "CranOS check" to the launcher. The entry has no home, so no home changes. It never draws with the graphics card, because CranOS allows two entries of one program only when they draw in different ways. The script opens the program once, waits for the preparation and measures the clicks. Then it removes the entry and its memory. The next run removes an entry that an interrupted run left there.
+CranOS starts a program that a person uses before the next click and keeps its memory. `--prepare` names a program for a measurement of this click. When this program has a home, the script adds the entry "CranOS check" to the launcher. The entry has no home, so no home changes. CranOS allows two entries of one program only when they draw in different ways. So the entry draws without the graphics card, and the program must have an entry with it. Otherwise the step counts as "not run". The script opens the program once, waits for the preparation and measures the clicks. Then it removes the entry and its memory. The next run removes an entry that an interrupted run left there.
 
 Windows can have one processor or two of them, see [the stored Windows](windows.md#the-stored-windows). `--processors` names the number for this run. When the stored Windows has another number, the step counts as "not run". Without `--processors` the step also counts as "not run" while CranOS replaces the stored Windows after a change of this setting.
 
@@ -57,4 +57,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 23 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 24 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

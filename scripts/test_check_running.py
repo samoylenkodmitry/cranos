@@ -34,7 +34,7 @@ class Fake:
         self.open, self.frames, self.dead = {"files"}, 0, False
         home = "home" in faults
         self.rows = [dict(label=LINUX, image="tools", program="calc", kind="linux", has_home=home, web=False,
-                          audio=True, render="venus" if home else None, memory_mib=0, vcpus=0,
+                          audio=True, render="venus" if home and "software" not in faults else None, memory_mib=0, vcpus=0,
                           key="tools/calc+venus" if home else "tools/calc")]
         # CranOS prepares a program that somebody opened. `quiet` is the time of the last request.
         self.used, self.copy, self.quiet = False, False, time.monotonic()
@@ -354,7 +354,7 @@ def refuses():
         except AssertionError:
             continue
         raise AssertionError("the client sent a request that it must refuse")
-    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE], ["--processors", "2"], ["--prepare"]):
+    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE], ["--processors", "2"], ["--need", "prepare"]):
         try:
             c.main(["--host", "x", "--folder", tempfile.gettempdir(), *words])
         except SystemExit as end:
@@ -395,7 +395,7 @@ def versions():
         code, out = run(folder, Fake("hot card", version="c3"), *ALL)
         assert code == 0 and "waited for a cooler graphics card" in out, out
         for faults in ((), ("home",), ("home", "left over")):
-            code, out = run(folder, Fake(*faults, version="f6"), "--linux", LINUX, "--prepare")
+            code, out = run(folder, Fake(*faults, version="f6"), "--prepare", LINUX, "--need", "prepare")
             assert code == 0 and "prepared Linux program, click" in out, (faults, out)
         code, out = run(folder, Fake("prepared", version="c3"), "--linux", LINUX)
         assert code == 0 and "prepared Linux program, later start" in out, out
@@ -409,7 +409,8 @@ FAULTS = (
     ("comes back", ["--linux", LINUX], "a Linux program", "fail", "came from: kept program"),
     ("other disk", [*ALL, "--disk", "vol0:/x.img"], "a Windows program", "not run", "another disk"),
     ("late", ["--linux", LINUX], "a Linux program", "fail", "no session after 10 s"),
-    ("home refuses", ["--linux", LINUX, "--prepare"], "a prepared Linux program", "fail", "preparation of the program"),
+    ("home software", ["--prepare", LINUX], "a prepared Linux program", "not run", "no second entry"),
+    ("home refuses", ["--prepare", LINUX], "a prepared Linux program", "fail", "preparation of the program"),
     ("deaf", ALL, "a Linux program", "fail", "typed text"),
     ("stays open", ALL, "a Linux program", "fail", "end of the own program"),
     ("nothing stored", ALL, "stored systems", "fail", "no stored Linux"),
@@ -430,8 +431,9 @@ FAULTS = (
 
 
 def finds(fault, words, step, state, reason):
+    parts = fault.split() if fault.startswith("home") else [fault]
     with tempfile.TemporaryDirectory() as name:
-        folder, fake = Path(name), Fake(fault, *(fault.split() if fault.startswith("home") else ()))
+        folder, fake = Path(name), Fake(*parts)
         code, out = run(folder, fake, *words)
         found = states(folder)[step]
         assert found[0] == state and reason in found[1], (fault, found, out)
@@ -442,8 +444,8 @@ def finds(fault, words, step, state, reason):
         if fault == "nothing stored":
             assert "/vm/uefi/launch_app" not in fake.sent, "a start of Windows without a stored system"
         if state == "not run":
-            need = "linux" if fault.startswith("kept") else "model" if "model" in fault else "windows"
-            code, out = run(folder, Fake(fault), *words, "--need", need)
+            need = {"home": "prepare", "kept": "linux"}.get(fault.split()[0], "model" if "model" in fault else "windows")
+            code, out = run(folder, Fake(*parts), *words, "--need", need)
             assert code == 1, ("a needed part did not run", out)
     return f"{fault}: {step}, {state}"
 

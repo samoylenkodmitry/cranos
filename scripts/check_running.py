@@ -13,8 +13,9 @@ A start from anything but the stored system is a failure. A time is worse when e
 old ones and the middle value moved by more than the limit of LIMITS. This needs three values on both sides. The
 exit code is 1 after a failure and 2 when only a time got worse.
 
-CranOS starts a used program before the next click and keeps its memory. --prepare measures this click. The program
-gets a second entry without a home in the launcher for some minutes, so no home of a person changes.
+CranOS starts a used program before the next click and keeps its memory. --prepare names a program for a measurement
+of this click. A program with a home gets a second entry without one in the launcher for some minutes, so no home of a
+person changes.
 
 The folder gets the numbers of each run and must be outside of the repository. A failed step also keeps the names of
 the open windows and the end of the log there. The script stores a picture of the screen only with --pictures.
@@ -49,7 +50,7 @@ LONG_QUESTION = "Write a long text about the history of computers. Use many para
 ERRORS = re.compile(r"PANIC|CPU EXCEPTION|compute timeout|card lost|\[snap-abort\]")
 # The unit, the direction of a better value, and by how much and by which part the middle value may get worse.
 LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 2, 0.15), "MiB": ("low", 64, 0.1)}
-PARTS = ("linux", "windows", "model")
+PARTS = ("linux", "windows", "model", "prepare")
 OWN_ENTRY = "CranOS check"  # The label in the launcher.
 PREPARE_TIME = 150  # CranOS waits 10 s for a quiet computer, starts the program and stores its memory.
 START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms.*)")
@@ -163,15 +164,18 @@ class Live(Machine):
         """Give a program an own entry without a home. Return its label.
 
         CranOS prepares a program for its entry in the launcher. The entry of a person can have a home, and a start
-        from its prepared memory would change this home. Two entries of one program must draw in different ways. The
-        own one never uses the graphics card."""
-        entry = next(e for e in self.catalog() if e["label"] == label and e.get("kind") != "windows")
+        from its prepared memory would change this home. Two entries of one program must draw in different ways, so
+        the own one draws without the graphics card."""
+        entry = next((e for e in self.catalog() if e["label"] == label and e.get("kind") != "windows"), None)
+        assert entry, f"no program has the name {label}"
         same = [e for e in self.catalog() if (e["image"], e["program"]) == (entry["image"], entry["program"])]
         if bare := [e["label"] for e in same if not e["has_home"]]:
             return bare[0]
+        if not entry["render"]:
+            raise NotRun("this program has a home and draws without the graphics card, so it can have no second entry")
         settings = {k: entry[k] for k in ("image", "program", "web", "audio", "memory_mib", "vcpus")}
         self.d.post("/config/containers", settings | dict(
-            action="upsert", label=OWN_ENTRY, render=None if entry["render"] else "cpu"))
+            action="upsert", label=OWN_ENTRY, render=None))
         return OWN_ENTRY
 
     def remove_entry(self):
@@ -461,7 +465,7 @@ def linux_program(m, args):
 
 def prepared_program(m, args):
     """Open a program that CranOS started before the click."""
-    label = m.add_entry(args.linux)
+    label = m.add_entry(args.prepare)
     key = next(e["key"] for e in m.catalog() if e["label"] == label)
     if m.memory(key) != "CranOS":
         # CranOS prepares only programs that a person opened.
@@ -638,7 +642,7 @@ STEPS = (
     ("start of the computer", start_of_the_computer, (), ()),
     ("stored systems", stored_systems, (), ()),
     ("a Linux program", linux_program, ("linux",), ()),
-    ("a prepared Linux program", prepared_program, ("linux", "prepare"), ("a Linux program",)),
+    ("a prepared Linux program", prepared_program, ("prepare",), ("stored systems",)),
     # A start without a stored Windows would write a new one.
     ("a Windows program", windows_program, ("windows",), ("stored systems",)),
     ("the model", model, ("model",), ()),
@@ -731,8 +735,8 @@ def main(words=None):
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--folder", type=Path, required=True, help="folder for the numbers of all runs")
     parser.add_argument("--linux", metavar="NAME", help="name of a Linux program in the launcher")
-    parser.add_argument("--prepare", action="store_true", help="also measure the click on a prepared Linux program. "
-                        "The launcher gets an entry of this script for some minutes")
+    parser.add_argument("--prepare", metavar="NAME", help="Linux program that CranOS prepares before the click. It "
+                        "needs an entry without a home or with the graphics card")
     parser.add_argument("--windows", metavar="EXE", help="path of a program inside of Windows")
     parser.add_argument("--disk", default="", help="image or disk of Windows, for example vol0:/cranos/windows.img")
     parser.add_argument("--processors", type=int, choices=(1, 2), help="the stored Windows must have this number of processors")
@@ -749,8 +753,6 @@ def main(words=None):
     args.need = [part for part in args.need.split(",") if part]
     if args.windows and not args.disk:
         parser.error("--windows needs --disk")
-    if args.prepare and not args.linux:
-        parser.error("--prepare needs --linux")
     if args.processors and not args.windows:
         parser.error("--processors needs --windows")
     if unknown := set(args.need) - set(PARTS):
@@ -779,7 +781,7 @@ def main(words=None):
     finally:
         if m.answers():
             m.clean()
-    failed = failures(m.steps, args.need + ["prepare"] * args.prepare)
+    failed = failures(m.steps, args.need)
     (folder / "run.json").write_text(json.dumps(
         dict(version=version, crash=m.steps.crash, failed=failed, numbers=m.steps.numbers), indent=1) + "\n")
     lines, bad = compare(against["numbers"] if against else {}, m.steps.numbers)

@@ -194,9 +194,10 @@ def exercise(tmp, args, stored):
         assert code == 0, "the check did not end a program that asks about its text"
         # The entry of a person can have a home. The check must use an own entry and remove it again.
         index = next(i for i, e in enumerate(desktop.get("/config")["catalog"]) if e["label"] == "Calculator second")
-        desktop.post("/config/containers", dict(action="upsert", index=index, home_dir="/vol0/homes/second"))
+        desktop.post("/config/containers", dict(action="upsert", index=index, home_dir="/vol0/homes/second", render="venus"))
         before = desktop.get("/config")["catalog"]
-        code, text = check_running(port, tmp, "--need", "linux", "--prepare")
+        code, text = check_running(port, tmp, "--linux", "Program with a question",
+                                   "--prepare", "Calculator second", "--need", "linux,prepare")
         assert code == 0 and "prepared Linux program, click" in text, "the check of a prepared program failed"
         assert desktop.get("/config")["catalog"] == before, "the check changed the launcher"
         assert name not in {f"app:{slot['app_key']}" for slot in desktop.get("/vm/snapshots")["store"]["slots"]}

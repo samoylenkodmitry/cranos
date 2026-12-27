@@ -18,15 +18,18 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::program_label;
 
 static CLOSES: SpinMutex<Vec<(String, KeptClose)>> = SpinMutex::new(Vec::new());
-/// The programs that woke for the end of the session. The surface stays until the first window.
 static WOKEN: SpinMutex<Vec<(String, Option<u64>)>> = SpinMutex::new(Vec::new());
 
 /// The name for a person and the key of each waiting program, the longest wait first.
 pub fn list() -> Vec<(String, String)> {
-    let named = |card: cranos_runtime::venus_bridge::ParkedCard| {
-        Some((program_label(&card.program)?, card.program))
-    };
-    parking::parked().into_iter().filter_map(named).collect()
+    let parked = parking::parked();
+    let mut out = Vec::with_capacity(parked.len());
+    for card in parked {
+        if let Some(label) = program_label(&card.program) {
+            out.push((label, card.program));
+        }
+    }
+    out
 }
 
 /// Explains to a person why the graphics card is not free, although no program with it is open.
@@ -44,7 +47,6 @@ pub fn close(program: &str) {
     }
 }
 
-/// Starts a waiting program and returns the surface of its guest.
 fn wake(program: &str) -> Option<u64> {
     let Some(app) = live_window::catalog()
         .iter()
@@ -157,17 +159,15 @@ pub fn asleep() -> Vec<(u64, String)> {
             .iter()
             .any(|(own, surface)| own == program && surface.is_some())
     };
-    let cards = parking::parked()
-        .into_iter()
-        .filter(|card| !has_guest(&card.program));
-    cards
-        .map(|card| {
-            (
-                card.since_ns,
-                program_label(&card.program).unwrap_or(card.program),
-            )
-        })
-        .collect()
+    let parked = parking::parked();
+    let mut out = Vec::with_capacity(parked.len());
+    for card in parked {
+        if !has_guest(&card.program) {
+            let label = program_label(&card.program).unwrap_or(card.program);
+            out.push((card.since_ns, label));
+        }
+    }
+    out
 }
 
 /// Returns true for a program that wakes and has no window yet.

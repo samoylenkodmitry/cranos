@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use cranos_runtime::acpi_sleep::{
-    ACPI_MODE, FACS_MIN_LEN, FACS_OSPM_FLAGS_OFFSET, FACS_OSPM_FLAG_64BIT_WAKE,
+    ACPI_MODE, FACS_MIN_LEN, FACS_OSPM_FLAG_64BIT_WAKE, FACS_OSPM_FLAGS_OFFSET,
     FACS_WAKING_VECTOR_OFFSET, FACS_X_WAKING_VECTOR_OFFSET, FacsError, FacsHeader, PowerPorts,
     SleepType, WAKE_STATUS, facs_address as parse_facs_address, find_s3, find_s5, parse_facs,
     sleep_writes, validate_waking_vector,
@@ -174,8 +174,8 @@ fn parse_fadt_reset(rsdp_addr: u64) -> Option<(u8, u64, u8)> {
     }
     match space {
         0 if addr < 0x80_0000_0000 => Some((space, addr, value)), // System Memory (identity mapped)
-        1 if addr <= 0xFFFF => Some((space, addr, value)),        // System I/O port (e.g. SMI_CMD 0xB0 or 0xCF9)
-        2 => Some((space, addr, value)),                          // PCI config bus 0
+        1 if addr <= 0xFFFF => Some((space, addr, value)), // System I/O port (e.g. SMI_CMD 0xB0 or 0xCF9)
+        2 => Some((space, addr, value)),                   // PCI config bus 0
         _ => None,
     }
 }
@@ -256,7 +256,9 @@ pub fn enter_acpi_mode(ports: PowerPorts) -> bool {
     if is_on() {
         return true;
     }
-    let Some((port, value)) = ports.enable else { return false };
+    let Some((port, value)) = ports.enable else {
+        return false;
+    };
     unsafe { outb(port, value) };
     for _ in 0..3000 {
         if is_on() {
@@ -333,10 +335,19 @@ pub fn s3_sleep_plan() -> Result<S3Plan, &'static str> {
     let (facs_phys, facs) = read_facs_header()?;
     let tables = code_tables();
     let sleep = find_s3(tables.iter().map(Vec::as_slice)).map_err(|err| match err {
-        cranos_runtime::acpi_sleep::SleepError::Missing => "ACPI DSDT/SSDT lacks _S3_ sleep package",
-        cranos_runtime::acpi_sleep::SleepError::Ambiguous => "ACPI DSDT/SSDT has ambiguous _S3_ sleep packages",
+        cranos_runtime::acpi_sleep::SleepError::Missing => {
+            "ACPI DSDT/SSDT lacks _S3_ sleep package"
+        }
+        cranos_runtime::acpi_sleep::SleepError::Ambiguous => {
+            "ACPI DSDT/SSDT has ambiguous _S3_ sleep packages"
+        }
     })?;
-    Ok(S3Plan { ports, sleep, facs_phys, facs })
+    Ok(S3Plan {
+        ports,
+        sleep,
+        facs_phys,
+        facs,
+    })
 }
 
 /// Returns `None` when CranOS cannot turn this computer off.
@@ -394,7 +405,7 @@ pub fn find_mcfg_ecam_base() -> Option<(u64, u8, u8)> {
 }
 
 fn verify_checksum(addr: u64, len: usize) -> bool {
-    if addr == 0 || len < 36 || len > 4 * 1024 * 1024 {
+    if addr == 0 || !(36..=4 * 1024 * 1024).contains(&len) {
         return false;
     }
     let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
@@ -543,7 +554,9 @@ pub fn parse_madt(rsdp_addr: u64) -> Option<MadtInfo> {
     }
 
     let mut lapic_addr = unsafe {
-        core::ptr::read_unaligned((madt_addr as usize + core::mem::size_of::<SdtHeader>()) as *const u32)
+        core::ptr::read_unaligned(
+            (madt_addr as usize + core::mem::size_of::<SdtHeader>()) as *const u32,
+        )
     } as u64;
 
     let mut apic_ids = Vec::with_capacity(32);

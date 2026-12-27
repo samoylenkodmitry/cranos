@@ -16,6 +16,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Arc;
 
+use cranos_runtime::compositor::{
+    PixelRect, SWAPCHAIN_SLOTS, SurfaceCompositePlan, SurfaceContentDirty, SurfaceDamageTracker,
+    SurfaceLayerInput,
+};
+use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::wgpu_host_plan_slot_zero_alloc;
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    wgpu_host_back_slot, wgpu_host_clamp_surface_dims, wgpu_host_union_damage_rects,
+    write_wgpu_render_failed_err_into,
+};
 use cranpose::GpuContext;
 use cranpose::window_host::WindowHost;
 use cranpose_app_shell::{AppShell, RootId, default_root_key};
@@ -28,15 +37,6 @@ use cranpose_render_wgpu::{
 };
 use cranpose_services::{SystemTheme, set_platform_system_theme};
 use cranpose_ui::{KeyEventType, Modifiers, Point};
-use cranos_runtime::compositor::{
-    PixelRect, SWAPCHAIN_SLOTS, SurfaceCompositePlan, SurfaceContentDirty, SurfaceDamageTracker,
-    SurfaceLayerInput,
-};
-use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::wgpu_host_plan_slot_zero_alloc;
-use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
-    wgpu_host_back_slot, wgpu_host_clamp_surface_dims, wgpu_host_union_damage_rects,
-    write_wgpu_render_failed_err_into,
-};
 
 use crate::cranpose_host::WindowRouter;
 use crate::input::KeyCode;
@@ -450,7 +450,8 @@ impl CranposeWgpuHost {
             composite_texture_over(back_tex, primary_tex, 0, 0, false)?;
             let mut composited = 0u64;
             for layer in all_layers {
-                let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64) else {
+                let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64)
+                else {
                     continue;
                 };
                 let win = &win_targets[idx];
@@ -573,7 +574,11 @@ impl CranposeWgpuHost {
             let pt = self.primary_target.as_mut().unwrap();
             let outcome = self
                 .router
-                .in_scope(|| self.shell.renderer().render(&pt.texture, &pt.view, width, height))
+                .in_scope(|| {
+                    self.shell
+                        .renderer()
+                        .render(&pt.texture, &pt.view, width, height)
+                })
                 .map_err(format_wgpu_render_err)?;
             match outcome {
                 PresentOutcome::Presented => {

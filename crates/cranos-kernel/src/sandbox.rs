@@ -17,6 +17,7 @@
 //! write, or jump to kernel RAM or MMIO, cannot execute Ring-0 instructions (`cli`/`hlt`/`rdmsr`/
 //! `in`/`out`), and is preempted cleanly by the 250 Hz LAPIC timer if it enters an infinite loop.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -145,7 +146,7 @@ pub struct SandboxFault {
 pub enum SandboxError {
     NotReady(&'static str),
     Assemble(String),
-    Fault(SandboxFault),
+    Fault(Box<SandboxFault>),
 }
 
 /// Strips `;` comment text from multi-line assembly and joins non-empty statements with `; `.
@@ -195,7 +196,11 @@ fn decode_pf_error(err: u64, cr2: u64) -> String {
 }
 
 fn build_patch_hint(fault: &FaultInfo, pf_reason: &str) -> String {
-    String::from(sandbox_patch_hint(fault.vector, fault.error_code, pf_reason))
+    String::from(sandbox_patch_hint(
+        fault.vector,
+        fault.error_code,
+        pf_reason,
+    ))
 }
 
 fn format_bytes_hex(bytes: &[u8]) -> String {
@@ -268,14 +273,20 @@ pub fn init(pml4_phys: u64, diagnostics: bool) {
         // PT[17]: unmapped guard page (0x80_0001_1000)
         // PT[18..34]: 64 KiB DATA/SCRATCH (Read + Write + NX)
         for i in 0..SANDBOX_DATA_PAGES {
-            pt[18 + i] =
-                (data_phys + (i * PAGE_SIZE) as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER | nx_flag;
+            pt[18 + i] = (data_phys + (i * PAGE_SIZE) as u64)
+                | PTE_PRESENT
+                | PTE_WRITABLE
+                | PTE_USER
+                | nx_flag;
         }
         // PT[34]: unmapped guard page (0x80_0002_2000, stack overflow guard)
         // PT[35..43]: 32 KiB USER STACK (Read + Write + NX)
         for i in 0..SANDBOX_STACK_PAGES {
-            pt[35 + i] =
-                (stack_phys + (i * PAGE_SIZE) as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER | nx_flag;
+            pt[35 + i] = (stack_phys + (i * PAGE_SIZE) as u64)
+                | PTE_PRESENT
+                | PTE_WRITABLE
+                | PTE_USER
+                | nx_flag;
         }
         // PT[43]: unmapped guard page (0x80_0002_B000, stack underflow guard)
 
@@ -362,12 +373,22 @@ fn verify_isolation(nx_ok: bool, ok_exchange: bool) {
         kprintln!(
             "[sandbox] Ring-3 W^X hardware isolation verified (exec=42 W^X=#PF NX={} kern=#PF priv=#GP preempt={})",
             if nx_ok { "#PF" } else { "n/a" },
-            if smp::lapic_timer_ready() { "#TIMEOUT" } else { "off" }
+            if smp::lapic_timer_ready() {
+                "#TIMEOUT"
+            } else {
+                "off"
+            }
         );
     } else {
         kprintln!(
             "[sandbox] Ring-3 self-test detail: exec={} wx={} nx={} kern={} priv={} preempt={} exchange={}",
-            ok_exec, ok_wx, ok_nx, ok_kern, ok_priv, ok_preempt, ok_exchange
+            ok_exec,
+            ok_wx,
+            ok_nx,
+            ok_kern,
+            ok_priv,
+            ok_preempt,
+            ok_exchange
         );
     }
 }
@@ -430,18 +451,26 @@ fn check_exchange() -> bool {
     true
 }
 
-fn run_prepared_ring3(
+struct PreparedRing3 {
     entry_va: u64,
     code_phys: u64,
     data_phys: u64,
     stack_phys: u64,
     code_bytes: usize,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
+    args: [u64; 4],
     timeout_ms: u64,
-) -> Result<SandboxRun, SandboxError> {
+}
+
+fn run_prepared_ring3(req: PreparedRing3) -> Result<SandboxRun, SandboxError> {
+    let PreparedRing3 {
+        entry_va,
+        code_phys,
+        data_phys,
+        stack_phys,
+        code_bytes,
+        args: [a0, a1, a2, a3],
+        timeout_ms,
+    } = req;
     let clamped_timeout = timeout_ms.clamp(10, MAX_TIMEOUT_MS);
     unsafe {
         // Place `SANDBOX_EXIT_STUB_VA` as the System V return address at top of user stack.
@@ -506,7 +535,7 @@ fn run_prepared_ring3(
                 String::new()
             };
             let patch_hint = build_patch_hint(&fault, &pf_reason);
-            Err(SandboxError::Fault(SandboxFault {
+            Err(SandboxError::Fault(Box::new(SandboxFault {
                 fault,
                 elapsed_ns,
                 code_bytes,
@@ -514,7 +543,7 @@ fn run_prepared_ring3(
                 faulting_bytes_hex,
                 pf_reason,
                 patch_hint,
-            }))
+            })))
         }
     }
 }
@@ -533,8 +562,6 @@ pub fn exec_loaded_elf_ring3(
     exec_with_exchange(elf, plan, [a0, a1, a2, a3], &mut [], timeout_ms)
 }
 
-/// Copy a bounded message into the end of the private data mapping. Register
-/// one names this region. The host retains ownership of the destination.
 pub(crate) fn exec_with_exchange(
     elf: &[u8],
     plan: &crate::elf_loader::LoadedElfPlan,
@@ -550,7 +577,11 @@ pub(crate) fn exec_with_exchange(
         .checked_sub(exchange.len())
         .ok_or(SandboxError::NotReady("exchange too large"))?;
     if !exchange.is_empty() {
-        if plan.data_segs.iter().any(|&(_, _, dest, size)| dest.saturating_add(size) > offset) {
+        if plan
+            .data_segs
+            .iter()
+            .any(|&(_, _, dest, size)| dest.saturating_add(size) > offset)
+        {
             return Err(SandboxError::NotReady("exchange overlaps executable data"));
         }
         args[1] = SANDBOX_DATA_VA + offset as u64;
@@ -589,18 +620,15 @@ pub(crate) fn exec_with_exchange(
             core::ptr::copy_nonoverlapping(exchange.as_ptr(), scratch, exchange.len());
         }
     }
-    let result = run_prepared_ring3(
-        plan.entry_va,
+    let result = run_prepared_ring3(PreparedRing3 {
+        entry_va: plan.entry_va,
         code_phys,
         data_phys,
         stack_phys,
-        plan.total_code_bytes,
-        args[0],
-        args[1],
-        args[2],
-        args[3],
+        code_bytes: plan.total_code_bytes,
+        args,
         timeout_ms,
-    );
+    });
     if !exchange.is_empty() && result.is_ok() {
         // Only publish a successful reply. The owner clears all pages on exit.
         unsafe {
@@ -640,18 +668,15 @@ pub fn exec_x86_ring3(
         core::ptr::write_bytes(data_phys as *mut u8, 0, SANDBOX_DATA_SIZE);
         core::ptr::write_bytes(stack_phys as *mut u8, 0, SANDBOX_STACK_SIZE);
     }
-    run_prepared_ring3(
-        SANDBOX_CODE_ENTRY_VA,
+    run_prepared_ring3(PreparedRing3 {
+        entry_va: SANDBOX_CODE_ENTRY_VA,
         code_phys,
         data_phys,
         stack_phys,
-        bytes.len(),
-        a0,
-        a1,
-        a2,
-        a3,
+        code_bytes: bytes.len(),
+        args: [a0, a1, a2, a3],
         timeout_ms,
-    )
+    })
 }
 
 /// Formats a `SandboxResult` as structured JSON suitable for `POST /sandbox` and self-healing

@@ -407,7 +407,7 @@ impl Table {
 
     fn tidy_with_put(
         &self,
-        put_door: Option<Door>,
+        mut put_door: Option<Door>,
         lock: Option<Id>,
         known: impl Fn(&Id) -> bool,
     ) -> Self {
@@ -421,14 +421,13 @@ impl Table {
         let mut inserted = false;
         for door in &self.doors {
             if put_lock == Some(door.lock) {
-                if let Some(d) = put_door.as_ref()
+                if let Some(d) = put_door.take()
                     && (Some(d.lock) == lock || d.programs().any(|closed| !known(&closed.id)))
                 {
-                    doors.push(d.clone());
+                    doors.push(d);
                 }
                 inserted = true;
-            } else if Some(door.lock) == lock || door.programs().any(|closed| !known(&closed.id))
-            {
+            } else if Some(door.lock) == lock || door.programs().any(|closed| !known(&closed.id)) {
                 doors.push(door.clone());
             }
         }
@@ -958,24 +957,30 @@ impl Keys {
                     }
                 }
             } else {
-                let keys: Option<Vec<MainKey>> = door
-                    .keys
-                    .iter()
-                    .map(|closed| closed.open(&password))
-                    .collect();
+                let mut opened = Vec::with_capacity(door.keys.len());
+                let mut all_ok = true;
+                for closed in &door.keys {
+                    match closed.open(&password) {
+                        Some(k) => opened.push(k),
+                        None => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
                 // CranOS prepares the systems again.
-                let programs = keys
-                    .into_iter()
-                    .flatten()
-                    .zip(&door.keys)
-                    .filter(|(_, closed)| closed.kind == Kind::Programs);
-                for (key, _) in programs {
-                    if !self.knows(&key.id) && found.iter().all(|main| main.key.id != key.id) {
-                        found.push(Main {
-                            kind: Kind::Programs,
-                            retired: true,
-                            key: Arc::new(key),
-                        });
+                if all_ok {
+                    for (key, closed) in opened.into_iter().zip(&door.keys) {
+                        if closed.kind == Kind::Programs
+                            && !self.knows(&key.id)
+                            && found.iter().all(|main| main.key.id != key.id)
+                        {
+                            found.push(Main {
+                                kind: Kind::Programs,
+                                retired: true,
+                                key: Arc::new(key),
+                            });
+                        }
                     }
                 }
             }

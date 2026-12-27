@@ -919,12 +919,7 @@ pub(crate) fn pack_confirm_revocation(pin_id: u64) -> Result<[u8; 8], String> {
     Ok(pin_id.to_le_bytes())
 }
 
-pub(crate) fn pack_fence_prefix(
-    ctx_id: u32,
-    flags: u32,
-    ring_idx: u32,
-    fence_id: u64,
-) -> [u8; 24] {
+pub(crate) fn pack_fence_prefix(ctx_id: u32, flags: u32, ring_idx: u32, fence_id: u64) -> [u8; 24] {
     let mut out = [0u8; 24];
     out[0..4].copy_from_slice(&ctx_id.to_le_bytes());
     out[4..8].copy_from_slice(&flags.to_le_bytes());
@@ -958,7 +953,9 @@ pub(crate) fn pack_nvenc_init(
         return Err(String::from("client_generation must be non-zero"));
     }
     if req.width == 0 || req.height == 0 || req.fps_num == 0 || req.fps_den == 0 {
-        return Err(String::from("NVENC dimensions and frame rate must be non-zero"));
+        return Err(String::from(
+            "NVENC dimensions and frame rate must be non-zero",
+        ));
     }
     let mut payload = [0u8; 32];
     for (idx, field) in [
@@ -986,7 +983,11 @@ pub(crate) fn pack_nvenc_bind_resource(
 ) -> Result<InlineWireFrame, String> {
     validate_user_client_gen(client_generation)?;
     if req.slot_id >= MAX_NVENC_SLOTS {
-        return Err(err_nvenc_slot_exceeds("NVENC slot ", req.slot_id, MAX_NVENC_SLOTS));
+        return Err(err_nvenc_slot_exceeds(
+            "NVENC slot ",
+            req.slot_id,
+            MAX_NVENC_SLOTS,
+        ));
     }
     if req.mem_size == 0 || req.offset >= req.mem_size {
         return Err(String::from("NVENC bind mem_size/offset out of range"));
@@ -1009,7 +1010,11 @@ pub(crate) fn pack_nvenc_encode_slot(
 ) -> Result<InlineWireFrame, String> {
     validate_user_client_gen(client_generation)?;
     if slot_id >= MAX_NVENC_SLOTS {
-        return Err(err_nvenc_slot_exceeds("NVENC slot ", slot_id, MAX_NVENC_SLOTS));
+        return Err(err_nvenc_slot_exceeds(
+            "NVENC slot ",
+            slot_id,
+            MAX_NVENC_SLOTS,
+        ));
     }
     let mut payload = [0u8; 16];
     payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
@@ -1025,13 +1030,20 @@ pub(crate) fn pack_nvenc_unbind_slot(
 ) -> Result<InlineWireFrame, String> {
     validate_user_client_gen(client_generation)?;
     if slot_id >= MAX_NVENC_SLOTS {
-        return Err(err_nvenc_slot_exceeds("NVENC slot ", slot_id, MAX_NVENC_SLOTS));
+        return Err(err_nvenc_slot_exceeds(
+            "NVENC slot ",
+            slot_id,
+            MAX_NVENC_SLOTS,
+        ));
     }
     let payload = pack_pair_u32(slot_id, 0);
     InlineWireFrame::new(Opcode::NvencUnbindSlot, client_generation, seq, &payload)
 }
 
-pub(crate) fn pack_nvenc_shutdown(client_generation: u32, seq: u64) -> Result<InlineWireFrame, String> {
+pub(crate) fn pack_nvenc_shutdown(
+    client_generation: u32,
+    seq: u64,
+) -> Result<InlineWireFrame, String> {
     if client_generation == 0 {
         return Err(String::from("client_generation must be non-zero"));
     }
@@ -1073,7 +1085,11 @@ pub(crate) fn pack_nvenc_alloc_host_slot(
         return Err(String::from("ALLOC_HOST_SLOT seq must be non-zero"));
     }
     if slot_id >= MAX_HOST_NVENC_SLOTS {
-        return Err(err_nvenc_slot_exceeds("host NVENC slot ", slot_id, MAX_HOST_NVENC_SLOTS));
+        return Err(err_nvenc_slot_exceeds(
+            "host NVENC slot ",
+            slot_id,
+            MAX_HOST_NVENC_SLOTS,
+        ));
     }
     if pitch_bytes == 0 || !pitch_bytes.is_multiple_of(4) {
         let mut msg = String::with_capacity(56);
@@ -1103,7 +1119,11 @@ pub(crate) fn pack_nvenc_encode_host_slot(
         return Err(String::from("ENCODE_HOST_SLOT seq must be non-zero"));
     }
     if slot_id >= MAX_HOST_NVENC_SLOTS {
-        return Err(err_nvenc_slot_exceeds("host NVENC slot ", slot_id, MAX_HOST_NVENC_SLOTS));
+        return Err(err_nvenc_slot_exceeds(
+            "host NVENC slot ",
+            slot_id,
+            MAX_HOST_NVENC_SLOTS,
+        ));
     }
     if (flags & !1u32) != 0 {
         let mut msg = String::with_capacity(40);
@@ -1112,14 +1132,21 @@ pub(crate) fn pack_nvenc_encode_host_slot(
         return Err(msg);
     }
     if slot_generation == 0 {
-        return Err(String::from("ENCODE_HOST_SLOT slot_generation must be non-zero"));
+        return Err(String::from(
+            "ENCODE_HOST_SLOT slot_generation must be non-zero",
+        ));
     }
     let mut payload = [0u8; 24];
     payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
     payload[4..8].copy_from_slice(&flags.to_le_bytes());
     payload[8..16].copy_from_slice(&frame_index.to_le_bytes());
     payload[16..24].copy_from_slice(&slot_generation.to_le_bytes());
-    InlineWireFrame::new(Opcode::NvencEncodeHostSlot, client_generation, seq, &payload)
+    InlineWireFrame::new(
+        Opcode::NvencEncodeHostSlot,
+        client_generation,
+        seq,
+        &payload,
+    )
 }
 
 pub(crate) fn pack_nvenc_free_host_slot(
@@ -1137,10 +1164,16 @@ pub(crate) fn pack_nvenc_free_host_slot(
         return Err(String::from("FREE_HOST_SLOT seq must be non-zero"));
     }
     if slot_id >= MAX_HOST_NVENC_SLOTS {
-        return Err(err_nvenc_slot_exceeds("host NVENC slot ", slot_id, MAX_HOST_NVENC_SLOTS));
+        return Err(err_nvenc_slot_exceeds(
+            "host NVENC slot ",
+            slot_id,
+            MAX_HOST_NVENC_SLOTS,
+        ));
     }
     if slot_generation == 0 {
-        return Err(String::from("FREE_HOST_SLOT slot_generation must be non-zero"));
+        return Err(String::from(
+            "FREE_HOST_SLOT slot_generation must be non-zero",
+        ));
     }
     let mut payload = [0u8; 16];
     payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
@@ -1384,7 +1417,13 @@ impl Frame {
         Self::new_request(Opcode::SubmitFenced, client_generation, seq, payload)
     }
 
-    fn fence_payload(ctx_id: u32, flags: u32, ring_idx: u32, fence_id: u64, command: &[u8]) -> Vec<u8> {
+    fn fence_payload(
+        ctx_id: u32,
+        flags: u32,
+        ring_idx: u32,
+        fence_id: u64,
+        command: &[u8],
+    ) -> Vec<u8> {
         let prefix = pack_fence_prefix(ctx_id, flags, ring_idx, fence_id);
         let mut payload = Vec::with_capacity(prefix.len() + command.len());
         payload.extend_from_slice(&prefix);
@@ -1409,11 +1448,7 @@ impl Frame {
         Self::new_request(Opcode::PingWorker, client_generation, seq, Vec::new())
     }
 
-    pub fn nvenc_init(
-        client_generation: u32,
-        seq: u64,
-        req: NvencInitReq,
-    ) -> Result<Self, String> {
+    pub fn nvenc_init(client_generation: u32, seq: u64, req: NvencInitReq) -> Result<Self, String> {
         pack_nvenc_init(client_generation, seq, req).map(InlineWireFrame::into_frame)
     }
 
@@ -1691,7 +1726,7 @@ impl Frame {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(HEADER_BYTES + self.payload.len());
         self.encode_into_vec(&mut out)?;
         Ok(out)
     }
@@ -1796,7 +1831,10 @@ impl FrameDecoder {
 
     /// Decodes the next complete frame into reusable `payload_out` without allocating in steady
     /// state, returning `Ok(None)` when more bytes are needed.
-    pub fn next_frame_into(&mut self, payload_out: &mut Vec<u8>) -> Result<Option<FrameHeader>, String> {
+    pub fn next_frame_into(
+        &mut self,
+        payload_out: &mut Vec<u8>,
+    ) -> Result<Option<FrameHeader>, String> {
         payload_out.clear();
         self.try_next_frame(|f| {
             payload_out.extend_from_slice(f.payload);
@@ -1940,7 +1978,9 @@ impl GpuTelemetry {
             None => (0, 0, 0),
         };
         if flags == 0 {
-            return Err(String::from("GPU_TELEMETRY requires at least one valid metric"));
+            return Err(String::from(
+                "GPU_TELEMETRY requires at least one valid metric",
+            ));
         }
         let mut out = [0u8; GPU_TELEMETRY_BYTES];
         out[0..4].copy_from_slice(&flags.to_le_bytes());
@@ -2228,7 +2268,11 @@ impl<'a> MapBlobRespRef<'a> {
             return Err(msg);
         }
         let expected_len = 16usize
-            .checked_add(count.checked_mul(16).ok_or("PFN run byte length overflow")?)
+            .checked_add(
+                count
+                    .checked_mul(16)
+                    .ok_or("PFN run byte length overflow")?,
+            )
             .ok_or("MAP_BLOB payload length overflow")?;
         if payload.len() != expected_len {
             let mut msg = String::with_capacity(56);
@@ -2317,7 +2361,9 @@ impl<'a> AllocHostSlotRespRef<'a> {
         }
         let slot_generation = read_u64(payload, 0);
         if slot_generation == 0 {
-            return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
+            return Err(String::from(
+                "ALLOC_HOST_SLOT slot_generation must be non-zero",
+            ));
         }
         let raw_map_info = read_u32(payload, 16);
         if raw_map_info != BlobCacheMode::Cached as u32 {
@@ -2404,10 +2450,7 @@ impl FenceEvent {
 
     /// Validates a packed list of 16-byte fence events and invokes `on_event` per entry without
     /// heap allocation.
-    pub fn decode_each(
-        payload: &[u8],
-        mut on_event: impl FnMut(Self),
-    ) -> Result<(), String> {
+    pub fn decode_each(payload: &[u8], mut on_event: impl FnMut(Self)) -> Result<(), String> {
         for chunk in Self::validate_chunks(payload)? {
             on_event(Self::from_chunk(chunk));
         }
@@ -2441,14 +2484,18 @@ fn validate_backing_regions(regions: &ServiceBackingRegions) -> Result<(), Strin
         || !regions.service_ram_hpa.is_multiple_of(PAGE_4K)
         || !regions.service_ram_bytes.is_multiple_of(PAGE_4K)
     {
-        return Err(String::from("service RAM backing region must be non-zero and 4 KiB aligned"));
+        return Err(String::from(
+            "service RAM backing region must be non-zero and 4 KiB aligned",
+        ));
     }
     let ram_hpa_end = regions
         .service_ram_hpa
         .checked_add(regions.service_ram_bytes)
         .ok_or_else(|| String::from("service RAM HPA range wraps u64"))?;
     if ram_hpa_end > MAX_PHYS_ADDR {
-        return Err(String::from("service RAM HPA range exceeds 52-bit physical limit"));
+        return Err(String::from(
+            "service RAM HPA range exceeds 52-bit physical limit",
+        ));
     }
     if let Some((ref bar1_gpa, bar1_hpa)) = regions.gpu_bar1 {
         if bar1_gpa.start >= bar1_gpa.end
@@ -2456,20 +2503,28 @@ fn validate_backing_regions(regions: &ServiceBackingRegions) -> Result<(), Strin
             || !bar1_gpa.end.is_multiple_of(PAGE_4K)
             || !bar1_hpa.is_multiple_of(PAGE_4K)
         {
-            return Err(String::from("GPU BAR1 backing aperture is empty or misaligned"));
+            return Err(String::from(
+                "GPU BAR1 backing aperture is empty or misaligned",
+            ));
         }
         if bar1_gpa.start < regions.service_ram_bytes {
-            return Err(String::from("GPU BAR1 guest aperture overlaps GPU-service RAM GPA"));
+            return Err(String::from(
+                "GPU BAR1 guest aperture overlaps GPU-service RAM GPA",
+            ));
         }
         let bar1_len = bar1_gpa.end - bar1_gpa.start;
         let bar1_hpa_end = bar1_hpa
             .checked_add(bar1_len)
             .ok_or_else(|| String::from("GPU BAR1 HPA range wraps u64"))?;
         if bar1_hpa_end > MAX_PHYS_ADDR {
-            return Err(String::from("GPU BAR1 HPA range exceeds 52-bit physical limit"));
+            return Err(String::from(
+                "GPU BAR1 HPA range exceeds 52-bit physical limit",
+            ));
         }
         if bar1_hpa < ram_hpa_end && regions.service_ram_hpa < bar1_hpa_end {
-            return Err(String::from("GPU BAR1 host aperture overlaps GPU-service RAM HPA"));
+            return Err(String::from(
+                "GPU BAR1 host aperture overlaps GPU-service RAM HPA",
+            ));
         }
     }
     Ok(())
@@ -2554,7 +2609,9 @@ fn validate_pfn_iter_into(
         || !app_guest_gpa.is_multiple_of(PAGE_4K)
         || !expected_size.is_multiple_of(PAGE_4K)
     {
-        return Err(String::from("invalid alignment or zero size for blob PFN translation"));
+        return Err(String::from(
+            "invalid alignment or zero size for blob PFN translation",
+        ));
     }
     if app_guest_gpa
         .checked_add(expected_size)
@@ -2760,7 +2817,7 @@ pub fn validate_pfn_runs_to_spans(
     cache_mode: BlobCacheMode,
     runs: &[PfnRun],
 ) -> Result<Vec<NptSpan>, String> {
-    let mut spans = Vec::new();
+    let mut spans = Vec::with_capacity(runs.len());
     let mut scratch = Vec::new();
     validate_pfn_runs_into(
         regions,
@@ -2790,10 +2847,14 @@ fn validate_host_slot_header(
         return Err(msg);
     }
     if slot_generation == 0 {
-        return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
+        return Err(String::from(
+            "ALLOC_HOST_SLOT slot_generation must be non-zero",
+        ));
     }
     if cache_mode != BlobCacheMode::Cached {
-        return Err(String::from("host NVENC slot must use WriteBack cache mode"));
+        return Err(String::from(
+            "host NVENC slot must use WriteBack cache mode",
+        ));
     }
     if mapped_size != expected_size {
         let mut msg = String::with_capacity(64);
@@ -3206,7 +3267,7 @@ impl GrantedBlobPageTable {
         cache_mode: BlobCacheMode,
         runs: &[PfnRun],
     ) -> Result<Vec<NptSpan>, String> {
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(runs.len());
         let mut scratch = Vec::new();
         self.grant_blob_spans_into(
             regions,
@@ -3288,7 +3349,9 @@ impl GrantedBlobPageTable {
         if !in_order_disjoint {
             check_ranges_disjoint_out_of_order(host_ranges, err_host_nvenc_internal_alias)?;
         }
-        let resource_id = slot_id.checked_add(1).ok_or_else(|| String::from("slot_id overflow"))?;
+        let resource_id = slot_id
+            .checked_add(1)
+            .ok_or_else(|| String::from("slot_id overflow"))?;
         for range in host_ranges {
             self.entries.insert(
                 range.start,
@@ -3844,8 +3907,9 @@ impl FenceSubmissionLedger {
                 && f.mapping_generation == mapping_generation)
         });
         if let Some(q) = self.completed.iter_mut().find(|q| q.grant == grant) {
-            q.entries
-                .retain(|c| !(c.resource_id == resource_id && c.mapping_generation == mapping_generation));
+            q.entries.retain(|c| {
+                !(c.resource_id == resource_id && c.mapping_generation == mapping_generation)
+            });
         }
     }
 

@@ -2,11 +2,12 @@
 // undelete restore, protected system-path shield, and cross-container isolation
 // (`GET /storage/trash/policy` and `POST /storage/trash/selftest`, #7 / #274 / #1).
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
-use cranos_runtime::trash_retention_policy::{
-    MAX_RETENTION_DAYS, MAX_TRASH_MIB_PER_VOLUME, TrashEngine, TrashSelftestReport, run_selftest,
+use cranos_runtime::kernel_svmuefi_syscfg_policies_hotpath::{
+    append_trash_selftest_json_into, append_trash_status_json_into,
 };
+use cranos_runtime::trash_retention_policy::{TrashEngine, TrashSelftestReport, run_selftest};
 
 use crate::sync::SpinMutex;
 
@@ -27,45 +28,33 @@ pub(crate) fn status_json() -> String {
     engine.set_lock_screen_active(crate::lock_screen::is_locked());
     let snap = engine.snapshot();
 
-    let guard = TRASH_POLICY_STATE.lock();
-    let last_selftest = match &guard.last_report {
-        Some(rep) => {
-            let trimmed = rep.to_json();
-            String::from(trimmed.trim_end())
-        }
-        None => String::from("null"),
+    let (runs, last_report) = {
+        let guard = TRASH_POLICY_STATE.lock();
+        (guard.runs, guard.last_report)
     };
 
-    format!(
-        "{{\"ok\":true,\"codec_magic\":\"CRNTRH01\",\"trash_enabled\":{},\"retention_days\":{},\"max_retention_days\":{},\"max_trash_mib_per_volume\":{},\"max_allowed_trash_mib\":{},\"auto_prune_on_quota\":{},\"require_confirm_empty\":{},\"block_empty_while_locked\":{},\"lock_screen_active\":{},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-        snap.policy.trash_enabled,
-        snap.policy.retention_days,
-        MAX_RETENTION_DAYS,
-        snap.policy.max_trash_mib_per_volume,
-        MAX_TRASH_MIB_PER_VOLUME,
-        snap.policy.auto_prune_on_quota,
-        snap.policy.require_confirm_empty,
-        snap.policy.block_empty_while_locked,
+    let mut out = String::with_capacity(512);
+    append_trash_status_json_into(
+        &mut out,
+        &snap.policy,
         snap.lock_screen_active,
-        guard.runs,
-        last_selftest,
-    )
+        runs,
+        last_report.as_ref(),
+    );
+    out
 }
 
 // Runs `cranos_runtime::trash_retention_policy::run_selftest` in kernel space and returns JSON.
 pub(crate) fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let ok = report.ok;
-    let json = report.to_json();
     let runs = {
         let mut guard = TRASH_POLICY_STATE.lock();
         guard.runs = guard.runs.saturating_add(1);
         guard.last_report = Some(report);
         guard.runs
     };
-    let with_runs = match json.trim_end().strip_suffix('}') {
-        Some(prefix) => format!("{prefix},\"runs\":{runs}}}\n"),
-        None => json,
-    };
-    if ok { Ok(with_runs) } else { Err(with_runs) }
+    let mut out = String::with_capacity(160);
+    append_trash_selftest_json_into(&mut out, &report, Some(runs), true);
+    if ok { Ok(out) } else { Err(out) }
 }

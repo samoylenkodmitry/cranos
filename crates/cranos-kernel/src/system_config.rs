@@ -297,6 +297,18 @@ pub fn apply_vr_floor(raw_y: f32) -> f32 {
     }
 }
 
+fn apply_saved_side_effects(
+    vr: cranos_runtime::system_config::VrConfig,
+    audio: cranos_runtime::audio::AudioConfig,
+    look: DesktopLook,
+) {
+    vr_host::sync_from_system_config(&vr);
+    crate::audio::sync_from_system_config(audio);
+    cranos_shell::theme::set_look(look);
+    crate::keyboard::apply();
+    crate::prepare::look_again();
+}
+
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
     fat32::save(STORE_PATH, &bytes).map_err(format_boot_disk_settings_err)?;
@@ -313,6 +325,18 @@ fn persist_config_in_place(next: SystemConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn update_and_save_in_place<F>(mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut SystemConfig) -> Result<(), &'static str>,
+{
+    let mut next = CONFIG.lock().clone();
+    mutate(&mut next).map_err(String::from)?;
+    let (vr, audio, look) = (next.vr, next.audio, next.look);
+    persist_config_in_place(next)?;
+    apply_saved_side_effects(vr, audio, look);
+    Ok(())
+}
+
 pub fn update_and_save<F>(mutate: F) -> Result<SystemConfig, String>
 where
     F: FnOnce(&mut SystemConfig) -> Result<(), &'static str>,
@@ -320,11 +344,7 @@ where
     let mut next = CONFIG.lock().clone();
     mutate(&mut next).map_err(String::from)?;
     let saved = persist_config(next)?;
-    vr_host::sync_from_system_config(&saved.vr);
-    crate::audio::sync_from_system_config(saved.audio);
-    cranos_shell::theme::set_look(saved.look);
-    crate::keyboard::apply();
-    crate::prepare::look_again();
+    apply_saved_side_effects(saved.vr, saved.audio, saved.look);
     Ok(saved)
 }
 
@@ -493,11 +513,18 @@ pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes:
     let volumes = discovered
         .into_iter()
         .map(|vol| {
-            let bound_apps: Vec<String> = catalog
-                .iter()
-                .filter(|e| e.home == Some(vol.id))
-                .map(|e| e.label.clone())
-                .collect();
+            let match_count = catalog.iter().filter(|e| e.home == Some(vol.id)).count();
+            let bound_apps = if match_count == 0 {
+                Vec::new()
+            } else {
+                let mut apps = Vec::with_capacity(match_count);
+                for e in catalog.iter() {
+                    if e.home == Some(vol.id) {
+                        apps.push(e.label.clone());
+                    }
+                }
+                apps
+            };
             VolumeEntry {
                 id_hex: vol.id.to_hex(),
                 kind: vol.source.kind(),
@@ -530,7 +557,7 @@ pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes:
 pub(crate) fn home_volume_candidates() -> Vec<HomeVolumeCandidate> {
     let service_running = crate::storage_bridge::is_service_ready();
     let leases = crate::storage_bridge::LEASES.lock();
-    let linux_closed = leases.closed.why().map(String::from);
+    let linux_closed = leases.closed.why();
     leases
         .snapshot()
         .into_iter()
@@ -564,7 +591,7 @@ pub(crate) fn home_volume_candidates() -> Vec<HomeVolumeCandidate> {
                 mounted_by_service,
                 service_rw,
                 legacy_cranvol,
-                linux_closed: linux_closed.clone(),
+                linux_closed: linux_closed.map(String::from),
                 windows_state,
             }
         })
@@ -597,7 +624,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     if let Some(index) = index {
         let (old, new) = (container_key(&catalog[index]), container_key(&next[index]));
         if old != new {
-            update_and_save(|cfg| cfg.rename_container(&old, &new))
+            update_and_save_in_place(|cfg| cfg.rename_container(&old, &new))
                 .map_err(|e| format_saved_app_dock_err(&e))?;
         }
     }
@@ -646,10 +673,8 @@ pub fn register_installed_in_container(
         live_window::save_catalog_edit(next, None)?;
     }
     if reconcile_promoted_container_config(&mut saved, &target.id, &added) {
-        let old_id = target.id.clone();
-        let added_for_cfg = added.clone();
-        update_and_save(move |cfg| {
-            let _ = reconcile_promoted_container_config(cfg, &old_id, &added_for_cfg);
+        update_and_save_in_place(|cfg| {
+            let _ = reconcile_promoted_container_config(cfg, &target.id, &added);
             Ok(())
         })?;
         crate::app_registry::refresh();
@@ -668,7 +693,7 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
     live_window::save_catalog_edit(next, Some(index))?;
     // The dock shows no icon for a program without a catalog entry, also when this fails.
     if dock().contains(&app)
-        && let Err(e) = update_and_save(|cfg| cfg.dock.keep(&app, false))
+        && let Err(e) = update_and_save_in_place(|cfg| cfg.dock.keep(&app, false))
     {
         kprintln!("[config] the removed app stays in the dock list: {e}");
     }
@@ -755,7 +780,7 @@ async fn status_json() -> String {
 pub fn apply_json_patch(body: &str) -> Result<(), String> {
     let mut scratch = ConfigPatchScratch::new();
     let patch = parse_config_patch(body, &mut scratch).map_err(|e| e.into_message())?;
-    update_and_save(|cfg| patch.apply(&scratch, cfg))?;
+    update_and_save_in_place(|cfg| patch.apply(&scratch, cfg))?;
     Ok(())
 }
 

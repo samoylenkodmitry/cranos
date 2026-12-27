@@ -2,12 +2,12 @@
 // maintenance scheduler (`GET /system/maintenance/policy` and
 // `POST /system/maintenance/selftest`, #7 / #274 / #1).
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
-use cranos_runtime::maintenance_sched_policy::{
-    DEFAULT_THERMAL_PAUSE_C, MaintScheduler, MaintSelftestReport, THERMAL_HYSTERESIS_C,
-    run_selftest,
+use cranos_runtime::kernel_svmuefi_syscfg_policies_hotpath::{
+    MaintStatusView, append_maint_selftest_json_into, append_maint_status_json_into,
 };
+use cranos_runtime::maintenance_sched_policy::{MaintScheduler, MaintSelftestReport, run_selftest};
 
 use crate::sync::SpinMutex;
 
@@ -38,46 +38,39 @@ pub(crate) fn status_json() -> String {
     let sched = MaintScheduler::new();
     let snap = sched.snapshot();
 
-    let guard = MAINT_SCHED_STATE.lock();
-    let last_selftest = match &guard.last_report {
-        Some(rep) => {
-            let trimmed = rep.to_json();
-            String::from(trimmed.trim_end())
-        }
-        None => String::from("null"),
+    let (runs, last_report) = {
+        let guard = MAINT_SCHED_STATE.lock();
+        (guard.runs, guard.last_report)
     };
 
-    format!(
-        "{{\"ok\":true,\"enabled\":{},\"max_concurrent_jobs\":{},\"thermal_pause_c\":{},\"thermal_hysteresis_c\":{},\"default_thermal_ceiling_c\":{},\"env\":{{\"on_ac_power\":{},\"battery_pct\":{},\"cpu_c\":{},\"gpu_c\":{},\"vr_active\":{}}},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-        snap.policy.enabled,
-        snap.policy.max_concurrent_jobs,
-        snap.policy.global_thermal_pause_c,
-        THERMAL_HYSTERESIS_C,
-        DEFAULT_THERMAL_PAUSE_C,
-        on_ac,
-        battery_pct,
-        cpu_c,
-        gpu_c,
-        vr_active,
-        guard.runs,
-        last_selftest,
-    )
+    let mut out = String::with_capacity(480);
+    append_maint_status_json_into(
+        &mut out,
+        &MaintStatusView {
+            policy: &snap.policy,
+            on_ac_power: on_ac,
+            battery_pct,
+            cpu_c,
+            gpu_c,
+            vr_active,
+            selftest_runs: runs,
+            last_report: last_report.as_ref(),
+        },
+    );
+    out
 }
 
 // Runs `cranos_runtime::maintenance_sched_policy::run_selftest` in kernel space and returns JSON.
 pub(crate) fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let ok = report.ok;
-    let json = report.to_json();
     let runs = {
         let mut guard = MAINT_SCHED_STATE.lock();
         guard.runs = guard.runs.saturating_add(1);
         guard.last_report = Some(report);
         guard.runs
     };
-    let with_runs = match json.trim_end().strip_suffix('}') {
-        Some(prefix) => format!("{prefix},\"runs\":{runs}}}\n"),
-        None => json,
-    };
-    if ok { Ok(with_runs) } else { Err(with_runs) }
+    let mut out = String::with_capacity(176);
+    append_maint_selftest_json_into(&mut out, &report, Some(runs), true);
+    if ok { Ok(out) } else { Err(out) }
 }

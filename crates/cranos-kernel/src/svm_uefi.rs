@@ -59,7 +59,10 @@ use cranos_runtime::page_copies::StartPages;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::time_zone::Zone;
-use cranos_runtime::vcpu_sched::{InitialVcpuState, UEFI_SLOT, YieldOutcome};
+use cranos_runtime::kernel_svmuefi_syscfg_policies_hotpath::{
+    InlineFmtBuf, InlineUefiVcpuStates, format_uefi_core_waits_inline,
+};
+use cranos_runtime::vcpu_sched::{UEFI_SLOT, YieldOutcome};
 use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
 use cranos_runtime::virtual_e1000::{
     VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
@@ -438,7 +441,7 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         let result = boot_uefi_vm_http(cfg).await;
         // The desktop names the programs that wait for this guest.
         let speaks = !matches!(role, Role::Preparation | Role::Programs);
-        windows_base::ended(role, result.clone().map(|_| ()));
+        windows_base::ended(role, result.as_ref().map(|_| ()).map_err(String::clone));
         if let Err(err) = result {
             *UEFI_ACTIVE_BACKING.lock() = None;
             UEFI_AGENT_MODE.store(false, Ordering::Release);
@@ -749,12 +752,32 @@ pub fn status_json() -> String {
     let clock_reads = UEFI_CLOCK_READS.load(Ordering::Relaxed);
     let windows_state_val = windows_base::state();
     let windows_state = windows_state_val.name();
-    let core_waits = svm_smp::core_waits_json(UEFI_SLOT).to_string();
+    let core_waits_val = svm_smp::core_waits_json(UEFI_SLOT);
+    let core_waits_buf = if let Some(obj) = core_waits_val.as_object()
+        && obj.len() == 3
+        && let (Some(cw_count), Some(longest_us), Some(us)) = (
+            obj.get("count").and_then(|v| v.as_u64()),
+            obj.get("longest_us").and_then(|v| v.as_u64()),
+            obj.get("us").and_then(|v| v.as_u64()),
+        )
+    {
+        format_uefi_core_waits_inline(cw_count, longest_us, us)
+    } else {
+        let mut fallback = InlineFmtBuf::new();
+        let _ = core::fmt::write(&mut fallback, format_args!("{core_waits_val}"));
+        fallback
+    };
+    let core_waits = core_waits_buf.as_str();
     let st = UEFI_STATUS.lock();
     let count = (running || st.running)
         .then_some(st.processors)
         .filter(|count| *count > 0);
-    let processors = processors::status_json(count).to_string();
+    let mut processors_buf = InlineFmtBuf::<384>::new();
+    let _ = core::fmt::write(
+        &mut processors_buf,
+        format_args!("{}", processors::status_json(count)),
+    );
+    let processors = processors_buf.as_str();
     let cap = 2048
         + core_waits.len()
         + processors.len()
@@ -769,7 +792,7 @@ pub fn status_json() -> String {
         &UefiStatusJsonView {
             running: running || st.running,
             in_pool,
-            core_waits_json: &core_waits,
+            core_waits_json: core_waits,
             firmware: &st.firmware,
             disk: &st.disk,
             mem_mib: st.mem_mib,
@@ -2746,7 +2769,6 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         .backing_override
         .clone()
         .unwrap_or_else(|| disk.active_backing(disk_spec, agent_mode));
-    *UEFI_ACTIVE_BACKING.lock() = Some(active_backing.clone());
     // Live overlay lifetime ID stays fixed across warm resets (which retain dirty CoW pages)
     // and advances on every fresh overlay boot so a new VM warns independently.
     let overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.fetch_add(1, Ordering::Relaxed));
@@ -2755,6 +2777,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         &active_backing,
         cfg.container_label.as_deref(),
     );
+    *UEFI_ACTIVE_BACKING.lock() = Some(active_backing);
     if cfg.role != Role::Preparation {
         TEMP_DISK_TRACKER
             .lock()
@@ -2942,9 +2965,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let guest = PooledRun::new(Run { guest, copy, now: None, starts: 0, result: None }, processors);
     let in_pool = InPool::new(session_id);
     // The first processor starts the guest and wakes the other ones.
-    let states: Vec<_> =
-        (0..guest.count()).map(|id| if id == 0 { InitialVcpuState::Runnable } else { InitialVcpuState::Halted }).collect();
-    match svm_smp::Attached::new(UEFI_SLOT, &states, &guest) {
+    let states = InlineUefiVcpuStates::<16>::new_first_runnable(guest.count());
+    match svm_smp::Attached::new(UEFI_SLOT, states.as_slice(), &guest) {
         Ok(place) => {
             while !guest.ended.load(Ordering::Acquire) {
                 let _ = svm_smp::reap_drained_workers();

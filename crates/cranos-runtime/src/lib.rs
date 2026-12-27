@@ -122,6 +122,7 @@ pub mod kernel_tail_13mod_hotpath;
 pub mod kernel_tail_apps_pol_hotpath;
 pub mod kernel_ui_registry_launcher_hotpath;
 pub mod kernel_svm_smp_uefi_hotpath;
+pub mod kernel_svmuefi_syscfg_policies_hotpath;
 pub mod kernel_vr_drv_build_desk_hotpath;
 pub mod kernel_svm_uefi_mmio_pass2_hotpath;
 pub mod ld_userdrv_zygote_hotpath;

@@ -1,7 +1,6 @@
 mod bringup;
 mod trampoline;
 
-use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::cell::Cell;
@@ -17,6 +16,7 @@ use crate::spare_work;
 use crate::sync::SpinMutex;
 use cranos_runtime::audio::spare_core;
 use cranos_runtime::kernel_core_npt_fat32_hotpath::{SavedApList, SavedApRecord};
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{InlineCopyVec, filter_madt_ap_ids};
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
 const IA32_X2APIC_ID_MSR: u32 = 0x802;
@@ -870,7 +870,7 @@ pub struct PendingInit {
     lapic: Lapic,
     bsp_id: u32,
     cal_start_ns: Option<u64>,
-    ap_ids: Vec<u32>,
+    ap_ids: InlineCopyVec<u32, MAX_WORKERS>,
     init_sent_ns: Option<u64>,
 }
 
@@ -904,13 +904,7 @@ pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
     PRIMARY_APIC_IDS[0].store(bsp_id, Ordering::Release);
 
     // Exclude the broadcast ID and IDs that would truncate in xAPIC mode.
-    let broadcast = if lapic.x2apic { u32::MAX } else { 0xff };
-    let ap_ids: Vec<u32> = madt
-        .apic_ids
-        .into_iter()
-        .filter(|&id| id != bsp_id && id < broadcast)
-        .take(MAX_WORKERS - 1)
-        .collect();
+    let ap_ids = filter_madt_ap_ids::<MAX_WORKERS>(&madt.apic_ids, bsp_id, lapic.x2apic);
 
     for (idx, &id) in ap_ids.iter().enumerate() {
         ALL_AP_APIC_IDS[idx].store(id, Ordering::Release);
@@ -918,7 +912,7 @@ pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
     ALL_AP_COUNT.store(ap_ids.len(), Ordering::Release);
 
     let init_sent_ns = bringup::send_init(
-        &ap_ids,
+        ap_ids.as_slice(),
         |id| lapic.send_ipi(id, 0x0000_4500),
         cpu::now_nanos,
     );
@@ -948,13 +942,13 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
     };
 
     const AP_STACK_SIZE: usize = 256 * 1024;
-    let target_aps: Vec<_> = ap_ids
-        .into_iter()
-        .map_while(|id| {
-            let base = mem::alloc_dma_zeroed(AP_STACK_SIZE, 4096)?;
-            Some((id, base + AP_STACK_SIZE as u64))
-        })
-        .collect();
+    let mut target_aps: InlineCopyVec<(u32, u64), MAX_WORKERS> = InlineCopyVec::new_with((0, 0));
+    for &id in ap_ids.as_slice() {
+        let Some(base) = mem::alloc_dma_zeroed(AP_STACK_SIZE, 4096) else {
+            break;
+        };
+        let _ = target_aps.push((id, base + AP_STACK_SIZE as u64));
+    }
 
     if !target_aps.is_empty() {
         // Copy 16-bit -> 64-bit trampoline to 0x8000 while INIT and LAPIC windows finish.

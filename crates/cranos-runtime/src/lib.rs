@@ -217,6 +217,7 @@ pub mod kernel_boot_s3_search_hotpath;
 pub mod kernel_cranpose_clip_search_hotpath;
 pub mod kernel_dock_native_vr_storage_pass2_hotpath;
 pub mod kernel_guest;
+pub mod kernel_hw_nv3d_netcli_hda_hotpath;
 pub mod kernel_mmio_snap_tls_hotpath;
 pub mod kernel_io_fs_xhci_ax200_hotpath;
 pub mod kernel_lib_spine_hotpath;

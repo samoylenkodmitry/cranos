@@ -27,6 +27,11 @@ use cranos_runtime::gpu_audio_session_hotpath::{
 use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
     encode_tic_2d_words, encode_tsc_words, encode_turing_tex_pools_words, words_to_le_bytes_32,
 };
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
+    TURING_INIT_3D_CONTEXT_WORDS, TuringGraphicsPipelineDesc, TuringViewportDesc,
+    encode_turing_clear_depth_stencil_into, encode_turing_graphics_pipeline_into,
+    encode_turing_viewport_words, pack_f32_le_into, pack_u16_le_into,
+};
 
 use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec::{self, ComputeState, nvm_hdr};
@@ -43,12 +48,8 @@ const NVC5C0_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
 
 // Official `clc597.h` method offsets (Turing `0xC597`).
 const NVC597_WAIT_FOR_IDLE: u32 = 0x0110;
-const NVC597_SET_API_MANDATED_EARLY_Z: u32 = 0x0210;
 const NVC597_SET_INSTANCE_COUNT: u32 = 0x0220;
 const NVC597_SET_INDEX_BUFFER_SIZE_A: u32 = 0x0238;
-const NVC597_SET_RENDER_ENABLE_CONTROL: u32 = 0x030C;
-const NVC597_SET_SUBTILING_PERF_KNOB_A: u32 = 0x0360;
-const NVC597_SET_RASTER_ENABLE: u32 = 0x037C;
 const NVC597_SET_VERTEX_STREAM_SIZE_A_0: u32 = 0x0600;
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_SHADER_LOCAL_MEMORY_WINDOW: u32 = 0x077C;
@@ -61,72 +62,49 @@ const NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8: u32 = 0x0000_00CF;
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_COLOR_TARGET_FORMAT_V_R8: u32 = 0x0000_00F3;
 const NVC597_SET_COLOR_TARGET_MEMORY_LAYOUT_PITCH: u32 = 1 << 12;
-const NVC597_SET_VIEWPORT_SCALE_X_0: u32 = 0x0A00;
-const NVC597_SET_VIEWPORT_OFFSET_X_0: u32 = 0x0A0C;
-const NVC597_SET_VIEWPORT_CLIP_HORIZONTAL_0: u32 = 0x0C00;
 const NVC597_SET_VERTEX_ARRAY_START: u32 = 0x0D74;
-const NVC597_SET_VIEWPORT_Z_CLIP: u32 = 0x0D7C;
 const NVC597_SET_COLOR_CLEAR_VALUE_0: u32 = 0x0D80;
-const NVC597_SET_Z_CLEAR_VALUE: u32 = 0x0D90;
-const NVC597_SET_STENCIL_CLEAR_VALUE: u32 = 0x0DA0;
 const NVC597_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0DA4;
-const NVC597_SET_FRONT_POLYGON_MODE: u32 = 0x0DAC;
-const NVC597_SET_WINDOW_OFFSET_X: u32 = 0x0DF8;
+#[allow(dead_code)]
 const NVC597_SET_SCISSOR_ENABLE_0: u32 = 0x0E00;
-const NVC597_SET_POST_Z_PS_IMASK: u32 = 0x0F1C;
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_VERTEX_STREAM_SUBSTITUTE_A: u32 = 0x0F84;
-const NVC597_SET_SINGLE_CT_WRITE_CONTROL: u32 = 0x0F90;
-const NVC597_SET_CT_MRT_ENABLE: u32 = 0x0FAC;
-const NVC597_SET_SAMPLE_MASK_X0_Y0: u32 = 0x0FBC;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_ZT_A: u32 = 0x0FE0;
 const NVC597_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0FF4;
 const NVC597_SET_CLEAR_SURFACE_CONTROL: u32 = 0x10F8;
 const NVC597_SET_VERTEX_ID_BASE: u32 = 0x1118;
-const NVC597_SET_POST_PS_INITIAL_COVERAGE: u32 = 0x1138;
 const NVC597_FLUSH_PENDING_WRITES: u32 = 0x1144;
 const NVC597_SET_VERTEX_ATTRIBUTE_A_0: u32 = 0x1160;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_ZT_SPARSE: u32 = 0x1208;
 const NVC597_SET_CT_SELECT: u32 = 0x121C;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_ZT_SIZE_A: u32 = 0x1228;
-const NVC597_SET_SAMPLER_BINDING: u32 = 0x1234;
-const NVC597_SET_DEPTH_TEST: u32 = 0x12CC;
-const NVC597_SET_DEPTH_WRITE: u32 = 0x12E8;
-const NVC597_SET_ALPHA_TEST: u32 = 0x12EC;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_DEPTH_FUNC: u32 = 0x130C;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_BLEND_SEPARATE_FOR_ALPHA: u32 = 0x133C;
-const NVC597_SET_BLEND_COLOR_SOURCE_COEFF: u32 = 0x1344;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_BLEND_ALPHA_DEST_COEFF: u32 = 0x1358;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_BLEND_0: u32 = 0x1360;
-const NVC597_SET_STENCIL_TEST: u32 = 0x1380;
-const NVC597_SET_WINDOW_ORIGIN: u32 = 0x13AC;
 const NVC597_SET_GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434;
-const NVC597_SET_PS_WARP_WATERMARKS: u32 = 0x1450;
-const NVC597_SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_ZT_SELECT: u32 = 0x1538;
-const NVC597_SET_RENDER_ENABLE_C: u32 = 0x1558;
-const NVC597_SET_RT_LAYER: u32 = 0x15CC;
-const NVC597_SET_ANTI_ALIAS: u32 = 0x15D0;
-const NVC597_SET_EDGE_FLAG: u32 = 0x15E4;
 const NVC597_END: u32 = 0x1614;
 const NVC597_BEGIN: u32 = 0x1618;
-const NVC597_SET_DA_OUTPUT: u32 = 0x164C;
-const NVC597_SET_POINT_CENTER_MODE: u32 = 0x165C;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_ZT_LAYER: u32 = 0x179C;
 const NVC597_SET_INDEX_BUFFER_A: u32 = 0x17C8;
 const NVC597_SET_INDEX_BUFFER_E: u32 = 0x17D8;
 const NVC597_SET_INDEX_BUFFER_F: u32 = 0x17DC;
 const NVC597_SET_VERTEX_STREAM_INSTANCE_A_0: u32 = 0x1880;
-const NVC597_OGL_SET_CULL: u32 = 0x1918;
-const NVC597_SET_VIEWPORT_SCALE_OFFSET: u32 = 0x192C;
-const NVC597_SET_VIEWPORT_CLIP_CONTROL: u32 = 0x193C;
-const NVC597_SET_ZCULL_BOUNDS: u32 = 0x196C;
-const NVC597_SET_DEPTH_BOUNDS_TEST: u32 = 0x19BC;
-const NVC597_SET_LOGIC_OP: u32 = 0x19C4;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_Z_COMPRESSION: u32 = 0x19CC;
 const NVC597_CLEAR_SURFACE: u32 = 0x19D0;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 const NVC597_SET_COLOR_COMPRESSION_0: u32 = 0x19E0;
-const NVC597_SET_CT_WRITE_0: u32 = 0x1A00;
 const NVC597_SET_VERTEX_STREAM_A_FORMAT_0: u32 = 0x1C00;
 const NVC597_SET_PIPELINE_SHADER_0: u32 = 0x2000;
 const NVC597_SET_PIPELINE_REGISTER_COUNT_0: u32 = 0x200C;
@@ -139,7 +117,6 @@ pub const SHADER_TYPE_PIXEL: u32 = 5;
 pub const BIND_GROUP_VERTEX: u32 = 0;
 pub const BIND_GROUP_PIXEL: u32 = 4;
 pub const BEGIN_OP_TRIANGLES: u32 = 4;
-const POLYGON_MODE_FILL: u32 = 0x1B02;
 pub const ATTR_FMT_R32_G32_B32_A32: u32 = 0x01;
 pub const ATTR_FMT_R32_G32: u32 = 0x04;
 pub const ATTR_NUM_FLOAT: u32 = 0x07;
@@ -161,10 +138,6 @@ pub const ZT_FORMAT_S8Z24: u32 = 0x16;
 pub const ZT_FORMAT_X8Z24: u32 = 0x15;
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub const ZT_FORMAT_ZF32_X24S8: u32 = 0x19;
-
-// Official `clc597.h` OGL blend coefficients.
-const OGL_SRC_ALPHA: u32 = 0x4302;
-const OGL_ONE_MINUS_SRC_ALPHA: u32 = 0x4303;
 
 // Official `clc597tex.h` constants.
 const TIC_FMT_A8B8G8R8: u32 = 0x08;
@@ -375,6 +348,7 @@ pub struct BlendState {
 }
 
 /// Emits viewport scale, offset, and clip window on viewport 0 for clip depth `[0, 1]`.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn emit_viewport(
     pb: &mut Vec<u32>,
     x: f32,
@@ -384,25 +358,15 @@ pub fn emit_viewport(
     min_depth: f32,
     max_depth: f32,
 ) {
-    let half_w = width * 0.5;
-    let half_h = height * 0.5;
-    let xi = (x.max(0.0) as u32) & 0xFFFF;
-    let yi = (y.max(0.0) as u32) & 0xFFFF;
-    let wi = (width.max(0.0) as u32) & 0xFFFF;
-    let hi = (height.max(0.0) as u32) & 0xFFFF;
-    pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_SCALE_X_0, 3),
-        half_w.to_bits(),
-        (-half_h).to_bits(),
-        (max_depth - min_depth).to_bits(),
-        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_OFFSET_X_0, 3),
-        (x + half_w).to_bits(),
-        (y + half_h).to_bits(),
-        min_depth.to_bits(),
-        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_CLIP_HORIZONTAL_0, 2),
-        xi | (wi << 16),
-        yi | (hi << 16),
-    ]);
+    let words = encode_turing_viewport_words(TuringViewportDesc {
+        x,
+        y,
+        width,
+        height,
+        min_depth,
+        max_depth,
+    });
+    pb.extend_from_slice(&words);
 }
 
 /// Emits separate color/alpha ROP alpha-blending state for color target 0.
@@ -469,19 +433,9 @@ pub fn emit_disable_depth_target(pb: &mut Vec<u32>) {
 /// Clears the bound block-linear depth and/or stencil attachment via `CLEAR_SURFACE`.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn emit_clear_depth_stencil(pb: &mut Vec<u32>, z: Option<f32>, stencil: Option<u32>) {
-    let mut mask = 0u32;
-    pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1), 0]);
-    if let Some(zv) = z {
-        pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_Z_CLEAR_VALUE, 1), zv.to_bits()]);
-        mask |= 1 << 0;
-    }
-    if let Some(sv) = stencil {
-        pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_STENCIL_CLEAR_VALUE, 1), sv & 0xFF]);
-        mask |= 1 << 1;
-    }
-    if mask != 0 {
-        pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1), mask]);
-    }
+    let mut words = [0u32; 8];
+    let len = encode_turing_clear_depth_stencil_into(z, stencil, &mut words);
+    pb.extend_from_slice(&words[..len]);
 }
 
 /// Sets the depth comparison operator (`OGL_NEVER = 0x200 .. OGL_ALWAYS = 0x207`).
@@ -503,28 +457,19 @@ pub struct GraphicsPipelineState {
 
 impl GraphicsPipelineState {
     pub fn emit_pushbuffer(&self, pb: &mut Vec<u32>) {
-        emit_viewport(pb, 0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
-        pb.extend_from_slice(&[
-            nvm_hdr(SUBC_3D, NVC597_SET_SCISSOR_ENABLE_0, 3),
-            1,
-            self.width << 16,
-            self.height << 16,
-            nvm_hdr(SUBC_3D, NVC597_SET_DEPTH_TEST, 1),
-            self.depth_test as u32,
-            nvm_hdr(SUBC_3D, NVC597_SET_DEPTH_WRITE, 1),
-            self.depth_write as u32,
-            nvm_hdr(SUBC_3D, NVC597_SET_BLEND_0, 1),
-            self.alpha_blend as u32,
-            nvm_hdr(SUBC_3D, NVC597_SET_ANTI_ALIAS, 1),
-            self.msaa_mode & 0xF,
-        ]);
-        if self.alpha_blend {
-            pb.extend_from_slice(&[
-                nvm_hdr(SUBC_3D, NVC597_SET_BLEND_COLOR_SOURCE_COEFF, 2),
-                OGL_SRC_ALPHA,
-                OGL_ONE_MINUS_SRC_ALPHA,
-            ]);
-        }
+        let mut words = [0u32; 28];
+        let len = encode_turing_graphics_pipeline_into(
+            TuringGraphicsPipelineDesc {
+                width: self.width,
+                height: self.height,
+                alpha_blend: self.alpha_blend,
+                depth_test: self.depth_test,
+                depth_write: self.depth_write,
+                msaa_mode: self.msaa_mode,
+            },
+            &mut words,
+        );
+        pb.extend_from_slice(&words[..len]);
     }
 }
 
@@ -641,6 +586,7 @@ pub fn emit_disable_color_targets(pb: &mut Vec<u32>, width: u32, height: u32) {
 }
 
 /// Disables one graphics shader stage (`stage_type` matches hardware pipeline program slot).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn emit_disable_shader_stage(pb: &mut Vec<u32>, stage_type: u32) {
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_SHADER_0 + stage_type * 64, 1),
@@ -650,92 +596,7 @@ pub fn emit_disable_shader_stage(pb: &mut Vec<u32>, stage_type: u32) {
 
 /// Emits baseline Turing `0xC597` rasterizer, window, and ROP state matching Mesa NVK defaults.
 pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
-    // Emit only verified Mesa NVK `TURING_A` (`0xC597`) baseline methods; keep golden LMEM intact.
-    pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_RENDER_ENABLE_CONTROL, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_RENDER_ENABLE_C, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_RASTER_ENABLE, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_SINGLE_CT_WRITE_CONTROL, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_CT_MRT_ENABLE, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_POST_PS_INITIAL_COVERAGE, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_SAMPLER_BINDING, 1),
-        0, // V_INDEPENDENTLY
-        nvm_hdr(SUBC_3D, NVC597_SET_PS_WARP_WATERMARKS, 2),
-        (64 << 16) | 8,
-        (0x1000 << 16) | 0x80,
-        nvm_hdr(SUBC_3D, NVC597_SET_CT_WRITE_0, 1),
-        0x1111, // R|G|B|A write enable on target 0
-        nvm_hdr(SUBC_3D, NVC597_SET_Z_COMPRESSION, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_COLOR_COMPRESSION_0, 1),
-        0, // Pitch-linear target has no framebuffer compression
-        nvm_hdr(SUBC_3D, NVC597_SET_ZT_SELECT, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_ALPHA_TEST, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_STENCIL_TEST, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_DEPTH_BOUNDS_TEST, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_LOGIC_OP, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_WINDOW_ORIGIN, 1),
-        0, // MODE_UPPER_LEFT | FLIP_Y_FALSE
-        nvm_hdr(SUBC_3D, NVC597_SET_WINDOW_OFFSET_X, 2),
-        0,
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_SCALE_OFFSET, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_Z_CLIP, 1),
-        1, // ZERO_TO_POSITIVE_W
-        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_CLIP_CONTROL, 1),
-        (1 << 3) | (1 << 4) | (2 << 16), // PIXEL_MIN/MAX_Z_CLAMP | Z_CLIP_RANGE_ZERO_ONE
-        nvm_hdr(SUBC_3D, NVC597_SET_DA_OUTPUT, 1),
-        1 << 12, // VERTEX_ID_USES_ARRAY_START_TRUE
-        nvm_hdr(SUBC_3D, NVC597_SET_FRONT_POLYGON_MODE, 2),
-        POLYGON_MODE_FILL,
-        POLYGON_MODE_FILL,
-        nvm_hdr(SUBC_3D, NVC597_OGL_SET_CULL, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_RT_LAYER, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_EDGE_FLAG, 1),
-        1,
-        nvm_hdr(SUBC_3D, NVC597_SET_POINT_CENTER_MODE, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_ANTI_ALIAS_ENABLE, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_SAMPLE_MASK_X0_Y0, 4),
-        0xFFFF,
-        0xFFFF,
-        0xFFFF,
-        0xFFFF,
-        nvm_hdr(SUBC_3D, NVC597_SET_SUBTILING_PERF_KNOB_A, 2),
-        0x2016_4010,
-        0x20,
-        nvm_hdr(SUBC_3D, NVC597_SET_API_MANDATED_EARLY_Z, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_POST_Z_PS_IMASK, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_ZCULL_BOUNDS, 1),
-        0,
-    ]);
-    // Disable unused TCS/TES/GS pipeline stages and clear stale constant buffer bindings (nvk_cmd_draw.c).
-    for stage in [2u32, 3, 4] {
-        emit_disable_shader_stage(pb, stage);
-    }
-    for group in 0..5u32 {
-        let mthd = NVC597_BIND_GROUP_CONSTANT_BUFFER_0 + group * 32;
-        for slot in 0..16u32 {
-            pb.extend_from_slice(&[nvm_hdr(SUBC_3D, mthd, 1), slot << 4]);
-        }
-    }
+    pb.extend_from_slice(&TURING_INIT_3D_CONTEXT_WORDS);
 }
 
 /// Uploads a 128-byte Turing `0xC597` SPH header followed immediately by `sm_75` SASS bytes.
@@ -1243,14 +1104,10 @@ pub fn run_triangle_probe() -> Result<String, String> {
         0.0, 1.0, 0.0, 0.0, 1.0, 1.0, // v2 blue
     ];
     let mut vb_bytes = [0u8; 72];
-    for (i, f) in verts.iter().enumerate() {
-        vb_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
-    }
+    pack_f32_le_into(&verts, &mut vb_bytes);
     let mut ubo_bytes = [0u8; 256];
     let params: [f32; 4] = [0.75, 0.75, 0.0, 0.0];
-    for (i, f) in params.iter().enumerate() {
-        ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
-    }
+    pack_f32_le_into(&params, &mut ubo_bytes);
 
     let bg_u8: [u8; 4] = [16, 24, 48, 255];
     let bg_f32: [f32; 4] = [
@@ -1487,15 +1344,11 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
     u_floats[250] = W as f32;
     u_floats[251] = H as f32;
     let mut ubo_bytes = [0u8; 1024];
-    for (i, f) in u_floats.iter().enumerate() {
-        ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
-    }
+    pack_f32_le_into(&u_floats, &mut ubo_bytes);
 
     let indices: [u16; 6] = [0, 1, 2, 2, 1, 3];
     let mut ib_bytes = [0u8; 16];
-    for (i, idx) in indices.iter().enumerate() {
-        ib_bytes[i * 2..i * 2 + 2].copy_from_slice(&idx.to_le_bytes());
-    }
+    pack_u16_le_into(&indices, &mut ib_bytes);
 
     let sem = nvgpu_exec::with_compute(|st| {
         st.ensure_turing_3d()?;

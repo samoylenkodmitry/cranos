@@ -5,6 +5,10 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
+    ax200_build_scan_probe_req_into, ax200_lookup_cmd_ver_sorted, ax200_lookup_notif_ver_sorted,
+    ax200_mpdu_needs_normalization, ax200_pack_cmd_ver, ax200_sort_dedup_cmd_versions,
+};
 use cranos_runtime::kernel_io_drivers_hotpath::{
     Ax200CcmpCheck, Ax200RxMpduFlags, copy_normalized_ax200_mpdu_into, encap_eapol_to_80211_into,
     encap_eth_to_80211_into, for_each_decap_80211_eth, inspect_ax200_rx_mpdu,
@@ -34,8 +38,7 @@ use cranos_runtime::wifi::frame::{
 use crate::wifi::firmware::{
     API_SCAN_EXT_CHAN_VER, API_SMART_FIFO_OFFLOAD, API_WIFI_MCC_UPDATE, CAPA_CDB_SUPPORT,
     CAPA_CT_KILL_BY_FW, CAPA_DQA_SUPPORT, CAPA_DS_PARAM_SET_IE_SUPPORT, CAPA_LAR_MULTI_MCC,
-    CAPA_LAR_SUPPORT, CAPA_ULTRA_HB_CHANNELS, FW_CMD_VER_UNKNOWN, FwCmdVersion, FwSection,
-    ParsedFirmware,
+    CAPA_LAR_SUPPORT, CAPA_ULTRA_HB_CHANNELS, FW_CMD_VER_UNKNOWN, FwSection, ParsedFirmware,
 };
 use crate::wifi::regs::*;
 use crate::wifi::rings::{
@@ -208,7 +211,7 @@ pub struct Ax200Hw {
     phy_sku: u32,
     ucode_api: [u32; 4],
     enabled_capa: [u32; 4],
-    cmd_versions: Vec<FwCmdVersion>,
+    cmd_versions_packed: Vec<u32>,
     n_scan_channels: u32,
     rate_n_flags_v2: bool,
     tx_ant: u8,
@@ -411,6 +414,16 @@ impl Ax200Hw {
 
         let tx_ant = (((fw.phy_sku >> FW_PHY_CFG_TX_CHAIN_POS) & 0x0F) as u8).max(1);
         let rx_ant = (((fw.phy_sku >> FW_PHY_CFG_RX_CHAIN_POS) & 0x0F) as u8).max(1);
+        let mut cmd_versions_packed = Vec::with_capacity(fw.cmd_versions.len());
+        for entry in &fw.cmd_versions {
+            cmd_versions_packed.push(ax200_pack_cmd_ver(
+                entry.group,
+                entry.cmd,
+                entry.cmd_ver,
+                entry.notif_ver,
+            ));
+        }
+        ax200_sort_dedup_cmd_versions(&mut cmd_versions_packed);
 
         Ok(Self {
             pci_bus: probe.pci_bus,
@@ -426,7 +439,7 @@ impl Ax200Hw {
             phy_sku: fw.phy_sku,
             ucode_api: fw.ucode_api,
             enabled_capa: fw.enabled_capa,
-            cmd_versions: fw.cmd_versions.clone(),
+            cmd_versions_packed,
             n_scan_channels: fw.n_scan_channels,
             rate_n_flags_v2: false,
             tx_ant,
@@ -469,7 +482,7 @@ impl Ax200Hw {
             pending_cmd: None,
             pending_cmd_failed: None,
             cmd_reply_scratch: Vec::with_capacity(256),
-            deferred_events: VecDeque::new(),
+            deferred_events: VecDeque::with_capacity(MAX_DEFERRED_EVENTS),
             rx_pkt_scratch: vec![0u8; RX_BUF_SIZE],
             rx_mpdu_scratch: Vec::with_capacity(RX_BUF_SIZE),
             tx_frame_scratch: vec![0u8; TX_SLOT_SIZE],
@@ -632,21 +645,11 @@ impl Ax200Hw {
     }
 
     fn lookup_cmd_ver(&self, group: u8, cmd: u8) -> u8 {
-        for entry in &self.cmd_versions {
-            if entry.group == group && entry.cmd == cmd {
-                return entry.cmd_ver;
-            }
-        }
-        FW_CMD_VER_UNKNOWN
+        ax200_lookup_cmd_ver_sorted(&self.cmd_versions_packed, group, cmd, FW_CMD_VER_UNKNOWN)
     }
 
     fn lookup_notif_ver(&self, group: u8, cmd: u8) -> u8 {
-        for entry in &self.cmd_versions {
-            if entry.group == group && entry.cmd == cmd {
-                return entry.notif_ver;
-            }
-        }
-        FW_CMD_VER_UNKNOWN
+        ax200_lookup_notif_ver_sorted(&self.cmd_versions_packed, group, cmd, FW_CMD_VER_UNKNOWN)
     }
 
     fn poll_bit(&self, reg: usize, bits: u32, mask: u32, timeout_us: u64) -> bool {
@@ -1196,7 +1199,6 @@ impl Ax200Hw {
         let slot_phys = self.txq[0].slot_phys(idx);
         {
             let buf = self.txq[0].slot_bytes_mut(idx);
-            buf[..total].fill(0);
             let hdr = CmdHeaderWide {
                 opcode,
                 group_id: wire_group,
@@ -1379,61 +1381,28 @@ impl Ax200Hw {
     }
 
     fn fill_probe_req(&self, preq: &mut ScanProbeReq) {
-        // 24-byte 802.11 Probe Request MAC header
-        preq.buf[0] = 0x40; // Probe Request
-        preq.buf[1] = 0x00;
-        preq.buf[4..10].fill(0xFF);
-        preq.buf[10..16].copy_from_slice(&self.mac);
-        preq.buf[16..22].fill(0xFF);
-        let mut off = 24usize;
-        // Empty wildcard SSID IE (firmware inserts SSID if directed)
-        preq.buf[off] = 0;
-        preq.buf[off + 1] = 0;
-        off += 2;
-        preq.mac_header = ScanProbeSegment {
-            offset: 0,
-            len: (off as u16).to_le(),
-        };
-
-        // 2.4 GHz band IEs
-        let b0_start = off;
-        let rates_2g: &[u8] = &[0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24];
-        preq.buf[off] = 1;
-        preq.buf[off + 1] = rates_2g.len() as u8;
-        preq.buf[off + 2..off + 2 + rates_2g.len()].copy_from_slice(rates_2g);
-        off += 2 + rates_2g.len();
-        let xrates_2g: &[u8] = &[0x30, 0x48, 0x60, 0x6C];
-        preq.buf[off] = 50;
-        preq.buf[off + 1] = xrates_2g.len() as u8;
-        preq.buf[off + 2..off + 2 + xrates_2g.len()].copy_from_slice(xrates_2g);
-        off += 2 + xrates_2g.len();
-        if self.has_capa(CAPA_DS_PARAM_SET_IE_SUPPORT) {
-            preq.buf[off] = 3;
-            preq.buf[off + 1] = 1;
-            preq.buf[off + 2] = 0;
-            off += 3;
+        if let Some(segs) = ax200_build_scan_probe_req_into(
+            self.mac,
+            self.has_capa(CAPA_DS_PARAM_SET_IE_SUPPORT),
+            &mut preq.buf,
+        ) {
+            preq.mac_header = ScanProbeSegment {
+                offset: 0,
+                len: segs.mac_header_len.to_le(),
+            };
+            preq.band_data[0] = ScanProbeSegment {
+                offset: segs.band_2g_off.to_le(),
+                len: segs.band_2g_len.to_le(),
+            };
+            preq.band_data[1] = ScanProbeSegment {
+                offset: segs.band_5g_off.to_le(),
+                len: segs.band_5g_len.to_le(),
+            };
+            preq.common_data = ScanProbeSegment {
+                offset: segs.common_off.to_le(),
+                len: 0,
+            };
         }
-        preq.band_data[0] = ScanProbeSegment {
-            offset: (b0_start as u16).to_le(),
-            len: ((off - b0_start) as u16).to_le(),
-        };
-
-        // 5 GHz band IEs
-        let b1_start = off;
-        let rates_5g: &[u8] = &[0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C];
-        preq.buf[off] = 1;
-        preq.buf[off + 1] = rates_5g.len() as u8;
-        preq.buf[off + 2..off + 2 + rates_5g.len()].copy_from_slice(rates_5g);
-        off += 2 + rates_5g.len();
-        preq.band_data[1] = ScanProbeSegment {
-            offset: (b1_start as u16).to_le(),
-            len: ((off - b1_start) as u16).to_le(),
-        };
-
-        preq.common_data = ScanProbeSegment {
-            offset: (off as u16).to_le(),
-            len: 0,
-        };
     }
 
     fn send_phy_context(&mut self, channel: u8, freq_mhz: u16, action: u32) -> Result<(), String> {
@@ -2702,6 +2671,9 @@ impl Ax200Hw {
         };
 
         if plan.ftype == FC_TYPE_MGMT {
+            if self.deferred_events.len() >= MAX_DEFERRED_EVENTS {
+                return;
+            }
             let rssi_dbm = ax200_rx_rssi_dbm(desc.energy_a, desc.energy_b);
             let freq_mhz = channel_to_freq_mhz(desc.channel).unwrap_or(self.active_freq_mhz);
             let exact_len =
@@ -2769,30 +2741,41 @@ impl Ax200Hw {
             }
         }
 
-        let mut mpdu = core::mem::take(&mut self.rx_mpdu_scratch);
-        copy_normalized_ax200_mpdu_into(raw_mpdu, plan, was_protected, &mut mpdu);
+        if ax200_mpdu_needs_normalization(plan.pad_pos, was_protected, plan.clear_amsdu_qos_bit) {
+            let mut mpdu = core::mem::take(&mut self.rx_mpdu_scratch);
+            copy_normalized_ax200_mpdu_into(raw_mpdu, plan, was_protected, &mut mpdu);
+            self.dispatch_decap_data_mpdu(&mpdu, was_protected);
+            self.rx_mpdu_scratch = mpdu;
+        } else {
+            self.dispatch_decap_data_mpdu(raw_mpdu, was_protected);
+        }
+    }
 
-        for_each_decap_80211_eth(&mpdu, |dst_mac, src_mac, type_and_payload| {
+    fn dispatch_decap_data_mpdu(&mut self, mpdu: &[u8], was_protected: bool) {
+        for_each_decap_80211_eth(mpdu, |dst_mac, src_mac, type_and_payload| {
             let Some(eth_type) = ax200_rx_eth_type(type_and_payload) else {
                 return;
             };
             if eth_type == ETH_TYPE_EAPOL {
-                self.push_event(WifiRxEvent::Eapol {
-                    src_mac,
-                    payload: type_and_payload[2..].to_vec(),
-                    was_protected,
-                });
+                if self.deferred_events.len() < MAX_DEFERRED_EVENTS {
+                    self.push_event(WifiRxEvent::Eapol {
+                        src_mac,
+                        payload: type_and_payload[2..].to_vec(),
+                        was_protected,
+                    });
+                }
             } else {
-                let mut frame = Vec::with_capacity(12 + type_and_payload.len());
-                ax200_build_eth_frame_into(dst_mac, src_mac, type_and_payload, &mut frame);
                 self.rx_packets = self.rx_packets.saturating_add(1);
-                self.push_event(WifiRxEvent::EthData {
-                    frame,
-                    was_protected,
-                });
+                if self.deferred_events.len() < MAX_DEFERRED_EVENTS {
+                    let mut frame = Vec::with_capacity(12 + type_and_payload.len());
+                    ax200_build_eth_frame_into(dst_mac, src_mac, type_and_payload, &mut frame);
+                    self.push_event(WifiRxEvent::EthData {
+                        frame,
+                        was_protected,
+                    });
+                }
             }
         });
-        self.rx_mpdu_scratch = mpdu;
     }
 
     // ========================================================================

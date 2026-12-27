@@ -50,6 +50,10 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_compose_unknown_ns_method_into, write_compose_unknown_sensor_into,
     write_scoped_i64_key_into,
 };
+use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
+    compose_needs_hydrate, compose_window_initial_x, preview_diagnostic_string,
+    write_compose_tab_tag_into,
+};
 use cranos_runtime::generated_app::{
     AppEvaluator, AppHost, AppRegistry, AppRights, AppStateSnapshot, CandidateSpec,
     EvaluatedFrame, FakeClock, InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic,
@@ -259,14 +263,14 @@ fn ensure_app_registered(mgr: &mut ComposeManager, target: &str) -> Result<Strin
             &mut evaluator,
             &mut services,
         )
-        .map_err(|d| d.to_string())?;
+        .map_err(|d| preview_diagnostic_string(&d))?;
     let frame = evaluator.last_frame.clone();
     mgr.registry
         .commit_candidate(
             verified,
             if persist_ram { persist_to_ram } else { persist_noop },
         )
-        .map_err(|d| d.to_string())?;
+        .map_err(|d| preview_diagnostic_string(&d))?;
     mgr.set_last_eval(&clean, frame);
     Ok(clean)
 }
@@ -321,7 +325,7 @@ fn undo_app(name: &str) -> Result<String, String> {
     let receipt = mgr
         .registry
         .undo(&clean, if persist_ram { persist_to_ram } else { persist_noop })
-        .map_err(|d| d.to_string())?;
+        .map_err(|d| preview_diagnostic_string(&d))?;
     mgr.active_name = Some(clean.clone());
     mgr.state_gen = mgr.state_gen.saturating_add(1);
     SOURCE_REV.fetch_add(1, Ordering::AcqRel);
@@ -401,7 +405,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     );
                     out
                 })
-                .map_err(|d| d.to_string());
+                .map_err(|d| preview_diagnostic_string(&d));
             (res, false)
         }
         "list" => {
@@ -478,12 +482,12 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 &mut services,
             ) {
                 Ok(v) => v,
-                Err(diag) => return (Err(diag.to_string()), false),
+                Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
             };
             let stmts = parse_program(src).map_or(0, |p| p.stmt_count());
             let frame = evaluator.last_frame.clone();
             if let Err(diag) = mgr.registry.commit_candidate(verified, persist_to_ram) {
-                return (Err(diag.to_string()), false);
+                return (Err(preview_diagnostic_string(&diag)), false);
             }
             let path = app_ram_path(&clean);
             mgr.set_last_eval(&clean, frame);
@@ -543,7 +547,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     );
                     (Ok(out), false)
                 }
-                Err(diag) => (Err(diag.to_string()), false),
+                Err(diag) => (Err(preview_diagnostic_string(&diag)), false),
             }
         }
         "invoke" => {
@@ -578,7 +582,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                         );
                         (Ok(out), false)
                     }
-                    Err(diag) => (Err(diag.to_string()), false),
+                    Err(diag) => (Err(preview_diagnostic_string(&diag)), false),
                 }
             } else {
                 let target = name.map(String::from).unwrap_or_else(active_app_name);
@@ -600,7 +604,7 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     &mut services,
                 ) {
                     Ok(f) => f,
-                    Err(diag) => return (Err(diag.to_string()), false),
+                    Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
                 };
                 let _ = mgr.registry.update_live_state(&target, state);
                 let mut out = String::new();
@@ -691,7 +695,7 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
                 &KernelTelemetry,
                 None,
             )
-            .map_err(|d| d.to_string())
+            .map_err(|d| preview_diagnostic_string(&d))
             .and_then(|_| {
                 mgr.registry
                     .instance_by_handle(handle)
@@ -711,7 +715,7 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
     let res = mgr
         .registry
         .dispatch_handle(handle, cmd)
-        .map_err(|d| d.to_string())
+        .map_err(|d| preview_diagnostic_string(&d))
         .and_then(|_| {
             mgr.registry
                 .instance_by_handle(handle)
@@ -1648,14 +1652,16 @@ impl<'h> ComposeHost<'h> {
                 if live.rights.allow_timers {
                     Ok(())
                 } else {
-                    Err(PreviewDiagnostic::rights("timer permission not granted").to_string())
+                    Err(preview_diagnostic_string(&PreviewDiagnostic::rights(
+                        "timer permission not granted",
+                    )))
                 }
             }
             HostBackend::Headless(h) => h
                 .host
                 .schedule_timer(ms)
                 .map(|_| ())
-                .map_err(|d| d.to_string()),
+                .map_err(|d| preview_diagnostic_string(&d)),
         }
     }
 
@@ -1821,11 +1827,14 @@ impl<'h> ComposeHost<'h> {
                 if !live.rights.allowed_sensors.contains(sensor) {
                     let mut msg = String::with_capacity(56 + sensor.key().len());
                     write_compose_sensor_grant_err_into(&mut msg, sensor.key());
-                    return Err(PreviewDiagnostic::rights(msg).to_string());
+                    return Err(preview_diagnostic_string(&PreviewDiagnostic::rights(msg)));
                 }
                 crate::tasks::sensor_reading(sensor)
             }
-            HostBackend::Headless(h) => h.host.read_sensor(sensor).map_err(|d| d.to_string())?,
+            HostBackend::Headless(h) => h
+                .host
+                .read_sensor(sensor)
+                .map_err(|d| preview_diagnostic_string(&d))?,
         };
         Ok(reading.map_or(Val::Null, |v| Val::Int(v as i64)))
     }
@@ -1834,16 +1843,16 @@ impl<'h> ComposeHost<'h> {
         let reading = match &self.backend {
             HostBackend::Live(live) => {
                 if !live.rights.allow_task_queries {
-                    return Err(
-                        PreviewDiagnostic::rights("task_value requires task read grant").to_string(),
-                    );
+                    return Err(preview_diagnostic_string(&PreviewDiagnostic::rights(
+                        "task_value requires task read grant",
+                    )));
                 }
                 crate::tasks::value(name, field).map_err(String::from)?
             }
             HostBackend::Headless(h) => h
                 .host
                 .read_task_value(name, field)
-                .map_err(|d| d.to_string())?,
+                .map_err(|d| preview_diagnostic_string(&d))?,
         };
         Ok(reading.map_or(Val::Null, |v| Val::Int(v as i64)))
     }
@@ -2378,7 +2387,7 @@ impl ScriptHost for ComposeHost<'_> {
             HostBackend::Live(live) => &live.rights,
             HostBackend::Headless(h) => h.host.rights(),
         };
-        authorize_intrinsic(name, rights).map_err(|d| d.to_string())
+        authorize_intrinsic(name, rights).map_err(|d| preview_diagnostic_string(&d))
     }
 
     fn resolve_global(&mut self, name: &str) -> Option<Val> {
@@ -2667,12 +2676,12 @@ impl ScriptHost for ComposeHost<'_> {
                                 .host
                                 .invoke_action(id, ActionCaller::GeneratedApp(InstanceId(0)))
                                 .map(|_| Val::Bool(true))
-                                .map_err(|d| d.to_string()),
+                                .map_err(|d| preview_diagnostic_string(&d)),
                             HostBackend::Live(live) => {
                                 if !live.rights.allowed_actions.contains(&id) {
                                     let mut msg = String::with_capacity(64);
                                     write_compose_action_grant_err_into(&mut msg, id.0);
-                                    Err(PreviewDiagnostic::rights(msg).to_string())
+                                    Err(preview_diagnostic_string(&PreviewDiagnostic::rights(msg)))
                                 } else {
                                     let inst = InstanceId(live.sync_instance.unwrap_or(0));
                                     crate::tasks::invoke_action(id, ActionCaller::GeneratedApp(inst), false)
@@ -4151,8 +4160,14 @@ pub fn ComposeAppsView(host_rev: u64) {
             sync_live_snapshot(&prev_name, prev_snap);
             st = store.borrow_mut();
         }
-        let hydrate =
-            st.bound_name != active_name || st.revision != active_rev || st.state_gen != state_gen;
+        let hydrate = compose_needs_hydrate(
+            &st.bound_name,
+            &active_name,
+            st.revision,
+            active_rev,
+            st.state_gen,
+            state_gen,
+        );
         if hydrate {
             let (active_code, snap) = {
                 let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
@@ -4176,6 +4191,8 @@ pub fn ComposeAppsView(host_rev: u64) {
     }
     let tabs = Rc::new(tabs);
     let active_rc = Rc::new(active_name);
+    let parse_err: Option<Rc<str>> = parse_err.map(Rc::<str>::from);
+    let rights = Rc::new(rights);
 
     Column(
         Modifier::empty().fill_max_size().padding(10.0),
@@ -4209,9 +4226,8 @@ pub fn ComposeAppsView(host_rev: u64) {
                             for app_name in t2.iter().take(10) {
                                 let is_cur = app_name.as_str() == a2.as_str();
                                 let target = app_name.clone();
-                                let mut tag = String::with_capacity(8 + app_name.len());
-                                tag.push_str("compose:");
-                                tag.push_str(app_name);
+                                let mut tag = String::new();
+                                write_compose_tab_tag_into(&mut tag, app_name);
                                 ToggleButton(tag, app_name.clone(), is_cur, move || {
                                     let _ = select_app(&target);
                                     rev_state.set(rev_state.get().wrapping_add(1));
@@ -4229,14 +4245,14 @@ pub fn ComposeAppsView(host_rev: u64) {
                         },
                         move || {
                             if undo_ready {
-                                let target = (*u_name).clone();
+                                let target = Rc::clone(&u_name);
                                 PushButton("compose:undo".into(), "Undo".into(), ButtonKind::Normal, true, move || {
                                     let _ = undo_app(&target);
                                     rev_state.set(rev_state.get().wrapping_add(1));
                                 });
                             }
                             let sr = Rc::clone(&sr);
-                            let reset_name = (*u_name).clone();
+                            let reset_name = Rc::clone(&u_name);
                             PushButton("compose:reset".into(), "Reset State".into(), ButtonKind::Normal, true, move || {
                                 sr.borrow_mut().revision = 0;
                                 reset_app_state(&reset_name);
@@ -4251,7 +4267,7 @@ pub fn ComposeAppsView(host_rev: u64) {
             let store_box = Rc::clone(&store);
             let arena_box = Rc::clone(&frame_arena);
             let perr_box = parse_err.clone();
-            let rights_box = rights.clone();
+            let rights_box = Rc::clone(&rights);
             let active_box = Rc::clone(&active_rc);
             Box(
                 Modifier::empty()
@@ -4271,7 +4287,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                         let prog_c = Rc::clone(prog);
                         let store_c = Rc::clone(&store_box);
                         let arena_c = Rc::clone(&arena);
-                        let rights_c = rights_box.clone();
+                        let rights_c = (*rights_box).clone();
                         let name_c = (*active_box).clone();
                         let top_err_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
                         let tec = Rc::clone(&top_err_cell);
@@ -4302,7 +4318,10 @@ pub fn ComposeAppsView(host_rev: u64) {
                         None
                     };
 
-                    if let Some(err) = perr_box.clone().or(runtime_err) {
+                    if let Some(err) = perr_box
+                        .clone()
+                        .or_else(|| runtime_err.map(Rc::<str>::from))
+                    {
                         Box(
                             Modifier::empty()
                                 .fill_max_width()
@@ -4350,6 +4369,10 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
     let views: Vec<_> = {
         let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.registry.instances().is_empty() {
+            mgr.window_states.clear();
+            return;
+        }
         let list: Vec<_> = mgr
             .registry
             .instances()
@@ -4372,7 +4395,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
     };
     for (surface, run, title, rev_id, rights) in views {
         cranpose::key(0x434D_5053_0000_0000u64 ^ surface, move || {
-            let place = first_place(120.0 + (surface % 8) as f32 * 28.0, 460.0, 320.0);
+            let place = first_place(compose_window_initial_x(surface), 460.0, 320.0);
             let win_state = rememberWindowStateAt(place.x, place.y, 460.0, 320.0);
             bind_window(surface, win_state);
             let store =
@@ -4408,7 +4431,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             write_prefixed_u64_into(&mut detail, "Instance ", run);
             let window = AppWindow {
                 id: win_id,
-                title: title.clone(),
+                title,
                 detail,
                 state: win_state,
                 active: front == Some(win_state),
@@ -4417,11 +4440,11 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 on_resized: Rc::new(|_, _| {}),
                 inset: 80.0,
             };
-            let prog_box = program.clone();
+            let prog_box = program;
             let store_box = Rc::clone(&store);
             let arena_box = Rc::clone(&frame_arena);
-            let rights_box = rights.clone();
-            let perr_box = parse_err.clone();
+            let rights_box = rights;
+            let perr_box = parse_err;
             AppWindow(
                 window,
                 Modifier::empty(),

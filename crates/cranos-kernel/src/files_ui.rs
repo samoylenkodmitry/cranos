@@ -26,6 +26,10 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     SidebarRootsCursor, files_last_name, first_sidebar_volume_root,
     write_block_volume_id_debug_into, write_files_place_tag_into,
 };
+use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
+    files_ui_can_preview_selection, files_ui_hidden_count, files_ui_normalize_crumbs_in_place,
+    files_ui_progress_fraction, write_files_download_tag_into,
+};
 use cranos_runtime::sticks::{Row as StickRow, is_stick};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::ui_frame_hotpath::{
@@ -858,7 +862,6 @@ fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
         }
         None => String::from("No Search Index Yet"),
     };
-    let folder = state.current_path.clone();
     let mode = |tag: &str, label: &str, mode: &'static str| -> MenuItem {
         command(shared, tag, label, move |s| {
             s.files.search_mode = String::from(mode);
@@ -875,8 +878,9 @@ fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
             .into(),
         MenuItem::Separator,
         MenuItem::Title(index),
-        command(shared, "files:index", "Index This Folder", move |s| {
-            s.actions.push(UiAction::FilesBuildIndex(folder.clone()));
+        command(shared, "files:index", "Index This Folder", |s| {
+            let folder = s.files.current_path.clone();
+            s.actions.push(UiAction::FilesBuildIndex(folder));
         })
         .into(),
         mode("files:words", "Search for Words", "bm25"),
@@ -886,13 +890,10 @@ fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
 
 fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<Preview> {
     let found = state.intent_resolution.as_ref()?;
-    if state.selected_path.is_empty() {
+    if !files_ui_can_preview_selection(&state.selected_path, state.selection.names().len()) {
         return None;
     }
     let path = state.selected_path.clone();
-    if state.selection.names().len() > 1 {
-        return None;
-    }
     let entry = state.entries.iter().find(|e| path_matches_entry(&state.current_path, &e.name, &path));
     let is_dir = found.media == MediaType::Directory;
     let category = if is_dir { "Folder" } else { found.media.category() };
@@ -920,14 +921,19 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
         return Some(Notice {
             text: work.doing.into(),
             detail,
-            part: (progress.all > 0).then(|| progress.bytes as f32 / progress.all as f32),
+            part: files_ui_progress_fraction(progress.bytes, progress.all),
             buttons: vec![("files:stop", "Stop".into(), ButtonKind::Normal, Action::new(file_ops::stop))],
         });
     }
     match &state.bar {
         Some(Bar::Delete(count)) => {
-            let vol = state.place()?.vol().to_string();
-            let empty = edit(shared, move |s| s.files.begin(Change::EmptyTrash { vol: vol.clone() }));
+            state.place()?;
+            let empty = edit(shared, |s| {
+                if let Some(place) = s.files.place() {
+                    let vol = String::from(place.vol());
+                    s.files.begin(Change::EmptyTrash { vol });
+                }
+            });
             let mut text = String::new();
             write_delete_confirm_into(*count, &mut text);
             Some(Notice {
@@ -968,45 +974,37 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
 
 /// Places with the downloads of the programs.
 fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHandle) -> Vec<Place> {
-    state
-        .downloads
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let (selected, open) = match &row.target {
-                Target::Folder(home) => {
-                    let folder = home.child(DOWNLOADS);
-                    (here.is_some_and(|here| folder.holds(here)), act(shared, UiAction::FilesNavigate(folder.shown())))
-                }
-                Target::Hidden(why) => {
-                    let why = why.clone();
-                    (false, edit(shared, move |s| s.files.bar = Some(Bar::Said(why.clone()))))
-                }
-            };
-            let mut tag = String::with_capacity(24);
-            write_prefixed_u64_into(&mut tag, "files:downloads:", index as u64);
-            Place { tag, name: row.label.clone(), symbol: Symbol::Download, selected, open, eject: None }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(state.downloads.len());
+    for (index, row) in state.downloads.iter().enumerate() {
+        let (selected, open) = match &row.target {
+            Target::Folder(home) => {
+                let folder = home.child(DOWNLOADS);
+                (here.is_some_and(|here| folder.holds(here)), act(shared, UiAction::FilesNavigate(folder.shown())))
+            }
+            Target::Hidden(why) => {
+                let why = why.clone();
+                (false, edit(shared, move |s| s.files.bar = Some(Bar::Said(why.clone()))))
+            }
+        };
+        let mut tag = String::with_capacity(24);
+        write_files_download_tag_into(&mut tag, index);
+        out.push(Place { tag, name: row.label.clone(), symbol: Symbol::Download, selected, open, eject: None });
+    }
+    out
 }
 
-/// The disk of a path.
-fn volume_of<'a>(volumes: &'a [Volume], path: &str) -> Option<&'a Volume> {
+/// Index of the disk containing `path`.
+fn volume_index_of(volumes: &[Volume], path: &str) -> Option<usize> {
     volumes
         .iter()
-        .find(|volume| normalized_path_starts_with_root(path, &volume.root, is_stick))
+        .position(|volume| normalized_path_starts_with_root(path, &volume.root, is_stick))
 }
 
 /// The disk and the folders down to the folder of the window, each with its path.
 fn steps(state: &FilesUiState, volume: Option<&Volume>) -> Vec<(String, String)> {
     let (root, name) = volume.map_or(("/", "Files"), |v| (v.root.as_str(), v.name.as_str()));
     let mut steps = crumbs(&full_path(&state.current_path), root);
-    if state.level != Level::Folder && steps.len() > 2 {
-        // The person sees one folder in place of the two folders of the Trash.
-        steps.remove(1);
-        steps[1].0 = "Trash".into();
-    }
-    steps[0].0 = name.into();
+    files_ui_normalize_crumbs_in_place(&mut steps, name, state.level != Level::Folder);
     steps
 }
 
@@ -1032,21 +1030,25 @@ fn trash_place(state: &FilesUiState, here: Option<&DiskPlace>, disks: Disks) -> 
 
 fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
     let volumes = volumes(disks, sticks::rows());
-    let volume = volume_of(&volumes, &state.current_path);
+    let selected_vol_idx = volume_index_of(&volumes, &state.current_path);
+    let path: Vec<(String, Action)> = steps(state, selected_vol_idx.map(|i| &volumes[i]))
+        .into_iter()
+        .map(|(name, full)| (name, act(shared, UiAction::FilesNavigate(full))))
+        .collect();
     let place = state.place();
     let downloads = download_places(state, place.as_ref(), shared);
     let in_downloads = downloads.iter().any(|place| place.selected);
     let mut places: Vec<Place> = Vec::with_capacity(volumes.len() + 1);
-    for v in &volumes {
+    for (idx, v) in volumes.into_iter().enumerate() {
         let mut tag = String::with_capacity(12 + v.root.len());
         write_files_place_tag_into(&mut tag, &v.root);
         places.push(Place {
             tag,
-            name: v.name.clone(),
+            name: v.name,
             symbol: v.symbol,
-            selected: state.level == Level::Folder && !in_downloads && volume.is_some_and(|here| here.root == v.root),
-            open: act(shared, UiAction::FilesNavigate(v.root.clone())),
-            eject: v.eject.clone().map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
+            selected: state.level == Level::Folder && !in_downloads && selected_vol_idx == Some(idx),
+            open: act(shared, UiAction::FilesNavigate(v.root)),
+            eject: v.eject.map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
         });
     }
     if let Some(trash) = trash_place(state, place.as_ref(), disks) {
@@ -1059,9 +1061,6 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             eject: None,
         });
     }
-
-    let path: Vec<(String, Action)> =
-        steps(state, volume).into_iter().map(|(name, full)| (name, act(shared, UiAction::FilesNavigate(full)))).collect();
 
     let empty_sel = state.selection.names().is_empty();
     let mut items: Vec<Item> = Vec::with_capacity(state.entries.len());
@@ -1077,7 +1076,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name, ui_kit::type_into(&shared.0, InputTarget::FilesName))),
         });
     }
-    let hidden = state.entries.len() - items.len();
+    let hidden = files_ui_hidden_count(state.entries.len(), items.len());
     let chosen = state.selection.names().len();
     let matches = match &state.search {
         Some(FilesSearch::Hits(hits)) => Some(hits.len()),
@@ -1100,13 +1099,11 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
                 })
                 .collect(),
         ),
-        FilesSearch::NoIndex => {
-            let folder = state.current_path.clone();
-            Search::NoIndex(edit(shared, move |s| {
-                s.actions.push(UiAction::FilesBuildIndex(folder.clone()));
-                s.actions.push(UiAction::FilesQuery);
-            }))
-        }
+        FilesSearch::NoIndex => Search::NoIndex(edit(shared, |s| {
+            let folder = s.files.current_path.clone();
+            s.actions.push(UiAction::FilesBuildIndex(folder));
+            s.actions.push(UiAction::FilesQuery);
+        })),
     });
 
     let clicked = shared.clone();
@@ -1155,8 +1152,8 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
 /// Opens a menu for the state of the window at the time of the click.
 fn menu_now(shared: &UiHandle, items: fn(&UiHandle, &FilesUiState) -> Vec<MenuItem>) -> Action {
     open_menu(shared, move |shared| {
-        let state = shared.0.borrow().files.clone();
-        items(shared, &state)
+        let borrow = shared.0.borrow();
+        items(shared, &borrow.files)
     })
 }
 

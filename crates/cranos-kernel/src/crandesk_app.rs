@@ -12,7 +12,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -35,6 +34,14 @@ use cranos_runtime::crandesk_wire::{
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     write_crandesk_detail_into, write_crandesk_host_port_into, write_crandesk_hud_line_into,
     write_crandesk_lan_subtitle_into, write_crandesk_peer_label_into,
+};
+use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
+    crandesk_canvas_size, crandesk_clamp_viewport, crandesk_normalize_cursor,
+    write_crandesk_approve_status_into, write_crandesk_auth_status_into,
+    write_crandesk_connected_status_into, write_crandesk_connecting_status_into,
+    write_crandesk_found_hosts_status_into, write_crandesk_prefixed_status_into,
+    write_crandesk_streaming_status_into, write_crandesk_usb_active_status_into,
+    write_crandesk_usb_label_into, write_crandesk_usb_started_status_into,
 };
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::assign_str_reusing_capacity;
 use cranos_runtime::net_iface::{IfaceId, UdpDatagram, UdpSubId};
@@ -412,10 +419,7 @@ fn start_connect(ip: [u8; 4], port: u16, name: String) {
     let fut: ConnectFut = Box::pin(async move { AsyncTcpStream::connect(ip, port, 5_000).await });
     {
         let mut st = STATE.lock();
-        st.status = format!(
-            "Connecting to {} ({}.{}.{}.{}:{})...",
-            name, ip[0], ip[1], ip[2], ip[3], port
-        );
+        write_crandesk_connecting_status_into(&mut st.status, &name, ip, port);
         st.connect_fut = Some(fut);
         st.session = Some(ViewerSession {
             peer_ip: ip,
@@ -448,15 +452,20 @@ fn start_connect(ip: [u8; 4], port: u16, name: String) {
 
 fn execute_launch_usb_android() {
     if crate::xhci::adb_info().is_none() {
-        STATE.lock().status =
-            String::from("No USB Android device attached (enable USB debugging & plug in)");
+        assign_str_reusing_capacity(
+            &mut STATE.lock().status,
+            "No USB Android device attached (enable USB debugging & plug in)",
+        );
         bump_rev();
         return;
     }
     let id = ensure_identity();
     let pub_hex = to_hex(&id.public_key());
     {
-        STATE.lock().status = String::from("Launching CranDesk host over bare-metal USB ADB...");
+        assign_str_reusing_capacity(
+            &mut STATE.lock().status,
+            "Launching CranDesk host over bare-metal USB ADB...",
+        );
     }
     bump_rev();
 
@@ -468,7 +477,7 @@ fn execute_launch_usb_android() {
                 {
                     let mut st = STATE.lock();
                     if let Some(existing) = st.peers.iter_mut().find(|p| p.ip == ip) {
-                        existing.name = model.clone();
+                        assign_str_reusing_capacity(&mut existing.name, &model);
                         existing.port = CRANDESK_PORT;
                         existing.last_seen_ns = now;
                     } else if st.peers.len() < MAX_PEERS {
@@ -481,29 +490,36 @@ fn execute_launch_usb_android() {
                             last_seen_ns: now,
                         });
                     }
-                    st.status = format!(
-                        "USB Android '{}' host active at {}.{}.{}.{}:{} — connecting...",
-                        model, ip[0], ip[1], ip[2], ip[3], CRANDESK_PORT
+                    write_crandesk_usb_active_status_into(
+                        &mut st.status,
+                        &model,
+                        ip,
+                        CRANDESK_PORT,
                     );
                 }
                 bump_rev();
                 start_connect(ip, CRANDESK_PORT, model);
             }
             Ok((model, None)) => {
-                STATE.lock().status = format!(
-                    "USB Android '{}' host started on :{} (connect phone to LAN Wi-Fi, then click Scan)",
-                    model, CRANDESK_PORT
+                write_crandesk_usb_started_status_into(
+                    &mut STATE.lock().status,
+                    &model,
+                    CRANDESK_PORT,
                 );
                 bump_rev();
                 execute_scan();
             }
             Err(err) => {
-                STATE.lock().status = format!("USB Android launch failed: {err}");
+                write_crandesk_prefixed_status_into(
+                    &mut STATE.lock().status,
+                    "USB Android launch failed: ",
+                    &err,
+                );
                 bump_rev();
             }
         },
         Err(err) => {
-            STATE.lock().status = format!("USB ADB failed: {err}");
+            write_crandesk_prefixed_status_into(&mut STATE.lock().status, "USB ADB failed: ", &err);
             bump_rev();
         }
     }
@@ -752,7 +768,7 @@ fn poll_discovery() {
                             ));
                         }
                         if session.is_none() {
-                            *status = format!("Found {} CranDesk host(s)", peers.len());
+                            write_crandesk_found_hosts_status_into(status, peers.len());
                         }
                         changed = true;
                     }
@@ -812,7 +828,9 @@ fn poll_session() {
                 return;
             }
             Poll::Ready(Err(err)) => {
-                tear_down_session(Some(format!("Connect failed: {err}")));
+                let mut msg = String::new();
+                write_crandesk_prefixed_status_into(&mut msg, "Connect failed: ", &err);
+                tear_down_session(Some(msg));
                 return;
             }
             Poll::Ready(Ok(stream)) => {
@@ -825,7 +843,7 @@ fn poll_session() {
                     };
                     st.pending_tcp_tx
                         .push_back(st.pkt_pool.take_copy(&make_preamble()));
-                    st.status = format!("Authenticating with {}...", sess.host_name);
+                    write_crandesk_auth_status_into(&mut st.status, &sess.host_name);
                 }
                 bump_rev();
             }
@@ -1131,18 +1149,21 @@ fn poll_session() {
                                         sess.display_h = d.height.max(1);
                                     }
                                     *awaiting_approval = requires_approval;
-                                    new_status = Some(if requires_approval {
-                                        format!("Approve CranOS on '{}' to begin streaming...", host_name)
+                                    let mut msg = String::new();
+                                    if requires_approval {
+                                        write_crandesk_approve_status_into(&mut msg, &host_name);
                                     } else {
-                                        format!("Connected to '{}' — starting stream...", host_name)
-                                    });
+                                        write_crandesk_connected_status_into(&mut msg, &host_name);
+                                    }
+                                    new_status = Some(msg);
                                     ui_dirty = true;
                                 }
                                 HostControlEvent::SessionReady { .. } => {
                                     *ready = true;
                                     *awaiting_approval = false;
-                                    new_status =
-                                        Some(format!("Streaming '{}' (Tiles)", sess.host_name));
+                                    let mut msg = String::new();
+                                    write_crandesk_streaming_status_into(&mut msg, &sess.host_name);
+                                    new_status = Some(msg);
                                     // Immediately probe host UDP endpoint and request keyframe + viewport size.
                                     sess.probe_seq = sess.probe_seq.wrapping_add(1);
                                     let probe = encode_probe(sess.probe_seq, 0, now);
@@ -1154,9 +1175,12 @@ fn poll_session() {
                                         &probe,
                                     );
                                     sess.last_probe_ns = now;
-                                    let vw = (win_w.round() as u32).clamp(320, 1920);
-                                    let vh = ((win_h - HEADER_H - VIEWER_HEADER_H).round() as u32)
-                                        .clamp(200, 1200);
+                                    let (vw, vh) = crandesk_clamp_viewport(
+                                        win_w,
+                                        win_h,
+                                        HEADER_H,
+                                        VIEWER_HEADER_H,
+                                    );
                                     sess.last_viewport_sent = (vw, vh);
                                     encode_viewport_size_into(vw, vh, &mut wire_scratch);
                                     enqueue_sealed_control(
@@ -1176,7 +1200,13 @@ fn poll_session() {
                                     ui_dirty = true;
                                 }
                                 HostControlEvent::Rejected { reason } => {
-                                    fatal_err = Some(format!("Host rejected connection: {reason}"));
+                                    let mut msg = String::new();
+                                    write_crandesk_prefixed_status_into(
+                                        &mut msg,
+                                        "Host rejected connection: ",
+                                        &reason,
+                                    );
+                                    fatal_err = Some(msg);
                                     break;
                                 }
                                 HostControlEvent::Displays(displays) => {
@@ -1231,10 +1261,7 @@ fn poll_session() {
                 }
 
                 // Update remote viewport hint when CranDesk window is resized.
-                let cur_vp = (
-                    (win_w.round() as u32).clamp(320, 1920),
-                    ((win_h - HEADER_H - VIEWER_HEADER_H).round() as u32).clamp(200, 1200),
-                );
+                let cur_vp = crandesk_clamp_viewport(win_w, win_h, HEADER_H, VIEWER_HEADER_H);
                 if cur_vp != sess.last_viewport_sent {
                     sess.last_viewport_sent = cur_vp;
                     encode_viewport_size_into(cur_vp.0, cur_vp.1, &mut wire_scratch);
@@ -1625,6 +1652,9 @@ fn mount() {
     } else {
         (String::new(), None)
     };
+    let ip: Rc<str> = Rc::from(ip);
+    let status: Rc<str> = Rc::from(status);
+    let peers: Rc<Vec<DiscoveredPeer>> = Rc::new(peers);
     let card_bg = Color::rgba(0.11, 0.125, 0.16, 1.0);
     let green = Color::rgba(0.16, 0.72, 0.42, 1.0);
     let blue = Color::rgba(0.20, 0.48, 0.92, 1.0);
@@ -1680,27 +1710,20 @@ fn mount() {
             || {},
             move || {
                 if let Some(ref v) = viewer {
-                    let canvas_w = win_w.max(320.0);
-                    let canvas_h = (win_h - HEADER_H - VIEWER_HEADER_H).max(180.0);
+                    let (canvas_w, canvas_h) =
+                        crandesk_canvas_size(win_w, win_h, HEADER_H, VIEWER_HEADER_H);
                     let fw = if v.frame_w > 0 { v.frame_w } else { v.display_w };
                     let fh = if v.frame_h > 0 { v.frame_h } else { v.display_h };
-                    let mut hud_line = String::with_capacity(v.host_name.len() + 64);
-                    write_crandesk_hud_line_into(&mut hud_line, &v.host_name, fw, fh, v.fps, v.rtt_us);
+                    let mut hud_buf = String::with_capacity(v.host_name.len() + 64);
+                    write_crandesk_hud_line_into(&mut hud_buf, &v.host_name, fw, fh, v.fps, v.rtt_us);
+                    let hud_line: Rc<str> = Rc::from(hud_buf);
                     let bmp_outer = v.bitmap.clone();
                     let waiting = bmp_outer.is_none();
                     let cur_vis = v.cursor_visible;
-                    let cur_nx = if v.display_w > 0 {
-                        (v.cursor_x as f32 / v.display_w as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let cur_ny = if v.display_h > 0 {
-                        (v.cursor_y as f32 / v.display_h as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let cur_nx = crandesk_normalize_cursor(v.cursor_x, v.display_w);
+                    let cur_ny = crandesk_normalize_cursor(v.cursor_y, v.display_h);
                     let focus_outer = focus.clone();
-                    let status_outer = status.clone();
+                    let status_outer = Rc::clone(&status);
 
                     Column(
                         Modifier::empty()
@@ -1710,7 +1733,7 @@ fn mount() {
                             .vertical_arrangement(LinearArrangement::spaced_by(0.0))
                             .horizontal_alignment(HorizontalAlignment::Start),
                         move || {
-                            let hud_line = hud_line.clone();
+                            let hud_line = Rc::clone(&hud_line);
                             Row(
                                 Modifier::empty()
                                     .fill_max_width()
@@ -1722,7 +1745,7 @@ fn mount() {
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
                                     Text(
-                                        hud_line.clone(),
+                                        String::from(&*hud_line),
                                         Modifier::empty(),
                                         style(12.0, Color::WHITE, false),
                                     );
@@ -1779,7 +1802,7 @@ fn mount() {
 
                             let bmp = bmp_outer.clone();
                             let click_focus = focus_outer.clone();
-                            let status_wait = status_outer.clone();
+                            let status_wait = Rc::clone(&status_outer);
                             Box(
                                 Modifier::empty()
                                     .focus_requester(&focus_outer)
@@ -1930,7 +1953,7 @@ fn mount() {
                                 move || {
                                     if waiting {
                                         Text(
-                                            status_wait.clone(),
+                                            String::from(&*status_wait),
                                             Modifier::empty(),
                                             style(14.0, muted, false),
                                         );
@@ -1943,13 +1966,16 @@ fn mount() {
                 }
 
                 // Lobby view (discovery + USB Android ADB launcher).
-                let usb_label = match &usb_adb_attached {
-                    Some(info) if !info.serial.is_empty() => {
-                        format!("USB Android ({})", info.serial)
-                    }
-                    Some(_) => String::from("USB Android (Ready)"),
-                    None => String::from("USB Android"),
-                };
+                let (usb_static, usb_owned): (&'static str, Option<Rc<str>>) =
+                    match &usb_adb_attached {
+                        Some(info) if !info.serial.is_empty() => {
+                            let mut buf = String::new();
+                            write_crandesk_usb_label_into(&mut buf, Some(&info.serial));
+                            ("", Some(Rc::<str>::from(buf)))
+                        }
+                        Some(_) => ("USB Android (Ready)", None),
+                        None => ("USB Android", None),
+                    };
                 let usb_bg = if usb_adb_attached.is_some() {
                     blue
                 } else {
@@ -1965,9 +1991,9 @@ fn mount() {
                         .vertical_arrangement(LinearArrangement::spaced_by(12.0))
                         .horizontal_alignment(HorizontalAlignment::Start),
                     {
-                        let ip = ip.clone();
-                        let status = status.clone();
-                        let peers = peers.clone();
+                        let ip = Rc::clone(&ip);
+                        let status = Rc::clone(&status);
+                        let peers = Rc::clone(&peers);
                         move || {
                             Row(
                                 Modifier::empty().fill_max_width(),
@@ -1975,8 +2001,8 @@ fn mount() {
                                     .horizontal_arrangement(LinearArrangement::SpaceBetween)
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 {
-                                    let ip = ip.clone();
-                                    let usb_label = usb_label.clone();
+                                    let ip = Rc::clone(&ip);
+                                    let usb_owned = usb_owned.clone();
                                     move || {
                                         Column(
                                             Modifier::empty(),
@@ -1986,7 +2012,7 @@ fn mount() {
                                                 )
                                                 .horizontal_alignment(HorizontalAlignment::Start),
                                             {
-                                                let ip = ip.clone();
+                                                let ip = Rc::clone(&ip);
                                                 move || {
                                                     Text(
                                                         "CranDesk (Native)",
@@ -2018,7 +2044,7 @@ fn mount() {
                                                     VerticalAlignment::CenterVertically,
                                                 ),
                                             {
-                                                let usb_label = usb_label.clone();
+                                                let usb_owned = usb_owned.clone();
                                                 move || {
                                                     Box(
                                                         Modifier::empty()
@@ -2029,13 +2055,29 @@ fn mount() {
                                                         BoxSpec::new()
                                                             .content_alignment(Alignment::CENTER),
                                                         {
-                                                            let usb_label = usb_label.clone();
+                                                            let usb_owned = usb_owned.clone();
                                                             move || {
-                                                                Text(
-                                                                    usb_label.clone(),
-                                                                    Modifier::empty(),
-                                                                    style(12.0, Color::WHITE, true),
-                                                                );
+                                                                if let Some(ref owned) = usb_owned {
+                                                                    Text(
+                                                                        String::from(&**owned),
+                                                                        Modifier::empty(),
+                                                                        style(
+                                                                            12.0,
+                                                                            Color::WHITE,
+                                                                            true,
+                                                                        ),
+                                                                    );
+                                                                } else {
+                                                                    Text(
+                                                                        usb_static,
+                                                                        Modifier::empty(),
+                                                                        style(
+                                                                            12.0,
+                                                                            Color::WHITE,
+                                                                            true,
+                                                                        ),
+                                                                    );
+                                                                }
                                                             }
                                                         },
                                                     );
@@ -2084,12 +2126,12 @@ fn mount() {
                                 },
                             );
 
-                            Text(status.clone(), Modifier::empty(), style(12.0, muted, false));
+                            Text(String::from(&*status), Modifier::empty(), style(12.0, muted, false));
 
                             for peer in peers.iter() {
                                 let p_ip = peer.ip;
                                 let p_port = peer.port;
-                                let p_name = peer.name.clone();
+                                let p_name: Rc<str> = Rc::from(peer.name.as_str());
                                 let badge = peer.path_kind.label();
                                 let mut label =
                                     String::with_capacity(badge.len() + peer.name.len() + 32);
@@ -2100,6 +2142,7 @@ fn mount() {
                                     peer.ip,
                                     peer.port,
                                 );
+                                let row_label: Rc<str> = Rc::from(label);
                                 Box(
                                     Modifier::empty()
                                         .fill_max_width()
@@ -2107,11 +2150,11 @@ fn mount() {
                                         .rounded_corners(8.0)
                                         .padding(10.0)
                                         .clickable(move |_| {
-                                            connect_peer(p_ip, p_port, p_name.clone())
+                                            connect_peer(p_ip, p_port, String::from(&*p_name))
                                         }),
                                     BoxSpec::new().content_alignment(Alignment::CENTER_START),
                                     move || {
-                                        let row_label = label.clone();
+                                        let row_label = Rc::clone(&row_label);
                                         Row(
                                             Modifier::empty().fill_max_width(),
                                             RowSpec::new()
@@ -2123,7 +2166,7 @@ fn mount() {
                                                 ),
                                             move || {
                                                 Text(
-                                                    row_label.clone(),
+                                                    String::from(&*row_label),
                                                     Modifier::empty(),
                                                     style(13.0, Color::WHITE, false),
                                                 );

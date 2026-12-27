@@ -592,6 +592,9 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
 
+    // The window server of a guest makes a context, and its program makes another one. The renderer
+    // prepares a process with an instance of the driver for each, see virgl-ready-instance.patch.
+    setenv("VIRGL_RENDER_SPARES", "2", 0);
     uint32_t max_ver = 0, max_size = 0;
     int rc = init_venus_renderer(&max_ver, &max_size, notify >= 0);
     struct cranos_gpu_client_open_resp init_resp;

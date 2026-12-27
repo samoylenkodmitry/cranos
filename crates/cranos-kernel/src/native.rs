@@ -121,6 +121,7 @@ impl App {
         self.loading.is_some()
             || self.process.as_ref().is_some_and(|p| {
                 p.busy()
+                    || p.save.has_ended()
                     || self.redraw
                     || self.selection_changed
                     || self
@@ -147,6 +148,8 @@ impl App {
         if !process.busy() {
             let event = if core::mem::take(&mut self.redraw) {
                 0
+            } else if let Some(event) = process.save.event() {
+                event
             } else if core::mem::take(&mut self.selection_changed) {
                 cranos_runtime::files::SELECTION_CHANGED
             } else {
@@ -377,6 +380,9 @@ fn bind_window(id: Binding, window: WindowState) {
 pub fn poll() -> bool {
     let mut list = apps();
     documents::poll(&mut list);
+    for process in list.iter_mut().filter_map(|app| app.process.as_mut()) {
+        process.save.step();
+    }
     let next = CURSOR
         .lock()
         .unwrap_or_else(|e| e.into_inner())

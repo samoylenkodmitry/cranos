@@ -432,6 +432,74 @@ fn dropping_a_restore_unblocks_the_installations_own_writer() {
     put(&current, &mut target.0, "doc", b"x").unwrap();
 }
 
+/// The test looks at this disk while a save runs.
+#[derive(Clone)]
+struct Shared(std::sync::Arc<std::sync::Mutex<Disk>>);
+
+impl AsyncVolume for Shared {
+    async fn read_pages(&mut self, offset: usize, out: &mut [u8]) -> Result<()> {
+        suspend().await;
+        self.0.lock().unwrap().read(offset, out)
+    }
+
+    async fn write_pages(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        suspend().await;
+        self.0.lock().unwrap().write(offset, data)
+    }
+}
+
+fn save_later(disk: &Shared, value: &[u8]) -> Save {
+    let (ns, mut disk) = (open(0, "A.ELF", b"x"), disk.clone());
+    let mut message = message("prefs");
+    message[KEY..KEY + value.len()].copy_from_slice(value);
+    let len = value.len();
+    Save::Runs(Box::pin(async move {
+        ns.access_async(&mut disk, WRITE, len, &mut message).await?;
+        Ok((OK, message))
+    }))
+}
+
+#[test]
+fn a_save_goes_on_beside_the_program_and_tells_its_result_once() {
+    let ns = open(0, "A.ELF", b"x");
+    // The third case has a disk that takes only a part of the write.
+    for (value, limit, result) in [(&b"new"[..], BANK, OK), (&[], BANK, OK), (b"new", 100, IO)] {
+        let disk = Shared(std::sync::Arc::new(std::sync::Mutex::new(Disk::new())));
+        put(&ns, &mut disk.0.lock().unwrap(), "prefs", b"old").unwrap();
+        disk.0.lock().unwrap().limit = limit;
+        let mut save = save_later(&disk, value);
+        let mut turns = 0;
+        while !save.has_ended() {
+            assert!(!save.is_none() && save.event().is_none(), "the save still runs");
+            save.step();
+            turns += 1;
+            assert!(turns < 10, "the save stopped");
+        }
+        assert!(turns > 3, "one turn did all the work");
+        // A late turn changes nothing.
+        save.step();
+        let event = save.event().unwrap();
+        assert_eq!(saved(event), Some(result));
+        assert!(save.is_none() && save.event().is_none());
+        let expected = if result == OK { value } else { b"old" };
+        assert_eq!(read(&ns, &mut disk.0.lock().unwrap(), "prefs").unwrap(), expected);
+    }
+    for other in [0, OK, SELECTION_CHANGED, READ, DELETE, WRITE_LATER, IO] {
+        assert_eq!(saved(other), None);
+    }
+}
+
+#[test]
+fn the_end_of_the_program_stops_its_save() {
+    let disk = Shared(std::sync::Arc::new(std::sync::Mutex::new(Disk::new())));
+    let mut save = save_later(&disk, b"new");
+    save.step();
+    save.step();
+    drop(save);
+    assert_eq!(disk.0.lock().unwrap().writes, 0);
+    assert_eq!(std::sync::Arc::strong_count(&disk.0), 1, "the request holds the disk");
+}
+
 fn delete(ns: &Namespace, d: &mut Disk, key: &str) -> Result<usize> {
     let mut buf = message(key);
     ns.access(d, DELETE, 0, &mut buf)

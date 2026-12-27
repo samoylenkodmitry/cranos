@@ -8,7 +8,12 @@
 //! - Targeted keyboard/pointer input (`SendInput`) and graceful cancellable `PostMessageW(WM_CLOSE)`
 
 #![cfg(windows)]
-#![allow(non_snake_case, non_camel_case_types, dead_code, clippy::upper_case_acronyms)]
+#![allow(
+    non_snake_case,
+    non_camel_case_types,
+    dead_code,
+    clippy::upper_case_acronyms
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -19,8 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_win_agent::proto::{
     EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL, EncodedFrame,
     FrameSignature, GuestSessionState, MODAL_SCOPE_NONE, MODAL_SCOPE_WINDOW, WIN_KIND_DIALOG,
-    WIN_KIND_NORMAL, WindowContinuityProof, encode_changed_frame, fnv1a_64,
-    map_motion_to_window_offset, should_refocus_before_key, translate_wheel_event,
+    WIN_KIND_NORMAL, WindowContinuityProof, ascii_to_utf16_nul, encode_changed_frame, fnv1a_64,
+    is_ignored_shell_class_utf16, map_motion_to_window_offset, should_refocus_before_key,
+    translate_wheel_event, utf16_basename_slice, utf16_eq_ignore_ascii_case,
 };
 use cranos_win_agent::seen::{BLACK_TURNS, Edges, cut, is_black, seen_part, whole_size};
 
@@ -446,6 +452,12 @@ fn window_edges(hwnd: HWND) -> Option<(Edges, Edges)> {
     Some((window, seen_part(window, known.then(|| edges(frame)))))
 }
 
+const SESSION_CLASS_W: [u16; "CranOsWinAgentSessionMon".len() + 1] =
+    ascii_to_utf16_nul(b"CranOsWinAgentSessionMon");
+const CRANOS_WIN_TOKEN_W: [u16; "CRANOS_WIN_TOKEN".len() + 1] =
+    ascii_to_utf16_nul(b"CRANOS_WIN_TOKEN");
+const CRANOS_RUN_ID_W: [u16; "CRANOS_RUN_ID".len() + 1] = ascii_to_utf16_nul(b"CRANOS_RUN_ID");
+
 fn to_wide_nul(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
@@ -476,7 +488,6 @@ pub struct SessionMonitor {
 
 impl SessionMonitor {
     pub fn new() -> Self {
-        let class_name = to_wide_nul("CranOsWinAgentSessionMon");
         unsafe {
             let hinst = GetModuleHandleW(null());
             let wc = WNDCLASSW {
@@ -489,13 +500,13 @@ impl SessionMonitor {
                 hCursor: null_mut(),
                 hbrBackground: null_mut(),
                 lpszMenuName: null(),
-                lpszClassName: class_name.as_ptr(),
+                lpszClassName: SESSION_CLASS_W.as_ptr(),
             };
             let _ = RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
                 0,
-                class_name.as_ptr(),
-                class_name.as_ptr(),
+                SESSION_CLASS_W.as_ptr(),
+                SESSION_CLASS_W.as_ptr(),
                 0,
                 0,
                 0,
@@ -553,8 +564,7 @@ impl SessionMonitor {
                 return GuestSessionState::Locked;
             }
             let len = name_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let name = String::from_utf16_lossy(&name_buf[..len]);
-            if name.eq_ignore_ascii_case("Default") {
+            if utf16_eq_ignore_ascii_case(&name_buf[..len], b"Default") {
                 GuestSessionState::DesktopReadyUnlocked
             } else {
                 GuestSessionState::Locked
@@ -635,7 +645,10 @@ pub struct RunTracker {
 
 impl RunTracker {
     pub fn new() -> Self {
-        Self { jobs: Vec::new(), raised: HashSet::new() }
+        Self {
+            jobs: Vec::new(),
+            raised: HashSet::new(),
+        }
     }
 
     pub fn launch_app(
@@ -753,7 +766,11 @@ impl RunTracker {
                 continue;
             }
             unsafe {
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+                let process = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+                    FALSE,
+                    pid,
+                );
                 if process.is_null() {
                     continue;
                 }
@@ -768,11 +785,6 @@ impl RunTracker {
     /// Reaps exited runs whose root process & Job Object have zero live processes left.
     pub fn reap_exited(&mut self) -> Vec<(u64, i32)> {
         let mut exited = Vec::new();
-        let pid_map = self.pid_to_run_map();
-        let mut live_runs = HashSet::new();
-        for &rid in pid_map.values() {
-            live_runs.insert(rid);
-        }
         let mut i = 0;
         while i < self.jobs.len() {
             let mut code: DWORD = STILL_ACTIVE;
@@ -818,20 +830,6 @@ pub struct DiscoveredWin {
     pub run_id: u64,
 }
 
-fn is_ignored_shell_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "DV2ControlHost"
-            | "Windows.UI.Core.CoreWindow"
-            | "EdgeUiInputTopWndClass"
-            | "CranOsWinAgentSessionMon"
-    )
-}
-
 fn process_create_time_and_name(pid: u32) -> (u64, String) {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -850,8 +848,7 @@ fn process_create_time_and_name(pid: u32) -> (u64, String) {
         let mut buf = [0u16; 260];
         let mut len = buf.len() as DWORD;
         let name = if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+            String::from_utf16_lossy(utf16_basename_slice(&buf[..len as usize]))
         } else {
             String::new()
         };
@@ -861,9 +858,8 @@ fn process_create_time_and_name(pid: u32) -> (u64, String) {
 }
 
 fn get_or_stamp_win_token(hwnd: HWND) -> u64 {
-    let prop_name = to_wide_nul("CRANOS_WIN_TOKEN");
     unsafe {
-        let existing = GetPropW(hwnd, prop_name.as_ptr()) as usize as u64;
+        let existing = GetPropW(hwnd, CRANOS_WIN_TOKEN_W.as_ptr()) as usize as u64;
         if existing != 0 && (existing & 0xFFFF_FFFF) != 0 {
             let low = existing & 0xFFFF_FFFF;
             NEXT_TOKEN_SEQ.fetch_max(low.saturating_add(1), Ordering::Relaxed);
@@ -871,24 +867,22 @@ fn get_or_stamp_win_token(hwnd: HWND) -> u64 {
         }
         let seq = NEXT_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF;
         let tok = TOKEN_MAGIC_HI | seq.max(1);
-        let _ = SetPropW(hwnd, prop_name.as_ptr(), tok as usize as HANDLE);
+        let _ = SetPropW(hwnd, CRANOS_WIN_TOKEN_W.as_ptr(), tok as usize as HANDLE);
         tok
     }
 }
 
 fn get_win_run_id_prop(hwnd: HWND) -> u64 {
-    let prop_name = to_wide_nul("CRANOS_RUN_ID");
-    unsafe { GetPropW(hwnd, prop_name.as_ptr()) as usize as u64 }
+    unsafe { GetPropW(hwnd, CRANOS_RUN_ID_W.as_ptr()) as usize as u64 }
 }
 
 fn stamp_win_run_id_prop(hwnd: HWND, run_id: u64) {
     if run_id == 0 {
         return;
     }
-    let prop_name = to_wide_nul("CRANOS_RUN_ID");
     unsafe {
-        if (GetPropW(hwnd, prop_name.as_ptr()) as usize as u64) != run_id {
-            let _ = SetPropW(hwnd, prop_name.as_ptr(), run_id as usize as HANDLE);
+        if (GetPropW(hwnd, CRANOS_RUN_ID_W.as_ptr()) as usize as u64) != run_id {
+            let _ = SetPropW(hwnd, CRANOS_RUN_ID_W.as_ptr(), run_id as usize as HANDLE);
         }
     }
 }
@@ -948,12 +942,12 @@ pub fn enumerate_visible_windows(
             }
             let mut cls_buf = [0u16; 128];
             let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
-            let cls = if cls_len > 0 {
-                String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+            let cls_slice = if cls_len > 0 {
+                &cls_buf[..cls_len as usize]
             } else {
-                String::new()
+                &[]
             };
-            if is_ignored_shell_class(&cls) {
+            if is_ignored_shell_class_utf16(cls_slice) {
                 continue;
             }
             let mut pid: DWORD = 0;
@@ -1031,7 +1025,11 @@ pub fn enumerate_visible_windows(
                 modal_scope,
                 resizable: (style & WS_THICKFRAME) != 0,
                 title,
-                app_id: if exe_name.is_empty() { cls } else { exe_name },
+                app_id: if exe_name.is_empty() {
+                    String::from_utf16_lossy(cls_slice)
+                } else {
+                    exe_name
+                },
                 rect,
                 proof: WindowContinuityProof {
                     hwnd: hwnd as usize as u64,
@@ -1107,8 +1105,16 @@ pub fn capture_and_encode_window(
             ok = PrintWindow(hwnd, mem_dc, 0) != 0;
         }
         let byte_len = (w as usize) * (h as usize) * 4;
-        let mut turns = if last_frame_sig.is_none() { BLACK_TURNS } else { 0 };
-        while ok && turns > 0 && is_black(std::slice::from_raw_parts(bits.cast::<u8>(), byte_len)) && DwmFlush() == 0 {
+        let mut turns = if last_frame_sig.is_none() {
+            BLACK_TURNS
+        } else {
+            0
+        };
+        while ok
+            && turns > 0
+            && is_black(std::slice::from_raw_parts(bits.cast::<u8>(), byte_len))
+            && DwmFlush() == 0
+        {
             ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
             turns -= 1;
         }

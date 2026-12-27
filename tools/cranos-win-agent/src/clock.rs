@@ -33,6 +33,7 @@ mod win32 {
     use std::time::{Duration, Instant};
 
     use super::{PAGE, is_wrong, time_of};
+    use crate::proto::ascii_to_utf16_nul;
 
     type Handle = *mut c_void;
 
@@ -68,7 +69,12 @@ mod win32 {
         fn GetSystemTimePreciseAsFileTime(time: *mut u64);
         fn FileTimeToSystemTime(from: *const u64, to: *mut SystemTime) -> i32;
         fn SetSystemTime(time: *const SystemTime) -> i32;
-        fn CreateEventW(rights: *const SecurityAttributes, manual: i32, set: i32, name: *const u16) -> Handle;
+        fn CreateEventW(
+            rights: *const SecurityAttributes,
+            manual: i32,
+            set: i32,
+            name: *const u16,
+        ) -> Handle;
         fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
         fn SetEvent(event: Handle) -> i32;
         fn WaitForSingleObject(object: Handle, millis: u32) -> u32;
@@ -81,7 +87,10 @@ mod win32 {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn StartServiceCtrlDispatcherW(table: *const ServiceEntry) -> i32;
-        fn RegisterServiceCtrlHandlerW(name: *const u16, handler: unsafe extern "system" fn(u32)) -> Handle;
+        fn RegisterServiceCtrlHandlerW(
+            name: *const u16,
+            handler: unsafe extern "system" fn(u32),
+        ) -> Handle;
         fn SetServiceStatus(service: Handle, status: *const ServiceStatus) -> i32;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             text: *const u16,
@@ -95,6 +104,9 @@ mod win32 {
     const EVENT: &str = r"Global\CranOSClock";
     /// The system has all rights. A signed-in program can wake the service and nothing more.
     const RIGHTS: &str = "D:(A;;GA;;;SY)(A;;0x2;;;AU)";
+    const SERVICE_W: [u16; SERVICE.len() + 1] = ascii_to_utf16_nul(SERVICE.as_bytes());
+    const EVENT_W: [u16; EVENT.len() + 1] = ascii_to_utf16_nul(EVENT.as_bytes());
+    const RIGHTS_W: [u16; RIGHTS.len() + 1] = ascii_to_utf16_nul(RIGHTS.as_bytes());
     const EVENT_MODIFY_STATE: u32 = 2;
     /// Between the years 1601 and 1970, in steps of 100 ns.
     const EPOCH: u64 = 116_444_736_000_000_000;
@@ -103,10 +115,6 @@ mod win32 {
 
     static WAKE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     static STOPS: AtomicBool = AtomicBool::new(false);
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
 
     fn right_ns() -> Option<u64> {
         let page = __cpuid(PAGE);
@@ -121,7 +129,9 @@ mod win32 {
     }
 
     fn correct() {
-        let Some(right) = right_ns().filter(|right| is_wrong(own_ns(), *right)) else { return };
+        let Some(right) = right_ns().filter(|right| is_wrong(own_ns(), *right)) else {
+            return;
+        };
         let mut time = SystemTime([0; 8]);
         unsafe {
             if FileTimeToSystemTime(&(right / 100 + EPOCH), &mut time) != 0 {
@@ -134,9 +144,11 @@ mod win32 {
     /// time of the store.
     pub fn wait_until_right() {
         let begin = Instant::now();
-        while right_ns().is_some_and(|right| is_wrong(own_ns(), right)) && begin.elapsed().as_secs() < 1 {
+        while right_ns().is_some_and(|right| is_wrong(own_ns(), right))
+            && begin.elapsed().as_secs() < 1
+        {
             unsafe {
-                let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide(EVENT).as_ptr());
+                let event = OpenEventW(EVENT_MODIFY_STATE, 0, EVENT_W.as_ptr());
                 if event.is_null() {
                     return;
                 }
@@ -164,20 +176,27 @@ mod win32 {
                 inherit: 0,
             };
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide(RIGHTS).as_ptr(), 1, &mut rights.descriptor, null_mut(),
+                RIGHTS_W.as_ptr(),
+                1,
+                &mut rights.descriptor,
+                null_mut(),
             );
             // Without the rights the event has the rights of a service, and only the service uses it.
-            let wake = CreateEventW(&rights, 0, 0, wide(EVENT).as_ptr());
+            let wake = CreateEventW(&rights, 0, 0, EVENT_W.as_ptr());
             LocalFree(rights.descriptor);
             WAKE.store(wake, Ordering::SeqCst);
-            let service = RegisterServiceCtrlHandlerW(wide(SERVICE).as_ptr(), control);
+            let service = RegisterServiceCtrlHandlerW(SERVICE_W.as_ptr(), control);
             let tell = |state| {
                 const OWN_PROCESS: u32 = 0x10;
                 const STOP_AND_SHUTDOWN: u32 = 1 | 4;
                 let status = ServiceStatus {
                     kind: OWN_PROCESS,
                     state,
-                    accepts: if state == RUNNING { STOP_AND_SHUTDOWN } else { 0 },
+                    accepts: if state == RUNNING {
+                        STOP_AND_SHUTDOWN
+                    } else {
+                        0
+                    },
                     exit_code: 0,
                     own_exit_code: 0,
                     check_point: 0,
@@ -202,10 +221,15 @@ mod win32 {
     pub fn serve() {
         const HIGH_PRIORITY_CLASS: u32 = 0x80;
         unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
-        let name = wide(SERVICE);
         let table = [
-            ServiceEntry { name: name.as_ptr(), main: Some(service_main) },
-            ServiceEntry { name: null(), main: None },
+            ServiceEntry {
+                name: SERVICE_W.as_ptr(),
+                main: Some(service_main),
+            },
+            ServiceEntry {
+                name: null(),
+                main: None,
+            },
         ];
         unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
     }

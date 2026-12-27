@@ -12,7 +12,9 @@ mod win32;
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("cranos-win-agent is a Windows interactive-session binary; cross-build with scripts/build_win_agent.sh.");
+    eprintln!(
+        "cranos-win-agent is a Windows interactive-session binary; cross-build with scripts/build_win_agent.sh."
+    );
 }
 
 #[cfg(windows)]
@@ -24,22 +26,24 @@ fn main() {
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::pace::{Pace, TYPING};
-    use cranos_win_agent::reconnect::pause_before_connect;
-    use cranos_win_agent::{clock, look};
     use cranos_win_agent::proto::{
         AGENT_STREAM_MAGIC, CAP_FRAME_REQUEST, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES,
         EV_KEY, EV_RESIZE, EncodedFrame, FrameSignature, GuestSessionState, HostFrame,
         HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP,
         META_OP_UPDATE, OutboundTxQueue, QueuedWinEvent, ResizeAckTracker, WinEventQueue,
-        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_clock, encode_heartbeat_ack,
-        encode_hello, encode_launch_failed, encode_launch_started, encode_run_exited,
-        encode_session_state, encode_win_frame_header_for_caps, encode_win_meta, parse_cli_args,
+        WindowContinuityProof, WindowMetaV2, append_bounded_log_into, copy_c_utf8,
+        encode_clock_bytes, encode_heartbeat_ack_bytes, encode_hello, encode_launch_failed,
+        encode_launch_started_bytes, encode_run_exited_bytes, encode_session_state_bytes,
+        encode_win_frame_header_for_caps, encode_win_meta_bytes, format_log_line_into,
+        parse_cli_args,
     };
+    use cranos_win_agent::reconnect::pause_before_connect;
+    use cranos_win_agent::{clock, look};
 
     use win32::{
         DiscoveredWin, RunTracker, SessionMonitor, SingleInstanceGuard, attach_parent_console,
-        capture_and_encode_window, come_before_programs, dispatch_win_event, enumerate_visible_windows,
-        query_session_identity, release_modifier_keys,
+        capture_and_encode_window, come_before_programs, dispatch_win_event,
+        enumerate_visible_windows, query_session_identity, release_modifier_keys,
     };
 
     struct AgentLogger {
@@ -65,7 +69,8 @@ fn main() {
         }
 
         fn log(&self, msg: &str) {
-            let line = format!("[{:>8}ms] {}", self.start.elapsed().as_millis(), msg);
+            let mut line = String::with_capacity(msg.len() + 16);
+            format_log_line_into(&mut line, self.start.elapsed().as_millis(), msg);
             if self.mirror_stderr {
                 eprintln!("{line}");
             }
@@ -73,9 +78,9 @@ fn main() {
                 if let Some(parent) = p.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let existing = std::fs::read_to_string(p).unwrap_or_default();
-                let next = append_bounded_log(&existing, &line, DEFAULT_MAX_LOG_BYTES);
-                let _ = std::fs::write(p, next);
+                let mut existing = std::fs::read_to_string(p).unwrap_or_default();
+                append_bounded_log_into(&mut existing, &line, DEFAULT_MAX_LOG_BYTES);
+                let _ = std::fs::write(p, existing);
             }
         }
     }
@@ -90,7 +95,9 @@ fn main() {
     let _single_instance = match SingleInstanceGuard::acquire("Local\\CranOSWinAgentV1") {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
-            logger.log("another cranos-win-agent instance is already active in this session; exiting");
+            logger.log(
+                "another cranos-win-agent instance is already active in this session; exiting",
+            );
             return;
         }
         Err(code) => {
@@ -197,7 +204,9 @@ fn main() {
     loop {
         monitor.pump_messages();
         let Ok(mut stream) = TcpStream::connect_timeout(
-            &addr.parse().unwrap_or_else(|_| "10.77.0.1:47701".parse().unwrap()),
+            &addr
+                .parse()
+                .unwrap_or_else(|_| "10.77.0.1:47701".parse().unwrap()),
             Duration::from_secs(2),
         ) else {
             std::thread::sleep(Duration::from_millis(backoff_ms));
@@ -227,7 +236,7 @@ fn main() {
         }
 
         let mut tx_queue = OutboundTxQueue::new();
-        tx_queue.push_control(AGENT_STREAM_MAGIC.to_vec());
+        tx_queue.push_control_slice(&AGENT_STREAM_MAGIC);
         tx_queue.push_control(encode_hello(
             win_session_id,
             user_sid_hash,
@@ -238,6 +247,12 @@ fn main() {
 
         let mut decoder = HostFrameDecoder::new();
         let mut event_queue = WinEventQueue::new();
+        let mut event_batch: Vec<QueuedWinEvent> = Vec::with_capacity(DEFAULT_EVENT_BATCH_LIMIT);
+        let mut mod_rel_buf: Vec<u32> = Vec::with_capacity(8);
+        let mut completed_buf: Vec<(u64, u64, CompletedCapture)> = Vec::with_capacity(16);
+        let mut candidates_buf: Vec<(u32, u64)> = Vec::with_capacity(16);
+        let mut seen_hwnds: HashSet<u64> = HashSet::with_capacity(16);
+        let mut gone_hwnds: Vec<u64> = Vec::with_capacity(8);
         let mut rx_buf = [0u8; 32 * 1024];
         let mut hello_acked = false;
         let mut host_caps: u32 = 0;
@@ -276,7 +291,7 @@ fn main() {
                         logger.log(&format!(
                             "hello acked gen={agent_gen} caps={caps:#x} initial_state={st:?}"
                         ));
-                        tx_queue.push_control(encode_session_state(
+                        tx_queue.push_control_slice(&encode_session_state_bytes(
                             st,
                             win_session_id,
                             user_sid_hash,
@@ -333,25 +348,30 @@ fn main() {
                         exe_path,
                         args,
                         working_dir,
-                    } => match { clock::wait_until_right(); runs.launch_app(run_id, &exe_path, &args, &working_dir) } {
+                    } => match {
+                        clock::wait_until_right();
+                        runs.launch_app(run_id, &exe_path, &args, &working_dir)
+                    } {
                         Ok(pid) => {
-                            tx_queue.push_control(encode_clock(clock::own_ns() / 1_000_000));
+                            tx_queue.push_control_slice(&encode_clock_bytes(
+                                clock::own_ns() / 1_000_000,
+                            ));
                             logger.log(&format!(
                                 "launched run_id={run_id} pid={pid} exe={exe_path}"
                             ));
-                            tx_queue.push_control(encode_launch_started(req_id, run_id, pid));
+                            tx_queue.push_control_slice(&encode_launch_started_bytes(
+                                req_id, run_id, pid,
+                            ));
                         }
                         Err((code, msg)) => {
                             logger.log(&format!(
                                 "launch failed run_id={run_id} exe={exe_path} code={code}: {msg}"
                             ));
-                            tx_queue.push_control(encode_launch_failed(
-                                req_id, run_id, code, &msg,
-                            ));
+                            tx_queue.push_control(encode_launch_failed(req_id, run_id, code, &msg));
                         }
                     },
                     HostFrame::Heartbeat { millis } => {
-                        tx_queue.push_control(encode_heartbeat_ack(millis));
+                        tx_queue.push_control_slice(&encode_heartbeat_ack_bytes(millis));
                     }
                     HostFrame::HeartbeatAck { .. } => {}
                     HostFrame::Look { dark } => look::show(dark),
@@ -375,27 +395,29 @@ fn main() {
                         tw.resize.reset();
                     }
                 }
-                tx_queue.push_control(encode_session_state(
+                tx_queue.push_control_slice(&encode_session_state_bytes(
                     cur_state,
                     win_session_id,
                     user_sid_hash,
                 ));
             }
             if !hello_acked || cur_state != GuestSessionState::DesktopReadyUnlocked {
-                let mod_rel = event_queue.take_all_modifier_releases();
-                if !mod_rel.is_empty() {
-                    release_modifier_keys(&mod_rel);
+                event_queue.take_all_modifier_releases_into(&mut mod_rel_buf);
+                if !mod_rel_buf.is_empty() {
+                    release_modifier_keys(&mod_rel_buf);
                 }
             } else {
                 // 2b. Dispatch one ordered event batch per tick (pacing modifier transitions
                 //     cleanly across 4 ms ticks so WinUI/RichEdit queues observe accurate live
                 //     modifier state, and accounting held modifiers strictly on successful
                 //     SendInput dispatch).
-                for ev in event_queue.pop_tick_batch_at(
+                event_queue.pop_tick_batch_into(
                     DEFAULT_EVENT_BATCH_LIMIT,
                     Instant::now(),
                     mod_release_dwell,
-                ) {
+                    &mut event_batch,
+                );
+                for &ev in &event_batch {
                     if let Some(&hwnd) = hwnd_by_local.get(&ev.local_win_id)
                         && let Some(tw) = windows_by_hwnd.get_mut(&hwnd)
                         && tw.host_token != 0
@@ -443,7 +465,7 @@ fn main() {
                 if last_enum.elapsed() >= Duration::from_millis(50) {
                     last_enum = Instant::now();
                     for (rid, exit_code) in runs.reap_exited() {
-                        tx_queue.push_control(encode_run_exited(rid, exit_code));
+                        tx_queue.push_control_slice(&encode_run_exited_bytes(rid, exit_code));
                     }
 
                     let pid_map = runs.pid_to_run_map();
@@ -452,23 +474,28 @@ fn main() {
                         enumerate_visible_windows(&pid_map, include_unmanaged);
                     // Ensure owners are mapped before owned modal dialogs so parent_local_id resolves.
                     discovered.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
-                    let seen: HashSet<u64> = discovered.iter().map(|d| d.hwnd).collect();
+                    seen_hwnds.clear();
+                    seen_hwnds.extend(discovered.iter().map(|d| d.hwnd));
 
                     // Unmap disappeared windows.
-                    let gone: Vec<u64> = windows_by_hwnd
-                        .keys()
-                        .copied()
-                        .filter(|h| !seen.contains(h))
-                        .collect();
-                    for h in gone {
+                    gone_hwnds.clear();
+                    gone_hwnds.extend(
+                        windows_by_hwnd
+                            .keys()
+                            .copied()
+                            .filter(|h| !seen_hwnds.contains(h)),
+                    );
+                    for &h in &gone_hwnds {
                         if let Some(tw) = windows_by_hwnd.remove(&h) {
                             hwnd_by_local.remove(&tw.local_win_id);
                             capture_pool.remove_key(h);
                             tx_queue.drop_window_frames(tw.local_win_id);
-                            let mod_rel =
-                                event_queue.take_window_modifier_releases(tw.local_win_id);
-                            if !mod_rel.is_empty() {
-                                release_modifier_keys(&mod_rel);
+                            event_queue.take_window_modifier_releases_into(
+                                tw.local_win_id,
+                                &mut mod_rel_buf,
+                            );
+                            if !mod_rel_buf.is_empty() {
+                                release_modifier_keys(&mod_rel_buf);
                             }
                             if tw.host_token != 0 {
                                 let meta = WindowMetaV2 {
@@ -483,7 +510,8 @@ fn main() {
                                     title: [0u8; 64],
                                     app_id: [0u8; 48],
                                 };
-                                tx_queue.push_control(encode_win_meta(&meta, tw.proof));
+                                tx_queue
+                                    .push_control_slice(&encode_win_meta_bytes(&meta, tw.proof));
                             }
                         }
                     }
@@ -499,7 +527,8 @@ fn main() {
                         };
                         // `PrintWindow` captures the full Win32 decorated window frame, so mark
                         // `META_FLAG_CSD` to avoid double titlebars and cursor-coordinate offset.
-                        let flags = META_FLAG_CSD | if d.resizable { META_FLAG_RESIZABLE } else { 0 };
+                        let flags =
+                            META_FLAG_CSD | if d.resizable { META_FLAG_RESIZABLE } else { 0 };
                         if let Some(tw) = windows_by_hwnd.get_mut(&d.hwnd) {
                             if tw.host_token == 0 {
                                 if !tw.map_sent {
@@ -516,14 +545,16 @@ fn main() {
                                         title: copy_c_utf8(&d.title),
                                         app_id: copy_c_utf8(&d.app_id),
                                     };
-                                    tx_queue.push_control(encode_win_meta(&meta, d.proof));
+                                    tx_queue
+                                        .push_control_slice(&encode_win_meta_bytes(&meta, d.proof));
                                 }
                             } else if tw.title != d.title
                                 || tw.modal_scope != d.modal_scope
                                 || tw.parent_local_id != parent_local
                                 || tw.kind != d.kind
                             {
-                                tw.title = d.title.clone();
+                                tw.title.clear();
+                                tw.title.push_str(&d.title);
                                 tw.modal_scope = d.modal_scope;
                                 tw.parent_local_id = parent_local;
                                 tw.kind = d.kind;
@@ -539,7 +570,7 @@ fn main() {
                                     title: copy_c_utf8(&d.title),
                                     app_id: copy_c_utf8(&d.app_id),
                                 };
-                                tx_queue.push_control(encode_win_meta(&meta, d.proof));
+                                tx_queue.push_control_slice(&encode_win_meta_bytes(&meta, d.proof));
                             }
                         } else {
                             let local_id = ((d.proof.win_token_prop & 0xFFFF_FFFF) as u32).max(1);
@@ -555,7 +586,7 @@ fn main() {
                                 title: copy_c_utf8(&d.title),
                                 app_id: copy_c_utf8(&d.app_id),
                             };
-                            tx_queue.push_control(encode_win_meta(&meta, d.proof));
+                            tx_queue.push_control_slice(&encode_win_meta_bytes(&meta, d.proof));
                             hwnd_by_local.insert(local_id, d.hwnd);
                             windows_by_hwnd.insert(
                                 d.hwnd,
@@ -591,29 +622,26 @@ fn main() {
                     let now = Instant::now();
                     let typing = !event_queue.is_empty();
                     let tx_busy = tx_queue.queued_frame_bytes() >= 512 * 1024;
-                    let mut candidates: Vec<(u32, u64)> = windows_by_hwnd
-                        .iter()
-                        .filter_map(|(&hwnd, tw)| {
-                            let needs_ack = tw.resize.needs_ack();
-                            if tw.host_token == 0
-                                || (!needs_ack
-                                    && now.duration_since(tw.last_capture_submit)
-                                        < if typing { TYPING } else { tw.pace.pause() })
-                            {
-                                return None;
-                            }
-                            if !needs_ack && tx_busy && tx_queue.has_queued_frame_for(tw.local_win_id)
-                            {
-                                return None;
-                            }
-                            Some((tw.local_win_id, hwnd))
-                        })
-                        .collect();
-                    candidates.sort_unstable_by_key(|&(id, _)| id);
-                    if !candidates.is_empty() {
-                        let start = capture_rr_cursor % candidates.len();
-                        candidates.rotate_left(start);
-                        for &(_id, hwnd) in &candidates {
+                    candidates_buf.clear();
+                    candidates_buf.extend(windows_by_hwnd.iter().filter_map(|(&hwnd, tw)| {
+                        let needs_ack = tw.resize.needs_ack();
+                        if tw.host_token == 0
+                            || (!needs_ack
+                                && now.duration_since(tw.last_capture_submit)
+                                    < if typing { TYPING } else { tw.pace.pause() })
+                        {
+                            return None;
+                        }
+                        if !needs_ack && tx_busy && tx_queue.has_queued_frame_for(tw.local_win_id) {
+                            return None;
+                        }
+                        Some((tw.local_win_id, hwnd))
+                    }));
+                    candidates_buf.sort_unstable_by_key(|&(id, _)| id);
+                    if !candidates_buf.is_empty() {
+                        let start = capture_rr_cursor % candidates_buf.len();
+                        candidates_buf.rotate_left(start);
+                        for &(_id, hwnd) in &candidates_buf {
                             let Some(tw) = windows_by_hwnd.get_mut(&hwnd) else {
                                 continue;
                             };
@@ -647,7 +675,8 @@ fn main() {
 
                 // 5. Drain worker-encoded frames in O(1) on the main loop (zero pixel hashing,
                 //    RLE encoding, or payload copy) and enqueue into the bounded TX queue.
-                for (hwnd, _seq, comp) in capture_pool.drain_completed() {
+                capture_pool.drain_completed_into(&mut completed_buf);
+                for (hwnd, _seq, comp) in completed_buf.drain(..) {
                     if last_state != Some(GuestSessionState::DesktopReadyUnlocked)
                         || comp.epoch != capture_epoch
                     {
@@ -697,7 +726,10 @@ fn main() {
                 } else {
                     256 * 1024
                 };
-                if tx_queue.flush_nonblocking(&mut stream, flush_budget).is_err() {
+                if tx_queue
+                    .flush_nonblocking(&mut stream, flush_budget)
+                    .is_err()
+                {
                     break 'conn;
                 }
             }
@@ -707,9 +739,9 @@ fn main() {
 
         capture_epoch = capture_epoch.wrapping_add(1).max(1);
         capture_pool.clear_completed();
-        let mod_rel = event_queue.take_all_modifier_releases();
-        if !mod_rel.is_empty() {
-            release_modifier_keys(&mod_rel);
+        event_queue.take_all_modifier_releases_into(&mut mod_rel_buf);
+        if !mod_rel_buf.is_empty() {
+            release_modifier_keys(&mod_rel_buf);
         }
         logger.log("gateway connection closed; reconnecting");
         std::thread::sleep(pause_before_connect(connected.elapsed()));

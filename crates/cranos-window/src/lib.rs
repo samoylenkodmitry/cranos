@@ -1,6 +1,8 @@
 //! Encode the physical key separately from the text produced by the layout.
 //! Each message has two 24-bit fields. The wire identifiers follow the USB
 //! keyboard usage page. No Cranpose enum discriminant crosses the boundary.
+#![forbid(unsafe_code)]
+
 use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 
 const KEYS: &[(u8, Key)] = &[
@@ -127,6 +129,7 @@ fn usage_code(key: Key) -> u8 {
 }
 
 /// Encodes a [`KeyEvent`] into the two wire words `(scalar, packed)` using O(1) key lookup.
+#[inline]
 pub fn encode(event: &KeyEvent) -> Option<(u32, u32)> {
     let code = usage_code(event.key());
     let text = event.text();
@@ -155,6 +158,7 @@ pub fn encode(event: &KeyEvent) -> Option<(u32, u32)> {
 }
 
 /// Decodes wire key words into structured components with zero heap allocations.
+#[inline]
 pub fn decode_parts(
     scalar: u32,
     packed: u32,
@@ -191,7 +195,44 @@ pub fn decode_parts(
     Some((key, ch, modifiers, kind))
 }
 
+/// Decodes wire key words `(scalar, packed)` into a reusable `text_out` scratch buffer with
+/// zero steady-state heap allocations.
+#[inline]
+pub fn decode_into(
+    scalar: u32,
+    packed: u32,
+    text_out: &mut String,
+) -> Option<(Key, Modifiers, KeyEventType)> {
+    let (key, ch, modifiers, kind) = decode_parts(scalar, packed)?;
+    text_out.clear();
+    if let Some(c) = ch {
+        let mut utf8 = [0u8; 4];
+        text_out.push_str(c.encode_utf8(&mut utf8));
+    }
+    Some((key, modifiers, kind))
+}
+
+/// Decodes a batch of wire key words into `out` reusing capacity; returns the number of rejected
+/// invalid entries.
+#[inline]
+pub fn decode_parts_batch_into(
+    wire: &[(u32, u32)],
+    out: &mut Vec<(Key, Option<char>, Modifiers, KeyEventType)>,
+) -> usize {
+    out.clear();
+    let mut rejected = 0usize;
+    for &(scalar, packed) in wire {
+        if let Some(parts) = decode_parts(scalar, packed) {
+            out.push(parts);
+        } else {
+            rejected += 1;
+        }
+    }
+    rejected
+}
+
 /// Decodes wire key words `(scalar, packed)` into a [`KeyEvent`] using an O(1) lookup table.
+#[inline]
 pub fn decode(scalar: u32, packed: u32) -> Option<KeyEvent> {
     let (key, ch, modifiers, kind) = decode_parts(scalar, packed)?;
     let text = match ch {

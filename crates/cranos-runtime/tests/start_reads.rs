@@ -179,15 +179,18 @@ fn the_memory_has_a_limit() {
     let fill = |ahead: &mut Ahead| core::iter::from_fn(|| answer(ahead).then_some(())).count();
     assert_eq!(fill(&mut ahead), 64);
 
-    // The program reads three whole pieces and a part of another one. Four new pieces take their place.
+    // The program reads three whole pieces, almost all of another one, and a small part of one more. The fifth
+    // one stays, because the program still reads it.
     for n in 0..3 {
         assert_eq!(ahead.read(piece(n), PIECE as usize), Answer::Data(disk(piece(n), PIECE as usize)));
     }
-    assert_eq!(ahead.read(piece(3), 4096), Answer::Data(disk(piece(3), 4096)));
+    assert_eq!(ahead.read(piece(3), 1000 << 10), Answer::Data(disk(piece(3), 1000 << 10)));
+    assert_eq!(ahead.read(piece(4), 4096), Answer::Data(disk(piece(4), 4096)));
     assert_eq!(fill(&mut ahead), 4);
     assert_eq!(ahead.read(piece(3), 4096), Answer::None);
+    assert_eq!(ahead.read(piece(4), 4096), Answer::Data(disk(piece(4), 4096)));
 
-    // The program waits for a later piece. The oldest one without any use leaves for it.
+    // The program waits for a later piece. The oldest one in use leaves for it.
     assert_eq!(ahead.read(piece(90), 4096), Answer::Soon);
     assert!(answer(&mut ahead));
     assert_eq!(ahead.read(piece(90), 4096), Answer::Data(disk(piece(90), 4096)));
@@ -195,14 +198,20 @@ fn the_memory_has_a_limit() {
     assert_eq!(ahead.read(piece(5), 4096), Answer::Data(disk(piece(5), 4096)));
 }
 
+/// The storage service has the data in memory, so it answers faster than the program reads.
 #[test]
 fn a_long_start_gets_all_its_data_from_the_memory() {
     let list = reads(&(0..200).map(|n| (2 * n * PIECE, 900 << 10)).collect::<Vec<_>>());
     let mut ahead = Ahead::new(&list, 1000 * PIECE);
-    for n in 0..200 {
-        while answer(&mut ahead) {}
-        // The program leaves the last block of each piece out.
-        assert_eq!(ahead.read(2 * n * PIECE, 896 << 10), Answer::Data(disk(2 * n * PIECE, 896 << 10)));
+    // The program reads two pieces in turn and leaves the last blocks of each one out.
+    for pair in 0..100 {
+        for step in 0..7 {
+            for n in [2 * pair, 2 * pair + 1] {
+                while answer(&mut ahead) {}
+                let at = 2 * n * PIECE + step * (128 << 10);
+                assert_eq!(ahead.read(at, 124 << 10), Answer::Data(disk(at, 124 << 10)));
+            }
+        }
     }
-    assert_eq!(ahead.given().0, 200);
+    assert_eq!(ahead.given().0, 1400);
 }

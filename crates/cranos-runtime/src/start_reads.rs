@@ -193,6 +193,11 @@ impl Held {
     fn is_used(&self) -> bool {
         self.unread < self.data.len()
     }
+
+    /// The rest is probably a gap between two parts.
+    fn is_finished(&self) -> bool {
+        self.is_used() && self.unread as u64 <= 2 * GAP
+    }
 }
 
 /// The answer to a read of the program.
@@ -238,15 +243,15 @@ impl Ahead {
         self.asked.as_ref().map(|part| (part.start, len))
     }
 
-    /// The rest of a piece that the program has used leaves first. It is often only a gap between two parts.
-    /// A piece without any use leaves only when the program waits for another one. The storage service still
-    /// has the data.
+    /// A finished piece leaves first. Another piece leaves only when the program waits for a part that is not
+    /// here. The storage service still has the data.
     fn make_room(&mut self, len: usize) -> bool {
         while self.held_bytes + len > MOST_HELD {
-            let used = self.held.iter().position(Held::is_used);
-            let Some(old) = used.or(self.is_wanted.then_some(0)).and_then(|index| self.held.remove(index)) else {
-                return false;
-            };
+            let mut old = self.held.iter().position(Held::is_finished);
+            if old.is_none() && self.is_wanted {
+                old = self.held.iter().position(Held::is_used).or(Some(0));
+            }
+            let Some(old) = old.and_then(|index| self.held.remove(index)) else { return false };
             self.held_bytes -= old.data.len();
         }
         true

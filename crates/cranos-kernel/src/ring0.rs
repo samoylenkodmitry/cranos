@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use cranos_runtime::kernel_audio_acpi_native_hotpath::write_ring0_fault_err_into;
 use cranos_runtime::kernel_services_hotpath::{
@@ -41,29 +42,37 @@ pub struct GpuDeviceInfo {
     pub bar0_mapped_uc: bool,
 }
 
-static mut GPU_DEVICES: Vec<GpuDeviceInfo> = Vec::new();
+static GPU_DEVICES: OnceLock<Vec<GpuDeviceInfo>> = OnceLock::new();
 
 #[inline]
 unsafe fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags))
+    };
 }
 
 #[inline]
 unsafe fn inl(port: u16) -> u32 {
     let val: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags))
+    };
     val
 }
 
 #[inline]
 unsafe fn outw(port: u16, val: u16) {
-    unsafe { asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags))
+    };
 }
 
 #[inline]
 unsafe fn inw(port: u16) -> u16 {
     let val: u16;
-    unsafe { asm!("in ax, dx", in("dx") port, out("ax") val, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") val, options(nomem, nostack, preserves_flags))
+    };
     val
 }
 
@@ -120,7 +129,13 @@ pub fn pci_read32_ext(bus: u8, dev: u8, func: u8, offset: u16) -> u32 {
 }
 
 /// Writes a 32-bit PCI/PCIe config dword across legacy or ECAM space (requires F8 Ring-0 unlock).
-pub fn pci_write32_ext(bus: u8, dev: u8, func: u8, offset: u16, val: u32) -> Result<(), &'static str> {
+pub fn pci_write32_ext(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u16,
+    val: u32,
+) -> Result<(), &'static str> {
     if offset < 256 {
         return pci_write32(bus, dev, func, offset as u8, val);
     }
@@ -223,7 +238,7 @@ pub fn init(pml4_phys: u64) {
     }
 
     // Discover PCIe GPUs (class 0x03) and map BAR0 as UC for safe live register reads.
-    let mut gpus = Vec::new();
+    let mut gpus = Vec::with_capacity(2);
     for d in crate::pci::devices() {
         if d.class == 0x03 {
             let bar0 = read_pci_bar(d.bus, d.dev, d.func, 0x10);
@@ -267,9 +282,7 @@ pub fn init(pml4_phys: u64) {
             });
         }
     }
-    unsafe {
-        GPU_DEVICES = gpus;
-    }
+    let _ = GPU_DEVICES.set(gpus);
 
     self_test_fault_trampoline();
 }
@@ -319,7 +332,10 @@ fn self_test_fault_trampoline() {
             );
         }
         other => {
-            kprintln!("[ring0] WARNING: fault trampoline self-test unexpected: {:?}", other);
+            kprintln!(
+                "[ring0] WARNING: fault trampoline self-test unexpected: {:?}",
+                other
+            );
         }
     }
 }
@@ -492,11 +508,11 @@ pub fn cpuid_read(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 }
 
 pub fn gpu_devices() -> Vec<GpuDeviceInfo> {
-    unsafe { (*(&raw const GPU_DEVICES)).clone() }
+    GPU_DEVICES.get().cloned().unwrap_or_default()
 }
 
 pub fn primary_gpu_bars() -> Option<(u64, u64, u64)> {
-    let gpus = unsafe { &*(&raw const GPU_DEVICES) };
+    let gpus = GPU_DEVICES.get()?;
     let g = gpus
         .iter()
         .find(|g| g.vendor == 0x10DE)
@@ -505,7 +521,7 @@ pub fn primary_gpu_bars() -> Option<(u64, u64, u64)> {
 }
 
 pub fn gpu_report() -> String {
-    let gpus = unsafe { &*(&raw const GPU_DEVICES) };
+    let gpus = GPU_DEVICES.get().map_or(&[][..], Vec::as_slice);
     if gpus.is_empty() {
         return String::from("no PCI display/GPU devices detected");
     }
@@ -595,7 +611,9 @@ pub fn exec_x86(
     }
     let bytes = assemble_x86_64(code)?;
     if bytes.len() > JIT_ARENA_SIZE - 16 {
-        return Err(String::from("assembled code exceeds 256 KiB JIT_CODE_ARENA"));
+        return Err(String::from(
+            "assembled code exceeds 256 KiB JIT_CODE_ARENA",
+        ));
     }
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), arena as *mut u8, bytes.len());

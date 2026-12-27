@@ -43,9 +43,7 @@ use crate::vram_arbiter;
 /// ESP crash-mark path written before native GSP auto-start touches hardware and removed on success.
 pub const CRASH_MARK_PATH: &str = "/esp/EFI/cranos/GSP.TRY";
 
-/// Cached result of probing `gpu-service` boot assets (`0 = unknown, 1 = absent, 2 = available`).
 static GPU_SERVICE_IMAGE_AVAIL: AtomicU8 = AtomicU8::new(0);
-/// Cached result of `iommu::probe_ivrs().is_ok()` (`0 = unknown, 1 = absent, 2 = present`).
 static IVRS_AVAIL: AtomicU8 = AtomicU8::new(0);
 
 /// Returns the cached `gpu-service` image/asset probe result, or `None` if not yet probed.
@@ -98,10 +96,8 @@ fn ivrs_available_cached() -> bool {
 pub fn host_capabilities(gpu_service_image_available: bool) -> GpuHostCapabilities {
     let has_supported_gpu = nvgpu::has_supported_gpu();
     let is_hypervisor = power::snapshot().is_hypervisor;
-    let iommu_available = !is_hypervisor
-        && has_supported_gpu
-        && !iommu::is_quarantined()
-        && ivrs_available_cached();
+    let iommu_available =
+        !is_hypervisor && has_supported_gpu && !iommu::is_quarantined() && ivrs_available_cached();
     GpuHostCapabilities {
         total_ram_bytes: mem::stats().total_bytes as u64,
         has_supported_gpu,
@@ -224,16 +220,17 @@ impl GspAutoStart {
         boot_autostart_gpu_pending: bool,
         shared: &Rc<RefCell<UiShared>>,
     ) -> bool {
+        // Fast path for steady-state desktop frames: avoid moving the large AutoStartPhase enum
+        // twice per tick once startup has reached its terminal Done state.
+        if let AutoStartPhase::Done(reason) = self.phase {
+            if matches!(reason, "previous_crash_mark" | "init_failed") && nvgpu::is_ready() {
+                self.begin_clear_crash_mark(reason);
+            }
+            return false;
+        }
         let phase = core::mem::replace(&mut self.phase, AutoStartPhase::Done("stopped"));
         match phase {
-            AutoStartPhase::Done(reason) => {
-                if matches!(reason, "previous_crash_mark" | "init_failed") && nvgpu::is_ready() {
-                    self.begin_clear_crash_mark(reason);
-                    return false;
-                }
-                self.phase = AutoStartPhase::Done(reason);
-                false
-            }
+            AutoStartPhase::Done(_) => unreachable!(),
             AutoStartPhase::Waiting {
                 desktop_ready_ns,
                 mut image_probe_started,
@@ -317,8 +314,8 @@ impl GspAutoStart {
                     !matches!(mode, GpuStartupMode::SharedGpuService) || shared_service_failed;
                 if need_native_path && !crash_mark_checked && startup_done {
                     crash_mark_checked = true;
-                    crash_mark_present = fat32::read_file(CRASH_MARK_PATH, 16)
-                        .is_ok_and(|bytes| !bytes.is_empty());
+                    crash_mark_present =
+                        fat32::read_file(CRASH_MARK_PATH, 16).is_ok_and(|bytes| !bytes.is_empty());
                     if crash_mark_present {
                         kprintln!(
                             "[nvgpu] auto-start skipped: previous attempt left crash mark {}",
@@ -495,9 +492,8 @@ impl GspAutoStart {
                         CRASH_MARK_PATH,
                         err
                     );
-                    self.phase = AutoStartPhase::Done(
-                        cancelled_reason.unwrap_or("crash_mark_write_failed"),
-                    );
+                    self.phase =
+                        AutoStartPhase::Done(cancelled_reason.unwrap_or("crash_mark_write_failed"));
                     return false;
                 }
                 if let Some(reason) = cancelled_reason {

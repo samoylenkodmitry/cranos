@@ -195,7 +195,12 @@ pub fn configure_pat_wc() {
 /// Splits any 1 GiB page containing `phys..phys+size` into 2 MiB pages inside
 /// the identity map and applies `cache_bits` (e.g. `1 << 3` = PWT for PAT1=WC,
 /// or `(1 << 3) | (1 << 4)` = PWT|PCD for PAT3=UC). Return false without memory for a table.
-pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache_bits: u64) -> bool {
+pub fn set_identity_range_cache_attr(
+    pml4_phys: u64,
+    phys: u64,
+    size: u64,
+    cache_bits: u64,
+) -> bool {
     if pml4_phys == 0 || size == 0 {
         return false;
     }
@@ -235,8 +240,8 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
                 };
                 let pd = &mut *(pd_phys as *mut [u64; 512]);
                 let gib_base = ((i4 as u64) << 39) | ((i3 as u64) << 30);
-                for m in 0..512usize {
-                    pd[m] = (gib_base | ((m as u64) << 21)) | PRESENT | WRITABLE | HUGE;
+                for (m, slot) in pd.iter_mut().enumerate() {
+                    *slot = (gib_base | ((m as u64) << 21)) | PRESENT | WRITABLE | HUGE;
                 }
                 pdpt[i3] = pd_phys | PRESENT | WRITABLE;
             }
@@ -250,7 +255,6 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
             }
             addr += 2 << 20;
         }
-
     }
     reload_page_tables();
     true
@@ -268,13 +272,18 @@ pub fn reload_page_tables() {
 pub const PAT_WC_BITS: u64 = 1 << 3; // PWT=1, PCD=0, PAT=0 -> PAT1 = WC
 pub const PAT_UC_BITS: u64 = (1 << 3) | (1 << 4); // PWT=1, PCD=1, PAT=0 -> PAT3 = UC
 
-/// The time since the boot. The second line replaces the first one after the measurement of the rate.
-/// Nothing changes a line in use, so every core reads three numbers that belong together.
 static CLOCK: [ClockLine; 2] = [ClockLine::new(), ClockLine::new()];
 static CORRECTED: AtomicBool = AtomicBool::new(false);
-static RATE: SpinMutex<Measurement> =
-    SpinMutex::new(Measurement { source: "", agree: true, port: 0, check: None, next_ns: 0, timer_hz: 0, result: "waits" });
-/// Time between two readings. The first two can already be good enough.
+static RATE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RATE: SpinMutex<Measurement> = SpinMutex::new(Measurement {
+    source: "",
+    agree: true,
+    port: 0,
+    check: None,
+    next_ns: 0,
+    timer_hz: 0,
+    result: "waits",
+});
 const RATE_STEP_NS: u64 = 50_000_000;
 
 struct ClockLine {
@@ -285,7 +294,11 @@ struct ClockLine {
 
 impl ClockLine {
     const fn new() -> Self {
-        Self { tsc: AtomicU64::new(0), ns: AtomicU64::new(0), hz: AtomicU64::new(2_500_000_000) }
+        Self {
+            tsc: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+            hz: AtomicU64::new(2_500_000_000),
+        }
     }
 
     #[inline]
@@ -304,17 +317,12 @@ impl ClockLine {
     }
 }
 
-/// See [`cranos_runtime::clock_rate`].
 struct Measurement {
-    /// The origin of the first rate.
     source: &'static str,
-    /// The first rate comes from the processor, or two measurements agreed on it.
     agree: bool,
     port: u16,
-    /// A guest waits for the end of the check, so all guests of a boot know one rate.
     check: Option<Check>,
     next_ns: u64,
-    /// The last result of the ACPI timer, or zero.
     timer_hz: u64,
     result: &'static str,
 }
@@ -329,8 +337,6 @@ pub fn hypervisor_lapic_div16_hz() -> Option<u64> {
     (hz > 0).then_some(hz)
 }
 
-/// Measures the TSC for 2 ms. Returns `None` when the timer does not end, and zero after a pause at the
-/// start.
 fn calibrate_tsc_pit() -> Option<u64> {
     // Use PIT channel 2 one-shot for ~2 ms (2386 ticks at 1_193_182 Hz = 0.04% resolution).
     const PIT_HZ: u64 = 1_193_182;
@@ -385,7 +391,7 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
     if hz == 0 && max_leaf >= 0x16 {
         let r = __cpuid(0x16);
         let base_mhz = (r.eax & 0xFFFF) as u64;
-        if base_mhz >= 400 && base_mhz <= 10_000 {
+        if (400..=10_000).contains(&base_mhz) {
             source = "base_mhz";
             hz = base_mhz * 1_000_000;
         }
@@ -436,18 +442,28 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
     }
     // Fallback: calibrate directly against PIT channel 2 (2 ms one-shot).
     let mut agree = true;
-    if hz < 400_000_000 || hz > 10_000_000_000 {
+    if !(400_000_000..=10_000_000_000).contains(&hz) {
         let mut tries = 0;
         let first = First::find(|| {
             tries += 1;
             calibrate_tsc_pit()
         });
         source = if first.is_some() { "pit" } else { "fallback" };
-        First { hz, agree } = first.unwrap_or(First { hz: 3_500_000_000, agree: false });
-        kprintln!("[clock] TSC {:.3} MHz from {source}, tries={tries} agree={agree}", hz as f64 / 1e6);
+        First { hz, agree } = first.unwrap_or(First {
+            hz: 3_500_000_000,
+            agree: false,
+        });
+        kprintln!(
+            "[clock] TSC {:.3} MHz from {source}, tries={tries} agree={agree}",
+            hz as f64 / 1e6
+        );
     }
 
-    CLOCK[0].set(Clock { tsc: unsafe { _rdtsc() }, ns: 0, hz });
+    CLOCK[0].set(Clock {
+        tsc: unsafe { _rdtsc() },
+        ns: 0,
+        hz,
+    });
     let mut rate = RATE.lock();
     (rate.source, rate.agree) = (source, agree);
     (hz, source)
@@ -502,8 +518,6 @@ pub fn finish(goal: Goal) -> ! {
 
 const OFF_BY_HAND: &str = "Everything is saved.\nHold the power button to turn the computer off.";
 
-/// The end of the session has waited for the settings already. Another caller, or a change in the last
-/// moment, waits here.
 fn save_settings() {
     if !crate::vr_captures::finish(30_000_000_000) {
         kprintln!("[reboot] some pictures or recordings are not on the disk");
@@ -513,7 +527,6 @@ fn save_settings() {
     }
 }
 
-/// Stops all controllers with DMA and gives the fans back to the firmware.
 fn stop_devices() {
     crate::wifi::shutdown_for_reboot();
     crate::net::shutdown_for_reboot();
@@ -525,11 +538,12 @@ fn stop_devices() {
     crate::power::restore_auto_fans();
 }
 
-/// Triggers a reset by the firmware (ACPI FADT `RESET_REG`), PCI `0xCF9`, `i8042` or a triple fault.
 fn reset() -> ! {
     match crate::acpi::fadt_reset_info() {
         Some((space, addr, val)) => {
-            kprintln!("[reboot] DMA quiesced; reset via ACPI FADT space={space} addr={addr:#x} val={val:#x}");
+            kprintln!(
+                "[reboot] DMA quiesced; reset via ACPI FADT space={space} addr={addr:#x} val={val:#x}"
+            );
         }
         None => kprintln!("[reboot] DMA quiesced; reset via PCI 0xCF9"),
     }
@@ -590,7 +604,11 @@ fn read_timer(port: u16) -> Reading {
     Reading::best(|| {
         let before = unsafe { _rdtsc() };
         let timer = unsafe { crate::pci::inl(port) };
-        Reading { before, timer, after: unsafe { _rdtsc() } }
+        Reading {
+            before,
+            timer,
+            after: unsafe { _rdtsc() },
+        }
     })
 }
 
@@ -600,15 +618,25 @@ pub fn begin_rate(port: Option<u16>) {
     rate.check = port.map(|port| Check::new(tsc_hz(), read_timer(port)));
     rate.port = port.unwrap_or(0);
     rate.next_ns = now_nanos() + RATE_STEP_NS;
-    rate.result = if port.is_some() { "runs" } else { "no ACPI timer" };
+    rate.result = if port.is_some() {
+        "runs"
+    } else {
+        "no ACPI timer"
+    };
+    RATE_ACTIVE.store(rate.check.is_some(), Ordering::Release);
 }
 
 /// Corrects the rate as soon as the measurement is good enough. The main loop calls it in each pass.
 pub fn poll_rate() {
+    if !RATE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let now = now_nanos();
     let mut rate = RATE.lock();
     let (port, next_ns) = (rate.port, rate.next_ns);
-    let Some(check) = rate.check.as_mut().filter(|_| now >= next_ns) else { return };
+    let Some(check) = rate.check.as_mut().filter(|_| now >= next_ns) else {
+        return;
+    };
     let result = check.add(read_timer(port));
     rate.next_ns = now + RATE_STEP_NS;
     let first = tsc_hz();
@@ -649,11 +677,12 @@ pub fn poll_rate() {
         }
     }
     rate.check = None;
+    RATE_ACTIVE.store(false, Ordering::Release);
 }
 
 /// Waits until the rate is final. A guest keeps the rate of its start.
 pub async fn final_rate() {
-    while RATE.lock().check.is_some() {
+    while RATE_ACTIVE.load(Ordering::Acquire) {
         poll_rate();
         cranos_runtime::checkpoint().await;
     }
@@ -662,10 +691,16 @@ pub async fn final_rate() {
 /// The rates for Diagnostics. Returns false when the ACPI timer gave no result that counts.
 pub fn clock_text() -> (bool, alloc::string::String) {
     let rate = RATE.lock();
-    let first = First { hz: CLOCK[0].get().hz, agree: rate.agree };
+    let first = First {
+        hz: CLOCK[0].get().hz,
+        agree: rate.agree,
+    };
     let runs = rate.check.is_some();
     let good = runs || CORRECTED.load(Ordering::Acquire) || rate.timer_hz == 0 && rate.agree;
-    (good, clock_rate::text(rate.source, first, rate.timer_hz, tsc_hz(), runs))
+    (
+        good,
+        clock_rate::text(rate.source, first, rate.timer_hz, tsc_hz(), runs),
+    )
 }
 
 /// Name of the active initial TSC clock calibration source.
@@ -717,6 +752,7 @@ pub fn reanchor_clock_after_resume(pre_sleep_ns: u64) {
     CLOCK[1].set(anchored);
     let mut rate = RATE.lock();
     rate.check = None;
+    RATE_ACTIVE.store(false, Ordering::Release);
 }
 
 pub fn busy_wait_us(us: u64) {

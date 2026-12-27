@@ -141,7 +141,8 @@ def check_cores(log):
 def check_rest(desktop):
     """Without a program, the processors of the services sleep for up to 100 ms at a time."""
     def wakes():
-        cores = [core for core in desktop.get("/vm/status")["core_idle"] if not core["primary"]]
+        # The desktop has the first core.
+        cores = [core for core in desktop.get("/vm/status")["core_idle"] if core["id"]]
         return {core["id"]: core["sleep_returns"] for core in cores}
 
     def rests():

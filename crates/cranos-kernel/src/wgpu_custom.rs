@@ -60,6 +60,9 @@ use crate::nvgpu_3d_shaders;
 use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
     quote_to_single_quote_cow, resolve_stage_entry_key, write_nak_sm_mismatch_err_into,
 };
+use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
+    InlineCopyList, InlineItemList,
+};
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     ByteBufferPool, WgpuExtProbeJsonView, WgpuProbeJsonView, WgslHttpResponseView,
     copy_strided_rows, format_debug_err, format_display_err, strip_row_padding,
@@ -885,8 +888,12 @@ impl DoubleBufferedTarget {
 
     pub fn readback_front_pixels(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        read_texture_bgra_into(&self.textures[self.front_idx], &mut out);
+        self.readback_front_pixels_into(&mut out);
         out
+    }
+
+    pub fn readback_front_pixels_into(&self, out: &mut Vec<u8>) {
+        read_texture_bgra_into(&self.textures[self.front_idx], out);
     }
 }
 
@@ -1495,7 +1502,7 @@ struct CranosSampler(TscDesc);
 impl SamplerInterface for CranosSampler {}
 
 #[derive(Clone, Debug)]
-struct CranosBindGroupLayout(Vec<u32>);
+struct CranosBindGroupLayout(InlineCopyList<u32, 8>);
 impl wgpu::custom::BindGroupLayoutInterface for CranosBindGroupLayout {}
 
 #[derive(Clone, Debug)]
@@ -1624,7 +1631,7 @@ fn recycle_pb_vec(mut pb: Vec<u32>) {
 }
 
 #[derive(Clone, Debug)]
-struct CranosBindGroup(Arc<Vec<BoundResource>>);
+struct CranosBindGroup(Arc<InlineItemList<BoundResource, 8>>);
 impl BindGroupInterface for CranosBindGroup {}
 
 #[derive(Debug)]
@@ -1636,8 +1643,8 @@ struct RenderPipelineData {
     fs: Option<UploadedStage>,
     vs_tag: String,
     fs_tag: String,
-    vertex_streams: Vec<(u32, bool)>,
-    vertex_attrs: Vec<(u32, u32)>,
+    vertex_streams: InlineCopyList<(u32, bool), 8>,
+    vertex_attrs: InlineCopyList<(u32, u32), 16>,
     blend: Option<BlendState>,
     depth_test: bool,
     depth_write: bool,
@@ -1898,7 +1905,7 @@ enum PassCmd {
     SetPipeline(CranosRenderPipeline),
     SetBindGroup {
         group: u32,
-        entries: Arc<Vec<BoundResource>>,
+        entries: Arc<InlineItemList<BoundResource, 8>>,
         dyn_offsets: DynOffsets,
     },
     SetVertexBuffer { slot: u32, va: u64, size: u32 },
@@ -2789,14 +2796,15 @@ impl DeviceInterface for CranosDevice {
         })
     }
     fn create_bind_group_layout(&self, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> DispatchBindGroupLayout {
-        let mut dyn_bindings: Vec<u32> = desc
-            .entries
-            .iter()
-            .filter_map(|e| match e.ty {
-                wgpu::BindingType::Buffer { has_dynamic_offset: true, .. } => Some(e.binding),
-                _ => None,
-            })
-            .collect();
+        let mut dyn_bindings = InlineCopyList::new(0u32);
+        for e in desc.entries {
+            if let wgpu::BindingType::Buffer {
+                has_dynamic_offset: true, ..
+            } = e.ty
+            {
+                dyn_bindings.push(e.binding);
+            }
+        }
         dyn_bindings.sort_unstable();
         DispatchBindGroupLayout::custom(CranosBindGroupLayout(dyn_bindings))
     }
@@ -2808,18 +2816,9 @@ impl DeviceInterface for CranosDevice {
             .unwrap_or(&[]);
         const MAX_INLINE_BG_ENTRIES: usize = 16;
         let entry_count = desc.entries.len();
-        let mut entries = Vec::with_capacity(entry_count);
-        let mut inline_idx = [0usize; MAX_INLINE_BG_ENTRIES];
-        let mut heap_idx = Vec::new();
-        let sorted_idx: &mut [usize] = if entry_count <= MAX_INLINE_BG_ENTRIES {
-            for (i, slot) in inline_idx.iter_mut().enumerate().take(entry_count) {
-                *slot = i;
-            }
-            &mut inline_idx[..entry_count]
-        } else {
-            heap_idx.extend(0..entry_count);
-            heap_idx.as_mut_slice()
-        };
+        let mut entries = InlineItemList::new();
+        let mut sorted_idx = InlineCopyList::<usize, MAX_INLINE_BG_ENTRIES>::new(0);
+        sorted_idx.extend(0..entry_count);
         sorted_idx.sort_unstable_by_key(|&i| desc.entries[i].binding);
         for &idx in sorted_idx.iter() {
             let e = &desc.entries[idx];
@@ -2928,15 +2927,8 @@ impl DeviceInterface for CranosDevice {
             Some((h, st)) => (Some(h), st),
             None => (None, None),
         };
-        let total_attrs: usize = desc
-            .vertex
-            .buffers
-            .iter()
-            .flatten()
-            .map(|l| l.attributes.len())
-            .sum();
-        let mut vertex_streams = Vec::with_capacity(desc.vertex.buffers.len());
-        let mut vertex_attrs = Vec::with_capacity(total_attrs);
+        let mut vertex_streams = InlineCopyList::new((0u32, false));
+        let mut vertex_attrs = InlineCopyList::new((0u32, 0u32));
         for (slot, layout) in desc.vertex.buffers.iter().enumerate() {
             let Some(layout) = layout.as_ref() else {
                 vertex_streams.push((0, false));
@@ -3856,6 +3848,7 @@ fn execute_render_pass_0xc597(
                     let mut conflict = false;
                     let mut needs_ssbo = false;
                     let mut cached_tics: [Option<[u8; 32]>; 16] = [None; 16];
+                    let mut cached_tscs: [Option<[u8; 32]>; 16] = [None; 16];
                     for (ei, e) in entries.iter().enumerate() {
                         match e {
                             BoundResource::Texture { binding, tex } => {
@@ -3873,8 +3866,14 @@ fn execute_render_pass_0xc597(
                             }
                             BoundResource::Sampler { binding, tsc } => {
                                 let slot = (*group as usize) * 16 + (*binding as usize);
-                                if slot < 64 && batch.has_tsc_conflict(slot, &tsc.to_bytes()) {
-                                    conflict = true;
+                                if slot < 64 {
+                                    let desc = tsc.to_bytes();
+                                    if ei < cached_tscs.len() {
+                                        cached_tscs[ei] = Some(desc);
+                                    }
+                                    if batch.has_tsc_conflict(slot, &desc) {
+                                        conflict = true;
+                                    }
                                 }
                             }
                             BoundResource::Buffer { storage: true, .. } => needs_ssbo = true,
@@ -3905,7 +3904,12 @@ fn execute_render_pass_0xc597(
                             BoundResource::Sampler { binding, tsc } => {
                                 let slot = (*group as usize) * 16 + (*binding as usize);
                                 if slot < 64 {
-                                    batch.write_tsc(slot, &tsc.to_bytes());
+                                    let desc = if ei < cached_tscs.len() {
+                                        cached_tscs[ei].unwrap_or_else(|| tsc.to_bytes())
+                                    } else {
+                                        tsc.to_bytes()
+                                    };
+                                    batch.write_tsc(slot, &desc);
                                 }
                             }
                             BoundResource::Buffer { binding, va, buf_end, size, explicit_size, storage: true, dynamic_offset, .. } => {
@@ -3979,7 +3983,7 @@ fn execute_render_pass_0xc597(
                         nvgpu_3d::emit_blend_state(&mut pb, p.blend);
                         nvgpu_3d::emit_depth_func(&mut pb, p.depth_func);
                         let mut active_mask = 0u32;
-                        for &(loc, enc) in &p.vertex_attrs {
+                        for &(loc, enc) in p.vertex_attrs.iter() {
                             if loc < 32 {
                                 active_mask |= 1u32 << loc;
                             }
@@ -4731,7 +4735,7 @@ fn emit_pass_dry_run_0xc597(
                 nvgpu_3d::emit_blend_state(&mut pb, p.blend);
                 nvgpu_3d::emit_depth_func(&mut pb, p.depth_func);
                 let mut active_mask = 0u32;
-                for &(loc, enc) in &p.vertex_attrs {
+                for &(loc, enc) in p.vertex_attrs.iter() {
                     if loc < 32 {
                         active_mask |= 1u32 << loc;
                     }

@@ -17,6 +17,7 @@ use cranos_runtime::focus_contract::{
 use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
     LiveWindowStatusTailView, resolve_v2_display_title_into, write_live_window_status_tail_into,
 };
+use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::refresh_cached_display_title_into;
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     V2FocusNode, assign_str_reuse, capture_focused_owner_chain_nodes_into, format_display_err,
     is_dock_eligible_node, is_last_window_nodes, join_comma_strs_into, push_str_slot,
@@ -741,6 +742,10 @@ struct V2HostWindow {
     app_label: String,
     title: String,
     app_id: String,
+    cached_display_title: String,
+    cached_title_src: String,
+    cached_app_id_src: String,
+    cached_local_win_id: u32,
     rect: WinRect,
     saved_rect: Option<WinRect>,
     maximized: bool,
@@ -844,6 +849,17 @@ impl V2HostWindow {
             (self.rect.w as u32).clamp(64, 3840),
             ((self.rect.h - self.bar()).max(64.0) as u32).clamp(64, 2160),
         )
+    }
+    fn refresh_display_title(&mut self) {
+        refresh_cached_display_title_into(
+            &mut self.cached_display_title,
+            &mut self.cached_title_src,
+            &mut self.cached_app_id_src,
+            &mut self.cached_local_win_id,
+            &self.title,
+            &self.app_id,
+            self.local_win_id,
+        );
     }
 }
 
@@ -1220,6 +1236,7 @@ impl V2SyncScratch {
 }
 
 static V2_SYNC_SCRATCH: SpinMutex<V2SyncScratch> = SpinMutex::new(V2SyncScratch::new());
+static V2_SNAPSHOT_IDS_SCRATCH: SpinMutex<Vec<HostWindowId>> = SpinMutex::new(Vec::new());
 
 fn v2_windows_snapshot_into(out: &mut Vec<V2WindowSnapshot>, ids: &mut Vec<HostWindowId>) {
     let mut write_idx = 0usize;
@@ -1287,9 +1304,20 @@ fn v2_windows_snapshot_into(out: &mut Vec<V2WindowSnapshot>, ids: &mut Vec<HostW
 /// active guest sessions (for multi-window compositing and CranVR lifted windows). The windows of a
 /// closed guest are not among them.
 pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
+    if windows().items.iter().all(|w| w.leaves || w.v2.windows().is_empty()) {
+        return Vec::new();
+    }
+    let mut ids = core::mem::take(&mut *V2_SNAPSHOT_IDS_SCRATCH.lock());
+    ids.clear();
     let mut out = Vec::new();
-    let mut ids = Vec::new();
     v2_windows_snapshot_into(&mut out, &mut ids);
+    ids.clear();
+    if ids.capacity() <= 64 {
+        let mut slot = V2_SNAPSHOT_IDS_SCRATCH.lock();
+        if slot.capacity() < ids.capacity() {
+            *slot = ids;
+        }
+    }
     out
 }
 
@@ -1624,15 +1652,6 @@ fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id:
     out
 }
 
-/// Returns `(host_id, app_label, binding)` for the currently focused v2 guest window for the
-/// Global System Menu Bar, resolving installed application identity via `(binding, launch_id)`
-/// rather than the window's document title.
-pub fn v2_focused_label() -> Option<(HostWindowId, String, Binding)> {
-    let hid = V2_HOST_WINDOWS.lock().focused?;
-    let (label, binding) = v2_app_label(hid)?;
-    Some((hid, label, binding))
-}
-
 /// Application name and session of a guest window, focused or not.
 pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
@@ -1913,54 +1932,105 @@ pub fn take_v2_pending_raise() -> Option<(HostWindowId, cranpose::WindowState)> 
     Some((hid, ws))
 }
 
+struct V2JsonMeta {
+    host_id: HostWindowId,
+    local_win_id: u32,
+    parent_host_id: Option<HostWindowId>,
+    modal_scope: ModalScope,
+    launch_id: u32,
+    binding: Binding,
+    app_id: String,
+    kind: WindowKind,
+    has_frame: bool,
+    minimized: bool,
+    rect: WinRect,
+}
+
+struct V2DesktopJsonScratch {
+    entries: Vec<V2WindowEntry>,
+    meta: Vec<V2JsonMeta>,
+    resolved_label: String,
+}
+
+impl V2DesktopJsonScratch {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            meta: Vec::new(),
+            resolved_label: String::new(),
+        }
+    }
+}
+
+static V2_DESKTOP_JSON_SCRATCH: SpinMutex<V2DesktopJsonScratch> =
+    SpinMutex::new(V2DesktopJsonScratch::new());
+
 /// Read-only snapshot of mapped Wire ABI v2 windows and Dock tasks for `/desktop`
 /// (`focused_window_id`, `managed_windows`, and `dock_tasks`), keeping legacy `/desktop`
 /// `focused`/`windows` fields unchanged.
 pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
-    struct V2JsonMeta {
-        host_id: HostWindowId,
-        local_win_id: u32,
-        parent_host_id: Option<HostWindowId>,
-        modal_scope: ModalScope,
-        launch_id: u32,
-        binding: Binding,
-        app_id: String,
-        kind: WindowKind,
-        has_frame: bool,
-        minimized: bool,
-        rect: WinRect,
-    }
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let (focused_id, entries, meta, dock_tasks) = {
+    let mut scratch = core::mem::replace(
+        &mut *V2_DESKTOP_JSON_SCRATCH.lock(),
+        V2DesktopJsonScratch::new(),
+    );
+    let (focused_id, dock_tasks) = {
         let st = V2_HOST_WINDOWS.lock();
-        let entries = v2_window_entries_locked(&st);
+        let entry_len = st.windows.len();
+        for (i, w) in st.windows.iter().enumerate() {
+            if let Some(slot) = scratch.entries.get_mut(i) {
+                slot.host_id = w.host_id;
+                slot.session_id = w.binding.surface;
+                slot.run_id = RunId(u64::from(w.launch_id));
+                slot.parent_host_id = w.parent_host_id;
+                slot.kind = w.kind;
+                slot.modal_scope = w.modal_scope;
+                assign_str_reuse(&mut slot.app_label, &w.app_label);
+                assign_str_reuse(&mut slot.title, &w.title);
+                slot.hidden = w.is_hidden(None);
+            } else {
+                scratch.entries.push(w.entry(None));
+            }
+            if let Some(slot) = scratch.meta.get_mut(i) {
+                slot.host_id = w.host_id;
+                slot.local_win_id = w.local_win_id;
+                slot.parent_host_id = w.parent_host_id;
+                slot.modal_scope = w.modal_scope;
+                slot.launch_id = w.launch_id;
+                slot.binding = w.binding;
+                assign_str_reuse(&mut slot.app_id, &w.app_id);
+                slot.kind = w.kind;
+                slot.has_frame = w.has_frame;
+                slot.minimized = w.minimized;
+                slot.rect = w.rect;
+            } else {
+                scratch.meta.push(V2JsonMeta {
+                    host_id: w.host_id,
+                    local_win_id: w.local_win_id,
+                    parent_host_id: w.parent_host_id,
+                    modal_scope: w.modal_scope,
+                    launch_id: w.launch_id,
+                    binding: w.binding,
+                    app_id: w.app_id.clone(),
+                    kind: w.kind,
+                    has_frame: w.has_frame,
+                    minimized: w.minimized,
+                    rect: w.rect,
+                });
+            }
+        }
+        scratch.entries.truncate(entry_len);
+        scratch.meta.truncate(entry_len);
         let visible_focused = st.focused.filter(|&hid| {
             st.windows
                 .iter()
                 .any(|w| w.host_id == hid && rec_binding != Some(w.binding))
         });
-        let tasks = build_v2_dock_tasks(&entries, visible_focused, 9);
-        let mut meta = Vec::with_capacity(st.windows.len());
-        for w in &st.windows {
-            meta.push(V2JsonMeta {
-                host_id: w.host_id,
-                local_win_id: w.local_win_id,
-                parent_host_id: w.parent_host_id,
-                modal_scope: w.modal_scope,
-                launch_id: w.launch_id,
-                binding: w.binding,
-                app_id: w.app_id.clone(),
-                kind: w.kind,
-                has_frame: w.has_frame,
-                minimized: w.minimized,
-                rect: w.rect,
-            });
-        }
-        (visible_focused.map(|id| id.0), entries, meta, tasks)
+        let tasks = build_v2_dock_tasks(&scratch.entries, visible_focused, 9);
+        (visible_focused.map(|id| id.0), tasks)
     };
-    let mut rows = Vec::with_capacity(meta.len());
-    let mut resolved_label = String::new();
-    for (w, entry) in meta.iter().zip(entries.iter()) {
+    let mut rows = Vec::with_capacity(scratch.meta.len());
+    for (w, entry) in scratch.meta.iter().zip(scratch.entries.iter()) {
         let kind = match w.kind {
             WindowKind::Normal => "normal",
             WindowKind::Dialog => "dialog",
@@ -1979,9 +2049,9 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 w.binding,
                 w.launch_id,
                 &w.app_id,
-                &mut resolved_label,
+                &mut scratch.resolved_label,
             );
-            resolved_label.as_str()
+            scratch.resolved_label.as_str()
         };
         let mut row = String::with_capacity(288);
         write_v2_window_json_into(
@@ -2026,6 +2096,12 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
             },
         );
         dock_rows.push(row);
+    }
+    if scratch.meta.capacity() <= 64 {
+        let mut slot = V2_DESKTOP_JSON_SCRATCH.lock();
+        if slot.meta.capacity() <= scratch.meta.capacity() {
+            *slot = scratch;
+        }
     }
     (focused_id, rows, dock_rows)
 }
@@ -2874,6 +2950,7 @@ fn sync_v2_windows(
                     assign_str_reuse(&mut hw.title, &sn.title);
                     assign_str_reuse(&mut hw.app_id, &sn.app_id);
                     assign_str_reuse(&mut hw.app_label, app_label);
+                    hw.refresh_display_title();
                     hw.has_frame = sn.has_frame;
                     hw.kind = sn.kind;
                     hw.parent_host_id = sn.parent_host_id;
@@ -2939,6 +3016,10 @@ fn sync_v2_windows(
                     app_label: app_label.clone(),
                     title: sn.title.clone(),
                     app_id: sn.app_id.clone(),
+                    cached_display_title: String::new(),
+                    cached_title_src: String::new(),
+                    cached_app_id_src: String::new(),
+                    cached_local_win_id: 0,
                     rect: WinRect { x: 64.0 + step * 38.0, y: 20.0 + step * 30.0, w: 0.0, h: 0.0 },
                     saved_rect: None,
                     maximized: false,
@@ -2975,6 +3056,7 @@ fn sync_v2_windows(
                 } else {
                     hw.place(parent_rect, (fw, fh), work_w, work_h);
                 }
+                hw.refresh_display_title();
                 st.windows.push(hw);
                 st.layout_rev = st.layout_rev.wrapping_add(1);
                 if !sn.is_behind {
@@ -3191,8 +3273,13 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
             if !w.is_hidden(rec_binding) {
                 let (pos_x, pos_y) = w.screen_pos();
                 let (least_w, least_h) = w.least();
-                let mut display_title = String::new();
-                resolve_v2_display_title_into(&w.title, &w.app_id, w.local_win_id, &mut display_title);
+                let display_title = if !w.cached_display_title.is_empty() {
+                    w.cached_display_title.clone()
+                } else {
+                    let mut dt = String::new();
+                    resolve_v2_display_title_into(&w.title, &w.app_id, w.local_win_id, &mut dt);
+                    dt
+                };
                 wins.push(V2FrameSnapshot {
                     host_id: w.host_id,
                     is_overlay: w.is_overlay(),
@@ -3821,10 +3908,6 @@ pub fn select(from: u64, to: u64) -> bool {
 pub fn show_containers() {
     let mut slot = windows();
     slot.menu = !slot.items.is_empty();
-}
-
-pub fn has_apps() -> bool {
-    windows().items.last().is_some_and(Window::is_app_window)
 }
 
 /// The common window has a guest that can give its place to the page with all containers.
@@ -4484,15 +4567,37 @@ pub fn has_shown(id: Binding, launch: Option<u32>) -> bool {
     })
 }
 
+struct PendingCloseScratch {
+    steps: Vec<(Binding, Step, String)>,
+    starts: Vec<usize>,
+}
+
+impl PendingCloseScratch {
+    const fn new() -> Self {
+        Self {
+            steps: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+}
+
+static PENDING_CLOSE_SCRATCH: SpinMutex<PendingCloseScratch> =
+    SpinMutex::new(PendingCloseScratch::new());
+
 /// Works on the windows that a person closed. See [`cranos_runtime::close_wait`]. Returns the surfaces
 /// of programs without a copy. Such a program needs its window again, because it can show a question.
 pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
     poll_questions(now_ns);
     let cannot_save = crate::home_mark::poll(now_ns);
-    let (mut steps, mut starts) = (Vec::new(), Vec::new());
+    let mut scratch = core::mem::replace(
+        &mut *PENDING_CLOSE_SCRATCH.lock(),
+        PendingCloseScratch::new(),
+    );
+    scratch.steps.clear();
+    scratch.starts.clear();
     PENDING_CLOSES.lock().retain_mut(|PendingClose { id, wait, again }| {
         let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else {
-            starts.extend(*again);
+            scratch.starts.extend(*again);
             return false;
         };
         if cannot_save.contains(&id.surface) {
@@ -4500,12 +4605,12 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
         }
         let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
         if step != Step::Wait {
-            steps.push((*id, step, label));
+            scratch.steps.push((*id, step, label));
         }
         step != Step::Quit
     });
     let mut stay = Vec::new();
-    for (id, step, label) in steps {
+    for (id, step, label) in scratch.steps.drain(..) {
         crate::kprintln!("[close] {label}: {step:?}");
         match step {
             Step::TellSlow => {
@@ -4520,11 +4625,17 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
             Step::Wait => {}
         }
     }
-    for app in starts {
+    for app in scratch.starts.drain(..) {
         let temporary = catalog().get(app).is_some_and(crate::system_config::default_temporary);
         let answer = crate::tools::start_guest(Some(app), temporary);
         if let Some(why) = answer.strip_prefix("error:") {
             crate::zygote_bridge::set_notice(why.trim().into());
+        }
+    }
+    if scratch.steps.capacity() <= 32 && scratch.starts.capacity() <= 32 {
+        let mut slot = PENDING_CLOSE_SCRATCH.lock();
+        if slot.steps.capacity() <= scratch.steps.capacity() {
+            *slot = scratch;
         }
     }
     stay

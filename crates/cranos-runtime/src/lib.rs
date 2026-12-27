@@ -98,6 +98,7 @@ pub mod kernel_policy_endpoints_hotpath;
 pub mod kernel_adb_ui_openai_snap_hotpath;
 pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_compose_vfs_nvqwen_hotpath;
+pub mod kernel_compose_vr_livewin_wgpu_pass2_hotpath;
 pub mod kernel_client_tasks_tray_hotpath;
 pub mod kernel_core_npt_fat32_hotpath;
 pub mod kernel_bridge_winagent_net_hotpath;

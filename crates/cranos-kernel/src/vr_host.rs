@@ -25,6 +25,9 @@ use cranos_runtime::host_desktop::{
     BridgeStatus, DesktopPixelFormat, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, TrackedWindow,
 };
 use cranos_runtime::host_nvenc::HostNvencEvent;
+use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
+    vr_assign_single_slice, vr_cursor_should_send, vr_cursor_uv, vr_pick_free_slot,
+};
 use cranos_runtime::kernel_system_ui_vr_host_hotpath::{
     StackOrSpillWriter, append_vr_floor_height_cm_notice_into, append_vr_lifted_slots_full_into,
     append_vr_unsupported_eye_size_into, format_debug_wrapped, format_vr_approved_notice,
@@ -393,6 +396,7 @@ struct LiftedEntry {
     window_id: u32,
     layout_gen: u64,
     is_host_window: bool,
+    isolated_surface: bool,
     title: String,
     bounds_uv: [f32; 4],
     size_px: [u32; 2],
@@ -411,6 +415,7 @@ struct ActiveSession {
     desktop_grant_id: Option<u64>,
     desktop_wish: DesktopWish,
     lifted: Vec<LiftedEntry>,
+    frame_meta_scratch: FrameMeta,
     last_mouse_seq: [Option<u32>; 16],
     last_cursor_seq: u64,
     last_cursor_tx_ns: u64,
@@ -469,6 +474,22 @@ impl ActiveSession {
                 max_fps: 60,
             },
             lifted: Vec::new(),
+            frame_meta_scratch: FrameMeta {
+                stream: DESKTOP_STREAM,
+                frame: 0,
+                slice: 0,
+                key: false,
+                tracking_sample: 0,
+                target_display: 0,
+                sent: 0,
+                eye_poses: [Pose::IDENTITY; 2],
+                slices: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                }],
+            },
             last_mouse_seq: [None; 16],
             last_cursor_seq: 0,
             last_cursor_tx_ns: 0,
@@ -1960,21 +1981,14 @@ impl VrHostState {
                 let mut infos = core::mem::take(&mut self.window_infos_scratch);
                 populate_window_infos_into(&state.windows, &mut infos);
                 if let Some((win, clipped)) = pick_at(&infos, &disp, at) {
-                    let is_host_window = state
-                        .windows
-                        .iter()
-                        .find(|w| w.window_id == win.id)
-                        .is_some_and(|w| {
-                            matches!(
-                                w.identity,
-                                cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
-                            )
-                        });
+                    let (is_host_window, isolated_surface) =
+                        tracked_window_flags(&state.windows, win.id);
                     let _ = self.lift_window_clipped(
                         win,
                         clipped,
                         state.layout_gen,
                         is_host_window,
+                        isolated_surface,
                         now_ns,
                         outbox,
                     );
@@ -1990,12 +2004,14 @@ impl VrHostState {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn lift_window_clipped(
         &mut self,
         win: &WindowInfo,
         clipped: cranvr_host_core::ClippedBounds,
         layout_gen: u64,
         is_host_window: bool,
+        isolated_surface: bool,
         now_ns: u64,
         outbox: &mut Ipv4Outbox,
     ) -> Result<String, String> {
@@ -2009,6 +2025,7 @@ impl VrHostState {
             assign_str_reusing_capacity(&mut existing.title, &win.title);
             existing.layout_gen = layout_gen;
             existing.is_host_window = is_host_window;
+            existing.isolated_surface = isolated_surface;
             existing.bounds_uv = clipped.bounds_uv;
             existing.size_px = clipped.size_px;
             existing.points = clipped.points;
@@ -2022,8 +2039,13 @@ impl VrHostState {
             } else {
                 MAX_LIFTED_SLOTS
             };
-            let Some(slot) = (0..max_slots).find(|&s| !sess.lifted.iter().any(|l| l.slot == s))
-            else {
+            let mut occupied_mask = 0u32;
+            for l in &sess.lifted {
+                if l.slot < 32 {
+                    occupied_mask |= 1u32 << l.slot;
+                }
+            }
+            let Some(slot) = vr_pick_free_slot(occupied_mask, max_slots) else {
                 self.reclaim_tcp_scratch(out_tcp);
                 let mut msg = String::with_capacity(64);
                 append_vr_lifted_slots_full_into(&mut msg, max_slots);
@@ -2034,6 +2056,7 @@ impl VrHostState {
                 window_id: win.id,
                 layout_gen,
                 is_host_window,
+                isolated_surface,
                 title: win.title.clone(),
                 bounds_uv: clipped.bounds_uv,
                 size_px: clipped.size_px,
@@ -2066,17 +2089,16 @@ impl VrHostState {
         populate_window_infos_into(&state.windows, &mut infos);
         let disps = [disp];
         let res = if let Some((win, _, clipped)) = locate_window(&infos, window_id, &disps, DESKTOP_STREAM) {
-            let is_host_window = state
-                .windows
-                .iter()
-                .find(|w| w.window_id == win.id)
-                .is_some_and(|w| {
-                    matches!(
-                        w.identity,
-                        cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
-                    )
-                });
-            self.lift_window_clipped(win, clipped, state.layout_gen, is_host_window, now_ns, outbox)
+            let (is_host_window, isolated_surface) = tracked_window_flags(&state.windows, win.id);
+            self.lift_window_clipped(
+                win,
+                clipped,
+                state.layout_gen,
+                is_host_window,
+                isolated_surface,
+                now_ns,
+                outbox,
+            )
         } else {
             Err(String::from("Window is not visible on the display."))
         };
@@ -3614,24 +3636,24 @@ impl VrHostState {
                         &mut out_tcp,
                     );
                 }
-                let meta = FrameMeta {
-                    stream: cfg.stream,
-                    frame: frame_idx,
-                    slice: 0,
-                    key: keyframe,
-                    tracking_sample: 0,
-                    target_display: 0,
-                    sent: now_ns,
-                    eye_poses: [Pose::IDENTITY; 2],
-                    slices: vec![Rect {
+                sess.frame_meta_scratch.stream = cfg.stream;
+                sess.frame_meta_scratch.frame = frame_idx;
+                sess.frame_meta_scratch.slice = 0;
+                sess.frame_meta_scratch.key = keyframe;
+                sess.frame_meta_scratch.tracking_sample = 0;
+                sess.frame_meta_scratch.target_display = 0;
+                sess.frame_meta_scratch.sent = now_ns;
+                vr_assign_single_slice(
+                    &mut sess.frame_meta_scratch.slices,
+                    Rect {
                         x: 0,
                         y: 0,
                         w: cfg.width,
                         h: cfg.height,
-                    }],
-                };
+                    },
+                );
                 let result = sess.core.send_unit(
-                    &meta,
+                    &sess.frame_meta_scratch,
                     bitstream,
                     &sess.parity,
                     &mut out_tcp,
@@ -3751,21 +3773,11 @@ impl VrHostState {
         let entry = sess.lifted.iter().find(|l| l.slot == slot)?;
         let wish = entry.wish.filter(|w| w.enabled)?;
         let (w, h) = target_desktop_dims(entry.size_px[0], entry.size_px[1], wish.max_width);
-        let grant = sess.desktop_grant_id?;
-        let win_fmt = desktop_bridge::state_snapshot(grant)
-            .ok()
-            .and_then(|s| {
-                s.windows
-                    .into_iter()
-                    .find(|win| win.window_id == entry.window_id)
-            })
-            .map_or(disp_fmt, |win| {
-                if win.isolated_surface {
-                    DesktopPixelFormat::Rgbx8
-                } else {
-                    disp_fmt
-                }
-            });
+        let win_fmt = if entry.isolated_surface {
+            DesktopPixelFormat::Rgbx8
+        } else {
+            disp_fmt
+        };
         Some(ChannelConfig {
             stream: window_stream(slot as u8),
             window_id: Some(entry.window_id),
@@ -3999,10 +4011,16 @@ impl VrHostState {
             let sess = self.session.as_mut().expect("checked");
             if sess.desktop_wish.enabled {
                 let c = fb::cursor_snapshot();
-                let changed = c.seq != sess.last_cursor_seq;
-                let hb = now_ns.saturating_sub(sess.last_cursor_tx_ns) >= CURSOR_HEARTBEAT_NS;
-                if changed || hb {
+                if vr_cursor_should_send(
+                    true,
+                    c.seq,
+                    sess.last_cursor_seq,
+                    now_ns,
+                    sess.last_cursor_tx_ns,
+                    CURSOR_HEARTBEAT_NS,
+                ) {
                     let (dw, dh) = fb::screen_dims();
+                    let [u, v] = vr_cursor_uv(c.x, c.y, dw, dh);
                     sess.last_cursor_seq = c.seq;
                     sess.last_cursor_tx_ns = now_ns;
                     sess.cursor_out_seq = sess.cursor_out_seq.wrapping_add(1);
@@ -4010,8 +4028,8 @@ impl VrHostState {
                         stream: DESKTOP_STREAM,
                         cursor: Cursor {
                             seq: sess.cursor_out_seq,
-                            u: (c.x as f32 / dw.max(1) as f32).clamp(0.0, 1.0),
-                            v: (c.y as f32 / dh.max(1) as f32).clamp(0.0, 1.0),
+                            u,
+                            v,
                             on: c.on,
                         },
                     })
@@ -4166,6 +4184,7 @@ impl VrHostState {
                                 tw.identity,
                                 cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
                             );
+                            entry.isolated_surface = tw.isolated_surface;
                         }
                         if entry.bounds_uv != clipped.bounds_uv
                             || entry.size_px != clipped.size_px
@@ -5341,6 +5360,21 @@ pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
 // ============================================================================
 // Pure Helpers: Scaling, Menu, Window Geometry & Key Mapping
 // ============================================================================
+
+fn tracked_window_flags(windows: &[TrackedWindow], window_id: u32) -> (bool, bool) {
+    windows
+        .iter()
+        .find(|w| w.window_id == window_id)
+        .map_or((false, false), |w| {
+            (
+                matches!(
+                    w.identity,
+                    cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
+                ),
+                w.isolated_surface,
+            )
+        })
+}
 
 fn target_desktop_dims(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
     let base_w = src_w.max(64) & !1;

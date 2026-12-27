@@ -1769,6 +1769,11 @@ where
     A: FnMut() -> usize,
     B: FnMut() -> usize,
 {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(32)
+    } else {
+        iters
+    };
     // Single warm-up pass before timing (eliminates cold page-fault skew on B1).
     let _ = black_box(legacy());
     let _ = black_box(opt());

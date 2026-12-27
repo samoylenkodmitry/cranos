@@ -14,7 +14,6 @@ use super::{LOADS, STEP_NS, STORE, StoreBacking, ensure_store_open, opened, run,
 use crate::chunk_reader::{CHUNK, ChunkPlaces, ChunkReader};
 use crate::cpu::now_nanos;
 
-/// One request for the head.
 const PIECE: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,12 +48,22 @@ impl Reader {
         }
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).ok_or(Missing::NoCopy)?;
-        let slot = store.index.slots.iter().find(|slot| slot.app_key == key).ok_or(Missing::NoCopy)?;
-        Ok(Self { number: store.number, slot: slot.clone() })
+        let slot = store
+            .index
+            .slots
+            .iter()
+            .find(|slot| slot.app_key == key)
+            .ok_or(Missing::NoCopy)?;
+        Ok(Self {
+            number: store.number,
+            slot: slot.clone(),
+        })
     }
 
-    /// The copy of a person can take the place of this one at any time.
-    fn store<T>(&self, work: impl FnOnce(&StoreBacking) -> Result<T, Missing>) -> Result<T, Missing> {
+    fn store<T>(
+        &self,
+        work: impl FnOnce(&StoreBacking) -> Result<T, Missing>,
+    ) -> Result<T, Missing> {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
         let store = store.ok_or(Missing::NotNow("the store opened again"))?;
@@ -69,7 +78,9 @@ impl Reader {
         while head.len() < len {
             let at = head.len();
             let job = self.store(|store| {
-                store.read(self.slot.offset + at as u64, PIECE.min(len - at)).map_err(Missing::NotNow)
+                store
+                    .read(self.slot.offset + at as u64, PIECE.min(len - at))
+                    .map_err(Missing::NotNow)
             })?;
             let part = run(job).await.1.map_err(Missing::NotNow)?;
             head.extend_from_slice(&part);
@@ -90,7 +101,10 @@ impl Reader {
                 let places = store.translate_slices(self.slot.offset + place, block.len as usize);
                 let places = places.filter(|_| block.len as usize <= CHUNK);
                 let places = places.ok_or(Missing::Useless("its list is wrong"))?;
-                chunks.push(ChunkPlaces { places, sha256: block.sha256 });
+                chunks.push(ChunkPlaces {
+                    places,
+                    sha256: block.sha256,
+                });
             }
             let key: Arc<SaveKey> = copy.key.clone();
             ChunkReader::new(store.disk, &chunks, Some(key)).map_err(|fault| match fault {
@@ -145,7 +159,11 @@ pub async fn load(
         reader.slot.byte_len >> 20,
         (now_nanos() - began) / 1_000_000,
     );
-    Ok(Loaded { about: copy.about, owner, frames })
+    Ok(Loaded {
+        about: copy.about,
+        owner,
+        frames,
+    })
 }
 
 /// The size of the copy on the disk.

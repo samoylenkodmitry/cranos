@@ -1049,6 +1049,11 @@ fn bench_abab(
     mut baseline: impl FnMut() -> usize,
     mut optimized: impl FnMut() -> usize,
 ) {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(32)
+    } else {
+        iters
+    };
     let (_, base_alloc) = measure_allocs(&mut baseline);
     let (_, opt_alloc) = measure_allocs(&mut optimized);
 

@@ -531,7 +531,11 @@ fn paired_abab_benchmarks_report_measured_gains() {
     let mut scratch = String::with_capacity(512);
 
     // 1. nvgpu_llm Q8_0 validation error format
-    let iters_q8 = 100_000usize;
+    let iters_q8 = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        100_000usize
+    };
     run_abab(
         "nvgpu_llm_q8_len_err",
         iters_q8,
@@ -561,7 +565,11 @@ fn paired_abab_benchmarks_report_measured_gains() {
     );
 
     // 2. nvgpu_llm VRAM shortfall error format
-    let iters_vram = 100_000usize;
+    let iters_vram = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        100_000usize
+    };
     run_abab(
         "nvgpu_llm_vram_shortfall",
         iters_vram,
@@ -599,7 +607,11 @@ fn paired_abab_benchmarks_report_measured_gains() {
     );
 
     // 3. local_time::source_text (eliminates intermediate clock.time String + core::fmt)
-    let iters_time = 100_000usize;
+    let iters_time = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        100_000usize
+    };
     let dt = DateTime::local(1_766_577_600, Zone::UTC);
     run_abab(
         "local_time_source_text",
@@ -647,7 +659,11 @@ fn paired_abab_benchmarks_report_measured_gains() {
     );
 
     // 4. stored::disk_stamp streaming SHA-256 vs Vec-concatenated 32 KiB buffer
-    let iters_stamp = 4_000usize;
+    let iters_stamp = if cfg!(debug_assertions) {
+        32usize
+    } else {
+        4_000usize
+    };
     let table = [0x3Cu8; 512];
     let ntfs_pages = [[0x5Au8; 8192]; 4];
     run_abab(
@@ -692,7 +708,11 @@ fn paired_abab_benchmarks_report_measured_gains() {
     );
 
     // 5. stored::StoredGuest::hash streaming SHA-256 vs Vec-concatenated ~32 KiB buffer
-    let iters_hash = 10_000usize;
+    let iters_hash = if cfg!(debug_assertions) {
+        64usize
+    } else {
+        10_000usize
+    };
     let chunk_digests = vec![sha256_bytes(b"guest-2m-chunk"); 512];
     let disk_digests: Vec<(usize, [u8; 32])> = (0..256)
         .map(|idx| (idx, sha256_bytes(b"disk-4k")))

@@ -45,7 +45,6 @@ static NOTIFIED: AtomicBool = AtomicBool::new(false);
 static UI_CHANGED: AtomicBool = AtomicBool::new(false);
 static LAST_UI_MIB: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Resets creation state (used after disk reset / probe reset).
 pub(super) fn reset() {
     *CREATOR.lock() = None;
     *PHASE.lock() = StoreInitPhase::Idle;
@@ -68,13 +67,21 @@ fn set_phase(next: StoreInitPhase) {
         let mut cur = PHASE.lock();
         let notify = match (&*cur, &next) {
             (
-                StoreInitPhase::Creating { paused: prev_paused, .. },
-                StoreInitPhase::Creating { done_bytes, total_bytes, paused },
+                StoreInitPhase::Creating {
+                    paused: prev_paused,
+                    ..
+                },
+                StoreInitPhase::Creating {
+                    done_bytes,
+                    total_bytes,
+                    paused,
+                },
             ) => {
                 let mib = done_bytes >> 20;
                 let prev_mib = LAST_UI_MIB.load(Ordering::Acquire);
-                let step_hit =
-                    prev_mib == u64::MAX || mib.saturating_sub(prev_mib) >= 16 || *done_bytes >= *total_bytes;
+                let step_hit = prev_mib == u64::MAX
+                    || mib.saturating_sub(prev_mib) >= 16
+                    || *done_bytes >= *total_bytes;
                 if step_hit || prev_paused != paused {
                     LAST_UI_MIB.store(mib, Ordering::Release);
                     true
@@ -105,27 +112,25 @@ pub fn phase() -> StoreInitPhase {
     PHASE.lock().clone()
 }
 
-/// Returns true while the background creation task is actively running.
 pub(super) fn is_running() -> bool {
     CREATOR.lock().is_some()
 }
 
-/// Cancels an active creation task (e.g. when Restart Anyway drops pending saves).
 pub(super) fn abandon() {
     *CREATOR.lock() = None;
 }
 
-/// Returns `(done_mib, total_mib)` while creation is actively writing chunks.
 pub(super) fn progress_mib() -> Option<(u64, u64)> {
     match &*PHASE.lock() {
-        StoreInitPhase::Creating { done_bytes, total_bytes, .. } => {
-            Some((done_bytes >> 20, total_bytes >> 20))
-        }
+        StoreInitPhase::Creating {
+            done_bytes,
+            total_bytes,
+            ..
+        } => Some((done_bytes >> 20, total_bytes >> 20)),
         _ => None,
     }
 }
 
-/// Returns the plain-language reason why the store is unavailable, if any.
 pub(super) fn unavailable_reason() -> Option<String> {
     match &*PHASE.lock() {
         StoreInitPhase::Unavailable { message } => Some(message.clone()),
@@ -133,7 +138,6 @@ pub(super) fn unavailable_reason() -> Option<String> {
     }
 }
 
-/// Records that an existing `/cranos/snapshots.img` was opened with usable `capacity_bytes`.
 pub(super) fn note_ready(capacity_bytes: u64) {
     set_phase(StoreInitPhase::Ready { capacity_bytes });
     *ACTIVITY.lock() = CreateActivity::IdleOrEnding;
@@ -141,14 +145,12 @@ pub(super) fn note_ready(capacity_bytes: u64) {
     NOTIFIED.store(false, Ordering::Release);
 }
 
-/// Records that an existing `/cranos/snapshots.img` is smaller than 64 MiB and left untouched.
 pub(super) fn note_too_small(size_bytes: u64) {
     if let Err(err) = validate_existing_store(false, false, size_bytes) {
         note_unavailable(err.user_message(), true);
     }
 }
 
-/// Records an unavailable reason, logging once and optionally posting a desktop toast notice.
 pub(super) fn note_unavailable(message: String, notify_user: bool) {
     let changed = match &*PHASE.lock() {
         StoreInitPhase::Unavailable { message: prev } => prev != &message,
@@ -171,7 +173,6 @@ pub(super) fn note_unavailable(message: String, notify_user: bool) {
     }
 }
 
-/// Formats JSON telemetry for `/vm/snapshots` when the store is not mounted yet.
 pub(super) fn unmounted_status_json() -> String {
     let activity_snap = *ACTIVITY.lock();
     let phase = PHASE.lock();
@@ -185,8 +186,6 @@ pub(super) fn unmounted_status_json() -> String {
     out
 }
 
-/// Returns true when `vol0` is actively mounted read-write by `storage-service`, so live VFS
-/// metadata must take precedence over direct read-only NVMe ext4 reads.
 pub(super) fn service_owns_vol() -> bool {
     matches!(
         crate::storage_bridge::vol_file_map(STORE_VOL),
@@ -194,13 +193,6 @@ pub(super) fn service_owns_vol() -> bool {
     )
 }
 
-/// Checks `vol0` through `storage-service` (or checks ext4 journal state) when direct NVMe ext4
-/// lookup did not see `/cranos/snapshots.img`.
-///
-/// This handles two cases that raw read-only ext4 cannot see without replaying Linux's journal:
-/// 1. `/cranos/snapshots.img` was just created by `storage-service` on this boot.
-/// 2. Power was cut while `storage-service` held `vol0` mounted, leaving the directory entry in
-///    the un-replayed ext4 journal.
 pub(super) async fn open_via_service() -> Result<Option<(u64, FileClaim)>, &'static str> {
     let Some((partition, map)) = crate::storage_bridge::vol_file_map(STORE_VOL) else {
         return Ok(None);
@@ -261,10 +253,6 @@ pub(super) async fn open_via_service() -> Result<Option<(u64, FileClaim)>, &'sta
     }
 }
 
-/// Starts non-blocking creation of `/cranos/snapshots.img` on first use.
-///
-/// Returns `true` if creation is now running (or was already running); returns `false` if this
-/// storage-service generation already failed or declined creation.
 pub(super) fn start() -> bool {
     if crate::storage_bridge::is_last_eject_active() {
         return false;
@@ -289,7 +277,6 @@ pub(super) fn start() -> bool {
     true
 }
 
-/// Advances creation by one cooperative step. Returns `true` while creation is still running.
 pub(super) fn step() -> bool {
     let Some(mut job) = CREATOR.lock().take() else {
         return false;
@@ -303,7 +290,6 @@ pub(super) fn step() -> bool {
     }
 }
 
-/// Ensures `STORE_COMES` is cleared even if the creation future is dropped on reset.
 struct RunningGuard;
 
 impl Drop for RunningGuard {
@@ -355,27 +341,24 @@ pub(super) fn map_write_status(status: i16) -> StoreInitError {
     }
 }
 
-/// The free space for programs and the size of the volume.
 pub(super) async fn disk_space() -> Result<(u64, u64), StoreInitError> {
     let vol_root = build_vfs_vol_root_payload(STORE_VOL);
     let statfs_rep = crate::storage_bridge::execute_vfs2_rpc_async(
-        STORE_VOL,
-        false,
-        OP_STATFS,
-        0,
-        0,
-        0,
-        0,
-        vol_root,
+        STORE_VOL, false, OP_STATFS, 0, 0, 0, 0, vol_root,
     )
     .await
     .map_err(|status| StoreInitError::IoFailed { status })?;
     if statfs_rep.status != STATUS_OK {
-        return Err(StoreInitError::IoFailed { status: statfs_rep.status });
+        return Err(StoreInitError::IoFailed {
+            status: statfs_rep.status,
+        });
     }
     let statfs = VfsStatFs::from_le_bytes(&statfs_rep.payload)
         .ok_or(StoreInitError::IoFailed { status: -5 })?;
-    Ok((statfs.bavail.saturating_mul(statfs.bsize), statfs.blocks.saturating_mul(statfs.bsize)))
+    Ok((
+        statfs.bavail.saturating_mul(statfs.bsize),
+        statfs.blocks.saturating_mul(statfs.bsize),
+    ))
 }
 
 async fn create_store_file() -> Result<u64, StoreInitError> {
@@ -388,13 +371,13 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
     }
 
     // 2. Ensure `storage-service` is booted and mounted (which also runs `sleeping_linux` detection).
-    crate::storage_bridge::ensure_service_ready().await.map_err(|_| {
-        StoreInitError::ServiceUnavailable {
+    crate::storage_bridge::ensure_service_ready()
+        .await
+        .map_err(|_| StoreInitError::ServiceUnavailable {
             reason: String::from(
                 "CranOS could not start the storage service to prepare saved program memory.",
             ),
-        }
-    })?;
+        })?;
 
     let Some((generation, rw)) = crate::storage_bridge::active_service_vol(STORE_VOL) else {
         return Err(StoreInitError::NoWritableDisk);
@@ -431,7 +414,9 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
         return validate_existing_store(is_dir, is_symlink, stat_rep.arg0);
     }
     if stat_rep.status != STATUS_ENOENT {
-        return Err(StoreInitError::IoFailed { status: stat_rep.status });
+        return Err(StoreInitError::IoFailed {
+            status: stat_rep.status,
+        });
     }
 
     // 4. Reclaim any abandoned staging file left by an earlier power cut BEFORE checking free space.
@@ -482,7 +467,11 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
         }
     }
 
-    set_phase(StoreInitPhase::Creating { done_bytes: 0, total_bytes: target_bytes, paused: false });
+    set_phase(StoreInitPhase::Creating {
+        done_bytes: 0,
+        total_bytes: target_bytes,
+        paused: false,
+    });
     crate::kprintln!(
         "[vm-snapshot-store] creating /cranos/snapshots.img ({} MiB, {} MiB free on vol0)...",
         target_bytes >> 20,
@@ -526,7 +515,9 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
             .await
             .map_err(|status| StoreInitError::IoFailed { status })?;
             if again.status != STATUS_OK {
-                return Err(StoreInitError::IoFailed { status: again.status });
+                return Err(StoreInitError::IoFailed {
+                    status: again.status,
+                });
             }
             return validate_existing_store(
                 (again.arg1 & FLAG_IS_DIR) != 0,
@@ -565,10 +556,15 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
 
 #[cfg(not(test))]
 pub(super) fn guest_samples() -> Vec<GuestSample> {
-    crate::live_window::running()
-        .into_iter()
-        .map(|g| GuestSample { id: (g.id.surface, g.id.instance), open: g.open })
-        .collect()
+    let running = crate::live_window::running();
+    let mut out = Vec::with_capacity(running.len());
+    for g in running {
+        out.push(GuestSample {
+            id: (g.id.surface, g.id.instance),
+            open: g.open,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -606,7 +602,6 @@ fn session_is_ending() -> bool {
     false
 }
 
-/// The computer restarts soon, or the disks leave it.
 pub(super) fn is_ending() -> bool {
     session_is_ending() || crate::storage_bridge::is_last_eject_active()
 }
@@ -680,14 +675,7 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
                 }
                 let payload = build_vfs_zero_write_payload(path_bytes, len);
                 let rep = crate::storage_bridge::execute_vfs2_rpc_async(
-                    STORE_VOL,
-                    true,
-                    OP_WRITE,
-                    offset,
-                    0,
-                    path_len,
-                    0,
-                    payload,
+                    STORE_VOL, true, OP_WRITE, offset, 0, path_len, 0, payload,
                 )
                 .await
                 .map_err(map_write_status)?;

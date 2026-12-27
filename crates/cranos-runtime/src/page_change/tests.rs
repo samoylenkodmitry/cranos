@@ -10,12 +10,239 @@ extern crate std;
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, RandomState};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::vec;
 use std::vec::Vec;
 
 use super::*;
+
+#[derive(Default)]
+struct FxHasher64(u64);
+
+impl Hasher for FxHasher64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher64>>;
+
+// Compact inline vector avoiding per-transition heap allocations during exhaustive state-space
+// exploration; spills to `Vec` only if length ever exceeds `N`.
+enum SmallBuf<T, const N: usize> {
+    Inline { len: u8, data: [T; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> Clone for SmallBuf<T, N> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline { len, data } => {
+                let mut out = [T::default(); N];
+                let n = usize::from(*len);
+                out[..n].copy_from_slice(&data[..n]);
+                Self::Inline {
+                    len: *len,
+                    data: out,
+                }
+            }
+            Self::Heap(v) => Self::Heap(v.clone()),
+        }
+    }
+}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PartialEq for SmallBuf<T, N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + Default + Eq, const N: usize> Eq for SmallBuf<T, N> {}
+
+impl<T: Copy + Default + Hash, const N: usize> Hash for SmallBuf<T, N> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            data: [T::default(); N],
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { len, data } => &mut data[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { len, data } => {
+                let idx = usize::from(*len);
+                if idx < N {
+                    data[idx] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N * 2);
+                    v.extend_from_slice(data);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        match self {
+            Self::Inline { len, data } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(data[usize::from(*len)])
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) -> T {
+        match self {
+            Self::Inline { len, data } => {
+                let n = usize::from(*len);
+                let out = data[index];
+                data.copy_within(index + 1..n, index);
+                *len -= 1;
+                data[n - 1] = T::default();
+                out
+            }
+            Self::Heap(v) => v.remove(index),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize, value: T) {
+        match self {
+            Self::Inline { len, data } => {
+                let n = usize::from(*len);
+                if n < N {
+                    data.copy_within(index..n, index + 1);
+                    data[index] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N * 2);
+                    v.extend_from_slice(data);
+                    v.insert(index, value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.insert(index, value),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> core::ops::Deref for SmallBuf<T, N> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> core::ops::DerefMut for SmallBuf<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+#[inline]
+fn hash_state<P: Hash>(state: &State<P>) -> u64 {
+    let mut h = FxHasher64(0x9e37_79b9_7f4a_7c15);
+    state.hash(&mut h);
+    let mut x = h.finish();
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x
+}
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type IdMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityHasher>>;
 
 type Fault = &'static str;
 
@@ -57,7 +284,10 @@ impl AtomicU64 {
     }
 
     fn word(&self) -> Word {
-        Word { place: core::ptr::from_ref(self).addr(), start: self.0 }
+        Word {
+            place: core::ptr::from_ref(self).addr(),
+            start: self.0,
+        }
     }
 
     pub fn load(&self, _: Ordering) -> u64 {
@@ -65,7 +295,11 @@ impl AtomicU64 {
     }
 
     pub fn store(&self, value: u64, order: Ordering) {
-        step(if order == Ordering::SeqCst { Step::Swap(self.word(), value) } else { Step::Store(self.word(), value) });
+        step(if order == Ordering::SeqCst {
+            Step::Swap(self.word(), value)
+        } else {
+            Step::Store(self.word(), value)
+        });
     }
 
     pub fn swap(&self, value: u64, _: Ordering) -> u64 {
@@ -85,7 +319,7 @@ pub fn spin_loop() {
 struct Turn<P> {
     /// The processor at the start of the turn.
     processor: P,
-    results: Vec<u64>,
+    results: SmallBuf<u64, 12>,
 }
 
 /// What a processor does after the results of its turn.
@@ -102,21 +336,21 @@ struct Running<P> {
     /// The next step that another processor can see. `None` after the last turn.
     next: Option<Step>,
     /// The stores that no other processor sees yet.
-    buffer: Vec<(usize, u64)>,
+    buffer: SmallBuf<(usize, u64), 4>,
     /// The interrupts that did not arrive yet.
-    sent: Vec<usize>,
+    sent: SmallBuf<usize, 2>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct State<P> {
-    memory: Vec<(usize, u64)>,
+    memory: SmallBuf<(usize, u64), 16>,
     running: Vec<Running<P>>,
 }
 
 /// The program of the processors. A turn gives `false` when it is the last.
 struct Program<P, F> {
     turn: F,
-    known: HashMap<Turn<P>, Next<P>>,
+    known: FxMap<Turn<P>, Next<P>>,
 }
 
 impl<P: Clone + Eq + Hash, F: Fn(&mut P) -> bool> Program<P, F> {
@@ -124,7 +358,7 @@ impl<P: Clone + Eq + Hash, F: Fn(&mut P) -> bool> Program<P, F> {
         if let Some(next) = self.known.get(turn) {
             return next.clone();
         }
-        RUN.set((turn.results.clone(), 0));
+        RUN.set((turn.results.as_slice().to_vec(), 0));
         let mut processor = turn.processor.clone();
         let next = match catch_unwind(AssertUnwindSafe(|| (self.turn)(&mut processor))) {
             Ok(true) => Next::Turn(processor),
@@ -139,7 +373,10 @@ impl<P: Clone + Eq + Hash, F: Fn(&mut P) -> bool> Program<P, F> {
     fn go_on(&mut self, running: &mut Running<P>) {
         loop {
             match self.next(&running.turn) {
-                Next::Turn(processor) => running.turn = Turn { processor, results: Vec::new() },
+                Next::Turn(processor) => {
+                    running.turn.processor = processor;
+                    running.turn.results.clear();
+                }
                 Next::End => {
                     running.next = None;
                     return;
@@ -165,14 +402,20 @@ impl<P: Clone + Eq + Hash, F: Fn(&mut P) -> bool> Program<P, F> {
         let mut after = state.clone();
         let result = match step {
             Step::Load(word) => {
-                let own = state.running[at].buffer.iter().rev().find(|(place, _)| *place == word.place);
+                let own = state.running[at]
+                    .buffer
+                    .iter()
+                    .rev()
+                    .find(|(place, _)| *place == word.place);
                 Some(own.map_or_else(|| state.load(word), |(_, value)| *value))
             }
             Step::Swap(word, value) => Some(after.change(at, word, |_| value)),
             Step::Add(word, value) => Some(after.change(at, word, |old| old + value)),
             Step::Again => None,
             Step::Fault(fault) => return Err(fault),
-            Step::Store(..) | Step::Interrupt(_) => unreachable!("no other processor sees this step"),
+            Step::Store(..) | Step::Interrupt(_) => {
+                unreachable!("no other processor sees this step")
+            }
         };
         let results = &mut after.running[at].turn.results;
         match result {
@@ -186,18 +429,25 @@ impl<P: Clone + Eq + Hash, F: Fn(&mut P) -> bool> Program<P, F> {
 
 impl<P> State<P> {
     fn load(&self, word: Word) -> u64 {
-        self.memory.iter().find(|(place, _)| *place == word.place).map_or(word.start, |(_, value)| *value)
+        self.memory
+            .iter()
+            .find(|(place, _)| *place == word.place)
+            .map_or(word.start, |(_, value)| *value)
     }
 
     fn store(&mut self, place: usize, value: u64) {
-        match self.memory.binary_search_by_key(&place, |(place, _)| *place) {
+        match self
+            .memory
+            .binary_search_by_key(&place, |(place, _)| *place)
+        {
             Ok(index) => self.memory[index].1 = value,
             Err(index) => self.memory.insert(index, (place, value)),
         }
     }
 
     fn change(&mut self, at: usize, word: Word, new: impl FnOnce(u64) -> u64) -> u64 {
-        for (place, value) in core::mem::take(&mut self.running[at].buffer) {
+        let drained = core::mem::replace(&mut self.running[at].buffer, SmallBuf::new());
+        for &(place, value) in drained.as_slice() {
             self.store(place, value);
         }
         let old = self.load(word);
@@ -207,24 +457,43 @@ impl<P> State<P> {
 }
 
 /// Tries each order. Returns the number of the states, or the first fault.
-fn explore<P: Clone + Eq + Hash>(processors: Vec<P>, turn: impl Fn(&mut P) -> bool) -> Result<usize, Fault> {
-    let mut program = Program { turn, known: HashMap::new() };
+fn explore<P: Clone + Eq + Hash>(
+    processors: Vec<P>,
+    turn: impl Fn(&mut P) -> bool,
+) -> Result<usize, Fault> {
+    let mut program = Program {
+        turn,
+        known: FxMap::default(),
+    };
     let running = processors.into_iter().map(|processor| {
-        let turn = Turn { processor, results: Vec::new() };
-        let mut first = Running { turn, next: None, buffer: Vec::new(), sent: Vec::new() };
+        let turn = Turn {
+            processor,
+            results: SmallBuf::new(),
+        };
+        let mut first = Running {
+            turn,
+            next: None,
+            buffer: SmallBuf::new(),
+            sent: SmallBuf::new(),
+        };
         program.go_on(&mut first);
         first
     });
-    let start = State { memory: Vec::new(), running: running.collect() };
+    let start = State {
+        memory: SmallBuf::new(),
+        running: running.collect(),
+    };
     // A hash stands for a state. The states themselves would take gigabytes.
-    let hasher = RandomState::new();
-    let name = |state: &State<P>| hasher.hash_one(state);
-    let mut numbers = HashMap::from([(name(&start), 0)]);
-    let mut open = vec![(0, start)];
-    let mut before = vec![Vec::new()];
-    let mut good = Vec::new();
+    let mut numbers: IdMap<u32> = IdMap::default();
+    numbers.insert(hash_state(&start), 0);
+    let mut open = vec![(0u32, start)];
+    let mut state_count: usize = 1;
+    // Flat predecessor edge list (to, from) avoids allocating one `Vec` per explored state.
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut good: Vec<u32> = Vec::new();
+    let mut follow: Vec<State<P>> = Vec::with_capacity(16);
     while let Some((number, state)) = open.pop() {
-        let mut follow = Vec::new();
+        follow.clear();
         for (at, now) in state.running.iter().enumerate() {
             if let Some(&(place, value)) = now.buffer.first() {
                 let mut after = state.clone();
@@ -245,24 +514,49 @@ fn explore<P: Clone + Eq + Hash>(processors: Vec<P>, turn: impl Fn(&mut P) -> bo
         if follow.is_empty() {
             good.push(number);
         }
-        for state in follow {
-            let new = numbers.len();
-            let to = *numbers.entry(name(&state)).or_insert(new);
-            if to == new {
-                before.push(Vec::new());
-                open.push((to, state));
-            }
-            before[to].push(number);
+        for next_state in follow.drain(..) {
+            let key = hash_state(&next_state);
+            let to = match numbers.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let id = state_count as u32;
+                    state_count += 1;
+                    e.insert(id);
+                    open.push((id, next_state));
+                    id
+                }
+            };
+            edges.push((to, number));
         }
+    }
+    // Build compact CSR reverse adjacency for backward reachability without per-state `Vec`s.
+    let mut offsets = vec![0usize; state_count + 1];
+    for &(to, _) in &edges {
+        offsets[to as usize + 1] += 1;
+    }
+    for i in 0..state_count {
+        offsets[i + 1] += offsets[i];
+    }
+    let mut cursor = offsets[..state_count].to_vec();
+    let mut preds = vec![0u32; edges.len()];
+    for &(to, from) in &edges {
+        let pos = cursor[to as usize];
+        cursor[to as usize] = pos + 1;
+        preds[pos] = from;
     }
     // From each state all processors must be able to reach their last turn.
-    let mut can_end = vec![false; before.len()];
+    let mut can_end = vec![false; state_count];
     while let Some(number) = good.pop() {
-        if !core::mem::replace(&mut can_end[number], true) {
-            good.extend(&before[number]);
+        let idx = number as usize;
+        if !core::mem::replace(&mut can_end[idx], true) {
+            good.extend_from_slice(&preds[offsets[idx]..offsets[idx + 1]]);
         }
     }
-    if can_end.iter().all(|&can| can) { Ok(can_end.len()) } else { Err(HANG) }
+    if can_end.iter().all(|&can| can) {
+        Ok(state_count)
+    } else {
+        Err(HANG)
+    }
 }
 
 const HANG: Fault = "a processor waits for ever";
@@ -308,7 +602,11 @@ const RIGHT: Way = Way {
     replace: |entry, new, leave_old| {
         replace(entry, new, leave_old);
     },
-    leave_old: |world| world.changes.leave_old(world.inside.iter(), |index| world.interrupt(index)),
+    leave_old: |world| {
+        world
+            .changes
+            .leave_old(world.inside.iter(), |index| world.interrupt(index))
+    },
     is_outside: true,
 };
 
@@ -367,7 +665,9 @@ impl Processor {
         if self.take_interrupt(world, way) {
             return None;
         }
-        let entry = self.tlb.unwrap_or_else(|| world.entry.load(Ordering::Acquire));
+        let entry = self
+            .tlb
+            .unwrap_or_else(|| world.entry.load(Ordering::Acquire));
         if entry == 0 || (new.is_some() && entry & WRITABLE == 0) {
             self.serve_fault(world, way, entry != 0);
             return None;
@@ -377,7 +677,9 @@ impl Processor {
             return Some(OLD);
         }
         let place = &world.copies[(entry >> 8) as usize][word];
-        let Some(new) = new else { return Some(place.load(Ordering::Acquire)) };
+        let Some(new) = new else {
+            return Some(place.load(Ordering::Acquire));
+        };
         place.store(new, Ordering::Release);
         Some(new)
     }
@@ -397,7 +699,9 @@ impl Processor {
             }
             if world.entry.load(Ordering::Acquire) == SHARED {
                 let new = (self.number as u64) << 8 | WRITABLE;
-                (way.replace)(&world.entry, new, &mut || self.known = (way.leave_old)(world));
+                (way.replace)(&world.entry, new, &mut || {
+                    self.known = (way.leave_old)(world)
+                });
             }
             world.lock.store(0, Ordering::Release);
         }
@@ -442,7 +746,8 @@ impl Processor {
             },
             // The guest computes on. Only an interrupt or the end of the test makes the reader leave.
             5 if is_reader => {
-                self.take_interrupt(world, way) || world.ended.load(Ordering::Acquire) == world.writers as u64
+                self.take_interrupt(world, way)
+                    || world.ended.load(Ordering::Acquire) == world.writers as u64
             }
             2..=5 => true,
             _ => {
@@ -458,8 +763,17 @@ impl Processor {
 
 fn run(writers: usize, way: Way) -> Result<usize, Fault> {
     let world = World::new(writers);
-    let processor = |number| Processor { number, done: 0, known: 0, tlb: None, saw_write: false };
-    explore((0..writers).chain([WRITERS]).map(processor).collect(), |processor| processor.work(&world, way))
+    let processor = |number| Processor {
+        number,
+        done: 0,
+        known: 0,
+        tlb: None,
+        saw_write: false,
+    };
+    explore(
+        (0..writers).chain([WRITERS]).map(processor).collect(),
+        |processor| processor.work(&world, way),
+    )
 }
 
 #[test]
@@ -515,5 +829,14 @@ fn a_plain_store_is_too_weak_to_say_it() {
 
 #[test]
 fn a_processor_that_serves_a_fault_must_be_outside() {
-    assert_eq!(run(WRITERS, Way { is_outside: false, ..RIGHT }), Err(HANG));
+    assert_eq!(
+        run(
+            WRITERS,
+            Way {
+                is_outside: false,
+                ..RIGHT
+            }
+        ),
+        Err(HANG)
+    );
 }

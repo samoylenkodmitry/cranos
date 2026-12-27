@@ -943,7 +943,11 @@ fn bench_snapshot_codecs_and_planners() {
     let (_, (enc_dh_into_allocs, _, _)) =
         measure_allocs(|| encode_disk_header_into(&manifest, &mut dh_buf, &mut dh_offs).unwrap());
 
-    let n_man = 1_000usize;
+    let n_man = if cfg!(debug_assertions) {
+        16usize
+    } else {
+        1_000usize
+    };
     let t0 = Instant::now();
     for _ in 0..n_man {
         let b = encode_manifest(black_box(&manifest)).unwrap();
@@ -974,7 +978,11 @@ fn bench_snapshot_codecs_and_planners() {
     let (_, (make_room_allocs, _, _)) =
         measure_allocs(|| single_copy.make_room(1800 << 20, 200 << 20, "user/new-app~12345678"));
     let (_, (idx_enc_allocs, _, _)) = measure_allocs(|| encode_store_index(&base_idx).unwrap());
-    let n_idx = 10_000usize;
+    let n_idx = if cfg!(debug_assertions) {
+        64usize
+    } else {
+        10_000usize
+    };
     let mut indices = vec![base_idx.clone(); n_idx];
     let t2 = Instant::now();
     for copy in &mut indices {
@@ -1001,7 +1009,11 @@ fn bench_snapshot_codecs_and_planners() {
     let mut sw_buf = Vec::new();
     sw.encode_into(&mut sw_buf).unwrap();
     let (_, (sw_into_allocs, _, _)) = measure_allocs(|| sw.encode_into(&mut sw_buf).unwrap());
-    let n_sw = 500usize;
+    let n_sw = if cfg!(debug_assertions) {
+        16usize
+    } else {
+        500usize
+    };
     let t4 = Instant::now();
     for _ in 0..n_sw {
         let b = sw.encode().unwrap();
@@ -1031,7 +1043,11 @@ fn bench_snapshot_codecs_and_planners() {
     let win_idx = WinStoreIndex::default();
     let (_, (wh_allocs, _, _)) = measure_allocs(|| win_encode_disk_header(&win_hdr).unwrap());
     let (_, (wi_allocs, _, _)) = measure_allocs(|| win_encode_store_index(&win_idx));
-    let n_wh = 50_000usize;
+    let n_wh = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        50_000usize
+    };
     let t5 = Instant::now();
     for _ in 0..n_wh {
         let b = win_encode_disk_header(black_box(&win_hdr)).unwrap();
@@ -1052,7 +1068,11 @@ fn bench_snapshot_codecs_and_planners() {
     };
     let mut dev = MemBlockDevice::new((WIN_STORE_DATA_OFFSET as usize) + 8 * 1024 * 1024);
     let mut alloc = WinCloneAllocator::new(1, 1);
-    let n_ws = 100usize;
+    let n_ws = if cfg!(debug_assertions) {
+        4usize
+    } else {
+        100usize
+    };
     let payloads = vec![base_payload; n_ws];
     let t6 = Instant::now();
     for payload in payloads {

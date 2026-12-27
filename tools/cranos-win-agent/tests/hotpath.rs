@@ -609,7 +609,15 @@ fn paired_abab_release_benchmarks() {
         );
     }
 
-    // Bench 1: 2x2 box downsampling (257x131 odd raster, 200 frames).
+    // Keep full benchmark iteration counts in `--release` while verifying bit-exact parity and
+    // zero steady-state allocations rapidly under the unoptimized CI dev profile.
+    const BOX_FRAMES: usize = if cfg!(debug_assertions) { 4 } else { 200 };
+    const RLE_FRAMES: usize = if cfg!(debug_assertions) { 4 } else { 400 };
+    const TX_ITERS: u64 = if cfg!(debug_assertions) { 200 } else { 20_000 };
+    const TICK_ITERS: u64 = if cfg!(debug_assertions) { 200 } else { 20_000 };
+    const BLACK_FRAMES: usize = if cfg!(debug_assertions) { 16 } else { 4_000 };
+
+    // Bench 1: 2x2 box downsampling (257x131 odd raster, 200 frames in release).
     let (bw, bh) = (257u32, 131u32);
     let mut raster = Vec::with_capacity((bw * bh * 4) as usize);
     for idx in 0..(bw * bh) {
@@ -623,7 +631,7 @@ fn paired_abab_release_benchmarks() {
         "win_agent_downsample_box2x2_into_vs_scalar",
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for _ in 0..200 {
+            for _ in 0..BOX_FRAMES {
                 let mut out =
                     Vec::with_capacity(bw.div_ceil(2) as usize * bh.div_ceil(2) as usize * 4);
                 reference_downsample_box2x2(
@@ -638,7 +646,7 @@ fn paired_abab_release_benchmarks() {
         },
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for _ in 0..200 {
+            for _ in 0..BOX_FRAMES {
                 let _ = downsample_bgra_box2x2_into(
                     black_box(bw),
                     black_box(bh),
@@ -651,7 +659,7 @@ fn paired_abab_release_benchmarks() {
         },
     );
 
-    // Bench 2: BGRA RLE encoding (320x180 mixed UI surface, 400 frames).
+    // Bench 2: BGRA RLE encoding (320x180 mixed UI surface, 400 frames in release).
     let mut ui_frame = Vec::with_capacity(320 * 180 * 4);
     for row in 0..180usize {
         if row % 12 < 9 {
@@ -671,7 +679,7 @@ fn paired_abab_release_benchmarks() {
         "win_agent_rle_bgra_word_into_vs_byte_slice",
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for _ in 0..400 {
+            for _ in 0..RLE_FRAMES {
                 let out = reference_rle_bgra(black_box(&ui_frame));
                 h = mix_bytes(h, &out);
             }
@@ -679,7 +687,7 @@ fn paired_abab_release_benchmarks() {
         },
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for _ in 0..400 {
+            for _ in 0..RLE_FRAMES {
                 encode_rle_bgra_into(black_box(&ui_frame), &mut rle_scratch);
                 h = mix_bytes(h, &rle_scratch);
             }
@@ -687,7 +695,7 @@ fn paired_abab_release_benchmarks() {
         },
     );
 
-    // Bench 3: Inline control frame encode + OutboundTxQueue flush (20,000 iters).
+    // Bench 3: Inline control frame encode + OutboundTxQueue flush (20,000 iters in release).
     let mut tx_fast = OutboundTxQueue::new();
     tx_fast.push_control_slice(&encode_heartbeat_ack_bytes(0));
     let mut warm_sink = HashSink { hash: 1 };
@@ -699,7 +707,7 @@ fn paired_abab_release_benchmarks() {
             let mut sink = HashSink {
                 hash: 0xCBF2_9CE4_8422_2325u64,
             };
-            for i in 0..20_000u64 {
+            for i in 0..TX_ITERS {
                 let ms = black_box(i);
                 tx.push_control(encode_heartbeat_ack(ms));
                 tx.push_control(encode_clock(ms + 1));
@@ -717,7 +725,7 @@ fn paired_abab_release_benchmarks() {
             let mut sink = HashSink {
                 hash: 0xCBF2_9CE4_8422_2325u64,
             };
-            for i in 0..20_000u64 {
+            for i in 0..TX_ITERS {
                 let ms = black_box(i);
                 tx_fast.push_control_slice(&encode_heartbeat_ack_bytes(ms));
                 tx_fast.push_control_slice(&encode_clock_bytes(ms + 1));
@@ -733,7 +741,7 @@ fn paired_abab_release_benchmarks() {
         },
     );
 
-    // Bench 4: 250 Hz tick event batching + UTF-16 desktop/shell check + log line format (20,000 iters).
+    // Bench 4: 250 Hz tick event batching + UTF-16 desktop/shell check + log line format.
     let default_w: Vec<u16> = "Default".encode_utf16().collect();
     let shell_w: Vec<u16> = "Shell_TrayWnd".encode_utf16().collect();
     let now = Instant::now();
@@ -763,7 +771,7 @@ fn paired_abab_release_benchmarks() {
         || {
             let mut q = WinEventQueue::new();
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for i in 0..20_000u64 {
+            for i in 0..TICK_ITERS {
                 q.push(QueuedWinEvent {
                     kind: EV_MOTION,
                     a: black_box(i as u32),
@@ -797,7 +805,7 @@ fn paired_abab_release_benchmarks() {
         },
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for i in 0..20_000u64 {
+            for i in 0..TICK_ITERS {
                 q_fast.push(QueuedWinEvent {
                     kind: EV_MOTION,
                     a: black_box(i as u32),
@@ -833,7 +841,7 @@ fn paired_abab_release_benchmarks() {
         "win_agent_seen_is_black_u64_vs_chunks4",
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for _ in 0..4_000 {
+            for _ in 0..BLACK_FRAMES {
                 #[expect(
                     clippy::chunks_exact_to_as_chunks,
                     reason = "baseline measures original chunks_exact(4) scan"
@@ -847,7 +855,7 @@ fn paired_abab_release_benchmarks() {
         },
         || {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
-            for _ in 0..4_000 {
+            for _ in 0..BLACK_FRAMES {
                 let res = is_black(black_box(&black_frame));
                 h = mix_u64(h, u64::from(res));
             }

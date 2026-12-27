@@ -677,6 +677,11 @@ where
     A: FnMut(usize) -> u64,
     B: FnMut(usize) -> u64,
 {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(32)
+    } else {
+        iters
+    };
     let mut base_times = [0.0f64; 3];
     let mut opt_times = [0.0f64; 3];
     let mut ck_base = 0u64;

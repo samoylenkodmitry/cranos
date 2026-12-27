@@ -3492,6 +3492,9 @@ fn start_with_shared_home(
         &target,
         open_file.as_deref(),
     )?;
+    if wakes {
+        crate::zygote_bridge::wake_with(binding, app_id);
+    }
     slot.start(|| {
         (id, async move {
             let mut programs: Option<Vec<(String, Option<cranos_runtime::linux_app::Entry>)>> =
@@ -3885,7 +3888,9 @@ fn start_guest_as(
         write_surface_id_only_into(&mut msg, surface);
         return msg;
     }
-    crate::prepare::note_opened(&target);
+    if !wakes {
+        crate::prepare::note_opened(&target);
+    }
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, Some(index), handoff, profile_id, wakes).unwrap_or_else(
             |reason| {

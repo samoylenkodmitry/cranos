@@ -703,6 +703,9 @@ pub struct ZygoteGroupTable {
     /// The host starts for an application and ends with the last one. Its queue is open before the
     /// guest is ready.
     pub on_demand: bool,
+    /// CranOS wakes the guest with this launch, and nobody asked for its program. It ends when the kept
+    /// guest runs other programs.
+    pub wakes_with: Option<u32>,
     closing: bool,
     next_app_id: u32,
     queue: VecDeque<ZygoteCommand>,
@@ -750,6 +753,7 @@ impl ZygoteGroupTable {
             total_spawns: 0,
             last_spawn_us: 0,
             on_demand: false,
+            wakes_with: None,
             closing: false,
             next_app_id: 1,
             queue: VecDeque::new(),
@@ -893,6 +897,9 @@ impl ZygoteGroupTable {
                         }
                         running.catalog_index = record.catalog_index;
                         running.label = record.label;
+                        continue;
+                    }
+                    if self.wakes_with == Some(*app_id) && old > 0 {
                         continue;
                     }
                     if numbers_inline_len < MAX_ZYGOTE_APPS_PER_GROUP {

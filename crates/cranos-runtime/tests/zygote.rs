@@ -476,6 +476,33 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
 }
 
 #[test]
+fn a_guest_that_wakes_starts_no_new_program() {
+    let saved = running_group().saved().unwrap();
+    let wake = |program| {
+        let mut table = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 2);
+        table.on_demand = true;
+        table.wakes_with = Some(launch(&mut table, program, ""));
+        table
+    };
+    // The kept guest does not run the program that names the container.
+    let mut table = wake("three");
+    assert_eq!(table.continue_from(&saved, 9, false), None);
+    assert!(table.ready && !table.has_pending_commands());
+    assert!(!table.is_running("three") && table.active_app_count() == 2);
+
+    let mut table = wake("two");
+    assert_eq!(table.continue_from(&saved, 9, false), Some(2));
+    assert!(!table.has_pending_commands() && table.active_app_count() == 2);
+
+    // A person opens another program while the guest wakes.
+    let mut table = wake("three");
+    launch(&mut table, "four", "");
+    table.continue_from(&saved, 9, false);
+    assert_eq!(spawns(&mut table), [(3, "four".into(), String::new())]);
+    assert_eq!(table.active_app_count(), 3);
+}
+
+#[test]
 fn a_program_that_nobody_asked_for_ends_after_the_new_one_has_started() {
     let mut one = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 1);
     one.on_demand = true;

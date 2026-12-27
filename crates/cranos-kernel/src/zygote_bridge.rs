@@ -223,6 +223,13 @@ pub(crate) fn continue_from(
     Some(before)
 }
 
+/// This launch only names the container of a kept guest. See [`ZygoteGroupTable::wakes_with`].
+pub(crate) fn wake_with(binding: Binding, launch: u32) {
+    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        group.table.wakes_with = Some(launch);
+    }
+}
+
 pub(crate) fn start_again(binding: Binding, before: ZygoteGroupTable) {
     if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
         group.table = before;

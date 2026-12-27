@@ -276,7 +276,7 @@ pub fn menu_bounds(items: &[MenuItem]) -> (f32, f32) {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
             note_height_sum(items, width, &mut scratch)
         } else {
-            let mut scratch = String::new();
+            let mut scratch = String::with_capacity(64);
             note_height_sum(items, width, &mut scratch)
         }
     });
@@ -454,7 +454,7 @@ struct NoteCache {
     note: String,
     width_bits: u32,
     scratch_lines: Vec<String>,
-    lines: Vec<AnnotatedString>,
+    lines: Rc<Vec<AnnotatedString>>,
 }
 
 #[composable]
@@ -463,16 +463,15 @@ fn MenuNote(items: Rc<[MenuItem]>, index: usize, menu_width: f32) {
         return;
     };
     let cache = remember(|| {
-        Rc::new(RefCell::new(NoteCache {
+        RefCell::new(NoteCache {
             note: String::new(),
             width_bits: u32::MAX,
             scratch_lines: Vec::new(),
-            lines: Vec::new(),
-        }))
-    })
-    .with(Rc::clone);
-    {
-        let entry = &mut *cache.borrow_mut();
+            lines: Rc::new(Vec::new()),
+        })
+    });
+    let lines = cache.with(|cell| {
+        let entry = &mut *cell.borrow_mut();
         let width_bits = menu_width.to_bits();
         if entry.width_bits != width_bits || entry.note != *note {
             entry.note.clear();
@@ -484,24 +483,25 @@ fn MenuNote(items: Rc<[MenuItem]>, index: usize, menu_width: f32) {
                 |line| text_width(line, size::SMALL),
                 &mut entry.scratch_lines,
             );
-            entry.lines.clear();
+            let mut built = Vec::with_capacity(entry.scratch_lines.len());
             for line in &entry.scratch_lines {
-                entry.lines.push(AnnotatedString::from(line.as_str()));
+                built.push(AnnotatedString::from(line.as_str()));
             }
+            entry.lines = Rc::new(built);
         }
-    }
+        Rc::clone(&entry.lines)
+    });
     Column(
         Modifier::empty()
             .fill_max_width()
             .padding_symmetric(space::S, space::XS),
         ColumnSpec::default(),
         move || {
-            let count = cache.borrow().lines.len();
-            for line_idx in 0..count {
-                let line = cache.borrow().lines[line_idx].clone();
+            let style = text(palette().label_secondary, size::SMALL);
+            for line in lines.iter() {
                 LabelAnnotated(
-                    line,
-                    text(palette().label_secondary, size::SMALL),
+                    line.clone(),
+                    style.clone(),
                     Modifier::empty().height(NOTE_LINE_H),
                 );
             }

@@ -126,6 +126,7 @@ fn fill_shade_table(height: usize, out: &mut Vec<u32>) {
 
 fn fill_ridges(width: usize, height: usize, hills: &[Hill; 5], out: &mut Vec<[i32; 5]>) {
     out.clear();
+    let scale_y = (height as i32 * SUB) as f32;
     out.extend((0..width).map(|x| {
         let u = x as f32 / width as f32;
         core::array::from_fn(|i| {
@@ -136,7 +137,7 @@ fn fill_ridges(width: usize, height: usize, hills: &[Hill; 5], out: &mut Vec<[i3
                 .fold(hill.base, |y, &(size, turns, shift)| {
                     y + size * libm::sinf(u * turns + shift)
                 });
-            (y * (height as i32 * SUB) as f32) as i32
+            (y * scale_y) as i32
         })
     }));
 }
@@ -178,14 +179,15 @@ impl Picture {
             Appearance::Light => (LIGHT_SKY, &LIGHT_HILLS),
         };
         let (w, h) = (width as usize, height as usize);
-        let mut ridges = Vec::new();
+        let mut ridges = Vec::with_capacity(w);
         fill_ridges(w, h, hills, &mut ridges);
+        let hill_cap = (h as f32 * 2.0 / 3.4) as usize + 2;
         let colors = core::array::from_fn(|i| {
-            let mut tbl = Vec::new();
+            let mut tbl = Vec::with_capacity(hill_cap);
             fill_hill_table(&hills[i], h, &mut tbl);
             tbl
         });
-        let mut shades = Vec::new();
+        let mut shades = Vec::with_capacity(h * 2 / 14 + 1);
         fill_shade_table(h, &mut shades);
         let reach = shades.len() as i32 * STEP;
         let top_calm = min_ridge(&ridges).saturating_sub(reach);
@@ -474,7 +476,7 @@ pub fn render_into_slice(appearance: Appearance, width: u32, height: u32, out: &
 
 /// Renders the whole wallpaper as RGBA rows.
 pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
     render_into_vec(appearance, width, height, &mut out);
     out
 }

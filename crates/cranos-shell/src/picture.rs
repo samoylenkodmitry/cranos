@@ -38,7 +38,11 @@ impl Picture {
 
     /// Width of each size, the largest one first.
     pub fn sides(&self) -> Vec<u32> {
-        self.sizes.iter().map(ImageBitmap::width).collect()
+        let mut out = Vec::with_capacity(self.sizes.len());
+        for bmp in &self.sizes {
+            out.push(bmp.width());
+        }
+        out
     }
 
     /// Stack-allocated widths (largest first) and count, avoiding heap allocation.

@@ -8,7 +8,7 @@ use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 use cranpose_ui::text::{AnnotatedString, TextLayoutOptions, prepare_text_layout};
 
-use crate::controls::CursorText;
+use crate::controls::{CachedText, CursorTextAnnotated, CursorTextCache};
 use crate::files::push_u64;
 use crate::text_mouse::{OnEdit, Spot, TextMouse, reveal};
 use crate::theme::{code, palette, size, space};
@@ -150,7 +150,8 @@ pub fn TextPage(
                 .is_none_or(|c| &*c.source != source.as_str() || c.lines.is_empty());
             if rebuild {
                 let source_rc: Rc<str> = Rc::from(source.as_str());
-                let mut ranges = Vec::new();
+                let line_est = source.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+                let mut ranges = Vec::with_capacity(line_est.max(8));
                 line_ranges_into(&source, &mut ranges);
                 let lines = Rc::new(ranges);
                 let room_cell = Rc::new(Cell::new(room));
@@ -295,6 +296,18 @@ fn follow(
     }
 }
 
+struct LineTagCache {
+    prefix: Rc<str>,
+    index: usize,
+    buf: String,
+}
+
+struct LineNumberCache {
+    index: usize,
+    buf: String,
+    text: CachedText,
+}
+
 // One line: its number, its first byte in the text and its characters.
 #[composable]
 #[allow(clippy::too_many_arguments)]
@@ -311,14 +324,26 @@ fn CodeLine(
     on_key: impl Fn() + 'static,
 ) {
     let p = palette();
-    let tag_buf = remember(|| RefCell::new(String::with_capacity(24)));
-    let tag_mod = tag_buf.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        line_tag_into(&tag_prefix, index + 1, &mut buf);
+    let tag_cache = remember(|| {
+        RefCell::new(LineTagCache {
+            prefix: Rc::from(""),
+            index: usize::MAX,
+            buf: String::with_capacity(24),
+        })
+    });
+    let tag_mod = tag_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.index != index
+            || (!Rc::ptr_eq(&slot.prefix, &tag_prefix) && *slot.prefix != *tag_prefix)
+        {
+            slot.prefix = Rc::clone(&tag_prefix);
+            slot.index = index;
+            line_tag_into(&tag_prefix, index + 1, &mut slot.buf);
+        }
         Modifier::empty()
             .fill_max_width()
             .report_size(measured)
-            .test_tag(buf.as_str())
+            .test_tag(slot.buf.as_str())
     });
     let cursor = edit
         .map(|edit| edit.cursor())
@@ -348,11 +373,26 @@ fn CodeLine(
                             code(number, size::CAPTION),
                         );
                     } else {
-                        let num_buf = remember(|| RefCell::new(String::with_capacity(16)));
-                        let num_text = num_buf.with(|cell| {
-                            let mut buf = cell.borrow_mut();
-                            line_number_into(index + 1, &mut buf);
-                            AnnotatedString::from(buf.as_str())
+                        let num_cache = remember(|| {
+                            RefCell::new(LineNumberCache {
+                                index: usize::MAX,
+                                buf: String::with_capacity(16),
+                                text: CachedText::new(),
+                            })
+                        });
+                        let num_text = num_cache.with(|cell| {
+                            let LineNumberCache {
+                                index: cached_index,
+                                buf,
+                                text,
+                            } = &mut *cell.borrow_mut();
+                            if *cached_index != index {
+                                *cached_index = index;
+                                line_number_into(index + 1, buf);
+                                text.update_str(buf)
+                            } else {
+                                text.clone_shared()
+                            }
                         });
                         Text(
                             num_text,
@@ -361,10 +401,34 @@ fn CodeLine(
                         );
                     }
                     let line = &source[start..end];
-                    if line.is_empty() {
-                        if cursor.is_none() && sel_start == sel_end {
+                    let line_cache = remember(|| RefCell::new(CursorTextCache::new()));
+                    let text_slice = if line.is_empty() { " " } else { line };
+                    if line.is_empty() && cursor.is_none() && sel_start == sel_end {
+                        BasicText(
+                            " ",
+                            Modifier::empty(),
+                            code(ink, size::BODY),
+                            TextOverflow::Clip,
+                            true,
+                            usize::MAX,
+                            1,
+                        );
+                    } else {
+                        let shown = line_cache.with(|cell| {
+                            cell.borrow_mut()
+                                .update(text_slice, sel_start..sel_end, p.accent)
+                        });
+                        if cursor.is_some() {
+                            CursorTextAnnotated(
+                                shown,
+                                cursor,
+                                false,
+                                Modifier::empty(),
+                                code(ink, size::BODY),
+                            );
+                        } else {
                             BasicText(
-                                " ",
+                                shown,
                                 Modifier::empty(),
                                 code(ink, size::BODY),
                                 TextOverflow::Clip,
@@ -372,25 +436,7 @@ fn CodeLine(
                                 usize::MAX,
                                 1,
                             );
-                        } else {
-                            CursorText(
-                                " ".into(),
-                                sel_start..sel_end,
-                                cursor,
-                                false,
-                                Modifier::empty(),
-                                code(ink, size::BODY),
-                            );
                         }
-                    } else {
-                        CursorText(
-                            String::from(line),
-                            sel_start..sel_end,
-                            cursor,
-                            false,
-                            Modifier::empty(),
-                            code(ink, size::BODY),
-                        );
                     }
                 },
             );

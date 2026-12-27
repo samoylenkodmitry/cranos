@@ -1599,7 +1599,7 @@ impl RustcInvocationScratch {
     }
 
     #[inline]
-    fn take_str(&mut self) -> String {
+    pub(crate) fn take_str(&mut self) -> String {
         if let Some(mut s) = self.arg_pool.pop() {
             s.clear();
             s
@@ -3258,19 +3258,22 @@ impl BuildGraph {
             }
             return;
         }
-        let mut dirty = vec![false; n];
+        let mut bits = vec![0u64; n.div_ceil(64)];
         for unit in &self.units {
             if changed_packages.iter().any(|&(name, ver)| {
                 unit.package.name == name && (ver.is_empty() || unit.package.version == ver)
             }) {
-                dirty[unit.id.index()] = true;
+                let idx = unit.id.index();
+                bits[idx >> 6] |= 1u64 << (idx & 63);
             }
         }
         for &uid in &self.wave_units {
-            if dirty[uid.index()] {
+            let idx = uid.index();
+            if (bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
                 out.push(uid);
-                for &dep_on_me in &self.rdeps[uid.index()] {
-                    dirty[dep_on_me.index()] = true;
+                for &dep_on_me in &self.rdeps[idx] {
+                    let d = dep_on_me.index();
+                    bits[d >> 6] |= 1u64 << (d & 63);
                 }
             }
         }

@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
 use crate::cargo_graph::{
-    BuildGraph, BuildUnit, CargoGraphError, CompileTarget, RustcInvocation, UnitId, UnitKind,
+    BuildGraph, BuildUnit, CargoGraphError, CompileTarget, RustcInvocation, RustcInvocationScratch,
+    UnitId, UnitKind,
 };
 use crate::elf_archive::Archive;
 use crate::elf_link::{LinkConfig, LinkInput, LinkScratch, LinkStats, link_into};
@@ -271,6 +272,48 @@ impl ValidatedBuildScriptOutput {
         for lib in &self.link_libs {
             invocation.args.push(String::from("-l"));
             push_opt_kind_arg(&mut invocation.args, lib.kind.as_deref(), &lib.name);
+        }
+    }
+
+    fn apply_to_invocation_with_scratch(
+        &self,
+        invocation: &mut RustcInvocation,
+        scratch: &mut RustcInvocationScratch,
+    ) {
+        let extra =
+            self.cfgs.len() * 2 + self.link_search_paths.len() * 2 + self.link_libs.len() * 2;
+        invocation.args.reserve(extra);
+        for cfg in &self.cfgs {
+            let mut flag = scratch.take_str();
+            flag.push_str("--cfg");
+            invocation.args.push(flag);
+            let mut val = scratch.take_str();
+            val.push_str(cfg);
+            invocation.args.push(val);
+        }
+        for search in &self.link_search_paths {
+            let mut flag = scratch.take_str();
+            flag.push_str("-L");
+            invocation.args.push(flag);
+            let mut val = scratch.take_str();
+            if let Some(kind) = search.kind.as_deref() {
+                val.push_str(kind);
+                val.push('=');
+            }
+            val.push_str(&search.path);
+            invocation.args.push(val);
+        }
+        for lib in &self.link_libs {
+            let mut flag = scratch.take_str();
+            flag.push_str("-l");
+            invocation.args.push(flag);
+            let mut val = scratch.take_str();
+            if let Some(kind) = lib.kind.as_deref() {
+                val.push_str(kind);
+                val.push('=');
+            }
+            val.push_str(&lib.name);
+            invocation.args.push(val);
         }
     }
 }
@@ -1946,7 +1989,7 @@ pub fn probe_keys_cache_hits_into(
 
 /// Reusable scratch buffers for zero-allocation steady-state [`CargoPipeline::execute_with_scratch`]
 /// and [`CargoPipeline::execute_into_receipt`] execution.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CargoPipelineScratch {
     effective_keys: Vec<[u8; 32]>,
     bs_present: Vec<bool>,
@@ -1960,6 +2003,14 @@ pub struct CargoPipelineScratch {
     traversal_stack: Vec<UnitId>,
     visited_words: Vec<u64>,
     sysroot_digests: Vec<[u8; 32]>,
+    invocation: RustcInvocation,
+    invocation_scratch: RustcInvocationScratch,
+}
+
+impl Default for CargoPipelineScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CargoPipelineScratch {
@@ -1978,6 +2029,13 @@ impl CargoPipelineScratch {
             traversal_stack: Vec::new(),
             visited_words: Vec::new(),
             sysroot_digests: Vec::new(),
+            invocation: RustcInvocation {
+                unit_id: UnitId(0),
+                target: CompileTarget::Host,
+                output_path: String::new(),
+                args: Vec::new(),
+            },
+            invocation_scratch: RustcInvocationScratch::new(),
         }
     }
 }
@@ -2193,16 +2251,24 @@ impl CargoPipeline {
                     continue;
                 }
 
-                // 2. Cache miss: prepare invocation + verified dependency artifacts.
-                let mut invocation = graph.rustc_invocation(uid, &config.artifact_dir).ok_or(
-                    PipelineError::MissingDependencyArtifact {
+                // 2. Cache miss: prepare invocation + verified dependency artifacts reusing scratch.
+                graph
+                    .rustc_invocation_into(
+                        uid,
+                        &config.artifact_dir,
+                        &mut scratch.invocation,
+                        &mut scratch.invocation_scratch,
+                    )
+                    .ok_or(PipelineError::MissingDependencyArtifact {
                         unit: uid,
                         dep: uid,
-                    },
-                )?;
+                    })?;
                 let extra_env: &[(String, String)] = match bs_dep_output {
                     Some(bs) => {
-                        bs.apply_to_invocation(&mut invocation);
+                        bs.apply_to_invocation_with_scratch(
+                            &mut scratch.invocation,
+                            &mut scratch.invocation_scratch,
+                        );
                         bs.envs.as_slice()
                     }
                     None => &[],
@@ -2262,8 +2328,8 @@ impl CargoPipeline {
                     };
 
                 // Collect verified direct non-build-script dependencies.
-                let mut dep_refs: Vec<ResolvedDepArtifact<'_>> =
-                    Vec::with_capacity(unit.deps.len());
+                let non_bs_deps = unit.deps.iter().filter(|d| !d.is_build_script).count();
+                let mut dep_refs: Vec<ResolvedDepArtifact<'_>> = Vec::with_capacity(non_bs_deps);
                 for dep in &unit.deps {
                     if dep.is_build_script {
                         continue;
@@ -2304,7 +2370,7 @@ impl CargoPipeline {
                 let req = UnitCompileRequest {
                     unit,
                     effective_cache_key: eff_key,
-                    invocation: &invocation,
+                    invocation: &scratch.invocation,
                     extra_env,
                     dep_artifacts: &dep_refs,
                 };
@@ -2463,7 +2529,8 @@ impl CargoPipeline {
                             }
                             link_inputs.extend_from_slice(sysroot_rlibs);
                             let ls = link_scratch.get_or_insert_with(LinkScratch::new);
-                            let mut elf_bytes = Vec::new();
+                            let mut elf_bytes =
+                                Vec::with_capacity(compiled.bytes.len().saturating_add(4096));
                             let stats = link_into(
                                 &link_inputs,
                                 &config.link_config,

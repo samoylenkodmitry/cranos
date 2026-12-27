@@ -5080,6 +5080,15 @@ impl NetStack {
             }
             let body = crate::gpu_compositor::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/backdrop_isolation_probe" {
+            match crate::gpu_compositor::run_backdrop_isolation_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err);
+                }
+            }
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
             let body = crate::vram_arbiter::status_json(self.inference);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

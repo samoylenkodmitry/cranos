@@ -168,6 +168,8 @@ pub enum BackdropRejectReason {
     AtomicsDenied,
     /// Effect requested GPU queries (timestamp, occlusion, or pipeline statistics).
     QueriesDenied,
+    /// Effect declared a disallowed `@compute` shader stage.
+    ComputeStageDenied,
     /// Pass referenced an untrusted/zero shader digest.
     UntrustedShaderDigest,
     /// Pass declared an unsupported downscale shift (`> MAX_PASS_SCALE_SHIFT`).
@@ -860,4 +862,528 @@ impl BackdropScratchPool {
             client_death_reclaims: self.client_death_reclaims,
         }
     }
+}
+
+/// Bounded uniform payload for a scoped backdrop pass chain (strictly `<= 256 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropUniformBlock {
+    bytes: [u8; MAX_UNIFORM_BYTES],
+    len: u16,
+}
+
+impl BackdropUniformBlock {
+    /// Creates an empty 0-byte uniform block.
+    pub const fn empty() -> Self {
+        Self {
+            bytes: [0u8; MAX_UNIFORM_BYTES],
+            len: 0,
+        }
+    }
+
+    /// Copies `data` into a bounded uniform block, rejecting payloads larger than
+    /// [`MAX_UNIFORM_BYTES`] (`256 B`) fail-closed.
+    pub fn from_slice(data: &[u8]) -> Result<Self, BackdropRejectReason> {
+        if data.len() > MAX_UNIFORM_BYTES {
+            return Err(BackdropRejectReason::UniformBlockTooLarge {
+                requested_bytes: data.len(),
+                max_bytes: MAX_UNIFORM_BYTES,
+            });
+        }
+        let mut bytes = [0u8; MAX_UNIFORM_BYTES];
+        bytes[..data.len()].copy_from_slice(data);
+        Ok(Self {
+            bytes,
+            len: data.len() as u16,
+        })
+    }
+
+    /// Returns the valid uniform payload slice (`len() <= 256`).
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Candidate trusted-WGSL backdrop pass descriptor verified before shader compilation or binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropWgslPassInput<'a> {
+    /// Raw WGSL fragment source for this pass.
+    pub wgsl_source: &'a str,
+    /// Spatial sampling radius in pixels contributed by this pass.
+    pub sampling_margin_px: u32,
+    /// Intermediate target downscale shift (`0` = 1x, `1` = 1/2x, `2` = 1/4x).
+    pub scale_shift: u8,
+}
+
+fn strip_wgsl_comments(source: &str) -> Vec<u8> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.push(b' ');
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_wgsl_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ident_token(haystack: &[u8], token: &[u8]) -> bool {
+    if token.is_empty() || haystack.len() < token.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + token.len() <= haystack.len() {
+        if &haystack[i..i + token.len()] == token {
+            let left_ok = i == 0 || !is_wgsl_ident_byte(haystack[i - 1]);
+            let right_ok =
+                i + token.len() == haystack.len() || !is_wgsl_ident_byte(haystack[i + token.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_ident_prefix(haystack: &[u8], prefix: &[u8]) -> bool {
+    if prefix.is_empty() || haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + prefix.len() <= haystack.len() {
+        if &haystack[i..i + prefix.len()] == prefix {
+            let left_ok = i == 0 || !is_wgsl_ident_byte(haystack[i - 1]);
+            if left_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_writable_storage_decl(code: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 <= code.len() {
+        if &code[i..i + 3] == b"var"
+            && (i == 0 || !is_wgsl_ident_byte(code[i - 1]))
+            && (i + 3 == code.len() || !is_wgsl_ident_byte(code[i + 3]))
+        {
+            let mut j = i + 3;
+            while j < code.len() && code[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < code.len() && code[j] == b'<' {
+                let start = j + 1;
+                if let Some(rel_end) = code[start..].iter().position(|&b| b == b'>') {
+                    let inner = &code[start..start + rel_end];
+                    if contains_ident_token(inner, b"storage")
+                        && (contains_ident_token(inner, b"read_write")
+                            || contains_ident_token(inner, b"write"))
+                    {
+                        return true;
+                    }
+                    i = start + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        if i + 16 <= code.len()
+            && &code[i..i + 16] == b"texture_storage_"
+            && (i == 0 || !is_wgsl_ident_byte(code[i - 1]))
+            && let Some(rel_open) = code[i + 16..].iter().position(|&b| b == b'<')
+        {
+            let start = i + 16 + rel_open + 1;
+            if let Some(rel_end) = code[start..].iter().position(|&b| b == b'>') {
+                let inner = &code[start..start + rel_end];
+                if contains_ident_token(inner, b"write")
+                    || contains_ident_token(inner, b"read_write")
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Statically inspects a candidate scoped-backdrop WGSL shader source (stripping comments)
+/// and rejects disallowed compute stages, storage writes, atomics, and GPU queries/subgroups
+/// fail-closed, returning a non-zero canonical source digest on success.
+pub fn validate_backdrop_wgsl_source(source: &str) -> Result<u64, BackdropRejectReason> {
+    if source.trim().is_empty() || source.as_bytes().contains(&0) {
+        return Err(BackdropRejectReason::UntrustedShaderDigest);
+    }
+    let stripped = strip_wgsl_comments(source);
+    // Reject `@compute` entry points.
+    for i in 0..stripped.len() {
+        if stripped[i] == b'@' {
+            let mut j = i + 1;
+            while j < stripped.len() && stripped[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if stripped[j..].starts_with(b"compute")
+                && (j + 7 == stripped.len() || !is_wgsl_ident_byte(stripped[j + 7]))
+            {
+                return Err(BackdropRejectReason::ComputeStageDenied);
+            }
+        }
+    }
+    // Reject storage buffer writes & storage texture writes.
+    if has_writable_storage_decl(&stripped) || contains_ident_token(&stripped, b"textureStore") {
+        return Err(BackdropRejectReason::StorageWriteDenied);
+    }
+    // Reject atomic types and atomic intrinsic calls.
+    if contains_ident_token(&stripped, b"atomic")
+        || contains_ident_prefix(&stripped, b"atomicLoad")
+        || contains_ident_prefix(&stripped, b"atomicStore")
+        || contains_ident_prefix(&stripped, b"atomicAdd")
+        || contains_ident_prefix(&stripped, b"atomicSub")
+        || contains_ident_prefix(&stripped, b"atomicMax")
+        || contains_ident_prefix(&stripped, b"atomicMin")
+        || contains_ident_prefix(&stripped, b"atomicAnd")
+        || contains_ident_prefix(&stripped, b"atomicOr")
+        || contains_ident_prefix(&stripped, b"atomicXor")
+        || contains_ident_prefix(&stripped, b"atomicExchange")
+        || contains_ident_prefix(&stripped, b"atomicCompareExchangeWeak")
+    {
+        return Err(BackdropRejectReason::AtomicsDenied);
+    }
+    // Reject query/ray-query/subgroup side-channel constructs.
+    if contains_ident_token(&stripped, b"ray_query")
+        || contains_ident_prefix(&stripped, b"rayQuery")
+        || contains_ident_prefix(&stripped, b"subgroup")
+        || contains_ident_token(&stripped, b"timestamp_query")
+        || contains_ident_token(&stripped, b"occlusion_query")
+    {
+        return Err(BackdropRejectReason::QueriesDenied);
+    }
+    let digest = crate::shader_handles::wgsl_source_hash(source);
+    if digest == 0 {
+        return Err(BackdropRejectReason::UntrustedShaderDigest);
+    }
+    Ok(digest)
+}
+
+/// Validates an effect-agnostic chain of trusted-WGSL backdrop passes against static security
+/// ceilings and `grant` fail-closed (checking every pass's WGSL source, pass count `<= 4`,
+/// cumulative margin `<= 64 px`, uniform block `<= 256 B`, and capability flags).
+pub fn validate_backdrop_wgsl_chain(
+    passes: &[BackdropWgslPassInput<'_>],
+    uniform_bytes: usize,
+    flags: BackdropEffectFlags,
+    protected_fallback_rgba: Option<[u8; 4]>,
+    grant: BackdropGrant,
+) -> Result<ValidatedBackdropEffect, BackdropRejectReason> {
+    if let Some(violation) = flags.first_violation() {
+        return Err(violation);
+    }
+    if passes.is_empty() {
+        return Err(BackdropRejectReason::EmptyPassList);
+    }
+    let clamped = grant.clamped();
+    let max_passes = MAX_BACKDROP_PASSES.min(clamped.max_passes);
+    if passes.len() > max_passes {
+        return Err(BackdropRejectReason::TooManyPasses {
+            requested: passes.len(),
+            max: max_passes,
+        });
+    }
+    let mut specs = [BackdropPassSpec {
+        shader_digest: 0,
+        sampling_margin_px: 0,
+        scale_shift: 0,
+    }; MAX_BACKDROP_PASSES];
+    for (idx, p) in passes.iter().enumerate() {
+        let digest = validate_backdrop_wgsl_source(p.wgsl_source)?;
+        specs[idx] = BackdropPassSpec {
+            shader_digest: digest,
+            sampling_margin_px: p.sampling_margin_px,
+            scale_shift: p.scale_shift,
+        };
+    }
+    validate_backdrop_effect_ref(
+        BackdropEffectRef {
+            passes: &specs[..passes.len()],
+            uniform_bytes,
+            flags,
+            protected_fallback_rgba,
+        },
+        clamped,
+    )
+}
+
+/// Effect-agnostic per-pass operation executed by [`execute_scoped_backdrop_chain_rgba`],
+/// demonstrating that the compositor scoped backdrop primitive carries arbitrary validated
+/// read-only shader passes rather than hardcoded blur math alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackdropPassOp {
+    /// Separable box blur pass with spatial radius `radius_px`.
+    BoxBlur { radius_px: u8 },
+    /// Pointwise tint and contrast color matrix (`strength_u8` in `0..=255`, `contrast_q8` where `256 == 1.0`).
+    ColorMatrixTint {
+        tint_rgba: [u8; 4],
+        strength_u8: u8,
+        contrast_q8: u16,
+    },
+    /// Directional offset blend sampling `(x + dx, y + dy)` (clamped to `sampling_margin_px`).
+    DirectionalSample { dx: i8, dy: i8, mix_u8: u8 },
+}
+
+impl BackdropPassOp {
+    /// Maximum spatial sampling margin required by this pass in pixels.
+    #[inline]
+    pub const fn margin_px(self) -> u32 {
+        match self {
+            Self::BoxBlur { radius_px } => radius_px as u32,
+            Self::ColorMatrixTint { .. } => 0,
+            Self::DirectionalSample { dx, dy, .. } => {
+                let ax = dx.unsigned_abs() as u32;
+                let ay = dy.unsigned_abs() as u32;
+                if ax > ay { ax } else { ay }
+            }
+        }
+    }
+}
+
+fn apply_box_blur_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let mut horiz = alloc::vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(w);
+            let cnt = (x1 - x0) as u32;
+            let mut acc = [0u32; 4];
+            for sx in x0..x1 {
+                let p = row + sx * 4;
+                acc[0] += u32::from(src[p]);
+                acc[1] += u32::from(src[p + 1]);
+                acc[2] += u32::from(src[p + 2]);
+                acc[3] += u32::from(src[p + 3]);
+            }
+            let dp = row + x * 4;
+            horiz[dp] = ((acc[0] + cnt / 2) / cnt) as u8;
+            horiz[dp + 1] = ((acc[1] + cnt / 2) / cnt) as u8;
+            horiz[dp + 2] = ((acc[2] + cnt / 2) / cnt) as u8;
+            horiz[dp + 3] = ((acc[3] + cnt / 2) / cnt) as u8;
+        }
+    }
+    for y in 0..h {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        let cnt = (y1 - y0) as u32;
+        for x in 0..w {
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                let p = (sy * w + x) * 4;
+                acc[0] += u32::from(horiz[p]);
+                acc[1] += u32::from(horiz[p + 1]);
+                acc[2] += u32::from(horiz[p + 2]);
+                acc[3] += u32::from(horiz[p + 3]);
+            }
+            let dp = (y * w + x) * 4;
+            dst[dp] = ((acc[0] + cnt / 2) / cnt) as u8;
+            dst[dp + 1] = ((acc[1] + cnt / 2) / cnt) as u8;
+            dst[dp + 2] = ((acc[2] + cnt / 2) / cnt) as u8;
+            dst[dp + 3] = ((acc[3] + cnt / 2) / cnt) as u8;
+        }
+    }
+}
+
+/// Executes an effect-agnostic `1..=4` pass scoped backdrop chain validated by `effect` over
+/// a sanitized copy of `backdrop_rgba`, unconditionally substituting
+/// `effect.protected_fallback_rgba()` over every pixel flagged in `protected_mask` BEFORE
+/// pass 0 so no pass can observe protected content.
+///
+/// Writes only into `dst_rgba` (compositor scanout target) behind translucent pixels of
+/// `layer_rgba` (`0 < alpha < 255`); returns the number of passes executed or a fail-closed
+/// [`BackdropRejectReason`] if `ops` or `uniforms` violate `effect`.
+#[expect(clippy::too_many_arguments)]
+pub fn execute_scoped_backdrop_chain_rgba(
+    effect: &ValidatedBackdropEffect,
+    ops: &[BackdropPassOp],
+    uniforms: &BackdropUniformBlock,
+    backdrop_rgba: &[u8],
+    protected_mask: Option<&[u8]>,
+    layer_rgba: &[u8],
+    dst_rgba: &mut [u8],
+    width: u32,
+    height: u32,
+) -> Result<usize, BackdropRejectReason> {
+    if width == 0 || height == 0 {
+        return Err(BackdropRejectReason::InvalidScratchExtent);
+    }
+    if ops.is_empty() || ops.len() != effect.pass_count() {
+        return Err(BackdropRejectReason::TooManyPasses {
+            requested: ops.len(),
+            max: effect.pass_count(),
+        });
+    }
+    if uniforms.len() > effect.uniform_bytes() {
+        return Err(BackdropRejectReason::UniformBlockTooLarge {
+            requested_bytes: uniforms.len(),
+            max_bytes: effect.uniform_bytes(),
+        });
+    }
+    let mut margin_sum = 0u32;
+    for (idx, &op) in ops.iter().enumerate() {
+        let pass_spec = effect
+            .pass(idx)
+            .ok_or(BackdropRejectReason::TooManyPasses {
+                requested: idx + 1,
+                max: effect.pass_count(),
+            })?;
+        let op_margin = op.margin_px();
+        if op_margin > pass_spec.sampling_margin_px {
+            return Err(BackdropRejectReason::SamplingMarginExceeded {
+                requested_px: op_margin,
+                max_px: pass_spec.sampling_margin_px,
+            });
+        }
+        margin_sum = margin_sum.saturating_add(op_margin);
+    }
+    if margin_sum > effect.cumulative_margin_px() {
+        return Err(BackdropRejectReason::SamplingMarginExceeded {
+            requested_px: margin_sum,
+            max_px: effect.cumulative_margin_px(),
+        });
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let total_px = w
+        .checked_mul(h)
+        .ok_or(BackdropRejectReason::InvalidScratchExtent)?;
+    let total_bytes = total_px
+        .checked_mul(4)
+        .ok_or(BackdropRejectReason::InvalidScratchExtent)?;
+    if backdrop_rgba.len() < total_bytes
+        || layer_rgba.len() < total_bytes
+        || dst_rgba.len() < total_bytes
+    {
+        return Err(BackdropRejectReason::InvalidScratchExtent);
+    }
+
+    // Step 0: copy backdrop into ping-pong scratch A and redact every protected pixel BEFORE pass 0.
+    let mut ping = alloc::vec![0u8; total_bytes];
+    ping.copy_from_slice(&backdrop_rgba[..total_bytes]);
+    if let Some(mask) = protected_mask {
+        let fallback = effect.protected_fallback_rgba();
+        let n = total_px.min(mask.len());
+        for (&m, px) in mask[..n].iter().zip(ping.as_chunks_mut::<4>().0.iter_mut()) {
+            if m != 0 {
+                *px = fallback;
+            }
+        }
+    }
+    let mut pong = alloc::vec![0u8; total_bytes];
+
+    // Step 1..=N: execute each validated pass in strict ping-pong isolation.
+    for &op in ops {
+        match op {
+            BackdropPassOp::BoxBlur { radius_px } => {
+                apply_box_blur_pass(&ping, &mut pong, w, h, usize::from(radius_px));
+            }
+            BackdropPassOp::ColorMatrixTint {
+                tint_rgba,
+                strength_u8,
+                contrast_q8,
+            } => {
+                let s = u32::from(strength_u8);
+                let inv = 255 - s;
+                let c = i32::from(contrast_q8);
+                for i in 0..total_px {
+                    let off = i * 4;
+                    for ch in 0..3 {
+                        let base = i32::from(ping[off + ch]);
+                        let contrasted = (((base - 128) * c) / 256 + 128).clamp(0, 255) as u32;
+                        let mixed = (contrasted * inv + u32::from(tint_rgba[ch]) * s + 127) / 255;
+                        pong[off + ch] = mixed.min(255) as u8;
+                    }
+                    pong[off + 3] = 255;
+                }
+            }
+            BackdropPassOp::DirectionalSample { dx, dy, mix_u8 } => {
+                let m = u32::from(mix_u8);
+                let inv = 255 - m;
+                let max_x = (w - 1) as i32;
+                let max_y = (h - 1) as i32;
+                for y in 0..h {
+                    let sy = (y as i32 + i32::from(dy)).clamp(0, max_y) as usize;
+                    for x in 0..w {
+                        let sx = (x as i32 + i32::from(dx)).clamp(0, max_x) as usize;
+                        let a = (y * w + x) * 4;
+                        let b = (sy * w + sx) * 4;
+                        for ch in 0..4 {
+                            let val =
+                                (u32::from(ping[a + ch]) * inv + u32::from(ping[b + ch]) * m + 127)
+                                    / 255;
+                            pong[a + ch] = val.min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        core::mem::swap(&mut ping, &mut pong);
+    }
+
+    // Final write: commit strictly behind translucent pixels of `layer_rgba` (zero client readback).
+    for i in 0..total_px {
+        let off = i * 4;
+        let la = layer_rgba[off + 3];
+        if la > 0 && la < 255 {
+            dst_rgba[off..off + 4].copy_from_slice(&ping[off..off + 4]);
+        }
+    }
+    Ok(ops.len())
 }

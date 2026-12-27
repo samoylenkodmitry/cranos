@@ -16,7 +16,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 const MAX_RECYCLED_STRINGS: usize = 16;
 
@@ -786,30 +785,29 @@ pub struct WorkStatusSnapshot {
 pub fn write_status_json_into(snapshot: &WorkStatusSnapshot, out: &mut String) {
     out.clear();
     out.reserve(160);
-    let _ = write!(
-        out,
-        "{{\"editor\":{{\"state\":\"{}\",\"revision\":{},\"durable_revision\":",
-        snapshot.editor_state.as_str(),
-        snapshot.editor_revision,
-    );
+    out.push_str("{\"editor\":{\"state\":\"");
+    out.push_str(snapshot.editor_state.as_str());
+    out.push_str("\",\"revision\":");
+    crate::notices::push_u64_dec(out, snapshot.editor_revision);
+    out.push_str(",\"durable_revision\":");
     match snapshot.durable_revision {
-        Some(v) => {
-            let _ = write!(out, "{v}");
-        }
+        Some(v) => crate::notices::push_u64_dec(out, v),
         None => out.push_str("null"),
     }
     out.push_str(",\"volatile_revision\":");
     match snapshot.volatile_revision {
-        Some(v) => {
-            let _ = write!(out, "{v}");
-        }
+        Some(v) => crate::notices::push_u64_dec(out, v),
         None => out.push_str("null"),
     }
-    let _ = write!(
-        out,
-        ",\"volatile_ram\":{}}},\"captures\":\"{}\",\"native\":\"{}\"}}",
-        snapshot.volatile_ram,
-        snapshot.captures_state.as_str(),
-        snapshot.native_state.as_str(),
-    );
+    out.push_str(",\"volatile_ram\":");
+    out.push_str(if snapshot.volatile_ram {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str("},\"captures\":\"");
+    out.push_str(snapshot.captures_state.as_str());
+    out.push_str("\",\"native\":\"");
+    out.push_str(snapshot.native_state.as_str());
+    out.push_str("\"}");
 }

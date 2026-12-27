@@ -182,14 +182,17 @@ impl DockItems {
     }
 
     fn items_mut(&mut self) -> &mut Vec<String> {
-        match &mut self.0 {
-            Kept::First => {
-                self.0 = Kept::Changed(FIRST.iter().map(|&s| String::from(s)).collect());
+        let seed: Option<&[&str]> = match &self.0 {
+            Kept::First => Some(&FIRST[..]),
+            Kept::Earlier => Some(&EARLIER[..]),
+            Kept::Changed(_) => None,
+        };
+        if let Some(slice) = seed {
+            let mut owned = Vec::with_capacity(slice.len());
+            for &s in slice {
+                owned.push(String::from(s));
             }
-            Kept::Earlier => {
-                self.0 = Kept::Changed(EARLIER.iter().map(|&s| String::from(s)).collect());
-            }
-            Kept::Changed(_) => {}
+            self.0 = Kept::Changed(owned);
         }
         match &mut self.0 {
             Kept::Changed(items) => items,

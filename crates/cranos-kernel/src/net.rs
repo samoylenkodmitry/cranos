@@ -6988,6 +6988,18 @@ impl NetStack {
         self.address_action(idx, dhcp::Action::Discover);
     }
 
+    fn reset_api_conn(&mut self, idx: usize) {
+        self.on_vr_close(idx);
+        if self
+            .pending_api_prompt
+            .as_ref()
+            .is_some_and(|(conn_idx, _)| *conn_idx == idx)
+        {
+            self.pending_api_prompt = None;
+        }
+        self.api_conns[idx].reset();
+    }
+
     fn on_interface_down(&mut self, idx: usize, id: IfaceId, now: u64) {
         self.ifaces[idx].acquiring = None;
         self.ifaces[idx].dhcp_ntp = [0; 4];
@@ -7000,8 +7012,7 @@ impl NetStack {
             if self.api_conns[ci].state != ApiConnState::Free
                 && self.api_conns[ci].tuple.iface == id
             {
-                self.on_vr_close(ci);
-                self.api_conns[ci].reset();
+                self.reset_api_conn(ci);
                 closed += 1;
             }
         }
@@ -7629,8 +7640,7 @@ pub fn poll() {
                     );
                     st.send_tcp_on(t, s, a, TCP_ACK | TCP_FIN, &[]);
                 }
-                st.on_vr_close(i);
-                st.api_conns[i].reset();
+                st.reset_api_conn(i);
             } else if matches!(state, ApiConnState::Established | ApiConnState::Streaming) {
                 st.pump_tx(i);
             }
@@ -7664,8 +7674,7 @@ pub fn suspend_for_s3() {
     if let Some(st) = NET_STATE.lock().as_mut() {
         for i in 0..MAX_TCP_CONNS {
             if st.api_conns[i].state != ApiConnState::Free {
-                st.on_vr_close(i);
-                st.api_conns[i].reset();
+                st.reset_api_conn(i);
             }
         }
         for ki in &mut st.ifaces {

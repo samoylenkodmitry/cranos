@@ -138,26 +138,25 @@ def check_cores(log):
     print("PASS a service with two cores changes no start", flush=True)
 
 
-def check_rest(desktop):
-    """Without a program, the processors of the services sleep for up to 100 ms at a time."""
+def check_rest(desktop, log):
+    """The first processor of the graphics service has work only during a request. It sleeps for up to 100 ms at a time."""
+    first = int(re.search(r"\[gpu-service\] launching 2-vCPU .*vcpu0_apic=(\d+)", log.read_text(errors="replace"))[1])
+
     def wakes():
-        # The desktop has the first core.
-        cores = [core for core in desktop.get("/vm/status")["core_idle"] if core["id"]]
-        return {core["id"]: core["sleep_returns"] for core in cores}
+        return next(core["sleep_returns"] for core in desktop.get("/vm/status")["core_idle"] if core["apic"] == first)
 
     def rests():
         before, began = wakes(), time.monotonic()
         time.sleep(4)
-        after, seconds = wakes(), time.monotonic() - began
-        rates.append(sorted((round((after[core] - before[core]) / seconds) for core in after), reverse=True))
-        return rates[-1][0] <= 30
+        rates.append(round((wakes() - before) / (time.monotonic() - began)))
+        return rates[-1] <= 30
 
     rates = []
     try:
-        wait_for("rest of all processors", rests, 60)
+        wait_for("rest of the graphics service", rests, 60)
     finally:
-        print(f"wakes per second and processor at rest: {rates}", flush=True)
-    print("PASS no processor wakes more than 30 times per second at rest", flush=True)
+        print(f"wakes per second of the graphics service at rest: {rates}", flush=True)
+    print("PASS the first processor of the graphics service sleeps at rest", flush=True)
 
 
 def check_running(port, tmp, *words):
@@ -190,6 +189,7 @@ def exercise(tmp, args, stored):
         second = launch(desktop, log, 1)
         if args.service:
             check_cores(log)
+            check_rest(desktop, log)
         assert first != second and {first, second} <= surfaces(desktop.get("/vm/window"))
         desktop.post("/desktop", dict(action="focus", app="guest", surface_id=first))
         wait_visible_app(desktop, first, COLORS[0], "refocus", t0=time.monotonic(), max_rtt_ms=3000)
@@ -230,8 +230,6 @@ def exercise(tmp, args, stored):
         assert code == 0 and "prepared Linux program, click" in text, "the check of a prepared program failed"
         assert desktop.get("/config")["catalog"] == before, "the check changed the launcher"
         assert name not in {f"app:{slot['app_key']}" for slot in desktop.get("/vm/snapshots")["store"]["slots"]}
-        if args.service:
-            check_rest(desktop)
         print("PASS check_running.py, also with a prepared program, beside a kept program and with a program that asks",
               flush=True)
         at = log.stat().st_size

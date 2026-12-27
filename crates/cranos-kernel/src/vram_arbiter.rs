@@ -6,8 +6,8 @@
 //! - `[0 .. gop_end)`                UEFI GOP scanout (1080p / 1440p / 4K / non-zero offset)
 //! - `[gop_scratch_base .. end)`     Transient per-frame scratch (reset by `reset_gop_scratch()`)
 //! - `[ui_pool_base .. end)`         Persistent coalescing free-list [`UiVramPool`] for swapchain
-//!                                   targets & retained window textures (NEVER cleared by
-//!                                   `reset_gop_scratch()`, fence + capture-pin deferred release)
+//!   targets & retained window textures (NEVER cleared by
+//!   `reset_gop_scratch()`, fence + capture-pin deferred release)
 //! - `[pt_vram_base .. end)`         GPU MMU page tables (32 MiB)
 //! - `[vram_alloc_base .. limit)`    Main GDDR6 compute / LLM arena
 //! - **Decode scheduling**: `can_submit_ui_gpu()` yields immediately whenever an LLM decode
@@ -43,7 +43,6 @@ use cranos_runtime::vram_layout::{
 };
 
 const MAX_OPT_IN_UI_POOL_MIB: u32 = 64;
-/// Hold window treating the compositor as active after recent Venus presents or UI GPU attempts.
 const COMPOSITOR_ACTIVE_HOLD_NS: u64 = 250_000_000;
 const MIN_CHUNK_DEADLINE_US: u64 = 1_000;
 const MAX_CHUNK_DEADLINE_US: u64 = 64_000;
@@ -516,8 +515,10 @@ pub fn retire_persistent_ui(
         id: slice.pool_alloc_id,
     };
     let mut g = PERSISTENT_POOL.lock();
-    g.as_mut()
-        .is_some_and(|st| st.pool.retire_handle(handle, retire_after_gpu_fence, pinned_slot))
+    g.as_mut().is_some_and(|st| {
+        st.pool
+            .retire_handle(handle, retire_after_gpu_fence, pinned_slot)
+    })
 }
 
 /// Immediately frees ONE completed or unsubmitted persistent UI VRAM slice (e.g. a dropped
@@ -540,8 +541,9 @@ pub fn free_persistent_ui_slice(slice: UiVramSlice) -> bool {
 /// slot is unpinned, coalescing adjacent free spans.
 pub fn reclaim_persistent_ui(gpu_completed_fence: u64, slot_capture_pins: &[u32]) -> usize {
     let mut g = PERSISTENT_POOL.lock();
-    g.as_mut()
-        .map_or(0, |st| st.pool.reclaim(gpu_completed_fence, slot_capture_pins))
+    g.as_mut().map_or(0, |st| {
+        st.pool.reclaim(gpu_completed_fence, slot_capture_pins)
+    })
 }
 
 /// Clamps retired persistent spans waiting on an aborted (never-queued) GPU fence down to

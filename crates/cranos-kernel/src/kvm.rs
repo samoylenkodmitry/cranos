@@ -110,8 +110,8 @@ impl VncSession {
                     let (w, h) = fb::screen_dims();
                     write_rfb_server_init(tx_buf, w, h, b"CranOS Bare-Metal KVM");
 
-                    self.tiles_x = ((w as usize) + TILE_SIZE as usize - 1) / TILE_SIZE as usize;
-                    self.tiles_y = ((h as usize) + TILE_SIZE as usize - 1) / TILE_SIZE as usize;
+                    self.tiles_x = (w as usize).div_ceil(TILE_SIZE as usize);
+                    self.tiles_y = (h as usize).div_ceil(TILE_SIZE as usize);
                     let tile_count = self.tiles_x * self.tiles_y;
                     self.tile_hashes = vec![0u64; tile_count];
                     self.dirty_rects.clear();
@@ -294,7 +294,12 @@ impl VncSession {
         if let Some(held) = held {
             *held = down;
             let (shift, ctrl, alt) = (self.shift_down, self.ctrl_down, self.alt_down);
-            input::push(InputEvent::ModifiersChanged { shift, ctrl, alt, meta: false });
+            input::push(InputEvent::ModifiersChanged {
+                shift,
+                ctrl,
+                alt,
+                meta: false,
+            });
             return;
         }
         let key = match keysym {
@@ -460,14 +465,29 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
             let shift = kvm_json_bool(body, "shift");
             let action = kvm_json_str_cow(body, "action");
             match action.as_deref().unwrap_or("tap") {
-                "down" => input::push(InputEvent::KeyDown { key, shift, ctrl, alt }),
+                "down" => input::push(InputEvent::KeyDown {
+                    key,
+                    shift,
+                    ctrl,
+                    alt,
+                }),
                 "up" => input::push(InputEvent::KeyUp { key }),
                 _ => {
-                    input::push(InputEvent::KeyDown { key, shift, ctrl, alt });
+                    input::push(InputEvent::KeyDown {
+                        key,
+                        shift,
+                        ctrl,
+                        alt,
+                    });
                     input::push(InputEvent::KeyUp { key });
                     // A click after this key must not see a held Ctrl.
                     if shift || ctrl || alt {
-                        input::push(InputEvent::ModifiersChanged { shift: false, ctrl: false, alt: false, meta: false });
+                        input::push(InputEvent::ModifiersChanged {
+                            shift: false,
+                            ctrl: false,
+                            alt: false,
+                            meta: false,
+                        });
                     }
                 }
             }
@@ -488,11 +508,23 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
             let action = kvm_json_str_cow(body, "action");
             let button = kvm_json_int(body, "button").unwrap_or(0).clamp(0, 2) as u8;
             match action.as_deref().unwrap_or("move") {
-                "down" => input::push(InputEvent::MouseButton { button, pressed: true }),
-                "up" => input::push(InputEvent::MouseButton { button, pressed: false }),
+                "down" => input::push(InputEvent::MouseButton {
+                    button,
+                    pressed: true,
+                }),
+                "up" => input::push(InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                }),
                 "click" => {
-                    input::push(InputEvent::MouseButton { button, pressed: true });
-                    input::push(InputEvent::MouseButton { button, pressed: false });
+                    input::push(InputEvent::MouseButton {
+                        button,
+                        pressed: true,
+                    });
+                    input::push(InputEvent::MouseButton {
+                        button,
+                        pressed: false,
+                    });
                 }
                 "wheel" => {
                     let delta = kvm_json_int(body, "delta").unwrap_or(0).clamp(-12, 12) as i8;

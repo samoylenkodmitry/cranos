@@ -15,7 +15,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_boot_info::MemoryKind;
@@ -66,8 +65,6 @@ impl SleepMetrics {
 
 static METRICS: SpinMutex<SleepMetrics> = SpinMutex::new(SleepMetrics::new());
 
-/// Architectural BSP CPU state stored inside the `< 1 MiB` waking page at `base + 0x100`.
-/// Field offsets are verified at compile time to match `build_s3_trampoline` and `s3_resume_64`.
 #[repr(C)]
 #[allow(dead_code)]
 struct S3WakeState {
@@ -366,7 +363,9 @@ pub fn preflight_check() -> Result<S3Preflight, S3Reject> {
     if !p.supported || !p.ready {
         return Err(S3Reject {
             supported: p.supported,
-            reason: p.reason.unwrap_or_else(|| String::from("S3 sleep unavailable")),
+            reason: p
+                .reason
+                .unwrap_or_else(|| String::from("S3 sleep unavailable")),
             active_blockers: p.active_blockers,
         });
     }
@@ -481,12 +480,13 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
 
     // 3. Unload native NVIDIA GSP cleanly so WPR2 unlocks before GPU power loss.
     let had_nvgpu = nvgpu::is_ready();
-    if had_nvgpu
-        && let Err(err) = nvgpu::unload_gsp()
-    {
+    if had_nvgpu && let Err(err) = nvgpu::unload_gsp() {
         let mut m = METRICS.lock();
         write_prefixed_str_into(&mut m.last_result, "refused: nvgpu unload failed: ", &err);
-        return Err(format_prefixed_str("refused S3: NVIDIA GSP unload failed: ", &err));
+        return Err(format_prefixed_str(
+            "refused S3: NVIDIA GSP unload failed: ",
+            &err,
+        ));
     }
 
     // 4. Verify ACPI mode is enabled BEFORE shutting down devices (fail-closed if firmware refuses).
@@ -550,8 +550,15 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     if let Err(err) = acpi::write_facs_waking_vector(plan.facs_phys, trampoline_phys) {
         // Restore devices cleanly if FACS write somehow rejected the vector.
         let _ = resume_hardware(pml4_phys, plan.ports, cpu::now_nanos(), false, false);
-        let mut msg = String::with_capacity(64);
-        let _ = write!(msg, "failed to write FACS waking vector: {err:?}");
+        let err_name = match err {
+            cranos_runtime::acpi_sleep::FacsError::TooShort => "TooShort",
+            cranos_runtime::acpi_sleep::FacsError::BadSignature => "BadSignature",
+            cranos_runtime::acpi_sleep::FacsError::InvalidLength => "InvalidLength",
+            cranos_runtime::acpi_sleep::FacsError::InvalidWakingVector => "InvalidWakingVector",
+        };
+        let mut msg = String::with_capacity(34 + err_name.len());
+        msg.push_str("failed to write FACS waking vector: ");
+        msg.push_str(err_name);
         write_prefixed_str_into(&mut METRICS.lock().last_result, "refused: ", &msg);
         return Err(msg);
     }
@@ -576,7 +583,8 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     let quiesce_ms = pre_sleep_ns.saturating_sub(t_quiesce_start) / 1_000_000;
 
     // 9. Save BSP CPU state, flush caches (wbinvd), and write SLP_TYP | SLP_EN.
-    let resumed_flag = unsafe { enter_s3_and_wait_resume(state_ptr, &sleep_io as *const S3SleepIo) };
+    let resumed_flag =
+        unsafe { enter_s3_and_wait_resume(state_ptr, &sleep_io as *const S3SleepIo) };
     let saved_rflags = unsafe { core::ptr::read_volatile(&(*state_ptr).rflags) };
     let woke_via_trampoline =
         resumed_flag != 0 && unsafe { core::ptr::read_volatile(&(*state_ptr).woke_flag) } == 1;
@@ -594,8 +602,13 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     cpu::reanchor_clock_after_resume(pre_sleep_ns);
     let t_resume_start = cpu::now_nanos();
 
-    let (cores_online, nvme_resumed, nics_resumed) =
-        resume_hardware(pml4_phys, plan.ports, t_resume_start, woke_via_trampoline, had_nvgpu);
+    let (cores_online, nvme_resumed, nics_resumed) = resume_hardware(
+        pml4_phys,
+        plan.ports,
+        t_resume_start,
+        woke_via_trampoline,
+        had_nvgpu,
+    );
 
     // Restore pre-sleep IF state if interrupts were enabled by caller.
     if (saved_rflags & 0x200) != 0 {
@@ -666,9 +679,6 @@ fn resume_hardware(
     (cores_online, nvme_resumed, nics_resumed)
 }
 
-/// Saves full BSP state into `state`, flushes CPU caches (`wbinvd`), clears `WAK_STS`,
-/// writes `SLP_TYP` followed by `SLP_TYP | SLP_EN` to `PM1a_CNT` (and `PM1b_CNT` if present),
-/// and returns `1` once firmware wakes via `s3_resume_64` or `0` if the platform did not sleep.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter_s3_and_wait_resume(
     state: *mut S3WakeState,
@@ -794,8 +804,6 @@ unsafe extern "sysv64" fn enter_s3_and_wait_resume(
     );
 }
 
-/// Higher-half 64-bit resume target jumped to by the low-memory waking trampoline with
-/// `rdi = state_phys` (`*const S3WakeState`), `CR3 = kernel PML4`, and `IF = 0`.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn s3_resume_64() {
     naked_asm!(

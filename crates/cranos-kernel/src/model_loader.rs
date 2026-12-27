@@ -136,13 +136,6 @@ unsafe fn launch_parse_with_ap(
 }
 
 impl ParseApJob {
-    /// Parses a resident GGUF buffer on a dedicated AP core when available (holding
-    /// `reclaim_pool_aps_for_dedicated` across `alloc_dedicated_ap` so the shared VM pool cannot
-    /// reclaim the core first), falling back to BSP on single-core hosts.
-    ///
-    /// # Safety
-    /// `phys_addr..phys_addr+size` must remain mapped and immutable while this job is alive and
-    /// for `'static` if the returned `ParsedModel` is kept.
     unsafe fn start(phys_addr: u64, size: u64, max_seq_len: usize) -> Self {
         if smp::physical_cores() >= 2 && smp::lapic_timer_ready() {
             let mut ap_look = Look::new();
@@ -460,9 +453,10 @@ impl ActiveModelLoad {
         match self.task.as_ref().map(|t| &t.stage) {
             Some(LoadStage::StreamingDisk { .. } | LoadStage::ZeroingKv { .. }) => true,
             Some(LoadStage::UploadingGpu { job, .. }) => !job.is_waiting_card_rpc(),
-            Some(LoadStage::OpeningSharedCard { job, .. } | LoadStage::ReopeningSharedCard { job, .. }) => {
-                job.wants_immediate_poll()
-            }
+            Some(
+                LoadStage::OpeningSharedCard { job, .. }
+                | LoadStage::ReopeningSharedCard { job, .. },
+            ) => job.wants_immediate_poll(),
             _ => false,
         }
     }
@@ -941,8 +935,9 @@ impl ActiveModelLoad {
                         }
                         s.notify();
                     }
-                    let job =
-                        unsafe { ParseApJob::start(arena_phys, model.size_bytes, task.max_seq_len) };
+                    let job = unsafe {
+                        ParseApJob::start(arena_phys, model.size_bytes, task.max_seq_len)
+                    };
                     task.stage = LoadStage::ParsingModel {
                         idx,
                         model,
@@ -1101,8 +1096,7 @@ impl ActiveModelLoad {
                         );
                     } else {
                         self.start_gpu_upload_job(
-                            idx, model_meta, model, state, parse_ms, load_ms, task, shared,
-                            session,
+                            idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
                         );
                     }
                 } else {
@@ -1239,8 +1233,7 @@ impl ActiveModelLoad {
                         self.task = Some(task);
                     } else {
                         self.start_gpu_upload_job(
-                            idx, model_meta, model, state, parse_ms, load_ms, task, shared,
-                            session,
+                            idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
                         );
                     }
                     redraw = true;
@@ -1345,16 +1338,25 @@ impl ActiveModelLoad {
                     drop(job);
                     let compute = llm_session::compute_from_upload_result(Ok(ok));
                     self.finish_session(
-                        idx, model_meta, model, state, parse_ms, load_ms, compute, None, task, shared,
-                        session,
+                        idx, model_meta, model, state, parse_ms, load_ms, compute, None, task,
+                        shared, session,
                     );
                     redraw = true;
                 }
                 Err(err) => {
                     let compute = llm_session::compute_from_upload_result(Err(err));
                     self.finish_session(
-                        idx, model_meta, model, state, parse_ms, load_ms, compute, Some(job),
-                        task, shared, session,
+                        idx,
+                        model_meta,
+                        model,
+                        state,
+                        parse_ms,
+                        load_ms,
+                        compute,
+                        Some(job),
+                        task,
+                        shared,
+                        session,
                     );
                     redraw = true;
                 }
@@ -1426,8 +1428,7 @@ impl ActiveModelLoad {
             crate::apply_session_summary(&mut s.sys, None);
             s.active_model_idx = None;
             s.gpu_ready = crate::model_has_gpu();
-            s.gpu_status =
-                crate::effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
+            s.gpu_status = crate::effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
             s.messages.clear();
             s.perf = PerfMetrics::default();
             s.phase = SessionPhase::Idle;
@@ -1856,7 +1857,8 @@ impl ActiveModelLoad {
                     state,
                     parse_ms,
                     load_ms,
-                    deadline_ns: cpu::now_nanos().saturating_add(SHARED_GPU_SERVICE_READY_TIMEOUT_NS),
+                    deadline_ns: cpu::now_nanos()
+                        .saturating_add(SHARED_GPU_SERVICE_READY_TIMEOUT_NS),
                 };
                 self.task = Some(task);
                 return;
@@ -1903,10 +1905,7 @@ impl ActiveModelLoad {
                     {
                         let mut s = shared.borrow_mut();
                         if let Some(lp) = s.loading_progress.as_mut() {
-                            assign_str(
-                                &mut lp.stage,
-                                "Mapping weights window to graphics card...",
-                            );
+                            assign_str(&mut lp.stage, "Mapping weights window to graphics card...");
                         }
                         s.notify();
                     }
@@ -2105,8 +2104,8 @@ impl ActiveModelLoad {
 }
 
 fn detach_stage_for_async_reclaim(stage: LoadStage) {
-    let shared_active = crate::nvgpu_exec::is_shared_compute_ready()
-        || crate::nvgpu_exec::is_shared_compute_lost();
+    let shared_active =
+        crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
     match stage {
         LoadStage::UploadingGpu { mut job, .. } => {
             if shared_active {
@@ -2117,8 +2116,7 @@ fn detach_stage_for_async_reclaim(stage: LoadStage) {
         LoadStage::ClosingLostCard { leave_job, .. } => {
             mem::adopt_pending_leave_job(leave_job);
         }
-        LoadStage::OpeningSharedCard { job, .. }
-        | LoadStage::ReopeningSharedCard { job, .. } => {
+        LoadStage::OpeningSharedCard { job, .. } | LoadStage::ReopeningSharedCard { job, .. } => {
             if let Some(leave_job) = job.into_leave_job() {
                 mem::adopt_pending_leave_job(leave_job);
             }
@@ -2146,12 +2144,7 @@ fn resolve_model_selector(
     models: &[DiscoveredModel],
     selector: &str,
 ) -> Option<(usize, DiscoveredModel)> {
-    let idx = resolve_model_selector_index(
-        models,
-        selector,
-        |m| &m.title,
-        |m| &m.filename,
-        |m| &m.path,
-    )?;
+    let idx =
+        resolve_model_selector_index(models, selector, |m| &m.title, |m| &m.filename, |m| &m.path)?;
     Some((idx, models[idx].clone()))
 }

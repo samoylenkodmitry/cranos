@@ -18,6 +18,7 @@ use cranos_runtime::{
         spare_core::{Counts, SpareCore},
     },
     kernel_hda_i2c_pci_boot_hotpath::{HeadsetPacketBatch, validate_guest_audio_len},
+    kernel_io_pass2_fs_hda_uefi_hotpath::{HdaContainerSourceSlots, hda_stream_valid_pcm_len},
     surface::Binding,
 };
 
@@ -184,7 +185,7 @@ pub(super) fn poll_headset_only() {
 /// Routes VR game 48 kHz S16LE stereo PCM through the unified Audio Hub so Speakers, Headset,
 /// and Both modes fan out and mix concurrently with container/native streams and gain settings.
 pub(crate) fn submit_vr_audio(now_ns: u64, pcm: &[u8]) {
-    if pcm.is_empty() || !pcm.len().is_multiple_of(FRAME_BYTES) {
+    if !hda_stream_valid_pcm_len(pcm.len(), FRAME_BYTES) {
         return;
     }
     let max_chunk = CHUNK_FRAMES * FRAME_BYTES;
@@ -210,7 +211,7 @@ pub(crate) fn release_vr_audio() {
 
 /// Mixes a short system chime into the running stream instead of interrupting active DMA.
 pub(super) fn submit_chime(pcm: &[u8]) -> bool {
-    if pcm.is_empty() || !pcm.len().is_multiple_of(FRAME_BYTES) {
+    if !hda_stream_valid_pcm_len(pcm.len(), FRAME_BYTES) {
         return false;
     }
     let now_ns = crate::cpu::now_nanos();
@@ -241,30 +242,14 @@ pub(crate) fn set_source_gain(owner: Source, gain_pct: u8, muted: bool) -> bool 
 
 pub(crate) fn set_container_gain(surface: u64, gain_pct: u8, muted: bool) -> bool {
     let mut player = PLAYER.lock();
-    let mut inline = [None::<Source>; 16];
-    let mut inline_len = 0usize;
-    let mut overflow = Vec::new();
-    for s in player.mixer.active_sources() {
-        if let Source::Guest(b) = s.owner
-            && b.surface == surface
-        {
-            if inline_len < inline.len() {
-                inline[inline_len] = Some(s.owner);
-                inline_len += 1;
-            } else {
-                overflow.push(s.owner);
-            }
-        }
-    }
-    if inline_len == 0 {
+    let active = player.mixer.active_sources();
+    let mut slots = HdaContainerSourceSlots::new();
+    if slots.collect_for_surface(&active, surface) == 0 {
         return false;
     }
-    for owner in inline[..inline_len].iter().flatten().copied() {
+    slots.for_each(|owner| {
         let _ = player.mixer.set_source_gain(owner, gain_pct, muted);
-    }
-    for owner in overflow {
-        let _ = player.mixer.set_source_gain(owner, gain_pct, muted);
-    }
+    });
     true
 }
 

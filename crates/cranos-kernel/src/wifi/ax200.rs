@@ -15,6 +15,10 @@ use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     write_ax200_hex_status_err_into, write_ax200_pci_err_into,
     write_ax200_truncated_key_rsp_err_into, write_ax200_txq_dma_err_into,
 };
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    ax200_build_eth_frame_into, ax200_csr_int_valid, ax200_next_tx_seq, ax200_rx_eth_type,
+    ax200_rx_rssi_dbm,
+};
 use cranos_runtime::net_irq::{
     AX200_CSR_INT_ACK_RX, AX200_CSR_INT_MASK_RX, AX200_INT_COALESCING_64US, ArmOutcome,
     Ax200IrqGate, NicIrqOps, NicIrqStats, ax200_status_has_rx_irq,
@@ -2406,7 +2410,7 @@ impl Ax200Hw {
 
     fn next_tx_seq(&mut self) -> u16 {
         let s = self.tx_seq;
-        self.tx_seq = (self.tx_seq + 1) & 0x0FFF;
+        self.tx_seq = ax200_next_tx_seq(s);
         s
     }
 
@@ -2429,7 +2433,7 @@ impl Ax200Hw {
 
     fn poll_hw_internal(&mut self) {
         let csr_int = r32(self.mmio, CSR_INT);
-        if csr_int != 0 && csr_int != 0xFFFF_FFFF && (csr_int & 0xFFFF_FFF0) != 0xA5A5_A5A0 {
+        if ax200_csr_int_valid(csr_int) {
             w32(self.mmio, CSR_INT, csr_int);
             if (csr_int & CSR_INT_BIT_ALIVE) != 0 {
                 self.prime_rx_ring_after_alive();
@@ -2698,17 +2702,7 @@ impl Ax200Hw {
         };
 
         if plan.ftype == FC_TYPE_MGMT {
-            let rssi_a = if desc.energy_a != 0 {
-                -(desc.energy_a as i16)
-            } else {
-                -127
-            };
-            let rssi_b = if desc.energy_b != 0 {
-                -(desc.energy_b as i16)
-            } else {
-                -127
-            };
-            let rssi_dbm = rssi_a.max(rssi_b).clamp(-127, 0) as i8;
+            let rssi_dbm = ax200_rx_rssi_dbm(desc.energy_a, desc.energy_b);
             let freq_mhz = channel_to_freq_mhz(desc.channel).unwrap_or(self.active_freq_mhz);
             let exact_len =
                 ax200_normalized_mpdu_len(raw_mpdu.len(), plan.hdr_len, plan.pad_pos, false);
@@ -2779,7 +2773,9 @@ impl Ax200Hw {
         copy_normalized_ax200_mpdu_into(raw_mpdu, plan, was_protected, &mut mpdu);
 
         for_each_decap_80211_eth(&mpdu, |dst_mac, src_mac, type_and_payload| {
-            let eth_type = u16::from_be_bytes([type_and_payload[0], type_and_payload[1]]);
+            let Some(eth_type) = ax200_rx_eth_type(type_and_payload) else {
+                return;
+            };
             if eth_type == ETH_TYPE_EAPOL {
                 self.push_event(WifiRxEvent::Eapol {
                     src_mac,
@@ -2788,9 +2784,7 @@ impl Ax200Hw {
                 });
             } else {
                 let mut frame = Vec::with_capacity(12 + type_and_payload.len());
-                frame.extend_from_slice(&dst_mac);
-                frame.extend_from_slice(&src_mac);
-                frame.extend_from_slice(type_and_payload);
+                ax200_build_eth_frame_into(dst_mac, src_mac, type_and_payload, &mut frame);
                 self.rx_packets = self.rx_packets.saturating_add(1);
                 self.push_event(WifiRxEvent::EthData {
                     frame,

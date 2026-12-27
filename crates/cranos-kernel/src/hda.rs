@@ -22,6 +22,10 @@ use cranos_runtime::kernel_io_drivers_hotpath::{
 use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     HdaConnList, HdaPinCandidates, HdaWidgetPath,
 };
+use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
+    HdaSynthVoiceKind, hda_classify_voice_token, hda_decode_pci_bdf, hda_soft_clip_s16le,
+    hda_sort_pci_indices_analog_first, hda_state_label,
+};
 use cranos_runtime::process::is_device_range;
 
 use crate::cpu;
@@ -1159,18 +1163,30 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
 
 /// Discovers and initializes the primary analog Intel HD Audio PCIe controller.
 pub fn init(pml4_phys: u64) -> bool {
-    let mut devs: Vec<_> = pci::devices()
-        .iter()
-        .filter(|d| d.class == 0x04 && d.subclass == 0x03)
-        .collect();
-    if devs.is_empty() {
+    let all = pci::devices();
+    let mut pci_idx = [0usize; 16];
+    let mut is_nvidia = [false; 16];
+    let mut dev_count = 0usize;
+    for (idx, d) in all.iter().enumerate() {
+        if d.class == 0x04 && d.subclass == 0x03 && dev_count < pci_idx.len() {
+            pci_idx[dev_count] = idx;
+            is_nvidia[dev_count] = d.vendor == 0x10DE;
+            dev_count += 1;
+        }
+    }
+    if dev_count == 0 {
         kprintln!("[hda] No PCIe HD Audio controller detected");
         return false;
     }
     // Prefer motherboard analog HDA (AMD/Intel) ahead of GPU HDMI HDA (NVIDIA 0x10DE).
-    devs.sort_by_key(|d| if d.vendor == 0x10DE { 1u8 } else { 0u8 });
+    let mut order = [0usize; 16];
+    for (slot, item) in order.iter_mut().enumerate().take(dev_count) {
+        *item = slot;
+    }
+    hda_sort_pci_indices_analog_first(&is_nvidia[..dev_count], &mut order[..dev_count]);
 
-    for d in devs.iter().copied() {
+    for &slot in &order[..dev_count] {
+        let d = &all[pci_idx[slot]];
         if let Some(ctrl) = try_init_controller(pml4_phys, d) {
             let (bus, dev, func) = ctrl.pci_loc;
             let mic_ready = ctrl.sd_in_base.is_some()
@@ -1185,7 +1201,7 @@ pub fn init(pml4_phys: u64) -> bool {
             return true;
         }
     }
-    kprintln!("[hda] Found {} HDA device(s), none exposed an analog output codec", devs.len());
+    kprintln!("[hda] Found {} HDA device(s), none exposed an analog output codec", dev_count);
     false
 }
 
@@ -1317,15 +1333,7 @@ pub fn is_playing() -> bool {
 }
 
 pub fn state() -> &'static str {
-    if !is_ready() {
-        "none"
-    } else if !is_usable() {
-        "lost"
-    } else if is_playing() {
-        "playing"
-    } else {
-        "idle"
-    }
+    hda_state_label(is_ready(), is_usable(), is_playing())
 }
 
 pub fn summary_line() -> String {
@@ -1355,8 +1363,7 @@ pub fn summary_line() -> String {
 
 /// Returns the PCI `(bus, dev, func)` of the initialized HDA audio controller, if any.
 pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
-    let [none, bus, dev, func] = LOCATION.load(Ordering::Acquire).to_be_bytes();
-    (is_ready() && none == 0).then_some((bus, dev, func))
+    hda_decode_pci_bdf(is_ready(), LOCATION.load(Ordering::Acquire))
 }
 
 /// Programs real Intel HDA DAC output amplifier gain and mute bits across all configured DACs.
@@ -1671,15 +1678,7 @@ fn render_events_into(events: &[StepEvent], volume: f64, pcm: &mut Vec<u8>) -> u
                 }
             }
             // Gentle soft saturation keeps chords + drums punchy without clipping
-            let scaled = sum * mix_gain;
-            let shaped = if scaled > 1.0 {
-                1.0 - 0.15 / scaled
-            } else if scaled < -1.0 {
-                -1.0 - 0.15 / scaled
-            } else {
-                scaled
-            };
-            let s = ((shaped * master_amp) as i32).clamp(-30000, 30000) as i16;
+            let s = hda_soft_clip_s16le(sum * mix_gain, master_amp);
             let [a, b] = s.to_le_bytes();
             *dst_frame = [a, b, a, b];
         }
@@ -1690,26 +1689,17 @@ fn render_events_into(events: &[StepEvent], volume: f64, pcm: &mut Vec<u8>) -> u
 }
 
 fn parse_voice(token: &str, wave: WaveKind) -> Option<SynthVoice> {
-    let t = token.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("R") || t.eq_ignore_ascii_case("REST") || t == "-" {
-        return None;
+    match hda_classify_voice_token(token) {
+        HdaSynthVoiceKind::Rest => None,
+        HdaSynthVoiceKind::Kick => Some(SynthVoice::Kick),
+        HdaSynthVoiceKind::Snare => Some(SynthVoice::Snare),
+        HdaSynthVoiceKind::HiHat => Some(SynthVoice::HiHat),
+        HdaSynthVoiceKind::Clap => Some(SynthVoice::Clap),
+        HdaSynthVoiceKind::Tom => Some(SynthVoice::Tom),
+        HdaSynthVoiceKind::Note => note_name_to_hz(token.trim())
+            .filter(|&hz| hz > 20.0)
+            .map(|hz| SynthVoice::Tone(hz, wave)),
     }
-    if t.eq_ignore_ascii_case("K") || t.eq_ignore_ascii_case("KICK") || t.eq_ignore_ascii_case("BD") {
-        return Some(SynthVoice::Kick);
-    }
-    if t.eq_ignore_ascii_case("S") || t.eq_ignore_ascii_case("SNARE") || t.eq_ignore_ascii_case("SD") {
-        return Some(SynthVoice::Snare);
-    }
-    if t.eq_ignore_ascii_case("H") || t.eq_ignore_ascii_case("HIHAT") || t.eq_ignore_ascii_case("HH") || t.eq_ignore_ascii_case("HAT") {
-        return Some(SynthVoice::HiHat);
-    }
-    if t.eq_ignore_ascii_case("P") || t.eq_ignore_ascii_case("CLAP") || t.eq_ignore_ascii_case("CP") {
-        return Some(SynthVoice::Clap);
-    }
-    if t.eq_ignore_ascii_case("T") || t.eq_ignore_ascii_case("TOM") {
-        return Some(SynthVoice::Tom);
-    }
-    note_name_to_hz(t).filter(|&hz| hz > 20.0).map(|hz| SynthVoice::Tone(hz, wave))
 }
 
 fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> StepEvent {

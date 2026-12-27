@@ -9,6 +9,7 @@ use crate::tasks::{
     ActionCaller, ActionLaunch, Program, Registry as TaskRegistry, Result as TaskResult, Sensor,
 };
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
+use core::cell::Cell;
 use core::fmt;
 
 /// Immutable registration identifier for a generated app definition.
@@ -304,6 +305,85 @@ impl DiagnosticPhase {
     }
 }
 
+/// Machine-readable failure classification attached to structured repair diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticCode {
+    ParseSyntax,
+    UnknownControl,
+    PermissionDenied,
+    AmbientAuthorityDenied,
+    ResourceLimitExceeded,
+    RuntimeFault,
+    InvalidPlacedSemantics,
+    InteractionFailed,
+    EmptyQueryOutput,
+    IncompatibleStateSchema,
+    CommitPersistFailed,
+    RepairBudgetExhausted,
+}
+
+impl DiagnosticCode {
+    /// Returns a stable snake_case identifier for tooling and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ParseSyntax => "parse_syntax",
+            Self::UnknownControl => "unknown_control",
+            Self::PermissionDenied => "permission_denied",
+            Self::AmbientAuthorityDenied => "ambient_authority_denied",
+            Self::ResourceLimitExceeded => "resource_limit_exceeded",
+            Self::RuntimeFault => "runtime_fault",
+            Self::InvalidPlacedSemantics => "invalid_placed_semantics",
+            Self::InteractionFailed => "interaction_failed",
+            Self::EmptyQueryOutput => "empty_query_output",
+            Self::IncompatibleStateSchema => "incompatible_state_schema",
+            Self::CommitPersistFailed => "commit_persist_failed",
+            Self::RepairBudgetExhausted => "repair_budget_exhausted",
+        }
+    }
+}
+
+/// Structured diagnostic returned to a caller or bounded repair loop after a failed staging attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateDiagnostic {
+    pub phase: DiagnosticPhase,
+    pub code: DiagnosticCode,
+    pub control: Option<String>,
+    pub message: String,
+    pub repair_hint: &'static str,
+    pub attempt: u8,
+    pub max_attempts: u8,
+}
+
+impl CandidateDiagnostic {
+    /// Number of remaining repair attempts after this failure.
+    pub const fn remaining_attempts(&self) -> u8 {
+        self.max_attempts.saturating_sub(self.attempt)
+    }
+
+    /// Returns `true` when another repair attempt is permitted within the bound.
+    pub const fn can_retry(&self) -> bool {
+        self.attempt < self.max_attempts
+    }
+}
+
+/// Result returned when a candidate passes staging within the bounded repair budget.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundedRepairSuccess {
+    pub verified: VerifiedCandidate,
+    pub attempts_used: u8,
+    pub max_attempts: u8,
+    pub prior_failures: Vec<CandidateDiagnostic>,
+}
+
+/// Result returned when all bounded repair attempts fail or repair stops early.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundedRepairFailure {
+    pub code: DiagnosticCode,
+    pub attempts_used: u8,
+    pub max_attempts: u8,
+    pub diagnostics: Vec<CandidateDiagnostic>,
+}
+
 /// Structured error returned when candidate preview, capability checks, or commit fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewDiagnostic {
@@ -356,6 +436,92 @@ impl PreviewDiagnostic {
 
     pub fn commit(message: impl Into<String>) -> Self {
         Self::new(DiagnosticPhase::Commit, message)
+    }
+
+    /// Maps this diagnostic onto a stable machine-readable [`DiagnosticCode`].
+    pub fn classify_code(&self) -> DiagnosticCode {
+        let msg = self.message.as_str();
+        if msg.contains("[resource_limit]")
+            || msg.contains("step limit")
+            || msg.contains("recursion depth")
+            || msg.contains("nesting depth")
+        {
+            return DiagnosticCode::ResourceLimitExceeded;
+        }
+        if msg.contains("placed semantics") || msg.contains("degenerate bounds") {
+            return DiagnosticCode::InvalidPlacedSemantics;
+        }
+        if msg.contains("incompatible state schema") {
+            return DiagnosticCode::IncompatibleStateSchema;
+        }
+        match self.phase {
+            DiagnosticPhase::Parse => DiagnosticCode::ParseSyntax,
+            DiagnosticPhase::Controls => DiagnosticCode::UnknownControl,
+            DiagnosticPhase::Rights => {
+                if msg.contains("ambient") || msg.contains("[hosted:effect]") {
+                    DiagnosticCode::AmbientAuthorityDenied
+                } else {
+                    DiagnosticCode::PermissionDenied
+                }
+            }
+            DiagnosticPhase::FirstFrame => DiagnosticCode::RuntimeFault,
+            DiagnosticPhase::Interaction => DiagnosticCode::InteractionFailed,
+            DiagnosticPhase::Query => DiagnosticCode::EmptyQueryOutput,
+            DiagnosticPhase::Commit => DiagnosticCode::CommitPersistFailed,
+        }
+    }
+
+    /// Returns a concise, deterministic repair hint for a bounded repair attempt.
+    pub fn repair_hint(&self) -> &'static str {
+        match self.classify_code() {
+            DiagnosticCode::ParseSyntax => "fix CranScript syntax before retrying staging",
+            DiagnosticCode::UnknownControl => "use only supported Compose UI constructors",
+            DiagnosticCode::PermissionDenied => {
+                "request explicit capability grant or remove ungranted effect"
+            }
+            DiagnosticCode::AmbientAuthorityDenied => {
+                "remove ambient hardware/storage calls; use explicit hosted effects"
+            }
+            DiagnosticCode::ResourceLimitExceeded => {
+                "bound loops, recursion depth, and string/list growth within limits"
+            }
+            DiagnosticCode::RuntimeFault => {
+                "fix runtime error in App() before emitting first frame"
+            }
+            DiagnosticCode::InvalidPlacedSemantics => {
+                "ensure every emitted control has finite positive layout bounds"
+            }
+            DiagnosticCode::InteractionFailed => {
+                "fix the failing interactive handler or missing control binding"
+            }
+            DiagnosticCode::EmptyQueryOutput => {
+                "emit at least one UI node or query output during preview"
+            }
+            DiagnosticCode::IncompatibleStateSchema => {
+                "preserve existing state schema version or supply a compatible migration"
+            }
+            DiagnosticCode::CommitPersistFailed => {
+                "check persistence failure before retrying commit"
+            }
+            DiagnosticCode::RepairBudgetExhausted => {
+                "repair attempt budget exhausted; aborting without modifying live state"
+            }
+        }
+    }
+
+    /// Converts this diagnostic into a structured [`CandidateDiagnostic`] for attempt `attempt / max_attempts`.
+    pub fn into_candidate_diagnostic(self, attempt: u8, max_attempts: u8) -> CandidateDiagnostic {
+        let code = self.classify_code();
+        let repair_hint = self.repair_hint();
+        CandidateDiagnostic {
+            phase: self.phase,
+            code,
+            control: self.control,
+            message: self.message,
+            repair_hint,
+            attempt,
+            max_attempts,
+        }
     }
 
     /// Appends the formatted display string directly into `out`, preserving any existing prefix.
@@ -818,6 +984,68 @@ impl FakeClock {
     }
 }
 
+/// Snapshot of optional hardware sensor telemetry mirroring kernel `power::PowerSnapshot`.
+/// Missing readings remain `None` and are never replaced with an invented `0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OptionalTelemetrySample {
+    pub cpu_c: Option<u32>,
+    pub gpu_c: Option<u32>,
+    pub cpu_fan_pct: Option<u32>,
+    pub gpu_fan_pct: Option<u32>,
+    pub cpu_w: Option<u32>,
+    pub cpu_mhz: Option<u32>,
+}
+
+impl OptionalTelemetrySample {
+    /// Builds an optional telemetry sample from raw kernel `PowerSnapshot` fields.
+    /// Zero clock frequency (`pstate_mhz == 0`) maps to `None`, matching kernel `tasks::sensor`.
+    pub const fn from_raw_power(
+        temp_c: Option<u8>,
+        gpu_temp_c: Option<u8>,
+        fan_duty: Option<u8>,
+        gpu_fan_duty: Option<u8>,
+        cpu_w: Option<u32>,
+        pstate_mhz: u32,
+    ) -> Self {
+        Self {
+            cpu_c: match temp_c {
+                Some(v) => Some(v as u32),
+                None => None,
+            },
+            gpu_c: match gpu_temp_c {
+                Some(v) => Some(v as u32),
+                None => None,
+            },
+            cpu_fan_pct: match fan_duty {
+                Some(d) => Some(((d as u32) * 100) / 255),
+                None => None,
+            },
+            gpu_fan_pct: match gpu_fan_duty {
+                Some(d) => Some(((d as u32) * 100) / 255),
+                None => None,
+            },
+            cpu_w,
+            cpu_mhz: if pstate_mhz == 0 {
+                None
+            } else {
+                Some(pstate_mhz)
+            },
+        }
+    }
+
+    /// Reads one optional sensor value from this sample without inventing zeroes.
+    pub const fn sensor(&self, sensor: Sensor) -> Option<u32> {
+        match sensor {
+            Sensor::Cpu => self.cpu_c,
+            Sensor::Gpu => self.gpu_c,
+            Sensor::CpuFan => self.cpu_fan_pct,
+            Sensor::GpuFan => self.gpu_fan_pct,
+            Sensor::Power => self.cpu_w,
+            Sensor::Clock => self.cpu_mhz,
+        }
+    }
+}
+
 /// Recorded optional telemetry values for isolated preview and tests.
 /// Missing values stay `None` and are never converted to `0`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -827,6 +1055,23 @@ pub struct RecordedTelemetry {
 }
 
 impl RecordedTelemetry {
+    /// Constructs a [`RecordedTelemetry`] frame from an [`OptionalTelemetrySample`].
+    pub fn from_sample(sample: OptionalTelemetrySample) -> Self {
+        let mut out = Self::default();
+        out.apply_sample(sample);
+        out
+    }
+
+    /// Applies every optional reading in `sample` into this telemetry frame, preserving `None`.
+    pub fn apply_sample(&mut self, sample: OptionalTelemetrySample) {
+        self.set_sensor(Sensor::Cpu, sample.cpu_c);
+        self.set_sensor(Sensor::Gpu, sample.gpu_c);
+        self.set_sensor(Sensor::CpuFan, sample.cpu_fan_pct);
+        self.set_sensor(Sensor::GpuFan, sample.gpu_fan_pct);
+        self.set_sensor(Sensor::Power, sample.cpu_w);
+        self.set_sensor(Sensor::Clock, sample.cpu_mhz);
+    }
+
     pub fn set_sensor(&mut self, sensor: Sensor, value: Option<u32>) {
         self.sensors[sensor_index(sensor)] = Some(value);
     }
@@ -864,10 +1109,80 @@ impl RecordedTelemetry {
     }
 }
 
+/// Deterministic timestamped stream of recorded optional telemetry driven by [`FakeClock`].
+/// Missing samples and readings prior to the first frame remain `None`.
+#[derive(Clone, Debug, Default)]
+pub struct RecordedTelemetryTimeline {
+    frames: Vec<(u64, RecordedTelemetry)>,
+    current_ms: Cell<u64>,
+}
+
+impl RecordedTelemetryTimeline {
+    /// Creates an empty timeline positioned at `0 ms`.
+    pub const fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            current_ms: Cell::new(0),
+        }
+    }
+
+    /// Inserts or replaces the recorded telemetry frame active starting at `at_ms`.
+    pub fn push_frame(&mut self, at_ms: u64, frame: RecordedTelemetry) {
+        if let Some((_, existing)) = self.frames.iter_mut().find(|(t, _)| *t == at_ms) {
+            *existing = frame;
+        } else {
+            let pos = self.frames.partition_point(|(t, _)| *t < at_ms);
+            self.frames.insert(pos, (at_ms, frame));
+        }
+    }
+
+    /// Inserts a timestamped [`OptionalTelemetrySample`] frame into the timeline.
+    pub fn push_sample(&mut self, at_ms: u64, sample: OptionalTelemetrySample) {
+        self.push_frame(at_ms, RecordedTelemetry::from_sample(sample));
+    }
+
+    /// Synchronizes the timeline reader with a [`FakeClock`] timestamp.
+    pub fn set_clock(&self, clock: FakeClock) {
+        self.current_ms.set(clock.now_ms);
+    }
+
+    /// Synchronizes the timeline reader with an explicit timestamp in milliseconds.
+    pub fn set_time_ms(&self, now_ms: u64) {
+        self.current_ms.set(now_ms);
+    }
+
+    /// Returns the active telemetry frame at `now_ms`, or `None` if no frame has occurred yet.
+    pub fn frame_at(&self, now_ms: u64) -> Option<&RecordedTelemetry> {
+        let idx = self.frames.partition_point(|(t, _)| *t <= now_ms);
+        if idx == 0 {
+            None
+        } else {
+            Some(&self.frames[idx - 1].1)
+        }
+    }
+}
+
+impl LiveTelemetry for RecordedTelemetryTimeline {
+    fn sensor(&self, sensor: Sensor) -> Option<u32> {
+        self.frame_at(self.current_ms.get())
+            .and_then(|f| f.sensor(sensor))
+    }
+
+    fn task_value(&self, name: &str, field: &str) -> Result<Option<u32>, &'static str> {
+        match self.frame_at(self.current_ms.get()) {
+            Some(f) => f.task_value(name, field),
+            None => Ok(None),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ScopedTimer {
     id: u64,
     interval_ms: u64,
+    next_fire_ms: u64,
+    handler: Option<String>,
+    arg: Option<String>,
     grant: Grant<u64>,
     cancelled: bool,
 }
@@ -984,6 +1299,16 @@ pub trait AppHost {
     fn read_sensor(&self, sensor: Sensor) -> Result<Option<u32>, PreviewDiagnostic>;
     fn read_task_value(&self, task: &str, field: &str) -> Result<Option<u32>, PreviewDiagnostic>;
     fn schedule_timer(&mut self, interval_ms: u64) -> Result<u64, PreviewDiagnostic>;
+    /// Schedules a periodic timer-driven generated action bound strictly to this run's timer grant.
+    fn schedule_periodic_action(
+        &mut self,
+        interval_ms: u64,
+        handler: &str,
+        arg: Option<&str>,
+    ) -> Result<u64, PreviewDiagnostic> {
+        let _ = (handler, arg);
+        self.schedule_timer(interval_ms)
+    }
     fn invoke_action(
         &mut self,
         id: ActionId,
@@ -1026,6 +1351,41 @@ impl AppHost for PreviewServices {
         self.timers.push(ScopedTimer {
             id,
             interval_ms,
+            next_fire_ms: self.clock.now_ms.saturating_add(interval_ms),
+            handler: None,
+            arg: None,
+            grant,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    fn schedule_periodic_action(
+        &mut self,
+        interval_ms: u64,
+        handler: &str,
+        arg: Option<&str>,
+    ) -> Result<u64, PreviewDiagnostic> {
+        self.grants.resolve_timer(&self.life)?;
+        if interval_ms == 0 {
+            return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+        }
+        if handler.trim().is_empty() {
+            return Err(PreviewDiagnostic::first_frame(
+                "periodic timer handler cannot be empty",
+            ));
+        }
+        let grant = self
+            .life
+            .grant(interval_ms)
+            .ok_or_else(|| PreviewDiagnostic::rights("timer grant revoked"))?;
+        let id = allocate_id();
+        self.timers.push(ScopedTimer {
+            id,
+            interval_ms,
+            next_fire_ms: self.clock.now_ms.saturating_add(interval_ms),
+            handler: Some(String::from(handler)),
+            arg: arg.map(String::from),
             grant,
             cancelled: false,
         });
@@ -1066,17 +1426,17 @@ pub trait LiveActionSink {
 }
 
 /// Host services bound to a real running instance with per-instance `Grant`s.
-pub struct LiveInstanceHost<'a, 'b> {
+pub struct LiveInstanceHost<'a, 'b, 's> {
     now_ms: u64,
     life: &'a Lifecycle,
     rights: &'a AppRights,
     grants: &'a InstanceGrants,
     timers: &'a mut Vec<ScopedTimer>,
     telemetry: &'a dyn LiveTelemetry,
-    action_sink: Option<&'b mut dyn LiveActionSink>,
+    action_sink: Option<&'b mut (dyn LiveActionSink + 's)>,
 }
 
-impl AppHost for LiveInstanceHost<'_, '_> {
+impl AppHost for LiveInstanceHost<'_, '_, '_> {
     fn now_ms(&self) -> u64 {
         self.now_ms
     }
@@ -1110,6 +1470,52 @@ impl AppHost for LiveInstanceHost<'_, '_> {
         self.timers.push(ScopedTimer {
             id,
             interval_ms,
+            next_fire_ms: self.now_ms.saturating_add(interval_ms),
+            handler: None,
+            arg: None,
+            grant,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    fn schedule_periodic_action(
+        &mut self,
+        interval_ms: u64,
+        handler: &str,
+        arg: Option<&str>,
+    ) -> Result<u64, PreviewDiagnostic> {
+        self.grants.resolve_timer(self.life)?;
+        if interval_ms == 0 {
+            return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+        }
+        if handler.trim().is_empty() {
+            return Err(PreviewDiagnostic::first_frame(
+                "periodic timer handler cannot be empty",
+            ));
+        }
+        // Deduplicate an identical active periodic timer on this run so 60 Hz view frames
+        // never duplicate periodic action subscriptions.
+        if let Some(existing) = self.timers.iter().find(|t| {
+            !t.cancelled
+                && self.life.resolve(t.grant).is_some()
+                && t.interval_ms == interval_ms
+                && t.handler.as_deref() == Some(handler)
+                && t.arg.as_deref() == arg
+        }) {
+            return Ok(existing.id);
+        }
+        let grant = self
+            .life
+            .grant(interval_ms)
+            .ok_or_else(|| PreviewDiagnostic::rights("timer grant revoked"))?;
+        let id = allocate_id();
+        self.timers.push(ScopedTimer {
+            id,
+            interval_ms,
+            next_fire_ms: self.now_ms.saturating_add(interval_ms),
+            handler: Some(String::from(handler)),
+            arg: arg.map(String::from),
             grant,
             cancelled: false,
         });
@@ -1147,6 +1553,72 @@ pub enum PreviewInteraction {
     Passive,
 }
 
+/// Semantic role of a placed UI node inspected during staged candidate verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticRole {
+    Container,
+    Text,
+    Button,
+    TextField,
+    Slider,
+    Switch,
+    Checkbox,
+    Canvas,
+    List,
+}
+
+impl SemanticRole {
+    /// Returns `true` for roles representing interactive controls that must have positive hit bounds.
+    pub const fn is_interactive(self) -> bool {
+        matches!(
+            self,
+            Self::Button | Self::TextField | Self::Slider | Self::Switch | Self::Checkbox
+        )
+    }
+}
+
+/// Finite layout rectangle recorded for placed-semantics verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SemanticRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl SemanticRect {
+    /// Creates a placed layout rectangle.
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Returns `true` when all coordinates are finite and width and height are strictly positive.
+    pub fn is_valid_placed(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Placed semantic node mirroring Cranpose testing semantics for host-side verification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedSemanticNode {
+    pub id: u64,
+    pub role: SemanticRole,
+    pub label: String,
+    pub bounds: SemanticRect,
+    pub clickable: bool,
+    pub value_text: Option<String>,
+}
+
 /// Observable output captured from evaluating one frame or interaction.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EvaluatedFrame {
@@ -1163,6 +1635,11 @@ pub trait AppEvaluator {
 
     /// Clears any active committed revision binding after evaluation completes.
     fn unbind_revision(&mut self) {}
+
+    /// Returns placed semantics captured from the most recent `eval_frame` call.
+    fn placed_semantics(&self) -> &[PlacedSemanticNode] {
+        &[]
+    }
 
     fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic>;
 
@@ -1217,8 +1694,18 @@ pub struct PreviewReport {
     pub interactive_controls: Vec<String>,
     pub exercised_control: Option<String>,
     pub queries: Vec<(String, StateValue)>,
+    pub placed_semantics: Vec<PlacedSemanticNode>,
     pub timers_cancelled: usize,
     pub staged_writes: usize,
+}
+
+impl PreviewReport {
+    /// Finds a placed semantic node by exact label or case-insensitive match.
+    pub fn find_semantic(&self, label: &str) -> Option<&PlacedSemanticNode> {
+        self.placed_semantics
+            .iter()
+            .find(|n| n.label == label || n.label.eq_ignore_ascii_case(label))
+    }
 }
 
 /// Verified candidate produced solely by [`AppRegistry::stage_candidate`].
@@ -1327,6 +1814,21 @@ impl RunningAppInstance {
             .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
             .count()
     }
+
+    /// Returns `(timer_id, interval_ms, handler_name)` for all active periodic action timers on this run.
+    pub fn active_periodic_timers(&self) -> Vec<(u64, u64, String)> {
+        let mut out = Vec::new();
+        for t in &self.timers {
+            if !t.cancelled
+                && self.life.resolve(t.grant).is_some()
+                && let Some(ref handler) = t.handler
+            {
+                out.push((t.id, t.interval_ms, handler.clone()));
+            }
+        }
+        out
+    }
+
     fn clear_timers(&mut self) {
         for timer in &mut self.timers {
             timer.cancelled = true;
@@ -1471,9 +1973,20 @@ pub struct ActionInvokeEnv<'a> {
     pub telemetry: &'a dyn LiveTelemetry,
 }
 
+/// Outcome of one periodic timer-driven generated action firing during [`AppRegistry::tick_timers`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimerTickOutcome {
+    pub instance: InstanceId,
+    pub timer_id: u64,
+    pub handler: String,
+    pub fired_at_ms: u64,
+    pub result: Result<StateValue, PreviewDiagnostic>,
+}
+
 struct PreviewStepOutput {
     pre_interaction_state: AppStateSnapshot,
     first_frame: EvaluatedFrame,
+    placed_semantics: Vec<PlacedSemanticNode>,
     exercised_control: Option<String>,
     queries: Vec<(String, StateValue)>,
 }
@@ -1729,6 +2242,7 @@ impl AppRegistry {
         let PreviewStepOutput {
             pre_interaction_state,
             first_frame,
+            placed_semantics,
             exercised_control,
             queries,
         } = outcome?;
@@ -1745,10 +2259,129 @@ impl AppRegistry {
                 interactive_controls: first_frame.interactive_controls,
                 exercised_control,
                 queries,
+                placed_semantics,
                 timers_cancelled: cancelled,
                 staged_writes: services.staged_writes().len(),
             },
         })
+    }
+
+    /// Runs a bounded repair staging loop (up to `max_attempts`, clamped to `1..=5`) against
+    /// isolated [`PreviewServices`] and a cloned state snapshot. Active code and live state
+    /// remain completely untouched across every attempt.
+    pub fn stage_with_bounded_repair(
+        &self,
+        initial_spec: CandidateSpec<'_>,
+        max_attempts: u8,
+        evaluator: &mut dyn AppEvaluator,
+        services: &mut PreviewServices,
+        mut repair: impl FnMut(&CandidateDiagnostic, &str) -> Option<String>,
+    ) -> Result<BoundedRepairSuccess, BoundedRepairFailure> {
+        let bound = max_attempts.min(5);
+        if bound == 0 {
+            return Err(BoundedRepairFailure {
+                code: DiagnosticCode::RepairBudgetExhausted,
+                attempts_used: 0,
+                max_attempts: 0,
+                diagnostics: Vec::new(),
+            });
+        }
+        let mut current_code = String::from(initial_spec.code);
+        let mut prior_failures = Vec::new();
+        for attempt in 1..=bound {
+            let attempt_spec = CandidateSpec {
+                name: initial_spec.name,
+                title: initial_spec.title,
+                code: &current_code,
+                schema_version: initial_spec.schema_version,
+                rights: initial_spec.rights.clone(),
+                interaction: initial_spec.interaction.clone(),
+            };
+            match self.stage_candidate(attempt_spec, evaluator, services) {
+                Ok(verified) => {
+                    return Ok(BoundedRepairSuccess {
+                        verified,
+                        attempts_used: attempt,
+                        max_attempts: bound,
+                        prior_failures,
+                    });
+                }
+                Err(err) => {
+                    let diag = err.into_candidate_diagnostic(attempt, bound);
+                    let next = if diag.can_retry() {
+                        repair(&diag, &current_code)
+                    } else {
+                        None
+                    };
+                    prior_failures.push(diag);
+                    if let Some(repaired_code) = next {
+                        current_code = repaired_code;
+                    } else {
+                        let code = if attempt >= bound {
+                            DiagnosticCode::RepairBudgetExhausted
+                        } else {
+                            prior_failures
+                                .last()
+                                .map_or(DiagnosticCode::RepairBudgetExhausted, |d| d.code)
+                        };
+                        return Err(BoundedRepairFailure {
+                            code,
+                            attempts_used: attempt,
+                            max_attempts: bound,
+                            diagnostics: prior_failures,
+                        });
+                    }
+                }
+            }
+        }
+        Err(BoundedRepairFailure {
+            code: DiagnosticCode::RepairBudgetExhausted,
+            attempts_used: bound,
+            max_attempts: bound,
+            diagnostics: prior_failures,
+        })
+    }
+
+    fn validate_placed_semantics(
+        frame: &EvaluatedFrame,
+        semantics: &[PlacedSemanticNode],
+    ) -> Result<(), PreviewDiagnostic> {
+        if semantics.is_empty() {
+            return Ok(());
+        }
+        for node in semantics {
+            if (node.clickable || node.role.is_interactive()) && !node.bounds.is_valid_placed() {
+                let mut msg = String::with_capacity(64 + node.label.len());
+                msg.push_str("placed semantics invalid: control '");
+                msg.push_str(&node.label);
+                msg.push_str("' has degenerate bounds");
+                return Err(PreviewDiagnostic::first_frame(msg).with_control(node.label.clone()));
+            }
+            if !node.bounds.x.is_finite()
+                || !node.bounds.y.is_finite()
+                || !node.bounds.width.is_finite()
+                || !node.bounds.height.is_finite()
+            {
+                return Err(PreviewDiagnostic::first_frame(
+                    "placed semantics invalid: non-finite layout bounds",
+                ));
+            }
+        }
+        for ctrl in &frame.interactive_controls {
+            let has_placed = semantics.iter().any(|n| {
+                (n.clickable || n.role.is_interactive())
+                    && (n.label == *ctrl || n.label.eq_ignore_ascii_case(ctrl))
+                    && n.bounds.is_valid_placed()
+            });
+            if !has_placed {
+                let mut msg = String::with_capacity(64 + ctrl.len());
+                msg.push_str("placed semantics invalid: interactive control '");
+                msg.push_str(ctrl);
+                msg.push_str("' was not placed with positive bounds");
+                return Err(PreviewDiagnostic::first_frame(msg).with_control(ctrl.clone()));
+            }
+        }
+        Ok(())
     }
 
     fn run_preview_steps(
@@ -1766,6 +2399,8 @@ impl AppRegistry {
                 "first frame produced no UI controls or query output",
             ));
         }
+        let placed_semantics = evaluator.placed_semantics().to_vec();
+        Self::validate_placed_semantics(&first_frame, &placed_semantics)?;
 
         let (pre_interaction_state, queries, exercised_control) = match interaction {
             PreviewInteraction::Passive => {
@@ -1783,7 +2418,9 @@ impl AppRegistry {
                     services,
                 )?;
                 let verified_frame = evaluator.eval_frame(code, &mut working_state, services)?;
+                let post_semantics = evaluator.placed_semantics();
                 let post_frame = if verified_frame.node_count > 0 {
+                    Self::validate_placed_semantics(&verified_frame, post_semantics)?;
                     &verified_frame
                 } else {
                     &frame
@@ -1803,7 +2440,9 @@ impl AppRegistry {
                     )?;
                     let verified_frame =
                         evaluator.eval_frame(code, &mut working_state, services)?;
+                    let post_semantics = evaluator.placed_semantics();
                     let post_frame = if verified_frame.node_count > 0 {
+                        Self::validate_placed_semantics(&verified_frame, post_semantics)?;
                         &verified_frame
                     } else {
                         &frame
@@ -1822,6 +2461,7 @@ impl AppRegistry {
         Ok(PreviewStepOutput {
             pre_interaction_state,
             first_frame,
+            placed_semantics,
             exercised_control,
             queries,
         })
@@ -2153,6 +2793,126 @@ impl AppRegistry {
         })();
         evaluator.unbind_revision();
         outcome
+    }
+
+    /// Attaches a periodic timer-driven generated action strictly to `(instance, run)` using
+    /// that run's explicit timer grant. Fails closed when timer rights are absent or revoked.
+    pub fn schedule_instance_timer(
+        &mut self,
+        instance: InstanceId,
+        interval_ms: u64,
+        handler: &str,
+        arg: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+        let grants = inst
+            .grants
+            .as_ref()
+            .ok_or_else(|| PreviewDiagnostic::rights("instance grants revoked"))?;
+        grants.resolve_timer(&inst.life)?;
+        if interval_ms == 0 {
+            return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+        }
+        if handler.trim().is_empty() {
+            return Err(PreviewDiagnostic::first_frame(
+                "periodic timer handler cannot be empty",
+            ));
+        }
+        if let Some(existing) = inst.timers.iter().find(|t| {
+            !t.cancelled
+                && inst.life.resolve(t.grant).is_some()
+                && t.interval_ms == interval_ms
+                && t.handler.as_deref() == Some(handler)
+                && t.arg.as_deref() == arg
+        }) {
+            return Ok(existing.id);
+        }
+        let grant = inst
+            .life
+            .grant(interval_ms)
+            .ok_or_else(|| PreviewDiagnostic::rights("timer grant revoked"))?;
+        let id = allocate_id();
+        inst.timers.push(ScopedTimer {
+            id,
+            interval_ms,
+            next_fire_ms: now_ms.saturating_add(interval_ms),
+            handler: Some(String::from(handler)),
+            arg: arg.map(String::from),
+            grant,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    /// Advances all due periodic timer-driven generated actions across running instances at
+    /// `now_ms`. Stopped or grant-revoked runs never fire timers.
+    pub fn tick_timers(
+        &mut self,
+        now_ms: u64,
+        evaluator: &mut dyn AppEvaluator,
+        telemetry: &dyn LiveTelemetry,
+        mut action_sink: Option<&mut dyn LiveActionSink>,
+    ) -> Vec<TimerTickOutcome> {
+        let mut outcomes = Vec::new();
+        for inst in &mut self.instances {
+            let Some(inst_id) = inst.instance_id() else {
+                continue;
+            };
+            if inst.grants.is_none() {
+                continue;
+            }
+            let mut due: Vec<(u64, String, Option<String>)> = Vec::new();
+            for timer in &mut inst.timers {
+                if timer.cancelled || inst.life.resolve(timer.grant).is_none() {
+                    continue;
+                }
+                if timer.next_fire_ms <= now_ms
+                    && let Some(ref handler) = timer.handler
+                {
+                    timer.next_fire_ms = now_ms.saturating_add(timer.interval_ms);
+                    due.push((timer.id, handler.clone(), timer.arg.clone()));
+                }
+            }
+            if due.is_empty() {
+                continue;
+            }
+            let Some(grants) = inst.grants.as_ref() else {
+                continue;
+            };
+            evaluator.bind_revision(inst.app_id, inst.current_revision.id);
+            for (timer_id, handler, arg) in due {
+                let mut host = LiveInstanceHost {
+                    now_ms,
+                    life: &inst.life,
+                    rights: &inst.rights,
+                    grants,
+                    timers: &mut inst.timers,
+                    telemetry,
+                    action_sink: action_sink.as_deref_mut(),
+                };
+                let result = evaluator.invoke_action_handler(
+                    &inst.current_revision.code,
+                    &handler,
+                    arg.as_deref(),
+                    &mut inst.state,
+                    &mut host,
+                );
+                outcomes.push(TimerTickOutcome {
+                    instance: inst_id,
+                    timer_id,
+                    handler,
+                    fired_at_ms: now_ms,
+                    result,
+                });
+            }
+            evaluator.unbind_revision();
+        }
+        outcomes
     }
 
     /// Renders a running instance's thin view using its bound `(AppId, RevisionId)` and

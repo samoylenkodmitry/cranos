@@ -9,6 +9,7 @@
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
+    sync::Arc,
     vec::Vec,
 };
 use core::ops::Bound;
@@ -37,10 +38,12 @@ pub const WORKER_MMAP_BASE: u64 = BASE + (640 << 20);
 pub const WORKER_MMAP_END: u64 = BASE + (64 << 30);
 pub const WORKER_USER_END: u64 = BASE + (512u64 << 30);
 
-/// Default per-process dynamic memory cap (256 MiB) and spawn nesting ceiling.
+/// Default per-process dynamic memory cap (256 MiB), writable workspace budget (128 MiB),
+/// read-only mounted `CRANBLD1` sysroot budget (384 MiB), and spawn nesting ceiling.
 pub const DEFAULT_MEMORY_LIMIT: usize = 256 << 20;
 pub const DEFAULT_WORKSPACE_FILES: usize = 1024;
 pub const DEFAULT_WORKSPACE_BYTES: usize = 128 << 20;
+pub const DEFAULT_SYSROOT_BYTES: usize = 384 << 20;
 pub const MAX_OPEN_FDS: usize = 64;
 pub const MAX_SPAWN_DEPTH: u8 = 4;
 const MAX_REL_PATH_BYTES: usize = 240;
@@ -431,15 +434,71 @@ const FILE_FLAG_INPUT: u8 = 1 << 0;
 const FILE_FLAG_MOUNTED: u8 = 1 << 1;
 
 #[derive(Clone, Debug)]
+enum WorkspaceBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl WorkspaceBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(s) => s,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(s) => s.to_vec(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        if let Self::Shared(s) = self {
+            *self = Self::Owned(s.to_vec());
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct WorkspaceFile {
-    data: Vec<u8>,
+    data: WorkspaceBytes,
     flags: u8,
 }
 
 impl WorkspaceFile {
     #[inline]
     const fn new(data: Vec<u8>, flags: u8) -> Self {
-        Self { data, flags }
+        Self {
+            data: WorkspaceBytes::Owned(data),
+            flags,
+        }
+    }
+
+    #[inline]
+    const fn new_shared(data: Arc<[u8]>, flags: u8) -> Self {
+        Self {
+            data: WorkspaceBytes::Shared(data),
+            flags,
+        }
     }
 
     #[inline]
@@ -628,7 +687,12 @@ impl Workspace {
         {
             return Err(EINVAL);
         }
-        if inputs.total_bytes > self.max_bytes || inputs.file_count() > self.remaining_files() {
+        let mount_cap = if self.max_bytes >= DEFAULT_WORKSPACE_BYTES {
+            self.max_bytes.max(DEFAULT_SYSROOT_BYTES)
+        } else {
+            self.max_bytes
+        };
+        if inputs.total_bytes > mount_cap || inputs.file_count() > self.remaining_files() {
             return Err(ENOSPC);
         }
         let added_bytes = inputs.total_bytes;
@@ -673,7 +737,19 @@ impl Workspace {
         if self.files.contains_key(path) {
             return Err(EEXIST);
         }
-        self.insert_with_flags(path, data, FILE_FLAG_INPUT)?;
+        self.insert_with_flags(path, WorkspaceBytes::Owned(data), FILE_FLAG_INPUT)?;
+        self.input_count += 1;
+        Ok(())
+    }
+
+    /// Inserts an immutable read-only input backed by shared `Arc<[u8]>` storage with zero
+    /// payload copies, enforcing the exact same path, collision, and byte quotas as
+    /// [`Workspace::insert_input`].
+    pub fn insert_shared_input(&mut self, path: &str, data: Arc<[u8]>) -> Result<(), i64> {
+        if self.files.contains_key(path) {
+            return Err(EEXIST);
+        }
+        self.insert_with_flags(path, WorkspaceBytes::Shared(data), FILE_FLAG_INPUT)?;
         self.input_count += 1;
         Ok(())
     }
@@ -747,7 +823,7 @@ impl Workspace {
     pub fn into_files(self) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.files.len());
         for (k, e) in self.files {
-            out.push((k, e.data));
+            out.push((k, e.data.into_vec()));
         }
         out
     }
@@ -791,7 +867,12 @@ impl Workspace {
         false
     }
 
-    fn insert_with_flags(&mut self, path: &str, data: Vec<u8>, flags: u8) -> Result<(), i64> {
+    fn insert_with_flags(
+        &mut self,
+        path: &str,
+        data: WorkspaceBytes,
+        flags: u8,
+    ) -> Result<(), i64> {
         if !is_valid_rel_path(path) {
             return Err(if path.len() > MAX_REL_PATH_BYTES {
                 ENAMETOOLONG
@@ -829,15 +910,18 @@ impl Workspace {
             return Err(ENOSPC);
         }
         self.total_bytes = next_total;
-        self.files
-            .insert(String::from(path), WorkspaceFile::new(data, flags));
+        let file = match data {
+            WorkspaceBytes::Owned(v) => WorkspaceFile::new(v, flags),
+            WorkspaceBytes::Shared(s) => WorkspaceFile::new_shared(s, flags),
+        };
+        self.files.insert(String::from(path), file);
         Ok(())
     }
 
     /// Inserts or replaces a file while enforcing path safety, directory collision checks, and
     /// file-count / byte quotas.
     pub fn insert(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
-        self.insert_with_flags(path, data, 0)
+        self.insert_with_flags(path, WorkspaceBytes::Owned(data), 0)
     }
 
     /// Inserts or replaces a file from borrowed `data`, reusing existing `Vec<u8>` storage with
@@ -863,8 +947,9 @@ impl Workspace {
                 return Err(ENOSPC);
             }
             self.total_bytes = next_total;
-            prev.data.clear();
-            prev.data.extend_from_slice(data);
+            let buf = prev.data.as_mut_vec();
+            buf.clear();
+            buf.extend_from_slice(data);
             return Ok(());
         }
         if self.is_dir(path) {
@@ -1189,7 +1274,7 @@ impl Workspace {
         if entry.is_input() {
             return Err(EACCES);
         }
-        let existing = &mut entry.data;
+        let existing = entry.data.as_mut_vec();
         let end = offset.checked_add(data.len()).ok_or(ENOSPC)?;
         let growth = end.saturating_sub(existing.len());
         let next_total = self.total_bytes.checked_add(growth).ok_or(ENOSPC)?;
@@ -1296,7 +1381,7 @@ impl FdTable {
             }
             if trunc {
                 ws.total_bytes = ws.total_bytes.saturating_sub(entry.data.len());
-                entry.data.clear();
+                entry.data.as_mut_vec().clear();
             }
             let cursor = if append { entry.data.len() } else { 0 };
             (slot_idx, cursor)

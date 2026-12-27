@@ -1,6 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
-use crate::{build_job::Slot, cpu, nvme};
+use crate::{build_job::Slot, cpu, mem, nvme};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::parse_toolchain_selection_json;
 use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::parse_toolchain_scan_request_fast;
@@ -13,7 +14,9 @@ use cranos_runtime::kernel_zim_config_hotpath::{
 };
 use cranos_runtime::source_store::frozen::{ClosureReport, LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
-use cranos_runtime::worker::Workspace;
+use cranos_runtime::worker::{
+    DEFAULT_SYSROOT_BYTES, DEFAULT_WORKSPACE_FILES, WORKER_IMAGE_LIMIT, Workspace,
+};
 use std::sync::Mutex;
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -132,8 +135,70 @@ struct ActivePin {
     commit: String,
 }
 
+struct VerifiedVolumeCache {
+    pin: Id,
+    commit: String,
+    entries: Vec<Option<(Id, Arc<[u8]>)>>,
+}
+
+const CACHE_MIN_FREE_HEAP_BYTES: usize = 512 << 20;
+
 static ACTIVE_READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<ActivePin>> = Mutex::new(None);
+static VERIFIED_CACHE: Mutex<Option<VerifiedVolumeCache>> = Mutex::new(None);
+
+fn cache_lookup(pin: Id, commit: &str, idx: usize, expected_hash: Id) -> Option<Arc<[u8]>> {
+    let guard = VERIFIED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.as_ref()?;
+    if cache.pin != pin || cache.commit != commit {
+        return None;
+    }
+    let (hash, bytes) = cache.entries.get(idx)?.as_ref()?;
+    if *hash == expected_hash {
+        Some(Arc::clone(bytes))
+    } else {
+        None
+    }
+}
+
+fn cache_store(pin: Id, commit: &str, entry_count: usize, idx: usize, hash: Id, bytes: Arc<[u8]>) {
+    if mem::heap_free_bytes() < CACHE_MIN_FREE_HEAP_BYTES {
+        return;
+    }
+    let mut guard = VERIFIED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let reset = guard
+        .as_ref()
+        .is_none_or(|c| c.pin != pin || c.commit != commit || c.entries.len() != entry_count);
+    if reset {
+        *guard = Some(VerifiedVolumeCache {
+            pin,
+            commit: String::from(commit),
+            entries: vec![None; entry_count],
+        });
+    }
+    if let Some(cache) = guard.as_mut()
+        && let Some(slot) = cache.entries.get_mut(idx)
+    {
+        *slot = Some((hash, bytes));
+    }
+}
+
+fn cache_clear_for_pin(pin: Id) {
+    let mut guard = VERIFIED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|c| c.pin == pin) {
+        *guard = None;
+    }
+}
+
+fn cache_invalidate_other_pin(pin: Id, commit: &str) {
+    let mut guard = VERIFIED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|c| c.pin != pin || c.commit != commit)
+    {
+        *guard = None;
+    }
+}
 
 pub fn native_compiler_ready() -> bool {
     ACTIVE_READY.load(Ordering::Acquire)
@@ -178,7 +243,7 @@ pub async fn load_native_step(
     executable: &str,
     workspace: Workspace,
     grant: SysrootGrant,
-) -> Result<(Workspace, Vec<u8>, NativeSysroot)> {
+) -> Result<(Workspace, Arc<[u8]>, NativeSysroot)> {
     let (ws, exec, sysroot) =
         load_native_assets(pin, commit, Some(executable), workspace, grant).await?;
     let exec = exec.ok_or("missing toolchain executable grant")?;
@@ -201,13 +266,41 @@ pub async fn load_native_sysroot(
     Ok((ws, sysroot))
 }
 
+async fn load_verified_entry(
+    disk: &mut Disk,
+    catalog: &Catalog,
+    pin: Id,
+    commit: &str,
+    idx: usize,
+    budget: usize,
+) -> Result<Arc<[u8]>> {
+    let entry = &catalog.files[idx];
+    if entry.size > budget {
+        return Err("toolchain input exceeds memory budget");
+    }
+    if let Some(cached) = cache_lookup(pin, commit, idx, entry.hash) {
+        return Ok(cached);
+    }
+    let bytes = entry.load(disk, budget).await?;
+    let shared: Arc<[u8]> = Arc::from(bytes);
+    cache_store(
+        pin,
+        commit,
+        catalog.files.len(),
+        idx,
+        entry.hash,
+        Arc::clone(&shared),
+    );
+    Ok(shared)
+}
+
 async fn load_native_assets(
     pin: Id,
     commit: &str,
     executable: Option<&str>,
     workspace: Workspace,
     grant: SysrootGrant,
-) -> Result<(Workspace, Option<Vec<u8>>, NativeSysroot)> {
+) -> Result<(Workspace, Option<Arc<[u8]>>, NativeSysroot)> {
     let (mut disk, catalog) = open(pin).await?;
     if catalog.commit != commit {
         return Err("incompatible rustc commit");
@@ -227,35 +320,68 @@ async fn load_native_assets(
     let core_rlib = catalog.files[plan.core_rlib_idx].path.clone();
     let builtins_rlib = catalog.files[plan.builtins_rlib_idx].path.clone();
 
-    let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
-    let mut selected = Vec::with_capacity(
-        usize::from(executable.is_some())
-            + usize::from(mount_sysroot)
-            + plan.selected_indices.len(),
-    );
-    if let Some(exec_path) = executable {
-        selected.push(String::from(exec_path));
-    }
-    if mount_sysroot {
-        selected.push(format_toolchain_target_spec_name(TARGET));
-        for idx in plan.selected_indices {
-            selected.push(catalog.files[idx].path.clone());
+    let exec_idx = match executable {
+        Some(exec_path) => {
+            let idx = catalog
+                .files
+                .binary_search_by_key(&exec_path, |e| e.path.as_str())
+                .map_err(|_| "unknown toolchain input")?;
+            if catalog.files[idx].size > WORKER_IMAGE_LIMIT {
+                return Err("toolchain executable exceeds worker image limit");
+            }
+            Some(idx)
         }
+        None => None,
+    };
+
+    let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
+    let mut sysroot_indices = Vec::new();
+    if mount_sysroot {
+        let spec_name = format_toolchain_target_spec_name(TARGET);
+        let spec_idx = catalog
+            .files
+            .binary_search_by_key(&spec_name.as_str(), |e| e.path.as_str())
+            .map_err(|_| "unknown toolchain input")?;
+        sysroot_indices.reserve(1 + plan.selected_indices.len());
+        sysroot_indices.push(spec_idx);
+        sysroot_indices.extend_from_slice(&plan.selected_indices);
+        sysroot_indices.sort_unstable();
+        sysroot_indices.dedup();
     }
-    // The target libraries stay read-only across rustc invocations and ld.
-    // Their own grant must fit before any compiler scratch space is available.
-    let (ws, exec) = if mount_sysroot {
-        let (libraries, exec) = catalog
-            .grant_with_executable(&mut disk, Workspace::default(), &selected, executable)
-            .await?;
-        let ws = workspace
-            .mount_inputs(libraries)
-            .map_err(|_| "native sysroot conflicts with workspace or exceeds quota")?;
-        (ws, exec)
+
+    // Check combined sysroot byte quota upfront before reading or loading any file bytes.
+    let mut libraries = if mount_sysroot {
+        let libs = Workspace::new(DEFAULT_WORKSPACE_FILES, DEFAULT_SYSROOT_BYTES);
+        let mut remaining = libs.remaining_bytes();
+        for &idx in &sysroot_indices {
+            remaining = remaining
+                .checked_sub(catalog.files[idx].size)
+                .ok_or("toolchain inputs exceed workspace quota")?;
+        }
+        Some(libs)
     } else {
-        catalog
-            .grant_with_executable(&mut disk, workspace, &selected, executable)
-            .await?
+        None
+    };
+
+    let exec = match exec_idx {
+        Some(idx) => Some(
+            load_verified_entry(&mut disk, &catalog, pin, commit, idx, WORKER_IMAGE_LIMIT).await?,
+        ),
+        None => None,
+    };
+
+    let ws = if let Some(mut libs) = libraries.take() {
+        for idx in sysroot_indices {
+            let budget = libs.remaining_bytes();
+            let data = load_verified_entry(&mut disk, &catalog, pin, commit, idx, budget).await?;
+            libs.insert_shared_input(&catalog.files[idx].path, data)
+                .map_err(|_| "toolchain input grant failed")?;
+        }
+        workspace
+            .mount_inputs(libs)
+            .map_err(|_| "native sysroot conflicts with workspace or exceeds quota")?
+    } else {
+        workspace
     };
     Ok((
         ws,
@@ -281,6 +407,7 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCa
         let compiler_present = catalog.find("bin/rustc").is_some();
         let linker_present = catalog.find("bin/ld").is_some();
         if compiler_present && linker_present {
+            cache_invalidate_other_pin(pin, &catalog.commit);
             let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
             *active = Some(ActivePin {
                 pin,
@@ -299,6 +426,7 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCa
     }
     .await;
     if res.is_err() {
+        cache_clear_for_pin(pin);
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|a| a.pin == pin) {
             *active = None;

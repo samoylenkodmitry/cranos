@@ -19,6 +19,7 @@ use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
 };
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::fill_worker_input_pattern;
 use cranos_runtime::process::BASE;
+use cranos_runtime::cranos_abi::{UI_IPC_HEADER_LEN, UI_IPC_MAX_FRAME};
 use cranos_runtime::service_ipc::{
     AuthorizedTlsHttp, SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME,
 };
@@ -36,7 +37,8 @@ use cranos_runtime::worker::{
     SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP, SYS_ENVIRON, SYS_EXIT, SYS_FSTAT,
     SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_OPEN,
     SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR, SYS_SEEK,
-    SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
+    SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_UI_IPC, SYS_WRITE,
+    WORKER_ABI_VERSION,
     WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_LEN,
     WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio,
     decode_spawn_request_ref, encode_spawn_reply, is_valid_rel_path, is_valid_tls_base,
@@ -184,6 +186,7 @@ impl Drop for HeadlessProcess {
             grants.revoke_all();
         }
         let _ = crate::services::revoke_process_ipc(self.service_proc_id);
+        let _ = crate::ring3_ui_host::revoke_process_ui_sessions(self.service_proc_id);
         if let Some(mut pci) = self.pci_binding.take() {
             // Drop without `finish_driver` occurs on async cancellation or early unwind.
             let _ = pci.teardown(true);
@@ -400,6 +403,7 @@ impl HeadlessProcess {
 
     pub fn revoke_all_grants(&mut self) -> usize {
         let _ = crate::services::revoke_process_ipc(self.service_proc_id);
+        let _ = crate::ring3_ui_host::revoke_process_ui_sessions(self.service_proc_id);
         self.driver_grants
             .as_mut()
             .map_or(0, GrantTable::revoke_all)
@@ -861,6 +865,7 @@ impl HeadlessProcess {
                 None => EACCES,
             },
             SYS_SERVICE_IPC => self.handle_service_ipc(a0, a1, a2, a3)?,
+            SYS_UI_IPC => self.handle_ui_ipc(a0, a1, a2, a3),
             SYS_FSTAT => match self.fds.fstat(workspace, a0) {
                 Ok(info) => {
                     if self.space.write_user(a1, &info.encode()) {
@@ -1073,6 +1078,53 @@ impl HeadlessProcess {
                 None
             }
         }
+    }
+
+    fn handle_ui_ipc(&mut self, req_ptr: u64, req_len: u64, out_ptr: u64, out_cap: u64) -> i64 {
+        let Ok(req_len) = usize::try_from(req_len) else {
+            return EINVAL;
+        };
+        if !(UI_IPC_HEADER_LEN..=UI_IPC_MAX_FRAME).contains(&req_len) {
+            return EINVAL;
+        }
+        let Ok(out_cap) = usize::try_from(out_cap) else {
+            return EINVAL;
+        };
+        if out_ptr == 0 || out_cap < UI_IPC_HEADER_LEN {
+            return ENOSPC;
+        }
+        if !self
+            .space
+            .user_writable(out_ptr, out_cap.min(UI_IPC_MAX_FRAME))
+        {
+            return EFAULT;
+        }
+        if !self
+            .space
+            .read_user_into(req_ptr, req_len, &mut self.io_scratch)
+        {
+            return EFAULT;
+        }
+        let reply = match crate::ring3_ui_host::dispatch_ring3_ui_ipc(
+            self.service_proc_id,
+            &self.io_scratch,
+        ) {
+            Ok(reply) => {
+                self.trim_io_scratch();
+                reply
+            }
+            Err(errno) => {
+                self.trim_io_scratch();
+                return errno;
+            }
+        };
+        if reply.len() > out_cap {
+            return ENOSPC;
+        }
+        if !self.space.write_user(out_ptr, &reply) {
+            return EFAULT;
+        }
+        reply.len() as i64
     }
 
     fn handle_mmap(&mut self, pages: u64) -> i64 {

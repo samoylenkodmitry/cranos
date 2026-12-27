@@ -1,6 +1,5 @@
 use core::cell::RefCell;
-use core::sync::atomic::Ordering;
-use cranos_runtime::process::{VERSION, animation_reply, window_reply};
+use cranos_runtime::process::{animation_reply, window_reply};
 use cranos_runtime::surface::{BUTTON, KEY, MOTION, RESIZE};
 use cranpose::window_host::WindowHost;
 use cranpose_app_shell::{AppShell, default_root_key};
@@ -110,10 +109,13 @@ pub unsafe fn frame(
     content: fn(),
 ) -> u64 {
     let bytes = cranos_runtime::process::FRAME_CAP;
-    if version != VERSION || pixels.is_null() || bytes > capacity {
+    if pixels.is_null() || bytes > capacity {
         return 0;
     }
-    crate::pal::CLOCK.store(now, Ordering::Relaxed);
+    if crate::pal::negotiate_desktop_surface(version).is_err() {
+        return 0;
+    }
+    crate::pal::set_frame_clock(now);
     if first != 0 {
         unsafe { crate::mem::init() };
     }

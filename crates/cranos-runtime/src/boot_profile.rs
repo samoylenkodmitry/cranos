@@ -882,3 +882,229 @@ impl ColdBootTrace {
         out
     }
 }
+
+/// High-level boot classification governing zero-block startup skipping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BootModeKind {
+    /// Ordinary interactive manual boot: 0 ms blocking GGUF, ZIM, and eager GSP scans.
+    #[default]
+    OrdinaryManual,
+    /// Configured model boot (`MODEL.CFG` or firmware-preloaded GGUF).
+    ConfiguredModel,
+    /// Self-test / diagnostic boot running full startup discovery and checks.
+    Diagnostic,
+    /// Dedicated external-app boot.
+    ExternalApp,
+}
+
+impl BootModeKind {
+    /// Stable lowercase label emitted in `GET /boot/zero_block`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OrdinaryManual => "ordinary_manual",
+            Self::ConfiguredModel => "configured_model",
+            Self::Diagnostic => "diagnostic",
+            Self::ExternalApp => "external_app",
+        }
+    }
+
+    /// Encodes to a compact atomic tag.
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::OrdinaryManual => 0,
+            Self::ConfiguredModel => 1,
+            Self::Diagnostic => 2,
+            Self::ExternalApp => 3,
+        }
+    }
+
+    /// Decodes from [`Self::to_u8`].
+    #[inline]
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::ConfiguredModel,
+            2 => Self::Diagnostic,
+            3 => Self::ExternalApp,
+            _ => Self::OrdinaryManual,
+        }
+    }
+}
+
+/// Inputs evaluated once at boot to determine which startup scans and GPU init steps run eagerly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroBlockBootInputs {
+    /// `true` when booting with diagnostic/self-test enabled.
+    pub diagnostics: bool,
+    /// `true` when launching a dedicated external application.
+    pub has_external_app: bool,
+    /// `true` when firmware preloaded a GGUF payload into physical RAM.
+    pub has_preloaded_model: bool,
+    /// `true` when `/esp/EFI/cranos/MODEL.CFG` is present.
+    pub has_model_cfg: bool,
+    /// Optional explicit backend parsed from `MODEL.CFG`.
+    pub configured_backend: Option<PreferredBackend>,
+    /// `true` when air-gap mode was requested at boot.
+    pub airgap_mode: bool,
+    /// `true` when a supported physical GPU is present on PCI.
+    pub has_supported_gpu: bool,
+    /// `true` when running inside a hypervisor.
+    pub is_hypervisor: bool,
+    /// `true` when GPU compute is already initialized.
+    pub gpu_already_ready: bool,
+}
+
+/// Deterministic zero-block boot plan derived from [`ZeroBlockBootInputs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroBlockBootPlan {
+    /// Resolved high-level boot mode.
+    pub mode: BootModeKind,
+    /// `true` when secondary device startup must drain before the first interactive desktop frame.
+    pub drain_startup_before_desktop: bool,
+    /// `true` when GGUF model discovery runs during boot startup.
+    pub scan_models_at_boot: bool,
+    /// `true` when Kiwix ZIM archive discovery runs during boot startup.
+    pub scan_zims_at_boot: bool,
+    /// `true` when RTX GSP / GPU bring-up runs eagerly at boot.
+    pub eager_gsp_init: bool,
+}
+
+/// Resolves the deterministic zero-block boot plan across ordinary, configured `--boot-model`,
+/// external-app, and diagnostic boots.
+///
+/// Ordinary manual boots strictly guarantee:
+/// - `drain_startup_before_desktop == false`
+/// - `scan_models_at_boot == false`
+/// - `scan_zims_at_boot == false`
+/// - `eager_gsp_init == false`
+///
+/// Configured `--boot-model` (`MODEL.CFG`) boots preserve eager model discovery and respect
+/// `backend=cpu` by skipping eager GSP initialization when CPU-only execution was requested.
+#[inline]
+pub const fn resolve_zero_block_boot_plan(inputs: ZeroBlockBootInputs) -> ZeroBlockBootPlan {
+    let mode = if inputs.diagnostics {
+        BootModeKind::Diagnostic
+    } else if inputs.has_external_app {
+        BootModeKind::ExternalApp
+    } else if inputs.has_preloaded_model || inputs.has_model_cfg {
+        BootModeKind::ConfiguredModel
+    } else {
+        BootModeKind::OrdinaryManual
+    };
+
+    let drain_startup_before_desktop = inputs.diagnostics
+        || inputs.has_external_app
+        || inputs.has_preloaded_model
+        || inputs.has_model_cfg
+        || inputs.airgap_mode;
+    let scan_models_at_boot = inputs.diagnostics || inputs.has_model_cfg;
+    let scan_zims_at_boot = inputs.diagnostics;
+    let wants_gpu_boot_model = (inputs.has_model_cfg || inputs.has_preloaded_model)
+        && !matches!(inputs.configured_backend, Some(PreferredBackend::Cpu));
+    let eager_gsp_init = !inputs.is_hypervisor
+        && inputs.has_supported_gpu
+        && !inputs.gpu_already_ready
+        && wants_gpu_boot_model;
+
+    ZeroBlockBootPlan {
+        mode,
+        drain_startup_before_desktop,
+        scan_models_at_boot,
+        scan_zims_at_boot,
+        eager_gsp_init,
+    }
+}
+
+/// Live state of an off-UI-thread lazy discovery subsystem (GGUF models or Kiwix ZIM archives).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LazyDiscoveryPhase {
+    /// Not yet scanned (0 ms spent on boot).
+    #[default]
+    Idle,
+    /// Off-UI-thread scan currently running asynchronously.
+    Scanning,
+    /// Catalog populated and ready.
+    Ready,
+}
+
+impl LazyDiscoveryPhase {
+    /// Resolves the phase cleanly from live `(scanning, scanned)` booleans.
+    #[inline]
+    pub const fn from_flags(scanning: bool, scanned: bool) -> Self {
+        if scanning {
+            Self::Scanning
+        } else if scanned {
+            Self::Ready
+        } else {
+            Self::Idle
+        }
+    }
+
+    /// Stable lowercase label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Scanning => "scanning",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+/// Live zero-block boot & off-UI-thread lazy discovery telemetry reported by `GET /boot/zero_block`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroBlockBootTelemetry {
+    /// Resolved boot mode.
+    pub mode: BootModeKind,
+    /// Whether secondary startup drained synchronously before the first desktop frame.
+    pub drain_startup_before_desktop: bool,
+    /// Whether GGUF discovery ran during boot startup.
+    pub models_scanned_at_boot: bool,
+    /// Whether Kiwix ZIM scanning ran during boot startup.
+    pub zims_scanned_at_boot: bool,
+    /// Whether eager RTX GSP init ran during boot startup.
+    pub gsp_eager_init: bool,
+    /// Microseconds spent scanning GGUF models on the BSP during boot (`0` on ordinary boot).
+    pub boot_gguf_scan_us: u64,
+    /// Microseconds spent scanning Kiwix ZIM archives on the BSP during boot (`0` on ordinary boot).
+    pub boot_zim_scan_us: u64,
+    /// Microseconds spent in eager boot-time GSP initialization (`0` on ordinary boot).
+    pub boot_gsp_init_us: u64,
+    /// Current live GGUF catalog scanned state.
+    pub models_scanned: bool,
+    /// Current live Kiwix ZIM catalog scanned state.
+    pub zim_scanned: bool,
+    /// Current GGUF lazy discovery phase.
+    pub models_discovery_phase: LazyDiscoveryPhase,
+    /// Current Kiwix ZIM lazy discovery phase.
+    pub zim_discovery_phase: LazyDiscoveryPhase,
+    /// Total completed off-UI-thread GGUF discovery scans.
+    pub models_off_ui_scans: u64,
+    /// Total completed off-UI-thread Kiwix ZIM discovery scans.
+    pub zim_off_ui_scans: u64,
+}
+
+/// Streams [`ZeroBlockBootTelemetry`] as JSON directly into `out` with zero temporary allocations.
+pub fn write_zero_block_boot_json_into(out: &mut String, t: &ZeroBlockBootTelemetry) {
+    out.clear();
+    let _ = write!(
+        out,
+        r#"{{"boot_mode":"{}","drain_startup_before_desktop":{},"models_scanned_at_boot":{},"zims_scanned_at_boot":{},"gsp_eager_init":{},"boot_gguf_scan_us":{},"boot_zim_scan_us":{},"boot_gsp_init_us":{},"models_scanned":{},"zim_scanned":{},"models_discovery_phase":"{}","zim_discovery_phase":"{}","models_off_ui_scans":{},"zim_off_ui_scans":{}}}"#,
+        t.mode.as_str(),
+        t.drain_startup_before_desktop,
+        t.models_scanned_at_boot,
+        t.zims_scanned_at_boot,
+        t.gsp_eager_init,
+        t.boot_gguf_scan_us,
+        t.boot_zim_scan_us,
+        t.boot_gsp_init_us,
+        t.models_scanned,
+        t.zim_scanned,
+        t.models_discovery_phase.as_str(),
+        t.zim_discovery_phase.as_str(),
+        t.models_off_ui_scans,
+        t.zim_off_ui_scans,
+    );
+    out.push('\n');
+}

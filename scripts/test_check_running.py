@@ -363,6 +363,18 @@ def refuses():
     return "refused requests and arguments"
 
 
+def sources():
+    """CranOS can prepare another program during a start."""
+    prepares = ("[prepare] 'Another' starts without a window\n[guest-restore-ms] role=app\n"
+                "[vm-snapshot] forked 'base:@linux' (7 vcpus)\n")
+    for start, source in ((prepares, None), ("[vm-snapshot] forked 'app:tools/calc' (7 vcpus)\n", "kept program"),
+                          ("[vm-snapshot] forked 'base:@linux' (7 vcpus)\n", "stored container"),
+                          ("[guest-boot-ms] role=app\n", "cold")):
+        for log in (start, start + prepares, prepares + start):
+            assert c.container_source(log, "tools") == source, log
+    return "a preparation beside a start"
+
+
 def versions():
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
@@ -453,7 +465,7 @@ def finds(fault, words, step, state, reason):
 
 def main():
     with ProcessPoolExecutor(4, initializer=hurry) as pool:
-        jobs = [pool.submit(job) for job in (compares, refuses, versions)]
+        jobs = [pool.submit(job) for job in (compares, refuses, sources, versions)]
         jobs += [pool.submit(finds, *fault) for fault in FAULTS]
         for job in jobs:
             print("PASS", job.result(), flush=True)

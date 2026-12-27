@@ -2697,6 +2697,114 @@ def run_test(
                     flush=True,
                 )
 
+            # 39. Intel VT-x Phase 40: Halted-AP 100 ms Idle-Wake Ceiling (<= 30 Hz, 0 Missed Doorbells)
+            #     + Encrypted Stored-Guest Early `start_pages` Persistence (<= 5,000 First-Start CoW Faults)
+            #     + Multi-Boot Resilience & Live Intel `vtx.rs` Parity (CRNVTX40)!
+            p40_code, raw_p40 = client.post_json("/vm/vtx_halted_sleep_start_pages_probe", {})
+            p40_resp = json.loads(raw_p40)
+            print(
+                f"POST /vm/vtx_halted_sleep_start_pages_probe -> HTTP {p40_code}: {json.dumps(p40_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p40_code == 200, (p40_code, p40_resp)
+                assert p40_resp["supported"] is True, p40_resp
+                assert p40_resp["ok"] is True, p40_resp
+                assert p40_resp["error"] is None, p40_resp
+                assert p40_resp["vtx_phase40_parity_ok"] is True, p40_resp
+                assert p40_resp["arena_bytes_mid"] == 0, p40_resp
+                assert p40_resp["all_4_simultaneous"] is True, p40_resp
+                p40_apics = [
+                    p40_resp["halted_sleep_host_apic"],
+                    p40_resp["ovmf_start_pages_host_apic"],
+                    p40_resp["resilience_host_apic"],
+                    p40_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p40_apics)) == 4, p40_resp
+                assert p40_resp["interactive_vpid"] > 0, p40_resp
+                assert p40_resp["ovmf_vpid"] > 0, p40_resp
+                assert p40_resp["interactive_vpid"] != p40_resp["ovmf_vpid"], p40_resp
+                assert p40_resp["interactive_ok"] is True, p40_resp
+                assert p40_resp["ovmf_ok"] is True, p40_resp
+                assert p40_resp["ovmf_pid"] == 4001, p40_resp
+                assert 0 < p40_resp["interactive_p99_us"] < 8_330, p40_resp
+                assert p40_resp["interactive_budget_violations"] == 0, p40_resp
+                assert p40_resp["sleep_decisions_ok"] >= 120, p40_resp
+                assert p40_resp["clamped_deadline_ok"] >= 60, p40_resp
+                assert p40_resp["doorbell_trials_ok"] >= 40, p40_resp
+                assert p40_resp["total_doorbells_delivered"] >= 4_000, p40_resp
+                assert 0 < p40_resp["max_idle_wake_hz"] <= 30, p40_resp
+                assert 0 < p40_resp["max_wake_latency_us"] <= 1_500, p40_resp
+                assert p40_resp["missed_doorbells"] == 0, p40_resp
+                assert p40_resp["legacy_16ms_rejects"] >= 80, p40_resp
+                assert p40_resp["missed_deadline_rejects"] >= 80, p40_resp
+                assert p40_resp["wake_hz_rejects"] >= 80, p40_resp
+                assert p40_resp["missed_doorbell_rejects"] >= 160, p40_resp
+                assert p40_resp["gui_captures_ok"] >= 40, p40_resp
+                assert p40_resp["headless_captures_ok"] >= 40, p40_resp
+                assert p40_resp["early_close_captures_ok"] >= 40, p40_resp
+                assert p40_resp["hysteresis_skips_ok"] >= 60, p40_resp
+                assert p40_resp["hysteresis_rewrites_ok"] >= 60, p40_resp
+                assert p40_resp["sidecar_aead_ok"] is True, p40_resp
+                assert p40_resp["sidecar_tamper_rejected"] is True, p40_resp
+                assert p40_resp["cow_audits_ok"] >= 80, p40_resp
+                assert 0 < p40_resp["max_first_start_cow_faults"] <= 5_000, p40_resp
+                assert p40_resp["min_cold_cow_faults"] >= 38_000, p40_resp
+                assert (
+                    p40_resp["max_first_start_cow_faults"]
+                    < p40_resp["min_cold_cow_faults"]
+                ), p40_resp
+                assert 0 < p40_resp["max_assisted_lock_wait_us"] <= 12_000, p40_resp
+                assert p40_resp["min_cold_lock_wait_us"] >= 85_000, p40_resp
+                assert p40_resp["leaked_guest_ram_bytes"] == 0, p40_resp
+                assert p40_resp["trigger_timing_rejects"] >= 160, p40_resp
+                assert p40_resp["hysteresis_rejects"] >= 160, p40_resp
+                assert p40_resp["cow_or_lock_rejects"] >= 160, p40_resp
+                assert p40_resp["corrupt_sidecar_fallbacks_ok"] >= 60, p40_resp
+                assert p40_resp["ro_storage_nonblocking_ok"] >= 60, p40_resp
+                assert p40_resp["image_replaced_invalidations_ok"] >= 60, p40_resp
+                assert p40_resp["s3_shutdown_wakes_ok"] >= 60, p40_resp
+                assert p40_resp["leaked_pages_or_grants"] == 0, p40_resp
+                assert p40_resp["launch_blocked_rejects"] >= 160, p40_resp
+                assert p40_resp["stale_sidecar_rejects"] >= 80, p40_resp
+                assert p40_resp["s3_masked_wake_rejects"] >= 80, p40_resp
+                assert p40_resp["leak_rejects"] >= 80, p40_resp
+                assert p40_resp["total_invalid_probes_rejected"] >= 1280, p40_resp
+                assert p40_resp["prefix_json_preserved_ok"] is True, p40_resp
+                assert p40_resp["crnvtx40_receipt_ok"] is True, p40_resp
+                assert p40_resp["crnvtx40_tamper_rejected"] is True, p40_resp
+                assert p40_resp["arena_bytes_after"] == 0, p40_resp
+                print(
+                    f"PASS Intel VT-x Phase 40 Halted-AP 100ms Sleep + Encrypted start_pages Gate (CRNVTX40): "
+                    f"real_linux={p40_resp['real_linux_present']} ovmf={p40_resp['ovmf_present']} "
+                    f"p40_parity={p40_resp['vtx_phase40_parity_ok']} "
+                    f"4x_sim=(apics:{p40_apics}) p99={p40_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"sleep=(ok:{p40_resp['sleep_decisions_ok']},clamp:{p40_resp['clamped_deadline_ok']},"
+                    f"trials:{p40_resp['doorbell_trials_ok']},db:{p40_resp['total_doorbells_delivered']},"
+                    f"hz:{p40_resp['max_idle_wake_hz']}<=30,lat:{p40_resp['max_wake_latency_us']}us<=1.5ms,missed:0) "
+                    f"sp=(gui:{p40_resp['gui_captures_ok']},hl:{p40_resp['headless_captures_ok']},"
+                    f"ec:{p40_resp['early_close_captures_ok']},skip:{p40_resp['hysteresis_skips_ok']},"
+                    f"rw:{p40_resp['hysteresis_rewrites_ok']},cow:{p40_resp['max_first_start_cow_faults']}<=5000,"
+                    f"cold>={p40_resp['min_cold_cow_faults']},lk:{p40_resp['max_assisted_lock_wait_us']}us<=12ms,ram_leak:0) "
+                    f"res=(corrupt:{p40_resp['corrupt_sidecar_fallbacks_ok']},ro:{p40_resp['ro_storage_nonblocking_ok']},"
+                    f"repl:{p40_resp['image_replaced_invalidations_ok']},s3:{p40_resp['s3_shutdown_wakes_ok']},leaks:0) "
+                    f"rej={p40_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p40_resp['arena_bytes_mid']},after:{p40_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p40_code == 501, (p40_code, p40_resp)
+                assert p40_resp["supported"] is False, p40_resp
+                assert p40_resp["ok"] is False, p40_resp
+                assert isinstance(p40_resp["error"], str) and p40_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p40_resp
+                print(
+                    f"PASS Intel VT-x Phase 40 HaltedSleep/StartPages probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p40_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

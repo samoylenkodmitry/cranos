@@ -47,8 +47,9 @@ use cranos_runtime::cranscript::{
 use cranos_runtime::generated_app::{
     ActionDispatchResult, ActionInvokeEnv, AppActionTarget, AppEvaluator, AppHost, AppId,
     AppRegistry, AppRights, AppStateSnapshot, CandidateSpec, EvaluatedFrame, FakeClock,
-    InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic, PreviewInteraction, PreviewServices,
-    RecordedTelemetry, RevisionId, StateValue,
+    InstanceControlInvoke, LiveTelemetry, PlacedSemanticNode, PreviewDiagnostic,
+    PreviewInteraction, PreviewServices, RecordedTelemetry, RevisionId, SemanticRect, SemanticRole,
+    StateValue,
 };
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     ComposeSlotIndex, compose_eval_easing, compose_hsv_to_rgba, compose_ink_is_dark,
@@ -139,6 +140,7 @@ static MANAGER: Mutex<ComposeManager> = Mutex::new(ComposeManager {
 static SOURCE_REV: AtomicU64 = AtomicU64::new(1);
 static WINDOW_REV: AtomicU64 = AtomicU64::new(0);
 static HAS_ACTIVE_ANIMS: AtomicBool = AtomicBool::new(false);
+static HAS_PERIODIC_TIMERS: AtomicBool = AtomicBool::new(false);
 static NEEDS_RECOMPOSE: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
@@ -172,13 +174,42 @@ pub fn has_active_animations() -> bool {
     HAS_ACTIVE_ANIMS.load(Ordering::Acquire)
 }
 
-/// Atomically takes the dirty flag raised by asynchronous interactive script callbacks.
+/// Atomically takes the dirty flag raised by asynchronous interactive script callbacks,
+/// advancing any active periodic timer-driven generated actions first via a lock-free fast path.
 pub fn take_needs_recompose() -> bool {
+    if HAS_PERIODIC_TIMERS.load(Ordering::Acquire) {
+        let _ = tick_timers();
+    }
     NEEDS_RECOMPOSE.swap(false, Ordering::AcqRel)
 }
 
 pub fn view_revision() -> u64 {
     WINDOW_REV.load(Ordering::Acquire)
+}
+
+/// Advances any due periodic timer-driven generated actions across active compose instances.
+pub fn tick_timers() -> usize {
+    let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mgr = &mut *mgr_guard;
+    let has_timers = mgr
+        .registry
+        .instances()
+        .iter()
+        .any(|inst| inst.active_timer_count() > 0);
+    if !has_timers {
+        HAS_PERIODIC_TIMERS.store(false, Ordering::Release);
+        return 0;
+    }
+    let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
+    let outcomes = mgr
+        .registry
+        .tick_timers(now_ms(), &mut evaluator, &KernelTelemetry, None);
+    let fired = outcomes.len();
+    if fired > 0 {
+        WINDOW_REV.fetch_add(1, Ordering::AcqRel);
+        NEEDS_RECOMPOSE.store(true, Ordering::Release);
+    }
+    fired
 }
 
 /// Returns the active script app name for window chrome telemetry.
@@ -533,6 +564,17 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             if let Some(prog) = last_prog {
                 mgr.program_cache
                     .promote_revision(receipt.app_id, receipt.revision_id, prog, true);
+                let prev_rev = mgr
+                    .registry
+                    .app_by_id(receipt.app_id)
+                    .and_then(|app| app.previous.as_ref().map(|r| r.id));
+                if let Some(prev) = prev_rev {
+                    mgr.program_cache
+                        .retain_revisions(receipt.app_id, &[receipt.revision_id, prev]);
+                } else {
+                    mgr.program_cache
+                        .retain_revisions(receipt.app_id, &[receipt.revision_id]);
+                }
             }
             let path = app_ram_path(&clean);
             mgr.set_last_eval(&clean, frame);
@@ -1682,6 +1724,9 @@ struct HeadlessSession<'h> {
     node_count: usize,
     texts: Vec<String>,
     controls: Vec<HeadlessControl>,
+    semantics: Vec<PlacedSemanticNode>,
+    next_sem_id: u64,
+    next_sem_y: f32,
     draws: Vec<(Size, ScriptClosure)>,
     dirty: u64,
     frame_time_s: f32,
@@ -1702,10 +1747,49 @@ impl<'h> HeadlessSession<'h> {
             node_count: 0,
             texts: Vec::new(),
             controls: Vec::new(),
+            semantics: Vec::new(),
+            next_sem_id: 1,
+            next_sem_y: 0.0,
             draws: Vec::new(),
             dirty: 0,
             frame_time_s,
         }
+    }
+
+    fn push_semantic(
+        &mut self,
+        role: SemanticRole,
+        label: String,
+        width: f32,
+        height: f32,
+        clickable: bool,
+        value_text: Option<String>,
+    ) {
+        let id = self.next_sem_id;
+        self.next_sem_id = self.next_sem_id.saturating_add(1);
+        let y = self.next_sem_y;
+        self.next_sem_y += height.max(0.0) + 8.0;
+        self.semantics.push(PlacedSemanticNode {
+            id,
+            role,
+            label,
+            bounds: SemanticRect::new(0.0, y, width, height),
+            clickable,
+            value_text,
+        });
+    }
+
+    fn push_control(
+        &mut self,
+        label: String,
+        kind: HeadlessControlKind,
+        role: SemanticRole,
+        width: f32,
+        height: f32,
+        value_text: Option<String>,
+    ) {
+        self.push_semantic(role, label.clone(), width, height, true, value_text);
+        self.controls.push(HeadlessControl { label, kind });
     }
 }
 
@@ -2309,7 +2393,7 @@ impl<'h> ComposeHost<'h> {
 
     fn record_headless_control(&mut self, label: String, kind: HeadlessControlKind) {
         if let HostBackend::Headless(h) = &mut self.backend {
-            h.controls.push(HeadlessControl { label, kind });
+            h.push_control(label, kind, SemanticRole::Button, 88.0, 32.0, None);
         }
     }
 
@@ -3390,6 +3474,45 @@ impl ComposeHost<'_> {
                     .clamp(1, 60_000) as u64;
                 self.schedule_timer_ms(ms).map(|_| Val::Bool(true))
             }
+            "timer_every" => match (args.first(), args.get(1)) {
+                (Some(ms_v), Some(handler_v)) => {
+                    let ms = ms_v.as_i64().unwrap_or(250).clamp(1, 3_600_000) as u64;
+                    let handler = handler_v.as_str_cow();
+                    let arg = args.get(2).map(Val::to_display);
+                    match &mut self.backend {
+                        HostBackend::Headless(h) => h
+                            .host
+                            .schedule_periodic_action(ms, &handler, arg.as_deref())
+                            .map(|id| Val::Int(id as i64))
+                            .map_err(|d| preview_diagnostic_string(&d)),
+                        HostBackend::Live(live) => {
+                            if !live.meta.rights.allow_timers {
+                                Err(preview_diagnostic_string(&PreviewDiagnostic::rights(
+                                    "timer permission not granted",
+                                )))
+                            } else if let Some(inst) = live.meta.sync_instance {
+                                let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                                mgr.registry
+                                    .schedule_instance_timer(
+                                        InstanceId(inst),
+                                        ms,
+                                        &handler,
+                                        arg.as_deref(),
+                                        now_ms(),
+                                    )
+                                    .map(|id| {
+                                        HAS_PERIODIC_TIMERS.store(true, Ordering::Release);
+                                        Val::Int(id as i64)
+                                    })
+                                    .map_err(|d| preview_diagnostic_string(&d))
+                            } else {
+                                Ok(Val::Bool(true))
+                            }
+                        }
+                    }
+                }
+                _ => Err(String::from("timer_every(interval_ms, handler[, arg])")),
+            },
             "spring" => {
                 let damping_ratio = args.first().and_then(|v| v.as_f32().ok()).unwrap_or(0.75);
                 let stiffness = args.get(1).and_then(|v| v.as_f32().ok()).unwrap_or(400.0);
@@ -4093,6 +4216,15 @@ impl ComposeHost<'_> {
                 };
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
+                    let est_w = ((text.len().max(1) as f32) * 8.0).clamp(24.0, 480.0);
+                    h.push_semantic(
+                        SemanticRole::Text,
+                        text.clone(),
+                        est_w,
+                        20.0,
+                        false,
+                        Some(text.clone()),
+                    );
                     h.texts.push(text);
                 } else {
                     let nk = self.arena.borrow_mut().next_node_key();
@@ -4143,10 +4275,16 @@ impl ComposeHost<'_> {
                         h.texts.push(s.clone());
                     }
                     if let Some(cl) = on_click_cl {
-                        h.controls.push(HeadlessControl {
-                            label: ctrl_label,
-                            kind: HeadlessControlKind::Button(cl),
-                        });
+                        let est_w =
+                            ((ctrl_label.len().max(2) as f32) * 9.0 + 24.0).clamp(56.0, 280.0);
+                        h.push_control(
+                            ctrl_label,
+                            HeadlessControlKind::Button(cl),
+                            SemanticRole::Button,
+                            est_w,
+                            32.0,
+                            label.clone(),
+                        );
                     }
                     if let Some(ref cl) = content_cl {
                         self.run_headless_closure(cl, Vec::new()).map(|_| Val::Null)
@@ -4228,10 +4366,15 @@ impl ComposeHost<'_> {
                         }
                         h.node_count += 1;
                         let lbl = h.text_keys[idx].clone();
-                        h.controls.push(HeadlessControl {
-                            label: lbl,
-                            kind: HeadlessControlKind::TextField(idx),
-                        });
+                        let cur = h.snap.text(&lbl).map(String::from);
+                        h.push_control(
+                            lbl,
+                            HeadlessControlKind::TextField(idx),
+                            SemanticRole::TextField,
+                            200.0,
+                            32.0,
+                            cur,
+                        );
                         Ok(Val::Null)
                     }
                     HostBackend::Live(live) => {
@@ -4352,10 +4495,14 @@ impl ComposeHost<'_> {
                         let mut lbl = String::with_capacity(16);
                         write_prefixed_u64_into(&mut lbl, "slider#", (h.controls.len() + 1) as u64);
                         let mid = ((min_v + max_v) * 0.5) as f64;
-                        h.controls.push(HeadlessControl {
-                            label: lbl,
-                            kind: HeadlessControlKind::Slider { cl, value: mid },
-                        });
+                        h.push_control(
+                            lbl,
+                            HeadlessControlKind::Slider { cl, value: mid },
+                            SemanticRole::Slider,
+                            width,
+                            28.0,
+                            None,
+                        );
                     }
                 } else {
                     let on_change = on_change_cl.map(|c| self.make_event_callback(c));
@@ -4425,10 +4572,14 @@ impl ComposeHost<'_> {
                     if let Some(cl) = on_change_cl {
                         let mut lbl = String::with_capacity(16);
                         write_prefixed_u64_into(&mut lbl, "switch#", (h.controls.len() + 1) as u64);
-                        h.controls.push(HeadlessControl {
-                            label: lbl,
-                            kind: HeadlessControlKind::Toggle { cl, next: !checked },
-                        });
+                        h.push_control(
+                            lbl,
+                            HeadlessControlKind::Toggle { cl, next: !checked },
+                            SemanticRole::Switch,
+                            48.0,
+                            28.0,
+                            Some(String::from(if checked { "on" } else { "off" })),
+                        );
                     }
                 } else {
                     let on_change = on_change_cl.map(|c| self.make_event_callback(c));
@@ -4502,10 +4653,14 @@ impl ComposeHost<'_> {
                             );
                             out
                         });
-                        h.controls.push(HeadlessControl {
-                            label: lbl,
-                            kind: HeadlessControlKind::Toggle { cl, next: !checked },
-                        });
+                        h.push_control(
+                            lbl,
+                            HeadlessControlKind::Toggle { cl, next: !checked },
+                            SemanticRole::Checkbox,
+                            120.0,
+                            24.0,
+                            Some(String::from(if checked { "checked" } else { "unchecked" })),
+                        );
                     }
                 } else {
                     let on_change = on_change_cl.map(|c| self.make_event_callback(c));
@@ -4720,6 +4875,7 @@ struct KernelComposeEvaluator<'c> {
     draw_limits: ResourceLimits,
     bound_revision: Option<(AppId, RevisionId)>,
     last_frame: EvaluatedFrame,
+    last_semantics: Vec<PlacedSemanticNode>,
     last_program: Option<Arc<ScriptProgram>>,
     arena: Rc<RefCell<FrameArena>>,
     last_stmt_count: usize,
@@ -4734,6 +4890,7 @@ impl<'c> KernelComposeEvaluator<'c> {
             draw_limits: ResourceLimits::hosted_draw(),
             bound_revision: None,
             last_frame: EvaluatedFrame::default(),
+            last_semantics: Vec::new(),
             last_program: None,
             arena: Rc::new(RefCell::new(FrameArena::default())),
             last_stmt_count: 0,
@@ -4748,6 +4905,7 @@ impl<'c> KernelComposeEvaluator<'c> {
             draw_limits: ResourceLimits::hosted_draw(),
             bound_revision: None,
             last_frame: EvaluatedFrame::default(),
+            last_semantics: Vec::new(),
             last_program: None,
             arena: Rc::new(RefCell::new(FrameArena::default())),
             last_stmt_count: 0,
@@ -4779,6 +4937,10 @@ impl AppEvaluator for KernelComposeEvaluator<'_> {
 
     fn unbind_revision(&mut self) {
         self.bound_revision = None;
+    }
+
+    fn placed_semantics(&self) -> &[PlacedSemanticNode] {
+        &self.last_semantics
     }
 
     fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic> {
@@ -4834,15 +4996,19 @@ impl AppEvaluator for KernelComposeEvaluator<'_> {
             .map_err(format_preview_err)?;
         }
 
-        let frame = match &mut compose_host.backend {
-            HostBackend::Headless(h) => EvaluatedFrame {
-                node_count: h.node_count,
-                interactive_controls: h.controls.drain(..).map(|c| c.label).collect(),
-                texts: core::mem::take(&mut h.texts),
-                queries: h.snap.query_outputs.clone(),
-            },
-            HostBackend::Live(_) => EvaluatedFrame::default(),
+        let (frame, semantics) = match &mut compose_host.backend {
+            HostBackend::Headless(h) => (
+                EvaluatedFrame {
+                    node_count: h.node_count,
+                    interactive_controls: h.controls.drain(..).map(|c| c.label).collect(),
+                    texts: core::mem::take(&mut h.texts),
+                    queries: h.snap.query_outputs.clone(),
+                },
+                core::mem::take(&mut h.semantics),
+            ),
+            HostBackend::Live(_) => (EvaluatedFrame::default(), Vec::new()),
         };
+        self.last_semantics = semantics;
         self.last_frame = frame.clone();
         Ok(frame)
     }
@@ -5613,6 +5779,7 @@ State & Lifecycle (keys are optional; positional Compose slot keys are assigned 
 - remember(|| init) / remember("key", || init)
 - mutable_state(init) -> `.get()`, `.set(val)`, `.value`
 - state_get("key", default?) / state_set("key", value)  // shared between generated actions and thin views
+- timer_every(interval_ms, "handler", arg?)           // run-scoped periodic action timer
 - derived_state(|| expr)
 - launched_effect(dep, || { ... }) / launched_effect("key", dep, || { ... })
 - remember_scroll_state() / remember_scroll_state("key") -> `.value()`, `.scroll_to(px)`

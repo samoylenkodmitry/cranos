@@ -18,8 +18,9 @@ use core::cell::Cell;
 
 use crate::compose_shell_files_hotpath::{parse_compose_sensor_key, write_compose_cell_key_into};
 use crate::generated_app::{
-    AppEvaluator, AppHost, AppId, AppRights, AppStateSnapshot, EvaluatedFrame, PreviewDiagnostic,
-    PreviewServices, RevisionId, StateValue, authorize_intrinsic_into, is_ambient_denied_primitive,
+    AppEvaluator, AppHost, AppId, AppRights, AppStateSnapshot, EvaluatedFrame, PlacedSemanticNode,
+    PreviewDiagnostic, PreviewServices, RevisionId, SemanticRect, SemanticRole, StateValue,
+    authorize_intrinsic_into, is_ambient_denied_primitive,
 };
 use crate::kernel_compose_vfs_nvqwen_hotpath::{
     write_compose_action_grant_err_into, write_compose_control_not_found_into,
@@ -1544,6 +1545,20 @@ impl RevisionProgramCache {
         });
     }
 
+    /// Retains only the specified committed revisions for `app_id` (for example `[current, previous]`
+    /// so commit + undo both hit the cache without re-parsing).
+    pub fn retain_revisions(&mut self, app_id: AppId, keep: &[RevisionId]) {
+        self.entries.retain(|e| {
+            !matches!(
+                e.key,
+                ProgramCacheKey::Revision {
+                    app_id: id,
+                    revision,
+                } if id == app_id && !keep.contains(&revision)
+            )
+        });
+    }
+
     /// Invalidates all cached revisions belonging to `app_id`.
     pub fn invalidate_app(&mut self, app_id: AppId) {
         self.entries.retain(|e| {
@@ -2955,6 +2970,19 @@ enum RecordedControlKind {
     Clickable(ScriptClosure),
 }
 
+struct LayoutCursor {
+    x: f32,
+    y: f32,
+    horizontal: bool,
+    spacing: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ModifierLayoutHint {
+    width: Option<f32>,
+    height: Option<f32>,
+}
+
 struct HeadlessCranScriptProvider<'a> {
     snap: &'a mut AppStateSnapshot,
     host: &'a mut dyn AppHost,
@@ -2964,6 +2992,10 @@ struct HeadlessCranScriptProvider<'a> {
     text_keys: Vec<String>,
     scroll_keys: Vec<String>,
     anims: Vec<f64>,
+    mod_hints: Vec<ModifierLayoutHint>,
+    layout_stack: Vec<LayoutCursor>,
+    semantics: Vec<PlacedSemanticNode>,
+    next_sem_id: u64,
     node_count: usize,
     texts: Vec<String>,
     controls: Vec<RecordedControl>,
@@ -2989,6 +3021,15 @@ impl<'a> HeadlessCranScriptProvider<'a> {
             text_keys: Vec::new(),
             scroll_keys: Vec::new(),
             anims: Vec::new(),
+            mod_hints: vec![ModifierLayoutHint::default()],
+            layout_stack: vec![LayoutCursor {
+                x: 0.0,
+                y: 0.0,
+                horizontal: false,
+                spacing: 8.0,
+            }],
+            semantics: Vec::new(),
+            next_sem_id: 1,
             node_count: 0,
             texts: Vec::new(),
             controls: Vec::new(),
@@ -2997,6 +3038,63 @@ impl<'a> HeadlessCranScriptProvider<'a> {
             key_prefix: Vec::new(),
             in_compose,
         }
+    }
+
+    fn mod_hint_from_val(&self, v: &Val) -> Option<ModifierLayoutHint> {
+        let id = v.as_opaque()?;
+        if (id & H_TAG_MASK) == H_TAG_MOD {
+            self.mod_hints.get((id & H_IDX_MASK) as usize).copied()
+        } else {
+            None
+        }
+    }
+
+    fn mod_hint_in_args(&self, args: &[Val]) -> ModifierLayoutHint {
+        args.iter()
+            .find_map(|v| self.mod_hint_from_val(v))
+            .unwrap_or_default()
+    }
+
+    fn push_mod_hint(&mut self, hint: ModifierLayoutHint) -> Val {
+        let idx = self.mod_hints.len();
+        self.mod_hints.push(hint);
+        h_tag(H_TAG_MOD, idx)
+    }
+
+    fn place_semantic(
+        &mut self,
+        role: SemanticRole,
+        label: String,
+        default_size: (f32, f32),
+        hint: ModifierLayoutHint,
+        clickable: bool,
+        value_text: Option<String>,
+    ) -> SemanticRect {
+        let width = hint.width.unwrap_or(default_size.0);
+        let height = hint.height.unwrap_or(default_size.1);
+        let (x, y) = if let Some(cur) = self.layout_stack.last_mut() {
+            let pos = (cur.x, cur.y);
+            if cur.horizontal {
+                cur.x += width.max(0.0) + cur.spacing;
+            } else {
+                cur.y += height.max(0.0) + cur.spacing;
+            }
+            pos
+        } else {
+            (0.0, 0.0)
+        };
+        let bounds = SemanticRect::new(x, y, width, height);
+        let id = self.next_sem_id;
+        self.next_sem_id = self.next_sem_id.saturating_add(1);
+        self.semantics.push(PlacedSemanticNode {
+            id,
+            role,
+            label,
+            bounds,
+            clickable,
+            value_text,
+        });
+        bounds
     }
 
     fn scoped_key(&mut self, raw: &str) -> String {
@@ -3184,20 +3282,57 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
         };
         match id {
             x if x == H_NS_MODIFIER || (x & H_TAG_MASK) == H_TAG_MOD => {
-                if matches!(name, "clickable" | "clickable_xy" | "clickable_on_press")
-                    && let Some(cl) = args.first().and_then(Val::as_closure)
-                {
-                    let lbl = self.auto_key("click");
-                    self.controls.push(RecordedControl {
-                        label: lbl,
-                        kind: RecordedControlKind::Clickable(cl),
-                    });
-                } else if matches!(name, "draw_behind" | "draw_with_content")
-                    && let Some(cl) = args.first().and_then(Val::as_closure)
-                {
-                    self.draws.push(cl);
+                let mut hint = if x == H_NS_MODIFIER {
+                    ModifierLayoutHint::default()
+                } else {
+                    self.mod_hints
+                        .get((x & H_IDX_MASK) as usize)
+                        .copied()
+                        .unwrap_or_default()
+                };
+                match name {
+                    "width" | "required_width" => {
+                        if let Some(Ok(w)) = args.first().map(Val::as_f32) {
+                            hint.width = Some(w);
+                        }
+                    }
+                    "height" | "required_height" => {
+                        if let Some(Ok(h)) = args.first().map(Val::as_f32) {
+                            hint.height = Some(h);
+                        }
+                    }
+                    "size" | "size_points" | "required_size" => {
+                        if let Some(Ok(w)) = args.first().map(Val::as_f32) {
+                            let h = args.get(1).and_then(|v| v.as_f32().ok()).unwrap_or(w);
+                            hint.width = Some(w);
+                            hint.height = Some(h);
+                        }
+                    }
+                    "clickable" | "clickable_xy" | "clickable_on_press" => {
+                        if let Some(cl) = args.first().and_then(Val::as_closure) {
+                            let lbl = self.auto_key("click");
+                            self.place_semantic(
+                                SemanticRole::Button,
+                                lbl.clone(),
+                                (88.0, 32.0),
+                                hint,
+                                true,
+                                None,
+                            );
+                            self.controls.push(RecordedControl {
+                                label: lbl,
+                                kind: RecordedControlKind::Clickable(cl),
+                            });
+                        }
+                    }
+                    "draw_behind" | "draw_with_content" => {
+                        if let Some(cl) = args.first().and_then(Val::as_closure) {
+                            self.draws.push(cl);
+                        }
+                    }
+                    _ => {}
                 }
-                Ok(h_tag(H_TAG_MOD, 0))
+                Ok(self.push_mod_hint(hint))
             }
             H_NS_COLOR => Ok(h_tag(H_TAG_COLOR, 0)),
             H_NS_BRUSH => Ok(h_tag(H_TAG_BRUSH, 0)),
@@ -3403,6 +3538,22 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                         s
                     })
             }
+            "timer_every" => match (args.first(), args.get(1)) {
+                (Some(ms_v), Some(handler_v)) => {
+                    let ms = ms_v.as_i64().unwrap_or(250).clamp(1, 3_600_000) as u64;
+                    let handler = handler_v.as_str_cow();
+                    let arg = args.get(2).map(Val::to_display);
+                    self.host
+                        .schedule_periodic_action(ms, &handler, arg.as_deref())
+                        .map(|id| Val::Int(id as i64))
+                        .map_err(|d| {
+                            let mut s = String::new();
+                            d.write_display_into(&mut s);
+                            s
+                        })
+                }
+                _ => Err(String::from("timer_every(interval_ms, handler[, arg])")),
+            },
             "invoke_action" => match args.first().map(Val::as_i64) {
                 Some(Ok(raw)) if raw > 0 => {
                     let id = ActionId(raw as u64);
@@ -3573,8 +3724,25 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 }
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let bounds = self.place_semantic(
+                    SemanticRole::Container,
+                    String::from(name),
+                    (320.0, 48.0),
+                    hint,
+                    false,
+                    None,
+                );
                 if let Some(cl) = args.iter().find_map(Val::as_closure) {
-                    self.invoke_nested(&cl, Vec::new()).map(|_| Val::Null)
+                    self.layout_stack.push(LayoutCursor {
+                        x: bounds.x,
+                        y: bounds.y,
+                        horizontal: name == "Row",
+                        spacing: 8.0,
+                    });
+                    let out = self.invoke_nested(&cl, Vec::new()).map(|_| Val::Null);
+                    self.layout_stack.pop();
+                    out
                 } else {
                     Ok(Val::Null)
                 }
@@ -3586,6 +3754,15 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 }
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let _ = self.place_semantic(
+                    SemanticRole::Container,
+                    String::from(name),
+                    (120.0, 12.0),
+                    hint,
+                    false,
+                    None,
+                );
                 Ok(Val::Null)
             }
             "Text" => {
@@ -3598,6 +3775,16 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     return EffectDispatch::Handled(Err(String::from("Text(str, ...)")));
                 };
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let est_w = ((txt.len().max(1) as f32) * 8.0).clamp(24.0, 480.0);
+                let _ = self.place_semantic(
+                    SemanticRole::Text,
+                    txt.clone(),
+                    (est_w, 20.0),
+                    hint,
+                    false,
+                    Some(txt.clone()),
+                );
                 self.texts.push(txt);
                 Ok(Val::Null)
             }
@@ -3608,6 +3795,7 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 }
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
                 let mut on_click = None;
                 let mut content = None;
                 let mut label = None;
@@ -3629,6 +3817,15 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     write_prefixed_u64_into(&mut out, "button#", (self.controls.len() + 1) as u64);
                     out
                 });
+                let est_w = ((ctrl_label.len().max(2) as f32) * 9.0 + 24.0).clamp(56.0, 280.0);
+                let _ = self.place_semantic(
+                    SemanticRole::Button,
+                    ctrl_label.clone(),
+                    (est_w, 32.0),
+                    hint,
+                    true,
+                    label.clone(),
+                );
                 if let Some(s) = label {
                     self.texts.push(s);
                 }
@@ -3665,6 +3862,16 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     return EffectDispatch::Handled(Err(String::from("invalid TextFieldState")));
                 };
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let cur_text = self.snap.text(&lbl).map(String::from);
+                let _ = self.place_semantic(
+                    SemanticRole::TextField,
+                    lbl.clone(),
+                    (200.0, 32.0),
+                    hint,
+                    true,
+                    cur_text,
+                );
                 self.controls.push(RecordedControl {
                     label: lbl,
                     kind: RecordedControlKind::TextField(idx),
@@ -3678,9 +3885,18 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 }
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
                 if let Some(cl) = args.iter().find_map(Val::as_closure) {
                     let mut lbl = String::with_capacity(16);
                     write_prefixed_u64_into(&mut lbl, "slider#", (self.controls.len() + 1) as u64);
+                    let _ = self.place_semantic(
+                        SemanticRole::Slider,
+                        lbl.clone(),
+                        (180.0, 28.0),
+                        hint,
+                        true,
+                        args.first().map(Val::to_display),
+                    );
                     self.controls.push(RecordedControl {
                         label: lbl,
                         kind: RecordedControlKind::Slider { cl, value: 0.5 },
@@ -3695,10 +3911,19 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 }
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
                 let checked = args.first().is_some_and(Val::is_truthy);
                 if let Some(cl) = args.iter().find_map(Val::as_closure) {
                     let mut lbl = String::with_capacity(16);
                     write_prefixed_u64_into(&mut lbl, "switch#", (self.controls.len() + 1) as u64);
+                    let _ = self.place_semantic(
+                        SemanticRole::Switch,
+                        lbl.clone(),
+                        (48.0, 28.0),
+                        hint,
+                        true,
+                        Some(String::from(if checked { "on" } else { "off" })),
+                    );
                     self.controls.push(RecordedControl {
                         label: lbl,
                         kind: RecordedControlKind::Toggle { cl, next: !checked },
@@ -3713,6 +3938,7 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 }
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
                 let checked = args.first().is_some_and(Val::is_truthy);
                 let label = args.iter().find_map(|v| match v {
                     Val::Str(s) => Some(s.clone()),
@@ -3731,6 +3957,14 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                         );
                         out
                     });
+                    let _ = self.place_semantic(
+                        SemanticRole::Checkbox,
+                        lbl.clone(),
+                        (120.0, 24.0),
+                        hint,
+                        true,
+                        Some(String::from(if checked { "checked" } else { "unchecked" })),
+                    );
                     self.controls.push(RecordedControl {
                         label: lbl,
                         kind: RecordedControlKind::Toggle { cl, next: !checked },
@@ -3750,6 +3984,15 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 };
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let _ = self.place_semantic(
+                    SemanticRole::Canvas,
+                    String::from("Canvas"),
+                    (320.0, 140.0),
+                    hint,
+                    false,
+                    None,
+                );
                 self.draws.push(cl);
                 Ok(Val::Null)
             }
@@ -3770,10 +4013,25 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     )));
                 };
                 self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let bounds = self.place_semantic(
+                    SemanticRole::List,
+                    String::from("LazyColumn"),
+                    (320.0, 160.0),
+                    hint,
+                    false,
+                    None,
+                );
                 let sk = self.auto_key("lazy_scr");
                 if self.snap.scroll(&sk).is_none() {
                     self.snap.set_scroll(sk, 0.0);
                 }
+                self.layout_stack.push(LayoutCursor {
+                    x: bounds.x,
+                    y: bounds.y,
+                    horizontal: false,
+                    spacing: 6.0,
+                });
                 for i in 0..count {
                     let mut seg = String::with_capacity(12);
                     push_u64_dec(&mut seg, i as u64);
@@ -3781,9 +4039,11 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     let res = self.invoke_nested(&cl, vec![Val::Int(i as i64)]);
                     self.key_prefix.pop();
                     if let Err(err) = res {
+                        self.layout_stack.pop();
                         return EffectDispatch::Handled(Err(err));
                     }
                 }
+                self.layout_stack.pop();
                 Ok(Val::Null)
             }
             _ => return EffectDispatch::NotAnEffect,
@@ -3800,6 +4060,7 @@ pub struct HostedCranScriptEvaluator {
     event_limits: ResourceLimits,
     draw_limits: ResourceLimits,
     bound_revision: Option<(AppId, RevisionId)>,
+    last_semantics: Vec<PlacedSemanticNode>,
 }
 
 impl Default for HostedCranScriptEvaluator {
@@ -3825,6 +4086,7 @@ impl HostedCranScriptEvaluator {
             event_limits,
             draw_limits,
             bound_revision: None,
+            last_semantics: Vec::new(),
         }
     }
 
@@ -3925,6 +4187,10 @@ impl AppEvaluator for HostedCranScriptEvaluator {
         self.bound_revision = None;
     }
 
+    fn placed_semantics(&self) -> &[PlacedSemanticNode] {
+        &self.last_semantics
+    }
+
     fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic> {
         self.resolve_program(code).map(|_| ())
     }
@@ -3956,6 +4222,7 @@ impl AppEvaluator for HostedCranScriptEvaluator {
             .map_err(format_hosted_diagnostic)?;
         }
 
+        self.last_semantics = provider.semantics;
         Ok(EvaluatedFrame {
             node_count: provider.node_count,
             interactive_controls: provider.controls.into_iter().map(|c| c.label).collect(),

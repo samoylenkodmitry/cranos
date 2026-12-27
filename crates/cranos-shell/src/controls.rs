@@ -9,12 +9,20 @@ use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 use cranpose_ui::text::{AnnotatedString, SpanStyle, TextLayoutOptions, prepare_text_layout};
 
-use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use crate::icons::{AppIcon, Symbol, SymbolView};
 use crate::shell::text_width;
 use crate::text_mouse::{OnEdit, Spot, TextMouse, first_visible};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
 type SpotFn = Rc<dyn Fn(Point) -> Spot>;
+
+#[inline]
+pub(crate) fn assign_str_reusing_capacity(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct CachedText(AnnotatedString);
@@ -51,10 +59,108 @@ impl CachedText {
     }
 }
 
+/// Reusable cache for [`cursor_annotated_string`] so steady-state frames with unchanged text,
+/// selection range, and accent color perform zero heap allocations.
+pub struct CursorTextCache {
+    initialized: bool,
+    text: String,
+    selected: Range<usize>,
+    accent: Color,
+    annotated: AnnotatedString,
+}
+
+impl Default for CursorTextCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CursorTextCache {
+    /// Creates an empty cursor-text cache without heap allocations.
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            text: String::new(),
+            selected: 0..0,
+            accent: Color::TRANSPARENT,
+            annotated: AnnotatedString::default(),
+        }
+    }
+
+    /// Returns a shared [`AnnotatedString`] matching `(value, selected, accent)`, rebuilding only
+    /// when the text, effective selection range, or accent tint (for non-empty selections) changed.
+    pub fn update(
+        &mut self,
+        value: &str,
+        selected: Range<usize>,
+        accent: Color,
+    ) -> AnnotatedString {
+        let effective = if selected.is_empty()
+            || selected.start >= selected.end
+            || selected.end > value.len()
+        {
+            0..0
+        } else {
+            selected
+        };
+        let same_accent = effective.is_empty() || self.accent == accent;
+        if self.initialized
+            && self.text.as_str() == value
+            && self.selected == effective
+            && same_accent
+        {
+            return self.annotated.clone();
+        }
+        assign_str_reusing_capacity(&mut self.text, value);
+        self.selected = effective.clone();
+        self.accent = accent;
+        self.annotated = cursor_annotated_string(value, effective, accent);
+        self.initialized = true;
+        self.annotated.clone()
+    }
+}
+
 // One line of pre-shared `AnnotatedString` text ending with an ellipsis when too narrow.
 #[composable]
 pub(crate) fn LabelAnnotated(value: AnnotatedString, style: TextStyle, modifier: Modifier) {
     BasicText(value, modifier, style, TextOverflow::Ellipsis, false, 1, 1);
+}
+
+#[composable]
+pub(crate) fn SharedAppIconBox(
+    draw_icon: impl Fn(&mut dyn DrawScope) + 'static,
+    side: f32,
+    badge: Option<AnnotatedString>,
+) {
+    Box(
+        Modifier::empty()
+            .size_points(side, side)
+            .draw_behind(move |scope| draw_icon(scope)),
+        BoxSpec::default().content_alignment(Alignment::BOTTOM_END),
+        move || {
+            if let Some(badge_text) = badge.clone() {
+                Box(
+                    Modifier::empty()
+                        .background(palette().accent)
+                        .rounded_corners(radius::PILL)
+                        .padding_symmetric(5.0, 1.0),
+                    BoxSpec::default(),
+                    move || {
+                        Text(
+                            badge_text.clone(),
+                            Modifier::empty(),
+                            strong(palette().on_accent, size::SMALL),
+                        );
+                    },
+                );
+            }
+        },
+    );
+}
+
+#[composable]
+pub(crate) fn RcAppIconView(icon: Rc<AppIcon>, side: f32, badge: Option<AnnotatedString>) {
+    SharedAppIconBox(move |scope| icon.draw(scope, 0.0, 0.0, side), side, badge);
 }
 
 struct FieldMouseCache {
@@ -93,8 +199,8 @@ impl PartialEq for Action {
 }
 
 #[inline]
-fn tagged(modifier: Modifier, tag: &str) -> Modifier {
-    if tag.is_empty() {
+pub(crate) fn tagged<S: AsRef<str> + Into<String>>(modifier: Modifier, tag: S) -> Modifier {
+    if tag.as_ref().is_empty() {
         modifier
     } else {
         modifier.test_tag(tag)
@@ -104,7 +210,17 @@ fn tagged(modifier: Modifier, tag: &str) -> Modifier {
 /// One line of text that ends with an ellipsis when the place is too narrow.
 #[composable]
 pub fn Label(value: String, style: TextStyle, modifier: Modifier) {
-    BasicText(value, modifier, style, TextOverflow::Ellipsis, false, 1, 1);
+    let slot = remember(|| RefCell::new(CachedText::new()));
+    let value_text = slot.with(|cell| cell.borrow_mut().update_owned(value));
+    BasicText(
+        value_text,
+        modifier,
+        style,
+        TextOverflow::Ellipsis,
+        false,
+        1,
+        1,
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,11 +235,10 @@ pub enum ButtonKind {
     Plain,
 }
 
-/// Push button with a fixed height.
 #[composable]
-pub fn PushButton(
-    tag: String,
-    label: String,
+pub(crate) fn PushButtonWithMod(
+    modifier: Modifier,
+    label_text: AnnotatedString,
     kind: ButtonKind,
     enabled: bool,
     on_click: impl Fn() + 'static,
@@ -141,10 +256,8 @@ pub fn PushButton(
     } else {
         p.control
     };
-    let label_slot = remember(|| RefCell::new(CachedText::new()));
-    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Button(
-        tagged(Modifier::empty(), &tag)
+        modifier
             .semantics(move |c| c.enabled = enabled)
             .height(metric::CONTROL_H)
             .background(fill)
@@ -169,11 +282,48 @@ pub fn PushButton(
     );
 }
 
-/// Square button with one symbol. `active` shows a pressed state that stays.
 #[composable]
-pub fn IconButton(
+pub(crate) fn PushButtonStr(
+    tag: &'static str,
+    label: &'static str,
+    kind: ButtonKind,
+    enabled: bool,
+    on_click: impl Fn() + 'static,
+) {
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_str(label));
+    PushButtonWithMod(
+        tagged(Modifier::empty(), tag),
+        label_text,
+        kind,
+        enabled,
+        on_click,
+    );
+}
+
+/// Push button with a fixed height.
+#[composable]
+pub fn PushButton(
     tag: String,
-    name: String,
+    label: String,
+    kind: ButtonKind,
+    enabled: bool,
+    on_click: impl Fn() + 'static,
+) {
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
+    PushButtonWithMod(
+        tagged(Modifier::empty(), tag),
+        label_text,
+        kind,
+        enabled,
+        on_click,
+    );
+}
+
+#[composable]
+pub(crate) fn IconButtonWithMod(
+    modifier: Modifier,
     symbol: Symbol,
     active: bool,
     enabled: bool,
@@ -186,8 +336,7 @@ pub fn IconButton(
         (true, false) => p.label_secondary,
     };
     Button(
-        tagged(Modifier::empty(), &tag)
-            .content_description(name)
+        modifier
             .size_points(28.0, metric::CONTROL_H)
             .background(if active {
                 p.control_pressed
@@ -211,13 +360,50 @@ pub fn IconButton(
     );
 }
 
+#[composable]
+pub(crate) fn IconButtonStr(
+    tag: &'static str,
+    name: &'static str,
+    symbol: Symbol,
+    active: bool,
+    enabled: bool,
+    on_click: impl Fn() + 'static,
+) {
+    IconButtonWithMod(
+        tagged(Modifier::empty(), tag).content_description(name),
+        symbol,
+        active,
+        enabled,
+        on_click,
+    );
+}
+
+/// Square button with one symbol. `active` shows a pressed state that stays.
+#[composable]
+pub fn IconButton(
+    tag: String,
+    name: String,
+    symbol: Symbol,
+    active: bool,
+    enabled: bool,
+    on_click: impl Fn() + 'static,
+) {
+    IconButtonWithMod(
+        tagged(Modifier::empty(), tag).content_description(name),
+        symbol,
+        active,
+        enabled,
+        on_click,
+    );
+}
+
 /// On and off switch.
 #[composable]
 pub fn Switch(tag: String, name: String, on: bool, on_toggle: impl Fn() + 'static) {
     let p = palette();
     let fill = if on { p.accent } else { p.control_pressed };
     Button(
-        tagged(Modifier::empty(), &tag)
+        tagged(Modifier::empty(), tag)
             .content_description(name)
             .semantics(move |c| c.toggled = Some(ToggleableState::from(on)))
             .size_points(38.0, 22.0)
@@ -310,7 +496,7 @@ pub fn Segments(
                 let modifier = {
                     let mut buf = seg_tag.borrow_mut();
                     segment_tag_into(&mut buf, &tag, index);
-                    tagged(Modifier::empty(), &buf)
+                    tagged(Modifier::empty(), buf.as_str())
                 };
                 Button(
                     modifier
@@ -339,18 +525,13 @@ pub fn Segments(
     );
 }
 
-/// Button that shows the chosen value and opens a menu with the other values.
 #[composable]
-pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn() + 'static) {
+pub(crate) fn PopUpButtonWithMod(
+    desc_mod: Modifier,
+    val_text: AnnotatedString,
+    on_click: impl Fn() + 'static,
+) {
     let p = palette();
-    let desc_slot = remember(|| RefCell::new(String::new()));
-    let value_slot = remember(|| RefCell::new(CachedText::new()));
-    let desc_mod = desc_slot.with(|cell| {
-        let mut desc = cell.borrow_mut();
-        popup_description_into(&mut desc, &name, &value);
-        tagged(Modifier::empty(), &tag).content_description(desc.as_str())
-    });
-    let val_text = value_slot.with(|cell| cell.borrow_mut().update_owned(value));
     Button(
         desc_mod
             .height(metric::CONTROL_H)
@@ -390,6 +571,114 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
     );
 }
 
+#[composable]
+pub(crate) fn PopUpButtonAnnotated(
+    tag: &'static str,
+    name: &'static str,
+    val_text: AnnotatedString,
+    on_click: impl Fn() + 'static,
+) {
+    let desc_slot = remember(|| RefCell::new(String::new()));
+    let desc_mod = desc_slot.with(|cell| {
+        let mut desc = cell.borrow_mut();
+        popup_description_into(&mut desc, name, val_text.text());
+        tagged(Modifier::empty(), tag).content_description(desc.as_str())
+    });
+    PopUpButtonWithMod(desc_mod, val_text, on_click);
+}
+
+/// Button that shows the chosen value and opens a menu with the other values.
+#[composable]
+pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn() + 'static) {
+    let desc_slot = remember(|| RefCell::new(String::new()));
+    let value_slot = remember(|| RefCell::new(CachedText::new()));
+    let desc_mod = desc_slot.with(|cell| {
+        let mut desc = cell.borrow_mut();
+        popup_description_into(&mut desc, &name, &value);
+        tagged(Modifier::empty(), tag).content_description(desc.as_str())
+    });
+    let val_text = value_slot.with(|cell| cell.borrow_mut().update_owned(value));
+    PopUpButtonWithMod(desc_mod, val_text, on_click);
+}
+
+#[composable]
+pub(crate) fn TextFieldWithMod(
+    modifier: Modifier,
+    symbol: Option<Symbol>,
+    value_rc: Rc<str>,
+    placeholder_text: AnnotatedString,
+    cursor: Option<TextEdit>,
+    on_edit: OnEdit,
+) {
+    let p = palette();
+    let focused = cursor.is_some();
+    let edge = if focused { p.accent } else { p.outline };
+    let width = if focused { 2.0 } else { 1.0 };
+    let click = on_edit.clone();
+    Button(
+        modifier
+            .height(metric::ROW_H)
+            .background(p.field)
+            .rounded_corners(radius::CONTROL)
+            .border(width, edge, RoundedCornerShape::uniform(radius::CONTROL))
+            .padding_symmetric(space::S, 0.0),
+        ButtonSpec::default(),
+        // The keyboard, or a click beside the text.
+        move || click.run(None),
+        move || {
+            let (value_rc, placeholder_text, on_edit) = (
+                Rc::clone(&value_rc),
+                placeholder_text.clone(),
+                on_edit.clone(),
+            );
+            Row(
+                Modifier::empty().fill_max_width().fill_max_height(),
+                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    if let Some(symbol) = symbol {
+                        SymbolView(symbol, 14.0, p.label_secondary);
+                        Spacer(Modifier::empty().width(space::XS + 2.0));
+                    }
+                    let place = Modifier::empty().weight(1.0);
+                    FieldTextShared(
+                        Rc::clone(&value_rc),
+                        placeholder_text.clone(),
+                        cursor,
+                        size::BODY,
+                        on_edit.clone(),
+                        place,
+                    );
+                },
+            );
+        },
+    );
+}
+
+#[composable]
+pub(crate) fn TextFieldShared(
+    tag: &'static str,
+    symbol: Option<Symbol>,
+    value_rc: Rc<str>,
+    placeholder_text: AnnotatedString,
+    cursor: Option<TextEdit>,
+    modifier: Modifier,
+    on_edit: OnEdit,
+) {
+    let desc_mod = if value_rc.is_empty() {
+        tagged(modifier, tag).content_description(placeholder_text.text())
+    } else {
+        tagged(modifier, tag).content_description(&*value_rc)
+    };
+    TextFieldWithMod(
+        desc_mod,
+        symbol,
+        value_rc,
+        placeholder_text,
+        cursor,
+        on_edit,
+    );
+}
+
 /// Text field with one line. The owner of the keyboard keeps the text. It gives the text cursor to the
 /// field that gets the keys.
 #[composable]
@@ -402,48 +691,23 @@ pub fn TextField(
     modifier: Modifier,
     on_edit: OnEdit,
 ) {
-    let p = palette();
-    let focused = cursor.is_some();
-    let edge = if focused { p.accent } else { p.outline };
-    let width = if focused { 2.0 } else { 1.0 };
-    let desc = if value.is_empty() {
-        placeholder.clone()
-    } else {
-        value.clone()
-    };
-    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
-    *texts.borrow_mut() = (value, placeholder);
-    let click = on_edit.clone();
-    Button(
-        tagged(modifier, &tag)
-            .content_description(desc)
-            .height(metric::ROW_H)
-            .background(p.field)
-            .rounded_corners(radius::CONTROL)
-            .border(width, edge, RoundedCornerShape::uniform(radius::CONTROL))
-            .padding_symmetric(space::S, 0.0),
-        ButtonSpec::default(),
-        // The keyboard, or a click beside the text.
-        move || click.run(None),
-        move || {
-            let (texts, on_edit) = (Rc::clone(&texts), on_edit.clone());
-            Row(
-                Modifier::empty().fill_max_width().fill_max_height(),
-                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-                move || {
-                    if let Some(symbol) = symbol {
-                        SymbolView(symbol, 14.0, p.label_secondary);
-                        Spacer(Modifier::empty().width(space::XS + 2.0));
-                    }
-                    let place = Modifier::empty().weight(1.0);
-                    let (v, ph) = {
-                        let guard = texts.borrow();
-                        (guard.0.clone(), guard.1.clone())
-                    };
-                    FieldText(v, ph, cursor, size::BODY, on_edit.clone(), place);
-                },
-            );
-        },
+    let texts = remember(|| RefCell::new((Rc::<str>::from(""), CachedText::new())));
+    let (value_rc, placeholder_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &*slot.0 != value.as_str() {
+            slot.0 = Rc::from(value.as_str());
+        }
+        let ph = slot.1.update_str(&placeholder);
+        (Rc::clone(&slot.0), ph)
+    });
+    let desc = if value.is_empty() { placeholder } else { value };
+    TextFieldWithMod(
+        tagged(modifier, tag).content_description(desc),
+        symbol,
+        value_rc,
+        placeholder_text,
+        cursor,
+        on_edit,
     );
 }
 
@@ -470,19 +734,15 @@ pub fn cursor_annotated_string(
         .to_annotated_string()
 }
 
-/// A text with its selected part and its cursor. The cursor is a thin line behind the text, so the letters
-/// keep their places. `one_line` keeps the text in one line.
 #[composable]
-pub fn CursorText(
-    value: String,
-    selected: Range<usize>,
+pub(crate) fn CursorTextAnnotated(
+    shown: AnnotatedString,
     cursor: Option<usize>,
     one_line: bool,
     modifier: Modifier,
     style: TextStyle,
 ) {
     let accent = palette().accent;
-    let shown = cursor_annotated_string(&value, selected, accent);
     let (plain, look) = if cursor.is_some() {
         (Some(shown.clone()), Some(style.clone()))
     } else {
@@ -512,12 +772,28 @@ pub fn CursorText(
     BasicText(shown, modifier, style, overflow, !one_line, lines, 1);
 }
 
-// The text of a field with one line. The start of a line that is wider than the field goes out of view, so
-// that the cursor stays in view. The mouse moves the cursor and selects.
+/// A text with its selected part and its cursor. The cursor is a thin line behind the text, so the letters
+/// keep their places. `one_line` keeps the text in one line.
 #[composable]
-pub(crate) fn FieldText(
+pub fn CursorText(
     value: String,
-    placeholder: String,
+    selected: Range<usize>,
+    cursor: Option<usize>,
+    one_line: bool,
+    modifier: Modifier,
+    style: TextStyle,
+) {
+    let accent = palette().accent;
+    let cache = remember(|| RefCell::new(CursorTextCache::new()));
+    let shown = cache.with(|cell| cell.borrow_mut().update(&value, selected, accent));
+    CursorTextAnnotated(shown, cursor, one_line, modifier, style);
+}
+
+// The text of a field with one line using pre-shared `Rc<str>` and `AnnotatedString`.
+#[composable]
+pub(crate) fn FieldTextShared(
+    value_rc: Rc<str>,
+    placeholder_text: AnnotatedString,
     edit: Option<TextEdit>,
     size: f32,
     on_edit: OnEdit,
@@ -528,23 +804,14 @@ pub(crate) fn FieldText(
     let empty_text: Rc<str> = remember(|| Rc::<str>::from("")).with(Rc::clone);
     let empty_spot: SpotFn = remember(|| Rc::new(|_| Spot::default()) as SpotFn).with(Rc::clone);
     let cache = remember(|| Rc::new(RefCell::new(Option::<FieldMouseCache>::None))).with(Rc::clone);
-    let placeholder_slot = remember(|| RefCell::new(CachedText::new()));
-    let placeholder_text =
-        placeholder_slot.with(|cell| cell.borrow_mut().update_owned(placeholder));
-    let value_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
-    {
-        let mut slot = value_slot.borrow_mut();
-        if *slot != value {
-            *slot = value;
-        }
-    }
+    let cursor_cache = remember(|| Rc::new(RefCell::new(CursorTextCache::new()))).with(Rc::clone);
     let place = modifier.fill_max_height().then(mouse.modifier());
     Row(
         place,
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let p = palette();
-            if value_slot.borrow().is_empty() {
+            if value_rc.is_empty() {
                 first.set(0);
                 mouse.show_shared(
                     Rc::clone(&empty_text),
@@ -568,19 +835,19 @@ pub(crate) fn FieldText(
                 );
                 return;
             }
-            let (value_slot, on_edit, mouse, first, cache) = (
-                Rc::clone(&value_slot),
+            let (value_rc, on_edit, mouse, first, cache, cursor_cache) = (
+                Rc::clone(&value_rc),
                 on_edit.clone(),
                 Rc::clone(&mouse),
                 Rc::clone(&first),
                 Rc::clone(&cache),
+                Rc::clone(&cursor_cache),
             );
             BoxWithConstraints(Modifier::empty(), move |field| {
                 let room = field.max_width().0 - space::S;
                 let style = text(p.label, size);
                 let (shown_visible, edit, from, shared_text, shared_spot) = {
-                    let guard = value_slot.borrow();
-                    let val = guard.as_str();
+                    let val = &*value_rc;
                     let edit = edit.map(|edit| edit.within(val));
                     let from = edit.map_or(0, |edit| {
                         first_visible(val, first.get(), edit.cursor(), |part| {
@@ -590,10 +857,12 @@ pub(crate) fn FieldText(
                     first.set(from);
                     let mut slot = cache.borrow_mut();
                     let rebuild = slot.as_ref().is_none_or(|c| {
-                        &*c.text != val || c.from != from || c.font_size.to_bits() != size.to_bits()
+                        (!Rc::ptr_eq(&c.text, &value_rc) && &*c.text != val)
+                            || c.from != from
+                            || c.font_size.to_bits() != size.to_bits()
                     });
                     if rebuild {
-                        let text_rc: Rc<str> = Rc::from(val);
+                        let text_rc = Rc::clone(&value_rc);
                         let visible = AnnotatedString::from(&val[from..]);
                         let look = style.clone();
                         let spot_text = Rc::clone(&text_rc);
@@ -640,14 +909,11 @@ pub(crate) fn FieldText(
                         1,
                     );
                 } else {
-                    CursorText(
-                        String::from(shown_visible.text()),
-                        selected,
-                        cursor,
-                        true,
-                        Modifier::empty(),
-                        style,
-                    );
+                    let shown =
+                        cursor_cache
+                            .borrow_mut()
+                            .update(shown_visible.text(), selected, p.accent);
+                    CursorTextAnnotated(shown, cursor, true, Modifier::empty(), style);
                 }
             });
         },
@@ -688,8 +954,10 @@ pub fn PageTitle(title: String, trailing: impl Fn() + 'static) {
 /// Explanation below or inside a group. The text wraps.
 #[composable]
 pub fn Note(value: String, color: Color) {
+    let slot = remember(|| RefCell::new(CachedText::new()));
+    let value_text = slot.with(|cell| cell.borrow_mut().update_owned(value));
     Text(
-        value,
+        value_text,
         Modifier::empty()
             .fill_max_width()
             .padding_symmetric(space::S, space::XS),
@@ -744,8 +1012,10 @@ pub fn Separator(inset: f32) {
 /// Name of a page section above its group.
 #[composable]
 pub fn SectionTitle(label: String) {
+    let slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = slot.with(|cell| cell.borrow_mut().update_owned(label));
     Text(
-        label,
+        label_text,
         Modifier::empty().padding_each(space::S, space::S, 0.0, space::XS),
         strong(palette().label_secondary, size::BODY),
     );
@@ -756,13 +1026,21 @@ pub fn SectionTitle(label: String) {
 pub fn Details(tag: String, content: impl Fn() + 'static) {
     let open = cranpose::rememberMutableStateOf(|| false);
     let content = Rc::new(content);
+    let tag_slot = remember(|| RefCell::new(Rc::<str>::from("")));
+    let tag_rc: Rc<str> = tag_slot.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &**slot != tag.as_str() {
+            *slot = Rc::from(tag.as_str());
+        }
+        Rc::clone(&slot)
+    });
     Column(
         Modifier::empty().fill_max_width(),
         ColumnSpec::default(),
         move || {
             let shown = open.get();
             Button(
-                tagged(Modifier::empty(), &tag)
+                tagged(Modifier::empty(), &*tag_rc)
                     .content_description(if shown { "Hide Details" } else { "Details" })
                     .height(metric::CONTROL_H)
                     .rounded_corners(radius::CONTROL)
@@ -827,7 +1105,22 @@ fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: im
         let mut slot = cell.borrow_mut();
         (slot.0.update_owned(title), slot.1.update_owned(detail))
     });
-    let icon = Rc::new(icon);
+    let icon_cache = remember(|| RefCell::new(Option::<Rc<AppIcon>>::None));
+    let shared_icon = icon_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        match (slot.as_ref(), icon) {
+            (Some(cached), Some(next)) if **cached == next => Some(Rc::clone(cached)),
+            (_, Some(next)) => {
+                let rc = Rc::new(next);
+                *slot = Some(Rc::clone(&rc));
+                Some(rc)
+            }
+            (_, None) => {
+                *slot = None;
+                None
+            }
+        }
+    });
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -836,8 +1129,8 @@ fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: im
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            if let Some(icon) = icon.as_ref() {
-                AppIconView(icon.clone(), 32.0, String::new());
+            if let Some(icon) = shared_icon.as_ref() {
+                RcAppIconView(Rc::clone(icon), 32.0, None);
             }
             let (title_text, detail_text) = (title_text.clone(), detail_text.clone());
             Column(
@@ -942,12 +1235,9 @@ pub fn StatusBar(message: String) {
     );
 }
 
-/// Bar above a document or a result, with the actions on it.
 #[composable]
-pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
+pub(crate) fn ContentBarAnnotated(title_text: AnnotatedString, trailing: impl Fn() + 'static) {
     let trailing = Rc::new(trailing);
-    let title_slot = remember(|| RefCell::new(CachedText::new()));
-    let title_text = title_slot.with(|cell| cell.borrow_mut().update_owned(title));
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -966,6 +1256,14 @@ pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
     );
 }
 
+/// Bar above a document or a result, with the actions on it.
+#[composable]
+pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
+    let title_slot = remember(|| RefCell::new(CachedText::new()));
+    let title_text = title_slot.with(|cell| cell.borrow_mut().update_owned(title));
+    ContentBarAnnotated(title_text, trailing);
+}
+
 /// Button that keeps its state. The accent color says that it is on.
 #[composable]
 pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() + 'static) {
@@ -973,7 +1271,7 @@ pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() +
     let label_slot = remember(|| RefCell::new(CachedText::new()));
     let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Button(
-        tagged(Modifier::empty(), &tag)
+        tagged(Modifier::empty(), tag)
             .semantics(move |c| c.toggled = Some(on.into()))
             .height(metric::CONTROL_H)
             .background(if on { p.accent } else { p.control })
@@ -1014,11 +1312,19 @@ pub fn TextArea(
     let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
     let measured = remember(|| Rc::new(Cell::new(Size::default()))).with(Rc::clone);
     let cache = remember(|| Rc::new(RefCell::new(Option::<AreaMouseCache>::None))).with(Rc::clone);
-    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
-    *texts.borrow_mut() = (value, placeholder);
+    let cursor_cache = remember(|| Rc::new(RefCell::new(CursorTextCache::new()))).with(Rc::clone);
+    let texts = remember(|| RefCell::new((Rc::<str>::from(""), CachedText::new())));
+    let (value_rc, placeholder_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &*slot.0 != value.as_str() {
+            slot.0 = Rc::from(value.as_str());
+        }
+        let ph = slot.1.update_owned(placeholder);
+        (Rc::clone(&slot.0), ph)
+    });
     let click = on_edit.clone();
     Button(
-        tagged(modifier, &tag)
+        tagged(modifier, tag)
             .background(p.field)
             .rounded_corners(radius::ROW)
             .border(
@@ -1031,16 +1337,17 @@ pub fn TextArea(
         // The keyboard, or a click beside the text.
         move || click.run(None),
         move || {
-            let (is_empty, edit, shown, shared_text, shared_spot, style) = {
-                let guard = texts.borrow();
-                let val = guard.0.as_str();
-                let is_empty = val.is_empty();
-                let ink = if is_empty { p.label_tertiary } else { p.label };
-                let style = text(ink, size::BODY);
+            let val = &*value_rc;
+            let is_empty = val.is_empty();
+            let ink = if is_empty { p.label_tertiary } else { p.label };
+            let style = text(ink, size::BODY);
+            let (shared_text, shared_spot) = {
                 let mut slot = cache.borrow_mut();
-                let rebuild = slot.as_ref().is_none_or(|c| &*c.text != val);
+                let rebuild = slot
+                    .as_ref()
+                    .is_none_or(|c| !Rc::ptr_eq(&c.text, &value_rc) && &*c.text != val);
                 if rebuild {
-                    let text_rc: Rc<str> = Rc::from(val);
+                    let text_rc = Rc::clone(&value_rc);
                     let spot_text = Rc::clone(&text_rc);
                     let look = style.clone();
                     let measured = Rc::clone(&measured);
@@ -1060,64 +1367,38 @@ pub fn TextArea(
                     });
                 }
                 let cached = slot.as_ref().expect("area mouse cache populated");
-                let edit = cursor.map(|edit| edit.within(val));
-                let shown = if is_empty {
-                    guard.1.clone()
-                } else {
-                    guard.0.clone()
-                };
-                (
-                    is_empty,
-                    edit,
-                    shown,
-                    Rc::clone(&cached.text),
-                    Rc::clone(&cached.spot),
-                    style,
-                )
+                (Rc::clone(&cached.text), Rc::clone(&cached.spot))
             };
-            let _ = is_empty;
+            let edit = cursor.map(|edit| edit.within(val));
+            let selected = edit.map_or(0..0, |edit| edit.selection());
+            let shown = if is_empty {
+                placeholder_text.clone()
+            } else {
+                cursor_cache.borrow_mut().update(val, selected, p.accent)
+            };
             let wide = Modifier::empty()
                 .fill_max_width()
                 .report_size(Rc::clone(&measured))
                 .then(mouse.modifier());
             mouse.show_shared(shared_text, cursor, shared_spot, on_edit.clone());
             // One element for each state. A new one would lose the press that gives it the keyboard.
-            let selected = edit.map_or(0..0, |edit| edit.selection());
-            CursorText(
-                shown,
-                selected,
-                edit.map(|edit| edit.cursor()),
-                false,
-                wide,
-                style,
-            );
+            CursorTextAnnotated(shown, edit.map(|edit| edit.cursor()), false, wide, style);
         },
     );
 }
 
-/// Row of a list that opens something: a name, a place and a short text.
 #[composable]
-pub fn ResultRow(
-    tag: String,
-    title: String,
-    place: String,
-    detail: String,
+pub(crate) fn ResultRowWithMod(
+    modifier: Modifier,
+    title_text: AnnotatedString,
+    place_text: AnnotatedString,
+    detail_text: AnnotatedString,
     odd: bool,
     on_click: impl Fn() + 'static,
 ) {
     let p = palette();
-    let texts =
-        remember(|| RefCell::new((CachedText::new(), CachedText::new(), CachedText::new())));
-    let (title_text, place_text, detail_text) = texts.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        (
-            slot.0.update_owned(title),
-            slot.1.update_owned(place),
-            slot.2.update_owned(detail),
-        )
-    });
     Button(
-        tagged(Modifier::empty(), &tag)
+        modifier
             .fill_max_width()
             .background(if odd { p.group } else { Color::TRANSPARENT })
             .rounded_corners(radius::CONTROL)
@@ -1154,16 +1435,45 @@ pub fn ResultRow(
     );
 }
 
-/// Message in the middle of an empty window.
+/// Row of a list that opens something: a name, a place and a short text.
 #[composable]
-pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl Fn() + 'static) {
+pub fn ResultRow(
+    tag: String,
+    title: String,
+    place: String,
+    detail: String,
+    odd: bool,
+    on_click: impl Fn() + 'static,
+) {
+    let texts =
+        remember(|| RefCell::new((CachedText::new(), CachedText::new(), CachedText::new())));
+    let (title_text, place_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (
+            slot.0.update_owned(title),
+            slot.1.update_owned(place),
+            slot.2.update_owned(detail),
+        )
+    });
+    ResultRowWithMod(
+        tagged(Modifier::empty(), tag),
+        title_text,
+        place_text,
+        detail_text,
+        odd,
+        on_click,
+    );
+}
+
+#[composable]
+pub(crate) fn EmptyStateAnnotated(
+    symbol: Symbol,
+    title_text: AnnotatedString,
+    detail_text: AnnotatedString,
+    trailing: impl Fn() + 'static,
+) {
     let p = palette();
     let trailing = Rc::new(trailing);
-    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
-    let (title_text, detail_text) = texts.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        (slot.0.update_owned(title), slot.1.update_owned(detail))
-    });
     Column(
         Modifier::empty().fill_max_width().padding(space::XL * 2.0),
         ColumnSpec::default()
@@ -1188,11 +1498,50 @@ pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl 
     );
 }
 
+#[composable]
+pub(crate) fn EmptyStateStr(
+    symbol: Symbol,
+    title: &'static str,
+    detail: &'static str,
+    trailing: impl Fn() + 'static,
+) {
+    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (title_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (slot.0.update_str(title), slot.1.update_str(detail))
+    });
+    EmptyStateAnnotated(symbol, title_text, detail_text, trailing);
+}
+
+/// Message in the middle of an empty window.
+#[composable]
+pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl Fn() + 'static) {
+    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (title_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (slot.0.update_owned(title), slot.1.update_owned(detail))
+    });
+    EmptyStateAnnotated(symbol, title_text, detail_text, trailing);
+}
+
+#[composable]
+pub(crate) fn SidebarHeaderStr(label: &'static str) {
+    let slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = slot.with(|cell| cell.borrow_mut().update_str(label));
+    Text(
+        label_text,
+        Modifier::empty().padding_each(space::S, space::S, 0.0, space::XS),
+        strong(palette().label_tertiary, size::SMALL),
+    );
+}
+
 /// Gray name above a block of sidebar rows.
 #[composable]
 pub fn SidebarHeader(label: String) {
+    let slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = slot.with(|cell| cell.borrow_mut().update_owned(label));
     Text(
-        label,
+        label_text,
         Modifier::empty().padding_each(space::S, space::S, 0.0, space::XS),
         strong(palette().label_tertiary, size::SMALL),
     );
@@ -1231,6 +1580,41 @@ pub struct RowButton {
 
 const ROW_BUTTON: f32 = 22.0;
 
+#[composable]
+pub(crate) fn SidebarRowWithButtonShared(
+    tag_rc: Rc<str>,
+    symbol: Symbol,
+    label_text: AnnotatedString,
+    selected: bool,
+    on_click: Action,
+    button: Rc<RowButton>,
+) {
+    let whole = Modifier::empty().fill_max_width().height(metric::ROW_H);
+    Box(
+        whole,
+        BoxSpec::default().content_alignment(Alignment::CENTER_END),
+        move || {
+            SidebarLineWithMod(
+                tagged(Modifier::empty(), &*tag_rc),
+                symbol,
+                None,
+                label_text.clone(),
+                selected,
+                ROW_BUTTON + 6.0,
+                on_click.clone(),
+            );
+            let button = Rc::clone(&button);
+            Box(
+                Modifier::empty().padding_each(0.0, 0.0, 4.0, 0.0),
+                BoxSpec::default(),
+                move || {
+                    SmallButtonShared(Rc::clone(&button), selected);
+                },
+            );
+        },
+    );
+}
+
 /// Sidebar row with a button inside it.
 #[composable]
 pub fn SidebarRowWithButton(
@@ -1241,50 +1625,34 @@ pub fn SidebarRowWithButton(
     on_click: Action,
     button: RowButton,
 ) {
-    let whole = Modifier::empty().fill_max_width().height(metric::ROW_H);
-    let data = remember(|| {
-        Rc::new(RefCell::new((
-            String::new(),
-            String::new(),
-            Option::<RowButton>::None,
-        )))
-    })
-    .with(Rc::clone);
-    *data.borrow_mut() = (tag, label, Some(button));
-    Box(
-        whole,
-        BoxSpec::default().content_alignment(Alignment::CENTER_END),
-        move || {
-            let (tag, label) = {
-                let guard = data.borrow();
-                (guard.0.clone(), guard.1.clone())
-            };
-            SidebarLine(
-                tag,
-                symbol,
-                None,
-                label,
-                selected,
-                ROW_BUTTON + 6.0,
-                on_click.clone(),
-            );
-            let data = Rc::clone(&data);
-            Box(
-                Modifier::empty().padding_each(0.0, 0.0, 4.0, 0.0),
-                BoxSpec::default(),
-                move || {
-                    let button = data.borrow().2.clone();
-                    if let Some(button) = button {
-                        SmallButton(button, selected);
-                    }
-                },
-            );
-        },
-    );
+    let cache = remember(|| {
+        RefCell::new((
+            Rc::<str>::from(""),
+            CachedText::new(),
+            Option::<Rc<RowButton>>::None,
+        ))
+    });
+    let (tag_rc, label_text, shared_btn) = cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if &*slot.0 != tag.as_str() {
+            slot.0 = Rc::from(tag.as_str());
+        }
+        let lbl = slot.1.update_owned(label);
+        let btn = match slot.2.as_ref() {
+            Some(cached) if **cached == button => Rc::clone(cached),
+            _ => {
+                let rc = Rc::new(button);
+                slot.2 = Some(Rc::clone(&rc));
+                rc
+            }
+        };
+        (Rc::clone(&slot.0), lbl, btn)
+    });
+    SidebarRowWithButtonShared(tag_rc, symbol, label_text, selected, on_click, shared_btn);
 }
 
 #[composable]
-fn SmallButton(button: RowButton, on_accent: bool) {
+fn SmallButtonShared(button: Rc<RowButton>, on_accent: bool) {
     let p = palette();
     let over = cranpose::rememberMutableStateOf(|| false);
     let ink = if on_accent {
@@ -1292,16 +1660,12 @@ fn SmallButton(button: RowButton, on_accent: bool) {
     } else {
         p.label_secondary
     };
-    let RowButton {
-        tag,
-        name,
-        symbol,
-        run,
-    } = button;
+    let symbol = button.symbol;
+    let run = button.run.clone();
     Button(
         Modifier::empty()
-            .test_tag(tag)
-            .content_description(name)
+            .test_tag(button.tag.as_str())
+            .content_description(button.name.as_str())
             .size_points(ROW_BUTTON, ROW_BUTTON)
             .background(if over.get() {
                 p.control_hover
@@ -1324,21 +1688,19 @@ fn SmallButton(button: RowButton, on_accent: bool) {
 
 // `end` is the free space after the label.
 #[composable]
-fn SidebarLine(
-    tag: String,
+pub(crate) fn SidebarLineWithMod(
+    modifier: Modifier,
     symbol: Symbol,
     tint: Option<Color>,
-    label: String,
+    label_text: AnnotatedString,
     selected: bool,
     end: f32,
     on_click: Action,
 ) {
     let p = palette();
     let ink = if selected { p.on_accent } else { p.label };
-    let label_slot = remember(|| RefCell::new(CachedText::new()));
-    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Button(
-        tagged(Modifier::empty(), &tag)
+        modifier
             .semantics(move |c| c.selected = Some(selected))
             .fill_max_width()
             .height(metric::ROW_H)
@@ -1369,6 +1731,30 @@ fn SidebarLine(
                 },
             );
         },
+    );
+}
+
+// `end` is the free space after the label.
+#[composable]
+fn SidebarLine(
+    tag: String,
+    symbol: Symbol,
+    tint: Option<Color>,
+    label: String,
+    selected: bool,
+    end: f32,
+    on_click: Action,
+) {
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
+    SidebarLineWithMod(
+        tagged(Modifier::empty(), tag),
+        symbol,
+        tint,
+        label_text,
+        selected,
+        end,
+        on_click,
     );
 }
 
@@ -1416,7 +1802,7 @@ pub fn Slider(
     let shown = drag.get().unwrap_or(value).clamp(0.0, 1.0);
     let on_set = Rc::new(on_set);
     Box(
-        tagged(Modifier::empty(), &tag)
+        tagged(Modifier::empty(), tag)
             .content_description(name)
             .fill_max_width()
             .height(metric::CONTROL_H)

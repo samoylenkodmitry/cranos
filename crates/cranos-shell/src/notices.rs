@@ -6,10 +6,11 @@ use std::rc::Rc;
 use cranpose::prelude::*;
 
 use crate::controls::{
-    Action, ButtonKind, CachedText, EmptyState, IconButton, LabelAnnotated, PushButton, Separator,
+    Action, ButtonKind, CachedText, EmptyStateStr, IconButtonWithMod, LabelAnnotated,
+    PushButtonStr, PushButtonWithMod, RcAppIconView, Separator,
 };
 use crate::files::push_u64;
-use crate::icons::{AppIcon, AppIconView, Symbol};
+use crate::icons::{AppIcon, Symbol};
 use crate::shell::{RoundSymbol, text_width};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
@@ -30,12 +31,6 @@ pub fn append_notice_tag_into(prefix: &str, id: u64, out: &mut String) {
 pub fn notice_tag_into(prefix: &str, id: u64, out: &mut String) {
     out.clear();
     append_notice_tag_into(prefix, id, out);
-}
-
-fn notice_tag(prefix: &str, id: u64) -> String {
-    let mut out = String::new();
-    notice_tag_into(prefix, id, &mut out);
-    out
 }
 
 // A banner of the desktop shows its whole text. A program cannot cover the screen with a long one.
@@ -106,6 +101,33 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
             slot.3.update_str(&n.text),
         )
     });
+    let icon_cache = remember(|| RefCell::new(Option::<Rc<AppIcon>>::None));
+    let letter_icon = {
+        let n = notice_ref.get();
+        if n.own {
+            None
+        } else {
+            Some(icon_cache.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                match slot.as_ref() {
+                    Some(cached)
+                        if matches!(cached.as_ref(), AppIcon::Letter(prev) if prev == &n.name) =>
+                    {
+                        Rc::clone(cached)
+                    }
+                    _ => {
+                        let rc = Rc::new(AppIcon::Letter(n.name.clone()));
+                        *slot = Some(Rc::clone(&rc));
+                        rc
+                    }
+                }
+            }))
+        }
+    };
+    let files_tag_buf =
+        remember(|| Rc::new(RefCell::new(String::with_capacity(32)))).with(Rc::clone);
+    let files_label = remember(|| RefCell::new(CachedText::new()))
+        .with(|cell| cell.borrow_mut().update_str("Show in Files"));
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -115,15 +137,17 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
             let notice = notice_ref.get();
             if notice.own {
                 RoundSymbol(Symbol::Info, true, ICON);
-            } else {
-                AppIconView(AppIcon::Letter(notice.name.clone()), ICON, String::new());
+            } else if let Some(icon) = letter_icon.as_ref() {
+                RcAppIconView(Rc::clone(icon), ICON, None);
             }
             let col_ref = notice_ref.clone();
-            let (name_text, time_text, title_text, body_text) = (
+            let (name_text, time_text, title_text, body_text, files_tag_buf, files_label) = (
                 name_text.clone(),
                 time_text.clone(),
                 title_text.clone(),
                 body_text.clone(),
+                Rc::clone(&files_tag_buf),
+                files_label.clone(),
             );
             Column(
                 Modifier::empty().weight(1.0),
@@ -167,11 +191,15 @@ fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
                         );
                     }
                     if let Some(show) = col_notice.show_files.clone() {
-                        let tag = notice_tag("notice:files:", col_notice.id);
+                        let tag_mod = {
+                            let mut buf = files_tag_buf.borrow_mut();
+                            notice_tag_into("notice:files:", col_notice.id, &mut buf);
+                            Modifier::empty().test_tag(buf.as_str())
+                        };
                         Spacer(Modifier::empty().height(space::XS));
-                        PushButton(
-                            tag,
-                            "Show in Files".into(),
+                        PushButtonWithMod(
+                            tag_mod,
+                            files_label.clone(),
                             ButtonKind::Normal,
                             true,
                             move || show.run(),
@@ -255,6 +283,8 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
 #[composable]
 pub fn NoticeBanner(notice: NoticeText, hide: Action) {
     let notice = Rc::new(notice);
+    let hide_tag_buf =
+        remember(|| Rc::new(RefCell::new(String::with_capacity(32)))).with(Rc::clone);
     Row(
         Modifier::empty().fill_max_size(),
         RowSpec::default(),
@@ -267,14 +297,14 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
                 banner_lines(&notice),
                 Modifier::empty().weight(1.0),
             );
-            IconButton(
-                notice_tag("notice:hide:", id),
-                "Hide".into(),
-                Symbol::Close,
-                false,
-                true,
-                move || hide.run(),
-            );
+            let hide_mod = {
+                let mut buf = hide_tag_buf.borrow_mut();
+                notice_tag_into("notice:hide:", id, &mut buf);
+                Modifier::empty()
+                    .test_tag(buf.as_str())
+                    .content_description("Hide")
+            };
+            IconButtonWithMod(hide_mod, Symbol::Close, false, true, move || hide.run());
         },
     );
 }
@@ -308,9 +338,9 @@ pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
                     );
                     let clear = clear.clone();
                     if any {
-                        PushButton(
-                            "notices:clear".into(),
-                            "Clear".into(),
+                        PushButtonStr(
+                            "notices:clear",
+                            "Clear",
                             ButtonKind::Normal,
                             true,
                             move || clear.run(),
@@ -343,7 +373,7 @@ pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
                 );
             } else {
                 let detail = "The last messages of programs and of CranOS stay here.";
-                EmptyState(Symbol::Bell, "No Messages".into(), detail.into(), || {});
+                EmptyStateStr(Symbol::Bell, "No Messages", detail, || {});
             }
         },
     );

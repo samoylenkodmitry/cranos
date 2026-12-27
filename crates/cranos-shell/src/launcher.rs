@@ -9,10 +9,12 @@ use std::rc::Rc;
 
 use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
-use cranpose::text::TextAlign;
+use cranpose::text::{AnnotatedString, TextAlign};
 
-use crate::controls::{Action, CachedText, FieldText, LabelAnnotated, hover};
-use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use crate::controls::{
+    Action, CachedText, FieldTextShared, LabelAnnotated, SharedAppIconBox, hover,
+};
+use crate::icons::{AppIcon, Symbol, SymbolView};
 use crate::text_mouse::OnEdit;
 use crate::theme::{palette, radius, size, space, strong, text};
 
@@ -794,9 +796,9 @@ fn SearchField(query: Rc<str>, edit: TextEdit, keys: Rc<str>, on_edit: OnEdit) {
                 );
             } else {
                 let place = Modifier::empty().weight(1.0);
-                FieldText(
-                    String::from(&*query),
-                    String::new(),
+                FieldTextShared(
+                    Rc::clone(&query),
+                    AnnotatedString::default(),
                     Some(edit),
                     size::TITLE,
                     on_edit.clone(),
@@ -861,8 +863,8 @@ fn pressable(
 ) -> Modifier {
     let open = item.open.clone();
     Modifier::empty()
-        .test_tag(item.tag.clone())
-        .content_description(item.name.clone())
+        .test_tag(item.tag.as_str())
+        .content_description(item.name.as_str())
         .pointer_input((), move |scope| hover(scope, move |on| over.set(on)))
         .pointer_input(index as u64, move |scope| {
             let on_menu = on_menu.clone();
@@ -909,7 +911,12 @@ fn Tile(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: MenuSink
             .vertical_arrangement(LinearArrangement::spaced_by(5.0)),
         move || {
             let item = &child_items[index];
-            AppIconView(item.icon.clone(), 58.0, String::new());
+            let icon_items = Rc::clone(&child_items);
+            SharedAppIconBox(
+                move |scope| icon_items[index].icon.draw(scope, 0.0, 0.0, 58.0),
+                58.0,
+                None,
+            );
             let name_text = name_text.clone();
             let running = item.running;
             Row(
@@ -987,7 +994,12 @@ fn ResultRow(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: Men
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let item = &child_items[index];
-            AppIconView(item.icon.clone(), 32.0, String::new());
+            let icon_items = Rc::clone(&child_items);
+            SharedAppIconBox(
+                move |scope| icon_items[index].icon.draw(scope, 0.0, 0.0, 32.0),
+                32.0,
+                None,
+            );
             LabelAnnotated(
                 name_text.clone(),
                 text(ink, size::HEADING),

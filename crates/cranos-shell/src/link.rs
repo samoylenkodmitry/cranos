@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, CachedText, LabelAnnotated, PushButton};
+use crate::controls::{
+    Action, ButtonKind, CachedText, LabelAnnotated, PushButtonStr, assign_str_reusing_capacity,
+};
 use crate::icons::{Symbol, SymbolView};
 use crate::theme::{code, palette, radius, size, space, text};
 
@@ -174,7 +176,15 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
             let _ = c.notice.update_str(&c.scratch);
             wrap_address_into(&ask.address, &mut c.scratch);
             let _ = c.address.update_str(&c.scratch);
-            c.ask = Some(ask);
+            match c.ask.as_mut() {
+                Some(prev) => {
+                    assign_str_reusing_capacity(&mut prev.sender, &ask.sender);
+                    assign_str_reusing_capacity(&mut prev.program, &ask.program);
+                    assign_str_reusing_capacity(&mut prev.place, &ask.place);
+                    assign_str_reusing_capacity(&mut prev.address, &ask.address);
+                }
+                None => c.ask = Some(ask),
+            }
         }
         (
             c.place.clone_shared(),
@@ -253,28 +263,24 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                         answers.open.clone(),
                         answers.allow.clone(),
                     );
-                    PushButton(
-                        "link:cancel".into(),
-                        "Cancel".into(),
+                    PushButtonStr(
+                        "link:cancel",
+                        "Cancel",
                         ButtonKind::Normal,
                         true,
                         move || cancel.run(),
                     );
                     Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
-                    PushButton(
-                        "link:allow".into(),
-                        "Allow for This Session".into(),
+                    PushButtonStr(
+                        "link:allow",
+                        "Allow for This Session",
                         ButtonKind::Normal,
                         ready,
                         move || allow.run(),
                     );
-                    PushButton(
-                        "link:open".into(),
-                        "Open".into(),
-                        ButtonKind::Primary,
-                        ready,
-                        move || open.run(),
-                    );
+                    PushButtonStr("link:open", "Open", ButtonKind::Primary, ready, move || {
+                        open.run()
+                    });
                 },
             );
         },

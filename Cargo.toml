@@ -41,11 +41,11 @@ perf-compare-cranpose = [
 
 [patch.crates-io]
 web-time = { path = "crates/cranos-web-time" }
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ce39516e41eaaf0d0f388881b90a9ad905237ecc" }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ce39516e41eaaf0d0f388881b90a9ad905237ecc" }
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ce39516e41eaaf0d0f388881b90a9ad905237ecc" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ce39516e41eaaf0d0f388881b90a9ad905237ecc" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ce39516e41eaaf0d0f388881b90a9ad905237ecc" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1db38c0d51468f59bab208bf25af376b1d7f0002" }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1db38c0d51468f59bab208bf25af376b1d7f0002" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1db38c0d51468f59bab208bf25af376b1d7f0002" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1db38c0d51468f59bab208bf25af376b1d7f0002" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1db38c0d51468f59bab208bf25af376b1d7f0002" }
 
 [workspace.package]
 version = "0.22.0"

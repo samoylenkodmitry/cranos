@@ -314,6 +314,28 @@ def canonical_overrides_hash(constants: dict[str, int | float]) -> int:
     return h
 
 
+def pinned_nak_provenance_compiler_id(script_dir: pathlib.Path) -> int:
+    """Matches `cranos_runtime::shader_handles::pinned_nak_provenance_compiler_id` bit-for-bit."""
+    mesa_ver = "26.0.1"
+    build_sh = script_dir / "build_nak_compiler.sh"
+    if build_sh.is_file():
+        for line in build_sh.read_text(encoding="utf-8").splitlines():
+            trimmed = line.strip()
+            if trimmed.startswith("MESA_VER="):
+                unquoted = trimmed[len("MESA_VER="):].strip("\"'")
+                if ":-" in unquoted:
+                    ver = unquoted.split(":-", 1)[1].rstrip("}").strip()
+                else:
+                    ver = unquoted.strip()
+                if ver:
+                    mesa_ver = ver
+                    break
+    nak_c = script_dir / "cranos_nak_compile.c"
+    c_bytes = nak_c.read_bytes() if nak_c.is_file() else b""
+    payload = b"CRANOS_MESA_NAK_PIN_V1\x00" + mesa_ver.encode("utf-8") + b"\x00" + c_bytes
+    return fnv1a64(payload) or 1
+
+
 def resolve_compiler_id(explicit_id: str | None, nak_path: str | None) -> int:
     """Matches `crates/cranos-kernel/build.rs::pinned_compiler_id` priority and hash."""
     raw = explicit_id if explicit_id is not None else os.environ.get("CRANOS_NAK_COMPILER_ID")
@@ -330,7 +352,7 @@ def resolve_compiler_id(explicit_id: str | None, nak_path: str | None) -> int:
             data = p.read_bytes()
             if data:
                 return fnv1a64(data) or 1
-    return 0
+    return pinned_nak_provenance_compiler_id(pathlib.Path(__file__).resolve().parent)
 
 
 def write_crnp_pack(pack_path: pathlib.Path, sm: int, entries: list[tuple[int, int, bytes]]) -> int:

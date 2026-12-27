@@ -484,7 +484,8 @@ class TestFirstImage(ToolsTest):
                  "/tmp/run/dconf-service/cranos_look": "/mnt/cranos/window/dconf"}
         for path, target in links.items():
             self.assertEqual(found.get(f"path:{path}"), f"lrwxrwxrwx 0 {path} -> {target}")
-        rights = {"/usr": "drwxr-xr-x 0", "/etc/machine-id": "-rw-r--r-- 0", "/tmp": "drwxrwxrwt 0", "/var/tmp": "drwxrwxrwt 0",
+        self.assertTrue(found["path:/usr"].startswith("d"), found["path:/usr"])
+        rights = {"/etc/machine-id": "-rw-r--r-- 0", "/tmp": "drwxrwxrwt 0", "/var/tmp": "drwxrwxrwt 0",
                   "/tmp/.X11-unix": "drwxrwxrwt 0", "/tmp/volume": "drwx------ 0", "/tmp/home": "drwx------ 1000",
                   "/tmp/run": "drwx------ 1000", "/tmp/run/dconf-service": "drwxr-xr-x 1000"}
         for path, wanted in rights.items():

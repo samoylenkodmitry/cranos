@@ -172,9 +172,24 @@ fn ensure_hydrated() {
 
 static ROOT: Mutex<Option<String>> = Mutex::new(None);
 
-/// A look at the disks has found the volume for captures.
+/// A look at the disks has found the volume for captures. When writable storage transitions from
+/// unavailable to ready, queues a single non-blocking retry pass for any retained RAM captures.
 pub fn set_storage_root(root: Option<String>) {
-    *lock(&ROOT) = root;
+    let became_ready = {
+        let mut guard = lock(&ROOT);
+        let was_none = guard.is_none();
+        let is_some = root.is_some();
+        *guard = root;
+        was_none && is_some
+    };
+    if became_ready {
+        retry_unsaved_with(Then::Toast("Saved"));
+    }
+}
+
+/// Number of captures currently retained in RAM awaiting durable storage confirmation.
+pub fn ram_only_count() -> usize {
+    store_lock().ram_only_count()
 }
 
 /// The volume for captures after the last look at the disks. `None`: captures stay in the memory.
@@ -196,8 +211,8 @@ pub enum Then {
     Toast(&'static str),
     /// The headset shows it, see [`take_headset_note`].
     Headset(CaptureKind, &'static str),
-    /// The answer to a remote request that asked for this picture.
-    Answer(HttpClient),
+    /// The answer to a remote request that asked for this picture (`verb` is `"Saved"` or `"Synced"`).
+    Answer(HttpClient, &'static str),
     /// The answer to a remote request that tries all captures in the memory again.
     AnswerAll(HttpClient),
     Nothing,
@@ -390,9 +405,9 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
     match then {
         Then::Toast(verb) => crate::cranpose_services_host::show_toast(saved.user_note(verb)),
         Then::Headset(kind, verb) => lock(&HEADSET_NOTES).push_back((kind, saved.user_note(verb))),
-        Then::Answer(client) => {
+        Then::Answer(client, verb) => {
             let mut body = String::with_capacity(256 + saved.name.len() * 2);
-            write_capture_answer_json(&mut body, &saved, "Saved");
+            write_capture_answer_json(&mut body, &saved, verb);
             client.answer(&body);
         }
         Then::AnswerAll(client) => {
@@ -457,14 +472,105 @@ pub fn capture_desktop_screenshot(prefix: &str, then: Then) -> Result<String, St
     save_capture(prefix, "png", "image/png", "screenshot", png, then)
 }
 
+/// Cuts a polygon region from the live desktop framebuffer into a transparent PNG and saves it
+/// under `Pictures/Screenshots` in the background.
+pub fn capture_desktop_cutout(polygon_uv: &[[f32; 2]], then: Then) -> Result<String, String> {
+    let (w, h, stride, fmt, pixels) = fb::snapshot_shadow_bytes()
+        .ok_or_else(|| String::from("Desktop framebuffer unavailable."))?;
+    let out = cut_desktop_polygon(w, h, stride, fmt, &pixels, polygon_uv)?;
+    save_capture("cranvr-cutout", "png", "image/png", "cutout", out.png, then)
+}
+
+/// Muxes a deterministic minimal H.264 + 48 kHz stereo PCM clip through [`ActiveMp4Recording`]
+/// and persists the resulting MP4 under `Videos/Recordings` in the background.
+pub fn capture_sample_mp4_recording(then: Then) -> Result<String, String> {
+    const H264_PARAMS: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9, 0x40, 0x50, 0x05, 0xBB, 0x01,
+        0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x83, 0x19, 0x60,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0xB0,
+    ];
+    const H264_IDR: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10, 0xFF, 0xFE, 0xF6, 0xF0, 0xA5, 0x5A,
+        0x80,
+    ];
+    let mut rec = ActiveMp4Recording::start(
+        RecordingTarget::Stream(1),
+        "cranvr-recording",
+        320,
+        180,
+        60,
+        Codec::H264,
+    )?;
+    let now = cpu::now_nanos();
+    rec.push_video(now, true, H264_PARAMS, H264_IDR);
+    rec.push_video(now.saturating_add(16_666_667), false, H264_PARAMS, H264_IDR);
+    let silence = [0u8; 4 * 480];
+    rec.push_audio(&silence);
+    let _ = rec.finish_and_store(then)?;
+    Ok(String::from("cranvr-recording"))
+}
+
+/// Runs a complete consent-gated Quest `LibrarySync` transfer through
+/// [`BareMetalClientCaptureReceiver`] (`FileStart` -> `FileChunk` -> `FileEnd`).
+pub fn receive_quest_sync_capture(
+    kind: CaptureKind,
+    hint_name: &str,
+    data: Vec<u8>,
+    then: Then,
+) -> Result<String, String> {
+    let mut rx = BareMetalClientCaptureReceiver::default();
+    let total_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    if let Some(ClientCaptureNotice::Error { message, .. }) = rx.on_event_with_then(
+        ClientCaptureEvent::FileStart {
+            transfer_id: 1,
+            kind,
+            origin: CaptureOrigin::LibrarySync,
+            name: String::from(hint_name),
+            total_bytes,
+            started_at_client_ns: cpu::now_nanos(),
+        },
+        then,
+    ) {
+        return Err(message);
+    }
+    let chunk_size = (data.len() / 2).max(1);
+    for chunk in data.chunks(chunk_size) {
+        if let Some(ClientCaptureNotice::Error { message, .. }) = rx.on_event_with_then(
+            ClientCaptureEvent::FileChunk {
+                transfer_id: 1,
+                data: chunk.to_vec(),
+            },
+            then,
+        ) {
+            return Err(message);
+        }
+    }
+    match rx.on_event_with_then(ClientCaptureEvent::FileEnd { transfer_id: 1 }, then) {
+        Some(ClientCaptureNotice::Received(_)) => Ok(String::from(hint_name)),
+        Some(ClientCaptureNotice::Error { message, .. }) => Err(message),
+        _ => Err(String::from("Headset capture transfer failed.")),
+    }
+}
+
+/// Explicitly discards one unsaved RAM-only capture by sanitized filename.
+pub fn discard_unsaved_capture(name: &str) -> Result<usize, &'static str> {
+    let clean = name.trim().trim_start_matches('/');
+    store_lock().discard_unsaved(clean)
+}
+
+fn retry_unsaved_with(then: Then) -> usize {
+    let unsaved = store_lock().begin_retries();
+    let count = unsaved.len();
+    for pending in unsaved {
+        add_job(pending, then);
+    }
+    count
+}
+
 /// Tries all captures again that are only in the memory. The answer comes after the last one.
 pub fn retry_unsaved(client: HttpClient) {
-    let unsaved = store_lock().begin_retries();
-    if unsaved.is_empty() {
-        return answer_all(client, (0, 0));
-    }
-    for pending in unsaved {
-        add_job(pending, Then::AnswerAll(client));
+    if retry_unsaved_with(Then::AnswerAll(client)) == 0 {
+        answer_all(client, (0, 0));
     }
 }
 
@@ -778,6 +884,14 @@ impl BareMetalClientCaptureReceiver {
     }
 
     pub fn on_event(&mut self, event: ClientCaptureEvent) -> Option<ClientCaptureNotice> {
+        self.on_event_with_then(event, Then::Nothing)
+    }
+
+    fn on_event_with_then(
+        &mut self,
+        event: ClientCaptureEvent,
+        override_then: Then,
+    ) -> Option<ClientCaptureNotice> {
         match event {
             ClientCaptureEvent::State {
                 recording,
@@ -878,7 +992,10 @@ impl BareMetalClientCaptureReceiver {
                     CaptureOrigin::ScreenShare => "Saved",
                     CaptureOrigin::LibrarySync => "Synced",
                 };
-                let then = Then::Headset(tx.kind, verb);
+                let then = match override_then {
+                    Then::Nothing => Then::Headset(tx.kind, verb),
+                    custom => custom,
+                };
                 match save_capture(tx.prefix, tx.ext, tx.content_type, kind_str, tx.data, then) {
                     Ok(_) => Some(ClientCaptureNotice::Received(tx.kind)),
                     Err(message) => Some(ClientCaptureNotice::Error {

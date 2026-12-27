@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
+use cranos_runtime::kernel_core_npt_fat32_hotpath::InlineKeySet;
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 use cranos_runtime::page_change;
 use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
@@ -1047,9 +1048,9 @@ impl NptTable {
     }
 
     fn estimate_diff_table_pages(&self, diff: &NptDiff) -> Result<usize, String> {
-        let mut pdpt_keys: Vec<u64> = Vec::new();
-        let mut pd_keys: Vec<u64> = Vec::new();
-        let mut pt_keys: Vec<u64> = Vec::new();
+        let mut pdpt_keys: InlineKeySet<16> = InlineKeySet::new();
+        let mut pd_keys: InlineKeySet<32> = InlineKeySet::new();
+        let mut pt_keys: InlineKeySet<64> = InlineKeySet::new();
         // Phase 1 unmap_range prunes empty PDPT/PD/PT pages, so mixed unmap+map diffs must
         // budget every distinct destination table path rather than assuming pre-unmap paths stay.
         let may_prune_paths = !diff.unmap_guest_ranges.is_empty();
@@ -1123,17 +1124,10 @@ impl NptTable {
             }
         }
 
-        pdpt_keys.sort_unstable();
-        pdpt_keys.dedup();
-        pd_keys.sort_unstable();
-        pd_keys.dedup();
-        pt_keys.sort_unstable();
-        pt_keys.dedup();
-
         Ok(pdpt_keys
-            .len()
-            .saturating_add(pd_keys.len())
-            .saturating_add(pt_keys.len()))
+            .distinct_count()
+            .saturating_add(pd_keys.distinct_count())
+            .saturating_add(pt_keys.distinct_count()))
     }
 
     fn has_4k_pt(&self, gpa: u64) -> bool {
@@ -1290,8 +1284,9 @@ impl NptTable {
     ) -> Result<(), String> {
         let pd_pa = self.ensure_pd_pa(gpa, pool)?;
         let i2 = ((gpa >> 21) & 0x1FF) as usize;
-        let old = self.page_mut(pd_pa)?[i2];
-        self.page_mut(pd_pa)?[i2] = leaf_entry;
+        let slot = &mut self.page_mut(pd_pa)?[i2];
+        let old = *slot;
+        *slot = leaf_entry;
         if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
             self.take_out(old & NPT_ADDR_MASK);
         }
@@ -1314,14 +1309,53 @@ impl NptTable {
 
     fn map_span(&mut self, span: NptSpan, pool: &mut Vec<Box<NptPage>>) -> Result<(), String> {
         let step = span.page_size.bytes();
-        for idx in 0..span.page_count {
-            let gpa = span.guest_gpa + idx * step;
-            let entry = span
-                .leaf_entry(idx)
-                .ok_or_else(|| String::from("NPT span page index out of bounds"))?;
-            match span.page_size {
-                NptPageSize::Page2M => self.install_2m_leaf(gpa, entry, pool)?,
-                NptPageSize::Page4K => self.install_4k_leaf(gpa, entry, pool)?,
+        let mut idx = 0u64;
+        match span.page_size {
+            NptPageSize::Page2M => {
+                let mut replaced_pts = [0u64; 512];
+                while idx < span.page_count {
+                    let gpa = span.guest_gpa + idx * step;
+                    let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+                    let i2 = ((gpa >> 21) & 0x1FF) as usize;
+                    let run = (512 - i2).min((span.page_count - idx) as usize);
+                    let mut replaced_count = 0usize;
+                    {
+                        let pd = self.page_mut(pd_pa)?;
+                        for k in 0..run {
+                            let entry = span
+                                .leaf_entry(idx + k as u64)
+                                .ok_or_else(|| String::from("NPT span page index out of bounds"))?;
+                            let slot = &mut pd[i2 + k];
+                            let old = *slot;
+                            *slot = entry;
+                            if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
+                                replaced_pts[replaced_count] = old & NPT_ADDR_MASK;
+                                replaced_count += 1;
+                            }
+                        }
+                    }
+                    for &old_pt in &replaced_pts[..replaced_count] {
+                        self.take_out(old_pt);
+                    }
+                    idx += run as u64;
+                }
+            }
+            NptPageSize::Page4K => {
+                while idx < span.page_count {
+                    let gpa = span.guest_gpa + idx * step;
+                    let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+                    let i2 = ((gpa >> 21) & 0x1FF) as usize;
+                    let i1 = ((gpa >> 12) & 0x1FF) as usize;
+                    let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
+                    let run = (512 - i1).min((span.page_count - idx) as usize);
+                    let pt = self.page_mut(pt_pa)?;
+                    for k in 0..run {
+                        pt[i1 + k] = span
+                            .leaf_entry(idx + k as u64)
+                            .ok_or_else(|| String::from("NPT span page index out of bounds"))?;
+                    }
+                    idx += run as u64;
+                }
             }
         }
         Ok(())

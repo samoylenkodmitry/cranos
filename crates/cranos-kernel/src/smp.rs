@@ -16,6 +16,7 @@ use crate::mem;
 use crate::spare_work;
 use crate::sync::SpinMutex;
 use cranos_runtime::audio::spare_core;
+use cranos_runtime::kernel_core_npt_fat32_hotpath::{SavedApList, SavedApRecord};
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
 const IA32_X2APIC_ID_MSR: u32 = 0x802;
@@ -310,15 +311,7 @@ static PHYSICAL_CORES: AtomicUsize = AtomicUsize::new(1);
 static SUSPEND_APS: AtomicBool = AtomicBool::new(false);
 static APS_PARKED: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Copy)]
-struct SavedAp {
-    apic_id: u32,
-    stack_top: u64,
-    tls_base: u64,
-    worker_id: u32,
-}
-
-static AP_BOOT_LIST: SpinMutex<Vec<SavedAp>> = SpinMutex::new(Vec::new());
+static AP_BOOT_LIST: SpinMutex<SavedApList<MAX_WORKERS>> = SpinMutex::new(SavedApList::new());
 
 fn is_smt_secondary_thread() -> bool {
     // 1. CPUID leaf 0xB subleaf 0: SMT level width in EAX[4:0], x2APIC ID in EDX
@@ -1030,7 +1023,7 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
                 PRIMARY_APIC_IDS[slot].store(id, Ordering::Release);
                 PHYSICAL_CORES.store(slot + 1, Ordering::Release);
             }
-            AP_BOOT_LIST.lock().push(SavedAp {
+            let _ = AP_BOOT_LIST.lock().push(SavedApRecord {
                 apic_id: id,
                 stack_top,
                 tls_base,
@@ -1145,7 +1138,7 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
         slot.store(false, Ordering::Release);
     }
 
-    let saved = AP_BOOT_LIST.lock().clone();
+    let saved = *AP_BOOT_LIST.lock();
     if saved.is_empty() {
         return 1;
     }
@@ -1158,14 +1151,14 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
         );
     }
 
-    for ap in &saved {
+    for ap in saved.as_slice() {
         lapic.send_ipi(ap.apic_id, 0x0000_4500);
     }
     cpu::busy_wait_us(bringup::INIT_RESET_DELAY_US);
 
     let mut online = 1usize;
     let mut phys = 1usize;
-    for ap in &saved {
+    for ap in saved.as_slice() {
         let mailbox = MAILBOX_PHYS as *mut ApMailbox;
         unsafe {
             mailbox.write(ApMailbox {

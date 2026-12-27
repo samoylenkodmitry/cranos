@@ -169,14 +169,9 @@ impl HeapInner {
         null_mut()
     }
 
+    #[inline]
     fn slab_index(size: usize, align: usize) -> Option<usize> {
-        let req = size.max(align);
-        for (i, &cls) in SLAB_CLASSES.iter().enumerate() {
-            if req <= cls {
-                return Some(i);
-            }
-        }
-        None
+        cranos_runtime::kernel_core_npt_fat32_hotpath::slab_class_index(size, align)
     }
 
     unsafe fn alloc(&mut self, layout: Layout) -> *mut u8 {
@@ -272,6 +267,9 @@ unsafe impl GlobalAlloc for KernelAllocator {
         ptr
     }
 
+    // Keep the GlobalAlloc::dealloc symbol out-of-line so check_kernel_atomics.py
+    // can audit its LOCK cmpxchg directly after O(1) slab_class_index shrinks the body.
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.lock.lock();
         unsafe { (*self.inner.get()).dealloc(ptr, layout) };

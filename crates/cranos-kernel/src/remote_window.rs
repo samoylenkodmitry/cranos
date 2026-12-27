@@ -5,7 +5,6 @@
 //! buffer, forwards pointer and keyboard input events, presents frames through the Cranpose
 //! guest window, and releases 100% of frame memory on close.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -13,6 +12,11 @@ use cranos_runtime::fb_kvm_stream_hotpath::{
     CrnfHeaderError, RemoteWindowPullView, RemoteWindowStatusView, bgra_to_rgba_in_place,
     encode_crnw_packet, parse_crnf_header, write_remote_window_input_json,
     write_remote_window_pull_json, write_remote_window_status_json,
+};
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    remaining_timeout_ms, remote_window_has_complete_frame, remote_window_parse_input_kind,
+    remote_window_sample_corner_center, write_remote_dims_err_into,
+    write_remote_len_mismatch_err_into, write_remote_unsupported_fmt_err_into,
 };
 
 use crate::cpu;
@@ -63,11 +67,9 @@ fn read_exact(stream: &mut NetTcpStream, dst: &mut [u8], timeout_ms: u64) -> Res
     let mut got = 0usize;
     let deadline = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
     while got < dst.len() {
-        let now = cpu::now_nanos();
-        if now >= deadline {
+        let Some(rem_ms) = remaining_timeout_ms(deadline, cpu::now_nanos(), 200) else {
             return Err(String::from("remote window read timed out"));
-        }
-        let rem_ms = ((deadline - now) / 1_000_000).max(200);
+        };
         let n = stream.read(&mut dst[got..], rem_ms)?;
         if n == 0 {
             return Err(String::from("remote window peer closed connection"));
@@ -79,12 +81,7 @@ fn read_exact(stream: &mut NetTcpStream, dst: &mut [u8], timeout_ms: u64) -> Res
 
 /// Parses an input kind from either a numeric opcode (`2`..=`4`) or a lowercase alias.
 pub fn parse_input_kind(raw: &str) -> Option<u8> {
-    match raw {
-        "2" | "move" | "pointer_move" => Some(CMD_POINTER_MOVE),
-        "3" | "button" | "pointer_button" => Some(CMD_POINTER_BUTTON),
-        "4" | "key" | "key_event" => Some(CMD_KEY_EVENT),
-        _ => None,
-    }
+    remote_window_parse_input_kind(raw)
 }
 
 pub fn close_active(notify_peer: bool) {
@@ -147,13 +144,15 @@ fn pull(present: bool) -> Result<String, String> {
         }
         Err(CrnfHeaderError::UnsupportedFormat(fmt)) => {
             close_active(false);
-            return Err(format!("unsupported remote pixel format {fmt}"));
+            let mut msg = String::with_capacity(48);
+            write_remote_unsupported_fmt_err_into(&mut msg, u32::from(fmt));
+            return Err(msg);
         }
         Err(CrnfHeaderError::DimensionsOutOfRange { width, height }) => {
             close_active(false);
-            return Err(format!(
-                "remote frame dimensions out of range ({width}x{height})"
-            ));
+            let mut msg = String::with_capacity(64);
+            write_remote_dims_err_into(&mut msg, width, height);
+            return Err(msg);
         }
     };
     let w = parsed.width;
@@ -168,9 +167,9 @@ fn pull(present: bool) -> Result<String, String> {
     let wire_len = u32::from_le_bytes(len_buf) as usize;
     if wire_len != payload_len {
         close_active(false);
-        return Err(format!(
-            "remote frame length mismatch (got {wire_len}, expected {payload_len})"
-        ));
+        let mut msg = String::with_capacity(72);
+        write_remote_len_mismatch_err_into(&mut msg, wire_len, payload_len);
+        return Err(msg);
     }
     s.frame_rgba.resize(payload_len, 0);
     if let Err(err) = read_exact(&mut s.stream, &mut s.frame_rgba[..payload_len], IO_TIMEOUT_MS) {
@@ -196,16 +195,9 @@ fn pull(present: bool) -> Result<String, String> {
             return Err("remote surface retired".into());
         }
     }
-    let corner_sl = s.frame_rgba.get(0..4).unwrap_or(&[0; 4]);
-    let corner = [corner_sl[0], corner_sl[1], corner_sl[2], corner_sl[3]];
-    let center_off = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
-    let center_sl = s
-        .frame_rgba
-        .get(center_off..center_off + 4)
-        .unwrap_or(&[0; 4]);
-    let center = [center_sl[0], center_sl[1], center_sl[2], center_sl[3]];
+    let (corner, center) = remote_window_sample_corner_center(&s.frame_rgba, w, h);
     let hash = crate::nvgpu_3d::fnv1a64(&s.frame_rgba);
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_remote_window_pull_json(
         &mut out,
         &RemoteWindowPullView {
@@ -236,7 +228,7 @@ fn send_input(kind: u8, flags: u16, a: i32, b: i32) -> Result<String, String> {
         return Err(err);
     }
     s.events_sent = s.events_sent.saturating_add(1);
-    let mut out = String::new();
+    let mut out = String::with_capacity(128);
     write_remote_window_input_json(&mut out, kind, flags, a, b, s.events_sent);
     Ok(out)
 }
@@ -257,7 +249,7 @@ pub fn execute(cmd: RemoteWindowCmd) -> Result<String, String> {
 /// Encodes the most recently received remote frame as a 24-bit top-down BGR BMP image.
 pub fn screenshot_bmp() -> Option<Vec<u8>> {
     let s = unsafe { (*(&raw const SESSION)).as_ref() }?;
-    if s.width == 0 || s.height == 0 || s.frame_rgba.len() < (s.width as usize) * (s.height as usize) * 4 {
+    if !remote_window_has_complete_frame(s.width, s.height, s.frame_rgba.len()) {
         return None;
     }
     Some(crate::fb::encode_topdown_bmp(s.width, s.height, &s.frame_rgba, false))
@@ -265,7 +257,7 @@ pub fn screenshot_bmp() -> Option<Vec<u8>> {
 
 /// Returns JSON status of the active remote window streaming session.
 pub fn status_json() -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     let view = unsafe { (*(&raw const SESSION)).as_ref() }.map(|s| RemoteWindowStatusView {
         ip: s.ip,
         port: s.port,

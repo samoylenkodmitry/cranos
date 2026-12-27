@@ -7,6 +7,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
+    ui_chat_pinned_to_bottom, ui_cranvr_subtitle, ui_discovered_label_capacity, ui_scroll_moved,
+    ui_scroll_needs_advance,
+};
 use cranos_runtime::session_end::Goal;
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     write_discovered_label_into, write_kiwix_subtitle_into, write_suffixed_str_into,
@@ -357,11 +361,8 @@ impl ContainerEditorDraft {
         has_audio: bool,
         has_vfs_ro: bool,
     ) -> Self {
-        let mut label = String::with_capacity(if program.is_empty() {
-            image.len()
-        } else {
-            program.len()
-        });
+        let mut label =
+            String::with_capacity(ui_discovered_label_capacity(program.len(), image.len()));
         write_discovered_label_into(&mut label, &program, &image);
         Self {
             index: None,
@@ -636,17 +637,17 @@ impl UiShared {
     pub fn scroll_app_by(&mut self, id: AppId, delta: f32) -> bool {
         if id == AppId::Files {
             return match (self.files.reading, self.files_preview_scroll, self.files_list_scroll) {
-                (true, Some(text), _) => text.dispatch_raw_delta(delta).abs() > 0.1,
-                (false, _, Some(list)) => list.dispatch_scroll_delta(-delta).abs() > 0.1,
+                (true, Some(text), _) => ui_scroll_moved(text.dispatch_raw_delta(delta)),
+                (false, _, Some(list)) => ui_scroll_moved(list.dispatch_scroll_delta(-delta)),
                 _ => false,
             };
         }
         if let Some(st) = self.win_scrolls[id.index()] {
-            let moved = st.dispatch_raw_delta(delta).abs() > 0.1;
+            let moved = ui_scroll_moved(st.dispatch_raw_delta(delta));
             if id == AppId::Chat {
                 let val = st.value_non_reactive();
                 let max = st.max_value();
-                self.pin_to_bottom = (max - val) <= 36.0;
+                self.pin_to_bottom = ui_chat_pinned_to_bottom(val, max);
             }
             return moved;
         }
@@ -663,7 +664,7 @@ impl UiShared {
             let max = st.max_value();
             let cur = st.value_non_reactive();
             self.pin_to_bottom = true;
-            if (max - cur).abs() > 0.5 {
+            if ui_scroll_needs_advance(cur, max) {
                 st.scroll_to(max);
                 return true;
             }
@@ -857,18 +858,13 @@ pub fn CranosApp(handle: UiHandle) {
                                     (is_foc && active_input == target).then_some(cursor)
                                 };
                                 let is_max = win_max[id.index()];
-                                let files_disks = if id == AppId::Files {
-                                    Some(crate::files_ui::disks(&s_ws.borrow()))
-                                } else {
-                                    None
-                                };
-                                let subtitle = match id {
+                                let (files_disks, subtitle) = match id {
                                     // The toolbar of the chat names the model.
                                     AppId::Chat
                                     | AppId::Web
                                     | AppId::Models
                                     | AppId::Triage
-                                    | AppId::Terminal => String::new(),
+                                    | AppId::Terminal => (None, String::new()),
                                     AppId::Kiwix => {
                                         let s = s_ws.borrow();
                                         let count = s.kiwix.catalog.len();
@@ -876,18 +872,17 @@ pub fn CranosApp(handle: UiHandle) {
                                             s.kiwix.catalog.iter().map(|z| z.size_bytes).sum();
                                         let mut out = String::with_capacity(32);
                                         write_kiwix_subtitle_into(&mut out, count, total_bytes);
-                                        out
+                                        (None, out)
                                     }
                                     AppId::Files => {
                                         let s = s_ws.borrow();
-                                        crate::files_ui::title(
-                                            &s.files,
-                                            files_disks.expect("files disks"),
-                                        )
+                                        let disks = crate::files_ui::disks(&s);
+                                        let title = crate::files_ui::title(&s.files, disks);
+                                        (Some(disks), title)
                                     }
                                     AppId::Editor => {
                                         let s = s_ws.borrow();
-                                        if s.editor.dirty {
+                                        let title = if s.editor.dirty {
                                             let mut out = String::with_capacity(
                                                 s.editor.filename.len() + 10,
                                             );
@@ -899,17 +894,19 @@ pub fn CranosApp(handle: UiHandle) {
                                             out
                                         } else {
                                             s.editor.filename.clone()
-                                        }
+                                        };
+                                        (None, title)
                                     }
-                                    AppId::Guest => crate::live_window::subtitle(),
-                                    AppId::ComposeApp => crate::compose_rt::active_app_name(),
-                                    AppId::CranVr => {
-                                        if crate::vr_runtime::is_connected() {
-                                            String::from("Headset connected")
-                                        } else {
-                                            String::from("Waits for a headset")
-                                        }
+                                    AppId::Guest => (None, crate::live_window::subtitle()),
+                                    AppId::ComposeApp => {
+                                        (None, crate::compose_rt::active_app_name())
                                     }
+                                    AppId::CranVr => (
+                                        None,
+                                        String::from(ui_cranvr_subtitle(
+                                            crate::vr_runtime::is_connected(),
+                                        )),
+                                    ),
                                 };
 
                                 let s_win = Rc::clone(&s_ws);

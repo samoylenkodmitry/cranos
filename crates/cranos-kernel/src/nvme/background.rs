@@ -25,7 +25,11 @@ pub(super) const ADMIN_LIMIT: u64 = 2_000_000_000;
 const SLOW_IO_LIMIT: u64 = 500_000_000;
 const MAX_ADMIN_BYTES: usize = PAGE;
 const FLUSH_LIMIT: u64 = 10_000_000_000;
+// The queue sends no interrupt. The desktop core sleeps until its next timer tick, so it waits for a short request.
+const LAST_LOOK_NS: u64 = 300_000;
 static BUSY: AtomicBool = AtomicBool::new(false);
+// A request has its answer, and its owner did not run since then.
+static ANSWERED: AtomicBool = AtomicBool::new(false);
 static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn wake() {
@@ -323,6 +327,9 @@ pub(crate) fn poll() -> bool {
     }
     BUSY.store(busy, Ordering::Release);
     NEXT_STEP.store(next, Ordering::Release);
+    if completed {
+        ANSWERED.store(true, Ordering::Release);
+    }
     completed
 }
 
@@ -330,7 +337,11 @@ pub(crate) fn is_busy() -> bool {
     BUSY.load(Ordering::Acquire)
 }
 
+/// Returns true when the desktop core has more to do for the disks, so it must not sleep now.
 pub(crate) fn ready_before_idle() -> bool {
+    if ANSWERED.swap(false, Ordering::AcqRel) {
+        return true;
+    }
     if !BUSY.load(Ordering::Acquire) {
         return false;
     }
@@ -342,17 +353,17 @@ pub(crate) fn ready_before_idle() -> bool {
     {
         return true;
     }
-    let start = cpu::now_nanos();
-    for _ in 0..512 {
+    let end = cpu::now_nanos() + LAST_LOOK_NS;
+    loop {
         if poll() {
+            ANSWERED.store(false, Ordering::Release);
             return true;
         }
-        if cpu::now_nanos().saturating_sub(start) >= 50_000 {
-            break;
+        if cpu::now_nanos() >= end {
+            return false;
         }
         core::hint::spin_loop();
     }
-    false
 }
 
 pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result<Vec<u8>> {

@@ -38,8 +38,10 @@ use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     write_vram_persistent_alloc_err_into,
 };
 use cranos_runtime::vram_layout::{
-    ACTIVE_COMPOSITOR_DEADLINE_US, InferenceChunkBudget, UiVramBudget, UiVramPool, VramAllocHandle,
-    VramAllocation, plan_prefill_chunk_tokens, responsive_ui_vram_budget,
+    ACTIVE_COMPOSITOR_DEADLINE_US, InferenceChunkBudget, KvCachePlan, UiVramBudget, UiVramPool,
+    VramAllocHandle, VramAllocation, VramBudgetDetailView, append_vram_budget_detail_json_into,
+    plan_prefill_chunk_tokens, responsive_ui_vram_budget, run_vram_budget_selftest,
+    write_vram_budget_selftest_json_into,
 };
 
 const MAX_OPT_IN_UI_POOL_MIB: u32 = 64;
@@ -97,6 +99,11 @@ static CHUNK_DEADLINE_US: AtomicU64 = AtomicU64::new(ACTIVE_COMPOSITOR_DEADLINE_
 static MEASURED_US_PER_TOKEN: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_PLANNED: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_CLAMPED: AtomicU64 = AtomicU64::new(0);
+static CHUNK_YIELDS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_KV_MAX_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_KV_ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_KV_REMAINDER_BYTES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_KV_SHRUNK: AtomicBool = AtomicBool::new(false);
 
 /// Returns live `(scanout_width, scanout_height, display_count)` from `fb`, `nvgpu_ui`, and
 /// `gpu_bridge` DRM display inventory (defaulting to `1920x1080`, `1` display if headless).
@@ -167,7 +174,6 @@ pub fn chunk_deadline_us() -> u64 {
 }
 
 /// Updates the interactive GPU inference chunk deadline in microseconds (`0` resets to 8,000 us).
-#[allow(dead_code)]
 pub fn set_chunk_deadline_us(us: u64) -> u64 {
     let clamped = vram_clamp_chunk_deadline_us(
         us,
@@ -220,6 +226,7 @@ pub fn plan_inference_chunk(max_batch_tokens: usize) -> InferenceChunkBudget {
 /// audio, thermal/power sampling (`power::tick`), network, and shared GPU-service Venus frames.
 /// Must be called strictly outside `nvgpu_exec::with_compute`.
 pub fn cooperative_chunk_yield(shared_card: bool) {
+    CHUNK_YIELDS.fetch_add(1, Ordering::Relaxed);
     let was_busy = LLM_COMPUTE_BUSY.swap(false, Ordering::AcqRel);
     fb::pump_live_mid_inference();
     if shared_card {
@@ -228,6 +235,39 @@ pub fn cooperative_chunk_yield(shared_card: bool) {
     if was_busy {
         LLM_COMPUTE_BUSY.store(true, Ordering::Release);
     }
+}
+
+/// Records the active GPU LLM's remainder-sized KV-cache plan (cleared on model unload).
+pub fn set_active_kv_plan(plan: Option<KvCachePlan>) {
+    match plan {
+        Some(p) => {
+            ACTIVE_KV_MAX_SEQ.store(p.effective_max_seq as u64, Ordering::Release);
+            ACTIVE_KV_ALLOC_BYTES.store(p.kv_bytes, Ordering::Release);
+            ACTIVE_KV_REMAINDER_BYTES.store(p.remainder_bytes, Ordering::Release);
+            ACTIVE_KV_SHRUNK.store(p.shrunk_from_requested, Ordering::Release);
+        }
+        None => {
+            ACTIVE_KV_MAX_SEQ.store(0, Ordering::Release);
+            ACTIVE_KV_ALLOC_BYTES.store(0, Ordering::Release);
+            ACTIVE_KV_REMAINDER_BYTES.store(0, Ordering::Release);
+            ACTIVE_KV_SHRUNK.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Computes the dynamic Vulkan UI slab size from the live scanout-sized responsive UI VRAM pool.
+pub fn vulkan_slab_bytes() -> u64 {
+    let budget = current_ui_vram_budget();
+    let (_, _, _, free_bytes, _) = persistent_pool_stats();
+    budget.vulkan_slab_bytes(free_bytes)
+}
+
+/// Runs the kernel-side scanout budget, remainder KV-cache, and deadline-chunk dispatch selftest.
+pub fn selftest_json() -> String {
+    let report = run_vram_budget_selftest(current_ui_vram_budget(), chunk_deadline_us());
+    let mut out = String::with_capacity(384);
+    write_vram_budget_selftest_json_into(&mut out, &report);
+    out
 }
 
 /// Records the deterministic capability-based GPU startup policy resolved for this boot.
@@ -279,6 +319,7 @@ pub fn set_llm_loaded(loaded: bool) {
     LLM_MODEL_LOADED.store(loaded, Ordering::Release);
     if !loaded {
         ARENA_UI_USED_BYTES.store(0, Ordering::Release);
+        set_active_kv_plan(None);
     }
 }
 
@@ -672,7 +713,7 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
     let us_per_tok = MEASURED_US_PER_TOKEN.load(Ordering::Relaxed);
     let chunks_planned = CHUNKS_PLANNED.load(Ordering::Relaxed);
     let chunks_clamped = CHUNKS_CLAMPED.load(Ordering::Relaxed);
-    let mut out = String::with_capacity(768);
+    let mut out = String::with_capacity(1024);
     write_vram_arbiter_status_json_into(
         &mut out,
         &VramArbiterStatusView {
@@ -709,6 +750,21 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
             arena_ui_used_kib: arena_used >> 10,
             arena_free_mib,
             yields_during_llm: YIELDS_DURING_LLM.load(Ordering::Acquire),
+        },
+    );
+    append_vram_budget_detail_json_into(
+        &mut out,
+        &VramBudgetDetailView {
+            ui_scanout_mib: budget.scanout_bytes >> 20,
+            ui_scratch_mib: budget.scratch_bytes >> 20,
+            ui_window_pool_mib: budget.window_pool_bytes >> 20,
+            runtime_overhead_mib: budget.runtime_overhead_bytes >> 20,
+            vulkan_slab_mib: budget.vulkan_slab_bytes(ui_free) >> 20,
+            active_kv_max_seq: ACTIVE_KV_MAX_SEQ.load(Ordering::Acquire) as usize,
+            active_kv_allocated_mib: ACTIVE_KV_ALLOC_BYTES.load(Ordering::Acquire) >> 20,
+            active_kv_remainder_mib: ACTIVE_KV_REMAINDER_BYTES.load(Ordering::Acquire) >> 20,
+            active_kv_shrunk: ACTIVE_KV_SHRUNK.load(Ordering::Acquire),
+            chunk_yields: CHUNK_YIELDS.load(Ordering::Relaxed),
         },
     );
     out

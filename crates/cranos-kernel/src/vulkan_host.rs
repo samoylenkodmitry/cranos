@@ -55,8 +55,6 @@ use cranos_runtime::vulkan::{
     plan_present_subrects_into, teardown_venus_session,
 };
 
-const VULKAN_SLAB_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB fits inside 8.09 MiB GOP_VRAM_RESERVE
-
 static VULKAN_SLAB: SpinMutex<Option<UiVramSlice>> = SpinMutex::new(None);
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 static TOTAL_SUBMITS: AtomicU64 = AtomicU64::new(0);
@@ -106,7 +104,8 @@ fn ensure_vulkan_slab() -> Result<UiVramSlice, String> {
     if let Some(slice) = *guard {
         return Ok(slice);
     }
-    let slice = vram_arbiter::alloc_ui_vram(VULKAN_SLAB_BYTES, 4096)?;
+    let slab_bytes = vram_arbiter::vulkan_slab_bytes();
+    let slice = vram_arbiter::alloc_ui_vram(slab_bytes, 4096)?;
     *guard = Some(slice);
     Ok(slice)
 }

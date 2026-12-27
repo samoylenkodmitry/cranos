@@ -678,15 +678,18 @@ pub fn clock_source_name() -> &'static str {
 pub fn clock_json() -> alloc::string::String {
     let rate = RATE.lock();
     let first = CLOCK[0].get().hz;
-    alloc::format!(
-        "{{\"now_ns\":{},\"source\":\"{}\",\"first_hz\":{first},\"first_agrees\":{},\"timer_hz\":{},\"hz\":{},\"first_error_ppm\":{},\"state\":\"{}\"}}",
-        now_nanos(),
-        rate.source,
-        rate.agree,
-        rate.timer_hz,
-        tsc_hz(),
-        clock_rate::difference_ppm(first, tsc_hz()),
-        rate.result
+    let hz = tsc_hz();
+    cranos_runtime::kernel_core_npt_fat32_hotpath::format_clock_json(
+        &cranos_runtime::kernel_core_npt_fat32_hotpath::ClockJsonInput {
+            now_ns: now_nanos(),
+            source: rate.source,
+            first_hz: first,
+            first_agrees: rate.agree,
+            timer_hz: rate.timer_hz,
+            hz,
+            first_error_ppm: clock_rate::difference_ppm(first, hz),
+            state: rate.result,
+        },
     )
 }
 

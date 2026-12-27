@@ -1,10 +1,12 @@
-use alloc::format;
 use alloc::string::String;
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 use crate::kprintln;
+use cranos_runtime::kernel_core_npt_fat32_hotpath::{
+    ExceptionBannerInput, FaultShortInput, format_exception_banner_stack, format_fault_short,
+};
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -111,17 +113,16 @@ impl FaultInfo {
     }
 
     pub fn format_short(&self) -> String {
-        format!(
-            "{} (vec={} err={:#x}) RIP={:#018x} CR2={:#018x} RAX={:#x} RDI={:#x} RSI={:#x}",
-            self.vector_name(),
-            self.vector,
-            self.error_code,
-            self.rip,
-            self.cr2,
-            self.rax,
-            self.rdi,
-            self.rsi
-        )
+        format_fault_short(&FaultShortInput {
+            vector_name: self.vector_name(),
+            vector: self.vector,
+            error_code: self.error_code,
+            rip: self.rip,
+            cr2: self.cr2,
+            rax: self.rax,
+            rdi: self.rdi,
+            rsi: self.rsi,
+        })
     }
 }
 
@@ -1040,21 +1041,24 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
         frame.r9
     );
     crate::power::restore_auto_fans();
-    let msg = format!(
-        "CPU EXCEPTION: {} (VEC={})\nRIP={:#018x} ERR={:#x}\nCR2={:#018x} RSP={:#018x}\nRAX={:#x} RBX={:#x} RCX={:#x} RDX={:#x}",
-        name,
-        frame.vector,
-        frame.rip,
-        frame.error_code,
-        cr2,
-        frame.rsp,
-        frame.rax,
-        frame.rbx,
-        frame.rcx,
-        frame.rdx
+    let mut banner_buf = [0u8; 320];
+    let msg = format_exception_banner_stack(
+        &ExceptionBannerInput {
+            name,
+            vector: frame.vector,
+            rip: frame.rip,
+            error_code: frame.error_code,
+            cr2,
+            rsp: frame.rsp,
+            rax: frame.rax,
+            rbx: frame.rbx,
+            rcx: frame.rcx,
+            rdx: frame.rdx,
+        },
+        &mut banner_buf,
     );
-    crate::fb::diag_panic_banner(&msg);
-    crate::crash_log::record(&msg);
+    crate::fb::diag_panic_banner(msg);
+    crate::crash_log::record(msg);
     kprintln!("Auto-rebooting in 12s...");
     crate::cpu::busy_wait_us(12_000_000);
     crate::cpu::reboot();

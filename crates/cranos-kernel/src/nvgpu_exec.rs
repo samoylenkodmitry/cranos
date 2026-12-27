@@ -35,6 +35,10 @@ use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
     write_nvexec_turing_3d_dual_err_into, write_nvexec_turing_3d_retry_err_into,
     write_nvexec_vram_exhausted_err_into, write_nvexec_vram_layout_err_into,
 };
+use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
+    NvexecMmuFaultBufView, nvexec_dma_bench_word, nvexec_vec_add_operands,
+    write_nvexec_mmu_fault_buf_into,
+};
 use cranos_runtime::nvgpu_host_hotpath::{
     PteDiagKind, push_fifo_engine_entry_into, write_pte_diag_into,
 };
@@ -890,7 +894,7 @@ impl GpChannel {
 
 #[cold]
 fn dump_mmu_fault_buffers(bar0: u64) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     for i in 0..2u32 {
         // NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_BUFFER_LO/HI/GET/PUT/SIZE(i) (tu102/dev_vm.h).
         let base = 0x00B8_3000 + i * 32;
@@ -902,10 +906,6 @@ fn dump_mmu_fault_buffers(bar0: u64) -> String {
         let addr = ((hi as u64) << 32) | ((lo as u64) & !0xFFFu64);
         let aper = (lo >> 1) & 3;
         let entries = sz & 0xF_FFFF;
-        let _ = core::fmt::write(
-            &mut out,
-            format_args!("vf{i}(lo={lo:#x},a={addr:#x},g={get:#x},p={put:#x},s={sz:#x}"),
-        );
         let p_idx = put & 0xF_FFFF;
         let idx = (if p_idx > 0 { p_idx - 1 } else { entries.saturating_sub(1) }) as u64;
         let raw = if entries > 0 && addr != 0 && aper == 0 && addr.saturating_add(entries as u64 * 32) <= 0x2_0000_0000 {
@@ -922,15 +922,18 @@ fn dump_mmu_fault_buffers(bar0: u64) -> String {
         } else {
             None
         };
-        if let Some(raw) = raw {
-            let rd = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-            let fva = (rd(8) as u64) | ((rd(12) as u64) << 32);
-            let _ = core::fmt::write(
-                &mut out,
-                format_args!(",fva={fva:#x},inst={:#x},w4={:#x},w6={:#x},w7={:#x}", (rd(0) as u64) | ((rd(4) as u64) << 32), rd(16), rd(24), rd(28)),
-            );
-        }
-        out.push(')');
+        write_nvexec_mmu_fault_buf_into(
+            &mut out,
+            &NvexecMmuFaultBufView {
+                idx: i,
+                lo,
+                addr,
+                get,
+                put,
+                sz,
+                entry_raw: raw.as_ref(),
+            },
+        );
     }
     out
 }
@@ -3275,11 +3278,11 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     let (v_buf, _) = st.alloc_vram_mapped(dma_sz as u64, 2 << 20)?;
     let dma_sys = st.alloc_sys_buf(dma_sz as u64, 4096)?;
     st.flush_tlb();
-    let mut pattern = vec![0u32; dma_sz / 4];
-    for (i, slot) in pattern.iter_mut().enumerate() {
-        *slot = (i as u32).wrapping_mul(2654435761) ^ 0xA55A_5AA5;
+    let mut dma_buf = vec![0u32; dma_sz / 4];
+    for (i, slot) in dma_buf.iter_mut().enumerate() {
+        *slot = nvexec_dma_bench_word(i);
     }
-    let pat_bytes = unsafe { core::slice::from_raw_parts(pattern.as_ptr() as *const u8, dma_sz) };
+    let pat_bytes = unsafe { core::slice::from_raw_parts(dma_buf.as_ptr() as *const u8, dma_sz) };
     dma_sys.write_bytes(0, pat_bytes)?;
     dma_sys.flush(0, dma_sz);
 
@@ -3299,16 +3302,18 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     let dt_d2h_ns = (cpu::now_nanos() - t1).max(1);
     let d2h_gbs_x10 = ((dma_sz as u128 * 8 * 10) / dt_d2h_ns as u128) as u64;
 
-    let mut back = vec![0u32; dma_sz / 4];
-    let back_bytes = unsafe { core::slice::from_raw_parts_mut(back.as_mut_ptr() as *mut u8, dma_sz) };
+    let back_bytes =
+        unsafe { core::slice::from_raw_parts_mut(dma_buf.as_mut_ptr() as *mut u8, dma_sz) };
     dma_sys.read_bytes(0, back_bytes)?;
-    for i in (0..back.len()).step_by(257) {
-        if back[i] != pattern[i] {
+    for i in (0..dma_buf.len()).step_by(257) {
+        let want = nvexec_dma_bench_word(i);
+        if dma_buf[i] != want {
             let mut msg = String::with_capacity(72);
-            write_nvexec_dma_mismatch_err_into(i, back[i], pattern[i], &mut msg);
+            write_nvexec_dma_mismatch_err_into(i, dma_buf[i], want, &mut msg);
             return Err(msg);
         }
     }
+    drop(dma_buf);
 
     // 2. Native sm_75 SASS vec_add (262,144 f32 = 1 MiB).
     let n: usize = 262_144;
@@ -3318,17 +3323,18 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     let (va_c, _) = st.alloc_vram_mapped(nbytes as u64, 0x1000)?;
     st.flush_tlb();
 
-    let mut host_a = vec![0f32; n];
-    let mut host_b = vec![0f32; n];
-    for i in 0..n {
-        host_a[i] = (i as f32) * 0.25 - 10.0;
-        host_b[i] = ((i & 1023) as f32) * 1.5 + 3.0;
+    let mut host_buf = vec![0f32; n];
+    for (i, slot) in host_buf.iter_mut().enumerate() {
+        *slot = nvexec_vec_add_operands(i).0;
     }
     st.upload_bytes_to_vram(va_a, unsafe {
-        core::slice::from_raw_parts(host_a.as_ptr() as *const u8, nbytes)
+        core::slice::from_raw_parts(host_buf.as_ptr() as *const u8, nbytes)
     })?;
+    for (i, slot) in host_buf.iter_mut().enumerate() {
+        *slot = nvexec_vec_add_operands(i).1;
+    }
     st.upload_bytes_to_vram(va_b, unsafe {
-        core::slice::from_raw_parts(host_b.as_ptr() as *const u8, nbytes)
+        core::slice::from_raw_parts(host_buf.as_ptr() as *const u8, nbytes)
     })?;
 
     let mut p = [0u8; 28];
@@ -3338,15 +3344,15 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     wr32_le(&mut p, 24, n as u32);
     st.launch_single_sync(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, (n / 128) as u32, 128, &p)?;
 
-    let mut host_c = vec![0f32; n];
     st.download_bytes_from_vram(va_c, unsafe {
-        core::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, nbytes)
+        core::slice::from_raw_parts_mut(host_buf.as_mut_ptr() as *mut u8, nbytes)
     })?;
     for i in (0..n).step_by(17) {
-        let want = host_a[i] + host_b[i];
-        if (host_c[i] - want).abs() > 1e-5 {
+        let (a, b) = nvexec_vec_add_operands(i);
+        let want = a + b;
+        if (host_buf[i] - want).abs() > 1e-5 {
             let mut msg = String::with_capacity(72);
-            write_nvexec_f32_mismatch_err_into("vec_add", i, host_c[i], want, &mut msg);
+            write_nvexec_f32_mismatch_err_into("vec_add", i, host_buf[i], want, &mut msg);
             return Err(msg);
         }
     }
@@ -3383,13 +3389,14 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     chain_sys.flush(0, 1536);
     st.submit_qmd_chain_sync(q0_va, target, 4000, "qmd_chain2")?;
     st.download_bytes_from_vram(va_a, unsafe {
-        core::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, nbytes)
+        core::slice::from_raw_parts_mut(host_buf.as_mut_ptr() as *mut u8, nbytes)
     })?;
     for i in (0..n).step_by(31) {
-        let want = host_a[i] + 2.0 * host_b[i];
-        if (host_c[i] - want).abs() > 1e-4 {
+        let (a, b) = nvexec_vec_add_operands(i);
+        let want = a + 2.0 * b;
+        if (host_buf[i] - want).abs() > 1e-4 {
             let mut msg = String::with_capacity(72);
-            write_nvexec_f32_mismatch_err_into("qmd_chain", i, host_c[i], want, &mut msg);
+            write_nvexec_f32_mismatch_err_into("qmd_chain", i, host_buf[i], want, &mut msg);
             return Err(msg);
         }
     }

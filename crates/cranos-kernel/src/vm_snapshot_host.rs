@@ -15,6 +15,7 @@ use crate::npt::NptTable;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{Expected, save, wipe};
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
+use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::disk_header_manifest_len;
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     CowBenchCloneView, CowBenchParallelView, CowBenchSummaryView, write_cow_snapshot_bench_json_into,
 };
@@ -128,10 +129,16 @@ impl LiveVmSnapshot {
             .map_err(|e| format_display_err("encode CRANSNP1 manifest failed: ", &e))?;
         let manifest = decode_manifest(&encoded)
             .map_err(|e| format_display_err("verify CRANSNP1 manifest decode failed: ", &e))?;
-        let mut frames: Vec<_> = mapped.iter().map(|&(chunk_idx, _, hpa)| (chunk_idx, hpa)).collect();
-        if !ended.is_some_and(|vm_id| mem::keep_guest_frames(vm_id, &frames)) {
-            frames = Self::copy_chunks(name, &mapped)?;
-        }
+        let frames = if let Some(vm_id) = ended {
+            let kept: Vec<_> = mapped.iter().map(|&(chunk_idx, _, hpa)| (chunk_idx, hpa)).collect();
+            if mem::keep_guest_frames(vm_id, &kept) {
+                kept
+            } else {
+                Self::copy_chunks(name, &mapped)?
+            }
+        } else {
+            Self::copy_chunks(name, &mapped)?
+        };
         Ok(Arc::new(Self::with_kept_frames(
             String::from(name),
             guest_ram_bytes,
@@ -151,7 +158,7 @@ impl LiveVmSnapshot {
         for &(chunk_idx, _, _) in mapped {
             let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(64 + name.len());
                 write_snapshot_oom_capture_err_into(&mut msg, name, chunk_idx);
                 return Err(msg);
             };
@@ -237,7 +244,7 @@ impl LiveVmSnapshot {
             let slice =
                 unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
             verify_disk_chunk(desc, slice).map_err(|e| {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(64 + e.len());
                 write_snapshot_chunk_integrity_err_into(&mut msg, i, &e);
                 msg
             })?;
@@ -273,13 +280,13 @@ impl LiveVmSnapshot {
             let len = desc.byte_len as usize;
             if len != PAGE_2M as usize || start.saturating_add(len) > bytes.len() {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(80);
                 write_disk_chunk_bounds_err_into(&mut msg, i, len);
                 return Err(msg);
             }
             let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(64);
                 write_disk_chunk_oom_err_into(&mut msg, i);
                 return Err(msg);
             };
@@ -337,7 +344,7 @@ impl LiveVmSnapshot {
             let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
             return Err(String::from("CRANDSK2 chunk SHA-256 verification failed"));
         }
-        let manifest_bytes = encode_manifest(&hdr.manifest).map_or(0, |v| v.len());
+        let manifest_bytes = disk_header_manifest_len(bytes);
         Ok(Arc::new(Self::from_loaded_parts(
             hdr.manifest.name.clone(),
             guest_ram_bytes,

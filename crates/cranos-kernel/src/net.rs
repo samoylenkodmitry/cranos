@@ -5154,6 +5154,23 @@ impl NetStack {
                     self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err);
                 }
             }
+        } else if method == "POST" && path_base == "/gpu/quad_composite_probe" {
+            #[cfg(feature = "wgpu-custom")]
+            match crate::wgpu_custom::run_quad_composite_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err);
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
             let body = crate::vram_arbiter::status_json(self.inference);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

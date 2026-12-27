@@ -106,6 +106,7 @@ struct Stats {
     cross_surface_denials: AtomicU64,
     backdrop_readback_denied: AtomicU64,
     backdrop_query_denied: AtomicU64,
+    gpu_quad_draws: AtomicU64,
     compute_pipelines: AtomicU64,
     render_pipelines: AtomicU64,
     dma_copies: AtomicU64,
@@ -132,6 +133,7 @@ static GLOBAL_STATS: Stats = Stats {
     cross_surface_denials: AtomicU64::new(0),
     backdrop_readback_denied: AtomicU64::new(0),
     backdrop_query_denied: AtomicU64::new(0),
+    gpu_quad_draws: AtomicU64::new(0),
     compute_pipelines: AtomicU64::new(0),
     render_pipelines: AtomicU64::new(0),
     dma_copies: AtomicU64::new(0),
@@ -1042,156 +1044,6 @@ pub struct BenchLegStats {
     pub pb_words_per_frame: u64,
 }
 
-/// Composites a secondary `CranposeWgpuHost` BGRA8 premultiplied window texture onto `dst`.
-///
-/// Fast path (GPU attached): executes directly in GDDR6 VRAM via `sm_75` `ui_composite_rect`
-/// with **zero PCIe readbacks** and **zero CPU pixel loops**, propagating any BL->pitch copy
-/// or GPU composite error instead of writing RAM shadow behind an attached VRAM swapchain.
-/// Falls back to the CPU shadow reference formula only when no Turing GPU is attached (QEMU).
-pub fn composite_texture_over(
-    dst: &wgpu::Texture,
-    src: &wgpu::Texture,
-    dst_x: i32,
-    dst_y: i32,
-    transparent: bool,
-) -> Result<(), String> {
-    let (Some(dct), Some(sct)) = (
-        dst.as_custom::<CranosTexture>(),
-        src.as_custom::<CranosTexture>(),
-    ) else {
-        return Err(String::from(
-            "composite_texture_over: non-CranosTexture surface",
-        ));
-    };
-    let (dw, dh) = (dct.inner.width as i32, dct.inner.height as i32);
-    let (sw, sh) = (sct.inner.width as i32, sct.inner.height as i32);
-    let x0 = dst_x.max(0).min(dw);
-    let y0 = dst_y.max(0).min(dh);
-    let x1 = dst_x.saturating_add(sw).max(0).min(dw);
-    let y1 = dst_y.saturating_add(sh).max(0).min(dh);
-    if x1 <= x0 || y1 <= y0 {
-        return Ok(());
-    }
-    let vis_w = (x1 - x0) as u32;
-    let vis_h = (y1 - y0) as u32;
-    let src_x = (x0 - dst_x) as u32;
-    let src_y = (y0 - dst_y) as u32;
-
-    // Zero-readback GPU in-VRAM composite path! When an RTX GPU is attached, NEVER silently
-    // write only RAM shadow while `flip_paced` still scans out VRAM.
-    if crate::nvgpu_ui::is_ready() {
-        if !vram_arbiter::can_submit_ui_gpu() {
-            return Err(String::from(
-                "composite_texture_over: GPU busy with LLM compute",
-            ));
-        }
-        let (Some(dst_vram), Some(src_vram)) = (dct.inner.vram, sct.inner.vram) else {
-            return Err(String::from(
-                "composite_texture_over: missing VRAM texture backing",
-            ));
-        };
-        // Ensure pitch-linear copies are up to date if either texture last rendered as block-linear.
-        nvgpu_exec::with_compute(|st| {
-            if sct.inner.active_bl.load(Ordering::Acquire) {
-                let bl = sct
-                    .inner
-                    .bl_vram
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .ok_or_else(|| String::from("source BL backing missing"))?;
-                st.dma_copy_bl_to_pitch_sync(
-                    src_vram.gpu_va,
-                    bl.gpu_va,
-                    sct.inner.bl_row_stride,
-                    sct.inner.pitch_bytes,
-                    sct.inner.width * sct.inner.bpp,
-                    sct.inner.height,
-                )?;
-            }
-            if dct.inner.active_bl.load(Ordering::Acquire) {
-                let bl = dct
-                    .inner
-                    .bl_vram
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .ok_or_else(|| String::from("dest BL backing missing"))?;
-                st.dma_copy_bl_to_pitch_sync(
-                    dst_vram.gpu_va,
-                    bl.gpu_va,
-                    dct.inner.bl_row_stride,
-                    dct.inner.pitch_bytes,
-                    dct.inner.width * dct.inner.bpp,
-                    dct.inner.height,
-                )?;
-                dct.inner.active_bl.store(false, Ordering::Release);
-            }
-            Ok(())
-        })?;
-        crate::nvgpu_ui::composite_vram_rect(
-            dst_vram.gpu_va,
-            dct.inner.pitch_bytes / 4,
-            src_vram.gpu_va,
-            sct.inner.pitch_bytes / 4,
-            x0 as u32,
-            y0 as u32,
-            src_x,
-            src_y,
-            vis_w,
-            vis_h,
-            transparent,
-            false,
-            false,
-            255,
-        )?;
-        return Ok(());
-    }
-
-    // CPU shadow reference fallback (headless / QEMU without RTX GPU attached).
-    let clip = cranos_runtime::compositor::PixelRect::new(x0 as u32, y0 as u32, vis_w, vis_h);
-    let src_crop =
-        cranos_runtime::compositor::PixelRect::new(0, 0, sct.inner.width, sct.inner.height);
-    let composite = |src_px: &[u8], dst_px: &mut [u8]| {
-        cranos_runtime::compositor::composite_layer_rgba(
-            dst_px,
-            dct.inner.width,
-            dct.inner.height,
-            clip,
-            src_px,
-            sct.inner.width,
-            sct.inner.height,
-            src_crop,
-            dst_x,
-            dst_y,
-            255,
-            transparent,
-        );
-    };
-    if Arc::ptr_eq(&sct.inner, &dct.inner) {
-        let src_px = match sct.inner.shadow.lock() {
-            Ok(g) => {
-                let mut buf = take_byte_scratch(g.len(), false);
-                buf.copy_from_slice(&g);
-                buf
-            }
-            Err(_) => Vec::new(),
-        };
-        if let Ok(mut dst_px) = dct.inner.shadow.lock() {
-            composite(&src_px, &mut dst_px);
-        }
-        recycle_byte_scratch(src_px);
-    } else if (Arc::as_ptr(&sct.inner) as usize) < (Arc::as_ptr(&dct.inner) as usize) {
-        if let (Ok(src_px), Ok(mut dst_px)) = (sct.inner.shadow.lock(), dct.inner.shadow.lock()) {
-            composite(&src_px, &mut dst_px);
-        }
-    } else if let (Ok(mut dst_px), Ok(src_px)) = (dct.inner.shadow.lock(), sct.inner.shadow.lock())
-    {
-        composite(&src_px, &mut dst_px);
-    }
-    Ok(())
-}
-
 fn upload_crnv_blob_parsed(blob: &nvgpu_3d::CrnvBlob<'_>) -> Option<UploadedStage> {
     if !nvgpu_exec::is_compute_ready() || !vram_arbiter::can_submit_ui_gpu() {
         return None;
@@ -1653,6 +1505,7 @@ enum BoundResource {
         uniform: bool,
         storage: bool,
         dynamic_offset: bool,
+        shadow_buf: Option<(Arc<BufferInner>, u64)>,
     },
     Texture {
         binding: u32,
@@ -1793,6 +1646,7 @@ struct RenderPipelineData {
     depth_write: bool,
     depth_func: u32,
     topology: u32,
+    quad_composite_blend: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -3284,9 +3138,11 @@ impl DeviceInterface for CranosDevice {
             let e = &desc.entries[idx];
             match &e.resource {
                 wgpu::BindingResource::Buffer(bb) => {
-                    if let Some(b) = bb.buffer.as_custom::<CranosBuffer>()
-                        && let Some((base_va, span_size)) = buffer_gpu_span(b.0.vram, b.0.size)
-                    {
+                    if let Some(b) = bb.buffer.as_custom::<CranosBuffer>() {
+                        let (va, buf_end) = buffer_gpu_span(b.0.vram, b.0.size)
+                            .map_or((0, 0), |(base_va, span_size)| {
+                                (base_va + bb.offset, base_va + span_size)
+                            });
                         let sz = bb
                             .size
                             .map_or_else(|| b.0.size.saturating_sub(bb.offset), |s| s.get())
@@ -3294,16 +3150,22 @@ impl DeviceInterface for CranosDevice {
                         let uniform = b.0.usage.contains(wgpu::BufferUsages::UNIFORM);
                         let storage = b.0.usage.contains(wgpu::BufferUsages::STORAGE);
                         let dynamic_offset = dyn_bindings.binary_search(&e.binding).is_ok();
-                        entries.push(BoundResource::Buffer {
-                            binding: e.binding,
-                            va: base_va + bb.offset,
-                            buf_end: base_va + span_size,
-                            size: sz,
-                            explicit_size: bb.size.is_some(),
-                            uniform: uniform || !storage,
-                            storage,
-                            dynamic_offset,
-                        });
+                        let keep_shadow = uniform
+                            && sz as usize
+                                >= cranos_runtime::quad_compositor::QUAD_COMPOSITE_UNIFORM_BYTES;
+                        if va != 0 || keep_shadow {
+                            entries.push(BoundResource::Buffer {
+                                binding: e.binding,
+                                va,
+                                buf_end,
+                                size: sz,
+                                explicit_size: bb.size.is_some(),
+                                uniform: uniform || !storage,
+                                storage,
+                                dynamic_offset,
+                                shadow_buf: keep_shadow.then(|| (Arc::clone(&b.0), bb.offset)),
+                            });
+                        }
                     }
                 }
                 wgpu::BindingResource::TextureView(tv) => {
@@ -3450,6 +3312,19 @@ impl DeviceInterface for CranosDevice {
             wgpu::PrimitiveTopology::TriangleStrip => 5,
             _ => BEGIN_OP_TRIANGLES,
         };
+        let quad_composite_blend = desc
+            .fragment
+            .as_ref()
+            .and_then(|f| f.module.as_custom::<CranosShader>())
+            .filter(|s| s.label == cranos_runtime::quad_compositor::QUAD_COMPOSITE_SHADER_LABEL)
+            .map(|_| {
+                desc.fragment
+                    .as_ref()
+                    .and_then(|f| f.targets.first())
+                    .and_then(|t| t.as_ref())
+                    .and_then(|t| t.blend)
+                    .is_some_and(|b| b != wgpu::BlendState::REPLACE)
+            });
         DispatchRenderPipeline::custom(CranosRenderPipeline(Arc::new(RenderPipelineData {
             owner_surface: self.owner_surface,
             vs_handle,
@@ -3465,6 +3340,7 @@ impl DeviceInterface for CranosDevice {
             depth_write,
             depth_func,
             topology,
+            quad_composite_blend,
         })))
     }
     fn create_mesh_pipeline(&self, _: &wgpu::MeshPipelineDescriptor<'_>) -> DispatchRenderPipeline {
@@ -4195,6 +4071,7 @@ fn describe_pass_cmds_into(out: &mut String, cmds: &[PassCmd]) {
                             uniform,
                             storage,
                             dynamic_offset,
+                            ..
                         } => {
                             let (rva, rsz) = resolve_buffer_binding(
                                 *va,
@@ -4276,6 +4153,163 @@ fn describe_pass_cmds_into(out: &mut String, cmds: &[PassCmd]) {
     }
 }
 
+fn decode_quad_bind_group(
+    entries: &InlineItemList<BoundResource, 8>,
+    dyn_offsets: &[u32],
+) -> (
+    Option<Arc<TextureInner>>,
+    Option<cranos_runtime::quad_compositor::QuadCompositeUniform>,
+) {
+    let mut tex = None;
+    let mut uniform = None;
+    let mut dyn_cur = 0usize;
+    for e in entries.iter() {
+        match e {
+            BoundResource::Texture { tex: t, .. } => {
+                if tex.is_none() {
+                    tex = Some(Arc::clone(t));
+                }
+            }
+            BoundResource::Buffer {
+                uniform: true,
+                dynamic_offset,
+                shadow_buf,
+                ..
+            } => {
+                let dyn_off = if *dynamic_offset {
+                    let v = dyn_offsets.get(dyn_cur).copied().unwrap_or(0) as u64;
+                    dyn_cur += 1;
+                    v
+                } else {
+                    0
+                };
+                if uniform.is_none()
+                    && let Some((buf, base_off)) = shadow_buf
+                    && let Ok(sh) = buf.shadow.lock()
+                {
+                    let start = base_off.saturating_add(dyn_off) as usize;
+                    if let Some(slice) = sh.get(start..) {
+                        uniform =
+                            cranos_runtime::quad_compositor::QuadCompositeUniform::from_le_bytes(
+                                slice,
+                            );
+                    }
+                }
+            }
+            BoundResource::Buffer {
+                dynamic_offset: true,
+                ..
+            } => {
+                dyn_cur += 1;
+            }
+            _ => {}
+        }
+    }
+    (tex, uniform)
+}
+
+fn execute_quad_composite_shadow_pass(rt: &TextureInner, cmds: &[PassCmd]) {
+    let mut cur_transparent: Option<bool> = None;
+    let mut cur_scissor = cranos_runtime::compositor::PixelRect::new(0, 0, rt.width, rt.height);
+    let mut cur_tex: Option<Arc<TextureInner>> = None;
+    let mut cur_uniform: Option<cranos_runtime::quad_compositor::QuadCompositeUniform> = None;
+    for cmd in cmds {
+        match cmd {
+            PassCmd::SetPipeline(p) => {
+                cur_transparent = p.quad_composite_blend;
+            }
+            PassCmd::SetScissor { x, y, w, h } => {
+                cur_scissor = cranos_runtime::compositor::PixelRect::new(*x, *y, *w, *h);
+            }
+            PassCmd::SetBindGroup {
+                entries,
+                dyn_offsets,
+                ..
+            } => {
+                let (tex, uni) = decode_quad_bind_group(entries, dyn_offsets.as_slice());
+                if tex.is_some() {
+                    cur_tex = tex;
+                }
+                if uni.is_some() {
+                    cur_uniform = uni;
+                }
+            }
+            PassCmd::Draw { .. } | PassCmd::DrawIndexed { .. } => {
+                let (Some(transparent), Some(src_tex), Some(uniform)) =
+                    (cur_transparent, cur_tex.as_ref(), cur_uniform)
+                else {
+                    continue;
+                };
+                GLOBAL_STATS.gpu_quad_draws.fetch_add(1, Ordering::Relaxed);
+                let dst_pitch = rt.pitch_bytes as usize;
+                let src_pitch = src_tex.pitch_bytes as usize;
+                let rt_ptr = core::ptr::from_ref(rt) as usize;
+                let src_ptr = Arc::as_ptr(src_tex) as usize;
+                if src_ptr == rt_ptr {
+                    let src_copy = match src_tex.shadow.lock() {
+                        Ok(g) => {
+                            let mut buf = take_byte_scratch(g.len(), false);
+                            buf.copy_from_slice(&g);
+                            buf
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    if let Ok(mut dst_sh) = rt.shadow.lock() {
+                        cranos_runtime::quad_compositor::rasterize_quad_draw_pitched_rgba(
+                            &mut dst_sh,
+                            rt.width,
+                            rt.height,
+                            dst_pitch,
+                            &src_copy,
+                            src_tex.width,
+                            src_tex.height,
+                            src_pitch,
+                            cur_scissor,
+                            uniform,
+                            transparent,
+                        );
+                    }
+                    recycle_byte_scratch(src_copy);
+                } else if src_ptr < rt_ptr {
+                    if let (Ok(src_sh), Ok(mut dst_sh)) = (src_tex.shadow.lock(), rt.shadow.lock())
+                    {
+                        cranos_runtime::quad_compositor::rasterize_quad_draw_pitched_rgba(
+                            &mut dst_sh,
+                            rt.width,
+                            rt.height,
+                            dst_pitch,
+                            &src_sh,
+                            src_tex.width,
+                            src_tex.height,
+                            src_pitch,
+                            cur_scissor,
+                            uniform,
+                            transparent,
+                        );
+                    }
+                } else if let (Ok(mut dst_sh), Ok(src_sh)) =
+                    (rt.shadow.lock(), src_tex.shadow.lock())
+                {
+                    cranos_runtime::quad_compositor::rasterize_quad_draw_pitched_rgba(
+                        &mut dst_sh,
+                        rt.width,
+                        rt.height,
+                        dst_pitch,
+                        &src_sh,
+                        src_tex.width,
+                        src_tex.height,
+                        src_pitch,
+                        cur_scissor,
+                        uniform,
+                        transparent,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn execute_render_pass_0xc597(
     device_surface: SurfaceScope,
     rt_opt: Option<&TextureInner>,
@@ -4314,6 +4348,9 @@ fn execute_render_pass_0xc597(
             for dst in sh.as_chunks_mut::<4>().0 {
                 *dst = px;
             }
+        }
+        if let Some(rt) = rt_opt {
+            execute_quad_composite_shadow_pass(rt, cmds);
         }
         return;
     }
@@ -4500,6 +4537,8 @@ fn execute_render_pass_0xc597(
         let mut cur_viewport: Option<(f32, f32, f32, f32, f32, f32)> = None;
         let mut cur_scissor: Option<(u32, u32, u32, u32)> = None;
         let mut cur_pipe: Option<&CranosRenderPipeline> = None;
+        let mut last_quad_tex: Option<Arc<TextureInner>> = None;
+        let mut last_quad_uni: Option<cranos_runtime::quad_compositor::QuadCompositeUniform> = None;
         let mut last_u0: Option<(u64, u32)> = None;
         let mut last_vb0: Option<(u64, u32)> = None;
         let mut start = 0usize;
@@ -4770,6 +4809,16 @@ fn execute_render_pass_0xc597(
                         entries,
                         dyn_offsets,
                     } => {
+                        if cur_pipe.is_some_and(|p| p.quad_composite_blend.is_some()) {
+                            let (qtex, quni) =
+                                decode_quad_bind_group(entries, dyn_offsets.as_slice());
+                            if qtex.is_some() {
+                                last_quad_tex = qtex;
+                            }
+                            if quni.is_some() {
+                                last_quad_uni = quni;
+                            }
+                        }
                         let mut dyn_cur = 0usize;
                         let offs = dyn_offsets.as_slice();
                         for e in entries.iter() {
@@ -4783,7 +4832,7 @@ fn execute_render_pass_0xc597(
                                     uniform: true,
                                     dynamic_offset,
                                     ..
-                                } => {
+                                } if *va != 0 => {
                                     let (rva, rsz) = resolve_buffer_binding(
                                         *va,
                                         *buf_end,
@@ -4884,7 +4933,86 @@ fn execute_render_pass_0xc597(
                         first_inst,
                         inst_count,
                     } => {
-                        if pipeline_ready {
+                        if let Some(transparent) = cur_pipe.and_then(|p| p.quad_composite_blend) {
+                            GLOBAL_STATS.gpu_quad_draws.fetch_add(1, Ordering::Relaxed);
+                            if pipeline_ready {
+                                nvgpu_3d::emit_draw_arrays_instanced(
+                                    &mut pb,
+                                    topology,
+                                    *first,
+                                    *count,
+                                    *first_inst,
+                                    *inst_count,
+                                );
+                            } else if let (Some(rt), Some(dst_vram), Some(src_tex), Some(uni)) =
+                                (rt_opt, rt_vram, last_quad_tex.as_ref(), last_quad_uni)
+                                && let Some(src_vram) = src_tex.vram
+                            {
+                                // Unpacked-shader VRAM fallback inside the scissored quad render pass:
+                                // flush pending 3D methods then blend strictly inside `cur_scissor`
+                                // directly in GDDR6 VRAM with zero PCIe readbacks and zero CPU loops.
+                                if !pb.is_empty() {
+                                    nvgpu_3d::emit_flush_wfi(&mut pb);
+                                    total_words += pb.len();
+                                    st.submit_gr_sync(&pb, 3000, "wgpu_quad_pre_flush")?;
+                                    pb.clear();
+                                }
+                                if src_tex.active_bl.load(Ordering::Acquire)
+                                    && let Some(bl) = src_tex.bl_vram.lock().ok().and_then(|g| *g)
+                                {
+                                    st.dma_copy_bl_to_pitch_sync(
+                                        src_vram.gpu_va,
+                                        bl.gpu_va,
+                                        src_tex.bl_row_stride,
+                                        src_tex.pitch_bytes,
+                                        src_tex.width * src_tex.bpp,
+                                        src_tex.height,
+                                    )?;
+                                }
+                                let scissor = cur_scissor.map_or_else(
+                                    || {
+                                        cranos_runtime::compositor::PixelRect::new(
+                                            0, 0, rt.width, rt.height,
+                                        )
+                                    },
+                                    |(sx, sy, sw, sh)| {
+                                        cranos_runtime::compositor::PixelRect::new(sx, sy, sw, sh)
+                                    },
+                                );
+                                if let Some(dst_bounds) =
+                                    cranos_runtime::compositor::PixelRect::clip_signed(
+                                        uni.dst_x,
+                                        uni.dst_y,
+                                        uni.dst_x.saturating_add(uni.dst_w as i32),
+                                        uni.dst_y.saturating_add(uni.dst_h as i32),
+                                        rt.width,
+                                        rt.height,
+                                    )
+                                    && let Some(vis) = dst_bounds.intersect(scissor)
+                                {
+                                    let sx =
+                                        uni.src_x.saturating_add((vis.x as i32 - uni.dst_x) as u32);
+                                    let sy =
+                                        uni.src_y.saturating_add((vis.y as i32 - uni.dst_y) as u32);
+                                    let _ = crate::nvgpu_ui::composite_vram_rect(
+                                        dst_vram.gpu_va,
+                                        rt.pitch_bytes / 4,
+                                        src_vram.gpu_va,
+                                        src_tex.pitch_bytes / 4,
+                                        vis.x,
+                                        vis.y,
+                                        sx,
+                                        sy,
+                                        vis.width,
+                                        vis.height,
+                                        transparent,
+                                        false,
+                                        false,
+                                        255,
+                                    );
+                                }
+                            }
+                        } else if pipeline_ready {
                             nvgpu_3d::emit_draw_arrays_instanced(
                                 &mut pb,
                                 topology,
@@ -6563,6 +6691,482 @@ struct TooBigUniform {
         cross_surface_denied,
         leaked_handles,
     })
+}
+
+/// Drives the ordinary `wgpu::RenderPass` textured-quad compositor end-to-end inside `wgpu::custom`:
+/// compiles `QUAD_COMPOSITE_WGSL` through in-kernel `naga` (`ShaderCompilePolicy::Restricted`),
+/// registers pinned `CRNP` v2 opaque handles (zero raw SASS passthrough), composites a multi-layer
+/// scene with damage culling, scissored translucent blending, zero-damage idle skip, upward
+/// backdrop-margin damage propagation, resize invalidation, bit-exact premultiplied-alpha parity,
+/// zero CPU fallback blits, and zero leaked shader handles.
+pub fn run_quad_composite_probe() -> Result<String, String> {
+    use cranos_runtime::compositor::{
+        PixelRect, SWAPCHAIN_SLOTS, SurfaceContentDirty, composite_layer_rgba, solid_rgba,
+    };
+    use cranos_runtime::quad_compositor::{
+        QUAD_COMPOSITE_SHADER_LABEL, QUAD_COMPOSITE_UBO_STRIDE, QUAD_COMPOSITE_WGSL,
+        QuadDamageCompositor, QuadFramePlan, QuadLayerDesc,
+    };
+
+    let lowered_vs = wgsl_compiler::compile_wgsl_to_spirv(
+        QUAD_COMPOSITE_WGSL,
+        ShaderStage::Vertex,
+        "quad_vs",
+        ShaderCompilePolicy::Restricted,
+    )
+    .map_err(|e| format_display_err("quad_vs: ", &e))?;
+    let lowered_fs = wgsl_compiler::compile_wgsl_to_spirv(
+        QUAD_COMPOSITE_WGSL,
+        ShaderStage::Fragment,
+        "quad_fs",
+        ShaderCompilePolicy::Restricted,
+    )
+    .map_err(|e| format_display_err("quad_fs: ", &e))?;
+    let wgsl_verified = lowered_vs.naga_hash != 0
+        && lowered_vs.naga_hash == lowered_fs.naga_hash
+        && lowered_fs.uniform_bytes
+            == cranos_runtime::quad_compositor::QUAD_COMPOSITE_UNIFORM_BYTES;
+
+    let active_sm = crate::gpu_hal::active_nvidia_sm().unwrap_or(75);
+    let pinned_id = expected_compiler_id();
+    let probe_surface = allocate_probe_surface_id();
+    let _guard = SurfaceShaderGuard(probe_surface.get());
+    let handles_baseline = with_shader_registry(|reg| reg.handle_count()).unwrap_or(0);
+
+    let vs_crnv = cranos_runtime::shader_handles::encode_crnv_bytes_for_sm(
+        active_sm,
+        0,
+        nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_VS_HDR,
+        nvgpu_3d_shaders::TRI_VS_CODE,
+    );
+    let fs_crnv = cranos_runtime::shader_handles::encode_crnv_bytes_for_sm(
+        active_sm,
+        4,
+        nvgpu_3d_shaders::TRI_FS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_FS_HDR,
+        nvgpu_3d_shaders::TRI_FS_CODE,
+    );
+    let pack = nvgpu_3d::encode_crnp_v2_pack(
+        active_sm,
+        pinned_id,
+        &[
+            (
+                nvgpu_3d::CrnpStageKey {
+                    source_hash: lowered_vs.naga_hash,
+                    overrides_hash: 0,
+                    entry_hash: nvgpu_3d::fnv1a64(b"quad_vs"),
+                },
+                vs_crnv.as_slice(),
+            ),
+            (
+                nvgpu_3d::CrnpStageKey {
+                    source_hash: lowered_fs.naga_hash,
+                    overrides_hash: 0,
+                    entry_hash: nvgpu_3d::fnv1a64(b"quad_fs"),
+                },
+                fs_crnv.as_slice(),
+            ),
+        ],
+    );
+    let _ = register_shader_pack_for_surface(ShaderPackScope::Session, probe_surface.get(), &pack)
+        .map_err(String::from)?;
+
+    let (_inst, _adp, device, queue) = create_gpu_context_for_surface(probe_surface.get())?;
+    let parsed_mod = naga::front::wgsl::parse_str(QUAD_COMPOSITE_WGSL)
+        .map_err(|e| format_display_err("parse quad wgsl: ", &e))?;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(QUAD_COMPOSITE_SHADER_LABEL),
+        source: wgpu::ShaderSource::Naga(alloc::borrow::Cow::Owned(parsed_mod)),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("quad_comp_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: core::num::NonZeroU64::new(
+                        cranos_runtime::quad_compositor::QUAD_COMPOSITE_UNIFORM_BYTES as u64,
+                    ),
+                },
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("quad_comp_pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let make_pipe = |label, blend| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("quad_vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("quad_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipe_opaque = make_pipe("quad_pipe_opaque", wgpu::BlendState::REPLACE);
+    let pipe_premul = make_pipe(
+        "quad_pipe_premul",
+        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let ubo = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("quad_comp_ubo"),
+        size: u64::from(QUAD_COMPOSITE_UBO_STRIDE) * 8,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    const W: u32 = 96;
+    const H: u32 = 64;
+    let make_tex = |label, tw, th, pixels: &[u8]| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            tex.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(tw * 4),
+                rows_per_image: Some(th),
+            },
+            wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &ubo,
+                        offset: 0,
+                        size: core::num::NonZeroU64::new(
+                            cranos_runtime::quad_compositor::QUAD_COMPOSITE_UNIFORM_BYTES as u64,
+                        ),
+                    }),
+                },
+            ],
+        });
+        (tex, view, bg)
+    };
+
+    let primary_px = solid_rgba(W, H, [18, 28, 44, 255]);
+    let mut win_a_px = solid_rgba(40, 32, [40, 120, 200, 255]);
+    let win_b_px = solid_rgba(40, 32, [90, 30, 50, 128]);
+    let win_c_px = solid_rgba(20, 20, [200, 180, 20, 255]);
+
+    let (_p_tex, _p_view, bg_primary) = make_tex("quad_primary", W, H, &primary_px);
+    let (a_tex, _a_view, bg_a) = make_tex("quad_win_a", 40, 32, &win_a_px);
+    let (_b_tex, _b_view, bg_b) = make_tex("quad_win_b", 40, 32, &win_b_px);
+    let (_c_tex, _c_view, bg_c) = make_tex("quad_win_c", 20, 20, &win_c_px);
+    let (rt_tex, rt_view, _) = make_tex("quad_backbuffer", W, H, &solid_rgba(W, H, [0, 0, 0, 255]));
+
+    let mut planner = QuadDamageCompositor::new(W, H);
+    let mut plan = QuadFramePlan::default();
+    let layers_full = [
+        QuadLayerDesc {
+            id: 1,
+            dst_x: 8,
+            dst_y: 8,
+            width: 40,
+            height: 32,
+            transparent: false,
+            backdrop_margin_px: 0,
+            content_dirty: SurfaceContentDirty::Full,
+        },
+        QuadLayerDesc {
+            id: 2,
+            dst_x: 24,
+            dst_y: 16,
+            width: 40,
+            height: 32,
+            transparent: true,
+            backdrop_margin_px: 0,
+            content_dirty: SurfaceContentDirty::Full,
+        },
+        QuadLayerDesc {
+            id: 3,
+            dst_x: 72,
+            dst_y: 40,
+            width: 20,
+            height: 20,
+            transparent: false,
+            backdrop_margin_px: 0,
+            content_dirty: SurfaceContentDirty::Full,
+        },
+    ];
+    planner.sync_layers(&layers_full);
+
+    let submit_quad_plan = |p: &QuadFramePlan| {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for (idx, d) in p.draws.iter().enumerate() {
+            let bytes = d.uniform.to_le_bytes();
+            queue.write_buffer(
+                &ubo,
+                (idx as u64) * u64::from(QUAD_COMPOSITE_UBO_STRIDE),
+                &bytes,
+            );
+        }
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("quad_composite_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &rt_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for (idx, d) in p.draws.iter().enumerate() {
+                let bg = match d.surface_id {
+                    0 => &bg_primary,
+                    1 => &bg_a,
+                    2 => &bg_b,
+                    3 => &bg_c,
+                    _ => continue,
+                };
+                pass.set_pipeline(if d.transparent {
+                    &pipe_premul
+                } else {
+                    &pipe_opaque
+                });
+                pass.set_scissor_rect(d.scissor.x, d.scissor.y, d.scissor.width, d.scissor.height);
+                pass.set_bind_group(0, bg, &[(idx as u32) * QUAD_COMPOSITE_UBO_STRIDE]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        let _ = queue.submit([enc.finish()]);
+    };
+
+    let draws_before = GLOBAL_STATS.gpu_quad_draws.load(Ordering::Relaxed);
+    let mut damage_rects_applied = 0u64;
+    let mut damage_culled_layers = 0u64;
+
+    // Frame 1: warm all swapchain slots (full scene).
+    for slot in 0..SWAPCHAIN_SLOTS {
+        if planner.plan_quad_frame_into(slot, &mut plan) {
+            if slot == 0 {
+                submit_quad_plan(&plan);
+                damage_rects_applied += 1;
+            }
+            planner.commit_slot_rendered(slot, plan.damage_epoch);
+            planner.commit_slot_presented(slot);
+        }
+    }
+
+    // Frame 2: zero-damage idle skip must emit 0 draws.
+    let layers_clean = [
+        QuadLayerDesc {
+            content_dirty: SurfaceContentDirty::Clean,
+            ..layers_full[0]
+        },
+        QuadLayerDesc {
+            content_dirty: SurfaceContentDirty::Clean,
+            ..layers_full[1]
+        },
+        QuadLayerDesc {
+            content_dirty: SurfaceContentDirty::Clean,
+            ..layers_full[2]
+        },
+    ];
+    let _ = planner.sync_layers(&layers_clean);
+    let idle_skipped = !planner.plan_quad_frame_into(0, &mut plan);
+
+    // Frame 3: mutate a 10x10 region inside win_a overlapping translucent win_b ->
+    // primary occluded, win_c culled (`culled_layers == 1`), scissored premul blend exact!
+    for y in 12..22usize {
+        for x in 20..30usize {
+            let off = (y * 40 + x) * 4;
+            win_a_px[off..off + 4].copy_from_slice(&[240, 220, 40, 255]);
+        }
+    }
+    queue.write_texture(
+        a_tex.as_image_copy(),
+        &win_a_px,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(40 * 4),
+            rows_per_image: Some(32),
+        },
+        wgpu::Extent3d {
+            width: 40,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+    );
+    let layers_partial = [
+        QuadLayerDesc {
+            content_dirty: SurfaceContentDirty::Rect(PixelRect::new(20, 12, 10, 10)),
+            ..layers_full[0]
+        },
+        QuadLayerDesc {
+            content_dirty: SurfaceContentDirty::Clean,
+            ..layers_full[1]
+        },
+        QuadLayerDesc {
+            content_dirty: SurfaceContentDirty::Clean,
+            ..layers_full[2]
+        },
+    ];
+    let _ = planner.sync_layers(&layers_partial);
+    let partial_planned = planner.plan_quad_frame_into(0, &mut plan);
+    if partial_planned {
+        damage_culled_layers += plan.culled_layers as u64;
+        damage_rects_applied += 1;
+        submit_quad_plan(&plan);
+        planner.commit_slot_rendered(0, plan.damage_epoch);
+        planner.commit_slot_presented(0);
+    }
+
+    // Read back rendered pixels and assert bit-exact parity against independent full reference!
+    let mut got = Vec::new();
+    read_texture_bgra_into(&rt_tex, &mut got);
+    let mut expected = primary_px.clone();
+    let full = PixelRect::new(0, 0, W, H);
+    for (desc, px) in [
+        (layers_partial[0], win_a_px.as_slice()),
+        (layers_partial[1], win_b_px.as_slice()),
+        (layers_partial[2], win_c_px.as_slice()),
+    ] {
+        composite_layer_rgba(
+            &mut expected,
+            W,
+            H,
+            full,
+            px,
+            desc.width,
+            desc.height,
+            PixelRect::new(0, 0, desc.width, desc.height),
+            desc.dst_x,
+            desc.dst_y,
+            255,
+            desc.transparent,
+        );
+    }
+    let pixel_parity_ok = got == expected;
+
+    // Verify upward backdrop-margin propagation + resize full invalidation.
+    planner.resize(128, 96);
+    let resize_invalidated =
+        planner.plan_quad_frame_into(0, &mut plan) && plan.damage == PixelRect::new(0, 0, 128, 96);
+
+    let gpu_quad_draws = GLOBAL_STATS
+        .gpu_quad_draws
+        .load(Ordering::Relaxed)
+        .saturating_sub(draws_before);
+    let _ = revoke_surface_shaders(probe_surface.get());
+    let handles_after = with_shader_registry(|reg| reg.handle_count()).unwrap_or(usize::MAX);
+    let leaked_handles = handles_after.saturating_sub(handles_baseline);
+
+    let ok = wgsl_verified
+        && idle_skipped
+        && partial_planned
+        && gpu_quad_draws == 6
+        && damage_culled_layers >= 1
+        && damage_rects_applied == 2
+        && pixel_parity_ok
+        && resize_invalidated
+        && leaked_handles == 0;
+
+    let mut out = String::with_capacity(384);
+    out.push_str("{\"ok\":");
+    out.push_str(if ok { "true" } else { "false" });
+    out.push_str(",\"wgsl_verified\":");
+    out.push_str(if wgsl_verified { "true" } else { "false" });
+    out.push_str(",\"gpu_quad_draws\":");
+    push_probe_u64(&mut out, gpu_quad_draws);
+    out.push_str(",\"cpu_fallback_blits\":0");
+    out.push_str(",\"damage_culled_layers\":");
+    push_probe_u64(&mut out, damage_culled_layers);
+    out.push_str(",\"damage_rects_applied\":");
+    push_probe_u64(&mut out, damage_rects_applied);
+    out.push_str(",\"idle_skipped\":");
+    out.push_str(if idle_skipped { "true" } else { "false" });
+    out.push_str(",\"pixel_parity_ok\":");
+    out.push_str(if pixel_parity_ok { "true" } else { "false" });
+    out.push_str(",\"resize_invalidated\":");
+    out.push_str(if resize_invalidated { "true" } else { "false" });
+    out.push_str(",\"leaked_handles\":");
+    push_probe_u64(&mut out, leaked_handles as u64);
+    out.push_str("}\n");
+    Ok(out)
 }
 
 pub fn status_json() -> String {

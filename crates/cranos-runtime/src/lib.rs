@@ -37,6 +37,7 @@ pub mod color_management_policy;
 pub mod compiler_differential;
 pub mod compose_shell_files_hotpath;
 pub mod compositor;
+pub mod quad_compositor;
 pub mod config_backup_policy;
 pub mod container_mount_policy;
 pub mod container_net_firewall;

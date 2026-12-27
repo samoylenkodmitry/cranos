@@ -394,7 +394,11 @@ impl StoredGuest {
 
     /// A container changed these pages after its start.
     pub(super) fn learn(&self, changed: PageSet) {
-        self.start_pages.lock().learn(changed);
+        let mut pages = self.start_pages.lock();
+        if !disk::has_pages() {
+            pages.save_again();
+        }
+        pages.learn(changed);
     }
 
     /// # Safety

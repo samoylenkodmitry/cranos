@@ -151,6 +151,11 @@ pub(in crate::svm_uefi) fn save_pages() {
     });
 }
 
+/// The disk has the last list of pages or gets it now. A save can fail, for example without a free place.
+pub(super) fn has_pages() -> bool {
+    save::time_left_ns(WINDOWS_PAGES).is_some() || save::is_saved(WINDOWS_PAGES)
+}
+
 /// The pages for the stored guest with this record. Without them the first containers copy each page at its first write.
 async fn load_pages(record: &[u8; 32], urgent: impl Fn() -> bool) -> Option<PageSet> {
     let check = async |_: &[u8], bytes: usize| crate::vm_snapshot_host::has_room(bytes).map_err(|_| FULL);

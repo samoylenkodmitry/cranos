@@ -125,6 +125,15 @@ def store_and_save(cranos: Cranos, count: int, **options) -> tuple[Run, dict]:
     return base, cranos.call("/vm/uefi/stored?hash=1")
 
 
+def teach(computer: Computer, cranos: Cranos, base: Run) -> int:
+    """CranOS looks at the pages of a container without a picture 30 s after its start. Then they go to the drive."""
+    one = Run(cranos, base)
+    one.until(lambda _: cranos.call("/vm/uefi/stored")["start_pages"], 60)
+    cranos.stop()
+    computer.wait_for_log("persisted 'base:@windows-pages'", 30)
+    return cranos.call("/vm/uefi/stored")["start_pages"]
+
+
 def wait_until_saved(cranos: Cranos) -> None:
     begin = time.monotonic()
     while (stored := cranos.call("/vm/uefi/stored"))["disk"] != "saved":
@@ -172,12 +181,7 @@ def unlock(computer: Computer) -> None:
 def exercise(computer: Computer) -> None:
     with computer.on() as cranos:
         base, stored = store_and_save(cranos, 8)
-        # CranOS looks at the pages of a container without a picture 30 s after its start.
-        one = Run(cranos, base)
-        one.until(lambda _: cranos.call("/vm/uefi/stored")["start_pages"], 60)
-        cranos.stop()
-        computer.wait_for_log("persisted 'base:@windows-pages'", 30)
-        pages = cranos.call("/vm/uefi/stored")["start_pages"]
+        pages = teach(computer, cranos, base)
     check_drive(computer)
     print("PASS the drive holds the guest only encrypted", flush=True)
 
@@ -189,10 +193,12 @@ def exercise(computer: Computer) -> None:
     computer.variables.rename(computer.tmp / "old.fd")
     with computer.on() as cranos:
         base, stored = store_and_save(cranos, 12)
+        assert not cranos.call("/vm/uefi/stored")["start_pages"], "these pages belong to the copy without a key"
+        pages = teach(computer, cranos, base)
     assert "this computer has no key for it" in computer.log, "the log does not name the reason"
     with computer.on() as cranos:
         goes_on(cranos, base, stored)
-        assert not cranos.call("/vm/uefi/stored")["start_pages"], "these pages belong to the copy without a key"
+        assert cranos.call("/vm/uefi/stored")["start_pages"] == pages, "the drive has other pages"
     print("PASS a computer without the key makes a new copy", flush=True)
 
     change_one_byte(computer.data)

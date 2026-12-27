@@ -1098,7 +1098,7 @@ impl<'a> SmpShared<'a> {
             && let Some(line) = self.start.line()
         {
             crate::kprintln!("[start] {line}");
-            if let Some(line) = self.start.stops() {
+            for line in [self.start.stops(), self.start.waits()].into_iter().flatten() {
                 crate::kprintln!("[start] {line}");
             }
         }
@@ -2321,6 +2321,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         local_exits.inc(ExitStat::HaltWake);
                         continue;
                     }
+                    shared.start.sleeps(vcpu_id as u8, crate::cpu::now_nanos);
                     if let Some(ap_idx) = pool_ap_idx
                         && (pool::needs_worker(check_now) || pool::is_worker_draining_fast(ap_idx))
                     {
@@ -2460,6 +2461,8 @@ pub(super) unsafe fn run_vcpu_slice(
             if let Some((stop, left)) = stopped.take() {
                 shared.start.answered(stop, shared.ns_between(left, entered));
             }
+            let event = || Some(rd_u64(v, VMCB_EVENTINJ)).filter(|event| event & (1 << 31) != 0).map(|event| event as u8);
+            shared.start.works(vcpu_id as u8, event, crate::cpu::now_nanos);
             run_vmrun_with_state(
                 v,
                 ap.host_vmcb_pa,

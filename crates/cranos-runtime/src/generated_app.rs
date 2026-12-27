@@ -1296,6 +1296,10 @@ impl Drop for PreviewServices {
 pub trait AppHost {
     fn now_ms(&self) -> u64;
     fn rights(&self) -> &AppRights;
+    /// Returns the live caller's `InstanceId` when running inside a spawned instance.
+    fn caller_instance(&self) -> Option<InstanceId> {
+        None
+    }
     fn read_sensor(&self, sensor: Sensor) -> Result<Option<u32>, PreviewDiagnostic>;
     fn read_task_value(&self, task: &str, field: &str) -> Result<Option<u32>, PreviewDiagnostic>;
     fn schedule_timer(&mut self, interval_ms: u64) -> Result<u64, PreviewDiagnostic>;
@@ -1314,6 +1318,16 @@ pub trait AppHost {
         id: ActionId,
         caller: ActionCaller,
     ) -> Result<(), PreviewDiagnostic>;
+    /// Invokes a granted action by `ActionId` with an optional string argument.
+    fn invoke_action_with_arg(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        arg: Option<&str>,
+    ) -> Result<(), PreviewDiagnostic> {
+        let _ = arg;
+        self.invoke_action(id, caller)
+    }
     fn stage_write(&mut self, path: &str, content: &str) -> Result<(), PreviewDiagnostic>;
 }
 
@@ -1423,6 +1437,97 @@ pub trait LiveActionSink {
         id: ActionId,
         caller: ActionCaller,
     ) -> Result<(), PreviewDiagnostic>;
+
+    /// Invokes a granted action by `ActionId` with an optional string argument.
+    fn invoke_action_with_arg(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        arg: Option<&str>,
+    ) -> Result<(), PreviewDiagnostic> {
+        let _ = arg;
+        self.invoke_action(id, caller)
+    }
+}
+
+struct QueuedActionCall {
+    id: ActionId,
+    caller: ActionCaller,
+    arg: Option<String>,
+}
+
+#[derive(Default)]
+struct ActionCallQueue {
+    calls: Vec<QueuedActionCall>,
+}
+
+impl LiveActionSink for ActionCallQueue {
+    fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+    ) -> Result<(), PreviewDiagnostic> {
+        self.calls.push(QueuedActionCall {
+            id,
+            caller,
+            arg: None,
+        });
+        Ok(())
+    }
+
+    fn invoke_action_with_arg(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        arg: Option<&str>,
+    ) -> Result<(), PreviewDiagnostic> {
+        self.calls.push(QueuedActionCall {
+            id,
+            caller,
+            arg: arg.map(String::from),
+        });
+        Ok(())
+    }
+}
+
+const MAX_ACTION_CALL_DEPTH: usize = 4;
+
+struct RecursiveInvokeCtx<'a, 'b> {
+    tasks: &'a mut TaskRegistry,
+    evaluator: &'a mut dyn AppEvaluator,
+    now_ms: u64,
+    telemetry: &'a dyn LiveTelemetry,
+    save_task: &'b mut dyn FnMut(&str) -> TaskResult<()>,
+    active_stack: [ActionId; MAX_ACTION_CALL_DEPTH],
+    active_len: usize,
+}
+
+impl RecursiveInvokeCtx<'_, '_> {
+    fn contains(&self, id: ActionId) -> bool {
+        self.active_stack[..self.active_len].contains(&id)
+    }
+
+    fn push(&mut self, id: ActionId) -> Result<(), PreviewDiagnostic> {
+        if self.contains(id) {
+            return Err(PreviewDiagnostic::interaction(
+                None,
+                "[resource_limit] cyclic cross-app action invocation detected",
+            ));
+        }
+        if self.active_len >= MAX_ACTION_CALL_DEPTH {
+            return Err(PreviewDiagnostic::interaction(
+                None,
+                "[resource_limit] cross-app action recursion depth exceeded",
+            ));
+        }
+        self.active_stack[self.active_len] = id;
+        self.active_len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) {
+        self.active_len = self.active_len.saturating_sub(1);
+    }
 }
 
 /// Host services bound to a real running instance with per-instance `Grant`s.
@@ -1443,6 +1548,10 @@ impl AppHost for LiveInstanceHost<'_, '_, '_> {
 
     fn rights(&self) -> &AppRights {
         self.rights
+    }
+
+    fn caller_instance(&self) -> Option<InstanceId> {
+        self.life.status().instance_id()
     }
 
     fn read_sensor(&self, sensor: Sensor) -> Result<Option<u32>, PreviewDiagnostic> {
@@ -1527,9 +1636,18 @@ impl AppHost for LiveInstanceHost<'_, '_, '_> {
         id: ActionId,
         caller: ActionCaller,
     ) -> Result<(), PreviewDiagnostic> {
+        self.invoke_action_with_arg(id, caller, None)
+    }
+
+    fn invoke_action_with_arg(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        arg: Option<&str>,
+    ) -> Result<(), PreviewDiagnostic> {
         let verified = self.grants.resolve_action(self.life, id)?;
         if let Some(sink) = self.action_sink.as_deref_mut() {
-            sink.invoke_action(verified, caller)
+            sink.invoke_action_with_arg(verified, caller, arg)
         } else {
             Ok(())
         }
@@ -1862,6 +1980,13 @@ pub enum AppActionTarget {
         handler: String,
         arg: Option<String>,
     },
+    PeriodicSampler {
+        app_name: String,
+        handler: String,
+        arg: Option<String>,
+        interval_ms: u64,
+        open_surface: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1912,6 +2037,15 @@ pub enum ActionDispatchResult {
         instance: InstanceId,
         return_val: StateValue,
         frame: EvaluatedFrame,
+    },
+    PeriodicSampler {
+        action_id: ActionId,
+        caller: ActionCaller,
+        instance: InstanceId,
+        surface: Option<SurfaceId>,
+        timer_id: u64,
+        reused_sampler: bool,
+        active_samplers: usize,
     },
 }
 
@@ -2745,6 +2879,72 @@ impl AppRegistry {
         Self::invoke_instance_in(&mut self.instances, req, evaluator, telemetry, action_sink)
     }
 
+    /// Invokes a control strictly by immutable `(InstanceId, SurfaceId)` and dispatches any
+    /// cross-app `invoke_action(...)` calls triggered by that control under
+    /// `ActionCaller::GeneratedApp(req.instance)`, enforcing per-instance action grants,
+    /// cycle detection, and recursion depth limits.
+    pub fn invoke_instance_with_actions(
+        &mut self,
+        req: InstanceControlInvoke<'_>,
+        env: ActionInvokeEnv<'_>,
+        mut save_task: impl FnMut(&str) -> TaskResult<()>,
+    ) -> Result<(EvaluatedFrame, Vec<ActionDispatchResult>), PreviewDiagnostic> {
+        let mut queue = ActionCallQueue::default();
+        let frame = Self::invoke_instance_in(
+            &mut self.instances,
+            req,
+            env.evaluator,
+            env.telemetry,
+            Some(&mut queue),
+        )?;
+        let mut dispatched = Vec::with_capacity(queue.calls.len());
+        let mut ctx = RecursiveInvokeCtx {
+            tasks: env.tasks,
+            evaluator: env.evaluator,
+            now_ms: env.now_ms,
+            telemetry: env.telemetry,
+            save_task: &mut save_task,
+            active_stack: [ActionId(0); MAX_ACTION_CALL_DEPTH],
+            active_len: 0,
+        };
+        for call in queue.calls {
+            let res =
+                self.invoke_action_recursive(call.id, call.caller, call.arg.as_deref(), &mut ctx)?;
+            dispatched.push(res);
+        }
+        Ok((frame, dispatched))
+    }
+
+    /// Returns the number of active non-cancelled periodic sampler timers for `(app_name, handler)`
+    /// across all currently running instances of `app_name`.
+    pub fn active_sampler_count(&self, app_name: &str, handler: &str) -> usize {
+        let Some(app_id) = self.apps.iter().find(|a| a.name == app_name).map(|a| a.id) else {
+            return 0;
+        };
+        Self::count_active_samplers(&self.instances, app_id, handler)
+    }
+
+    fn count_active_samplers(
+        instances: &[RunningAppInstance],
+        app_id: AppId,
+        handler: &str,
+    ) -> usize {
+        instances
+            .iter()
+            .filter(|inst| inst.app_id == app_id && inst.instance_id().is_some())
+            .map(|inst| {
+                inst.timers
+                    .iter()
+                    .filter(|t| {
+                        !t.cancelled
+                            && inst.life.resolve(t.grant).is_some()
+                            && t.handler.as_deref() == Some(handler)
+                    })
+                    .count()
+            })
+            .sum()
+    }
+
     fn invoke_instance_in(
         instances: &mut [RunningAppInstance],
         req: InstanceControlInvoke<'_>,
@@ -2805,8 +3005,25 @@ impl AppRegistry {
         arg: Option<&str>,
         now_ms: u64,
     ) -> Result<u64, PreviewDiagnostic> {
-        let inst = self
-            .instances
+        Self::schedule_instance_timer_in(
+            &mut self.instances,
+            instance,
+            interval_ms,
+            handler,
+            arg,
+            now_ms,
+        )
+    }
+
+    fn schedule_instance_timer_in(
+        instances: &mut [RunningAppInstance],
+        instance: InstanceId,
+        interval_ms: u64,
+        handler: &str,
+        arg: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, PreviewDiagnostic> {
+        let inst = instances
             .iter_mut()
             .find(|i| i.instance_id() == Some(instance))
             .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
@@ -3027,6 +3244,22 @@ impl AppRegistry {
             return Ok(task_action_id);
         }
 
+        if let AppActionTarget::PeriodicSampler {
+            ref handler,
+            interval_ms,
+            ..
+        } = target
+        {
+            if interval_ms == 0 {
+                return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+            }
+            if handler.trim().is_empty() {
+                return Err(PreviewDiagnostic::first_frame(
+                    "periodic timer handler cannot be empty",
+                ));
+            }
+        }
+
         if let Some(existing) = self.actions.iter_mut().find(|a| a.key == key) {
             existing.title.clear();
             existing.title.push_str(title);
@@ -3043,8 +3276,8 @@ impl AppRegistry {
         Ok(id)
     }
 
-    /// Invoke any declared action by stable `ActionId`. Task actions reuse an existing
-    /// running sampler instead of spawning duplicate samplers across callers.
+    /// Invoke any declared action by stable `ActionId`. Task and periodic-sampler actions
+    /// reuse an existing running sampler instead of spawning duplicate samplers across callers.
     pub fn invoke_action(
         &mut self,
         id: ActionId,
@@ -3052,16 +3285,92 @@ impl AppRegistry {
         env: ActionInvokeEnv<'_>,
         save_task: impl FnOnce(&str) -> TaskResult<()>,
     ) -> Result<ActionDispatchResult, PreviewDiagnostic> {
-        let action = self
-            .actions
-            .iter()
-            .find(|a| a.id == id)
-            .ok_or_else(|| PreviewDiagnostic::commit("unknown action id"))?;
-        match &action.target {
+        let mut save_once = Some(save_task);
+        self.invoke_action_with_arg(id, caller, None, env, |src| {
+            if let Some(f) = save_once.take() {
+                f(src)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Invoke any declared action by stable `ActionId` with an optional caller argument override.
+    pub fn invoke_action_with_arg(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        arg_override: Option<&str>,
+        env: ActionInvokeEnv<'_>,
+        mut save_task: impl FnMut(&str) -> TaskResult<()>,
+    ) -> Result<ActionDispatchResult, PreviewDiagnostic> {
+        let mut ctx = RecursiveInvokeCtx {
+            tasks: env.tasks,
+            evaluator: env.evaluator,
+            now_ms: env.now_ms,
+            telemetry: env.telemetry,
+            save_task: &mut save_task,
+            active_stack: [ActionId(0); MAX_ACTION_CALL_DEPTH],
+            active_len: 0,
+        };
+        self.invoke_action_recursive(id, caller, arg_override, &mut ctx)
+    }
+
+    /// Invokes a published `ActionId` on behalf of a running generated app instance, verifying
+    /// that `caller_instance` is running and holds an active grant for `id` before dispatching.
+    pub fn invoke_action_from_instance(
+        &mut self,
+        caller_instance: InstanceId,
+        id: ActionId,
+        arg_override: Option<&str>,
+        env: ActionInvokeEnv<'_>,
+        save_task: impl FnMut(&str) -> TaskResult<()>,
+    ) -> Result<ActionDispatchResult, PreviewDiagnostic> {
+        let verified = {
+            let caller_inst = self
+                .instances
+                .iter()
+                .find(|i| i.instance_id() == Some(caller_instance))
+                .ok_or_else(|| PreviewDiagnostic::rights("caller instance is not running"))?;
+            let grants = caller_inst
+                .grants
+                .as_ref()
+                .ok_or_else(|| PreviewDiagnostic::rights("caller instance grants revoked"))?;
+            grants.resolve_action(&caller_inst.life, id)?
+        };
+        self.invoke_action_with_arg(
+            verified,
+            ActionCaller::GeneratedApp(caller_instance),
+            arg_override,
+            env,
+            save_task,
+        )
+    }
+
+    fn invoke_action_recursive(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        arg_override: Option<&str>,
+        ctx: &mut RecursiveInvokeCtx<'_, '_>,
+    ) -> Result<ActionDispatchResult, PreviewDiagnostic> {
+        ctx.push(id)?;
+        let action_idx = match self.actions.iter().position(|a| a.id == id) {
+            Some(idx) => idx,
+            None => {
+                ctx.pop();
+                return Err(PreviewDiagnostic::commit("unknown action id"));
+            }
+        };
+
+        let mut nested_calls = Vec::new();
+        let outcome = (|| match &self.actions[action_idx].target {
             AppActionTarget::TaskSampler { open_surface, .. } => {
-                let launch = env
+                let launch = ctx
                     .tasks
-                    .invoke_action(id, caller, *open_surface, env.now_ms, save_task)
+                    .invoke_action(id, caller, *open_surface, ctx.now_ms, |src| {
+                        (ctx.save_task)(src)
+                    })
                     .map_err(PreviewDiagnostic::commit)?;
                 Ok(ActionDispatchResult::Task(launch))
             }
@@ -3077,9 +3386,12 @@ impl AppRegistry {
                     .ok_or_else(|| compose_app_not_found_err(app_name))?
                     .id;
                 if *singleton
-                    && let Some(idx) = self.instances.iter().position(|i| i.app_id == app_id)
+                    && let Some(idx) = self
+                        .instances
+                        .iter()
+                        .position(|i| i.app_id == app_id && i.instance_id().is_some())
                 {
-                    if *open_surface {
+                    if *open_surface && self.instances[idx].surface_id().is_none() {
                         self.instances[idx].life.attach();
                     }
                     let status = self.instances[idx].life.status();
@@ -3125,8 +3437,7 @@ impl AppRegistry {
                         .id;
                     self.instances
                         .iter()
-                        .find(|i| i.app_id == app_id)
-                        .and_then(RunningAppInstance::instance_id)
+                        .find_map(|i| (i.app_id == app_id).then(|| i.instance_id()).flatten())
                         .ok_or_else(|| PreviewDiagnostic::commit("no running app instance"))?
                 };
                 let surface = self
@@ -3135,19 +3446,22 @@ impl AppRegistry {
                     .find(|i| i.instance_id() == Some(target_inst))
                     .and_then(RunningAppInstance::surface_id)
                     .ok_or_else(|| PreviewDiagnostic::commit("instance has no attached surface"))?;
+                let effective_input = arg_override.or(input.as_deref());
+                let mut queue = ActionCallQueue::default();
                 let frame = Self::invoke_instance_in(
                     &mut self.instances,
                     InstanceControlInvoke {
                         instance: target_inst,
                         surface,
                         control,
-                        input: input.as_deref(),
-                        now_ms: env.now_ms,
+                        input: effective_input,
+                        now_ms: ctx.now_ms,
                     },
-                    env.evaluator,
-                    env.telemetry,
-                    None,
+                    ctx.evaluator,
+                    ctx.telemetry,
+                    Some(&mut queue),
                 )?;
+                nested_calls = queue.calls;
                 Ok(ActionDispatchResult::AppControl {
                     action_id: id,
                     caller,
@@ -3173,10 +3487,11 @@ impl AppRegistry {
                         .id;
                     self.instances
                         .iter()
-                        .find(|i| i.app_id == app_id)
-                        .and_then(RunningAppInstance::instance_id)
+                        .find_map(|i| (i.app_id == app_id).then(|| i.instance_id()).flatten())
                         .ok_or_else(|| PreviewDiagnostic::commit("no running app instance"))?
                 };
+                let effective_arg = arg_override.or(arg.as_deref());
+                let mut queue = ActionCallQueue::default();
                 let inst = self
                     .instances
                     .iter_mut()
@@ -3187,33 +3502,34 @@ impl AppRegistry {
                     .as_ref()
                     .ok_or_else(|| PreviewDiagnostic::rights("instance grants revoked"))?;
                 let mut host = LiveInstanceHost {
-                    now_ms: env.now_ms,
+                    now_ms: ctx.now_ms,
                     life: &inst.life,
                     rights: &inst.rights,
                     grants,
                     timers: &mut inst.timers,
-                    telemetry: env.telemetry,
-                    action_sink: None,
+                    telemetry: ctx.telemetry,
+                    action_sink: Some(&mut queue),
                 };
-                env.evaluator
+                ctx.evaluator
                     .bind_revision(inst.app_id, inst.current_revision.id);
-                let outcome = (|| {
-                    let return_val = env.evaluator.invoke_action_handler(
+                let run_res = (|| {
+                    let return_val = ctx.evaluator.invoke_action_handler(
                         &inst.current_revision.code,
                         handler,
-                        arg.as_deref(),
+                        effective_arg,
                         &mut inst.state,
                         &mut host,
                     )?;
-                    let frame = env.evaluator.eval_frame(
+                    let frame = ctx.evaluator.eval_frame(
                         &inst.current_revision.code,
                         &mut inst.state,
                         &mut host,
                     )?;
                     Ok((return_val, frame))
                 })();
-                env.evaluator.unbind_revision();
-                let (return_val, frame) = outcome?;
+                ctx.evaluator.unbind_revision();
+                let (return_val, frame) = run_res?;
+                nested_calls = queue.calls;
                 Ok(ActionDispatchResult::ScriptAction {
                     action_id: id,
                     caller,
@@ -3222,6 +3538,144 @@ impl AppRegistry {
                     frame,
                 })
             }
-        }
+            AppActionTarget::PeriodicSampler {
+                app_name,
+                handler,
+                arg,
+                interval_ms,
+                open_surface,
+            } => {
+                let interval_ms = *interval_ms;
+                let open_surface = *open_surface;
+                if interval_ms == 0 {
+                    return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+                }
+                if handler.trim().is_empty() {
+                    return Err(PreviewDiagnostic::first_frame(
+                        "periodic timer handler cannot be empty",
+                    ));
+                }
+                let (app_id, allow_timers) = self
+                    .apps
+                    .iter()
+                    .find(|a| a.name == *app_name)
+                    .map(|a| (a.id, a.rights.allow_timers))
+                    .ok_or_else(|| compose_app_not_found_err(app_name))?;
+                if !allow_timers {
+                    return Err(PreviewDiagnostic::rights("timer permission not granted"));
+                }
+                let effective_arg = arg_override.or(arg.as_deref());
+                if let Some((idx, timer_id)) =
+                    self.instances.iter().enumerate().find_map(|(idx, inst)| {
+                        if inst.app_id != app_id
+                            || inst.instance_id().is_none()
+                            || inst.grants.is_none()
+                        {
+                            return None;
+                        }
+                        let tid = inst
+                            .timers
+                            .iter()
+                            .find(|t| {
+                                !t.cancelled
+                                    && inst.life.resolve(t.grant).is_some()
+                                    && t.interval_ms == interval_ms
+                                    && t.handler.as_deref() == Some(handler.as_str())
+                                    && t.arg.as_deref() == effective_arg
+                            })
+                            .map(|t| t.id)?;
+                        Some((idx, tid))
+                    })
+                {
+                    if open_surface && self.instances[idx].surface_id().is_none() {
+                        self.instances[idx].life.attach();
+                    }
+                    let status = self.instances[idx].life.status();
+                    let active_samplers =
+                        Self::count_active_samplers(&self.instances, app_id, handler);
+                    return Ok(ActionDispatchResult::PeriodicSampler {
+                        action_id: id,
+                        caller,
+                        instance: status.instance_id().unwrap(),
+                        surface: status.surface_id(),
+                        timer_id,
+                        reused_sampler: true,
+                        active_samplers,
+                    });
+                }
+                let target_inst = if let Some(inst_id) = self
+                    .instances
+                    .iter()
+                    .find_map(|i| (i.app_id == app_id).then(|| i.instance_id()).flatten())
+                {
+                    if open_surface
+                        && let Some(inst) = self
+                            .instances
+                            .iter_mut()
+                            .find(|i| i.instance_id() == Some(inst_id))
+                        && inst.surface_id().is_none()
+                    {
+                        inst.life.attach();
+                    }
+                    inst_id
+                } else {
+                    let status = Self::spawn_instance_from(
+                        &self.apps,
+                        &mut self.instances,
+                        app_name,
+                        None,
+                        open_surface,
+                    )?;
+                    status.instance_id().unwrap()
+                };
+                let timer_id = Self::schedule_instance_timer_in(
+                    &mut self.instances,
+                    target_inst,
+                    interval_ms,
+                    handler,
+                    effective_arg,
+                    ctx.now_ms,
+                )?;
+                let surface = self
+                    .instances
+                    .iter()
+                    .find(|i| i.instance_id() == Some(target_inst))
+                    .and_then(RunningAppInstance::surface_id);
+                let active_samplers = Self::count_active_samplers(&self.instances, app_id, handler);
+                Ok(ActionDispatchResult::PeriodicSampler {
+                    action_id: id,
+                    caller,
+                    instance: target_inst,
+                    surface,
+                    timer_id,
+                    reused_sampler: false,
+                    active_samplers,
+                })
+            }
+        })();
+
+        let final_outcome = match outcome {
+            Ok(result) => {
+                let mut nested_err = None;
+                for nested in nested_calls {
+                    if let Err(err) = self.invoke_action_recursive(
+                        nested.id,
+                        nested.caller,
+                        nested.arg.as_deref(),
+                        ctx,
+                    ) {
+                        nested_err = Some(err);
+                        break;
+                    }
+                }
+                match nested_err {
+                    Some(err) => Err(err),
+                    None => Ok(result),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        ctx.pop();
+        final_outcome
     }
 }

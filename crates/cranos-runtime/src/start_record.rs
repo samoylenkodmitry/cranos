@@ -2,10 +2,10 @@
 //!
 //! A slow start can wait for the disk, for a processor or for the program itself. The time of the first
 //! picture alone does not tell these cases apart.
-use alloc::format;
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 /// Each step counts once, at its first time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +78,6 @@ const STOPS: [(Stop, &str); 11] = [
     (Stop::Other, "other"),
 ];
 
-/// The registers of all devices lie here. The guest has no memory at these addresses.
 const DEVICES: core::ops::Range<u64> = 0xC000_0000..0x1_0000_0000;
 
 impl Stop {
@@ -101,41 +100,86 @@ impl Stop {
     }
 }
 
-/// A record keeps this many of its longest waits.
 const WAITS: usize = 8;
-/// A shorter wait counts for the sum alone.
 const LONG_WAIT_US: u64 = 2_000;
-/// A program that looks every few milliseconds for a file still waits. A shorter work between two waits joins them.
 const SHORT_WORK_US: u64 = 500;
-/// What ended a wait when it was no interrupt.
 const NO_VECTOR: u8 = 0;
 const PICTURE: u8 = 1;
 
-/// A time in which no processor of the guest worked. The longest one is the largest number.
+#[inline]
+fn push_u64_dec(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_hex_u8_prefixed(out: &mut String, v: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("0x");
+    if v >= 16 {
+        let pair = [HEX[(v >> 4) as usize], HEX[(v & 0x0F) as usize]];
+        if let Ok(s) = core::str::from_utf8(&pair) {
+            out.push_str(s);
+        }
+    } else {
+        out.push(HEX[v as usize] as char);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Wait(u64);
 
 impl Wait {
     fn new(from_us: u64, us: u64, pieces: u64, end: u8) -> Self {
-        Self(us.min(0xFF_FFFF) << 40 | from_us.min(0x3FF_FFFF) << 14 | pieces.min(0x3F) << 8 | u64::from(end))
+        Self(
+            us.min(0xFF_FFFF) << 40
+                | from_us.min(0x3FF_FFFF) << 14
+                | pieces.min(0x3F) << 8
+                | u64::from(end),
+        )
     }
 
-    fn describe(self) -> String {
+    fn write_into(self, out: &mut String) {
         let (ms, from) = ((self.0 >> 40) / 1000, (self.0 >> 14 & 0x3FF_FFFF) / 1000);
-        let pieces = match self.0 >> 8 & 0x3F {
-            1 => String::new(),
-            0x3F => String::from(" in 63 or more pieces"),
-            pieces => format!(" in {pieces} pieces"),
-        };
-        let end = match self.0 as u8 {
-            NO_VECTOR => String::from("a step without an interrupt"),
-            PICTURE => String::from("the picture"),
+        push_u64_dec(out, ms);
+        out.push_str(" ms");
+        match self.0 >> 8 & 0x3F {
+            1 => {}
+            0x3F => out.push_str(" in 63 or more pieces"),
+            pieces => {
+                out.push_str(" in ");
+                push_u64_dec(out, pieces);
+                out.push_str(" pieces");
+            }
+        }
+        out.push_str(" from ");
+        push_u64_dec(out, from);
+        out.push_str(" until ");
+        match self.0 as u8 {
+            NO_VECTOR => out.push_str("a step without an interrupt"),
+            PICTURE => out.push_str("the picture"),
             // Linux gives its own timer this number, and the old interrupt controller the numbers from 0x30.
-            0xEC => String::from("the timer"),
-            line @ 0x30..=0x3F => format!("device {}", line - 0x30),
-            other => format!("interrupt {other:#x}"),
-        };
-        format!("{ms} ms{pieces} from {from} until {end}")
+            0xEC => out.push_str("the timer"),
+            line @ 0x30..=0x3F => {
+                out.push_str("device ");
+                push_u64_dec(out, u64::from(line - 0x30));
+            }
+            other => {
+                out.push_str("interrupt ");
+                push_hex_u8_prefixed(out, other);
+            }
+        }
     }
 }
 
@@ -148,21 +192,15 @@ pub struct StartRecord {
     read_bytes: AtomicU64,
     read_ns: AtomicU64,
     ran_ns: AtomicU64,
-    /// The number and the time of each [`Part`].
     parts: [(AtomicU64, AtomicU64); PARTS.len()],
-    /// The number and the time of the answers to each [`Stop`].
     answers: [(AtomicU64, AtomicU64); STOPS.len()],
-    /// One bit for each processor of the guest that has work.
     awake: AtomicU64,
-    /// The time at which the last processor went to sleep, or 0.
     asleep_since: AtomicU64,
     waited_ns: AtomicU64,
     waits: [AtomicU64; WAITS],
-    /// The wait that can still go on after a short work.
     last: LastWait,
 }
 
-/// Only the processor that ends a wait writes here.
 #[derive(Default)]
 struct LastWait {
     from: AtomicU64,
@@ -174,7 +212,10 @@ struct LastWait {
 
 impl StartRecord {
     pub fn new(asked_ns: u64) -> Self {
-        Self { asked: asked_ns, ..Self::default() }
+        Self {
+            asked: asked_ns,
+            ..Self::default()
+        }
     }
 
     /// Costs one load after the first time. Returns true at the first time.
@@ -200,7 +241,10 @@ impl StartRecord {
     #[inline]
     pub fn sleeps(&self, cpu: u8, now: impl FnOnce() -> u64) {
         let bit = 1 << (cpu & 63);
-        if !self.is_over() && self.awake.load(Relaxed) & bit != 0 && self.awake.fetch_and(!bit, Relaxed) == bit {
+        if !self.is_over()
+            && self.awake.load(Relaxed) & bit != 0
+            && self.awake.fetch_and(!bit, Relaxed) == bit
+        {
             self.asleep_since.store(now().max(1), Relaxed);
         }
     }
@@ -209,7 +253,10 @@ impl StartRecord {
     #[inline]
     pub fn works(&self, cpu: u8, vector: impl FnOnce() -> Option<u8>, now: impl FnOnce() -> u64) {
         let bit = 1 << (cpu & 63);
-        if !self.is_over() && self.awake.load(Relaxed) & bit == 0 && self.awake.fetch_or(bit, Relaxed) == 0 {
+        if !self.is_over()
+            && self.awake.load(Relaxed) & bit == 0
+            && self.awake.fetch_or(bit, Relaxed) == 0
+        {
             self.end_wait(now(), vector().unwrap_or(NO_VECTOR));
         }
     }
@@ -222,9 +269,10 @@ impl StartRecord {
         let (ns, last) = (now.saturating_sub(since), &self.last);
         self.waited_ns.fetch_add(ns, Relaxed);
         if since.saturating_sub(last.until.load(Relaxed)) / 1000 >= SHORT_WORK_US {
-            if let (Some(wait), Some(least)) =
-                (self.last_wait(), self.waits.iter().min_by_key(|wait| wait.load(Relaxed)))
-            {
+            if let (Some(wait), Some(least)) = (
+                self.last_wait(),
+                self.waits.iter().min_by_key(|wait| wait.load(Relaxed)),
+            ) {
                 least.fetch_max(wait, Relaxed);
             }
             last.from.store(since, Relaxed);
@@ -240,19 +288,26 @@ impl StartRecord {
     fn last_wait(&self) -> Option<u64> {
         let (last, us) = (&self.last, self.last.ns.load(Relaxed) / 1000);
         let from = last.from.load(Relaxed).saturating_sub(self.asked) / 1000;
-        (us >= LONG_WAIT_US).then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.end.load(Relaxed)).0)
+        (us >= LONG_WAIT_US)
+            .then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.end.load(Relaxed)).0)
     }
 
     /// Describes the times in which no processor of the guest worked. The longest one comes first.
     pub fn waits(&self) -> Option<String> {
         self.at(Step::Picture).filter(|_| self.asked != 0)?;
-        let mut waits: Vec<u64> = self.waits.iter().map(|wait| wait.load(Relaxed)).chain(self.last_wait()).collect();
+        let mut waits = [0u64; WAITS + 1];
+        for (dst, src) in waits[..WAITS].iter_mut().zip(&self.waits) {
+            *dst = src.load(Relaxed);
+        }
+        waits[WAITS] = self.last_wait().unwrap_or(0);
         waits.sort_unstable_by(|a, b| b.cmp(a));
-        waits.truncate(WAITS);
-        let mut line = format!("no processor worked for {} ms", self.waited_ns.load(Relaxed) / 1_000_000);
-        for (nr, wait) in waits.into_iter().filter(|wait| *wait != 0).enumerate() {
-            line += if nr == 0 { ": " } else { ", " };
-            line += &Wait(wait).describe();
+        let mut line = String::with_capacity(256);
+        line.push_str("no processor worked for ");
+        push_u64_dec(&mut line, self.waited_ns.load(Relaxed) / 1_000_000);
+        line.push_str(" ms");
+        for (nr, &wait) in waits[..WAITS].iter().filter(|&&wait| wait != 0).enumerate() {
+            line.push_str(if nr == 0 { ": " } else { ", " });
+            Wait(wait).write_into(&mut line);
         }
         Some(line)
     }
@@ -316,9 +371,18 @@ impl StartRecord {
             (time.load(Relaxed), count.load(Relaxed), name)
         });
         stops.sort_unstable_by(|a, b| b.cmp(a));
-        let mut line = String::from("work of CranOS for the stops of the guest:");
+        let mut line = String::with_capacity(256);
+        line.push_str("work of CranOS for the stops of the guest:");
         for (time, count, name) in stops.into_iter().filter(|(_, count, _)| *count != 0) {
-            line += &format!(" {name} {count} in {}.{} ms,", time / 1_000_000, time / 100_000 % 10);
+            line.push(' ');
+            line.push_str(name);
+            line.push(' ');
+            push_u64_dec(&mut line, count);
+            line.push_str(" in ");
+            push_u64_dec(&mut line, time / 1_000_000);
+            line.push('.');
+            push_u64_dec(&mut line, time / 100_000 % 10);
+            line.push_str(" ms,");
         }
         line.pop();
         Some(line)
@@ -329,23 +393,42 @@ impl StartRecord {
         let ms = |ns: u64| ns / 1_000_000;
         let after = |step| self.at(step).map(|at| ms(at.saturating_sub(self.asked)));
         let picture = after(Step::Picture).filter(|_| self.asked != 0)?;
-        let mut line = format!("first picture after {picture} ms:");
-        for (step, name) in [(Step::Runs, "guest runs"), (Step::Read, "first read"), (Step::Window, "window")] {
+        let mut line = String::with_capacity(288);
+        line.push_str("first picture after ");
+        push_u64_dec(&mut line, picture);
+        line.push_str(" ms:");
+        for (step, name) in [
+            (Step::Runs, "guest runs"),
+            (Step::Read, "first read"),
+            (Step::Window, "window"),
+        ] {
+            line.push(' ');
+            line.push_str(name);
+            line.push(' ');
             match after(step) {
-                Some(at) => line += &format!(" {name} {at},"),
-                None => line += &format!(" {name} -,"),
+                Some(at) => push_u64_dec(&mut line, at),
+                None => line.push('-'),
             }
+            line.push(',');
         }
-        line += &format!(
-            " {} reads with {} KiB took {} ms, processors worked {} ms",
-            self.reads.load(Relaxed),
-            self.read_bytes.load(Relaxed) >> 10,
-            ms(self.read_ns.load(Relaxed)),
-            ms(self.ran_ns.load(Relaxed)),
-        );
+        line.push(' ');
+        push_u64_dec(&mut line, self.reads.load(Relaxed));
+        line.push_str(" reads with ");
+        push_u64_dec(&mut line, self.read_bytes.load(Relaxed) >> 10);
+        line.push_str(" KiB took ");
+        push_u64_dec(&mut line, ms(self.read_ns.load(Relaxed)));
+        line.push_str(" ms, processors worked ");
+        push_u64_dec(&mut line, ms(self.ran_ns.load(Relaxed)));
+        line.push_str(" ms");
         for (part, name) in PARTS {
             let (count, time) = &self.parts[part as usize];
-            line += &format!(", {} {name} {} ms", count.load(Relaxed), ms(time.load(Relaxed)));
+            line.push_str(", ");
+            push_u64_dec(&mut line, count.load(Relaxed));
+            line.push(' ');
+            line.push_str(name);
+            line.push(' ');
+            push_u64_dec(&mut line, ms(time.load(Relaxed)));
+            line.push_str(" ms");
         }
         Some(line)
     }

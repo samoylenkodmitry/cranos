@@ -1576,7 +1576,7 @@ pub fn encode_packed_header_into(
 /// `(header_bytes, chunk_offsets)` so the caller can stream raw 2 MiB chunks sequentially to disk.
 pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
     let mut out = Vec::new();
-    let mut offsets = Vec::new();
+    let mut offsets = Vec::with_capacity(m.chunks.len());
     encode_header_into(m, None, &mut out, &mut offsets)?;
     Ok((out, offsets))
 }
@@ -1590,7 +1590,7 @@ pub fn encode_packed_header(
         return Err("disk snapshot payload count mismatch");
     }
     let mut out = Vec::new();
-    let mut offsets = Vec::new();
+    let mut offsets = Vec::with_capacity(m.chunks.len());
     encode_header_into(m, Some(stored), &mut out, &mut offsets)?;
     Ok((out, offsets))
 }
@@ -1791,7 +1791,7 @@ pub fn encode_disk_snapshot(
     chunk_payloads: &[&[u8]],
 ) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
-    let mut offsets = Vec::new();
+    let mut offsets = Vec::with_capacity(chunk_payloads.len());
     encode_disk_snapshot_into(m, chunk_payloads, &mut out, &mut offsets)?;
     Ok(out)
 }
@@ -2066,18 +2066,16 @@ impl SnapshotStoreIndex {
             }
             return (cursor.saturating_add(aligned_need) <= capacity_bytes).then_some(cursor);
         }
-        let mut occupied: Vec<(u64, u64)> = self
-            .slots
-            .iter()
-            .filter(|s| allow_reuse_key != Some(s.app_key.as_str()))
-            .map(|s| {
-                (
+        let mut occupied = Vec::with_capacity(self.slots.len());
+        for s in &self.slots {
+            if allow_reuse_key != Some(s.app_key.as_str()) {
+                occupied.push((
                     s.offset,
                     s.offset
                         .saturating_add(aligned_slot_size(s.byte_len, reserve)),
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         occupied.sort_unstable_by_key(|&(start, _)| start);
         let mut cursor = Self::DATA_BASE_OFFSET;
         for (start, end) in occupied {
@@ -2931,13 +2929,11 @@ impl SnapshotStoreIndex {
             self.wiping = true;
             return Some(names);
         }
-        let refused = |slot: &SnapshotStoreSlot| !rules.allows(&slot.app_key);
-        names = self
-            .slots
-            .iter()
-            .filter(|slot| refused(slot))
-            .map(|slot| slot.app_key.clone())
-            .collect();
+        for slot in &self.slots {
+            if !rules.allows(&slot.app_key) {
+                names.push(slot.app_key.clone());
+            }
+        }
         let mut off = rules.off();
         off.truncate(MAX_CLEAN_MARKS);
         let is_refused_mark = |mark: &u64| {

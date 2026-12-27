@@ -131,8 +131,6 @@ pub const COW_MAX_BUDGET_BYTES: usize = 4usize << 30;
 /// Host heap floor preserved on machines with >= 2 GiB free heap (512 MiB).
 pub const COW_HOST_RESERVE_BYTES: usize = 512usize << 20;
 const COW_MAX_CHUNK_COUNT: usize = (u32::MAX as usize) >> 8;
-/// The place of a page that the guest dropped. It reads as zeros and has no memory. No chunk has this
-/// number, see [`COW_MAX_CHUNK_COUNT`].
 const COW_DROPPED: u32 = u32::MAX;
 static COW_ZEROS: [u8; COW_PAGE_BYTES] = [0; COW_PAGE_BYTES];
 
@@ -844,7 +842,6 @@ impl CowOverlay {
         Ok(())
     }
 
-    /// Inserts or overwrites one full 4 KiB page directly into slab storage without reading backing.
     pub(crate) fn push_page(&mut self, page_idx: u64, page: &[u8; COW_PAGE_BYTES]) -> bool {
         let alloc_new_slab = |slabs: &mut CowSlabPool| -> Option<u32> {
             if slabs.free_slots() == 0 {
@@ -1007,7 +1004,11 @@ impl FrozenCowLayer {
 
     /// The pages in the order of their numbers, as ranges.
     pub fn runs(&self) -> Vec<CowRun> {
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(if self.pages.is_empty() {
+            0
+        } else {
+            self.pages.len().min(32)
+        });
         self.runs_into(&mut runs);
         runs
     }
@@ -1082,7 +1083,6 @@ pub struct CowRun {
 pub struct LayerBuilder {
     layer: CowOverlay,
     runs: Vec<CowRun>,
-    /// The next range and the next page in it.
     at: (usize, u32),
 }
 
@@ -1104,7 +1104,6 @@ impl LayerBuilder {
             .sum()
     }
 
-    /// Goes on to the next page with memory.
     fn skip(&mut self) -> Option<u64> {
         loop {
             let run = self.runs.get(self.at.0)?;
@@ -1312,8 +1311,6 @@ struct QueueState {
 }
 
 impl QueueState {
-    /// Returns true when a CQ can take one more entry. One slot always stays empty, because a
-    /// ring with `head == tail` is an empty ring.
     fn has_room(&self) -> bool {
         self.enabled && self.size >= 2 && (self.tail + 1) % self.size != self.head
     }
@@ -1324,35 +1321,20 @@ impl QueueState {
 }
 
 const MAX_IO_QUEUES: usize = 4;
-/// Maximum concurrent Asynchronous Event Requests (matches Identify Controller `AERL = 3`).
 const MAX_PENDING_AERS: usize = 4;
-/// Largest 0-based queue size (`CAP.MQES`). A ring needs two entries, so zero is invalid.
 const MQES: u32 = 63;
-/// `CSTS.CFS`: the controller hit a fatal error and waits for a reset.
 const CSTS_CFS: u32 = 1 << 1;
-/// Command Specific status "Invalid Queue Size".
 const INVALID_QUEUE_SIZE: u16 = 0x0102;
-/// Generic status "Invalid Field in Command".
 const INVALID_FIELD: u16 = 0x0002;
-/// Generic status "Data Transfer Error".
 const DATA_TRANSFER_ERROR: u16 = 0x0004;
-/// Generic status "Internal Error".
 const INTERNAL_ERROR: u16 = 0x0006;
-/// Generic status "Command Abort Requested" (NVMe 1.4c §5.1).
 const COMMAND_ABORT_REQUESTED: u16 = 0x0007;
-/// Generic status "Invalid Namespace or Format".
 const INVALID_NAMESPACE: u16 = 0x000B;
-/// Generic status "Command Sequence Error".
 const COMMAND_SEQUENCE_ERROR: u16 = 0x000C;
-/// Generic status "LBA Out of Range".
 const LBA_OUT_OF_RANGE: u16 = 0x0080;
-/// Command Specific status "Invalid Queue Identifier".
 const INVALID_QUEUE_ID: u16 = 0x0101;
-/// Command Specific status "Asynchronous Event Request Limit Exceeded".
 const AER_LIMIT_EXCEEDED: u16 = 0x0105;
-/// Command Specific status "Invalid Log Page".
 const INVALID_LOG_PAGE: u16 = 0x0109;
-/// Command Specific status "Invalid Queue Deletion".
 const INVALID_QUEUE_DELETION: u16 = 0x010C;
 
 #[derive(Clone, Copy, Debug)]
@@ -1470,26 +1452,27 @@ impl VirtualNvme {
             let mut buf = [0u8; 40];
             const PREFIX: &[u8] = b"cranos-default-ns-";
             buf[..PREFIX.len()].copy_from_slice(PREFIX);
-            ns_sectors
-                .into_iter()
-                .enumerate()
-                .map(|(i, sectors)| {
-                    let mut n = i + 1;
-                    let mut rev = [0u8; 20];
-                    let mut rpos = rev.len();
-                    loop {
-                        rpos -= 1;
-                        rev[rpos] = b'0' + (n % 10) as u8;
-                        n /= 10;
-                        if n == 0 {
-                            break;
-                        }
+            let mut out = Vec::with_capacity(ns_sectors.len());
+            for (i, sectors) in ns_sectors.into_iter().enumerate() {
+                let mut n = i + 1;
+                let mut rev = [0u8; 20];
+                let mut rpos = rev.len();
+                loop {
+                    rpos -= 1;
+                    rev[rpos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
                     }
-                    let dlen = rev.len() - rpos;
-                    buf[PREFIX.len()..PREFIX.len() + dlen].copy_from_slice(&rev[rpos..]);
-                    NvmeNamespaceSpec::from_identity(sectors, &buf[..PREFIX.len() + dlen])
-                })
-                .collect()
+                }
+                let dlen = rev.len() - rpos;
+                buf[PREFIX.len()..PREFIX.len() + dlen].copy_from_slice(&rev[rpos..]);
+                out.push(NvmeNamespaceSpec::from_identity(
+                    sectors,
+                    &buf[..PREFIX.len() + dlen],
+                ));
+            }
+            out
         };
         Self::new_namespace_specs(specs)
     }
@@ -1712,8 +1695,6 @@ impl VirtualNvme {
         (0..MAX_IO_QUEUES).for_each(|cq_idx| self.process_io(cq_idx, mem, backend));
     }
 
-    /// Writes one completion. The caller checks `has_room` before it runs the command. A failed
-    /// guest write leaves the CQ and the interrupt untouched and returns false.
     fn post_cqe<M: NvmeGuestMem>(
         cq: &mut QueueState,
         entry: CqeEntry,
@@ -2222,7 +2203,6 @@ impl VirtualNvme {
         }
     }
 
-    /// Walks NVMe PRP1 + PRP2 (single page or PRP list) transferring `data` to/from guest RAM.
     fn prp_transfer<M: NvmeGuestMem>(
         prp1: u64,
         prp2: u64,
@@ -2315,8 +2295,6 @@ impl VirtualNvme {
         true
     }
 
-    /// Runs the SQs bound to CQ `cq_idx` in turn, one command each, while the CQ has room.
-    /// A command that finds no free slot stays in its SQ until the host moves the CQ head.
     fn process_io<M: NvmeGuestMem, B: NvmeBackend>(
         &mut self,
         cq_idx: usize,

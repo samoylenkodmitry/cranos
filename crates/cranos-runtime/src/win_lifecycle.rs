@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -715,7 +715,7 @@ pub struct WindowsEnvController {
     host_file_grants_enabled: bool,
     held_desktop_keys: Vec<u32>,
     held_agent_keys: Vec<(HostWindowId, u32)>,
-    active_grants: BTreeSet<(RunId, GrantId)>,
+    active_grants: Vec<(RunId, GrantId)>,
     windows: Vec<ManagedWin32Window>,
     reconcile_windows_scratch: Vec<ManagedWin32Window>,
     requests: Vec<FileRequest>,
@@ -737,7 +737,7 @@ impl WindowsEnvController {
             host_file_grants_enabled: false,
             held_desktop_keys: Vec::new(),
             held_agent_keys: Vec::new(),
-            active_grants: BTreeSet::new(),
+            active_grants: Vec::new(),
             windows: Vec::new(),
             reconcile_windows_scratch: Vec::new(),
             requests: Vec::new(),
@@ -789,7 +789,9 @@ impl WindowsEnvController {
     }
 
     pub fn is_grant_active(&self, run_id: RunId, grant_id: GrantId) -> bool {
-        self.active_grants.contains(&(run_id, grant_id))
+        self.active_grants
+            .binary_search(&(run_id, grant_id))
+            .is_ok()
     }
 
     pub fn mark_awaiting_sign_in(&mut self) {
@@ -1025,7 +1027,10 @@ impl WindowsEnvController {
         self.next_req_id += 1;
         let grant_id = GrantId(self.next_grant_id);
         self.next_grant_id += 1;
-        self.active_grants.insert((run_id, grant_id));
+        let pair = (run_id, grant_id);
+        if let Err(pos) = self.active_grants.binary_search(&pair) {
+            self.active_grants.insert(pos, pair);
+        }
         self.requests.push(FileRequest {
             req_id,
             run_id,
@@ -1087,10 +1092,7 @@ impl WindowsEnvController {
     /// emit matching key-up releases to the Windows agent before desktop input begins.
     pub fn open_recovery_desktop(&mut self) -> Vec<(HostWindowId, u32)> {
         let releases = if matches!(self.input_owner, InputOwner::MultiWindowAgent(_)) {
-            let mut out = Vec::with_capacity(self.held_agent_keys.len());
-            out.extend(self.held_agent_keys.iter().copied());
-            self.held_agent_keys.clear();
-            out
+            core::mem::take(&mut self.held_agent_keys)
         } else {
             self.held_agent_keys.clear();
             Vec::new()
@@ -1119,7 +1121,12 @@ impl WindowsEnvController {
 
     /// Explicitly revokes a document grant (user revocation, explicit release, or settled run exit).
     pub fn revoke_grant(&mut self, run_id: RunId, grant_id: GrantId) -> bool {
-        self.active_grants.remove(&(run_id, grant_id))
+        if let Ok(pos) = self.active_grants.binary_search(&(run_id, grant_id)) {
+            self.active_grants.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     /// Explicit manual retry after an uncertain dispatch creates a brand-new `RequestId`.

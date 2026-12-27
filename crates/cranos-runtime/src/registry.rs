@@ -1154,7 +1154,10 @@ pub(crate) mod tests {
             &mut list,
         )?;
         let (step, count) = Registry::<F>::list_step(&list)?;
-        let entries: Vec<u32> = (0..count).map(|i| u32_at(&list, 4 + i * step)).collect();
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            entries.push(u32_at(&list, 4 + i * step));
+        }
         if &list[..2] != b"ri" {
             return Ok(entries);
         }

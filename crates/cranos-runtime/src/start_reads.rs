@@ -8,37 +8,34 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::ops::Range;
 
 /// CranOS asks for at most so many bytes at one time. The largest request of a guest has this size too.
 pub const PIECE: u64 = 1 << 20;
-/// Two parts with a smaller gap become one. The disk reads the gap faster than it starts a new request.
 const GAP: u64 = 32 << 10;
-/// A list ends at one of these limits.
 const MOST_PARTS: usize = 4096;
 const MOST_BYTES: u64 = 256 << 20;
-/// At most so many bytes wait for the program. The next piece waits until the program has read enough of them.
 const MOST_HELD: usize = 64 << 20;
-/// An image can hold several programs. The file of an image keeps the lists of the last ones.
 const MOST_PROGRAMS: usize = 8;
 
-/// A program reads more files and changes more memory right after its first picture. This belongs to its start.
 const AFTER_PICTURE_NS: u64 = 1_000_000_000;
-/// A start without a picture ends after this time. Its memory goes back.
 const LONGEST_START_NS: u64 = 30_000_000_000;
 
 /// The end of a start. `began` is the time of its first work, and `picture` is the time of its first picture.
 pub fn end_of_start(began: u64, picture: Option<u64>) -> u64 {
     let longest = began.saturating_add(LONGEST_START_NS);
-    picture.map_or(longest, |at| at.saturating_add(AFTER_PICTURE_NS).min(longest))
+    picture.map_or(longest, |at| {
+        at.saturating_add(AFTER_PICTURE_NS).min(longest)
+    })
 }
 
 const TITLE: &str = "cranos start reads 1";
 
 /// The number of a program in the lists of its image (FNV-1a).
 pub fn key(name: &str) -> u64 {
-    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 /// The parts of one start in the order of their first use.
@@ -59,7 +56,9 @@ fn holds(part: &Range<u64>, other: &Range<u64>) -> bool {
 impl Reads {
     /// The program read `len` bytes at `at`. A part near an earlier one joins it.
     pub fn add(&mut self, at: u64, len: usize) {
-        let Some(end) = at.checked_add(len as u64) else { return };
+        let Some(end) = at.checked_add(len as u64) else {
+            return;
+        };
         let mut new = at..end;
         if len == 0 || self.parts.iter().any(|part| holds(part, &new)) {
             return;
@@ -68,7 +67,8 @@ impl Reads {
         let mut index = 0;
         while let Some(part) = self.parts.get(index) {
             let both = part.start.min(new.start)..part.end.max(new.end);
-            let near = part.start <= new.end.saturating_add(GAP) && new.start <= part.end.saturating_add(GAP);
+            let near = part.start <= new.end.saturating_add(GAP)
+                && new.start <= part.end.saturating_add(GAP);
             if !near || size(&both) > PIECE {
                 index += 1;
                 continue;
@@ -82,7 +82,8 @@ impl Reads {
                 self.parts.remove(index);
             }
         }
-        if place.is_none() && self.parts.len() >= MOST_PARTS || self.bytes + size(&new) > MOST_BYTES {
+        if place.is_none() && self.parts.len() >= MOST_PARTS || self.bytes + size(&new) > MOST_BYTES
+        {
             // The old part stays as it was.
             self.bytes += place.map_or(0, |place| size(&self.parts[place]));
             return;
@@ -107,7 +108,6 @@ impl Reads {
         self.bytes
     }
 
-    /// So many bytes of `self` are in no part of `other`.
     fn missing_in(&self, other: &Self) -> u64 {
         let mut sorted = other.parts.clone();
         sorted.sort_unstable_by_key(|part| part.start);
@@ -115,7 +115,10 @@ impl Reads {
             let mut at = part.start;
             let mut found = 0;
             let first = sorted.partition_point(|other| other.end <= part.start);
-            for other in sorted[first..].iter().take_while(|other| other.start < part.end) {
+            for other in sorted[first..]
+                .iter()
+                .take_while(|other| other.start < part.end)
+            {
                 let from = other.start.max(at);
                 let to = other.end.min(part.end);
                 if to > from {
@@ -125,12 +128,16 @@ impl Reads {
             }
             found
         };
-        self.parts.iter().map(|part| size(part).saturating_sub(covered(part))).sum()
+        self.parts
+            .iter()
+            .map(|part| size(part).saturating_sub(covered(part)))
+            .sum()
     }
 
     /// A start that read almost the same parts as the list is no reason for a write to the disk.
     pub fn differs(&self, list: &Self) -> bool {
-        self.missing_in(list) > (self.bytes / 32).max(256 << 10) || list.missing_in(self) > (list.bytes / 4).max(1 << 20)
+        self.missing_in(list) > (self.bytes / 32).max(256 << 10)
+            || list.missing_in(self) > (list.bytes / 4).max(1 << 20)
     }
 }
 
@@ -140,7 +147,10 @@ pub struct Lists(Vec<(u64, Reads)>);
 
 impl Lists {
     pub fn get(&self, program: u64) -> Option<&Reads> {
-        self.0.iter().find(|(key, _)| *key == program).map(|(_, reads)| reads)
+        self.0
+            .iter()
+            .find(|(key, _)| *key == program)
+            .map(|(_, reads)| reads)
     }
 
     pub fn put(&mut self, program: u64, reads: Reads) {
@@ -152,12 +162,24 @@ impl Lists {
     }
 
     pub fn text(&self) -> String {
-        let mut text = String::from(TITLE);
+        let mut cap = TITLE.len() + 1;
+        for (_, reads) in &self.0 {
+            cap = cap
+                .saturating_add(26)
+                .saturating_add(reads.parts.len().saturating_mul(24));
+        }
+        let mut text = String::with_capacity(cap);
+        text.push_str(TITLE);
         text.push('\n');
         for (program, reads) in &self.0 {
-            let _ = writeln!(text, "program {program:x}");
+            text.push_str("program ");
+            push_u64_hex(&mut text, *program);
+            text.push('\n');
             for part in &reads.parts {
-                let _ = writeln!(text, "{:x} {:x}", part.start, size(part));
+                push_u64_hex(&mut text, part.start);
+                text.push(' ');
+                push_u64_hex(&mut text, size(part));
+                text.push('\n');
             }
         }
         text
@@ -183,7 +205,11 @@ impl Lists {
             let (start, len) = (number(first)?, number(second)?);
             let (_, reads) = lists.0.last_mut()?;
             reads.bytes = reads.bytes.checked_add(len)?;
-            if len == 0 || len > PIECE || reads.parts.len() >= MOST_PARTS || reads.bytes > MOST_BYTES {
+            if len == 0
+                || len > PIECE
+                || reads.parts.len() >= MOST_PARTS
+                || reads.bytes > MOST_BYTES
+            {
                 return None;
             }
             reads.parts.push(start..start.checked_add(len)?);
@@ -192,11 +218,9 @@ impl Lists {
     }
 }
 
-/// Data that waits for the program.
 struct Held {
     at: u64,
     data: Vec<u8>,
-    /// The program has not read so many bytes yet.
     unread: usize,
 }
 
@@ -205,7 +229,6 @@ impl Held {
         self.unread < self.data.len()
     }
 
-    /// The rest is probably a gap between two parts.
     fn is_finished(&self) -> bool {
         self.is_used() && self.unread as u64 <= 2 * GAP
     }
@@ -226,21 +249,29 @@ pub enum Answer {
 pub struct Ahead {
     left: VecDeque<Range<u64>>,
     asked: Option<Range<u64>>,
-    /// The program waits for the first part of `left`.
     is_wanted: bool,
     held: VecDeque<Held>,
     held_bytes: usize,
-    /// The number of answers from the memory, and their bytes.
     given: (u32, u64),
 }
 
 impl Ahead {
     /// `len` is the length of the image. A part past its end belongs to an older image.
     pub fn new(list: &Reads, len: u64) -> Self {
-        Self { left: list.parts.iter().filter(|part| part.end <= len).cloned().collect(), ..Self::default() }
+        let mut left = VecDeque::with_capacity(list.parts.len());
+        for part in &list.parts {
+            if part.end <= len {
+                left.push_back(part.clone());
+            }
+        }
+        Self {
+            left,
+            ..Self::default()
+        }
     }
 
     /// The next piece for the disk. The caller calls [`Self::came`] with the answer.
+    #[expect(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<(u64, usize)> {
         if self.asked.is_some() {
             return None;
@@ -254,15 +285,15 @@ impl Ahead {
         self.asked.as_ref().map(|part| (part.start, len))
     }
 
-    /// A finished piece leaves first. Another piece leaves only when the program waits for a part that is not
-    /// here. The storage service still has the data.
     fn make_room(&mut self, len: usize) -> bool {
         while self.held_bytes + len > MOST_HELD {
             let mut old = self.held.iter().position(Held::is_finished);
             if old.is_none() && self.is_wanted {
                 old = self.held.iter().position(Held::is_used).or(Some(0));
             }
-            let Some(old) = old.and_then(|index| self.held.remove(index)) else { return false };
+            let Some(old) = old.and_then(|index| self.held.remove(index)) else {
+                return false;
+            };
             self.held_bytes -= old.data.len();
         }
         true
@@ -271,20 +302,31 @@ impl Ahead {
     /// The disk answered the piece of [`Self::next`]. An error ends all reads of the list. The program then
     /// gets the error from its own read.
     pub fn came(&mut self, data: Option<Vec<u8>>) {
-        let Some(part) = self.asked.take() else { return };
+        let Some(part) = self.asked.take() else {
+            return;
+        };
         let Some(data) = data.filter(|data| data.len() as u64 == size(&part)) else {
             self.left.clear();
             return;
         };
         self.held_bytes += data.len();
-        self.held.push_back(Held { at: part.start, unread: data.len(), data });
+        self.held.push_back(Held {
+            at: part.start,
+            unread: data.len(),
+            data,
+        });
     }
 
     /// The program reads `len` bytes at `at`.
     pub fn read(&mut self, at: u64, len: usize) -> Answer {
-        let Some(end) = at.checked_add(len as u64) else { return Answer::None };
+        let Some(end) = at.checked_add(len as u64) else {
+            return Answer::None;
+        };
         let want = at..end;
-        let found = self.held.iter().position(|held| holds(&(held.at..held.at + held.data.len() as u64), &want));
+        let found = self
+            .held
+            .iter()
+            .position(|held| holds(&(held.at..held.at + held.data.len() as u64), &want));
         if let Some(index) = found {
             let held = &mut self.held[index];
             held.unread = held.unread.saturating_sub(len);
@@ -294,10 +336,17 @@ impl Ahead {
             if !whole {
                 return Answer::Data(held.data[from..from + len].to_vec());
             }
-            let mut data = self.held.remove(index).map(|held| held.data).unwrap_or_default();
+            let mut data = self
+                .held
+                .remove(index)
+                .map(|held| held.data)
+                .unwrap_or_default();
             self.held_bytes -= data.len();
             if data.len() != len {
-                data = data[from..from + len].to_vec();
+                if from > 0 {
+                    data.copy_within(from..from + len, 0);
+                }
+                data.truncate(len);
             }
             return Answer::Data(data);
         }
@@ -305,7 +354,12 @@ impl Ahead {
             return Answer::Soon;
         }
         // The program goes another way than the last time. Its part is the next one.
-        match self.left.iter().position(|part| holds(part, &want)).and_then(|index| self.left.remove(index)) {
+        match self
+            .left
+            .iter()
+            .position(|part| holds(part, &want))
+            .and_then(|index| self.left.remove(index))
+        {
             Some(part) => {
                 self.left.push_front(part);
                 self.is_wanted = true;
@@ -323,5 +377,23 @@ impl Ahead {
     /// So many reads of the program got their data from the memory, with so many bytes.
     pub fn given(&self) -> (u32, u64) {
         self.given
+    }
+}
+
+#[inline]
+fn push_u64_hex(out: &mut String, mut val: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = HEX[(val & 0xF) as usize];
+        val >>= 4;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
     }
 }

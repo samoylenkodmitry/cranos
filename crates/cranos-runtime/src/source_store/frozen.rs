@@ -367,17 +367,21 @@ fn collect_dir_non_exec(
 
 pub struct Volume {
     index: Index,
-    offsets: BTreeMap<Id, (usize, usize)>,
+    offsets: Vec<(Id, usize, usize)>,
     lists: usize,
 }
 
 struct Payloads<'a, S> {
     disk: &'a mut S,
-    offsets: &'a BTreeMap<Id, (usize, usize)>,
+    offsets: &'a [(Id, usize, usize)],
 }
 impl<S: Source + Send> Objects for Payloads<'_, S> {
     async fn read(&mut self, id: Id, limit: usize) -> Result<Vec<u8>> {
-        let &(offset, size) = self.offsets.get(&id).ok_or("missing frozen object")?;
+        let pos = self
+            .offsets
+            .binary_search_by_key(&id, |&(k, _, _)| k)
+            .map_err(|_| "missing frozen object")?;
+        let (_, offset, size) = self.offsets[pos];
         if size > limit {
             return Err("oversized frozen object");
         }
@@ -417,7 +421,7 @@ impl Volume {
         }
         let mut offset = PAGE + bytes.len().next_multiple_of(PAGE);
         drop(bytes);
-        let mut offsets = BTreeMap::new();
+        let mut offsets: Vec<(Id, usize, usize)> = Vec::with_capacity(index.files().len());
         let mut source_bytes = 0usize;
         let mut macro_workers = 0usize;
         let mut macro_bytes = 0usize;
@@ -463,20 +467,34 @@ impl Volume {
             } else {
                 return Err("unexpected frozen source path");
             }
-            match offsets.entry(file.id) {
-                alloc::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert((offset, file.size));
-                    offset += file.size.next_multiple_of(PAGE);
-                }
-                alloc::collections::btree_map::Entry::Occupied(e) if e.get().1 != file.size => {
+            // Temporarily stash encounter order `n` in slot `.1`; replaced with byte offset below.
+            offsets.push((file.id, n, file.size));
+        }
+        // Group identical IDs preserving first encounter index, reject size conflicts, and dedup.
+        offsets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut unique_len = 0usize;
+        for i in 0..offsets.len() {
+            let cur = offsets[i];
+            if unique_len > 0 && offsets[unique_len - 1].0 == cur.0 {
+                if offsets[unique_len - 1].2 != cur.2 {
                     return Err("conflicting frozen source lengths");
                 }
-                _ => {}
+                continue;
             }
+            offsets[unique_len] = cur;
+            unique_len += 1;
+        }
+        offsets.truncate(unique_len);
+        // Assign page-aligned payload offsets in exact first-encounter file order.
+        offsets.sort_unstable_by_key(|entry| entry.1);
+        for entry in &mut offsets {
+            entry.1 = offset;
+            offset += entry.2.next_multiple_of(PAGE);
         }
         if offset != disk.size() {
             return Err("frozen volume length mismatch");
         }
+        offsets.sort_unstable_by_key(|a| a.0);
         Ok(Some(Self {
             index,
             offsets,
@@ -829,11 +847,11 @@ impl Volume {
                 .scope_inputs(&stack_paths[..n])
                 .map_err(|_| "overlapping frozen units")?;
         } else {
-            let paths: Vec<&str> = scratch
-                .path_indices
-                .iter()
-                .map(|&idx| self.index.files()[idx].path())
-                .collect();
+            let files = self.index.files();
+            let mut paths = Vec::with_capacity(n);
+            for &idx in &scratch.path_indices {
+                paths.push(files[idx].path());
+            }
             workspace
                 .scope_inputs(&paths)
                 .map_err(|_| "overlapping frozen units")?;
@@ -1706,22 +1724,26 @@ impl Plan {
     }
 
     pub fn referenced_macro_workers(&self) -> BTreeSet<&str> {
-        self.units
-            .iter()
-            .flat_map(|u| {
-                u.macros
-                    .iter()
-                    .map(|m| m.worker.as_str())
-                    .chain(u.proc_macros.iter().map(|(_, _, w)| w.as_str()))
-            })
-            .collect()
+        let mut out = BTreeSet::new();
+        for u in &self.units {
+            for m in &u.macros {
+                out.insert(m.worker.as_str());
+            }
+            for (_, _, w) in &u.proc_macros {
+                out.insert(w.as_str());
+            }
+        }
+        out
     }
 
     pub fn inline_macro_workers(&self) -> BTreeSet<&str> {
-        self.units
-            .iter()
-            .flat_map(|u| u.proc_macros.iter().map(|(_, _, w)| w.as_str()))
-            .collect()
+        let mut out = BTreeSet::new();
+        for u in &self.units {
+            for (_, _, w) in &u.proc_macros {
+                out.insert(w.as_str());
+            }
+        }
+        out
     }
 
     fn unit_has_inline_workers(&self, i: usize) -> bool {
@@ -1799,24 +1821,57 @@ impl Plan {
             return Ok(());
         }
 
-        let mut seen_workers: BTreeSet<&'a str> = BTreeSet::new();
-        let mut stack = vec![i];
-        let mut seen = vec![false; self.units.len()];
-        while let Some(idx) = stack.pop() {
-            if seen[idx] {
-                continue;
+        let mut seen_workers: Vec<&'a str> = Vec::new();
+        if self.units.len() <= SCOPED_UNITS {
+            let mut seen_bits = [0u64; 4];
+            let mut stack = [0usize; SCOPED_UNITS];
+            let mut sp = 1usize;
+            stack[0] = i;
+            seen_bits[i >> 6] |= 1u64 << (i & 63);
+            while sp > 0 {
+                sp -= 1;
+                let idx = stack[sp];
+                let unit = &self.units[idx];
+                for (vis, _, worker) in &unit.proc_macros {
+                    let w = worker.as_str();
+                    if (idx == i || *vis == ProcMacroVis::Public)
+                        && let Err(pos) = seen_workers.binary_search(&w)
+                    {
+                        seen_workers.insert(pos, w);
+                        f(w)?;
+                    }
+                }
+                for &(_, _, dep) in &unit.deps {
+                    let bit = 1u64 << (dep & 63);
+                    if (seen_bits[dep >> 6] & bit) == 0 {
+                        seen_bits[dep >> 6] |= bit;
+                        stack[sp] = dep;
+                        sp += 1;
+                    }
+                }
             }
-            seen[idx] = true;
+            return Ok(());
+        }
+        let mut seen_bits = vec![0u64; self.units.len().div_ceil(64)];
+        let mut stack = vec![i];
+        seen_bits[i >> 6] |= 1u64 << (i & 63);
+        while let Some(idx) = stack.pop() {
             let unit = &self.units[idx];
             for (vis, _, worker) in &unit.proc_macros {
+                let w = worker.as_str();
                 if (idx == i || *vis == ProcMacroVis::Public)
-                    && seen_workers.insert(worker.as_str())
+                    && let Err(pos) = seen_workers.binary_search(&w)
                 {
-                    f(worker.as_str())?;
+                    seen_workers.insert(pos, w);
+                    f(w)?;
                 }
             }
             for &(_, _, dep) in &unit.deps {
-                stack.push(dep);
+                let bit = 1u64 << (dep & 63);
+                if (seen_bits[dep >> 6] & bit) == 0 {
+                    seen_bits[dep >> 6] |= bit;
+                    stack.push(dep);
+                }
             }
         }
         Ok(())

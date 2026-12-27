@@ -143,7 +143,11 @@ impl DependencySpec {
 
     /// Appends features requested across this dependency edge.
     pub fn with_features(mut self, features: &[&str]) -> Self {
-        self.features = features.iter().map(|s| String::from(*s)).collect();
+        let mut out = Vec::with_capacity(features.len());
+        for &s in features {
+            out.push(String::from(s));
+        }
+        self.features = out;
         self
     }
 }
@@ -191,10 +195,11 @@ impl PackageSpec {
 
     /// Declares a named feature (`features[name] = activates`).
     pub fn with_feature(mut self, name: &str, activates: &[&str]) -> Self {
-        self.features.insert(
-            String::from(name),
-            activates.iter().map(|s| String::from(*s)).collect(),
-        );
+        let mut out = Vec::with_capacity(activates.len());
+        for &s in activates {
+            out.push(String::from(s));
+        }
+        self.features.insert(String::from(name), out);
         self
     }
 
@@ -2376,7 +2381,10 @@ pub fn plan_execution_waves_with_scratch(
         });
     }
 
-    let units: Vec<(&BuildUnitKey, &ResolvedUnit)> = graph.units.iter().collect();
+    let mut units: Vec<(&BuildUnitKey, &ResolvedUnit)> = Vec::with_capacity(n);
+    for pair in &graph.units {
+        units.push(pair);
+    }
     let wave_count = scratch.schedule_resolved_units(&units)?;
 
     let mut waves = Vec::with_capacity(wave_count);
@@ -2512,7 +2520,7 @@ pub struct IncrementalArtifactCache {
     max_total_bytes: usize,
     total_bytes: usize,
     seq_clock: u64,
-    entries: BTreeMap<ArtifactFingerprint, CacheSlot>,
+    entries: FlatCacheTable,
     pins: Vec<ArtifactFingerprint>,
     lru_queue: VecDeque<(u64, ArtifactFingerprint)>,
     deferred_pins: Vec<(u64, ArtifactFingerprint)>,
@@ -2525,6 +2533,125 @@ struct CacheSlot {
     last_touch_seq: u64,
 }
 
+#[derive(Clone, Debug)]
+struct FlatCacheTable {
+    len: usize,
+    slots: Vec<Option<CacheSlot>>,
+}
+
+impl FlatCacheTable {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn slot_hash(fp: ArtifactFingerprint) -> usize {
+        u64::from_le_bytes([
+            fp.0[0], fp.0[1], fp.0[2], fp.0[3], fp.0[4], fp.0[5], fp.0[6], fp.0[7],
+        ]) as usize
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn find_slot(&self, fp: ArtifactFingerprint) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = Self::slot_hash(fp) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some(slot) if slot.artifact.fingerprint == fp => return Some(idx),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, fp: ArtifactFingerprint) -> Option<&CacheSlot> {
+        let idx = self.find_slot(fp)?;
+        self.slots[idx].as_ref()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, fp: ArtifactFingerprint) -> Option<&mut CacheSlot> {
+        let idx = self.find_slot(fp)?;
+        self.slots[idx].as_mut()
+    }
+
+    fn grow(&mut self, min_cap: usize) {
+        let new_cap = min_cap.max(16).next_power_of_two();
+        let mut new_slots: Vec<Option<CacheSlot>> = Vec::with_capacity(new_cap);
+        new_slots.resize_with(new_cap, || None);
+        let mask = new_cap - 1;
+        for slot in self.slots.drain(..).flatten() {
+            let mut idx = Self::slot_hash(slot.artifact.fingerprint) & mask;
+            while new_slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Some(slot);
+        }
+        self.slots = new_slots;
+    }
+
+    fn insert(&mut self, slot: CacheSlot) {
+        let cap = self.slots.len();
+        if cap == 0 || (self.len + 1) * 2 > cap {
+            self.grow(cap.saturating_mul(2).max(16));
+        }
+        let mask = self.slots.len() - 1;
+        let fp = slot.artifact.fingerprint;
+        let mut idx = Self::slot_hash(fp) & mask;
+        loop {
+            match &mut self.slots[idx] {
+                Some(existing) if existing.artifact.fingerprint == fp => {
+                    *existing = slot;
+                    return;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.slots[idx] = Some(slot);
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, fp: ArtifactFingerprint) -> Option<CacheSlot> {
+        let mut hole = self.find_slot(fp)?;
+        let removed = self.slots[hole].take();
+        self.len -= 1;
+        let mask = self.slots.len() - 1;
+        let mut cur = (hole + 1) & mask;
+        while let Some(slot) = self.slots[cur].as_ref() {
+            let ideal = Self::slot_hash(slot.artifact.fingerprint) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            let dist_cur = cur.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = self.slots[cur].take();
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        removed
+    }
+}
+
 impl IncrementalArtifactCache {
     /// Creates an empty cache bounded by `max_entries` and `max_total_bytes`.
     pub fn new(max_entries: usize, max_total_bytes: usize) -> Self {
@@ -2533,7 +2660,7 @@ impl IncrementalArtifactCache {
             max_total_bytes: max_total_bytes.max(1),
             total_bytes: 0,
             seq_clock: 0,
-            entries: BTreeMap::new(),
+            entries: FlatCacheTable::new(),
             pins: Vec::new(),
             lru_queue: VecDeque::new(),
             deferred_pins: Vec::new(),
@@ -2600,15 +2727,12 @@ impl IncrementalArtifactCache {
             )));
         }
 
-        let old_len = self
-            .entries
-            .get(&fp)
-            .map_or(0, |s| s.artifact.payload.len());
+        let old_len = self.entries.get(fp).map_or(0, |s| s.artifact.payload.len());
         let adjusted_bytes = self.total_bytes.saturating_sub(old_len);
         let need_evict = (old_len == 0 && self.entries.len() >= self.max_entries)
             || adjusted_bytes.saturating_add(payload.len()) > self.max_total_bytes;
 
-        if !need_evict && let Some(slot) = self.entries.get_mut(&fp) {
+        if !need_evict && let Some(slot) = self.entries.get_mut(fp) {
             self.seq_clock += 1;
             let seq = self.seq_clock;
             self.total_bytes = adjusted_bytes.saturating_add(payload.len());
@@ -2620,7 +2744,7 @@ impl IncrementalArtifactCache {
             return Ok(());
         }
 
-        if let Some(old) = self.entries.remove(&fp) {
+        if let Some(old) = self.entries.remove(fp) {
             self.total_bytes = self.total_bytes.saturating_sub(old.artifact.payload.len());
         }
 
@@ -2638,17 +2762,14 @@ impl IncrementalArtifactCache {
         let seq = self.seq_clock;
         self.total_bytes = self.total_bytes.saturating_add(payload.len());
         self.lru_queue.push_back((seq, fp));
-        self.entries.insert(
-            fp,
-            CacheSlot {
-                artifact: CachedArtifact {
-                    fingerprint: fp,
-                    artifact_sha256: expected_sha256,
-                    payload,
-                },
-                last_touch_seq: seq,
+        self.entries.insert(CacheSlot {
+            artifact: CachedArtifact {
+                fingerprint: fp,
+                artifact_sha256: expected_sha256,
+                payload,
             },
-        );
+            last_touch_seq: seq,
+        });
         Ok(())
     }
 
@@ -2657,7 +2778,7 @@ impl IncrementalArtifactCache {
         &self,
         fp: ArtifactFingerprint,
     ) -> Result<Option<&CachedArtifact>, BuildGraphError> {
-        let Some(slot) = self.entries.get(&fp) else {
+        let Some(slot) = self.entries.get(fp) else {
             return Ok(None);
         };
         let actual: [u8; 32] = Sha256::digest(&slot.artifact.payload).into();
@@ -2672,7 +2793,7 @@ impl IncrementalArtifactCache {
 
     /// Mutates a byte inside stored cache payload for adversarial corruption-detection tests.
     pub fn corrupt_payload_for_test(&mut self, fp: ArtifactFingerprint) -> bool {
-        if let Some(slot) = self.entries.get_mut(&fp)
+        if let Some(slot) = self.entries.get_mut(fp)
             && let Some(first) = slot.artifact.payload.first_mut()
         {
             *first ^= 0xFF;
@@ -2686,7 +2807,7 @@ impl IncrementalArtifactCache {
             return;
         }
         while let Some(&(seq, fp)) = self.lru_queue.front() {
-            let stale = match self.entries.get(&fp) {
+            let stale = match self.entries.get(fp) {
                 Some(slot) => slot.last_touch_seq != seq,
                 None => true,
             };
@@ -2702,7 +2823,7 @@ impl IncrementalArtifactCache {
         self.deferred_pins.clear();
         let mut evicted = false;
         while let Some((seq, fp)) = self.lru_queue.pop_front() {
-            let Some(slot) = self.entries.get(&fp) else {
+            let Some(slot) = self.entries.get(fp) else {
                 continue;
             };
             if slot.last_touch_seq != seq {
@@ -2712,7 +2833,7 @@ impl IncrementalArtifactCache {
                 self.deferred_pins.push((seq, fp));
                 continue;
             }
-            if let Some(removed) = self.entries.remove(&fp) {
+            if let Some(removed) = self.entries.remove(fp) {
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(removed.artifact.payload.len());

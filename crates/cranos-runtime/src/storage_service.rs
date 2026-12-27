@@ -89,7 +89,13 @@ impl FsKind {
     pub const fn supports_rw(self) -> bool {
         matches!(
             self,
-            Self::Ext4 | Self::Ntfs | Self::Btrfs | Self::Xfs | Self::Exfat | Self::Vfat | Self::F2fs
+            Self::Ext4
+                | Self::Ntfs
+                | Self::Btrfs
+                | Self::Xfs
+                | Self::Exfat
+                | Self::Vfat
+                | Self::F2fs
         )
     }
 }
@@ -104,10 +110,20 @@ pub struct FsProbe {
 }
 
 impl FsProbe {
-    pub const EMPTY: Self = Self { off_0: [0; 512], off_1024: [0; 1024], off_32768: [0; 16], off_65536: [0; 128] };
+    pub const EMPTY: Self = Self {
+        off_0: [0; 512],
+        off_1024: [0; 1024],
+        off_32768: [0; 16],
+        off_65536: [0; 128],
+    };
 
     pub fn kind(&self) -> FsKind {
-        detect_fs_from_probe(&self.off_0, &self.off_1024, &self.off_32768, &self.off_65536)
+        detect_fs_from_probe(
+            &self.off_0,
+            &self.off_1024,
+            &self.off_32768,
+            &self.off_65536,
+        )
     }
 
     /// The number that the format of this volume gave to it. It stays when the disks change their
@@ -278,7 +294,9 @@ impl PartitionOwner {
     // The start of the storage service that has the partition.
     const fn generation(self) -> Option<u64> {
         match self {
-            Self::StorageService { generation, .. } | Self::Unmounting { generation, .. } => Some(generation),
+            Self::StorageService { generation, .. } | Self::Unmounting { generation, .. } => {
+                Some(generation)
+            }
             Self::HostReadOnly | Self::LegacyCranvol => None,
         }
     }
@@ -386,14 +404,19 @@ impl Restarts {
     const PERIOD: u64 = 600 * Self::SECOND;
 
     pub const fn new() -> Self {
-        Self { crashes: Vec::new() }
+        Self {
+            crashes: Vec::new(),
+        }
     }
 
     /// Returns the time of the next start, or `None` when the service stays off.
     pub fn after_crash(&mut self, now_ns: u64) -> Option<u64> {
-        self.crashes.retain(|at| now_ns.saturating_sub(*at) < Self::PERIOD);
+        self.crashes
+            .retain(|at| now_ns.saturating_sub(*at) < Self::PERIOD);
         self.crashes.push(now_ns);
-        Self::WAITS.get(self.crashes.len() - 1).map(|wait| now_ns + wait)
+        Self::WAITS
+            .get(self.crashes.len() - 1)
+            .map(|wait| now_ns + wait)
     }
 }
 
@@ -486,7 +509,11 @@ pub fn parts_from_bytes_into(
 
 /// Reads the parts of the first `bytes` of a file. The storage service reads disks that nobody
 /// checked, so its reply is checked here.
-pub fn parts_from_bytes(partition: &PartitionDesc, bytes: u64, reply: &[u8]) -> Option<Vec<PhysicalExtent>> {
+pub fn parts_from_bytes(
+    partition: &PartitionDesc,
+    bytes: u64,
+    reply: &[u8],
+) -> Option<Vec<PhysicalExtent>> {
     let mut extents = Vec::new();
     parts_from_bytes_into(partition, bytes, reply, &mut extents).then_some(extents)
 }
@@ -542,13 +569,22 @@ impl StorageLeaseTable {
     }
 
     #[inline]
-    fn windows_close_reason(windows: &[(String, WindowsDisk)], desc: &PartitionDesc) -> Option<&'static str> {
-        windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, *name == desc.vol_name))
+    fn windows_close_reason(
+        windows: &[(String, WindowsDisk)],
+        desc: &PartitionDesc,
+    ) -> Option<&'static str> {
+        windows
+            .iter()
+            .find_map(|(name, state)| state.closes(desc.fs_kind, *name == desc.vol_name))
     }
 
     /// Reason why Windows closes this volume for changes.
     pub fn closed_by_windows(&self, vol: &str) -> Option<&'static str> {
-        let desc = &self.entries.iter().find(|entry| entry.desc.vol_name == vol)?.desc;
+        let desc = &self
+            .entries
+            .iter()
+            .find(|entry| entry.desc.vol_name == vol)?
+            .desc;
         Self::windows_close_reason(&self.windows, desc)
     }
 
@@ -609,9 +645,17 @@ impl StorageLeaseTable {
 
     /// Decides if a Linux can sleep on one of the first `disks` disks, or on one that did not start. Returns true
     /// when this is new.
-    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize, not_started: Option<Place>) -> bool {
+    pub fn look_for_linux(
+        &mut self,
+        variable: Option<&str>,
+        disks: usize,
+        not_started: Option<Place>,
+    ) -> bool {
         self.memory.resize(self.memory.len().max(disks), None);
-        let closed = match (Closed::new(variable, &self.memory[..disks], not_started), self.renamed) {
+        let closed = match (
+            Closed::new(variable, &self.memory[..disks], not_started),
+            self.renamed,
+        ) {
             (Closed::No, Some(disk)) => Closed::Renamed(disk),
             (closed, _) => closed,
         };
@@ -625,7 +669,13 @@ impl StorageLeaseTable {
 
     /// Gives the new volumes of a disk their names after a look. Returns the ext4 volumes with the numbers in their
     /// names, so the reader of the kernel and the service mean the same volume.
-    pub fn name_volumes(&mut self, disk: usize, found: &Look, sector_size: usize, is_writable: bool) -> Vec<Ext4Part> {
+    pub fn name_volumes(
+        &mut self,
+        disk: usize,
+        found: &Look,
+        sector_size: usize,
+        is_writable: bool,
+    ) -> Vec<Ext4Part> {
         let was_read = self.memory.get(disk).is_some_and(Option::is_some);
         if !was_read
             && found
@@ -638,11 +688,21 @@ impl StorageLeaseTable {
             return Vec::new();
         }
         let mut ext4 = Vec::new();
-        for (part, probe) in found.parts.iter().filter(|(_, probe)| probe.kind() != FsKind::Unknown) {
+        for (part, probe) in found
+            .parts
+            .iter()
+            .filter(|(_, probe)| probe.kind() != FsKind::Unknown)
+        {
             let fs_kind = probe.kind();
             // The table keeps the name of a known partition. A disk that answers late gets the next names.
-            let vol_name = if part.is_esp { String::from("esp0") } else { self.free_name(fs_kind) };
-            let number = vol_name.strip_prefix(FsKind::Ext4.vol_prefix()).and_then(|number| number.parse().ok());
+            let vol_name = if part.is_esp {
+                String::from("esp0")
+            } else {
+                self.free_name(fs_kind)
+            };
+            let number = vol_name
+                .strip_prefix(FsKind::Ext4.vol_prefix())
+                .and_then(|number| number.parse().ok());
             let is_new = self.register_partition(PartitionDesc {
                 vol_name,
                 disk_idx: disk,
@@ -656,7 +716,12 @@ impl StorageLeaseTable {
                 volume_id: probe.volume_id().to_vec(),
             });
             if let (true, Some(number)) = (is_new, number) {
-                ext4.push(Ext4Part { number, disk, part: *part, superblock: probe.off_1024 });
+                ext4.push(Ext4Part {
+                    number,
+                    disk,
+                    part: *part,
+                    superblock: probe.off_1024,
+                });
             }
         }
         ext4
@@ -665,7 +730,11 @@ impl StorageLeaseTable {
     /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
     /// unknown.
     pub fn note_silence(&mut self, disk: usize) {
-        for entry in self.entries.iter().filter(|e| e.desc.disk_idx == disk && e.desc.fs_kind == FsKind::Ntfs) {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| e.desc.disk_idx == disk && e.desc.fs_kind == FsKind::Ntfs)
+        {
             let vol = &entry.desc.vol_name;
             if !self.windows.iter().any(|(name, _)| name == vol) {
                 self.windows.push((vol.clone(), WindowsDisk::Unknown));
@@ -760,7 +829,10 @@ impl StorageLeaseTable {
     pub fn answers_too_late(&mut self, disk: usize, parts: &[(usize, FsKind)]) -> bool {
         // A partition that comes after a whole look is a new one, so it takes the next name.
         let was_read = self.memory.get(disk).is_some_and(Option::is_some);
-        let is_late = !was_read && parts.iter().any(|&(part, kind)| self.check_late_part(disk, part, kind));
+        let is_late = !was_read
+            && parts
+                .iter()
+                .any(|&(part, kind)| self.check_late_part(disk, part, kind));
         if is_late {
             self.renamed = Some(disk);
         }
@@ -854,16 +926,26 @@ impl StorageLeaseTable {
     fn entry_file_map_kind(entry: &PartitionEntry) -> FileMap {
         match entry.owner {
             PartitionOwner::HostReadOnly | PartitionOwner::LegacyCranvol => FileMap::Host,
-            PartitionOwner::StorageService { mounted: true, rw: true, generation } => {
-                FileMap::Service(generation)
-            }
-            PartitionOwner::StorageService { mounted: true, rw: false, .. } => FileMap::ReadOnly,
+            PartitionOwner::StorageService {
+                mounted: true,
+                rw: true,
+                generation,
+            } => FileMap::Service(generation),
+            PartitionOwner::StorageService {
+                mounted: true,
+                rw: false,
+                ..
+            } => FileMap::ReadOnly,
             _ => FileMap::Later,
         }
     }
 
     /// Borrowed zero-allocation lookup equivalent to [`Self::file_map`].
-    pub fn file_map_ref(&self, disk_idx: usize, byte_start: u64) -> Option<(&PartitionDesc, FileMap)> {
+    pub fn file_map_ref(
+        &self,
+        disk_idx: usize,
+        byte_start: u64,
+    ) -> Option<(&PartitionDesc, FileMap)> {
         let entry = self
             .entries
             .iter()
@@ -923,7 +1005,9 @@ impl StorageLeaseTable {
             }
         }
         let in_use = |&(start, end): &(u64, u64)| {
-            self.files.iter().any(|file| file.overlaps(disk_idx, start, end))
+            self.files
+                .iter()
+                .any(|file| file.overlaps(disk_idx, start, end))
                 || self.legacy_ranges.iter().any(|r| {
                     r.disk_idx == disk_idx && ranges_overlap(r.byte_start, r.byte_end, start, end)
                 })
@@ -1014,7 +1098,10 @@ impl StorageLeaseTable {
     pub fn protector_of(&self, path: &str) -> Option<u64> {
         let vol = path.split('/').nth(1)?;
         let entry = self.entries.iter().find(|e| e.desc.vol_name == vol)?;
-        entry.owner.generation().filter(|&generation| self.protects_files(generation))
+        entry
+            .owner
+            .generation()
+            .filter(|&generation| self.protects_files(generation))
     }
 
     /// Reserves a legacy `CRANVOL1` byte range; fails if `storage-service` owns an overlapping partition.
@@ -1108,7 +1195,10 @@ impl StorageLeaseTable {
     /// Starts a new `storage-service` generation, leasing up to `MAX_STORAGE_PARTITIONS`
     /// eligible physical partitions exclusively (skipping ESP RW, `LegacyCranvol`, and unknown FS).
     /// The service gets only the partitions of the disks that `takes` names.
-    pub fn claim_partitions_for_service(&mut self, takes: impl Fn(usize) -> bool) -> (u64, Vec<LeasedPartitionSlot>) {
+    pub fn claim_partitions_for_service(
+        &mut self,
+        takes: impl Fn(usize) -> bool,
+    ) -> (u64, Vec<LeasedPartitionSlot>) {
         self.last_generation = self.last_generation.wrapping_add(1).max(1);
         let generation = self.last_generation;
         let max_slots = self.entries.len().min(MAX_STORAGE_PARTITIONS);
@@ -1129,7 +1219,10 @@ impl StorageLeaseTable {
                 continue;
             }
             let by_windows = Self::windows_close_reason(&self.windows, &entry.desc).is_some();
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !closed && !by_windows;
+            let rw = entry.desc.writable_backing
+                && entry.desc.fs_kind.supports_rw()
+                && !closed
+                && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);
@@ -1154,7 +1247,11 @@ impl StorageLeaseTable {
     /// Never upgrades an `ro` lease to `rw`, and cleanly downgrades `rw -> ro` when the
     /// filesystem driver falls back to read-only (e.g. dirty NTFS hibernation flag).
     pub fn confirm_mounted(&mut self, generation: u64, vol_name: &str, actual_rw: bool) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.desc.vol_name == vol_name) else {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.desc.vol_name == vol_name)
+        else {
             return false;
         };
         let PartitionOwner::StorageService {
@@ -1181,10 +1278,18 @@ impl StorageLeaseTable {
     pub fn begin_unmount(&mut self, generation: u64) -> usize {
         let mut count = 0;
         for entry in &mut self.entries {
-            if let PartitionOwner::StorageService { generation: g, rw, mounted } = entry.owner
+            if let PartitionOwner::StorageService {
+                generation: g,
+                rw,
+                mounted,
+            } = entry.owner
                 && g == generation
             {
-                entry.owner = PartitionOwner::Unmounting { generation, rw, mounted };
+                entry.owner = PartitionOwner::Unmounting {
+                    generation,
+                    rw,
+                    mounted,
+                };
                 count += 1;
             }
         }
@@ -1194,10 +1299,18 @@ impl StorageLeaseTable {
     /// Takes [`Self::begin_unmount`] back when the service never got the request.
     pub fn cancel_unmount(&mut self, generation: u64) {
         for entry in &mut self.entries {
-            if let PartitionOwner::Unmounting { generation: g, rw, mounted } = entry.owner
+            if let PartitionOwner::Unmounting {
+                generation: g,
+                rw,
+                mounted,
+            } = entry.owner
                 && g == generation
             {
-                entry.owner = PartitionOwner::StorageService { generation, rw, mounted };
+                entry.owner = PartitionOwner::StorageService {
+                    generation,
+                    rw,
+                    mounted,
+                };
             }
         }
     }
@@ -1205,13 +1318,21 @@ impl StorageLeaseTable {
     /// The service unmounted each volume, so the disks have all changes.
     pub fn unmounted(&mut self, generation: u64) {
         for entry in &mut self.entries {
-            if let PartitionOwner::Unmounting { generation: g, mounted, .. } = &mut entry.owner
+            if let PartitionOwner::Unmounting {
+                generation: g,
+                mounted,
+                ..
+            } = &mut entry.owner
                 && *g == generation
             {
                 *mounted = false;
             }
             // The guest can end before CranOS reads its answer.
-            if entry.crashes.pop_if(|(crashed, _)| *crashed == generation).is_some() {
+            if entry
+                .crashes
+                .pop_if(|(crashed, _)| *crashed == generation)
+                .is_some()
+            {
                 entry.needs_mount = false;
             }
         }
@@ -1233,9 +1354,20 @@ impl StorageLeaseTable {
     /// goes on until [`Self::release_service_generation`], because CranOS can have open work for the disk.
     pub fn service_ended(&mut self, generation: u64, now: Time) {
         for entry in &mut self.entries {
-            let known = entry.crashes.last().is_some_and(|(crashed, _)| *crashed == generation);
-            if let PartitionOwner::StorageService { generation: g, rw: true, mounted: true }
-            | PartitionOwner::Unmounting { generation: g, rw: true, mounted: true } = entry.owner
+            let known = entry
+                .crashes
+                .last()
+                .is_some_and(|(crashed, _)| *crashed == generation);
+            if let PartitionOwner::StorageService {
+                generation: g,
+                rw: true,
+                mounted: true,
+            }
+            | PartitionOwner::Unmounting {
+                generation: g,
+                rw: true,
+                mounted: true,
+            } = entry.owner
                 && g == generation
                 && !known
             {
@@ -1276,7 +1408,11 @@ impl StorageLeaseTable {
 
     /// A direct read of a disk with open changes could find an old file.
     pub fn direct_read(&self, vol_name: &str) -> DirectRead {
-        let Some(entry) = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name) else {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.desc.vol_name == vol_name)
+        else {
             return DirectRead::Allowed;
         };
         match entry.owner {
@@ -1288,13 +1424,19 @@ impl StorageLeaseTable {
 
     /// Returns true when a crash of the service can have taken one of these changes.
     pub fn lost_changes(&self, vol_name: &str, unsaved: Unsaved) -> bool {
-        let entry = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name);
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.desc.vol_name == vol_name);
         entry.is_some_and(|entry| entry.crashes.iter().any(|(_, at)| unsaved.lost_at(*at)))
     }
 
     /// The time of the last crash of a service that could write this volume.
     pub fn last_crash(&self, vol_name: &str) -> Option<Time> {
-        let entry = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name)?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.desc.vol_name == vol_name)?;
         entry.crashes.last().map(|(_, at)| *at)
     }
 
@@ -1327,7 +1469,9 @@ impl StorageLeaseTable {
             .iter_mut()
             .find(|e| e.service_slot == Some(slot) && e.owner.generation() == Some(generation))
             .ok_or("this storage service has no such partition")?;
-        let (PartitionOwner::StorageService { rw, .. } | PartitionOwner::Unmounting { rw, .. }) = entry.owner else {
+        let (PartitionOwner::StorageService { rw, .. } | PartitionOwner::Unmounting { rw, .. }) =
+            entry.owner
+        else {
             return Err("partition not owned by storage-service");
         };
         if is_write && !rw {
@@ -1345,8 +1489,15 @@ impl StorageLeaseTable {
             .checked_add(part_byte_offset)
             .ok_or("physical disk offset overflow")?;
         let phys_end = phys_off + byte_len as u64;
-        if is_write && self.files.iter().any(|f| f.overlaps(entry.desc.disk_idx, phys_off, phys_end)) {
-            if let PartitionOwner::StorageService { rw, .. } | PartitionOwner::Unmounting { rw, .. } = &mut entry.owner {
+        if is_write
+            && self
+                .files
+                .iter()
+                .any(|f| f.overlaps(entry.desc.disk_idx, phys_off, phys_end))
+        {
+            if let PartitionOwner::StorageService { rw, .. }
+            | PartitionOwner::Unmounting { rw, .. } = &mut entry.owner
+            {
                 *rw = false;
             }
             return Err(CLAIMED_WRITE);

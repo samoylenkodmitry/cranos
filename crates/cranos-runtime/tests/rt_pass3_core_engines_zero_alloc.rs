@@ -7,9 +7,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use cranos_runtime::app_model::{
-    AddedToContainer, AppBackend, AppRecord, AppSource, CatalogIndex, ContainerProfile,
+    AddedToContainer, AppBackend, AppRecord, AppSource, ContainerProfile,
     ContainerTarget, WineLaunchRef, add_app_to_container, apply_saved_app_overrides,
-    reconcile_promoted_container_config, resolve_wine_app_launch, resolve_wine_placement,
+    reconcile_promoted_container_config, resolve_wine_app_launch, resolve_wine_placement, resolve_wine_profile,
     validate_wine_app_launch_ref,
 };
 use cranos_runtime::build_graph::{
@@ -565,7 +565,7 @@ fn equivalence_all_five_engines() {
     assert_eq!(cache.len(), 1);
     assert_eq!(cache.get_verified(fp).unwrap().unwrap().payload, payload);
 
-    // 2. app_model: long IDs, wine ref, mount reuse, overrides (300 apps), CatalogIndex wine lookup
+    // 2. app_model: long IDs, wine ref, mount reuse, overrides (300 apps), wine lookup
     let long_img = "long_linux_container_image_name_thirty8";
     let long_prog = "custom_application_binary_runner_32";
     let mut entries = vec![
@@ -612,12 +612,10 @@ fn equivalence_all_five_engines() {
         }],
     );
     let profiles = vec![target.clone(), wine_prof];
-    let idx = CatalogIndex::build(&profiles, std::slice::from_ref(&wine_app), &entries);
-    let found_wine = idx
-        .resolve_wine_profile(&wine_app, &profiles, &entries, &[])
-        .unwrap();
+    let windows_images = [(String::from("winebox"), vec![String::from("wine")])];
+    let found_wine = resolve_wine_profile(&wine_app, &profiles, &windows_images).unwrap();
     assert_eq!(found_wine.id, "wine_prof");
-    let placed = resolve_wine_placement(&wine_app, &profiles, &entries, &[]).unwrap();
+    let placed = resolve_wine_placement(&wine_app, &profiles, &windows_images).unwrap();
     match placed {
         cranos_runtime::app_model::ResolvedLinuxPlacement::Synthesized { entry, .. } => {
             assert_eq!(entry.mounts.len(), 1);
@@ -973,7 +971,6 @@ fn adversarial_probes_fail_closed() {
         assert!(validate_wine_app_launch_ref(&esc_app).is_err());
         probes += 1;
     }
-    let idx = CatalogIndex::build(&profiles, &[], &[]);
     for i in 0..40 {
         let missing = AppRecord {
             id: format!("miss_{i}"),
@@ -985,10 +982,7 @@ fn adversarial_probes_fail_closed() {
             steam_app_id: None,
             library_root: None,
         };
-        assert!(
-            idx.resolve_wine_profile(&missing, &profiles, &[], &[])
-                .is_err()
-        );
+        assert!(resolve_wine_profile(&missing, &profiles, &[]).is_err());
         probes += 1;
     }
 
@@ -1178,7 +1172,7 @@ fn steady_state_zero_alloc_proof() {
         "build_graph steady state allocated: ({a}, {b}, {r})"
     );
 
-    // 2. app_model: CatalogIndex::resolve_wine_profile + validate_wine_app_launch_ref +
+    // 2. app_model: resolve_wine_profile + validate_wine_app_launch_ref +
     //    reconcile_promoted_container_config (pre-warmed capacity) + apply_saved_app_overrides (300 apps)
     let wine_app = AppRecord {
         id: String::from("win_game"),
@@ -1190,9 +1184,8 @@ fn steady_state_zero_alloc_proof() {
         steam_app_id: None,
         library_root: Some(String::from("/ntfs2/games")),
     };
-    let entries = vec![make_linux_entry("winebox", "wine", "Wine", Some("wine"))];
+    let windows_images = [(String::from("winebox"), vec![String::from("wine")])];
     let profiles = vec![make_wine_profile("wine_prof", "winebox", Vec::new())];
-    let idx = CatalogIndex::build(&profiles, std::slice::from_ref(&wine_app), &entries);
     let mut cfg_reconcile = SystemConfig::default();
     let mut p0 = make_wine_profile("prof_old", "desktop", Vec::new());
     p0.share_group = Some(String::with_capacity(32));
@@ -1219,9 +1212,7 @@ fn steady_state_zero_alloc_proof() {
 
     let (_, a, b, r) = measure_allocs(|| {
         for _ in 0..2_000 {
-            let prof = idx
-                .resolve_wine_profile(&wine_app, &profiles, &entries, &[])
-                .unwrap();
+            let prof = resolve_wine_profile(&wine_app, &profiles, &windows_images).unwrap();
             let wref = validate_wine_app_launch_ref(&wine_app).unwrap();
             let c1 = reconcile_promoted_container_config(&mut cfg_reconcile, "prof_old", &added_a);
             let c2 = reconcile_promoted_container_config(&mut cfg_reconcile, "prof_new", &added_b);

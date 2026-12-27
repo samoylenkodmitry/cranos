@@ -193,13 +193,44 @@ fn only_applications_with_one_home_need_one_guest() {
         place(&format!("a one+{HOME} A\na two+share=work B\n")),
         [false, false]
     );
-    // Wine keeps its own guest, so it does not change the other application.
+    // No name of a program changes the rule. A tool of CranOS keeps its own guest.
+    for name in ["steam", "wine", "twinery"] {
+        assert_eq!(
+            place(&format!(
+                "a one+share=work+{HOME} A\na {name}+share=work B\n"
+            )),
+            [true, true]
+        );
+    }
     assert_eq!(
         place(&format!(
-            "a one+share=work+{HOME} A\na steam+share=work B\n"
+            "a one+share=work+{HOME} A\na shared+share=work B\n"
         )),
-        [false, false]
+        [false]
     );
+    // A program from a Windows disk brings its own folder. The guest of the group does not have this folder.
+    let rows = format!("a one+share=work+{HOME} A\na wine+share=work B\n");
+    let entries = crate::linux_app::parse(rows.as_bytes()).unwrap();
+    let (profiles, apps) = synthesize_from_linux_entries(&entries);
+    let images = [(String::from("a"), Vec::from(["steam", "wine"].map(String::from)))];
+    for number in [None, Some(String::from("10"))] {
+        let app = AppRecord {
+            id: String::from("win_app"),
+            label: String::from("Editor"),
+            source: AppSource::Windows,
+            command: String::from("/ntfs2/Suite/Editor.exe"),
+            backend: AppBackend::LinuxWine,
+            container_target: apps[0].container_target.clone(),
+            steam_app_id: number,
+            library_root: Some(String::from("/ntfs2/Suite")),
+        };
+        let ResolvedLinuxPlacement::Synthesized { entry, .. } =
+            resolve_wine_placement(&app, &profiles, &images).unwrap()
+        else {
+            panic!("expected a synthesized entry");
+        };
+        assert!(entry.home_dir.is_some() && !shares_home(&entry, &profiles, &apps));
+    }
 
     // A dedicated launch and a temporary launch do not use the home of the group.
     let rows = format!("a one+share=work+{HOME} A\na two+share=work B\n");

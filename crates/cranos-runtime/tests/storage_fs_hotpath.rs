@@ -485,8 +485,11 @@ fn ext4_dir_path_gguf_and_text_bit_exact_parity() {
             apps_ino: Some(12),
             etc_ino: Some(13),
             has_cran_open_v1: true,
+            has_windows_folder: false,
         }
     );
+    root_buf.extend_from_slice(&build_ext4_dir_block(&[(17, b"prefix")], 4096));
+    assert!(scan_ext4_root_markers(&root_buf, 4096).has_windows_folder);
 
     let etc_buf = build_ext4_dir_block(
         &[

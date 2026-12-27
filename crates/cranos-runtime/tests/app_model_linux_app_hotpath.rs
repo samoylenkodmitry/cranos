@@ -581,7 +581,7 @@ fn app_model_encode_decode_catalog_index_and_overrides_parity() {
                         String::from("desktop"),
                         vec![String::from("wine"), String::from("steam")],
                     )];
-                    assert!(resolve_wine_placement(app, &profiles, &entries, &wine_disc).is_ok());
+                    assert!(resolve_wine_placement(app, &profiles, &wine_disc).is_ok());
                 }
             }
             AppBackend::Native => {}
@@ -630,15 +630,7 @@ fn app_model_encode_decode_catalog_index_and_overrides_parity() {
             if s.source == existing.source {
                 match existing.source {
                     AppSource::Native => {}
-                    AppSource::Linux => {
-                        if matches!(
-                            s.backend,
-                            AppBackend::LinuxContainer | AppBackend::LinuxWine
-                        ) {
-                            existing.backend = s.backend;
-                        }
-                        existing.container_target = s.container_target;
-                    }
+                    AppSource::Linux => existing.container_target = s.container_target,
                     AppSource::Windows => {
                         if matches!(s.backend, AppBackend::LinuxWine | AppBackend::Windows11Vm) {
                             existing.backend = s.backend;

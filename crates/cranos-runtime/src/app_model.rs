@@ -1043,18 +1043,13 @@ pub fn synthesize_linux_catalog(
             && find_slot(&app_slots, app_mask, app_hash, |i| apps[i].id == app_id).is_none()
         {
             let new_idx = apps.len();
-            let backend = if entry.program() == "steam" || entry.program().contains("wine") {
-                AppBackend::LinuxWine
-            } else {
-                AppBackend::LinuxContainer
-            };
             let target = ContainerTarget::Assigned(prof_id);
             apps.push(AppRecord {
                 id: app_id,
                 label: entry.label.clone(),
                 source: AppSource::Linux,
                 command: String::from(entry.program()),
-                backend,
+                backend: AppBackend::LinuxContainer,
                 container_target: target,
                 steam_app_id: None,
                 library_root: None,
@@ -1696,21 +1691,54 @@ fn image_supports_program(
             .any(|(img, progs)| img == image && progs.iter().any(|p| p == program))
 }
 
-fn image_supports_wine(
-    image: &str,
-    catalog: &[Entry],
-    discovered_image_programs: &[(String, Vec<String>)],
-) -> bool {
-    catalog.iter().any(|e| {
-        !is_own_tool(e.program())
-            && e.image() == image
-            && (e.program() == "wine" || e.program() == "steam" || e.program().contains("wine"))
-    }) || discovered_image_programs.iter().any(|(img, progs)| {
-        img == image
-            && progs
-                .iter()
-                .any(|p| p == "wine" || p == "steam" || p.contains("wine"))
-    })
+/// The start script in a container image that runs the Windows program of [`WineLaunchSpec`]. CranOS brings it.
+const WINDOWS_PROGRAM_SCRIPT: &str = "wine";
+
+/// The start script in a container image that starts a game by its number in the library of the store. CranOS
+/// brings it.
+const LIBRARY_GAME_SCRIPT: &str = "steam";
+
+/// The name in `/host` for the folder of a program from a Windows disk.
+const WINDOWS_PROGRAM_FOLDER: &str = "winapp";
+
+/// The start script of a Windows program. It is the same for each program, so no name of a program matters.
+fn windows_script(app: &AppRecord) -> &'static str {
+    if app.steam_app_id.is_some() {
+        LIBRARY_GAME_SCRIPT
+    } else {
+        WINDOWS_PROGRAM_SCRIPT
+    }
+}
+
+/// Finds the container for a program from a Windows disk. `windows_images` holds the start scripts of each image
+/// that can run Windows programs. The content of an image decides this. A program of another image can have any
+/// name.
+pub fn resolve_wine_profile<'a>(
+    app: &AppRecord,
+    profiles: &'a [ContainerProfile],
+    windows_images: &[(String, Vec<String>)],
+) -> Result<&'a ContainerProfile, String> {
+    let script = windows_script(app);
+    let fits = |p: &&ContainerProfile| image_supports_program(&p.image, script, &[], windows_images);
+    match &app.container_target {
+        ContainerTarget::Assigned(pid) => profiles
+            .iter()
+            .find(|p| p.id == *pid)
+            .ok_or_else(|| err_assigned_profile_not_found("Wine ", pid, &app.label)),
+        ContainerTarget::AnyShared => profiles
+            .iter()
+            .filter(|p| p.shared)
+            .find(fits)
+            .or_else(|| profiles.iter().find(fits))
+            .ok_or_else(err_no_wine_profile),
+        ContainerTarget::Dedicated => profiles.iter().find(fits).ok_or_else(err_no_wine_profile),
+    }
+}
+
+fn err_no_wine_profile() -> String {
+    String::from(
+        "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
+    )
 }
 
 fn has_unsafe_path_segments(path: &str) -> bool {
@@ -1796,10 +1824,10 @@ pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'
             host_root,
             relative_exe,
         } => {
-            let spec = build_mounted_wine_spec("winapp", relative_exe)?;
+            let spec = build_mounted_wine_spec(WINDOWS_PROGRAM_FOLDER, relative_exe)?;
             Ok(ResolvedWineLaunch {
                 mount: Some(ContainerMount {
-                    alias: String::from("winapp"),
+                    alias: String::from(WINDOWS_PROGRAM_FOLDER),
                     host_path: String::from(host_root),
                     mode: MountMode::CopyOnWrite,
                 }),
@@ -1905,14 +1933,23 @@ fn validate_linux_app_scalars(
     Ok(())
 }
 
-/// Returns `true` when another application uses the saved home of `entry`. Only one guest can open a
-/// home, so these applications start in the guest of their share group. Some programs need the setup
-/// of their own guest.
-pub fn shares_home(entry: &Entry, profiles: &[ContainerProfile], apps: &[AppRecord]) -> bool {
+/// Tells whether `entry` can run in the guest of its share group with the saved home of the group. A headset and a
+/// tool of CranOS need the setup of their own guest. A program from a Windows disk brings the folder of the program
+/// along, so its guest has other folders than the group.
+fn can_join_group_home(entry: &Entry) -> bool {
     entry.share_group.is_some()
         && entry.home_dir.is_some()
         && !entry.vrbus
-        && !matches!(entry.program(), "wine" | "steam" | "beatsaber" | "shared" | "pkgbuilder")
+        && entry.vr_grant.is_none()
+        && entry.wine_launch.is_none()
+        && !entry.mounts.iter().any(|m| m.alias == WINDOWS_PROGRAM_FOLDER)
+        && !is_own_tool(entry.program())
+}
+
+/// Returns `true` when another application uses the saved home of `entry`. Only one guest can open a
+/// home, so these applications start in the guest of their share group.
+pub fn shares_home(entry: &Entry, profiles: &[ContainerProfile], apps: &[AppRecord]) -> bool {
+    can_join_group_home(entry)
         && profiles
             .iter()
             .filter(|p| {
@@ -2114,46 +2151,14 @@ pub fn resolve_linux_placement(
 pub fn resolve_wine_placement(
     app: &AppRecord,
     profiles: &[ContainerProfile],
-    catalog: &[Entry],
-    discovered_image_programs: &[(String, Vec<String>)],
+    windows_images: &[(String, Vec<String>)],
 ) -> Result<ResolvedLinuxPlacement, String> {
-    let prof = match &app.container_target {
-        ContainerTarget::Assigned(pid) => profiles
-            .iter()
-            .find(|p| p.id == *pid)
-            .ok_or_else(|| err_assigned_profile_not_found("Wine ", pid, &app.label))?,
-        ContainerTarget::AnyShared => profiles
-            .iter()
-            .find(|p| p.shared && image_supports_wine(&p.image, catalog, discovered_image_programs))
-            .or_else(|| {
-                profiles
-                    .iter()
-                    .find(|p| image_supports_wine(&p.image, catalog, discovered_image_programs))
-            })
-            .ok_or_else(|| {
-                String::from(
-                    "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
-                )
-            })?,
-        ContainerTarget::Dedicated => profiles
-            .iter()
-            .find(|p| image_supports_wine(&p.image, catalog, discovered_image_programs))
-            .ok_or_else(|| {
-                String::from(
-                    "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
-                )
-            })?,
-    };
-
-    let program = if app.steam_app_id.is_some() || app.command == "steam" {
-        "steam"
-    } else {
-        "wine"
-    };
+    let prof = resolve_wine_profile(app, profiles, windows_images)?;
+    let program = windows_script(app);
     let is_dedicated = matches!(app.container_target, ContainerTarget::Dedicated);
     let (mut expected, temporary) = build_placement_entry(prof, program, &app.label, is_dedicated)?;
 
-    if program == "wine" && app.command != "wine" && !app.command.is_empty() {
+    if app.steam_app_id.is_none() && !app.command.is_empty() {
         let launch_ref = validate_wine_app_launch_ref(app).map_err(String::from)?;
         let spec = match launch_ref {
             WineLaunchRef::LibraryMounted {
@@ -2161,7 +2166,7 @@ pub fn resolve_wine_placement(
                 relative_exe,
             } => {
                 let effective_alias: &str;
-                if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == "winapp") {
+                if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == WINDOWS_PROGRAM_FOLDER) {
                     if existing_alias.host_path.trim_end_matches('/') != req_path
                         || existing_alias.mode != MountMode::CopyOnWrite
                     {
@@ -2179,7 +2184,7 @@ pub fn resolve_wine_placement(
                             "'",
                         ]));
                     }
-                    effective_alias = "winapp";
+                    effective_alias = WINDOWS_PROGRAM_FOLDER;
                     build_mounted_wine_spec(effective_alias, relative_exe).map_err(String::from)?
                 } else if let Some(existing_path) = expected.mounts.iter().find(|e| {
                     e.host_path.trim_end_matches('/') == req_path
@@ -2191,9 +2196,9 @@ pub fn resolve_wine_placement(
                     return Err(err_mount_table_full(&prof.id, "Wine root", req_path));
                 } else {
                     let spec =
-                        build_mounted_wine_spec("winapp", relative_exe).map_err(String::from)?;
+                        build_mounted_wine_spec(WINDOWS_PROGRAM_FOLDER, relative_exe).map_err(String::from)?;
                     expected.mounts.push(ContainerMount {
-                        alias: String::from("winapp"),
+                        alias: String::from(WINDOWS_PROGRAM_FOLDER),
                         host_path: String::from(req_path),
                         mode: MountMode::CopyOnWrite,
                     });
@@ -2214,7 +2219,7 @@ pub fn resolve_wine_placement(
     } else if let Some(ref root) = app.library_root {
         let clean = root.trim().trim_end_matches('/');
         if !clean.is_empty() {
-            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == "winapp") {
+            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == WINDOWS_PROGRAM_FOLDER) {
                 if existing_alias.host_path.trim_end_matches('/') != clean
                     || existing_alias.mode != MountMode::CopyOnWrite
                 {
@@ -2239,7 +2244,7 @@ pub fn resolve_wine_placement(
                     ));
                 }
                 expected.mounts.push(ContainerMount {
-                    alias: String::from("winapp"),
+                    alias: String::from(WINDOWS_PROGRAM_FOLDER),
                     host_path: String::from(clean),
                     mode: MountMode::CopyOnWrite,
                 });
@@ -2275,15 +2280,8 @@ fn apply_override_fields(existing: &mut AppRecord, saved: AppRecord) {
     }
     match existing.source {
         AppSource::Native => {}
-        AppSource::Linux => {
-            if matches!(
-                saved.backend,
-                AppBackend::LinuxContainer | AppBackend::LinuxWine
-            ) {
-                existing.backend = saved.backend;
-            }
-            existing.container_target = saved.container_target;
-        }
+        // A program of an image always runs in its image. Older versions saved another choice for some names.
+        AppSource::Linux => existing.container_target = saved.container_target,
         AppSource::Windows => {
             if matches!(
                 saved.backend,
@@ -2765,14 +2763,7 @@ impl CatalogIndex {
         profiles: &[ContainerProfile],
         apps: &[AppRecord],
     ) -> bool {
-        if entry.share_group.is_none()
-            || entry.home_dir.is_none()
-            || entry.vrbus
-            || matches!(
-                entry.program(),
-                "wine" | "steam" | "beatsaber" | "shared" | "pkgbuilder"
-            )
-        {
+        if !can_join_group_home(entry) {
             return false;
         }
         apps.iter().any(|a| {
@@ -2784,49 +2775,6 @@ impl CatalogIndex {
                         && p.home_dir == entry.home_dir
                 }))
         })
-    }
-
-    /// Resolves the managed Linux+Wine container profile for `app` using the O(1) profile &
-    /// catalog indices with zero heap allocations on hit.
-    pub fn resolve_wine_profile<'a>(
-        &self,
-        app: &AppRecord,
-        profiles: &'a [ContainerProfile],
-        catalog: &[Entry],
-        discovered_image_programs: &[(String, Vec<String>)],
-    ) -> Result<&'a ContainerProfile, String> {
-        let supports_wine = |image: &str| {
-            self.image_supports_program_indexed(image, "wine", catalog, discovered_image_programs)
-                || self.image_supports_program_indexed(
-                    image,
-                    "steam",
-                    catalog,
-                    discovered_image_programs,
-                )
-                || image_supports_wine(image, catalog, discovered_image_programs)
-        };
-        match &app.container_target {
-            ContainerTarget::Assigned(pid) => self
-                .find_profile(profiles, pid)
-                .ok_or_else(|| err_assigned_profile_not_found("Wine ", pid, &app.label)),
-            ContainerTarget::AnyShared => profiles
-                .iter()
-                .find(|p| p.shared && supports_wine(&p.image))
-                .or_else(|| profiles.iter().find(|p| supports_wine(&p.image)))
-                .ok_or_else(|| {
-                    String::from(
-                        "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
-                    )
-                }),
-            ContainerTarget::Dedicated => profiles
-                .iter()
-                .find(|p| supports_wine(&p.image))
-                .ok_or_else(|| {
-                    String::from(
-                        "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
-                    )
-                }),
-        }
     }
 
     /// Resolves a borrowed Windows 11 VM placement target in O(1) time with zero heap allocations.

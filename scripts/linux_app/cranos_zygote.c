@@ -757,7 +757,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
             (void)wr;
             _exit(126);
         }
-        if (staged_open[0] != '\0' && strcmp(req->program, "wine") != 0) {
+        if (staged_open[0] != '\0') {
             char *argv[] = { "/usr/bin/bash", app_script, staged_open, NULL };
             exec_guest_child(argv);
         } else {

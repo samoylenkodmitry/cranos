@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::builder::{BuildBackend, Builds};
 use crate::dev_loop::{
     AutonomyPolicyPatch, DEV_STORE_BANKS, DevCaller, DevLedger, DevOp, DevStoreIo, NewReceipt,
-    SourceSearchBuffer, SourceSnapshotStore, commit_ledger_to, hex_encode_32_into,
+    SourceSearchBuffer, SourceSnapshotStore, commit_ledger_into, hex_encode_32_into,
     restore_ledger_from, select_published_artifact,
 };
 use crate::driver_sdk::{
@@ -166,36 +166,53 @@ impl AcceptanceSuiteReport {
 
     fn write_json_inner(&self, runs: Option<u64>, out: &mut String) {
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"ok\":{},\"passed\":{},\"total\":{},\"receipt_count\":{},\"chain_verified\":{},\"ledger_generation\":{},\"registry_generation\":{},\"linux_guest_launches\":{},\"network_calls\":{},\"leaked_grants\":{},\"restored_drivers\":{},\"policy_denials_logged\":{},\"tasks\":[",
-            self.all_passed(),
-            self.passed,
-            self.total,
-            self.receipt_count,
-            self.chain_verified,
-            self.ledger_generation,
-            self.registry_generation,
-            self.linux_guest_launches,
-            self.network_calls,
-            self.leaked_grants,
-            self.restored_drivers,
-            self.policy_denials_logged,
-        );
+        out.push_str("{\"ok\":");
+        out.push_str(if self.all_passed() { "true" } else { "false" });
+        out.push_str(",\"passed\":");
+        crate::notices::push_u64_dec(out, self.passed as u64);
+        out.push_str(",\"total\":");
+        crate::notices::push_u64_dec(out, self.total as u64);
+        out.push_str(",\"receipt_count\":");
+        crate::notices::push_u64_dec(out, self.receipt_count as u64);
+        out.push_str(",\"chain_verified\":");
+        out.push_str(if self.chain_verified { "true" } else { "false" });
+        out.push_str(",\"ledger_generation\":");
+        crate::notices::push_u64_dec(out, self.ledger_generation);
+        out.push_str(",\"registry_generation\":");
+        crate::notices::push_u64_dec(out, self.registry_generation);
+        out.push_str(",\"linux_guest_launches\":");
+        crate::notices::push_u64_dec(out, self.linux_guest_launches);
+        out.push_str(",\"network_calls\":");
+        crate::notices::push_u64_dec(out, self.network_calls);
+        out.push_str(",\"leaked_grants\":");
+        crate::notices::push_u64_dec(out, self.leaked_grants as u64);
+        out.push_str(",\"restored_drivers\":");
+        crate::notices::push_u64_dec(out, self.restored_drivers as u64);
+        out.push_str(",\"policy_denials_logged\":");
+        crate::notices::push_u64_dec(out, self.policy_denials_logged as u64);
+        out.push_str(",\"tasks\":[");
         for (idx, t) in self.tasks.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"id\":{},\"name\":\"{}\",\"ok\":{},\"receipts_emitted\":{},\"policy_denied_count\":{},\"detail\":\"",
-                t.id, t.name, t.ok, t.receipts_emitted, t.policy_denied_count,
-            );
-            escape_json_into(out, &t.detail);
+            out.push_str("{\"id\":");
+            crate::notices::push_u64_dec(out, u64::from(t.id));
+            out.push_str(",\"name\":\"");
+            out.push_str(t.name);
+            out.push_str("\",\"ok\":");
+            out.push_str(if t.ok { "true" } else { "false" });
+            out.push_str(",\"receipts_emitted\":");
+            crate::notices::push_u64_dec(out, t.receipts_emitted as u64);
+            out.push_str(",\"policy_denied_count\":");
+            crate::notices::push_u64_dec(out, t.policy_denied_count as u64);
+            out.push_str(",\"detail\":\"");
+            crate::dev_loop::escape_json_control_space_into(out, &t.detail);
             out.push_str("\"}");
         }
         if let Some(run_count) = runs {
-            let _ = writeln!(out, "],\"runs\":{run_count}}}");
+            out.push_str("],\"runs\":");
+            crate::notices::push_u64_dec(out, run_count);
+            out.push_str("}\n");
         } else {
             out.push_str("]}\n");
         }
@@ -216,11 +233,11 @@ pub fn write_status_json_into(report: Option<&AcceptanceSuiteReport>, runs: u64,
         Some(rep) => rep.write_report_with_runs_json_into(runs, out),
         None => {
             out.clear();
-            let _ = writeln!(
-                out,
-                "{{\"ok\":true,\"acceptance_task_count\":{},\"offline_only\":true,\"runs\":{},\"last\":null}}",
-                ACCEPTANCE_TASK_COUNT, runs
-            );
+            out.push_str("{\"ok\":true,\"acceptance_task_count\":");
+            crate::notices::push_u64_dec(out, ACCEPTANCE_TASK_COUNT as u64);
+            out.push_str(",\"offline_only\":true,\"runs\":");
+            crate::notices::push_u64_dec(out, runs);
+            out.push_str(",\"last\":null}\n");
         }
     }
 }
@@ -361,8 +378,8 @@ struct MemEspStore {
 }
 
 impl MemEspStore {
-    fn overwrite_bank(&self, path: &str, bytes: Vec<u8>) {
-        self.inner.borrow_mut().write(path, &bytes);
+    fn overwrite_bank(&self, path: &str, bytes: &[u8]) {
+        self.inner.borrow_mut().write(path, bytes);
     }
 
     fn clone_snapshot(&self) -> Self {
@@ -427,6 +444,7 @@ struct PipelineOutput {
 struct AcceptanceEnv {
     store: MemEspStore,
     ledger: DevLedger,
+    ledger_encode_buf: Vec<u8>,
     active_ledger_bank: Option<usize>,
     registry: DriverRegistry,
     active_registry_bank: Option<usize>,
@@ -452,6 +470,7 @@ impl AcceptanceEnv {
         Self {
             store: MemEspStore::default(),
             ledger: DevLedger::new(),
+            ledger_encode_buf: Vec::with_capacity(16 * 1024),
             active_ledger_bank: None,
             registry: DriverRegistry::new(),
             active_registry_bank: None,
@@ -493,7 +512,13 @@ impl AcceptanceEnv {
     // Mutates `self.ledger` directly instead of cloning the full receipt chain on every commit;
     // falls back to restoring `self.ledger` from durable banks if persistence ever fails.
     fn persist_current_ledger(&mut self, prev_gen: u64) -> Result<(), String> {
-        match commit_ledger_to(&self.store, &self.ledger, prev_gen, self.active_ledger_bank) {
+        match commit_ledger_into(
+            &self.store,
+            &self.ledger,
+            prev_gen,
+            self.active_ledger_bank,
+            &mut self.ledger_encode_buf,
+        ) {
             Ok((bank, new_gen)) => {
                 self.ledger.set_generation(new_gen);
                 self.active_ledger_bank = Some(bank);
@@ -580,16 +605,9 @@ impl AcceptanceEnv {
             .policy()
             .authorize(DevCaller::Llm, DevOp::SourcePatch, false)
             .map_err(String::from)?;
-        let patch_vec: Vec<(String, Option<Vec<u8>>)> = input
-            .patches
-            .iter()
-            .map(|(path, bytes)| (String::from(*path), bytes.map(|b| b.to_vec())))
-            .collect();
-        let snap = self
+        let (snap_id, snap_sha) = self
             .snapshots
-            .create_snapshot(input.parent_snapshot_id, &patch_vec)?;
-        let snap_id = snap.id;
-        let snap_sha = snap.sha256;
+            .create_snapshot_borrowed_id(input.parent_snapshot_id, input.patches)?;
         let mut snap_subj = StackBuf::<40>::new();
         let _ = write!(snap_subj, "snap:{snap_id}");
         let r_patch_id = self.commit_receipt(ReceiptSpec {
@@ -1351,7 +1369,6 @@ impl AcceptanceEnv {
             &mut uvc_dev,
             &mut pool,
         );
-        self.uvc_config_desc = uvc_dev.raw_config_desc.clone();
         match recovery {
             WatchdogRecoveryOutcome::RecoveredAfterFault {
                 revoked_grants,
@@ -1369,6 +1386,7 @@ impl AcceptanceEnv {
                 "grants or frame leases leaked after fault teardown",
             ));
         }
+        self.uvc_config_desc = uvc_dev.raw_config_desc;
 
         self.ledger
             .policy()
@@ -1413,17 +1431,13 @@ impl AcceptanceEnv {
             .active_registry_bank
             .ok_or_else(|| String::from("registry has no active ESP bank"))?;
 
-        self.store.overwrite_bank(
-            DEV_STORE_BANKS[1 - active_l_bank],
-            b"CRNDEV01_TORN".to_vec(),
-        );
-        self.store.overwrite_bank(
-            DRIVER_STORE_BANKS[1 - active_r_bank],
-            b"CRNDRV03_TORN".to_vec(),
-        );
+        self.store
+            .overwrite_bank(DEV_STORE_BANKS[1 - active_l_bank], b"CRNDEV01_TORN");
+        self.store
+            .overwrite_bank(DRIVER_STORE_BANKS[1 - active_r_bank], b"CRNDRV03_TORN");
 
         let dual_corrupt = self.store.clone_snapshot();
-        dual_corrupt.overwrite_bank(DEV_STORE_BANKS[active_l_bank], b"CORRUPT".to_vec());
+        dual_corrupt.overwrite_bank(DEV_STORE_BANKS[active_l_bank], b"CORRUPT");
         let dual_restored = restore_ledger_from(&dual_corrupt);
         if !dual_restored.should_suspend_store() {
             return Err(String::from(
@@ -1782,6 +1796,8 @@ fn verify_pci_nic_probe(
         ));
     }
 
+    let mut frame = build_test_ethernet_frame(NIC_MAC, NIC_MAC, 0x0800, &[0u8; 46])
+        .map_err(|e| format!("frame build failed: {e:?}"))?;
     for i in 0..16usize {
         let rx_iova = rx_lease
             .slot_iova(i % rx_lease.info().desc_count)
@@ -1801,8 +1817,7 @@ fn verify_pci_nic_probe(
             },
         )
         .map_err(|e| format!("post_rx failed: {e:?}"))?;
-        let frame = build_test_ethernet_frame(NIC_MAC, NIC_MAC, 0x0800, &[i as u8; 46])
-            .map_err(|e| format!("frame build failed: {e:?}"))?;
+        frame[ETH_HEADER_LEN..].fill(i as u8);
         host.submit_tx_descriptor(
             1,
             bundle.dma_handle,
@@ -1880,23 +1895,16 @@ fn sample_uvc_config() -> Vec<u8> {
 
 fn make_yuy2_frame(width: u16, height: u16, seed: u8) -> Vec<u8> {
     let len = usize::from(width) * usize::from(height) * 2;
-    (0..len)
-        .map(|i| seed.wrapping_add((i % 251) as u8))
-        .collect()
-}
-
-fn escape_json_into(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+    let mut out = vec![0u8; len];
+    let mut r = 0u8;
+    for slot in &mut out {
+        *slot = seed.wrapping_add(r);
+        r += 1;
+        if r == 251 {
+            r = 0;
         }
     }
+    out
 }
 
 /// Writes `ACCEPTANCE_TASK_COUNT` digest tag directly into `out` with zero intermediate heap allocs.

@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::audio::{FRAME_BYTES, Loopback, PACKET_BYTES};
+use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::update_cached_payload_if_changed;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vr_bus::{Codec as BusCodec, SessionState as BusSessionState};
 use cranos_runtime::vr_host_hotpath::ByteBufPool;
@@ -251,17 +252,28 @@ pub fn is_game_running() -> bool {
 pub fn update_base_stream(stream: StreamParams) -> bool {
     let mut st = state();
     let changed = st.base_stream_params.as_ref() != Some(&stream);
-    st.base_stream_params = Some(stream.clone());
     if changed {
         st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
     }
     if !st.game_runs {
-        if st.active_stream_params.as_ref() != Some(&stream) {
+        let active_changed = st.active_stream_params.as_ref() != Some(&stream);
+        if changed && active_changed {
+            st.active_stream_params = Some(stream.clone());
+            st.base_stream_params = Some(stream);
+            st.eye_stream_update_dirty = true;
+        } else if active_changed {
             st.active_stream_params = Some(stream);
             st.eye_stream_update_dirty = true;
+        } else if changed {
+            st.base_stream_params = Some(stream);
         }
-    } else if let Some(active) = st.active_stream_params.as_mut() {
-        active.bitrate_bps = stream.bitrate_bps;
+    } else {
+        if let Some(active) = st.active_stream_params.as_mut() {
+            active.bitrate_bps = stream.bitrate_bps;
+        }
+        if changed {
+            st.base_stream_params = Some(stream);
+        }
     }
     st.game_runs
 }
@@ -429,7 +441,10 @@ pub fn request_eye_keyframe() {
 pub fn snapshot_for_bus() -> VrBusHostSnapshot {
     let mut st = state();
     let request_idr = st.eye_idr_gate.take_bus_request();
-    let mic_chunks = st.mic_pcm.drain(..).map(|m| m.pcm).collect();
+    let mut mic_chunks = Vec::with_capacity(st.mic_pcm.len());
+    for mic in st.mic_pcm.drain(..) {
+        mic_chunks.push(mic.pcm);
+    }
     VrBusHostSnapshot {
         connected: st.connected,
         session_epoch: st.session_epoch,
@@ -606,8 +621,7 @@ pub fn on_game_attached(
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.eye_idr_gate.request_mandatory(crate::cpu::now_nanos());
-    if let Some(base) = st.base_stream_params.clone() {
-        let mut updated = base.clone();
+    if let Some(mut updated) = st.base_stream_params.clone() {
         updated.eye_size = [eye_w, eye_h];
         updated.refresh_hz = fps as f32;
         updated.codec = codec;
@@ -655,10 +669,8 @@ pub fn on_game_detached() {
             st.mic_wanted = false;
             st.mic_wanted_dirty = true;
         }
-        if let Some(base) = st.base_stream_params.clone()
-            && st.active_stream_params.as_ref() != Some(&base)
-        {
-            st.active_stream_params = Some(base);
+        if st.base_stream_params.is_some() && st.active_stream_params != st.base_stream_params {
+            st.active_stream_params = st.base_stream_params.clone();
             st.eye_stream_update_dirty = true;
         }
     }
@@ -675,14 +687,9 @@ pub fn submit_eye_config_if_changed(codec: Codec, config: Vec<u8>) {
     if !st.connected {
         return;
     }
-    if st
-        .last_eye_config
-        .as_ref()
-        .is_some_and(|(c, b)| *c == codec && *b == config)
-    {
+    if !update_cached_payload_if_changed(&mut st.last_eye_config, codec, &config) {
         return;
     }
-    st.last_eye_config = Some((codec, config.clone()));
     st.pending_eye_config = Some((codec, config));
 }
 

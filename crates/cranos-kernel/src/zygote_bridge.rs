@@ -10,6 +10,9 @@ use cranos_runtime::app_config_bridge_hotpath::{
     write_zygote_status_json, write_zygote_waiting_notice_into,
 };
 use cranos_runtime::guest_room::Need;
+use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::{
+    collect_descending_u32, joined_str_capacity,
+};
 use cranos_runtime::ld_userdrv_zygote_hotpath::{
     ZygoteGroupErrKind, compute_zygote_spawn_flags, copy_utf8_prefix_into,
     write_zygote_error_notice_into, write_zygote_group_err_into,
@@ -326,9 +329,7 @@ pub fn launches_of(binding: Binding, program: &str) -> Vec<u32> {
     let guard = GROUPS.lock();
     let Some(group) = guard.iter().find(|g| g.binding == binding) else { return Vec::new() };
     let own = group.table.active_apps().filter(|app| app.program == program).map(|app| app.app_id);
-    let mut launches: Vec<u32> = own.collect();
-    launches.sort_unstable_by(|a, b| b.cmp(a));
-    launches
+    collect_descending_u32(own)
 }
 
 /// The first process of a launch in the shared guest `binding`.
@@ -452,8 +453,11 @@ pub fn programs_of(catalog: &[Entry], binding: Binding) -> Vec<(u32, String, Opt
     let Some(table) = guard.iter().find(|g| g.binding == binding).map(|g| &g.table) else {
         return Vec::new();
     };
-    let program = |app: &ZygoteAppRecord| (app.app_id, app.label.clone(), entry_of(catalog, table, app));
-    table.active_apps().map(program).collect()
+    let mut out = Vec::with_capacity(table.active_app_count());
+    for app in table.active_apps() {
+        out.push((app.app_id, app.label.clone(), entry_of(catalog, table, app)));
+    }
+    out
 }
 
 /// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
@@ -477,7 +481,7 @@ pub fn enqueue_spawn_entry_on_binding(
     write_mounts_csv_into(&entry.mounts, &mut mounts_csv);
     let (wine_exe, wine_workdir, wine_args) = match entry.wine_launch.as_ref() {
         Some(spec) => {
-            let mut args = String::new();
+            let mut args = String::with_capacity(joined_str_capacity(&spec.args));
             write_args_joined_into(&spec.args, &mut args);
             (spec.exe.as_str(), spec.workdir.as_deref().unwrap_or(""), args)
         }

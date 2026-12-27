@@ -110,6 +110,7 @@ pub mod kernel_iommu_s3_handoff_hotpath;
 pub mod kernel_naga_net_input_pal_hotpath;
 pub mod kernel_net_process_hotpath;
 pub mod kernel_services_hotpath;
+pub mod kernel_subsys_iommu_zygote_vr_hotpath;
 pub mod kernel_tail_apps_pol_hotpath;
 pub mod kernel_svm_smp_uefi_hotpath;
 pub mod kernel_vr_drv_build_desk_hotpath;

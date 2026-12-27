@@ -15,7 +15,6 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::ops::{Deref, DerefMut, Range};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -31,6 +30,10 @@ use cranos_runtime::gpu_protocol::{
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::host_nvenc::{
     HostNvencEvent, HostNvencPool, HostPageOp, write_scatter_gather_rows,
+};
+use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::{
+    GpuServiceActiveHeaderView, GpuServiceActiveMetricsView, write_gpu_service_active_metrics_into,
+    write_gpu_service_active_prefix_into, write_gpu_service_fence_tail_into,
 };
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
 use cranos_runtime::live_surface_batch::{
@@ -53,7 +56,6 @@ use cranos_runtime::vr_bus::{
 };
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
     DisplayCancelJsonView, write_display_cancel_json_into, write_invalid_connector_err_into,
-    write_unmap_cancel_json_into,
 };
 
 use crate::npt::NptTable;
@@ -1003,19 +1005,20 @@ impl VenusClientLease {
         }
         self.detached = true;
         let (unmaps, stays) = parking::leave(self.grant);
-        let mut diff = NptDiff {
-            unmap_guest_ranges: Vec::with_capacity(1),
-            map_spans: Vec::new(),
-        };
+        let mut diff: Option<NptDiff> = None;
         for action in unmaps {
             if let GuestNptAction::Unmap {
                 revocation_id,
                 guest_range,
             } = action
             {
-                diff.unmap_guest_ranges.clear();
-                diff.unmap_guest_ranges.push(guest_range);
-                if npt.apply_diff(&diff, &mut flush_tlb).is_ok() {
+                let d = diff.get_or_insert_with(|| NptDiff {
+                    unmap_guest_ranges: Vec::with_capacity(1),
+                    map_spans: Vec::new(),
+                });
+                d.unmap_guest_ranges.clear();
+                d.unmap_guest_ranges.push(guest_range);
+                if npt.apply_diff(d, &mut flush_tlb).is_ok() {
                     confirm_guest_npt_unmapped(revocation_id);
                 } else {
                     quarantine_guest_npt_unmap(revocation_id);
@@ -1671,14 +1674,18 @@ pub fn attach_service_backing(
 pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
     let run_on_bsp = !is_service_dedicated_ap();
     {
-        if let ServiceState::Active(svc) = &mut *lock_state() {
+        let mut guard = lock_state();
+        if let ServiceState::Active(svc) = &mut *guard {
             let grantable = grantable_service_bar1(gpu_bar1.clone(), svc.console_geom);
             svc.raw_bar1 = gpu_bar1.clone();
             if let Some(bridge) = svc.bridge.as_mut() {
                 bridge.set_gpu_bar1(grantable);
             }
             if !run_on_bsp {
-                svc.pending_bar1_changed = Some(gpu_bar1.clone());
+                svc.pending_bar1_changed = Some(gpu_bar1);
+                drop(guard);
+                crate::smp::wake_bsp();
+                return;
             }
         }
     }
@@ -3474,16 +3481,22 @@ pub fn status_json() -> String {
                     wake_service = true;
                 }
                 let telemetry_state = svc.telemetry.state_label();
-                let _ = write!(
-                    out,
-                    r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"kept":["#,
-                    svc.service_vm_alive,
-                    svc.stopping,
-                    ready,
-                    svc.nvenc.is_nvenc_available(),
-                    svc.host_vr_refs,
-                    svc.refcount,
-                    clients,
+                write_gpu_service_active_prefix_into(
+                    &mut out,
+                    &GpuServiceActiveHeaderView {
+                        alive: svc.service_vm_alive,
+                        stopping: svc.stopping,
+                        ready,
+                        resident_idle,
+                        nvenc_available: svc.nvenc.is_nvenc_available(),
+                        host_vr_refs: svc.host_vr_refs,
+                        host_nvenc_pins,
+                        host_nvenc_frames,
+                        card_open,
+                        card_lost,
+                        refcount: svc.refcount,
+                        clients,
+                    },
                 );
                 if let Some(bridge) = svc.bridge.as_ref() {
                     let mut first = true;
@@ -3502,9 +3515,18 @@ pub fn status_json() -> String {
                         );
                     }
                 }
-                let _ = write!(
-                    out,
-                    r#"],"active_spans":{spans},"pending_unmaps":{unmaps},"waiting_fences":{waiting_fences},"inflight":{inflight},"queued":{queued},"tx_bytes":{tx_bytes},"ready_completions":{ready_completions},"display_copies":{display_copies},"display_outputs":"#
+                write_gpu_service_active_metrics_into(
+                    &mut out,
+                    &GpuServiceActiveMetricsView {
+                        active_spans: spans,
+                        pending_unmaps: unmaps,
+                        waiting_fences,
+                        inflight,
+                        queued,
+                        tx_bytes,
+                        ready_completions,
+                        display_copies,
+                    },
                 );
                 if let Some(outputs) = svc.bridge.as_ref().and_then(|bridge| bridge.displays()) {
                     outputs.append_json_into(&mut out);
@@ -3573,16 +3595,14 @@ pub fn status_json() -> String {
                         }
                     }
                 }
-                let _ = write!(
-                    out,
-                    r#"],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":"#
-                );
-                write_unmap_cancel_json_into(
+                write_gpu_service_fence_tail_into(
                     &mut out,
+                    service_polls,
+                    notifications,
                     svc.last_unmap_cancel
                         .map(|(id, rev)| (id.instance, id.surface, rev.0)),
+                    telemetry_state,
                 );
-                let _ = write!(out, r#","gpu_telemetry_state":"{telemetry_state}","gpu_telemetry":"#);
                 svc.telemetry.write_json(now, &mut out);
                 write_bar1_fields_json(&mut out, &bar1_fields);
                 out.push('}');

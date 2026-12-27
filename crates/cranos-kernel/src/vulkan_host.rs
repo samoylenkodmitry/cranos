@@ -11,7 +11,6 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu;
@@ -34,6 +33,7 @@ use crate::nvgpu_ui;
 use crate::nvgpu_ui_kernels;
 use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
+use cranos_runtime::kernel_60hz_livewin_gpu_hotpath::write_vulkan_slab_oom_into;
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_debug_err;
 use cranos_runtime::live_surface_batch::{FlatHandleMap, decode_hex_into, write_hex_lower};
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
@@ -255,9 +255,8 @@ impl NativeVulkanDevice {
             .alloc(&mut self.state, size_bytes, align)
             .map_err(|_| {
                 let mut out = String::with_capacity(80);
-                let _ = write!(
-                    out,
-                    "Vulkan slab OOM (need {} KiB, free {} KiB, largest {} KiB)",
+                write_vulkan_slab_oom_into(
+                    &mut out,
                     size_bytes >> 10,
                     self.vram.free_bytes() >> 10,
                     self.vram.largest_free_block() >> 10,
@@ -1550,8 +1549,9 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     // away to verify full VRAM reclamation.
     let comp_dst_mem = dev.alloc_vram(rt_bytes, 4096)?;
     let comp_dst_va = dev.state.memories.get(&comp_dst_mem).unwrap().gpu_va;
-    let sentinel = vec![0xAAu8; rt_bytes as usize];
-    dev.upload_memory(comp_dst_mem, 0, &sentinel)?;
+    comp_readback.resize(rt_bytes as usize, 0);
+    comp_readback.fill(0xAA);
+    dev.upload_memory(comp_dst_mem, 0, &comp_readback)?;
     let mut comp_slots = SurfaceSlotTable::new();
     let comp_bind = comp_slots.open_slot(
         2,
@@ -1564,14 +1564,13 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     );
     let comp_passes =
         dev.composite_swapchain_to_vram(swapchain, sc_idx0, comp_dst_va, W, comp_bind, &comp_slots)?;
-    let mut comp_dst_readback = vec![0u8; rt_bytes as usize];
-    dev.download_memory(comp_dst_mem, 0, &mut comp_dst_readback)?;
+    dev.download_memory(comp_dst_mem, 0, &mut comp_readback)?;
     let _ = dev.free_vram(comp_dst_mem);
     let below_off = (200 * W + (W / 2)) as usize * 4;
     let composite_ok = comp_passes == 2
-        && comp_dst_readback[0..4] == corner_px
-        && comp_dst_readback[center_off..center_off + 4] == [0xAA, 0xAA, 0xAA, 0xAA]
-        && comp_dst_readback[below_off..below_off + 4] == rt_readback[below_off..below_off + 4];
+        && comp_readback[0..4] == corner_px
+        && comp_readback[center_off..center_off + 4] == [0xAA, 0xAA, 0xAA, 0xAA]
+        && comp_readback[below_off..below_off + 4] == rt_readback[below_off..below_off + 4];
 
     let (left_sc, left_pairs) = dev.create_swapchain_vram(64, 64, VkFormat::R8G8B8A8Unorm, 2)?;
     let (right_sc, right_pairs) = dev.create_swapchain_vram(64, 64, VkFormat::R8G8B8A8Unorm, 2)?;

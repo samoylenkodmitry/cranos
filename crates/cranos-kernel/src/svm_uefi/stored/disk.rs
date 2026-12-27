@@ -209,6 +209,7 @@ pub(in crate::svm_uefi) fn save() {
 pub(in crate::svm_uefi) fn save_again() {
     if let Some(copy) = current().filter(|_| !is_saving() && !save::is_saved(WINDOWS)) {
         copy.saved.store(false, Ordering::Relaxed);
+        copy.start_pages.lock().save_again();
     }
 }
 

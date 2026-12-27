@@ -6,7 +6,7 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
 1. CranOS stores the guest and saves it. The drive holds no text of the guest, and nothing but the variables
    of the firmware holds the key.
 2. After a power-off a container goes on at the next count. No firmware runs, and all bytes of the copy are
-   the same.
+   the same. CranOS knows the pages that a container changed before the power-off.
 3. The drive is in a computer without the key. The guest starts from the firmware, and CranOS saves a new copy.
 4. The image of the guest has one changed byte. The guest starts from the firmware.
 5. A person sets a password. The copy with the key of the firmware leaves the drive, and a copy with a key
@@ -172,12 +172,19 @@ def unlock(computer: Computer) -> None:
 def exercise(computer: Computer) -> None:
     with computer.on() as cranos:
         base, stored = store_and_save(cranos, 8)
+        # CranOS looks at the pages of a container without a picture 30 s after its start.
+        one = Run(cranos, base)
+        one.until(lambda _: cranos.call("/vm/uefi/stored")["start_pages"], 60)
+        cranos.stop()
+        computer.wait_for_log("persisted 'base:@windows-pages'", 30)
+        pages = cranos.call("/vm/uefi/stored")["start_pages"]
     check_drive(computer)
     print("PASS the drive holds the guest only encrypted", flush=True)
 
     with computer.on() as cranos:
         goes_on(cranos, base, stored)
-    print("PASS the guest goes on after a power-off", flush=True)
+        assert cranos.call("/vm/uefi/stored")["start_pages"] == pages, "the drive has other pages"
+    print(f"PASS the guest goes on after a power-off, and CranOS knows {pages} of its pages", flush=True)
 
     computer.variables.rename(computer.tmp / "old.fd")
     with computer.on() as cranos:
@@ -185,6 +192,7 @@ def exercise(computer: Computer) -> None:
     assert "this computer has no key for it" in computer.log, "the log does not name the reason"
     with computer.on() as cranos:
         goes_on(cranos, base, stored)
+        assert not cranos.call("/vm/uefi/stored")["start_pages"], "these pages belong to the copy without a key"
     print("PASS a computer without the key makes a new copy", flush=True)
 
     change_one_byte(computer.data)

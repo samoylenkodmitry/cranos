@@ -915,6 +915,8 @@ fn the_pages_of_the_containers_come_back_from_the_disk() {
     assert_eq!(*start.known(), pages(1000));
     start.learn(pages(950));
     assert_eq!((start.known().count(), start.take_for_disk()), (950, None));
+    start.save_again();
+    assert_eq!(*start.take_for_disk().unwrap(), pages(950));
     start.learn(pages(500));
     assert_eq!(*start.take_for_disk().unwrap(), pages(500));
 

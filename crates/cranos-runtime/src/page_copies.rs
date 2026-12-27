@@ -202,6 +202,12 @@ impl StartPages {
         self.known.clone()
     }
 
+    /// The disk lost its list.
+    pub fn save_again(&mut self) {
+        self.saved = Arc::default();
+        self.is_new = self.known.count() > 0;
+    }
+
     /// The pages for the disk, when more than an eighth of them is new or gone.
     pub fn take_for_disk(&mut self) -> Option<Arc<PageSet>> {
         core::mem::take(&mut self.is_new).then(|| {

@@ -38,7 +38,8 @@ use cranos_runtime::nvgpu_host_hotpath::{
 };
 use cranos_runtime::vram_layout::{
     CacheLimit, GPU_STATE_RESET_CHUNK_BYTES, GpuStateResetPhase, GpuStateResetState,
-    ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB, shared_cache_limit_mib,
+    KvCacheSizingRequest, ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB,
+    plan_remainder_kv_cache, shared_cache_limit_mib,
 };
 
 use crate::cpu;
@@ -1733,6 +1734,7 @@ pub fn status_line() -> String {
 pub fn unload_active() {
     ACTIVE_FLAG.store(false, Ordering::Release);
     LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
+    crate::vram_arbiter::set_active_kv_plan(None);
     let mut old = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take() };
     if let Some(mut g) = old.take() {
         let _ = nvgpu_exec::with_compute(|st| {
@@ -1755,6 +1757,7 @@ pub fn unload_active() {
 pub fn detach_active_for_async_unload() {
     ACTIVE_FLAG.store(false, Ordering::Release);
     LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
+    crate::vram_arbiter::set_active_kv_plan(None);
     let old = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take() };
     if let Some(mut g) = old {
         if nvgpu_exec::is_compute_ready() {
@@ -3216,6 +3219,7 @@ pub struct Qwen4UploadJob {
     t0: u64,
     cfg: Qwen4ConfigSnapshot,
     n_layers: usize,
+    effective_max_seq: usize,
     arena_pa: u64,
     arena_cap: usize,
     arena_gpu_va: u64,
@@ -3250,6 +3254,7 @@ impl Qwen4UploadJob {
             t0: cpu::now_nanos(),
             cfg,
             n_layers: m.config.n_layers,
+            effective_max_seq: m.config.max_seq_len,
             arena_pa,
             arena_cap,
             arena_gpu_va: 0,
@@ -3568,7 +3573,7 @@ impl Qwen4UploadJob {
                                         },
                                         Qwen4Mixer::Qsa(q) => {
                                             let kpool = c.idx_kpool.max(1);
-                                            let max_pools = (c.max_seq_len / kpool).max(1);
+                                            let max_pools = (self.effective_max_seq / kpool).max(1);
                                             let idx_pool_layer_bytes = (max_pools * 128 * 2) as u64;
                                             let slot_base = slabs.kv_slab_va
                                                 + (l.attn_slot as u64)
@@ -3833,9 +3838,7 @@ impl Qwen4UploadJob {
         let dense_q4 = self.cfg.dense_q4;
         let c = &m.config;
         let hc_dim = c.hc_dim;
-        let max_seq = c.max_seq_len;
         let kpool = c.idx_kpool.max(1);
-        let max_pools = (max_seq / kpool).max(1);
 
         let arena_gpu_va = if self.arena_pa != 0 && self.arena_cap > 0 {
             if let Some(va) = st.weights_window_va(self.arena_pa, self.arena_cap as u64) {
@@ -3931,24 +3934,55 @@ impl Qwen4UploadJob {
         let state_total =
             ((state_ssm_bytes + state_conv_bytes + state_ple_bytes + state_idx_acc_bytes + 4095)
                 & !4095) as usize;
+        let act_cap: u64 = 40 << 20;
+        let ui_budget = crate::vram_arbiter::current_ui_vram_budget();
+        let kv_plan = match plan_remainder_kv_cache(KvCacheSizingRequest {
+            budget: ui_budget,
+            live_free_vram_bytes: st.vram_free_mib() << 20,
+            weights_bytes: w_bytes,
+            runtime_scratch_bytes: (state_total as u64).saturating_add(act_cap),
+            headroom_bytes: 32 << 20,
+            kv_bytes_per_token: (c.n_attn_layers as u64) * 2 * (512 * 2),
+            pool_bytes_per_group: (c.n_attn_layers as u64) * (128 * 2),
+            layer_align_overhead_bytes: 0,
+            requested_max_seq: c.max_seq_len,
+            min_seq: c.max_seq_len.min(kpool.max(256)).max(kpool),
+            align_tokens: kpool,
+        }) {
+            Ok(plan) => plan,
+            Err(_) => {
+                let req_pools = (c.max_seq_len / kpool).max(1);
+                let req_kv = (c.n_attn_layers as u64)
+                    * (2 * ((c.max_seq_len * 512 * 2) as u64) + ((req_pools * 128 * 2) as u64));
+                let min_need_mib = ((w_bytes + state_total as u64 + req_kv + act_cap) >> 20) + 32;
+                let mut err = String::with_capacity(112);
+                write_qwen4_vram_insufficient_err_into(
+                    &mut err,
+                    min_need_mib,
+                    dense_q4,
+                    c.max_seq_len,
+                    st.vram_free_mib(),
+                    ui_budget.ui_reserve_mib(),
+                );
+                return Err(err);
+            }
+        };
+        let max_seq = kv_plan.effective_max_seq;
+        self.effective_max_seq = max_seq;
+        let max_pools = (max_seq / kpool).max(1);
         let kv_layer_bytes = (max_seq * 512 * 2) as u64;
         let idx_pool_layer_bytes = (max_pools * 128 * 2) as u64;
         let kv_total = (c.n_attn_layers as u64) * (2 * kv_layer_bytes + idx_pool_layer_bytes);
-
-        let act_cap: u64 = 40 << 20;
-        let min_need_mib = ((w_bytes + state_total as u64 + kv_total + act_cap) >> 20) + 32;
-        let ui_budget = crate::vram_arbiter::current_ui_vram_budget();
-        if min_need_mib > st.vram_free_mib() {
-            let mut err = String::with_capacity(112);
-            write_qwen4_vram_insufficient_err_into(
-                &mut err,
-                min_need_mib,
-                dense_q4,
+        crate::vram_arbiter::set_active_kv_plan(Some(kv_plan));
+        if kv_plan.shrunk_from_requested {
+            kprintln!(
+                "[nvgpu-qwen4] remainder KV sizing shrunk context {} -> {} tokens (kv={}MiB inside remainder={}MiB, ui_reserve={}MiB)",
+                kv_plan.requested_max_seq,
                 max_seq,
-                st.vram_free_mib(),
-                ui_budget.ui_reserve_mib(),
+                kv_total >> 20,
+                kv_plan.remainder_bytes >> 20,
+                ui_budget.ui_reserve_mib()
             );
-            return Err(err);
         }
 
         kprintln!(
@@ -3961,7 +3995,7 @@ impl Qwen4UploadJob {
             (state_total as u64 + kv_total) >> 20,
             st.vram_free_mib(),
             ui_budget.ui_reserve_mib(),
-            ui_budget.kv_budget_mib()
+            kv_plan.remainder_bytes >> 20
         );
 
         let graph_cap = 1200usize;
@@ -4131,7 +4165,7 @@ impl Qwen4UploadJob {
         let dim = c.embed_dim;
         let hc_dim = c.hc_dim;
         let vocab = c.vocab_size;
-        let max_seq = c.max_seq_len;
+        let max_seq = self.effective_max_seq;
         let kpool = c.idx_kpool.max(1);
         let max_pools = (max_seq / kpool).max(1);
         let sel_stride = c.idx_top_k + kpool + 4;
@@ -4356,7 +4390,7 @@ impl Qwen4UploadJob {
         let dim = c.embed_dim;
         let hc_dim = c.hc_dim;
         let vocab = c.vocab_size;
-        let max_seq = c.max_seq_len;
+        let max_seq = self.effective_max_seq;
         let kpool = c.idx_kpool.max(1);
         let max_pools = (max_seq / kpool).max(1);
         let sel_stride = c.idx_top_k + kpool + 4;

@@ -264,6 +264,484 @@ impl UiVramBudget {
         let floor = min_u64(16 << 20, self.ui_reserve_bytes);
         max_u64(rest, floor)
     }
+
+    /// Computes a dynamic Vulkan UI slab size inside the scanout-sized persistent UI VRAM pool
+    /// (replacing the legacy fixed `4 MiB` / `8.09 MiB GOP_VRAM_RESERVE` slice).
+    ///
+    /// Scales from `4 MiB` on constrained pools up to `16 MiB` on large pools while staying
+    /// within half of the available persistent UI VRAM pool (rounded to 2 MiB boundaries).
+    #[inline]
+    pub const fn vulkan_slab_bytes(&self, available_pool_bytes: u64) -> u64 {
+        let floor = 4u64 << 20;
+        let cap = 16u64 << 20;
+        let target = if self.window_pool_bytes >= (64 << 20) {
+            cap
+        } else if self.window_pool_bytes >= (32 << 20) {
+            8u64 << 20
+        } else {
+            floor
+        };
+        if available_pool_bytes == 0 {
+            return target;
+        }
+        let half_avail = align_down_pow2(available_pool_bytes / 2, VRAM_REGION_ALIGN);
+        let bounded = min_u64(target, half_avail);
+        if bounded < floor {
+            min_u64(
+                floor,
+                align_down_pow2(available_pool_bytes, VRAM_PAGE_ALIGN),
+            )
+        } else {
+            bounded
+        }
+    }
+}
+
+/// Errors returned by [`plan_remainder_kv_cache`] when model weights or minimum KV context cannot
+/// fit inside the remaining model VRAM budget without encroaching on the responsive UI reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvBudgetError {
+    /// Zero token stride, zero requested context, or arithmetic overflow in request parameters.
+    InvalidParameters,
+    /// Model weights + runtime scratch + headroom already exceed usable model VRAM.
+    WeightsExceedModelBudget,
+    /// Remaining VRAM after weights/scratch cannot hold `min_seq` tokens of KV cache.
+    InsufficientKvRemainder,
+}
+
+/// Parameters describing one model's VRAM footprint for remainder-based KV-cache sizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvCacheSizingRequest {
+    /// Active scanout-derived UI/model VRAM budget.
+    pub budget: UiVramBudget,
+    /// Currently free physical VRAM reported by the GPU allocator (`0` defaults to `budget.model_budget_bytes`).
+    pub live_free_vram_bytes: u64,
+    /// Model weight slab size in bytes.
+    pub weights_bytes: u64,
+    /// Model runtime state & activation scratch in bytes.
+    pub runtime_scratch_bytes: u64,
+    /// Extra safety headroom in bytes kept free above weights + KV.
+    pub headroom_bytes: u64,
+    /// KV-cache bytes consumed per token across all attention layers.
+    pub kv_bytes_per_token: u64,
+    /// Optional auxiliary index-pool bytes per `align_tokens` group (e.g., Qwen4 sparse pools).
+    pub pool_bytes_per_group: u64,
+    /// Fixed per-layer alignment padding overhead in bytes.
+    pub layer_align_overhead_bytes: u64,
+    /// Requested maximum context length in tokens.
+    pub requested_max_seq: usize,
+    /// Minimum acceptable context length in tokens.
+    pub min_seq: usize,
+    /// Token alignment granularity (`1` for arbitrary, `64` or `kpool` for aligned caches).
+    pub align_tokens: usize,
+}
+
+/// Deterministic KV-cache plan sized strictly from the remainder after reserving responsive UI VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvCachePlan {
+    /// Effective maximum sequence length in tokens that fits inside the remainder.
+    pub effective_max_seq: usize,
+    /// Original requested sequence length in tokens.
+    pub requested_max_seq: usize,
+    /// Total KV-cache VRAM bytes required for `effective_max_seq`.
+    pub kv_bytes: u64,
+    /// Total remaining VRAM bytes available for KV after weights + scratch + headroom.
+    pub remainder_bytes: u64,
+    /// Usable LLM VRAM ceiling (`min(budget.model_budget_bytes, live_free_vram_bytes)`).
+    pub usable_model_vram_bytes: u64,
+    /// Protected responsive UI VRAM reservation in bytes (never encroached by LLM/KV).
+    pub ui_reserve_bytes: u64,
+    /// `true` when `effective_max_seq` was cleanly shrunk below `requested_max_seq` to fit remainder.
+    pub shrunk_from_requested: bool,
+}
+
+/// Sizes KV cache strictly from `min(budget.model_budget_bytes, live_free_vram_bytes) - weights - scratch - headroom`,
+/// deterministically shrinking `effective_max_seq` when VRAM is constrained rather than encroaching
+/// on `budget.ui_reserve_bytes` or failing spuriously.
+pub const fn plan_remainder_kv_cache(
+    req: KvCacheSizingRequest,
+) -> Result<KvCachePlan, KvBudgetError> {
+    if req.kv_bytes_per_token == 0 || req.requested_max_seq == 0 {
+        return Err(KvBudgetError::InvalidParameters);
+    }
+    let live = if req.live_free_vram_bytes == 0 {
+        req.budget.model_budget_bytes
+    } else {
+        req.live_free_vram_bytes
+    };
+    let usable_model_vram_bytes = min_u64(req.budget.model_budget_bytes, live);
+
+    let ws = match req.weights_bytes.checked_add(req.runtime_scratch_bytes) {
+        Some(v) => v,
+        None => return Err(KvBudgetError::InvalidParameters),
+    };
+    let fixed_need = match ws.checked_add(req.headroom_bytes) {
+        Some(v) => v,
+        None => return Err(KvBudgetError::InvalidParameters),
+    };
+    if fixed_need > usable_model_vram_bytes {
+        return Err(KvBudgetError::WeightsExceedModelBudget);
+    }
+    let remainder_bytes = usable_model_vram_bytes - fixed_need;
+    let usable_for_tokens = match remainder_bytes.checked_sub(req.layer_align_overhead_bytes) {
+        Some(v) => v,
+        None => return Err(KvBudgetError::InsufficientKvRemainder),
+    };
+
+    let align = if req.align_tokens <= 1 {
+        1u64
+    } else {
+        req.align_tokens as u64
+    };
+    let req_seq_u64 = req.requested_max_seq as u64;
+    let (effective_seq_u64, kv_bytes) = if align == 1 {
+        let per_tok = match req.kv_bytes_per_token.checked_add(req.pool_bytes_per_group) {
+            Some(v) if v > 0 => v,
+            _ => return Err(KvBudgetError::InvalidParameters),
+        };
+        let fit = min_u64(usable_for_tokens / per_tok, req_seq_u64);
+        let prod = match fit.checked_mul(per_tok) {
+            Some(v) => v,
+            None => return Err(KvBudgetError::InvalidParameters),
+        };
+        let bytes = match prod.checked_add(req.layer_align_overhead_bytes) {
+            Some(v) => v,
+            None => return Err(KvBudgetError::InvalidParameters),
+        };
+        (fit, bytes)
+    } else {
+        let tok_group = match align.checked_mul(req.kv_bytes_per_token) {
+            Some(v) => v,
+            None => return Err(KvBudgetError::InvalidParameters),
+        };
+        let group_bytes = match tok_group.checked_add(req.pool_bytes_per_group) {
+            Some(v) if v > 0 => v,
+            _ => return Err(KvBudgetError::InvalidParameters),
+        };
+        let req_groups = req_seq_u64 / align;
+        if req_groups == 0 {
+            let fit = min_u64(usable_for_tokens / req.kv_bytes_per_token, req_seq_u64);
+            let p1 = match fit.checked_mul(req.kv_bytes_per_token) {
+                Some(v) => v,
+                None => return Err(KvBudgetError::InvalidParameters),
+            };
+            let p2 = match p1.checked_add(req.pool_bytes_per_group) {
+                Some(v) => v,
+                None => return Err(KvBudgetError::InvalidParameters),
+            };
+            let bytes = match p2.checked_add(req.layer_align_overhead_bytes) {
+                Some(v) => v,
+                None => return Err(KvBudgetError::InvalidParameters),
+            };
+            (fit, bytes)
+        } else {
+            let max_groups = usable_for_tokens / group_bytes;
+            let fit_groups = min_u64(max_groups, req_groups);
+            let fit = match fit_groups.checked_mul(align) {
+                Some(v) => v,
+                None => return Err(KvBudgetError::InvalidParameters),
+            };
+            let p1 = match fit_groups.checked_mul(group_bytes) {
+                Some(v) => v,
+                None => return Err(KvBudgetError::InvalidParameters),
+            };
+            let bytes = match p1.checked_add(req.layer_align_overhead_bytes) {
+                Some(v) => v,
+                None => return Err(KvBudgetError::InvalidParameters),
+            };
+            (fit, bytes)
+        }
+    };
+
+    if effective_seq_u64 == 0 || effective_seq_u64 < req.min_seq as u64 {
+        return Err(KvBudgetError::InsufficientKvRemainder);
+    }
+    let effective_max_seq = effective_seq_u64 as usize;
+    Ok(KvCachePlan {
+        effective_max_seq,
+        requested_max_seq: req.requested_max_seq,
+        kv_bytes,
+        remainder_bytes,
+        usable_model_vram_bytes,
+        ui_reserve_bytes: req.budget.ui_reserve_bytes,
+        shrunk_from_requested: effective_max_seq < req.requested_max_seq,
+    })
+}
+
+/// Additive scanout breakdown, active remainder KV plan, and chunk-yield telemetry appended to
+/// `/gpu/vram_arbiter` status JSON without allocating temporary strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramBudgetDetailView {
+    /// Scanout buffer allocation component of `ui_reserve_mib`.
+    pub ui_scanout_mib: u64,
+    /// Transient compositor scratch component of `ui_reserve_mib`.
+    pub ui_scratch_mib: u64,
+    /// Persistent window/atlas pool component of `ui_reserve_mib`.
+    pub ui_window_pool_mib: u64,
+    /// GPU page table + driver + Venus client runtime overhead in MiB.
+    pub runtime_overhead_mib: u64,
+    /// Dynamic Vulkan UI slab size derived from the scanout-sized UI VRAM pool in MiB.
+    pub vulkan_slab_mib: u64,
+    /// Active remainder-sized KV cache effective context length (`0` when no GPU LLM is active).
+    pub active_kv_max_seq: usize,
+    /// Active remainder-sized KV cache allocation in MiB.
+    pub active_kv_allocated_mib: u64,
+    /// Active remaining VRAM pool available for KV after model weights/scratch in MiB.
+    pub active_kv_remainder_mib: u64,
+    /// `true` when the active GPU model shrank its KV context to fit inside the remainder.
+    pub active_kv_shrunk: bool,
+    /// Total cooperative Core 0 yields executed at GPU inference chunk boundaries.
+    pub chunk_yields: u64,
+}
+
+/// Appends [`VramBudgetDetailView`] fields directly onto a `/gpu/vram_arbiter` JSON object emitted
+/// by `write_vram_arbiter_status_json_into` without allocating intermediate strings.
+pub fn append_vram_budget_detail_json_into(out: &mut String, d: &VramBudgetDetailView) {
+    if out.ends_with("}\n") {
+        out.truncate(out.len() - 2);
+    } else if out.ends_with('}') {
+        out.pop();
+    }
+    let _ = write!(
+        out,
+        r#","ui_scanout_mib":{},"ui_scratch_mib":{},"ui_window_pool_mib":{},"runtime_overhead_mib":{},"vulkan_slab_mib":{},"active_kv_max_seq":{},"active_kv_allocated_mib":{},"active_kv_remainder_mib":{},"active_kv_shrunk":{},"chunk_yields":{},"legacy_8mib_reserve_removed":true}}"#,
+        d.ui_scanout_mib,
+        d.ui_scratch_mib,
+        d.ui_window_pool_mib,
+        d.runtime_overhead_mib,
+        d.vulkan_slab_mib,
+        d.active_kv_max_seq,
+        d.active_kv_allocated_mib,
+        d.active_kv_remainder_mib,
+        d.active_kv_shrunk,
+        d.chunk_yields,
+    );
+    out.push('\n');
+}
+
+/// Deterministic kernel-executable selftest report proving scanout-derived UI VRAM budgets,
+/// remainder-based KV-cache shrinking & fail-closed UI protection, and deadline-chunked dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramBudgetSelftestReport {
+    /// `true` when every invariant across all scanout, KV-remainder, and chunk-deadline probes passed.
+    pub ok: bool,
+    /// Live boot scanout UI reserve in MiB.
+    pub live_ui_reserve_mib: u64,
+    /// 8 GiB 1080p single-display UI reserve in MiB.
+    pub mib_8g_1080p: u64,
+    /// 8 GiB 1440p single-display UI reserve in MiB (`~92 MiB`).
+    pub mib_8g_1440p: u64,
+    /// 8 GiB 1080p + 2 Venus clients UI reserve in MiB (`96 MiB`).
+    pub mib_8g_1080p_2venus: u64,
+    /// 8 GiB 4K single-display UI reserve in MiB (`160 MiB`).
+    pub mib_8g_4k: u64,
+    /// 8 GiB dual-4K UI reserve in MiB (`288 MiB`).
+    pub mib_8g_dual_4k: u64,
+    /// 2 GiB dual-4K proportionally clamped UI reserve in MiB (`<= 256 MiB`).
+    pub mib_2g_dual_4k: u64,
+    /// Full-room remainder KV context length verified (tokens).
+    pub kv_full_seq: usize,
+    /// Tight-remainder shrunk KV context length verified (tokens).
+    pub kv_shrunk_seq: usize,
+    /// `true` when oversized weights failed closed without encroaching on UI VRAM.
+    pub kv_overflow_rejected: bool,
+    /// Clamped prefill tokens planned under active compositor deadline.
+    pub chunk_active_tokens: usize,
+    /// Unclamped prefill tokens planned when compositor is idle.
+    pub chunk_idle_tokens: usize,
+    /// Worst-case per-tick duration in microseconds across a 40-layer cold resumable batch.
+    pub batch_max_tick_us: u64,
+    /// Cooperative yields performed during the 40-layer cold resumable batch.
+    pub batch_yields: u32,
+}
+
+/// Runs the pure-safe scanout budget, remainder KV-cache, and deadline-chunk dispatch selftest.
+pub fn run_vram_budget_selftest(
+    live_budget: UiVramBudget,
+    deadline_us: u64,
+) -> VramBudgetSelftestReport {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let b_1080 = responsive_ui_vram_budget(8 * GIB, 1920, 1080, 1, 0);
+    let b_1440 = responsive_ui_vram_budget(8 * GIB, 2560, 1440, 1, 0);
+    let b_1080_v2 = responsive_ui_vram_budget(8 * GIB, 1920, 1080, 1, 2);
+    let b_4k = responsive_ui_vram_budget(8 * GIB, 3840, 2160, 1, 0);
+    let b_dual_4k = responsive_ui_vram_budget(8 * GIB, 3840, 2160, 2, 0);
+    let b_2g_dual_4k = responsive_ui_vram_budget(2 * GIB, 3840, 2160, 2, 0);
+
+    let budgets_ok = live_budget.ui_reserve_bytes
+        == live_budget.scanout_bytes + live_budget.scratch_bytes + live_budget.window_pool_bytes
+        && live_budget.ui_reserve_bytes
+            + live_budget.runtime_overhead_bytes
+            + live_budget.model_budget_bytes
+            == live_budget.total_vram_bytes
+        && live_budget.ui_reserve_mib() >= 64
+        && b_1080.ui_reserve_mib() == 64
+        && b_1440.ui_reserve_mib() == 92
+        && b_1080_v2.ui_reserve_mib() == 96
+        && b_4k.ui_reserve_mib() == 160
+        && b_dual_4k.ui_reserve_mib() == 286
+        && b_2g_dual_4k.ui_reserve_bytes <= (2 * GIB) / 8;
+
+    // Remainder KV sizing probes (e.g., 32 layers x 2 (K/V) x 1024 kv_dim x 2 B = 131,072 B/token = 128 KiB/tok).
+    let kv_stride = 128 * 1024u64;
+    let kv_full = plan_remainder_kv_cache(KvCacheSizingRequest {
+        budget: b_1440,
+        live_free_vram_bytes: b_1440.model_budget_bytes,
+        weights_bytes: 4 * GIB,
+        runtime_scratch_bytes: 128 * MIB,
+        headroom_bytes: 32 * MIB,
+        kv_bytes_per_token: kv_stride,
+        pool_bytes_per_group: 0,
+        layer_align_overhead_bytes: 16 * 1024,
+        requested_max_seq: 4096,
+        min_seq: 256,
+        align_tokens: 64,
+    });
+    let kv_tight = plan_remainder_kv_cache(KvCacheSizingRequest {
+        budget: b_4k,
+        live_free_vram_bytes: b_4k.total_vram_bytes, // deliberately > model_budget to prove UI protection!
+        weights_bytes: b_4k.model_budget_bytes.saturating_sub(320 * MIB),
+        runtime_scratch_bytes: 96 * MIB,
+        headroom_bytes: 32 * MIB,
+        kv_bytes_per_token: kv_stride,
+        pool_bytes_per_group: 0,
+        layer_align_overhead_bytes: 16 * 1024,
+        requested_max_seq: 4096,
+        min_seq: 256,
+        align_tokens: 64,
+    });
+    let kv_over = plan_remainder_kv_cache(KvCacheSizingRequest {
+        budget: b_4k,
+        live_free_vram_bytes: b_4k.total_vram_bytes,
+        weights_bytes: b_4k.model_budget_bytes + 64 * MIB,
+        runtime_scratch_bytes: 64 * MIB,
+        headroom_bytes: 32 * MIB,
+        kv_bytes_per_token: kv_stride,
+        pool_bytes_per_group: 0,
+        layer_align_overhead_bytes: 16 * 1024,
+        requested_max_seq: 4096,
+        min_seq: 256,
+        align_tokens: 64,
+    });
+
+    let (kv_full_seq, kv_full_ok) = match kv_full {
+        Ok(p) => (
+            p.effective_max_seq,
+            p.effective_max_seq == 4096
+                && !p.shrunk_from_requested
+                && p.ui_reserve_bytes == b_1440.ui_reserve_bytes,
+        ),
+        Err(_) => (0, false),
+    };
+    let (kv_shrunk_seq, kv_tight_ok) = match kv_tight {
+        Ok(p) => (
+            p.effective_max_seq,
+            p.shrunk_from_requested
+                && p.effective_max_seq >= 256
+                && p.effective_max_seq < 4096
+                && p.effective_max_seq.is_multiple_of(64)
+                && p.kv_bytes <= p.remainder_bytes
+                && p.usable_model_vram_bytes == b_4k.model_budget_bytes
+                && p.ui_reserve_bytes == b_4k.ui_reserve_bytes,
+        ),
+        Err(_) => (0, false),
+    };
+    let kv_overflow_rejected = matches!(kv_over, Err(KvBudgetError::WeightsExceedModelBudget));
+
+    // Deadline-chunked GPU inference dispatch probe (prefill chunk clamping + 40-layer resumable stepping).
+    let eff_deadline = if deadline_us == 0 {
+        ACTIVE_COMPOSITOR_DEADLINE_US
+    } else {
+        deadline_us
+    };
+    let active_plan = plan_prefill_chunk_tokens(eff_deadline, 3.0, 16, true);
+    let idle_plan = plan_prefill_chunk_tokens(eff_deadline, 3.0, 16, false);
+
+    let step_budget_ns = eff_deadline.saturating_mul(1_000);
+    let mut batch = ResumableBatchState::new(40, true);
+    batch.finish_prepare();
+    let mut max_tick_ns = 0u64;
+    while batch.is_in_flight() {
+        let mut tick_ns = 0u64;
+        loop {
+            match batch.phase() {
+                ResumableBatchPhase::PrepareGraph => batch.finish_prepare(),
+                ResumableBatchPhase::Layers { .. } => {
+                    let win = batch.next_layer_window(step_budget_ns, 8);
+                    let dur_ns = (win as u64).saturating_mul(2_500_000); // 2.5 ms/layer
+                    tick_ns = tick_ns.saturating_add(dur_ns);
+                    batch.record_layers_done(win, dur_ns);
+                    if batch.should_yield_after_unit(tick_ns, step_budget_ns) {
+                        break;
+                    }
+                }
+                ResumableBatchPhase::Tail => {
+                    tick_ns = tick_ns.saturating_add(500_000);
+                    batch.finish_tail();
+                    break;
+                }
+                ResumableBatchPhase::Done => break,
+            }
+        }
+        if tick_ns > max_tick_ns {
+            max_tick_ns = tick_ns;
+        }
+    }
+    let batch_max_tick_us = max_tick_ns / 1_000;
+    let batch_yields = batch.yields();
+    let chunk_ok = active_plan.chunk_tokens >= 1
+        && active_plan.chunk_tokens < 16
+        && active_plan.clamped_for_compositor
+        && active_plan.yield_after_chunk
+        && idle_plan.chunk_tokens == 16
+        && !idle_plan.clamped_for_compositor
+        && batch_yields >= 1
+        && batch_max_tick_us <= eff_deadline.saturating_add(5_000);
+
+    VramBudgetSelftestReport {
+        ok: budgets_ok && kv_full_ok && kv_tight_ok && kv_overflow_rejected && chunk_ok,
+        live_ui_reserve_mib: live_budget.ui_reserve_mib(),
+        mib_8g_1080p: b_1080.ui_reserve_mib(),
+        mib_8g_1440p: b_1440.ui_reserve_mib(),
+        mib_8g_1080p_2venus: b_1080_v2.ui_reserve_mib(),
+        mib_8g_4k: b_4k.ui_reserve_mib(),
+        mib_8g_dual_4k: b_dual_4k.ui_reserve_mib(),
+        mib_2g_dual_4k: b_2g_dual_4k.ui_reserve_mib(),
+        kv_full_seq,
+        kv_shrunk_seq,
+        kv_overflow_rejected,
+        chunk_active_tokens: active_plan.chunk_tokens,
+        chunk_idle_tokens: idle_plan.chunk_tokens,
+        batch_max_tick_us,
+        batch_yields,
+    }
+}
+
+/// Serializes [`VramBudgetSelftestReport`] as JSON directly into `out`.
+pub fn write_vram_budget_selftest_json_into(out: &mut String, r: &VramBudgetSelftestReport) {
+    out.clear();
+    let _ = write!(
+        out,
+        r#"{{"ok":{},"live_ui_reserve_mib":{},"mib_8g_1080p":{},"mib_8g_1440p":{},"mib_8g_1080p_2venus":{},"mib_8g_4k":{},"mib_8g_dual_4k":{},"mib_2g_dual_4k":{},"kv_full_seq":{},"kv_shrunk_seq":{},"kv_overflow_rejected":{},"chunk_active_tokens":{},"chunk_idle_tokens":{},"batch_max_tick_us":{},"batch_yields":{}}}"#,
+        r.ok,
+        r.live_ui_reserve_mib,
+        r.mib_8g_1080p,
+        r.mib_8g_1440p,
+        r.mib_8g_1080p_2venus,
+        r.mib_8g_4k,
+        r.mib_8g_dual_4k,
+        r.mib_2g_dual_4k,
+        r.kv_full_seq,
+        r.kv_shrunk_seq,
+        r.kv_overflow_rejected,
+        r.chunk_active_tokens,
+        r.chunk_idle_tokens,
+        r.batch_max_tick_us,
+        r.batch_yields,
+    );
+    out.push('\n');
 }
 
 /// Computes a deterministic resolution- and display-scaled UI VRAM reservation alongside explicit

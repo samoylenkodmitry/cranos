@@ -30,7 +30,10 @@ use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 use crate::nvgpu_qwen4::{QMD_REL0_PAYLOAD_OFF, VramSlab};
-use cranos_runtime::vram_layout::{DenseQmdPatchArgs, DenseTailPatchKind, plan_dense_qmd_patches};
+use cranos_runtime::vram_layout::{
+    DenseQmdPatchArgs, DenseTailPatchKind, KvCacheSizingRequest, plan_dense_qmd_patches,
+    plan_remainder_kv_cache,
+};
 
 const SLOT_STRIDE: usize = 768; // 256B QMDV02_03 + 512B cbuf0 (both 256-byte aligned!)
 const KV_ZERO_STEP_BYTES: usize = 8 << 20;
@@ -143,6 +146,7 @@ pub fn request_reset_state() {
 pub fn unload_active() {
     crate::nvgpu_qwen4::unload_active();
     GPU_LLM_ACTIVE.store(false, Ordering::Release);
+    crate::vram_arbiter::set_active_kv_plan(None);
     let had = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).take().is_some() };
     if had {
         let _ = nvgpu_exec::with_compute(|st| {
@@ -159,6 +163,7 @@ pub fn unload_active() {
 pub fn detach_active_for_async_unload() {
     crate::nvgpu_qwen4::detach_active_for_async_unload();
     GPU_LLM_ACTIVE.store(false, Ordering::Release);
+    crate::vram_arbiter::set_active_kv_plan(None);
     let had = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).take().is_some() };
     if had {
         if nvgpu_exec::is_compute_ready() {
@@ -403,6 +408,7 @@ enum DenseStage {
 pub struct DenseUploadJob {
     t0: u64,
     n_layers: usize,
+    max_seq_len: usize,
     arena_pa: u64,
     arena_cap: u64,
     arena_gpu_va: u64,
@@ -510,6 +516,7 @@ impl DenseUploadJob {
         Ok(Some(Box::new(Self {
             t0: cpu::now_nanos(),
             n_layers,
+            max_seq_len: max_seq,
             arena_pa,
             arena_cap,
             arena_gpu_va: 0,
@@ -623,19 +630,52 @@ impl DenseUploadJob {
                             return Ok(None);
                         }
                         let c = &model.config;
-                        let need_mib =
-                            ((self.w_bytes + self.kv_total_bytes as u64 + self.act_bytes) >> 20)
-                                + 32;
+                        let kv_dim = c.n_kv_heads * c.head_dim;
                         let ui_budget = crate::vram_arbiter::current_ui_vram_budget();
-                        if need_mib > st.vram_free_mib() {
-                            let mut msg = String::with_capacity(80);
-                            append_vram_shortfall_err_into(
-                                need_mib,
-                                st.vram_free_mib(),
-                                ui_budget.ui_reserve_mib(),
-                                &mut msg,
+                        let kv_plan = plan_remainder_kv_cache(KvCacheSizingRequest {
+                            budget: ui_budget,
+                            live_free_vram_bytes: st.vram_free_mib() << 20,
+                            weights_bytes: self.w_bytes,
+                            runtime_scratch_bytes: self.act_bytes,
+                            headroom_bytes: 32 << 20,
+                            kv_bytes_per_token: (self.n_layers as u64) * 2 * (kv_dim as u64) * 2,
+                            pool_bytes_per_group: 0,
+                            layer_align_overhead_bytes: (self.n_layers as u64) * 2 * 256,
+                            requested_max_seq: c.max_seq_len,
+                            min_seq: c.max_seq_len.min(256).max(1),
+                            align_tokens: if c.max_seq_len >= 64 { 64 } else { 1 },
+                        });
+                        let kv_plan = match kv_plan {
+                            Ok(plan) => plan,
+                            Err(_) => {
+                                let need_mib =
+                                    ((self.w_bytes + self.kv_total_bytes as u64 + self.act_bytes)
+                                        >> 20)
+                                        + 32;
+                                let mut msg = String::with_capacity(80);
+                                append_vram_shortfall_err_into(
+                                    need_mib,
+                                    st.vram_free_mib(),
+                                    ui_budget.ui_reserve_mib(),
+                                    &mut msg,
+                                );
+                                return Err(msg);
+                            }
+                        };
+                        self.max_seq_len = kv_plan.effective_max_seq;
+                        self.kv_layer_bytes = align256((self.max_seq_len * kv_dim * 2) as u64);
+                        self.kv_total_bytes =
+                            ((self.n_layers as u64) * 2 * self.kv_layer_bytes) as usize;
+                        crate::vram_arbiter::set_active_kv_plan(Some(kv_plan));
+                        if kv_plan.shrunk_from_requested {
+                            kprintln!(
+                                "[nvgpu-llm] remainder KV sizing shrunk context {} -> {} tokens (kv={}MiB inside remainder={}MiB, ui_reserve={}MiB)",
+                                kv_plan.requested_max_seq,
+                                kv_plan.effective_max_seq,
+                                self.kv_total_bytes >> 20,
+                                kv_plan.remainder_bytes >> 20,
+                                ui_budget.ui_reserve_mib()
                             );
-                            return Err(msg);
                         }
                         st.set_perf_boost(true);
                         self.boosted = true;
@@ -650,11 +690,11 @@ impl DenseUploadJob {
                             c.n_heads,
                             c.n_kv_heads,
                             c.vocab_size,
-                            c.max_seq_len,
+                            self.max_seq_len,
                             self.w_bytes >> 20,
                             self.kv_total_bytes >> 20,
                             ui_budget.ui_reserve_mib(),
-                            ui_budget.kv_budget_mib()
+                            kv_plan.remainder_bytes >> 20
                         );
                         self.stage = DenseStage::MapArena;
                     }
@@ -1055,7 +1095,7 @@ impl DenseUploadJob {
         let hd = c.head_dim;
         let kv_dim = nkvh * hd;
         let vocab = c.vocab_size;
-        let max_seq = c.max_seq_len;
+        let max_seq = self.max_seq_len;
         let n_layers = self.n_layers;
         let nb_dim = (dim / 32) as u32;
         let nb_ffn = (ffn / 32) as u32;

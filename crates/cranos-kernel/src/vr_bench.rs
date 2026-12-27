@@ -15,7 +15,7 @@ use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
     fill_synthetic_nvenc_frame_bgrx8, summarize_encode_durations_ns, write_vr_bench_err_into,
 };
 use cranvr_host_core::recommend::{
-    BenchmarkReport, LinkSnapshot, ProfileScore, RecommendState, Recommendation, choose,
+    BenchmarkReport, LinkSnapshot, ProfileScore, Recommendation, choose,
 };
 
 use crate::gpu_bridge;
@@ -454,42 +454,4 @@ fn bench_err(prefix: &str, profile_id: Option<&str>, err: &str) -> String {
     let mut out = String::new();
     write_vr_bench_err_into(&mut out, prefix, profile_id, err);
     out
-}
-
-/// Formats a [`RecommendState`] into JSON for `/vr/status` and `/vr/menu`.
-pub fn recommend_state_json(state: &RecommendState) -> serde_json::Value {
-    match state {
-        RecommendState::Idle => serde_json::json!({ "state": "idle" }),
-        RecommendState::Running => serde_json::json!({ "state": "running" }),
-        RecommendState::Failed(msg) => serde_json::json!({
-            "state": "failed",
-            "error": msg,
-        }),
-        RecommendState::Ready(rec) => serde_json::json!({
-            "state": "ready",
-            "measurements": rec.measurements,
-            "reaction": {
-                "title": rec.reaction.title,
-                "summary": rec.reaction.summary,
-                "fps": rec.reaction.settings.fps,
-                "stream_codec": rec.reaction.settings.stream_codec.name(),
-                "foveation_level": rec.reaction.settings.foveation_level.name(),
-                "mbps": rec.reaction.settings.mbps,
-                "ten_bit": rec.reaction.settings.ten_bit,
-                "game_scale": rec.reaction.settings.game_scale,
-                "game_msaa_limit": rec.reaction.settings.game_msaa_limit,
-            },
-            "clarity": {
-                "title": rec.clarity.title,
-                "summary": rec.clarity.summary,
-                "fps": rec.clarity.settings.fps,
-                "stream_codec": rec.clarity.settings.stream_codec.name(),
-                "foveation_level": rec.clarity.settings.foveation_level.name(),
-                "mbps": rec.clarity.settings.mbps,
-                "ten_bit": rec.clarity.settings.ten_bit,
-                "game_scale": rec.clarity.settings.game_scale,
-                "game_msaa_limit": rec.clarity.settings.game_msaa_limit,
-            },
-        }),
-    }
 }

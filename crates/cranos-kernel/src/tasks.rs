@@ -10,6 +10,7 @@ use cranos_runtime::kernel_client_tasks_tray_hotpath::{
     TaskInvokeSummary, write_task_invoke_action_into, write_task_published_action_into,
     write_task_removed_into, write_task_toggle_tag_into, write_task_window_detail_into,
 };
+use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::StackTaskName;
 use cranos_runtime::kernel_services_hotpath::{
     truncate_task_label_prefix, write_task_actions_into, write_task_list_into,
     write_task_sources_into, write_task_window_numbers_into,
@@ -17,6 +18,7 @@ use cranos_runtime::kernel_services_hotpath::{
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
     encode_task_persist_stack, write_task_persist_into,
 };
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::StackOrSpillList;
 use cranos_runtime::lifecycle::{ActionId, Command};
 use cranos_runtime::tasks::{Action, ActionCaller, ActionLaunch, Plot, Registry, Sensor, Task};
 use cranos_shell::controls::{Action as Click, IconButton};
@@ -27,6 +29,7 @@ use std::sync::{Mutex, MutexGuard};
 
 static TASKS: Mutex<Registry> = Mutex::new(Registry::new());
 static WINDOW_STATES: Mutex<Vec<(u64, WindowState)>> = Mutex::new(Vec::new());
+static HAS_WINDOW_STATES: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static VIEW_REV: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -164,17 +167,8 @@ fn view_action(surface: u64, action: Action<'_>) {
     else {
         return;
     };
-    let mut name_buf = [0u8; 64];
-    if name_ref.len() <= name_buf.len() {
-        let len = name_ref.len();
-        name_buf[..len].copy_from_slice(name_ref.as_bytes());
-        if let Ok(name) = core::str::from_utf8(&name_buf[..len]) {
-            let _ = apply_only(&mut r, name, action);
-        }
-    } else {
-        let name = name_ref.to_owned();
-        let _ = apply_only(&mut r, &name, action);
-    }
+    let name = StackTaskName::from_str_inline(name_ref);
+    let _ = apply_only(&mut r, name.as_str(), action);
 }
 
 fn change(name: &str, action: Action<'_>) -> Result<String, &'static str> {
@@ -245,6 +239,7 @@ fn bind_window(surface: u64, state: WindowState) {
         entry.1 = state;
     } else {
         map.push((surface, state));
+        HAS_WINDOW_STATES.store(true, Ordering::Release);
     }
 }
 
@@ -264,19 +259,9 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
         Command::Stop { .. } => Action::Stop,
         Command::Invoke { .. } => return Some(Err("unknown control".into())),
     };
-    let name_ref = task.name();
-    let mut name_buf = [0u8; 64];
-    let res = if name_ref.len() <= name_buf.len() {
-        let len = name_ref.len();
-        name_buf[..len].copy_from_slice(name_ref.as_bytes());
-        match core::str::from_utf8(&name_buf[..len]) {
-            Ok(name) => apply_only(&mut r, name, action).and_then(|()| r.get(name).map(entry)),
-            Err(_) => Err("invalid task name"),
-        }
-    } else {
-        let name = name_ref.to_owned();
-        apply_only(&mut r, &name, action).and_then(|()| r.get(&name).map(entry))
-    };
+    let name = StackTaskName::from_str_inline(task.name());
+    let name_str = name.as_str();
+    let res = apply_only(&mut r, name_str, action).and_then(|()| r.get(name_str).map(entry));
     Some(res.map_err(String::from))
 }
 
@@ -364,8 +349,17 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
 #[composable(no_skip)]
 pub fn TaskLauncher(revision: u64) {
     let _ = revision;
-    let tasks: Vec<_> =
-        registry().tasks().iter().map(|t| (t.name().to_owned(), t.surface().is_some(), t.status().handle)).collect();
+    let mut tasks = StackOrSpillList::<(StackTaskName, bool, u64), 12>::new();
+    {
+        let r = registry();
+        for t in r.tasks() {
+            tasks.push((
+                StackTaskName::from_str_inline(t.name()),
+                t.surface().is_some(),
+                t.status().handle,
+            ));
+        }
+    }
     let mut iter = tasks.into_iter();
     while let Some(first) = iter.next() {
         let row = [Some(first), iter.next(), iter.next()];
@@ -375,14 +369,15 @@ pub fn TaskLauncher(revision: u64) {
             move || {
                 for (name, visible, handle) in row.iter().flatten() {
                     let handle = *handle;
-                    let label = match truncate_task_label_prefix(name) {
+                    let name_str = name.as_str();
+                    let label = match truncate_task_label_prefix(name_str) {
                         Some(prefix) => {
                             let mut s = String::with_capacity(prefix.len() + 3);
                             s.push_str(prefix);
                             s.push('…');
                             s
                         }
-                        None => name.clone(),
+                        None => String::from(name_str),
                     };
                     let mut tag = String::with_capacity(26);
                     write_task_toggle_tag_into(&mut tag, handle);
@@ -398,23 +393,47 @@ pub fn TaskLauncher(revision: u64) {
 #[composable]
 pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let views: Vec<_> = registry()
-        .tasks()
-        .iter()
-        .filter_map(|t| {
-            Some((
-                t.surface()?,
-                t.name().to_owned(),
-                t.program(),
-                t.latest(),
-                t.peak(),
-                Rc::new(t.series()),
-            ))
-        })
-        .collect();
+    let mut views = StackOrSpillList::<_, 8>::new();
+    let mut active_ids = StackOrSpillList::<u64, 8>::new();
     {
+        let r = registry();
+        for t in r.tasks() {
+            if let Some(surface_id) = t.surface() {
+                active_ids.push(surface_id);
+                views.push((
+                    surface_id,
+                    StackTaskName::from_str_inline(t.name()),
+                    t.program(),
+                    t.latest(),
+                    t.peak(),
+                    Rc::new(t.series()),
+                ));
+            }
+        }
+    }
+    if views.is_empty() {
+        if HAS_WINDOW_STATES.load(Ordering::Acquire) {
+            let mut map = WINDOW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            HAS_WINDOW_STATES.store(false, Ordering::Release);
+        }
+        return;
+    }
+    {
+        let mut ids_buf = [0u64; 8];
+        let mut ids_spill = Vec::new();
+        let mut ids_len = 0usize;
+        active_ids.drain_each(|id| {
+            if ids_len < ids_buf.len() {
+                ids_buf[ids_len] = id;
+                ids_len += 1;
+            } else {
+                ids_spill.push(id);
+            }
+        });
         let mut map = WINDOW_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|(s, _)| views.iter().any(|(id, ..)| id == s));
+        map.retain(|(s, _)| ids_buf[..ids_len].contains(s) || ids_spill.contains(s));
+        HAS_WINDOW_STATES.store(!map.is_empty(), Ordering::Release);
     }
     for (id, name, program, latest, peak, series) in views {
         cranpose::key(0x5441_534b_0000_0000u64 ^ id, move || {
@@ -424,14 +443,16 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
             let series = Rc::clone(&series);
             let p = palette();
             let accent = p.teal;
-            let mut numbers = String::with_capacity(48);
-            write_task_window_numbers_into(latest, peak, program.sensor.unit(), &mut numbers);
+            let mut numbers_buf = String::with_capacity(48);
+            write_task_window_numbers_into(latest, peak, program.sensor.unit(), &mut numbers_buf);
+            let numbers = Rc::new(numbers_buf);
             let stop = Rc::new(move || view_action(id, Action::Stop));
             let mut detail = String::with_capacity(program.sensor.key().len() + 20);
             write_task_window_detail_into(&mut detail, program.sensor.key(), program.mean);
+            let name_str = name.as_str();
             let window = AppWindow {
-                id: name.clone(),
-                title: name,
+                id: String::from(name_str),
+                title: String::from(name_str),
                 detail,
                 state,
                 active: front == Some(state),
@@ -452,13 +473,13 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
                     });
                 },
                 move || {
-                    let numbers = numbers.clone();
+                    let numbers = Rc::clone(&numbers);
                     let series = Rc::clone(&series);
                     Column(
                         Modifier::empty().fill_max_size().padding(space::M),
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                         move || {
-                            Text(numbers.clone(), Modifier::empty(), strong(p.label, size::HEADING));
+                            Text(String::from(numbers.as_str()), Modifier::empty(), strong(p.label, size::HEADING));
                             let points = Rc::clone(&series);
                             Box(
                                 Modifier::empty()

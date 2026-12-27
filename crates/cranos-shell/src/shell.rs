@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::controls::{Action, Label, hover};
+use crate::controls::{Action, CachedText, LabelAnnotated, hover};
 use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
@@ -32,8 +32,10 @@ pub fn BarText(
     } else {
         text(p.label, size::BODY)
     };
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     BarItem(tag, String::new(), open, follow, on_click, move || {
-        Text(label.clone(), Modifier::empty(), style.clone());
+        Text(label_text.clone(), Modifier::empty(), style.clone());
     });
 }
 
@@ -55,10 +57,16 @@ pub fn BarSymbol(
 ) {
     let p = palette();
     let ink = tint.unwrap_or(p.label);
+    let value_slot = remember(|| RefCell::new(CachedText::new()));
+    let value_text = value_slot.with(|cell| cell.borrow_mut().update_owned(value));
     BarItem(tag, name, open, follow, on_click, move || {
         SymbolView(symbol, 16.0, ink);
-        if !value.is_empty() {
-            Text(value.clone(), Modifier::empty(), text(ink, size::CAPTION));
+        if !value_text.text().is_empty() {
+            Text(
+                value_text.clone(),
+                Modifier::empty(),
+                text(ink, size::CAPTION),
+            );
         }
     });
 }
@@ -85,6 +93,9 @@ pub fn text_width(label: &str, size: f32) -> f32 {
 
 #[inline]
 fn styled_width(label: &str, style: &TextStyle) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
     cranpose_ui::text::measure_text(&cranpose_ui::text::AnnotatedString::from(label), style).width
 }
 
@@ -215,7 +226,7 @@ pub const DOCK_H: f32 = metric::DOCK_ICON + 16.0;
 // The icon that the pointer pulls. It leaves a gap in the dock and follows the pointer.
 #[derive(Clone)]
 struct PulledIcon {
-    tag: MutableState<Option<String>>,
+    tag: MutableState<Option<Rc<str>>>,
     // Left edge. Only the layer of the icon reads it, so a pointer move composes nothing.
     left: MutableState<f32>,
     // Tags and left edges of the movable icons.
@@ -327,7 +338,7 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
                 groups
                     .iter()
                     .enumerate()
-                    .find_map(|(gi, g)| g.iter().position(|i| i.tag == tag).map(|ii| (gi, ii)))
+                    .find_map(|(gi, g)| g.iter().position(|i| i.tag == *tag).map(|ii| (gi, ii)))
             });
             if let Some((gi, ii)) = shown {
                 let left = pulled.left;
@@ -465,7 +476,7 @@ async fn dock_press(scope: PointerInputScope, tag: Rc<str>, sink: DockSink, pull
                         }
                         if !press.pulls {
                             press.pulls = true;
-                            pulled.tag.set(Some(String::from(&*tag)));
+                            pulled.tag.set(Some(Rc::clone(&tag)));
                             (sink.0)(&tag, DockEvent::Hover(false));
                         }
                         pulled.left.set(left);
@@ -588,12 +599,14 @@ const HOVER_LABEL_H: f32 = 26.0;
 #[composable]
 pub fn HoverLabel(name: String) {
     let p = palette();
+    let name_slot = remember(|| RefCell::new(CachedText::new()));
+    let name_text = name_slot.with(|cell| cell.borrow_mut().update_owned(name));
     Box(
         crate::controls::panel(Modifier::empty().fill_max_size(), radius::CONTROL),
         BoxSpec::default().content_alignment(Alignment::CENTER),
         move || {
             Text(
-                name.clone(),
+                name_text.clone(),
                 Modifier::empty(),
                 text(p.label, size::CAPTION),
             );
@@ -612,8 +625,11 @@ pub fn ControlTile(
     on_click: impl Fn() + 'static,
 ) {
     let p = palette();
-    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
-    *texts.borrow_mut() = (title, state);
+    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (title_text, state_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (slot.0.update_owned(title), slot.1.update_owned(state))
+    });
     Button(
         Modifier::empty()
             .test_tag(tag)
@@ -626,7 +642,7 @@ pub fn ControlTile(
         ButtonSpec::default(),
         move || on_click(),
         move || {
-            let texts = Rc::clone(&texts);
+            let (title_text, state_text) = (title_text.clone(), state_text.clone());
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default()
@@ -634,20 +650,20 @@ pub fn ControlTile(
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     RoundSymbol(symbol, on, 30.0);
-                    let texts = Rc::clone(&texts);
+                    let (title_text, state_text) = (title_text.clone(), state_text.clone());
                     Column(
                         Modifier::empty().weight(1.0),
                         ColumnSpec::default()
                             .vertical_arrangement(LinearArrangement::spaced_by(1.0)),
                         move || {
-                            let (title, state) = {
-                                let guard = texts.borrow();
-                                (guard.0.clone(), guard.1.clone())
-                            };
-                            Label(title, strong(p.label, size::BODY), Modifier::empty());
-                            if !state.is_empty() {
-                                Label(
-                                    state,
+                            LabelAnnotated(
+                                title_text.clone(),
+                                strong(p.label, size::BODY),
+                                Modifier::empty(),
+                            );
+                            if !state_text.text().is_empty() {
+                                LabelAnnotated(
+                                    state_text.clone(),
                                     text(p.label_secondary, size::SMALL),
                                     Modifier::empty(),
                                 );

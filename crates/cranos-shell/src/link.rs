@@ -1,10 +1,11 @@
 //! Question before a program without network sends an address to a program with network.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, Label, PushButton};
+use crate::controls::{Action, ButtonKind, CachedText, LabelAnnotated, PushButton};
 use crate::icons::{Symbol, SymbolView};
 use crate::theme::{code, palette, radius, size, space, text};
 
@@ -39,9 +40,8 @@ pub struct LinkAnswers {
     pub allow: Action,
 }
 
-/// Formats the trailing-host summary of `place` into `out` with zero extra allocations.
-pub fn short_place_into(place: &str, out: &mut String) {
-    out.clear();
+/// Appends the trailing-host summary of `place` directly into `out` without clearing existing content.
+pub fn append_short_place_into(place: &str, out: &mut String) {
     if place.len() <= PLACE_COLUMNS {
         out.push_str(place);
         return;
@@ -77,6 +77,12 @@ pub fn short_place_into(place: &str, out: &mut String) {
     out.push_str(&place[start..]);
 }
 
+/// Formats the trailing-host summary of `place` into `out` with zero extra allocations.
+pub fn short_place_into(place: &str, out: &mut String) {
+    out.clear();
+    append_short_place_into(place, out);
+}
+
 // The end of a host decides who owns it. A long host loses its start here. The full address below
 // has all of it. The code face makes the width of the text certain, so the label never cuts the end.
 #[cfg(test)]
@@ -86,9 +92,8 @@ fn short_place(place: &str) -> String {
     out
 }
 
-/// Wraps `address` at `COLUMNS` characters into `out`, reusing `out`'s buffer.
-pub fn wrap_address_into(address: &str, out: &mut String) {
-    out.clear();
+/// Appends `address` wrapped at `COLUMNS` characters directly into `out` without clearing existing content.
+pub fn append_wrap_address_into(address: &str, out: &mut String) {
     if address.is_empty() || COLUMNS == 0 {
         out.push_str(address);
         return;
@@ -115,9 +120,14 @@ pub fn wrap_address_into(address: &str, out: &mut String) {
     }
 }
 
-/// Formats the cross-program link prompt explanation into `out`, reusing `out`'s buffer.
-pub fn link_notice_into(sender: &str, program: &str, out: &mut String) {
+/// Wraps `address` at `COLUMNS` characters into `out`, reusing `out`'s buffer.
+pub fn wrap_address_into(address: &str, out: &mut String) {
     out.clear();
+    append_wrap_address_into(address, out);
+}
+
+/// Appends the cross-program link prompt explanation directly into `out` without clearing existing content.
+pub fn append_link_notice_into(sender: &str, program: &str, out: &mut String) {
     out.reserve(sender.len() * 2 + program.len() + 92);
     out.push_str(sender);
     out.push_str(" sends it to ");
@@ -125,6 +135,12 @@ pub fn link_notice_into(sender: &str, program: &str, out: &mut String) {
     out.push_str(". ");
     out.push_str(sender);
     out.push_str(" has no network. The address can carry data from it to this place.");
+}
+
+/// Formats the cross-program link prompt explanation into `out`, reusing `out`'s buffer.
+pub fn link_notice_into(sender: &str, program: &str, out: &mut String) {
+    out.clear();
+    append_link_notice_into(sender, program, out);
 }
 
 // Cuts the address into lines. A person must be able to see each part of it.
@@ -135,18 +151,44 @@ fn lines(address: &str) -> String {
     out
 }
 
+#[derive(Default)]
+struct LinkQuestionCache {
+    ask: Option<LinkText>,
+    scratch: String,
+    place: CachedText,
+    notice: CachedText,
+    address: CachedText,
+}
+
 /// Content of the panel with the question. The panel is `WIDTH` by `HEIGHT`.
 #[composable]
 pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let ask = Rc::new(ask);
+    let cache = remember(|| RefCell::new(LinkQuestionCache::default()));
+    let (place_text, notice_text, address_text) = cache.with(|cell| {
+        let c = &mut *cell.borrow_mut();
+        if c.ask.as_ref() != Some(&ask) {
+            short_place_into(&ask.place, &mut c.scratch);
+            let _ = c.place.update_str(&c.scratch);
+            link_notice_into(&ask.sender, &ask.program, &mut c.scratch);
+            let _ = c.notice.update_str(&c.scratch);
+            wrap_address_into(&ask.address, &mut c.scratch);
+            let _ = c.address.update_str(&c.scratch);
+            c.ask = Some(ask);
+        }
+        (
+            c.place.clone_shared(),
+            c.notice.clone_shared(),
+            c.address.clone_shared(),
+        )
+    });
     let answers = Rc::new(answers);
     Column(
         Modifier::empty().fill_max_size().padding(space::L),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
             let p = palette();
-            let row_ask = Rc::clone(&ask);
+            let place_text = place_text.clone();
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec::default()
@@ -154,19 +196,35 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
                 move || {
                     SymbolView(Symbol::Globe, ICON, p.accent);
-                    let place_ask = Rc::clone(&row_ask);
-                    Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || {
-                        let mut place = String::with_capacity(PLACE_COLUMNS * 2);
-                        short_place_into(&place_ask.place, &mut place);
-                        Label("Open this address?".into(), text(p.label_secondary, size::CAPTION), Modifier::empty());
-                        Label(place, code(p.label, PLACE), Modifier::empty().test_tag("link:place"));
-                    });
+                    let place_text = place_text.clone();
+                    Column(
+                        Modifier::empty().weight(1.0),
+                        ColumnSpec::default(),
+                        move || {
+                            BasicText(
+                                "Open this address?",
+                                Modifier::empty(),
+                                text(p.label_secondary, size::CAPTION),
+                                TextOverflow::Ellipsis,
+                                false,
+                                1,
+                                1,
+                            );
+                            LabelAnnotated(
+                                place_text.clone(),
+                                code(p.label, PLACE),
+                                Modifier::empty().test_tag("link:place"),
+                            );
+                        },
+                    );
                 },
             );
-            let mut notice = String::new();
-            link_notice_into(&ask.sender, &ask.program, &mut notice);
-            Text(notice, Modifier::empty(), text(p.label, size::BODY));
-            let addr_ask = Rc::clone(&ask);
+            Text(
+                notice_text.clone(),
+                Modifier::empty(),
+                text(p.label, size::BODY),
+            );
+            let address_text = address_text.clone();
             Column(
                 Modifier::empty()
                     .fill_max_width()
@@ -177,9 +235,11 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                     .padding(space::S),
                 ColumnSpec::default(),
                 move || {
-                    let mut address = String::new();
-                    wrap_address_into(&addr_ask.address, &mut address);
-                    Text(address, Modifier::empty().test_tag("link:address"), code(p.label, size::CAPTION));
+                    Text(
+                        address_text.clone(),
+                        Modifier::empty().test_tag("link:address"),
+                        code(p.label, size::CAPTION),
+                    );
                 },
             );
             let answers = Rc::clone(&answers);
@@ -188,11 +248,33 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
                     let ready = answers.ready;
-                    let (cancel, open, allow) = (answers.cancel.clone(), answers.open.clone(), answers.allow.clone());
-                    PushButton("link:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, move || cancel.run());
+                    let (cancel, open, allow) = (
+                        answers.cancel.clone(),
+                        answers.open.clone(),
+                        answers.allow.clone(),
+                    );
+                    PushButton(
+                        "link:cancel".into(),
+                        "Cancel".into(),
+                        ButtonKind::Normal,
+                        true,
+                        move || cancel.run(),
+                    );
                     Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
-                    PushButton("link:allow".into(), "Allow for This Session".into(), ButtonKind::Normal, ready, move || allow.run());
-                    PushButton("link:open".into(), "Open".into(), ButtonKind::Primary, ready, move || open.run());
+                    PushButton(
+                        "link:allow".into(),
+                        "Allow for This Session".into(),
+                        ButtonKind::Normal,
+                        ready,
+                        move || allow.run(),
+                    );
+                    PushButton(
+                        "link:open".into(),
+                        "Open".into(),
+                        ButtonKind::Primary,
+                        ready,
+                        move || open.run(),
+                    );
                 },
             );
         },

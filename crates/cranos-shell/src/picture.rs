@@ -64,7 +64,11 @@ impl Picture {
             width: side,
             height: side,
         };
-        let fits = self.sizes.iter().rfind(|size| size.width() as f32 >= side).unwrap_or(&self.sizes[0]);
+        let fits = self
+            .sizes
+            .iter()
+            .rfind(|size| size.width() as f32 >= side)
+            .unwrap_or(&self.sizes[0]);
         scope.draw_image_at_sampled(place, fits.clone(), 1.0, None, ImageSampling::Linear);
     }
 }
@@ -73,7 +77,11 @@ impl Picture {
 /// returning the cropped side length and reusing `out`'s allocation.
 pub fn crop_border_into(file: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     let side_hdr = (SIDE as u32).to_le_bytes();
-    if file.len() != FILE_BYTES || &file[..8] != MAGIC || file[8..12] != side_hdr || file[12..16] != side_hdr {
+    if file.len() != FILE_BYTES
+        || &file[..8] != MAGIC
+        || file[8..12] != side_hdr
+        || file[12..16] != side_hdr
+    {
         return None;
     }
     let pixels = &file[16..];
@@ -95,9 +103,7 @@ pub fn crop_border_into(file: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     let side = SIDE - 2 * edge;
     let row_bytes = side * 4;
     out.clear();
-    if out.capacity() < side * row_bytes {
-        out.reserve(side * row_bytes - out.capacity());
-    }
+    out.reserve(side * row_bytes);
     for y in edge..edge + side {
         let start = (y * SIDE + edge) * 4;
         out.extend_from_slice(&pixels[start..start + row_bytes]);
@@ -134,9 +140,12 @@ pub fn downsample_half_into(pixels: &[u8], side: usize, out: &mut Vec<u8>) {
                     *dst = [0; 4];
                 } else {
                     *dst = [
-                        ((u32::from(r00) + u32::from(r01) + u32::from(r10) + u32::from(r11) + 2) >> 2) as u8,
-                        ((u32::from(g00) + u32::from(g01) + u32::from(g10) + u32::from(g11) + 2) >> 2) as u8,
-                        ((u32::from(b00) + u32::from(b01) + u32::from(b10) + u32::from(b11) + 2) >> 2) as u8,
+                        ((u32::from(r00) + u32::from(r01) + u32::from(r10) + u32::from(r11) + 2)
+                            >> 2) as u8,
+                        ((u32::from(g00) + u32::from(g01) + u32::from(g10) + u32::from(g11) + 2)
+                            >> 2) as u8,
+                        ((u32::from(b00) + u32::from(b01) + u32::from(b10) + u32::from(b11) + 2)
+                            >> 2) as u8,
                         a00b,
                     ];
                 }
@@ -151,9 +160,24 @@ pub fn downsample_half_into(pixels: &[u8], side: usize, out: &mut Vec<u8>) {
             let alpha = a00 + a01 + a10 + a11;
             let half_a = alpha >> 1;
             *dst = [
-                ((u32::from(r00) * a00 + u32::from(r01) * a01 + u32::from(r10) * a10 + u32::from(r11) * a11 + half_a) / alpha) as u8,
-                ((u32::from(g00) * a00 + u32::from(g01) * a01 + u32::from(g10) * a10 + u32::from(g11) * a11 + half_a) / alpha) as u8,
-                ((u32::from(b00) * a00 + u32::from(b01) * a01 + u32::from(b10) * a10 + u32::from(b11) * a11 + half_a) / alpha) as u8,
+                ((u32::from(r00) * a00
+                    + u32::from(r01) * a01
+                    + u32::from(r10) * a10
+                    + u32::from(r11) * a11
+                    + half_a)
+                    / alpha) as u8,
+                ((u32::from(g00) * a00
+                    + u32::from(g01) * a01
+                    + u32::from(g10) * a10
+                    + u32::from(g11) * a11
+                    + half_a)
+                    / alpha) as u8,
+                ((u32::from(b00) * a00
+                    + u32::from(b01) * a01
+                    + u32::from(b10) * a10
+                    + u32::from(b11) * a11
+                    + half_a)
+                    / alpha) as u8,
                 ((alpha + 2) >> 2) as u8,
             ];
         }

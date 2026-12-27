@@ -11,7 +11,7 @@ use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 use cranpose::text::TextAlign;
 
-use crate::controls::{Action, FieldText, Label, hover};
+use crate::controls::{Action, CachedText, FieldText, LabelAnnotated, hover};
 use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use crate::text_mouse::OnEdit;
 use crate::theme::{palette, radius, size, space, strong, text};
@@ -87,6 +87,33 @@ fn subsequence_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
     true
 }
 
+fn fast_sigma_lowercase(s: &str, sigma_byte_pos: usize) -> Option<char> {
+    let is_plain_cased = |ch: char| {
+        ch.is_ascii_alphabetic()
+            || (('\u{0370}'..='\u{03FF}').contains(&ch) && (ch.is_uppercase() || ch.is_lowercase()))
+    };
+    let is_plain_boundary = |ch: char| {
+        ch.is_ascii() && !ch.is_ascii_alphabetic() && !matches!(ch, '.' | '\'' | ':' | '^' | '`')
+    };
+
+    let preceded_cased = match s[..sigma_byte_pos].chars().next_back() {
+        None => false,
+        Some(prev) if is_plain_boundary(prev) => false,
+        Some(prev) if is_plain_cased(prev) => true,
+        Some(_) => return None,
+    };
+    if !preceded_cased {
+        return Some('\u{03C3}');
+    }
+    let after = &s[sigma_byte_pos + '\u{03A3}'.len_utf8()..];
+    match after.chars().next() {
+        None => Some('\u{03C2}'),
+        Some(next) if is_plain_boundary(next) => Some('\u{03C2}'),
+        Some(next) if is_plain_cased(next) => Some('\u{03C3}'),
+        Some(_) => None,
+    }
+}
+
 fn to_lower_into<'a>(s: &'a str, buf: &'a mut String) -> &'a str {
     if s.is_ascii() {
         if !s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -97,102 +124,97 @@ fn to_lower_into<'a>(s: &'a str, buf: &'a mut String) -> &'a str {
         buf.make_ascii_lowercase();
         return buf.as_str();
     }
-    for (idx, ch) in s.char_indices() {
-        if ch.is_ascii() {
-            if !ch.is_ascii_uppercase() {
-                continue;
-            }
-        } else if ch != '\u{03A3}' {
-            let mut it = ch.to_lowercase();
-            if it.next() == Some(ch) && it.next().is_none() {
-                continue;
-            }
-        }
-        buf.clear();
-        buf.reserve(s.len());
-        buf.push_str(&s[..idx]);
-        if !s[idx..].contains('\u{03A3}') {
-            for c in s[idx..].chars() {
-                if c.is_ascii() {
-                    buf.push((c as u8).to_ascii_lowercase() as char);
-                } else {
-                    for lo in c.to_lowercase() {
-                        buf.push(lo);
-                    }
-                }
+    buf.clear();
+    buf.reserve(s.len());
+    let mut fallback = false;
+    for (rel, c) in s.char_indices() {
+        if c.is_ascii() {
+            buf.push((c as u8).to_ascii_lowercase() as char);
+        } else if c == '\u{03A3}' {
+            if let Some(sigma) = fast_sigma_lowercase(s, rel) {
+                buf.push(sigma);
+            } else {
+                fallback = true;
+                break;
             }
         } else {
-            buf.push_str(&s[idx..].to_lowercase());
-        }
-        return buf.as_str();
-    }
-    s
-}
-
-fn score_with_query(
-    trimmed_query: &str,
-    needle_alnum: bool,
-    query_lower: &mut Option<(String, bool, bool)>,
-    name_buf: &mut String,
-    words_buf: &mut String,
-    name: &str,
-    words: &str,
-) -> Option<u32> {
-    if trimmed_query.is_ascii() && name.is_ascii() && words.is_ascii() {
-        let (qb, nb, wb) = (trimmed_query.as_bytes(), name.as_bytes(), words.as_bytes());
-        let short = 100u32.saturating_sub(nb.len() as u32);
-        let q0_lo = qb[0].to_ascii_lowercase();
-        let q0_hi = qb[0].to_ascii_uppercase();
-        if nb.len() >= qb.len() {
-            let limit = nb.len() - qb.len();
-            if let Some(first_pos) = nb[..=limit].iter().position(|&b| b == q0_lo || b == q0_hi) {
-                if first_pos == 0 && starts_ascii_ci(nb, qb) {
-                    return Some(500 + short);
-                }
-                let mut found_contains = false;
-                let mut i = if first_pos == 0 { 1 } else { first_pos };
-                while let Some(rel) = nb[i..=limit].iter().position(|&b| b == q0_lo || b == q0_hi) {
-                    let pos = i + rel;
-                    if nb[pos..pos + qb.len()].eq_ignore_ascii_case(qb) {
-                        if needle_alnum && !nb[pos - 1].is_ascii_alphanumeric() {
-                            return Some(400 + short);
-                        }
-                        found_contains = true;
-                    }
-                    i = pos + 1;
-                }
-                if word_starts_ascii_ci(wb, qb, needle_alnum) {
-                    return Some(300 + short);
-                }
-                if found_contains {
-                    return Some(200 + short);
-                }
-                if qb.len() > 1 && subsequence_ascii_ci(&nb[first_pos..], qb) {
-                    return Some(short);
-                }
-                return None;
+            for lo in c.to_lowercase() {
+                buf.push(lo);
             }
         }
-        if word_starts_ascii_ci(wb, qb, needle_alnum) {
-            return Some(300 + short);
-        }
-        return None;
     }
-    let (query, query_is_ascii, query_multi) = query_lower.get_or_insert_with(|| {
-        let lowered = trimmed_query.to_lowercase();
-        let is_ascii = lowered.is_ascii();
-        let multi = lowered.chars().nth(1).is_some();
-        (lowered, is_ascii, multi)
-    });
-    score_unicode(
-        query,
-        *query_is_ascii,
-        *query_multi,
-        name,
-        words,
-        name_buf,
-        words_buf,
-    )
+    if fallback {
+        buf.clear();
+        buf.push_str(&s.to_lowercase());
+    }
+    buf.as_str()
+}
+
+/// Reusable buffers for [`search_indices_with_scratch`], guaranteeing zero steady-state heap
+/// allocations across both ASCII and Unicode launcher searches.
+#[derive(Default)]
+pub struct SearchScratch {
+    scored: Vec<(u32, usize)>,
+    query_lower: String,
+    name_buf: String,
+    words_buf: String,
+}
+
+impl SearchScratch {
+    /// Creates an empty scratch buffer set without allocating until first use.
+    pub const fn new() -> Self {
+        Self {
+            scored: Vec::new(),
+            query_lower: String::new(),
+            name_buf: String::new(),
+            words_buf: String::new(),
+        }
+    }
+}
+
+fn score_ascii_query(
+    qb: &[u8],
+    q0_lo: u8,
+    q0_hi: u8,
+    needle_alnum: bool,
+    nb: &[u8],
+    wb: &[u8],
+) -> Option<u32> {
+    let short = 100u32.saturating_sub(nb.len() as u32);
+    if nb.len() >= qb.len() {
+        let limit = nb.len() - qb.len();
+        if let Some(first_pos) = nb[..=limit].iter().position(|&b| b == q0_lo || b == q0_hi) {
+            if first_pos == 0 && starts_ascii_ci(nb, qb) {
+                return Some(500 + short);
+            }
+            let mut found_contains = false;
+            let mut i = if first_pos == 0 { 1 } else { first_pos };
+            while let Some(rel) = nb[i..=limit].iter().position(|&b| b == q0_lo || b == q0_hi) {
+                let pos = i + rel;
+                if nb[pos..pos + qb.len()].eq_ignore_ascii_case(qb) {
+                    if needle_alnum && !nb[pos - 1].is_ascii_alphanumeric() {
+                        return Some(400 + short);
+                    }
+                    found_contains = true;
+                }
+                i = pos + 1;
+            }
+            if word_starts_ascii_ci(wb, qb, needle_alnum) {
+                return Some(300 + short);
+            }
+            if found_contains {
+                return Some(200 + short);
+            }
+            if qb.len() > 1 && subsequence_ascii_ci(&nb[first_pos..], qb) {
+                return Some(short);
+            }
+            return None;
+        }
+    }
+    if word_starts_ascii_ci(wb, qb, needle_alnum) {
+        return Some(300 + short);
+    }
+    None
 }
 
 fn word_starts_unicode(text: &str, query_lower: &str) -> bool {
@@ -248,11 +270,39 @@ fn score_unicode(
         .then(short)
 }
 
-/// Indices into `items` that match `query`, best first, reusing caller buffers with zero heap churn.
-pub fn search_indices_into(
+fn lower_query_into<'a>(trimmed: &'a str, buf: &'a mut String) -> (&'a str, bool, bool) {
+    let lowered = to_lower_into(trimmed, buf);
+    let is_ascii = lowered.is_ascii();
+    let multi = lowered.chars().nth(1).is_some();
+    (lowered, is_ascii, multi)
+}
+
+/// Indices into `items` that match `query`, best first, reusing all buffers in `scratch` and
+/// `out` so steady-state ASCII and Unicode searches perform zero heap allocations.
+pub fn search_indices_with_scratch(
+    items: &[LaunchItem],
+    query: &str,
+    scratch: &mut SearchScratch,
+    out: &mut Vec<usize>,
+) {
+    search_indices_core(
+        items,
+        query,
+        &mut scratch.scored,
+        &mut scratch.query_lower,
+        &mut scratch.name_buf,
+        &mut scratch.words_buf,
+        out,
+    );
+}
+
+fn search_indices_core(
     items: &[LaunchItem],
     query: &str,
     scored: &mut Vec<(u32, usize)>,
+    query_lower_buf: &mut String,
+    name_buf: &mut String,
+    words_buf: &mut String,
     out: &mut Vec<usize>,
 ) {
     scored.clear();
@@ -261,27 +311,84 @@ pub fn search_indices_into(
     if trimmed.is_empty() {
         return;
     }
-    let needle_alnum = trimmed.bytes().all(|b| b.is_ascii_alphanumeric());
-    let mut query_lower = None;
-    let mut name_buf = String::new();
-    let mut words_buf = String::new();
-    for (index, item) in items.iter().enumerate() {
-        if let Some(value) = score_with_query(
-            trimmed,
-            needle_alnum,
-            &mut query_lower,
-            &mut name_buf,
-            &mut words_buf,
-            &item.name,
-            item.words,
-        ) {
-            scored.push((value, index));
+    let query_is_ascii = trimmed.is_ascii();
+    if !query_is_ascii {
+        query_lower_buf.clear();
+        let (q_str, q_ascii, q_multi) = lower_query_into(trimmed, query_lower_buf);
+        for (index, item) in items.iter().enumerate() {
+            if !q_ascii && item.name.is_ascii() && item.words.is_ascii() {
+                continue;
+            }
+            if let Some(value) = score_unicode(
+                q_str, q_ascii, q_multi, &item.name, item.words, name_buf, words_buf,
+            ) {
+                scored.push((value, index));
+            }
+        }
+    } else {
+        let qb = trimmed.as_bytes();
+        let q0_lo = qb[0].to_ascii_lowercase();
+        let q0_hi = qb[0].to_ascii_uppercase();
+        let needle_alnum = qb.iter().all(u8::is_ascii_alphanumeric);
+        let q_multi = qb.len() > 1;
+        let mut q_lower_ready = false;
+        for (index, item) in items.iter().enumerate() {
+            let value = if item.name.is_ascii() && item.words.is_ascii() {
+                score_ascii_query(
+                    qb,
+                    q0_lo,
+                    q0_hi,
+                    needle_alnum,
+                    item.name.as_bytes(),
+                    item.words.as_bytes(),
+                )
+            } else {
+                if !q_lower_ready {
+                    query_lower_buf.clear();
+                    let _ = to_lower_into(trimmed, query_lower_buf);
+                    q_lower_ready = true;
+                }
+                let q_str = if query_lower_buf.is_empty() {
+                    trimmed
+                } else {
+                    query_lower_buf.as_str()
+                };
+                score_unicode(
+                    q_str, true, q_multi, &item.name, item.words, name_buf, words_buf,
+                )
+            };
+            if let Some(value) = value {
+                scored.push((value, index));
+            }
         }
     }
     if scored.len() > 1 {
-        scored.sort_by_key(|&(value, _)| core::cmp::Reverse(value));
+        // Indices are strictly increasing, so unstable sort with `(Reverse(score), index)`
+        // preserves exact stable tie-breaking with zero heap allocation at any item count.
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     }
     out.extend(scored.iter().map(|&(_, index)| index));
+}
+
+/// Indices into `items` that match `query`, best first, reusing caller buffers with zero heap churn.
+pub fn search_indices_into(
+    items: &[LaunchItem],
+    query: &str,
+    scored: &mut Vec<(u32, usize)>,
+    out: &mut Vec<usize>,
+) {
+    let mut query_lower = String::new();
+    let mut name_buf = String::new();
+    let mut words_buf = String::new();
+    search_indices_core(
+        items,
+        query,
+        scored,
+        &mut query_lower,
+        &mut name_buf,
+        &mut words_buf,
+        out,
+    );
 }
 
 /// Items that match `query`, the best first. Equal matches keep their order.
@@ -340,6 +447,14 @@ pub struct Board {
 impl Board {
     /// Rows of icons. Items of one section stand next to each other in `items`.
     pub fn grid(items: &[LaunchItem]) -> Self {
+        if items.is_empty() {
+            return Self {
+                kind: BoardKind::Grid {
+                    lines: Rc::from(&[][..]),
+                    height: SEARCH_H,
+                },
+            };
+        }
         let mut lines = Vec::with_capacity(items.len() / COLUMNS + 6);
         let mut line_height = 0.0f32;
         let mut from = 0;
@@ -661,9 +776,19 @@ fn SearchField(query: Rc<str>, edit: TextEdit, keys: Rc<str>, on_edit: OnEdit) {
                     || {},
                 );
                 let hint = text(p.label_tertiary, size::TITLE);
-                Label("Search".into(), hint, Modifier::empty().weight(1.0));
+                BasicText(
+                    "Search",
+                    Modifier::empty().weight(1.0),
+                    hint,
+                    TextOverflow::Ellipsis,
+                    false,
+                    1,
+                    1,
+                );
+                let keys_slot = remember(|| RefCell::new(CachedText::new()));
+                let keys_text = keys_slot.with(|cell| cell.borrow_mut().update_str(&keys));
                 Text(
-                    String::from(&*keys),
+                    keys_text,
                     Modifier::empty(),
                     text(p.label_tertiary, size::CAPTION),
                 );
@@ -691,11 +816,15 @@ fn Section(name: &'static str) {
             .padding_symmetric(space::S, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Label(
-                name.into(),
-                strong(palette().label_secondary, size::CAPTION),
+            BasicText(
+                name,
                 Modifier::empty(),
-            )
+                strong(palette().label_secondary, size::CAPTION),
+                TextOverflow::Ellipsis,
+                false,
+                1,
+                1,
+            );
         },
     );
 }
@@ -766,6 +895,8 @@ fn Tile(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: MenuSink
         (false, true) => p.control_hover,
         (false, false) => Color::TRANSPARENT,
     };
+    let name_slot = remember(|| RefCell::new(CachedText::new()));
+    let name_text = name_slot.with(|cell| cell.borrow_mut().update_str(&item.name));
     let child_items = Rc::clone(&items);
     Column(
         pressable(item, index, over, on_menu)
@@ -779,7 +910,7 @@ fn Tile(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: MenuSink
         move || {
             let item = &child_items[index];
             AppIconView(item.icon.clone(), 58.0, String::new());
-            let label_items = Rc::clone(&child_items);
+            let name_text = name_text.clone();
             let running = item.running;
             Row(
                 Modifier::empty(),
@@ -793,7 +924,7 @@ fn Tile(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: MenuSink
                     let mut style = text(p.label, size::CAPTION);
                     style.paragraph_style.text_align = TextAlign::Center;
                     BasicText(
-                        label_items[index].name.clone(),
+                        name_text.clone(),
                         Modifier::empty(),
                         style,
                         TextOverflow::Ellipsis,
@@ -825,6 +956,14 @@ fn ResultRow(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: Men
     let item = &items[index];
     let p = palette();
     let over = cranpose::rememberMutableStateOf(|| false);
+    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (name_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (
+            slot.0.update_str(&item.name),
+            slot.1.update_str(&item.detail),
+        )
+    });
     let fill = match (selected, over.get()) {
         (true, _) => p.accent,
         (false, true) => p.control_hover,
@@ -849,8 +988,8 @@ fn ResultRow(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: Men
         move || {
             let item = &child_items[index];
             AppIconView(item.icon.clone(), 32.0, String::new());
-            Label(
-                item.name.clone(),
+            LabelAnnotated(
+                name_text.clone(),
                 text(ink, size::HEADING),
                 Modifier::empty().weight(1.0),
             );
@@ -858,7 +997,7 @@ fn ResultRow(items: Rc<[LaunchItem]>, index: usize, selected: bool, on_menu: Men
                 RunningDot();
             }
             Text(
-                item.detail.clone(),
+                detail_text.clone(),
                 Modifier::empty(),
                 text(soft, size::CAPTION),
             );

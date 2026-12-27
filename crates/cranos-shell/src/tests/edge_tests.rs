@@ -48,7 +48,7 @@ fn the_bands_hold_each_shadow_pixel_once() {
         for band in &bands {
             assert!(band.width > 0 && band.height > 0, "{w}x{h}");
             assert_eq!(band.rgba.len(), (band.width * band.height * 4) as usize);
-            for (i, px) in band.rgba.chunks_exact(4).enumerate() {
+            for (i, px) in band.rgba.as_chunks::<4>().0.iter().enumerate() {
                 let x = band.x + left + (i as u32 % band.width) as i32;
                 let y = band.y + top + (i as u32 / band.width) as i32;
                 let old = seen[(y * across + x) as usize].replace(px[3]);

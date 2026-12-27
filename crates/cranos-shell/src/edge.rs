@@ -235,9 +235,7 @@ pub fn density(start: i32, end: i32, range: core::ops::Range<i32>, scale: f32, o
         return;
     }
     let count = range.len();
-    if out.capacity() < count {
-        out.reserve(count - out.capacity());
-    }
+    out.reserve(count);
     let soft = SOFTNESS * scale * core::f32::consts::SQRT_2;
     let fast_cutoff = if soft > 0.0 && soft.is_finite() {
         5.0 * soft

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use cranpose::prelude::*;
 use cranpose::{WindowConfig, WindowModifierExt, WindowResizeDirection, WindowState};
 
-use crate::controls::{Action, Label, hover};
+use crate::controls::{Action, CachedText, LabelAnnotated, hover};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
 std::thread_local! {
@@ -232,6 +232,14 @@ fn TitleBarWith<B: 'static>(
     };
     let active = bar.active;
     let inset = bar.inset;
+    let text_cache = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (title_text, detail_text) = text_cache.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (
+            slot.0.update_str(&bar.title),
+            slot.1.update_str(&bar.detail),
+        )
+    });
     Box(
         Modifier::empty()
             .fill_max_width()
@@ -243,7 +251,7 @@ fn TitleBarWith<B: 'static>(
             }),
         BoxSpec::default(),
         move || {
-            let bar_text = Rc::clone(&bundle);
+            let (title_text, detail_text) = (title_text.clone(), detail_text.clone());
             Row(
                 Modifier::empty()
                     .fill_max_size()
@@ -252,18 +260,15 @@ fn TitleBarWith<B: 'static>(
                     .horizontal_arrangement(LinearArrangement::Center)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    let Some(bar) = bar_of(&bar_text) else {
-                        return;
-                    };
                     let ink = if active { p.label } else { p.label_tertiary };
-                    Label(
-                        bar.title.clone(),
+                    LabelAnnotated(
+                        title_text.clone(),
                         strong(ink, size::BODY),
                         Modifier::empty(),
                     );
-                    if !bar.detail.is_empty() {
-                        Label(
-                            bar.detail.clone(),
+                    if !detail_text.text().is_empty() {
+                        LabelAnnotated(
+                            detail_text.clone(),
                             text(
                                 if active {
                                     p.label_secondary

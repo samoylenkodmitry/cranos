@@ -16,8 +16,50 @@ use crate::theme::{metric, palette, radius, size, space, strong, text};
 
 type SpotFn = Rc<dyn Fn(Point) -> Spot>;
 
+#[derive(Default)]
+pub(crate) struct CachedText(AnnotatedString);
+
+impl CachedText {
+    pub(crate) fn new() -> Self {
+        Self(AnnotatedString::default())
+    }
+
+    pub(crate) fn update_str(&mut self, s: &str) -> AnnotatedString {
+        if self.0.text() != s {
+            self.0 = if s.is_empty() {
+                AnnotatedString::default()
+            } else {
+                AnnotatedString::from(s)
+            };
+        }
+        self.0.clone()
+    }
+
+    pub(crate) fn clone_shared(&self) -> AnnotatedString {
+        self.0.clone()
+    }
+
+    pub(crate) fn update_owned(&mut self, s: String) -> AnnotatedString {
+        if self.0.text() != s.as_str() {
+            self.0 = if s.is_empty() {
+                AnnotatedString::default()
+            } else {
+                AnnotatedString::from(s)
+            };
+        }
+        self.0.clone()
+    }
+}
+
+// One line of pre-shared `AnnotatedString` text ending with an ellipsis when too narrow.
+#[composable]
+pub(crate) fn LabelAnnotated(value: AnnotatedString, style: TextStyle, modifier: Modifier) {
+    BasicText(value, modifier, style, TextOverflow::Ellipsis, false, 1, 1);
+}
+
 struct FieldMouseCache {
     text: Rc<str>,
+    visible: AnnotatedString,
     from: usize,
     font_size: f32,
     spot: SpotFn,
@@ -99,8 +141,8 @@ pub fn PushButton(
     } else {
         p.control
     };
-    let label_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
-    *label_slot.borrow_mut() = label;
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.enabled = enabled)
@@ -115,13 +157,12 @@ pub fn PushButton(
             }
         },
         move || {
-            let label_slot = Rc::clone(&label_slot);
+            let label_text = label_text.clone();
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    let text_val = label_slot.borrow().clone();
-                    Text(text_val, Modifier::empty(), text(ink, size::BODY));
+                    Text(label_text.clone(), Modifier::empty(), text(ink, size::BODY));
                 },
             );
         },
@@ -197,11 +238,10 @@ pub fn Switch(tag: String, name: String, on: bool, on_toggle: impl Fn() + 'stati
     );
 }
 
-/// Formats a segment button test tag (`"{base}:{index}"`) directly into `out` with zero
-/// `core::fmt` overhead and zero heap allocations when `out` has capacity.
+/// Appends a segment button test tag (`"{base}:{index}"`) directly into `out` without clearing
+/// existing content or invoking `core::fmt` (0 heap allocations when `out` has capacity).
 #[inline]
-pub fn segment_tag_into(out: &mut String, base: &str, index: usize) {
-    out.clear();
+pub fn append_segment_tag_into(out: &mut String, base: &str, index: usize) {
     if base.is_empty() {
         return;
     }
@@ -210,14 +250,29 @@ pub fn segment_tag_into(out: &mut String, base: &str, index: usize) {
     push_u64_dec(out, index as u64);
 }
 
+/// Formats a segment button test tag (`"{base}:{index}"`) directly into `out` with zero
+/// `core::fmt` overhead and zero heap allocations when `out` has capacity.
+#[inline]
+pub fn segment_tag_into(out: &mut String, base: &str, index: usize) {
+    out.clear();
+    append_segment_tag_into(out, base, index);
+}
+
+/// Appends a pop-up button content description (`"{name}: {value}"`) directly into `out` without
+/// clearing existing content or invoking `core::fmt`.
+#[inline]
+pub fn append_popup_description_into(out: &mut String, name: &str, value: &str) {
+    out.push_str(name);
+    out.push_str(": ");
+    out.push_str(value);
+}
+
 /// Formats a pop-up button content description (`"{name}: {value}"`) directly into `out` with zero
 /// `core::fmt` overhead and zero heap allocations when `out` has capacity.
 #[inline]
 pub fn popup_description_into(out: &mut String, name: &str, value: &str) {
     out.clear();
-    out.push_str(name);
-    out.push_str(": ");
-    out.push_str(value);
+    append_popup_description_into(out, name, value);
 }
 
 /// A row of two or more choices. One of them is selected.
@@ -230,8 +285,14 @@ pub fn Segments(
 ) {
     let p = palette();
     let on_select = Rc::new(on_select);
-    let labels = remember(|| Rc::new(RefCell::new(Vec::<String>::new()))).with(Rc::clone);
-    *labels.borrow_mut() = labels_in;
+    let labels = remember(|| Rc::new(RefCell::new(Vec::<CachedText>::new()))).with(Rc::clone);
+    {
+        let mut slots = labels.borrow_mut();
+        slots.resize_with(labels_in.len(), CachedText::new);
+        for (slot, label) in slots.iter_mut().zip(labels_in) {
+            let _ = slot.update_owned(label);
+        }
+    }
     let seg_tag = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
     Row(
         Modifier::empty()
@@ -243,7 +304,7 @@ pub fn Segments(
         move || {
             let count = labels.borrow().len();
             for index in 0..count {
-                let labels = Rc::clone(&labels);
+                let text_val = labels.borrow()[index].0.clone();
                 let choose = Rc::clone(&on_select);
                 let on = index == selected;
                 let modifier = {
@@ -266,8 +327,11 @@ pub fn Segments(
                     move || choose(index),
                     move || {
                         let ink = if on { p.label } else { p.label_secondary };
-                        let text_val = labels.borrow()[index].clone();
-                        Text(text_val, Modifier::empty(), text(ink, size::CAPTION));
+                        Text(
+                            text_val.clone(),
+                            Modifier::empty(),
+                            text(ink, size::CAPTION),
+                        );
                     },
                 );
             }
@@ -279,13 +343,16 @@ pub fn Segments(
 #[composable]
 pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn() + 'static) {
     let p = palette();
-    let mut desc = String::with_capacity(name.len() + value.len() + 2);
-    popup_description_into(&mut desc, &name, &value);
-    let value_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
-    *value_slot.borrow_mut() = value;
+    let desc_slot = remember(|| RefCell::new(String::new()));
+    let value_slot = remember(|| RefCell::new(CachedText::new()));
+    let desc_mod = desc_slot.with(|cell| {
+        let mut desc = cell.borrow_mut();
+        popup_description_into(&mut desc, &name, &value);
+        tagged(Modifier::empty(), &tag).content_description(desc.as_str())
+    });
+    let val_text = value_slot.with(|cell| cell.borrow_mut().update_owned(value));
     Button(
-        tagged(Modifier::empty(), &tag)
-            .content_description(desc)
+        desc_mod
             .height(metric::CONTROL_H)
             .background(p.control)
             .rounded_corners(radius::CONTROL)
@@ -293,16 +360,15 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
         ButtonSpec::default(),
         move || on_click(),
         move || {
-            let value_slot = Rc::clone(&value_slot);
+            let val_text = val_text.clone();
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    let val = value_slot.borrow().clone();
-                    Label(
-                        val,
+                    LabelAnnotated(
+                        val_text.clone(),
                         text(p.label, size::BODY),
                         Modifier::empty().width_in(0.0, metric::POP_UP_MAX_W),
                     );
@@ -446,8 +512,8 @@ pub fn CursorText(
     BasicText(shown, modifier, style, overflow, !one_line, lines, 1);
 }
 
-/// The text of a field with one line. The start of a line that is wider than the field goes out of view, so
-/// that the cursor stays in view. The mouse moves the cursor and selects.
+// The text of a field with one line. The start of a line that is wider than the field goes out of view, so
+// that the cursor stays in view. The mouse moves the cursor and selects.
 #[composable]
 pub(crate) fn FieldText(
     value: String,
@@ -462,15 +528,23 @@ pub(crate) fn FieldText(
     let empty_text: Rc<str> = remember(|| Rc::<str>::from("")).with(Rc::clone);
     let empty_spot: SpotFn = remember(|| Rc::new(|_| Spot::default()) as SpotFn).with(Rc::clone);
     let cache = remember(|| Rc::new(RefCell::new(Option::<FieldMouseCache>::None))).with(Rc::clone);
-    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new())))).with(Rc::clone);
-    *texts.borrow_mut() = (value, placeholder);
+    let placeholder_slot = remember(|| RefCell::new(CachedText::new()));
+    let placeholder_text =
+        placeholder_slot.with(|cell| cell.borrow_mut().update_owned(placeholder));
+    let value_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
+    {
+        let mut slot = value_slot.borrow_mut();
+        if *slot != value {
+            *slot = value;
+        }
+    }
     let place = modifier.fill_max_height().then(mouse.modifier());
     Row(
         place,
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let p = palette();
-            if texts.borrow().0.is_empty() {
+            if value_slot.borrow().is_empty() {
                 first.set(0);
                 mouse.show_shared(
                     Rc::clone(&empty_text),
@@ -487,12 +561,15 @@ pub(crate) fn FieldText(
                         || {},
                     );
                 }
-                let ph = texts.borrow().1.clone();
-                Label(ph, text(p.label_tertiary, size), Modifier::empty());
+                LabelAnnotated(
+                    placeholder_text.clone(),
+                    text(p.label_tertiary, size),
+                    Modifier::empty(),
+                );
                 return;
             }
-            let (texts, on_edit, mouse, first, cache) = (
-                Rc::clone(&texts),
+            let (value_slot, on_edit, mouse, first, cache) = (
+                Rc::clone(&value_slot),
                 on_edit.clone(),
                 Rc::clone(&mouse),
                 Rc::clone(&first),
@@ -501,9 +578,9 @@ pub(crate) fn FieldText(
             BoxWithConstraints(Modifier::empty(), move |field| {
                 let room = field.max_width().0 - space::S;
                 let style = text(p.label, size);
-                let (shown_slice, edit, from, shared_text, shared_spot) = {
-                    let guard = texts.borrow();
-                    let val = guard.0.as_str();
+                let (shown_visible, edit, from, shared_text, shared_spot) = {
+                    let guard = value_slot.borrow();
+                    let val = guard.as_str();
                     let edit = edit.map(|edit| edit.within(val));
                     let from = edit.map_or(0, |edit| {
                         first_visible(val, first.get(), edit.cursor(), |part| {
@@ -517,6 +594,7 @@ pub(crate) fn FieldText(
                     });
                     if rebuild {
                         let text_rc: Rc<str> = Rc::from(val);
+                        let visible = AnnotatedString::from(&val[from..]);
                         let look = style.clone();
                         let spot_text = Rc::clone(&text_rc);
                         let spot: SpotFn = Rc::new(move |at| {
@@ -532,6 +610,7 @@ pub(crate) fn FieldText(
                         });
                         *slot = Some(FieldMouseCache {
                             text: text_rc,
+                            visible,
                             from,
                             font_size: size,
                             spot,
@@ -539,7 +618,7 @@ pub(crate) fn FieldText(
                     }
                     let cached = slot.as_ref().expect("field mouse cache populated");
                     (
-                        String::from(&val[from..]),
+                        cached.visible.clone(),
                         edit,
                         from,
                         Rc::clone(&cached.text),
@@ -550,14 +629,26 @@ pub(crate) fn FieldText(
                 let selected = edit.map_or(0..0, |edit| edit.selection());
                 let selected = selected.start.max(from) - from..selected.end.max(from) - from;
                 let cursor = edit.map(|edit| edit.cursor() - from);
-                CursorText(
-                    shown_slice,
-                    selected,
-                    cursor,
-                    true,
-                    Modifier::empty(),
-                    style,
-                );
+                if selected.is_empty() && cursor.is_none() {
+                    BasicText(
+                        shown_visible,
+                        Modifier::empty(),
+                        style,
+                        TextOverflow::Ellipsis,
+                        false,
+                        1,
+                        1,
+                    );
+                } else {
+                    CursorText(
+                        String::from(shown_visible.text()),
+                        selected,
+                        cursor,
+                        true,
+                        Modifier::empty(),
+                        style,
+                    );
+                }
             });
         },
     );
@@ -567,6 +658,8 @@ pub(crate) fn FieldText(
 #[composable]
 pub fn PageTitle(title: String, trailing: impl Fn() + 'static) {
     let trailing = Rc::new(trailing);
+    let title_slot = remember(|| RefCell::new(CachedText::new()));
+    let title_text = title_slot.with(|cell| cell.borrow_mut().update_owned(title));
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -576,7 +669,7 @@ pub fn PageTitle(title: String, trailing: impl Fn() + 'static) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             Text(
-                title.clone(),
+                title_text.clone(),
                 Modifier::empty(),
                 strong(palette().label, size::TITLE),
             );
@@ -607,6 +700,8 @@ pub fn Note(value: String, color: Color) {
 /// Short state text on a tint of its own color.
 #[composable]
 pub fn Badge(label: String, color: Color) {
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Box(
         Modifier::empty()
             .background(color.with_alpha(0.16))
@@ -614,7 +709,11 @@ pub fn Badge(label: String, color: Color) {
             .padding_symmetric(6.0, 2.0),
         BoxSpec::default(),
         move || {
-            Text(label.clone(), Modifier::empty(), strong(color, size::SMALL));
+            Text(
+                label_text.clone(),
+                Modifier::empty(),
+                strong(color, size::SMALL),
+            );
         },
     );
 }
@@ -723,15 +822,12 @@ pub fn ProgramRow(icon: AppIcon, title: String, detail: String, trailing: impl F
 fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: impl Fn() + 'static) {
     let p = palette();
     let trailing = Rc::new(trailing);
-    let data = remember(|| {
-        Rc::new(RefCell::new((
-            Option::<AppIcon>::None,
-            String::new(),
-            String::new(),
-        )))
-    })
-    .with(Rc::clone);
-    *data.borrow_mut() = (icon, title, detail);
+    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (title_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (slot.0.update_owned(title), slot.1.update_owned(detail))
+    });
+    let icon = Rc::new(icon);
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -740,23 +836,22 @@ fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: im
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            let icon = data.borrow().0.clone();
-            if let Some(icon) = icon {
-                AppIconView(icon, 32.0, String::new());
+            if let Some(icon) = icon.as_ref() {
+                AppIconView(icon.clone(), 32.0, String::new());
             }
-            let data = Rc::clone(&data);
+            let (title_text, detail_text) = (title_text.clone(), detail_text.clone());
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    let (title, detail) = {
-                        let guard = data.borrow();
-                        (guard.1.clone(), guard.2.clone())
-                    };
-                    Text(title, Modifier::empty(), text(p.label, size::BODY));
-                    if !detail.is_empty() {
+                    Text(
+                        title_text.clone(),
+                        Modifier::empty(),
+                        text(p.label, size::BODY),
+                    );
+                    if !detail_text.text().is_empty() {
                         Text(
-                            detail,
+                            detail_text.clone(),
                             Modifier::empty(),
                             text(p.label_secondary, size::CAPTION),
                         );
@@ -827,6 +922,8 @@ pub fn Toolbar(content: impl Fn() + 'static) {
 /// Short message at the bottom of a window.
 #[composable]
 pub fn StatusBar(message: String) {
+    let msg_slot = remember(|| RefCell::new(CachedText::new()));
+    let msg_text = msg_slot.with(|cell| cell.borrow_mut().update_owned(message));
     Separator(0.0);
     Row(
         Modifier::empty()
@@ -836,8 +933,8 @@ pub fn StatusBar(message: String) {
             .padding_symmetric(space::M, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Label(
-                message.clone(),
+            LabelAnnotated(
+                msg_text.clone(),
                 text(palette().label_secondary, size::CAPTION),
                 Modifier::empty(),
             )
@@ -849,6 +946,8 @@ pub fn StatusBar(message: String) {
 #[composable]
 pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
     let trailing = Rc::new(trailing);
+    let title_slot = remember(|| RefCell::new(CachedText::new()));
+    let title_text = title_slot.with(|cell| cell.borrow_mut().update_owned(title));
     Row(
         Modifier::empty()
             .fill_max_width()
@@ -857,8 +956,8 @@ pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Label(
-                title.clone(),
+            LabelAnnotated(
+                title_text.clone(),
                 strong(palette().label, size::BODY),
                 Modifier::empty().weight(1.0),
             );
@@ -871,8 +970,8 @@ pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
 #[composable]
 pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() + 'static) {
     let p = palette();
-    let label_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
-    *label_slot.borrow_mut() = label;
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.toggled = Some(on.into()))
@@ -883,14 +982,13 @@ pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() +
         ButtonSpec::default(),
         move || on_toggle(),
         move || {
-            let label_slot = Rc::clone(&label_slot);
+            let label_text = label_text.clone();
             Row(
                 Modifier::empty().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    let label = label_slot.borrow().clone();
                     Text(
-                        label,
+                        label_text.clone(),
                         Modifier::empty(),
                         text(if on { p.on_accent } else { p.label }, size::BODY),
                     );
@@ -1008,9 +1106,16 @@ pub fn ResultRow(
     on_click: impl Fn() + 'static,
 ) {
     let p = palette();
-    let texts = remember(|| Rc::new(RefCell::new((String::new(), String::new(), String::new()))))
-        .with(Rc::clone);
-    *texts.borrow_mut() = (title, place, detail);
+    let texts =
+        remember(|| RefCell::new((CachedText::new(), CachedText::new(), CachedText::new())));
+    let (title_text, place_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (
+            slot.0.update_owned(title),
+            slot.1.update_owned(place),
+            slot.2.update_owned(detail),
+        )
+    });
     Button(
         tagged(Modifier::empty(), &tag)
             .fill_max_width()
@@ -1020,21 +1125,26 @@ pub fn ResultRow(
         ButtonSpec::default(),
         move || on_click(),
         move || {
-            let texts = Rc::clone(&texts);
+            let (title_text, place_text, detail_text) =
+                (title_text.clone(), place_text.clone(), detail_text.clone());
             Column(
                 Modifier::empty().fill_max_width(),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    let (title, place, detail) = {
-                        let guard = texts.borrow();
-                        (guard.0.clone(), guard.1.clone(), guard.2.clone())
-                    };
-                    Label(title, strong(p.label, size::BODY), Modifier::empty());
-                    if !detail.is_empty() {
-                        Text(detail, Modifier::empty(), text(p.label, size::CAPTION));
+                    LabelAnnotated(
+                        title_text.clone(),
+                        strong(p.label, size::BODY),
+                        Modifier::empty(),
+                    );
+                    if !detail_text.text().is_empty() {
+                        Text(
+                            detail_text.clone(),
+                            Modifier::empty(),
+                            text(p.label, size::CAPTION),
+                        );
                     }
-                    Label(
-                        place,
+                    LabelAnnotated(
+                        place_text.clone(),
                         text(p.label_secondary, size::SMALL),
                         Modifier::empty(),
                     );
@@ -1049,6 +1159,11 @@ pub fn ResultRow(
 pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl Fn() + 'static) {
     let p = palette();
     let trailing = Rc::new(trailing);
+    let texts = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
+    let (title_text, detail_text) = texts.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        (slot.0.update_owned(title), slot.1.update_owned(detail))
+    });
     Column(
         Modifier::empty().fill_max_width().padding(space::XL * 2.0),
         ColumnSpec::default()
@@ -1057,13 +1172,13 @@ pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl 
         move || {
             SymbolView(symbol, 44.0, p.label_tertiary);
             Text(
-                title.clone(),
+                title_text.clone(),
                 Modifier::empty(),
                 strong(p.label, size::HEADING),
             );
-            if !detail.is_empty() {
+            if !detail_text.text().is_empty() {
                 Text(
-                    detail.clone(),
+                    detail_text.clone(),
                     Modifier::empty(),
                     text(p.label_secondary, size::BODY),
                 );
@@ -1220,8 +1335,8 @@ fn SidebarLine(
 ) {
     let p = palette();
     let ink = if selected { p.on_accent } else { p.label };
-    let label_slot = remember(|| Rc::new(RefCell::new(String::new()))).with(Rc::clone);
-    *label_slot.borrow_mut() = label;
+    let label_slot = remember(|| RefCell::new(CachedText::new()));
+    let label_text = label_slot.with(|cell| cell.borrow_mut().update_owned(label));
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.selected = Some(selected))
@@ -1237,7 +1352,7 @@ fn SidebarLine(
         ButtonSpec::default(),
         move || on_click.run(),
         move || {
-            let label_slot = Rc::clone(&label_slot);
+            let label_text = label_text.clone();
             Row(
                 Modifier::empty().fill_max_size(),
                 RowSpec::default()
@@ -1250,8 +1365,7 @@ fn SidebarLine(
                             SymbolView(symbol, 17.0, if selected { p.on_accent } else { p.accent })
                         }
                     }
-                    let label = label_slot.borrow().clone();
-                    Label(label, text(ink, size::BODY), Modifier::empty());
+                    LabelAnnotated(label_text.clone(), text(ink, size::BODY), Modifier::empty());
                 },
             );
         },

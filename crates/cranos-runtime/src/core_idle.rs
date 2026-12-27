@@ -2,10 +2,23 @@
 
 use alloc::string::String;
 
-// Packed hardware clock state bit indicating `pstate_sts` and `cpb_dis` are valid.
+// Packed hardware clock state bit indicating `pstate_ctl`, `pstate_sts`, and `cpb_dis` are valid.
 const HW_CLOCK_VALID_BIT: u32 = 1 << 9;
 // Packed hardware clock state bit storing `MSR 0xC001_0015` bit 25 (`CpbDis`: `1` = boost off).
 const HW_CLOCK_CPB_DIS_BIT: u32 = 1 << 8;
+// Bit shift for `MSR 0xC001_0062` (`PStateCtl` bits `[2:0]`) inside the packed state word.
+const HW_CLOCK_CTL_SHIFT: u32 = 3;
+
+/// Locally read AMD Zen hardware clock and boost registers for one logical thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwClockState {
+    /// Requested software P-state (`MSR 0xC001_0062` bits `[2:0]`).
+    pub pstate_ctl: u8,
+    /// Active hardware P-state status (`MSR 0xC001_0063` bits `[2:0]`).
+    pub pstate_sts: u8,
+    /// `true` when Core Performance Boost is disabled (`MSR 0xC001_0015` bit 25).
+    pub cpb_dis: bool,
+}
 
 /// Per-logical-thread idle sleep and hardware clock snapshot exposed in `/vm/status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,30 +29,41 @@ pub struct CoreIdleSample {
     pub apic_id: u32,
     /// `true` for online primary cores, `false` for parked SMT siblings / late APs.
     pub primary: bool,
+    /// `true` when this thread is currently halted inside `enter_deep_idle_sti` or
+    /// `park_forever_deep` at the moment `/vm/status` is sampled.
+    pub asleep_now: bool,
+    /// Elapsed microseconds since the start of the active sleep when `asleep_now` is `true`,
+    /// or `0` when awake.
+    pub current_sleep_us: u64,
     /// Number of returns from `enter_deep_idle_sti` or `park_forever_deep`.
     pub sleep_returns: u64,
-    /// Cumulative microseconds spent inside the sleep instruction.
+    /// Cumulative microseconds spent inside completed sleep intervals.
     pub sleep_us: u64,
-    /// Hardware `(pstate_sts, cpb_dis)` read locally on this thread (`0xC001_0063` bits `[2:0]`
-    /// and `0xC001_0015` bit 25), or `None` when AMD P-state MSRs are unavailable.
-    pub hw_clock: Option<(u8, bool)>,
+    /// Hardware clock/boost registers read locally on this thread, or `None` when AMD P-state
+    /// MSRs are unavailable.
+    pub hw_clock: Option<HwClockState>,
 }
 
-/// Packs hardware `(pstate_sts, cpb_dis)` into a single atomic `u32` word.
+/// Packs hardware `(pstate_ctl, pstate_sts, cpb_dis)` into a single atomic `u32` word.
 #[inline]
-pub const fn pack_hw_clock_state(pstate_sts: u8, cpb_dis: bool) -> u32 {
+pub const fn pack_hw_clock_state(pstate_ctl: u8, pstate_sts: u8, cpb_dis: bool) -> u32 {
     HW_CLOCK_VALID_BIT
         | ((pstate_sts & 0x07) as u32)
+        | (((pstate_ctl & 0x07) as u32) << HW_CLOCK_CTL_SHIFT)
         | if cpb_dis { HW_CLOCK_CPB_DIS_BIT } else { 0 }
 }
 
-/// Unpacks a word produced by [`pack_hw_clock_state`] back into `(pstate_sts, cpb_dis)`.
+/// Unpacks a word produced by [`pack_hw_clock_state`] back into [`HwClockState`].
 #[inline]
-pub const fn unpack_hw_clock_state(packed: u32) -> Option<(u8, bool)> {
+pub const fn unpack_hw_clock_state(packed: u32) -> Option<HwClockState> {
     if (packed & HW_CLOCK_VALID_BIT) == 0 {
         return None;
     }
-    Some(((packed & 0x07) as u8, (packed & HW_CLOCK_CPB_DIS_BIT) != 0))
+    Some(HwClockState {
+        pstate_ctl: ((packed >> HW_CLOCK_CTL_SHIFT) & 0x07) as u8,
+        pstate_sts: (packed & 0x07) as u8,
+        cpb_dis: (packed & HW_CLOCK_CPB_DIS_BIT) != 0,
+    })
 }
 
 /// Converts cumulative TSC ticks to microseconds without `u64` overflow.
@@ -86,19 +110,25 @@ pub fn append_core_idle_array_into(out: &mut String, samples: &[CoreIdleSample])
         push_u64(out, u64::from(s.apic_id));
         out.push_str(",\"primary\":");
         out.push_str(if s.primary { "true" } else { "false" });
+        out.push_str(",\"asleep_now\":");
+        out.push_str(if s.asleep_now { "true" } else { "false" });
+        out.push_str(",\"current_sleep_us\":");
+        push_u64(out, s.current_sleep_us);
         out.push_str(",\"sleep_returns\":");
         push_u64(out, s.sleep_returns);
         out.push_str(",\"sleep_us\":");
         push_u64(out, s.sleep_us);
-        out.push_str(",\"pstate_sts\":");
         match s.hw_clock {
-            Some((pstate, cpb_dis)) => {
-                push_u64(out, u64::from(pstate));
+            Some(hw) => {
+                out.push_str(",\"pstate_ctl\":");
+                push_u64(out, u64::from(hw.pstate_ctl));
+                out.push_str(",\"pstate_sts\":");
+                push_u64(out, u64::from(hw.pstate_sts));
                 out.push_str(",\"cpb_dis\":");
-                out.push(if cpb_dis { '1' } else { '0' });
+                out.push(if hw.cpb_dis { '1' } else { '0' });
             }
             None => {
-                out.push_str("null,\"cpb_dis\":null");
+                out.push_str(",\"pstate_ctl\":null,\"pstate_sts\":null,\"cpb_dis\":null");
             }
         }
         out.push('}');

@@ -2,8 +2,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use cranos_runtime::core_idle::{
-    CoreIdleSample, append_core_idle_array_into, append_core_idle_field_to_json_object,
-    pack_hw_clock_state, tsc_ticks_to_us, unpack_hw_clock_state,
+    CoreIdleSample, HwClockState, append_core_idle_array_into,
+    append_core_idle_field_to_json_object, pack_hw_clock_state, tsc_ticks_to_us,
+    unpack_hw_clock_state,
 };
 
 struct CountingAlloc;
@@ -193,15 +194,28 @@ impl<'a> JsonValidator<'a> {
 #[test]
 fn hw_clock_state_pack_and_unpack_round_trip() {
     assert_eq!(unpack_hw_clock_state(0), None);
-    for pstate in 0u8..=7 {
-        for cpb_dis in [false, true] {
-            let packed = pack_hw_clock_state(pstate, cpb_dis);
-            assert_eq!(unpack_hw_clock_state(packed), Some((pstate, cpb_dis)));
+    for ctl in 0u8..=7 {
+        for sts in 0u8..=7 {
+            for cpb_dis in [false, true] {
+                let packed = pack_hw_clock_state(ctl, sts, cpb_dis);
+                assert_eq!(
+                    unpack_hw_clock_state(packed),
+                    Some(HwClockState {
+                        pstate_ctl: ctl,
+                        pstate_sts: sts,
+                        cpb_dis,
+                    })
+                );
+            }
         }
     }
     assert_eq!(
-        unpack_hw_clock_state(pack_hw_clock_state(0xFA, true)),
-        Some((2, true))
+        unpack_hw_clock_state(pack_hw_clock_state(0xFD, 0xFA, true)),
+        Some(HwClockState {
+            pstate_ctl: 5,
+            pstate_sts: 2,
+            cpb_dis: true,
+        })
     );
 }
 
@@ -221,19 +235,44 @@ fn core_idle_json_injection_preserves_prefix_and_matches_32_thread_layout() {
     let mut samples = Vec::new();
     for i in 0u8..32 {
         let primary = i < 16;
+        let asleep_now = i > 0;
         samples.push(CoreIdleSample {
             id: i,
             apic_id: u32::from(i),
             primary,
+            asleep_now,
+            current_sleep_us: if asleep_now {
+                60_000_000 + u64::from(i)
+            } else {
+                0
+            },
             sleep_returns: if primary { 100 + u64::from(i) } else { 0 },
             sleep_us: if primary {
                 50_000_000 + u64::from(i)
             } else {
                 0
             },
-            hw_clock: if i < 31 { Some((2, true)) } else { None },
+            hw_clock: if i < 31 {
+                Some(HwClockState {
+                    pstate_ctl: 2,
+                    pstate_sts: 2,
+                    cpb_dis: true,
+                })
+            } else {
+                None
+            },
         });
     }
+
+    let canary = count_allocs(|| {
+        let bx = core::hint::black_box(Box::new([0xA5u8; 64]));
+        core::hint::black_box(&bx);
+        drop(core::hint::black_box(bx));
+    });
+    assert!(
+        canary.0 >= 1 && canary.1 >= 64,
+        "counting allocator canary failed"
+    );
 
     let mut json = String::with_capacity(8192);
     json.push_str("{\"vendor\":\"AuthenticAMD\",\"probe_runs\":19}\n");
@@ -249,14 +288,15 @@ fn core_idle_json_injection_preserves_prefix_and_matches_32_thread_layout() {
     assert!(json.ends_with("]}\n"));
     assert_eq!(JsonValidator::validate(&json), Ok(()));
     assert!(json.contains(
-        "{\"id\":0,\"apic\":0,\"primary\":true,\"sleep_returns\":100,\"sleep_us\":50000000,\"pstate_sts\":2,\"cpb_dis\":1}"
+        "{\"id\":0,\"apic\":0,\"primary\":true,\"asleep_now\":false,\"current_sleep_us\":0,\"sleep_returns\":100,\"sleep_us\":50000000,\"pstate_ctl\":2,\"pstate_sts\":2,\"cpb_dis\":1}"
     ));
     assert!(json.contains(
-        "{\"id\":16,\"apic\":16,\"primary\":false,\"sleep_returns\":0,\"sleep_us\":0,\"pstate_sts\":2,\"cpb_dis\":1}"
+        "{\"id\":16,\"apic\":16,\"primary\":false,\"asleep_now\":true,\"current_sleep_us\":60000016,\"sleep_returns\":0,\"sleep_us\":0,\"pstate_ctl\":2,\"pstate_sts\":2,\"cpb_dis\":1}"
     ));
     assert!(json.contains(
-        "{\"id\":31,\"apic\":31,\"primary\":false,\"sleep_returns\":0,\"sleep_us\":0,\"pstate_sts\":null,\"cpb_dis\":null}"
+        "{\"id\":31,\"apic\":31,\"primary\":false,\"asleep_now\":true,\"current_sleep_us\":60000031,\"sleep_returns\":0,\"sleep_us\":0,\"pstate_ctl\":null,\"pstate_sts\":null,\"cpb_dis\":null}"
     ));
+    assert_eq!(json.matches("\"asleep_now\":").count(), 32);
     assert_eq!(json.matches("\"sleep_returns\":").count(), 32);
 
     let mut empty_obj = String::from("{}");

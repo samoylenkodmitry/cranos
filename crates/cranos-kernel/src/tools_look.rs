@@ -72,7 +72,7 @@ struct HttpReply {
 static KIWIX_UI: SpinMutex<Look<KiwixUiOutcome>> = SpinMutex::new(Look::new());
 static SEARCH_UI: SpinMutex<Look<Result<search_index::IndexStats, String>>> =
     SpinMutex::new(Look::new());
-/// Re-run the pending Files search once the in-flight index finishes building.
+// Re-run the pending Files search once the in-flight index finishes building.
 static SEARCH_QUERY_AFTER: AtomicBool = AtomicBool::new(false);
 static TERM_LOOK: SpinMutex<Look<(u8, String)>> = SpinMutex::new(Look::new());
 static TERM_QUEUE: SpinMutex<VecDeque<String>> = SpinMutex::new(VecDeque::new());
@@ -276,15 +276,18 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
             mode,
             limit,
         } => {
-            let mode_s: Cow<'static, str> = match &mode {
-                Some(m) => Cow::Owned(m.clone()),
-                None => Cow::Borrowed("auto"),
-            };
-            let (status, body) = match zim::search_later(query.clone(), archive, mode, limit).await
+            let mode_s = mode.as_deref().unwrap_or("auto");
+            let (status, body) = match zim::search_later_borrowed(
+                &query,
+                archive.as_deref(),
+                mode.as_deref(),
+                limit,
+            )
+            .await
             {
                 Ok((hits, arch_used, us)) => (
                     "200 OK",
-                    zim::format_hits_json(&query, &arch_used, &mode_s, us, &hits),
+                    zim::format_hits_json(&query, &arch_used, mode_s, us, &hits),
                 ),
                 Err(e) => ("400 Bad Request", json_error_body(&e)),
             };

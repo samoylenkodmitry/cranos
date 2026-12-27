@@ -4,11 +4,15 @@
 //! Blocks stream through controller-owned DMA buffers. `bulk.rs` has a second
 //! I/O queue for the large reads of the store.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
+
+use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
+    append_nvme_ctrl_banner_into, append_nvme_gpt_disk_header_into,
+    append_nvme_gpt_part_line_into, format_nvme_bdf_tag_stack, write_nvme_self_test_started_into,
+};
 
 use crate::cpu;
 use crate::kprintln;
@@ -58,16 +62,17 @@ static mut STARTING: Starting = Starting { controllers: Vec::new(), added: 0, pc
 /// CranOS looks at this many namespaces of a controller.
 pub const MOST_NAMESPACES: usize = 8;
 
-/// The controllers of [`init`] in the order of the PCI bus. The first `added` ones have an end of their start.
+// The controllers of [`init`] in the order of the PCI bus. The first `added` ones have an end of their start.
 struct Starting {
     controllers: Vec<(PendingController, BootPollState)>,
     added: usize,
     pci_devices: usize,
 }
 
-/// Reports each change in the recovery of a controller.
+// Reports each change in the recovery of a controller.
 fn log((bus, dev, func): (u8, u8, u8), event: Event) {
-    let at = format!("[nvme] {bus:02x}:{dev:02x}.{func}");
+    let mut tag_buf = [0u8; 16];
+    let at = format_nvme_bdf_tag_stack(bus, dev, func, &mut tag_buf);
     match event {
         Event::AbortSent(cid) => kprintln!("{at} command {cid} timed out, sent an abort"),
         Event::Finished => kprintln!("{at} the lost command finished, no reset"),
@@ -191,7 +196,6 @@ struct PendingController {
     db_stride: u64,
     to_ms: u64,
     ctrl: Option<NvmeController>,
-    /// The times in ns of the wish to stop, the stop and the first ready answer.
     began: u64,
     stopped: u64,
     ready: Cell<u64>,
@@ -285,7 +289,6 @@ fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
     Some(deadline)
 }
 
-/// Returns the controller with its namespaces. It can have none.
 fn finish_nvme_setup(mut ctrl: NvmeController) -> Result<NvmeController, &'static str> {
     let (bus, dev, func) = ctrl.pci_loc;
     // 4. Identify Controller
@@ -411,8 +414,6 @@ pub fn late_controllers() -> usize {
     starting.controllers.len() - starting.added
 }
 
-/// Drives every controller concurrently through Disabling -> Enabling -> Ready, so a slow or failing controller never
-/// delays another controller's reset or enablement. `waits` tells after each look whether the caller can wait.
 fn drive_start(mut waits: impl FnMut() -> bool) {
     let Starting { controllers, added, pci_devices } = unsafe { &mut *(&raw mut STARTING) };
     if *added == controllers.len() {
@@ -448,8 +449,6 @@ fn drive_start(mut waits: impl FnMut() -> bool) {
     }
 }
 
-/// Adds the controllers with an end of their start. The order of the disks is the order on the PCI bus, so a disk
-/// waits for each disk before it.
 fn add_ready(controllers: &mut [(PendingController, BootPollState)], added: &mut usize) {
     let (ctrls, disks) = unsafe { (&mut *(&raw mut NVME_CTRLS), &mut *(&raw mut NVME_DISKS)) };
     for (p, state) in &mut controllers[*added..] {
@@ -595,7 +594,6 @@ pub struct ControllerHealth {
     model: String,
     firmware: String,
     serial: String,
-    /// `Some((state_label, recovery_is_ready))` when the controller could not accept admin commands.
     unavailable_state: Option<(&'static str, bool)>,
     smart: Option<[u8; 512]>,
     error_log: Option<Vec<u8>>,
@@ -616,8 +614,8 @@ impl ControllerHealth {
     }
 }
 
-/// Reads one controller-level NVMe Admin `Get Log Page` directly into `dst` without heap
-/// allocation after preparing the queue.
+// Reads one controller-level NVMe Admin `Get Log Page` directly into `dst` without heap
+// allocation after preparing the queue.
 fn read_sync_admin_log_into(c: &mut NvmeController, lid: u8, dst: &mut [u8]) -> bool {
     let len = dst.len();
     if !c.admin_ready() || len < 4 || len > 4096 || !len.is_multiple_of(4) {
@@ -642,8 +640,15 @@ fn read_sync_admin_log_into(c: &mut NvmeController, lid: u8, dst: &mut [u8]) -> 
     }
 }
 
-/// Reads one controller-level NVMe Admin `Get Log Page` synchronously after preparing the queue.
+// Reads one controller-level NVMe Admin `Get Log Page` synchronously after preparing the queue.
 fn read_sync_admin_log(c: &mut NvmeController, lid: u8, len: usize) -> Option<Vec<u8>> {
+    if len <= 1024 {
+        let mut stack = [0u8; 1024];
+        if read_sync_admin_log_into(c, lid, &mut stack[..len]) {
+            return Some(stack[..len].to_vec());
+        }
+        return None;
+    }
     let mut out = vec![0u8; len];
     if read_sync_admin_log_into(c, lid, &mut out) {
         Some(out)
@@ -757,8 +762,7 @@ pub async fn health_later() -> Vec<ControllerHealth> {
 
 /// Reads GPT partition tables across all NVMe namespaces. Safe to run inside `read_later::read_later`.
 pub fn gpt_report() -> String {
-    use core::fmt::Write;
-    use cranos_runtime::fs_hotpath::{gpt_entry_name_ascii_push, parse_gpt_entry, parse_gpt_header};
+    use cranos_runtime::fs_hotpath::{parse_gpt_entry, parse_gpt_header};
 
     let mut out = String::new();
     let disks = unsafe { &*(&raw const NVME_DISKS) };
@@ -766,11 +770,7 @@ pub fn gpt_report() -> String {
     let mut heap_buf = Vec::new();
     for (di, d) in disks.iter().enumerate() {
         let total_gib = (d.total_sectors as u128 * d.sector_size as u128) / (1024 * 1024 * 1024);
-        let _ = writeln!(
-            out,
-            "  Disk {} (nvme{}n{}, {} GiB, {}B/sec):",
-            di, d.ctrl_idx, d.nsid, total_gib, d.sector_size
-        );
+        append_nvme_gpt_disk_header_into(di, d.ctrl_idx, d.nsid, total_gib, d.sector_size, &mut out);
         let hdr_slice = if d.sector_size <= stack_buf.len() {
             &mut stack_buf[..d.sector_size]
         } else {
@@ -799,17 +799,15 @@ pub fn gpt_report() -> String {
                         let mib = ((parsed.end_lba.saturating_sub(parsed.start_lba) + 1) as u128
                             * d.sector_size as u128)
                             / (1024 * 1024);
-                        let _ = write!(
-                            out,
-                            "    p{}: {:12} {:>7} MiB (LBA {}..{}) '",
+                        append_nvme_gpt_part_line_into(
                             p + 1,
                             parsed.kind,
                             mib,
                             parsed.start_lba,
                             parsed.end_lba,
+                            e,
+                            &mut out,
                         );
-                        gpt_entry_name_ascii_push(e, &mut out);
-                        out.push_str("'\n");
                     }
                 }
             }
@@ -828,12 +826,20 @@ pub fn format_smart_and_gpt(entries: &[ControllerHealth], gpt: &str) -> String {
         return String::from("no NVMe controllers present");
     }
     let disk_count = unsafe { (*(&raw const NVME_DISKS)).len() };
-    let mut refs = Vec::with_capacity(entries.len());
-    for c in entries {
-        refs.push(c.as_ref());
-    }
     let mut out = String::with_capacity(96 + entries.len() * 256 + gpt.len());
-    write_nvme_smart_and_gpt_into(&refs, disk_count, gpt, &mut out);
+    if entries.len() <= 16 {
+        let mut stack = [entries[0].as_ref(); 16];
+        for (dst, c) in stack.iter_mut().zip(entries.iter()).skip(1) {
+            *dst = c.as_ref();
+        }
+        write_nvme_smart_and_gpt_into(&stack[..entries.len()], disk_count, gpt, &mut out);
+    } else {
+        let mut refs = Vec::with_capacity(entries.len());
+        for c in entries {
+            refs.push(c.as_ref());
+        }
+        write_nvme_smart_and_gpt_into(&refs, disk_count, gpt, &mut out);
+    }
     out
 }
 
@@ -857,12 +863,20 @@ pub fn format_error_log(entries: &[ControllerHealth]) -> String {
     if entries.is_empty() {
         return String::from("no NVMe controllers present");
     }
-    let mut refs = Vec::with_capacity(entries.len());
-    for c in entries {
-        refs.push(c.as_ref());
-    }
     let mut out = String::with_capacity(64 + entries.len() * 192);
-    write_nvme_error_log_into(&refs, &mut out);
+    if entries.len() <= 16 {
+        let mut stack = [entries[0].as_ref(); 16];
+        for (dst, c) in stack.iter_mut().zip(entries.iter()).skip(1) {
+            *dst = c.as_ref();
+        }
+        write_nvme_error_log_into(&stack[..entries.len()], &mut out);
+    } else {
+        let mut refs = Vec::with_capacity(entries.len());
+        for c in entries {
+            refs.push(c.as_ref());
+        }
+        write_nvme_error_log_into(&refs, &mut out);
+    }
     out
 }
 
@@ -880,7 +894,6 @@ pub fn smart_and_gpt_report() -> String {
 /// Reads NVMe Admin Log Page `0x01` (Error Information Log) across one or all controllers,
 /// decoding exact failing LBAs, command IDs, namespaces, and NVMe status codes.
 pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
-    use core::fmt::Write as _;
     use cranos_runtime::storage_fs_hotpath::write_nvme_error_log_entries_into;
 
     unsafe {
@@ -900,7 +913,7 @@ pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
             if c.prepare_sync_admin().is_err() {
                 continue;
             }
-            let _ = writeln!(out, "  [nvme{}] '{}':", ci, c.model);
+            append_nvme_ctrl_banner_into(ci, &c.model, &mut out);
             if read_sync_admin_log_into(c, 0x01, &mut raw) {
                 write_nvme_error_log_entries_into(&raw, &mut out);
             } else {
@@ -922,18 +935,14 @@ pub fn run_device_self_test(ctrl_idx: usize, extended: bool) -> Result<String, &
         cmd.nsid = 0xFFFF_FFFF;
         cmd.cdw10 = if extended { 2 } else { 1 };
         c.admin_q.submit_and_wait(cmd, 3_000)?;
-        Ok(format!(
-            "started {} NVMe Device Self-Test on nvme{} '{}' (poll with self_test_log)",
-            if extended { "Extended" } else { "Short" },
-            ctrl_idx,
-            c.model
-        ))
+        let mut msg = String::with_capacity(68 + c.model.len());
+        write_nvme_self_test_started_into(extended, ctrl_idx, &c.model, &mut msg);
+        Ok(msg)
     }
 }
 
 /// Reads NVMe Admin Log Page `0x06` (Device Self-Test Log) for one or all controllers.
 pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
-    use core::fmt::Write as _;
     use cranos_runtime::storage_fs_hotpath::write_nvme_self_test_log_body_into;
 
     unsafe {
@@ -954,7 +963,7 @@ pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
             if c.prepare_sync_admin().is_err() {
                 continue;
             }
-            let _ = writeln!(out, "  [nvme{}] '{}':", ci, c.model);
+            append_nvme_ctrl_banner_into(ci, &c.model, &mut out);
             if !read_sync_admin_log_into(c, 0x06, &mut b) {
                 out.push_str("    self-test log page 0x06 unsupported or unavailable\n");
                 continue;

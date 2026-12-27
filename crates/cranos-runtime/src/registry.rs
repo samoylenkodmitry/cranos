@@ -325,7 +325,8 @@ fn name_into(bytes: &[u8], plain: bool, out: &mut String) {
 }
 
 fn name_of(bytes: &[u8], plain: bool) -> String {
-    let mut out = String::new();
+    let cap = if plain { bytes.len() } else { bytes.len() / 2 };
+    let mut out = String::with_capacity(cap);
     name_into(bytes, plain, &mut out);
     out
 }
@@ -736,7 +737,7 @@ impl<F: File> Registry<F> {
             len,
         });
         let utf16 = &self.utf16_buf;
-        self.sort_entries.sort_by(|one, two| {
+        self.sort_entries.sort_unstable_by(|one, two| {
             utf16[one.start as usize..(one.start + one.len) as usize]
                 .cmp(&utf16[two.start as usize..(two.start + two.len) as usize])
         });
@@ -861,12 +862,38 @@ impl<F: File> Registry<F> {
     }
 
     /// Writes all value names of `key` into `out`, reusing existing element `String` buffers
+    /// and recycling trailing `String`s into `pool` for zero steady-state allocations across keys
+    /// with varying value counts.
+    pub fn names_with_pool_into(
+        &mut self,
+        key: u32,
+        out: &mut Vec<String>,
+        pool: &mut Vec<String>,
+    ) -> Result<(), &'static str> {
+        self.read_names_inner(key, out, Some(pool))
+    }
+
+    /// Writes all value names of `key` into `out`, reusing existing element `String` buffers
     /// for zero-allocation steady-state calls.
     pub fn names_into(&mut self, key: u32, out: &mut Vec<String>) -> Result<(), &'static str> {
+        self.read_names_inner(key, out, None)
+    }
+
+    fn read_names_inner(
+        &mut self,
+        key: u32,
+        out: &mut Vec<String>,
+        mut pool: Option<&mut Vec<String>>,
+    ) -> Result<(), &'static str> {
         Self::key_into(&mut self.file, self.size, key, &mut self.key_buf)?;
         let count = u32_at(&self.key_buf, 36) as usize;
         if count == 0 {
-            out.clear();
+            while let Some(mut extra) = out.pop() {
+                if let Some(p) = pool.as_deref_mut() {
+                    extra.clear();
+                    p.push(extra);
+                }
+            }
             return Ok(());
         }
         let val_list_at = u32_at(&self.key_buf, 40);
@@ -890,11 +917,21 @@ impl<F: File> Registry<F> {
             let plain = u16_at(&self.value_buf, 16) & PLAIN_VALUE != 0;
             if i < out.len() {
                 name_into(&self.value_buf[20..end], plain, &mut out[i]);
+            } else if let Some(mut reused) = pool.as_deref_mut().and_then(Vec::pop) {
+                name_into(&self.value_buf[20..end], plain, &mut reused);
+                out.push(reused);
             } else {
                 out.push(name_of(&self.value_buf[20..end], plain));
             }
         }
-        out.truncate(count);
+        while out.len() > count {
+            if let Some(mut extra) = out.pop()
+                && let Some(p) = pool.as_deref_mut()
+            {
+                extra.clear();
+                p.push(extra);
+            }
+        }
         Ok(())
     }
 

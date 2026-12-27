@@ -23,7 +23,6 @@
 
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    format,
     string::String,
     vec,
     vec::Vec,
@@ -2897,20 +2896,26 @@ impl CargoPlanScratch {
                 continue;
             }
             if let Some(cycle_ids) = self.dfs_find_cycle(start, &mut color, &mut stack) {
-                return cycle_ids
-                    .into_iter()
-                    .map(|id| {
-                        let node = &self.nodes[self.ordered_nodes[id] as usize];
-                        let pkg = &lock_pkgs[node.lock_idx];
-                        format!(
-                            "{} {} ({}, {})",
-                            pkg.name,
-                            pkg.version,
-                            node.target.as_str(),
-                            node.kind.as_str()
-                        )
-                    })
-                    .collect();
+                let mut labels = Vec::with_capacity(cycle_ids.len());
+                for id in cycle_ids {
+                    let node = &self.nodes[self.ordered_nodes[id] as usize];
+                    let pkg = &lock_pkgs[node.lock_idx];
+                    let target = node.target.as_str();
+                    let kind = node.kind.as_str();
+                    let mut label = String::with_capacity(
+                        pkg.name.len() + pkg.version.len() + target.len() + kind.len() + 6,
+                    );
+                    label.push_str(pkg.name);
+                    label.push(' ');
+                    label.push_str(pkg.version);
+                    label.push_str(" (");
+                    label.push_str(target);
+                    label.push_str(", ");
+                    label.push_str(kind);
+                    label.push(')');
+                    labels.push(label);
+                }
+                return labels;
             }
         }
         Vec::new()
@@ -3153,7 +3158,7 @@ impl BuildGraph {
     /// Computes the exact minimal set of [`UnitId`]s (in topological wave order) that must rebuild
     /// when any `(package_name, package_version)` in `changed_packages` changes.
     pub fn dirty_cone(&self, changed_packages: &[(&str, &str)]) -> Vec<UnitId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.units.len().min(64));
         self.dirty_cone_into(changed_packages, &mut out);
         out
     }
@@ -3176,7 +3181,7 @@ impl BuildGraph {
     /// topological wave list of units whose content-addressed SHA-256 cache keys are absent from
     /// `previous` (cache misses).
     pub fn cache_misses_against(&self, previous: &BuildGraph) -> Vec<UnitId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.units.len().min(64));
         self.cache_misses_against_into(previous, &mut out);
         out
     }
@@ -4657,30 +4662,50 @@ fn parse_toml_i64(tok: &str, line: usize) -> Result<i64, CargoGraphError> {
             message: "unsupported or malformed TOML scalar value",
         });
     }
-    let mut stack = [0u8; 64];
-    let mut len = 0usize;
-    if tok.len() <= stack.len() {
-        for &b in tok.as_bytes() {
-            if b != b'_' {
-                stack[len] = b;
-                len += 1;
-            }
+    let err = CargoGraphError::ParseError {
+        line,
+        message: "unsupported or malformed TOML scalar value",
+    };
+    let mut neg = false;
+    let mut seen_sign = false;
+    let mut seen_digit = false;
+    let mut acc = 0u64;
+    let limit = i64::MAX as u64;
+    for &b in tok.as_bytes() {
+        if b == b'_' {
+            continue;
         }
-        return core::str::from_utf8(&stack[..len])
-            .ok()
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or(CargoGraphError::ParseError {
-                line,
-                message: "unsupported or malformed TOML scalar value",
-            });
+        if !seen_digit && !seen_sign && (b == b'+' || b == b'-') {
+            neg = b == b'-';
+            seen_sign = true;
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return Err(err);
+        }
+        seen_digit = true;
+        let digit = u64::from(b - b'0');
+        let max_allowed = if neg { limit + 1 } else { limit };
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(|| err.clone())?;
+        if acc > max_allowed {
+            return Err(err);
+        }
     }
-    let clean: String = tok.chars().filter(|&c| c != '_').collect();
-    clean
-        .parse::<i64>()
-        .map_err(|_| CargoGraphError::ParseError {
-            line,
-            message: "unsupported or malformed TOML scalar value",
-        })
+    if !seen_digit {
+        return Err(err);
+    }
+    if neg {
+        if acc == limit + 1 {
+            Ok(i64::MIN)
+        } else {
+            Ok(-(acc as i64))
+        }
+    } else {
+        Ok(acc as i64)
+    }
 }
 
 fn scan_unescape_toml_string(

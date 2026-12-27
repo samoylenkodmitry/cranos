@@ -319,26 +319,10 @@ pub fn write_guest_action_tag_into(out: &mut String, kind: &str, index: usize) {
 // App registry & installer path/label/catalog builders
 // ---------------------------------------------------------------------------
 
-/// Writes a friendly display label for `program` into `out` with zero heap allocations once `out`
-/// has capacity.
+/// Writes `program` with a large first letter into `out` with zero heap allocations once `out` has capacity.
+/// This is the label of a program without a desktop entry.
 pub fn write_friendly_program_label_into(out: &mut String, program: &str) {
     out.clear();
-    let known = match program {
-        "chrome" => Some("Google Chrome"),
-        "keepassxc" => Some("KeePassXC"),
-        "firefox" => Some("Firefox"),
-        "ranger" => Some("Ranger"),
-        "steam" => Some("Steam"),
-        "cranshot" => Some("Cranshot"),
-        "vlc" => Some("VLC"),
-        "gimp" => Some("GIMP"),
-        "alacritty" => Some("Alacritty"),
-        _ => None,
-    };
-    if let Some(label) = known {
-        out.push_str(label);
-        return;
-    }
     let mut chars = program.chars();
     match chars.next() {
         Some(first) => {

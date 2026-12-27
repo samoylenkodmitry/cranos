@@ -923,9 +923,65 @@ impl CaptureStore {
         &self.entries
     }
 
+    /// Explicitly discards one unsaved RAM-only capture by exact filename to free RAM budget.
+    ///
+    /// Refuses to discard captures that are missing, currently in flight, or already persisted.
+    pub fn discard_unsaved(&mut self, name: &str) -> Result<usize, &'static str> {
+        if !is_safe_capture_filename(name) {
+            return Err("invalid capture filename");
+        }
+        let Some(pos) = self.entries.iter().rposition(|e| e.name == name) else {
+            return Err("capture not found");
+        };
+        if self.entries[pos].in_flight {
+            return Err("capture save is in progress");
+        }
+        if self.entries[pos].is_persisted() {
+            return Err("capture is already persisted on disk");
+        }
+        let Some(removed) = self.entries.remove(pos) else {
+            return Err("capture not found");
+        };
+        let freed = removed.bytes.as_ref().map_or(0, |b| b.len());
+        self.ram_bytes = self.ram_bytes.saturating_sub(freed);
+        Ok(freed)
+    }
+
     /// Returns the newest tracked entry matching exact filename `name`.
     pub fn find_by_name(&self, name: &str) -> Option<&CaptureEntry> {
         self.entries.iter().rev().find(|e| e.name == name)
+    }
+}
+
+/// Writes the user-visible CranVR capture destination and any pending RAM-only count into `out`.
+pub fn write_storage_destination_summary(
+    out: &mut String,
+    root: Option<&str>,
+    ram_only_count: usize,
+) {
+    out.clear();
+    match root {
+        Some(r) => {
+            out.push_str("Saves to ");
+            out.push_str(r);
+            out.push('/');
+            out.push_str(SCREENSHOTS_SUBDIR);
+            out.push_str(" & ");
+            out.push_str(RECORDINGS_SUBDIR);
+            if ram_only_count > 0 {
+                out.push_str(" (");
+                crate::notices::push_u64_dec(out, ram_only_count as u64);
+                out.push_str(" unsaved in RAM)");
+            }
+        }
+        None => {
+            out.push_str("RAM-only (no writable FAT32 storage with required free headroom)");
+            if ram_only_count > 0 {
+                out.push_str(" — ");
+                crate::notices::push_u64_dec(out, ram_only_count as u64);
+                out.push_str(" pending in RAM");
+            }
+        }
     }
 }
 

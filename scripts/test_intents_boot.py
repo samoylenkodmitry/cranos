@@ -63,6 +63,11 @@ def make_images(tmp: Path) -> Path:
                   "usr/share/applications/b.desktop": entry % ("player --quiet %U", "audio/mpeg;video/mp4;"),
                   "usr/share/applications/c.desktop": "no entry\n"},
         "bare": {"apps/audacious.sh": script % ("audacious", "audacious")},
+        # Nobody listed these programs in LINUX.CFG.
+        "pkg_found": {"cran-open-v1": "1\n", "apps/notes.sh": script % ("notes --new", "notes --new"),
+                      "apps/notes.open": "text/plain\n", "apps/chrome.sh": script % ("chrome", "chrome"),
+                      "usr/share/applications/notes.desktop":
+                          "[Desktop Entry]\nName[de]=Zettel\nName=Paper Notes\nExec=notes --new %U\n"},
     }
     for name, files in images.items():
         for path, text in files.items():
@@ -113,6 +118,12 @@ def exercise_boot1(port: int) -> None:
     assert res_mp3["media"] == "audio/mpeg" and res_mp3["verb"] == "play", res_mp3
     mp3_targets = [c["target"] for c in res_mp3["candidates"]]
     assert mp3_targets.index("container:bare/audacious") > mp3_targets.index("container:older/two"), mp3_targets
+
+    # A program that CranOS found has the name of its desktop entry. Another one shows its own name.
+    code, listed = get_json(port, "/apps")
+    labels = {app["command"]: app["label"] for app in listed["apps"]}
+    assert code == 200 and labels.get("notes") == "Paper Notes" and labels.get("chrome") == "Chrome", (code, labels)
+    assert labels.get("two") == "Second", labels
 
     # 2. Dispatch native Files preview for binary PNG + explicit Code Studio override for .rs.
     code, opened_png = post_json(port, "/files/open", {"path": "/esp0/EFI/cranos/SAMPLE.PNG"})

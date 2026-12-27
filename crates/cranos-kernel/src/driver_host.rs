@@ -37,6 +37,9 @@ use cranos_runtime::driver_sdk::{
 use cranos_runtime::driver_service::{
     SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceChannel, ServiceIpcHeader,
 };
+use cranos_runtime::kernel_pass3_drv_script_tools_cfg_hotpath::{
+    assign_copy_slice_reusing_capacity, truncate_utf8_prefix,
+};
 use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DriverTeardownAction, PciDeviceTarget, RamDisposition, TeardownReset,
     classify_driver_drain_evidence, driver_teardown_action,
@@ -915,20 +918,22 @@ impl Drop for UsbInterfaceQuiesceGuard {
     }
 }
 
-struct TrialUsbClaimGuard(Vec<(u64, u8)>);
+struct TrialUsbClaimGuard(bool);
 
 impl TrialUsbClaimGuard {
-    fn acquire(pinned: Vec<(u64, u8)>) -> Self {
+    fn acquire(pinned: &[(u64, u8)]) -> Self {
         if !pinned.is_empty() {
-            HOST.lock().active_trial_usb = pinned.clone();
+            assign_copy_slice_reusing_capacity(&mut HOST.lock().active_trial_usb, pinned);
+            Self(true)
+        } else {
+            Self(false)
         }
-        Self(pinned)
     }
 }
 
 impl Drop for TrialUsbClaimGuard {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
+        if self.0 {
             HOST.lock().active_trial_usb.clear();
         }
     }
@@ -977,7 +982,7 @@ async fn run_driver_once(
     )?;
     let pinned_usb = grants.pinned_usb_interfaces();
     crate::driver_service::check_usb_interfaces_available(&pinned_usb)?;
-    let _trial_usb_claim = TrialUsbClaimGuard::acquire(pinned_usb.clone());
+    let _trial_usb_claim = TrialUsbClaimGuard::acquire(&pinned_usb);
     let pci_spec = grants.pci_grant_spec();
     let _usb_quiesce = UsbInterfaceQuiesceGuard::new(pinned_usb);
     let cfg = WorkerConfig {
@@ -1917,13 +1922,15 @@ fn poll_trial_slot() -> bool {
                         out.active_grants_after,
                         out.leaked_bytes
                     );
+                    let truncated =
+                        String::from(truncate_utf8_prefix(&detail, MAX_RECEIPT_DETAIL_BYTES));
                     let mut host = HOST.lock();
                     host.registry.record_runtime_receipt(
                         "boot_restore",
                         &manifest,
                         ok,
                         out.worker.fault_vector,
-                        detail.clone(),
+                        detail,
                     );
                     host.boot_restored.push(BootProbeResult {
                         name: manifest.name.clone(),
@@ -1934,7 +1941,7 @@ fn poll_trial_slot() -> bool {
                         fault_vector: out.worker.fault_vector,
                         granted_ops: out.granted_ops,
                         active_grants_after: out.active_grants_after,
-                        detail: truncate_utf8_bytes(&detail, MAX_RECEIPT_DETAIL_BYTES),
+                        detail: truncated,
                     });
                     DriverJobReport::from_outcome(manifest, elf_hex, ok, out, stdout_raw)
                 }

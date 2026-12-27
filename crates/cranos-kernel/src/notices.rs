@@ -103,8 +103,8 @@ struct CachedNotice {
 
 #[derive(Default)]
 struct NoticePanelCache {
-    entries: Vec<CachedNotice>,
-    texts: Vec<NoticeText>,
+    entries: Vec<Rc<CachedNotice>>,
+    texts: Rc<Vec<NoticeText>>,
 }
 
 fn notice_projection_key(notice: &Notice, now_ns: u64) -> NoticeProjectionKey {
@@ -132,13 +132,13 @@ fn build_notice_entry(
     shared: &Shared,
     notice: &Notice,
     now_ns: u64,
-    prev: Option<&CachedNotice>,
+    prev: Option<&Rc<CachedNotice>>,
     measure_banner_height: bool,
-) -> CachedNotice {
+) -> Rc<CachedNotice> {
     let key = notice_projection_key(notice, now_ns);
     if let Some(cached) = prev {
         if cached.key == key && (!measure_banner_height || cached.height > 0.0) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         if cached.key.same_picture(&key) {
             let mut text = cached.text.clone();
@@ -153,7 +153,7 @@ fn build_notice_entry(
             } else {
                 0.0
             };
-            return CachedNotice { key, height, text };
+            return Rc::new(CachedNotice { key, height, text });
         }
     }
     let id = notice.id;
@@ -182,23 +182,24 @@ fn build_notice_entry(
     } else {
         0.0
     };
-    CachedNotice { key, height, text }
+    Rc::new(CachedNotice { key, height, text })
 }
 
 /// The banners of new messages below the other banners. `y` is the first free place.
 #[composable(no_skip)]
 pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
-    let cache = remember(|| Rc::new(RefCell::new([const { None::<CachedNotice> }; MAX_BANNERS])))
-        .with(Rc::clone);
+    let cache =
+        remember(|| Rc::new(RefCell::new([const { None::<Rc<CachedNotice>> }; MAX_BANNERS])))
+            .with(Rc::clone);
     let now_ns = now_nanos();
-    let mut prev_slots = [const { None::<CachedNotice> }; MAX_BANNERS];
+    let mut prev_slots = [const { None::<Rc<CachedNotice>> }; MAX_BANNERS];
     {
         let mut guard = cache.borrow_mut();
         for (dst, src) in prev_slots.iter_mut().zip(guard.iter_mut()) {
             *dst = src.take();
         }
     }
-    let mut next_slots = [const { None::<CachedNotice> }; MAX_BANNERS];
+    let mut next_slots = [const { None::<Rc<CachedNotice>> }; MAX_BANNERS];
     for (slot_idx, (name, notice)) in BANNERS.into_iter().zip(d.notices.list.banners()).enumerate() {
         let prev = prev_slots
             .iter()
@@ -206,15 +207,14 @@ pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
             .find(|c| c.key.id == notice.id);
         let projected = build_notice_entry(shared, notice, now_ns, prev, true);
         let height = projected.height;
-        next_slots[slot_idx] = Some(projected.clone());
+        next_slots[slot_idx] = Some(Rc::clone(&projected));
         let place = Rect { x: d.screen_w - WIDTH - 2.0 * GAP, y, width: WIDTH, height };
         y += height + 2.0 * GAP;
         if y > d.screen_h - DOCK_AREA_H {
             break;
         }
         let shared = Rc::clone(shared);
-        let text = projected.text;
-        let id = text.id;
+        let id = projected.text.id;
         Banner(String::from(name), place, move || {
             let shared = Rc::clone(&shared);
             let hide = Action::new(move || {
@@ -222,7 +222,7 @@ pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
                 s.desktop.notices.list.end_banner(id);
                 s.notify();
             });
-            NoticeBanner(text.clone(), hide);
+            NoticeBanner(projected.text.clone(), hide);
         });
     }
     *cache.borrow_mut() = next_slots;
@@ -255,22 +255,22 @@ pub fn Panel(shared: &Shared, d: &DesktopState) {
         if !unchanged {
             let prev = core::mem::take(&mut cache_ref.entries);
             cache_ref.entries.reserve(recent_count);
-            cache_ref.texts.clear();
-            cache_ref.texts.reserve(recent_count);
+            let mut next_texts = Vec::with_capacity(recent_count);
             for n in d.notices.list.recent() {
                 let old = prev.iter().find(|c| c.key.id == n.id);
                 let built = build_notice_entry(shared, n, now_ns, old, false);
-                cache_ref.texts.push(built.text.clone());
+                next_texts.push(built.text.clone());
                 cache_ref.entries.push(built);
             }
+            cache_ref.texts = Rc::new(next_texts);
         }
-        cache_ref.texts.clone()
+        Rc::clone(&cache_ref.texts)
     };
     let clear = Action::new(change(shared, |d| {
         d.notices.list.clear();
         d.notices.open = true;
     }));
-    Popover("__notices", place, move || NoticePanel(notices.clone(), clear.clone()));
+    Popover("__notices", place, move || NoticePanel((*notices).clone(), clear.clone()));
 }
 
 /// The number of new messages for the menu bar.

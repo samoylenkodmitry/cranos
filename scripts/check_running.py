@@ -13,6 +13,10 @@ A start from anything but the stored system is a failure. A time is worse when e
 old ones and the middle value moved by more than the limit of LIMITS. This needs three values on both sides. The
 exit code is 1 after a failure and 2 when only a time got worse.
 
+CranOS starts a used program before the next click and keeps its memory. --prepare names a program for a measurement
+of this click. A program with a home gets a second entry without one in the launcher for some minutes, so no home of a
+person changes.
+
 The folder gets the numbers of each run and must be outside of the repository. A failed step also keeps the names of
 the open windows and the end of the log there. The script stores a picture of the screen only with --pictures.
 The token comes from the variable CRANOS_TOKEN.
@@ -31,6 +35,7 @@ import threading
 import time
 
 from check_hardware_day import Machine, SafeClient
+from cranos_ctl import CranosClient
 from day_steps import NO_ANSWER, NotRun, Picture, Steps, wait_for
 from linux_guest import live_bytes, start_entry
 from test_work_day_boot import container_source
@@ -45,14 +50,26 @@ LONG_QUESTION = "Write a long text about the history of computers. Use many para
 ERRORS = re.compile(r"PANIC|CPU EXCEPTION|compute timeout|card lost|\[snap-abort\]")
 # The unit, the direction of a better value, and by how much and by which part the middle value may get worse.
 LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 2, 0.15), "MiB": ("low", 64, 0.1)}
-PARTS = ("linux", "windows", "model")
+PARTS = ("linux", "windows", "model", "prepare")
+OWN_ENTRY = "CranOS check"  # The label in the launcher.
+PREPARE_TIME = 150  # CranOS waits 10 s for a quiet computer, starts the program and stores its memory.
 START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms.*)")
 HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
 class LiveClient(SafeClient):
     ALLOWED = ("/input", "/desktop", "/vr/desktop/grant", "/vr/desktop/revoke", "/vr/menu/request",
-               "/vm/uefi/launch_app", "/vm/uefi/stop", "/models/load", "/models/unload")
+               "/vm/uefi/launch_app", "/vm/uefi/stop", "/models/load", "/models/unload", "/config/containers")
+
+    def post_json(self, path, obj, timeout=30):
+        own = path != "/config/containers" or obj.get("action") == "remove" or (
+            obj.get("label") == OWN_ENTRY and "index" not in obj and "home_dir" not in obj)
+        assert own, "this script must not change an entry of a person"
+        return super().post_json(path, obj, timeout)
+
+    def delete_copy(self, key):
+        """Delete the memory of the own entry."""
+        CranosClient.delete(self, "/vm/snapshots", dict(name=f"app:{key}"))
 
     def get(self, path, timeout=20, headers=None):
         assert path.partition("?")[0] not in ("/reboot", "/poweroff"), f"this script must not ask for {path}"
@@ -110,6 +127,7 @@ class Live(Machine):
         self.steps = LiveSteps(self.d, folder, args.pictures)
         self.windows_runs = self.model_runs = False
         self.before, self.not_ours, self.other_windows, self.inside = None, set(), set(), None
+        self.own_copy = None
 
     def answers(self):
         try:
@@ -138,6 +156,45 @@ class Live(Machine):
             return "CranOS"
         return "a person" if name in stored or f"app:{name}" in {s["name"] for s in state["snapshots"]} else None
 
+    def is_preparing(self, name):
+        now = self.d.get("/vm/snapshots")["prepare"]["now"]
+        return bool(now) and now["app_key"] == name
+
+    def add_entry(self, label):
+        """Give a program an own entry without a home. Return its label.
+
+        CranOS prepares a program for its entry in the launcher. The entry of a person can have a home, and a start
+        from its prepared memory would change this home. Two entries of one program must draw in different ways, so
+        the own one draws without the graphics card."""
+        entry = next((e for e in self.catalog() if e["label"] == label and e.get("kind") != "windows"), None)
+        assert entry, f"no program has the name {label}"
+        same = [e for e in self.catalog() if (e["image"], e["program"]) == (entry["image"], entry["program"])]
+        if bare := [e["label"] for e in same if not e["has_home"]]:
+            return bare[0]
+        if not entry["render"]:
+            raise NotRun("this program has a home and draws without the graphics card, so it can have no second entry")
+        settings = {k: entry[k] for k in ("image", "program", "web", "audio", "memory_mib", "vcpus")}
+        self.d.post("/config/containers", settings | dict(
+            action="upsert", label=OWN_ENTRY, render=None))
+        return OWN_ENTRY
+
+    def remove_entry(self):
+        """Remove the own entry and its memory. An earlier run can have left the entry."""
+        def removed():
+            found = [(i, e) for i, e in enumerate(self.catalog()) if e["label"] == OWN_ENTRY and not e["has_home"]]
+            for index, entry in found[:1]:
+                self.own_copy = entry["key"]
+                # CranOS keeps the entry of a program that still ends.
+                return self.d.client.post_json("/config/containers", dict(action="remove", index=index))[0] == 200
+            return True
+        wait_for("removal of the own entry", removed, 30, 0.5)
+        if self.own_copy:
+            # CranOS can prepare the program at this moment.
+            wait_for("end of the preparation", lambda: not self.is_preparing(self.own_copy), 60)
+            if self.memory(self.own_copy) == "CranOS":
+                self.d.client.delete_copy(self.own_copy)
+            self.own_copy = None
+
     def start(self, label):
         """Start a program in a temporary session. Return its surface, its window and the seconds to its picture."""
         catalog = self.catalog()
@@ -145,13 +202,13 @@ class Live(Machine):
         assert len(found) == 1, f"{len(found)} programs have the name {label}"
         entry = catalog[found[0]]
         # A temporary session has no home, so a program without a home has the same name for its memory.
-        copy = self.memory(f"{entry['image']}/{entry['program']}")
+        copy = self.memory(entry["key"])
         if copy == "a person":
             raise NotRun("CranOS keeps the memory of this program for a person. This check would delete it")
         if self.d.get("/vr/desktop/status")["granted"]:
             raise NotRun("a headset uses the desktop")
-        mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         sessions = self.sessions()
+        mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         try:
             surface = start_entry(self.d, found[0])
         except AssertionError:
@@ -170,6 +227,9 @@ class Live(Machine):
 
         host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
+        # The count begins at 0 with each start. Other open programs count too.
+        exits = sorted(self.d.get("/vm/status")["smp_exits"].items(), key=lambda exit: -exit[1])
+        self.steps.note("reasons to leave the guest: " + ", ".join(f"{name} {count}" for name, count in exits if count))
         log = self.log_after(mark)
         # The seconds also hold the answers of the network interface, and a desktop at rest answers later.
         steps = START_STEPS.search(log)
@@ -323,10 +383,11 @@ class Live(Machine):
     def look(self):
         """What must be the same again at the end."""
         return dict(sessions=sorted(self.sessions()), windows=self.uefi()["running"], open=self.own_windows(),
+                    entries=len(self.catalog()),
                     model=self.d.get("/health")["model"], memory=live_bytes(self.d) >> 20)
 
     def clean(self):
-        for end in (self.finish_all, self.stop_windows, self.unload_model, self.close_windows):
+        for end in (self.finish_all, self.remove_entry, self.stop_windows, self.unload_model, self.close_windows):
             try:
                 end()
             except (AssertionError, LookupError, *NO_ANSWER) as error:
@@ -403,6 +464,33 @@ def linux_program(m, args):
             steps.value("end of a Linux program", m.end(surface), "s")
     m.shows_text(surface, host)
     m.end(surface, force=True)
+
+
+def prepared_program(m, args):
+    """Open a program that CranOS started before the click."""
+    label = m.add_entry(args.prepare)
+    key = next(e["key"] for e in m.catalog() if e["label"] == label)
+    if m.memory(key) != "CranOS":
+        # CranOS prepares only programs that a person opened.
+        m.end(m.start(label)[0])
+    began = time.monotonic()
+
+    def prepared():
+        return m.memory(key) == "CranOS" and not m.is_preparing(key)
+    wait_for("preparation of the program", prepared, PREPARE_TIME, 1)
+    m.steps.note(f"CranOS prepared the program in {time.monotonic() - began:.0f} s")
+    for number in range(args.starts):
+        m.cool()
+        surface, host, seconds = m.start(label)
+        assert m.kind.startswith("prepared"), "the start did not use the prepared memory"
+        m.steps.value(f"{m.kind}, click", seconds, "s")
+        if m.inside:
+            m.steps.value(f"{m.kind}, click, by the log of CranOS", m.inside, "s")
+        if number < args.starts - 1:
+            m.end(surface)
+    m.shows_text(surface, host)
+    m.end(surface, force=True)
+    m.remove_entry()
 
 
 def windows_program(m, args):
@@ -557,6 +645,7 @@ STEPS = (
     ("start of the computer", start_of_the_computer, (), ()),
     ("stored systems", stored_systems, (), ()),
     ("a Linux program", linux_program, ("linux",), ()),
+    ("a prepared Linux program", prepared_program, ("prepare",), ("stored systems",)),
     # A start without a stored Windows would write a new one.
     ("a Windows program", windows_program, ("windows",), ("stored systems",)),
     ("the model", model, ("model",), ()),
@@ -616,6 +705,7 @@ def earlier(old, version, wanted):
 
 
 def check(m, args):
+    m.remove_entry()
     m.log_mark = m.steps.log_text()[-300:]
     m.before = m.look()
     for name, step, wants, needs in STEPS:
@@ -648,6 +738,8 @@ def main(words=None):
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--folder", type=Path, required=True, help="folder for the numbers of all runs")
     parser.add_argument("--linux", metavar="NAME", help="name of a Linux program in the launcher")
+    parser.add_argument("--prepare", metavar="NAME", help="Linux program that CranOS prepares before the click. It "
+                        "needs an entry without a home or with the graphics card")
     parser.add_argument("--windows", metavar="EXE", help="path of a program inside of Windows")
     parser.add_argument("--disk", default="", help="image or disk of Windows, for example vol0:/cranos/windows.img")
     parser.add_argument("--processors", type=int, choices=(1, 2), help="the stored Windows must have this number of processors")

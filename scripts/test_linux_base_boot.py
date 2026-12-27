@@ -148,7 +148,8 @@ def check_running(port, tmp, *words):
 
 def exercise(tmp, args, stored):
     proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
-                                 memory_mib=12288 if args.service else 8192)
+                                 # CranOS prepares a program only with 4 GiB of free memory.
+                                 memory_mib=16384)
     try:
         desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(desktop)
@@ -192,10 +193,20 @@ def exercise(tmp, args, stored):
         # This program keeps its window while it has a text. The check must press the button of CranOS.
         code, text = check_running(port, tmp, "--linux", "Program with a question", "--need", "linux")
         assert code == 0, "the check did not end a program that asks about its text"
+        # The entry of a person can have a home. The check must use an own entry and remove it again.
+        index = next(i for i, e in enumerate(desktop.get("/config")["catalog"]) if e["label"] == "Calculator second")
+        desktop.post("/config/containers", dict(action="upsert", index=index, home_dir="/vol0/homes/second", render="venus"))
+        before = desktop.get("/config")["catalog"]
+        code, text = check_running(port, tmp, "--linux", "Program with a question",
+                                   "--prepare", "Calculator second", "--need", "linux,prepare")
+        assert code == 0 and "prepared Linux program, click" in text, "the check of a prepared program failed"
+        assert desktop.get("/config")["catalog"] == before, "the check changed the launcher"
+        assert name not in {f"app:{slot['app_key']}" for slot in desktop.get("/vm/snapshots")["store"]["slots"]}
         desktop.client.delete("/vm/snapshots", {})
         code, text = check_running(port, tmp)
         assert code == 1 and "FAIL stored systems" in text, "a CranOS without its stored Linux passed"
-        print("PASS check_running.py, also beside a kept program, with a program that asks, and without the stored Linux", flush=True)
+        print("PASS check_running.py, also with a prepared program, beside a kept program, with a program that asks, "
+              "and without the stored Linux", flush=True)
         print("PASS independent containers after power-off, zero new Linux boots", flush=True)
     finally:
         proc.terminate()

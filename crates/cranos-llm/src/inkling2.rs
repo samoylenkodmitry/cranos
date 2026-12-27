@@ -620,9 +620,11 @@ impl Inkling2State {
                 let cmax = (2 * embed_dim).max(cfg.gate_rank);
                 let cq0 = if want_q8_0 { cmax } else { 0 };
                 let cqk = if want_q8_k { cmax } else { 0 };
-                (0..CTRL_BATCH)
-                    .map(|_| QuantInput::with_capacities(cq0, cqk))
-                    .collect()
+                let mut qs = Vec::with_capacity(CTRL_BATCH);
+                for _ in 0..CTRL_BATCH {
+                    qs.push(QuantInput::with_capacities(cq0, cqk));
+                }
+                qs
             } else {
                 Vec::new()
             },
@@ -814,11 +816,18 @@ impl<'a> Inkling2Model<'a> {
         let mut u32_tmp = Vec::with_capacity(n_phys);
         let mut load_u32_vec =
             |suffix: &str, err: &'static str| -> Result<Vec<usize>, &'static str> {
+                let to_usize_vec = |src: &[u32]| {
+                    let mut out = Vec::with_capacity(src.len());
+                    for &v in src {
+                        out.push(v as usize);
+                    }
+                    out
+                };
                 if let Some(s) = gguf
                     .get_arch_u32_slice(&arch, suffix)
                     .or_else(|| gguf.get_u32_slice(arch_key(&mut key_buf, &arch, suffix)))
                 {
-                    return Ok(s.iter().map(|&v| v as usize).collect());
+                    return Ok(to_usize_vec(s));
                 }
                 if gguf.read_arch_u32_or_array_into(&arch, suffix, n_phys, &mut u32_tmp)
                     || gguf.read_u32_or_array_into(
@@ -827,7 +836,7 @@ impl<'a> Inkling2Model<'a> {
                         &mut u32_tmp,
                     )
                 {
-                    return Ok(u32_tmp.iter().map(|&v| v as usize).collect());
+                    return Ok(to_usize_vec(&u32_tmp));
                 }
                 Err(err)
             };

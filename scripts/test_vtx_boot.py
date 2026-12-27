@@ -1986,6 +1986,90 @@ def run_test(
                     flush=True,
                 )
 
+            # 31. Intel VT-x Phase 32: 32-Thread Dedicated-AP P-State/Boost & core_idle Gate,
+            #     Multi-Guest Storage Read-Path Spin-Poll Guard & Pre-Warmed Display Server Fork
+            #     + Secret/Font/<25ms Click SLA (CRNVTX32)!
+            p32_code, raw_p32 = client.post_json("/vm/vtx_idle_power_warm_display_probe", {})
+            p32_resp = json.loads(raw_p32)
+            print(
+                f"POST /vm/vtx_idle_power_warm_display_probe -> HTTP {p32_code}: {json.dumps(p32_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p32_code == 200, (p32_code, p32_resp)
+                assert p32_resp["supported"] is True, p32_resp
+                assert p32_resp["ok"] is True, p32_resp
+                assert p32_resp["error"] is None, p32_resp
+                assert p32_resp["arena_bytes_mid"] == 0, p32_resp
+                assert p32_resp["all_4_simultaneous"] is True, p32_resp
+                p32_apics = [
+                    p32_resp["power_host_apic"],
+                    p32_resp["ovmf_storage_host_apic"],
+                    p32_resp["warm_display_host_apic"],
+                    p32_resp["linux_interactive_host_apic"],
+                ]
+                assert len(set(p32_apics)) == 4, p32_resp
+                assert p32_resp["interactive_vpid"] > 0, p32_resp
+                assert p32_resp["ovmf_vpid"] > 0, p32_resp
+                assert p32_resp["interactive_vpid"] != p32_resp["ovmf_vpid"], p32_resp
+                assert p32_resp["interactive_ok"] is True, p32_resp
+                assert p32_resp["ovmf_ok"] is True, p32_resp
+                assert p32_resp["ovmf_pid"] == 4001, p32_resp
+                assert 0 < p32_resp["interactive_p99_us"] < 8_333, p32_resp
+                assert p32_resp["interactive_budget_violations"] == 0, p32_resp
+                assert p32_resp["logical_threads_audited"] == 32, p32_resp
+                assert p32_resp["power_transitions_ok"] >= 100, p32_resp
+                assert p32_resp["dedicated_reconciles_ok"] >= 100, p32_resp
+                assert p32_resp["live_stale_pstate_cores"] == 0, p32_resp
+                assert p32_resp["parked_smt_wake_storms"] == 0, p32_resp
+                assert p32_resp["parked_smt_attempts_blocked"] >= 100, p32_resp
+                assert p32_resp["max_idle_delta_mw"] <= 1_500, p32_resp
+                assert p32_resp["storage_reads_ok"] >= 100, p32_resp
+                assert 0 < p32_resp["max_hypercalls_per_read"] <= 4, p32_resp
+                assert p32_resp["spin_poll_storms_rejected"] >= 50, p32_resp
+                assert p32_resp["leaked_storage_guests"] == 0, p32_resp
+                assert p32_resp["warm_fork_cycles_ok"] >= 100, p32_resp
+                assert p32_resp["legacy_self_launched_ok"] >= 10, p32_resp
+                assert p32_resp["secret_collisions"] == 0, p32_resp
+                assert p32_resp["stale_cookie_replays_rejected"] >= 100, p32_resp
+                assert p32_resp["missing_font_frames"] == 0, p32_resp
+                assert p32_resp["missing_font_frames_blocked"] >= 20, p32_resp
+                assert 0 < p32_resp["max_prepared_click_us"] < 25_000, p32_resp
+                assert p32_resp["total_click_disk_reads"] == 0, p32_resp
+                assert p32_resp["leaked_warm_slots"] == 0, p32_resp
+                assert p32_resp["total_invalid_probes_rejected"] >= 1000, p32_resp
+                assert p32_resp["prefix_json_preserved_ok"] is True, p32_resp
+                assert p32_resp["crnvtx32_receipt_ok"] is True, p32_resp
+                assert p32_resp["crnvtx32_tamper_rejected"] is True, p32_resp
+                assert p32_resp["arena_bytes_after"] == 0, p32_resp
+                print(
+                    f"PASS Intel VT-x Phase 32 32-Thread Idle-Power + Storage Spin-Poll Guard + Warm Display Fork (CRNVTX32): "
+                    f"real_linux={p32_resp['real_linux_present']} ovmf={p32_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p32_apics}) p99={p32_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"pwr=(thr:32,trans:{p32_resp['power_transitions_ok']},rec:{p32_resp['dedicated_reconciles_ok']},"
+                    f"stale:0,smt_blk:{p32_resp['parked_smt_attempts_blocked']},delta:{p32_resp['max_idle_delta_mw']}mW) "
+                    f"stor=(rd:{p32_resp['storage_reads_ok']},hc:{p32_resp['max_hypercalls_per_read']}<=4,"
+                    f"storms_rej:{p32_resp['spin_poll_storms_rejected']},leaks:0) "
+                    f"warm=(forks:{p32_resp['warm_fork_cycles_ok']},legacy:{p32_resp['legacy_self_launched_ok']},"
+                    f"col:0,stale_rej:{p32_resp['stale_cookie_replays_rejected']},font_blk:{p32_resp['missing_font_frames_blocked']},"
+                    f"click:{p32_resp['max_prepared_click_us']}us<25ms,disk:0,leaks:0) "
+                    f"rej={p32_resp['total_invalid_probes_rejected']} prefix=True rcpt=True "
+                    f"arena=(mid:{p32_resp['arena_bytes_mid']},after:{p32_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p32_code == 501, (p32_code, p32_resp)
+                assert p32_resp["supported"] is False, p32_resp
+                assert p32_resp["ok"] is False, p32_resp
+                assert isinstance(p32_resp["error"], str) and p32_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p32_resp
+                print(
+                    f"PASS Intel VT-x Phase 32 Idle-Power/Storage/WarmDisplay probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p32_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

@@ -5,7 +5,6 @@
 //! (`group_size=16`), target hidden-state taps (`[20, 24, 28, 32, 36]`, `attn_mix.cur`),
 //! and low-rank (`256`) predecessor/successor candidate selector (`top_k=16`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -74,9 +73,9 @@ pub struct DFlash2Config {
 }
 
 impl DFlash2Config {
-    /// Writes a compact JSON summary of this DFlash2 configuration into `out` with zero heap allocations.
-    pub fn write_summary_json_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends a compact JSON summary of this DFlash2 configuration into `out` without clearing
+    /// existing contents or performing extra allocations when capacity suffices.
+    pub fn append_summary_json_into(&self, out: &mut String) {
         out.push_str("{\"n_layers\":");
         push_u64_dec(out, self.n_layers as u64);
         out.push_str(",\"embed_dim\":");
@@ -92,6 +91,12 @@ impl DFlash2Config {
         out.push_str(",\"causal\":");
         out.push_str(if self.causal { "true" } else { "false" });
         out.push('}');
+    }
+
+    /// Writes a compact JSON summary of this DFlash2 configuration into `out` with zero heap allocations.
+    pub fn write_summary_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_summary_json_into(out);
     }
 }
 
@@ -122,10 +127,51 @@ fn load_mat_from<'a>(info: &crate::gguf::TensorInfo, data: &'a [u8]) -> DFlash2M
     }
 }
 
+#[cold]
+fn err_prefix_name_quote(prefix: &str, name: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + name.len() + 1);
+    s.push_str(prefix);
+    s.push_str(name);
+    s.push('\'');
+    s
+}
+
+#[cold]
+fn err_prefix_layer_quote(prefix: &str, il: usize, suffix: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + suffix.len() + 16);
+    s.push_str(prefix);
+    s.push_str("blk.");
+    push_u64_dec(&mut s, il as u64);
+    s.push('.');
+    s.push_str(suffix);
+    s.push('\'');
+    s
+}
+
+#[cold]
+fn err_layer_name(il: usize, suffix: &str) -> String {
+    let mut s = String::with_capacity(suffix.len() + 16);
+    s.push_str("blk.");
+    push_u64_dec(&mut s, il as u64);
+    s.push('.');
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+fn err_block_count(n_layers: usize, tensor_count: usize) -> String {
+    let mut s = String::with_capacity(64);
+    s.push_str("dflash2: block_count ");
+    push_u64_dec(&mut s, n_layers as u64);
+    s.push_str(" exceeds GGUF tensor count ");
+    push_u64_dec(&mut s, tensor_count as u64);
+    s
+}
+
 fn load_mat<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<DFlash2Mat<'a>, String> {
     let (info, data) = gguf
         .tensor_bytes(name)
-        .ok_or_else(|| format!("dflash2: missing tensor '{name}'"))?;
+        .ok_or_else(|| err_prefix_name_quote("dflash2: missing tensor '", name))?;
     Ok(load_mat_from(info, data))
 }
 
@@ -136,7 +182,7 @@ fn load_layer_mat<'a>(
 ) -> Result<DFlash2Mat<'a>, String> {
     let (info, data) = gguf
         .tensor_bytes_layer(il, suffix)
-        .ok_or_else(|| format!("dflash2: missing tensor 'blk.{il}.{suffix}'"))?;
+        .ok_or_else(|| err_prefix_layer_quote("dflash2: missing tensor '", il, suffix))?;
     Ok(load_mat_from(info, data))
 }
 
@@ -146,12 +192,18 @@ fn load_f32_from<'a>(
     name_err: impl FnOnce() -> String,
 ) -> Result<&'a [f32], String> {
     if info.ty != GgmlType::F32 {
-        return Err(format!("dflash2: expected F32 for '{}'", name_err()));
+        return Err(err_prefix_name_quote(
+            "dflash2: expected F32 for '",
+            &name_err(),
+        ));
     }
     if !(data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
         || !data.len().is_multiple_of(4)
     {
-        return Err(format!("dflash2: misaligned F32 tensor '{}'", name_err()));
+        return Err(err_prefix_name_quote(
+            "dflash2: misaligned F32 tensor '",
+            &name_err(),
+        ));
     }
     let count = data.len() / 4;
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr() as *const f32, count) })
@@ -160,15 +212,15 @@ fn load_f32_from<'a>(
 fn load_f32<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<&'a [f32], String> {
     let (info, data) = gguf
         .tensor_bytes(name)
-        .ok_or_else(|| format!("dflash2: missing tensor '{name}'"))?;
+        .ok_or_else(|| err_prefix_name_quote("dflash2: missing tensor '", name))?;
     load_f32_from(info, data, || String::from(name))
 }
 
 fn load_layer_f32<'a>(gguf: &GgufFile<'a>, il: usize, suffix: &str) -> Result<&'a [f32], String> {
     let (info, data) = gguf
         .tensor_bytes_layer(il, suffix)
-        .ok_or_else(|| format!("dflash2: missing tensor 'blk.{il}.{suffix}'"))?;
-    load_f32_from(info, data, || format!("blk.{il}.{suffix}"))
+        .ok_or_else(|| err_prefix_layer_quote("dflash2: missing tensor '", il, suffix))?;
+    load_f32_from(info, data, || err_layer_name(il, suffix))
 }
 
 fn load_target_layers(gguf: &GgufFile<'_>) -> Result<Vec<usize>, String> {
@@ -199,7 +251,7 @@ impl<'a> DFlash2Model<'a> {
     pub fn from_gguf(gguf: &GgufFile<'a>) -> Result<Self, String> {
         let arch = gguf.get_str("general.architecture").unwrap_or("");
         if arch != "dflash" {
-            return Err(format!("expected dflash GGUF, got '{arch}'"));
+            return Err(err_prefix_name_quote("expected dflash GGUF, got '", arch));
         }
         let n_layers = gguf.get_u64("dflash.block_count").unwrap_or(5) as usize;
         let embed_dim = gguf.get_u64("dflash.embedding_length").unwrap_or(2048) as usize;
@@ -229,10 +281,7 @@ impl<'a> DFlash2Model<'a> {
 
         let target_layers = load_target_layers(gguf)?;
         if n_layers > gguf.tensors.len() / 15 {
-            return Err(format!(
-                "dflash2: block_count {n_layers} exceeds GGUF tensor count {}",
-                gguf.tensors.len()
-            ));
+            return Err(err_block_count(n_layers, gguf.tensors.len()));
         }
 
         let selector_hidden = load_mat(gguf, "selector_hidden.weight")?;

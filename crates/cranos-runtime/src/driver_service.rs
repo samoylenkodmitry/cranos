@@ -571,7 +571,8 @@ impl ServiceChannel {
     /// crashes, stops, or is uninstalled so callers never hang waiting for a dead daemon. An
     /// already-cancelled in-flight request is cleared without recording a second abort reply.
     pub fn abort_all(&mut self, reason: &str) -> Vec<ServiceReply> {
-        let mut aborted = Vec::new();
+        let cap = self.pending.len() + usize::from(self.in_flight.is_some());
+        let mut aborted = Vec::with_capacity(cap);
         self.abort_all_into(reason, &mut aborted);
         aborted
     }
@@ -596,7 +597,9 @@ impl ServiceChannel {
 
     /// Transfers retained completed replies into an archive queue when tearing down an instance.
     pub fn drain_completed(&mut self) -> Vec<ServiceReply> {
-        self.completed.drain(..).collect()
+        let mut out = Vec::with_capacity(self.completed.len());
+        self.drain_completed_into(&mut out);
+        out
     }
 
     /// Appends channel and supervisor policy state as compact JSON directly into `out` without

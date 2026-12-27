@@ -23,6 +23,17 @@ const MOST_HELD: usize = 64 << 20;
 /// An image can hold several programs. The file of an image keeps the lists of the last ones.
 const MOST_PROGRAMS: usize = 8;
 
+/// A program reads more files right after its first picture. The list holds them too.
+const AFTER_PICTURE_NS: u64 = 1_000_000_000;
+/// A start without a picture ends after this time. Its memory goes back.
+const LONGEST_START_NS: u64 = 30_000_000_000;
+
+/// Returns true when the list of a start is complete. `began` is the time of its first read, and `picture` is the
+/// time of its first picture.
+pub fn is_over(now: u64, began: u64, picture: Option<u64>) -> bool {
+    now >= began.saturating_add(LONGEST_START_NS) || picture.is_some_and(|at| now >= at.saturating_add(AFTER_PICTURE_NS))
+}
+
 const TITLE: &str = "cranos start reads 1";
 
 /// The number of a program in the lists of its image (FNV-1a).

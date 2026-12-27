@@ -9,15 +9,13 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::start_reads::{Ahead, Answer, Lists, Reads};
+use cranos_runtime::start_reads::{Ahead, Answer, Lists, Reads, is_over};
 use cranos_runtime::vfs_bridge::MAX_VFS_BULK_PAYLOAD_BYTES;
 
 use crate::nvme::Work;
-use crate::storage_bridge::{read_file_later, write_text};
+use crate::storage_bridge::{read_file_later, write_in_place};
 use crate::sync::SpinMutex;
 
-/// A program reads more files right after its first picture. The list holds them too.
-const AFTER_PICTURE_NS: u64 = 1_000_000_000;
 /// The lists of so many images stay in memory.
 const MOST_IMAGES: usize = 32;
 
@@ -59,6 +57,7 @@ pub struct StartReads {
     vol: String,
     image: String,
     program: u64,
+    began: u64,
     state: SpinMutex<State>,
 }
 
@@ -81,6 +80,7 @@ impl StartReads {
             vol: String::from(vol),
             image: String::from(image),
             program,
+            began: crate::cpu::now_nanos(),
             state: SpinMutex::new(State { ahead, piece: None, seen: Some(Reads::default()), save: None }),
         };
         start.advance(&mut start.state.lock());
@@ -126,7 +126,7 @@ impl StartReads {
         if state.seen.is_none() {
             return false;
         }
-        if picture.is_none_or(|at| crate::cpu::now_nanos() < at.saturating_add(AFTER_PICTURE_NS)) {
+        if !is_over(crate::cpu::now_nanos(), self.began, picture) {
             return self.advance(&mut state);
         }
         let (reads, bytes) = state.ahead.given();
@@ -144,11 +144,11 @@ impl StartReads {
             lists.put(self.program, seen);
             let text = lists.text();
             keep(&self.image, lists);
-            let file = file_of(&self.image);
+            let (vol, file) = (self.vol.clone(), file_of(&self.image));
             state.save = Some(
                 Work::new(async move {
                     // A list that only the memory has still helps until the power-off.
-                    if let Err(why) = write_text(file, text).await {
+                    if let Err(why) = write_in_place(&vol, &file, &text).await {
                         crate::kprintln!("[start] the list of the parts is not on the disk: {why}");
                     }
                 })

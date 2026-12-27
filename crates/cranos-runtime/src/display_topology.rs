@@ -6,7 +6,7 @@
 //! Pure, `no_std`-compatible runtime logic consuming live DRM display inventories from
 //! [`crate::gpu_protocol::displays`] without any hardware side effects or `unsafe` code.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -234,11 +234,11 @@ impl ConnectedOutput {
             return None;
         }
         let current_mode = connector.current.as_ref().map(ConnectorMode::from_protocol);
-        let mut modes: Vec<ConnectorMode> = connector
-            .modes
-            .iter()
-            .map(ConnectorMode::from_protocol)
-            .collect();
+        let mut modes =
+            Vec::with_capacity(connector.modes.len() + usize::from(current_mode.is_some()));
+        for mode in &connector.modes {
+            modes.push(ConnectorMode::from_protocol(mode));
+        }
         if let Some(cur) = current_mode
             && cur.is_valid()
             && !modes.iter().any(|m| {
@@ -258,11 +258,13 @@ impl ConnectedOutput {
 
     /// Extracts all connected physical outputs from a [`DisplayInventory`].
     pub fn list_from_inventory(inventory: &DisplayInventory) -> Vec<Self> {
-        inventory
-            .items
-            .iter()
-            .filter_map(Self::from_protocol)
-            .collect()
+        let mut out = Vec::with_capacity(inventory.items.len());
+        for item in &inventory.items {
+            if let Some(conn) = Self::from_protocol(item) {
+                out.push(conn);
+            }
+        }
+        out
     }
 
     /// Computes a deterministic CRC32 fingerprint of the connector's valid mode table.
@@ -408,7 +410,7 @@ impl LayoutArrangement {
         {
             let trimmed = name.trim();
             (!trimmed.is_empty() && trimmed.len() <= MAX_CONNECTOR_NAME_BYTES)
-                .then(|| Self::Single(trimmed.to_string()))
+                .then(|| Self::Single(String::from(trimmed)))
         } else {
             None
         }

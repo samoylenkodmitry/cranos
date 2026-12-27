@@ -110,7 +110,8 @@ class Fake:
             "/boot/slots": lambda: dict(active_kernel_sha256=self.version and f"{self.version:0<64}"),
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
             "/vm/snapshots": lambda: dict(
-                store=dict(slots=self.stored()), prepare=dict(now=None),
+                store=dict(slots=self.stored()), prepare=dict(
+                    now=dict(app_key="tools/calc", step="starts") if self.used and not self.copy else None),
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),

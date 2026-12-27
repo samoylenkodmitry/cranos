@@ -155,6 +155,10 @@ class Live(Machine):
             return "CranOS"
         return "a person" if name in stored or f"app:{name}" in {s["name"] for s in state["snapshots"]} else None
 
+    def is_preparing(self, name):
+        now = self.d.get("/vm/snapshots")["prepare"]["now"]
+        return bool(now) and now["app_key"] == name
+
     def add_entry(self, label):
         """Give a program an own entry without a home. Return its label.
 
@@ -184,7 +188,7 @@ class Live(Machine):
         wait_for("removal of the own entry", removed, 30, 0.5)
         if self.own_copy:
             # CranOS can prepare the program at this moment.
-            wait_for("end of the preparation", lambda: not self.d.get("/vm/snapshots")["prepare"]["now"], 60)
+            wait_for("end of the preparation", lambda: not self.is_preparing(self.own_copy), 60)
             self.d.client.delete_copy(self.own_copy)
             self.own_copy = None
 
@@ -467,7 +471,7 @@ def prepared_program(m, args):
     began = time.monotonic()
 
     def prepared():
-        return m.memory(key) == "CranOS" and not m.d.get("/vm/snapshots")["prepare"]["now"]
+        return m.memory(key) == "CranOS" and not m.is_preparing(key)
     wait_for("preparation of the program", prepared, PREPARE_TIME, 1)
     m.steps.note(f"CranOS prepared the program in {time.monotonic() - began:.0f} s")
     for number in range(args.starts):

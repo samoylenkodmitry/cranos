@@ -4,14 +4,14 @@
 //! a card without its copy. [`step`] ends what has lost its other half.
 
 use super::{
-    AcquireGuard, ActiveService, ServiceState, VENUS_SHM_BYTES, VENUS_SHM_GUEST_BASE, VenusClientLease,
-    VenusGuestInfo, close_client_actions, lock_state, lock_state_ro, notify_service_tx_ready,
-    pop_guest_completion_into, release_client_ref,
+    AcquireGuard, ActiveService, ServiceState, VENUS_SHM_BYTES, VENUS_SHM_GUEST_BASE,
+    VenusClientLease, VenusGuestInfo, close_client_actions, lock_state, lock_state_ro,
+    notify_service_tx_ready, pop_guest_completion_into, release_client_ref,
 };
 use crate::npt::NptTable;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::surface::Binding;
@@ -19,10 +19,13 @@ use cranos_runtime::venus_bridge::{Attach, CardToken, GuestNptAction, ParkedCard
 use cranos_runtime::vm_snapshot::{SNAP_FLAG_CARD, SNAP_FLAG_EXIT_AFTER_CAPTURE};
 
 const CHECK_NS: u64 = 250_000_000;
+static HAS_PARKED: AtomicBool = AtomicBool::new(false);
 
 fn read<T>(get: impl FnOnce(&ActiveService, &VenusBridge) -> T) -> Option<T> {
     match &*lock_state_ro() {
-        ServiceState::Active(svc) if svc.service_vm_alive => svc.bridge.as_ref().map(|b| get(svc, b)),
+        ServiceState::Active(svc) if svc.service_vm_alive => {
+            svc.bridge.as_ref().map(|b| get(svc, b))
+        }
         _ => None,
     }
 }
@@ -31,9 +34,14 @@ fn read<T>(get: impl FnOnce(&ActiveService, &VenusBridge) -> T) -> Option<T> {
 /// encoder and the bus of a VR program end with their guest.
 pub fn may_keep(guest: Binding) -> bool {
     read(|svc, _| {
-        let own = svc.client_bindings.iter().find(|(binding, _)| *binding == guest);
+        let own = svc
+            .client_bindings
+            .iter()
+            .find(|(binding, _)| *binding == guest);
         own.is_some_and(|&(_, grant)| {
-            !svc.stopping && !svc.nvenc.has_client(grant) && svc.vr_bus_peers.iter().all(|p| p.grant != grant)
+            !svc.stopping
+                && !svc.nvenc.has_client(grant)
+                && svc.vr_bus_peers.iter().all(|p| p.grant != grant)
         })
     })
     .unwrap_or(false)
@@ -55,8 +63,6 @@ pub fn expect(grant: ClientGrant, token: CardToken) {
     }
 }
 
-/// Ends the client of a guest or parks it. Returns true with the pages to take from the guest when the
-/// client stays.
 pub(super) fn leave(grant: ClientGrant) -> (Vec<GuestNptAction>, bool) {
     let parked = match &mut *lock_state() {
         ServiceState::Active(svc) => {
@@ -67,6 +73,7 @@ pub(super) fn leave(grant: ClientGrant) -> (Vec<GuestNptAction>, bool) {
                 let parked = bridge.park(grant, token, crate::cpu::now_nanos());
                 if parked.is_ok() {
                     svc.client_bindings.retain(|&(_, own)| own != grant);
+                    HAS_PARKED.store(true, Ordering::Release);
                 }
                 (program, parked)
             })
@@ -95,8 +102,12 @@ pub struct TakenCard {
 pub fn take(guest: Binding, token: &CardToken) -> Result<TakenCard, String> {
     let grant = match &mut *lock_state() {
         ServiceState::Active(svc) if svc.service_vm_alive && !svc.stopping => {
-            let bridge = svc.bridge.as_mut().ok_or_else(|| String::from("the graphics service has no bridge"))?;
+            let bridge = svc
+                .bridge
+                .as_mut()
+                .ok_or_else(|| String::from("the graphics service has no bridge"))?;
             let grant = bridge.attach(token)?;
+            HAS_PARKED.store(bridge.parked_count() > 0, Ordering::Release);
             svc.client_bindings.retain(|&(binding, _)| binding != guest);
             svc.client_bindings.push((guest, grant));
             grant
@@ -104,7 +115,13 @@ pub fn take(guest: Binding, token: &CardToken) -> Result<TakenCard, String> {
         _ => return Err(String::from("the graphics service has ended")),
     };
     notify_service_tx_ready();
-    Ok(TakenCard { guard: AcquireGuard { active: true, grant: Some(grant) }, grant })
+    Ok(TakenCard {
+        guard: AcquireGuard {
+            active: true,
+            grant: Some(grant),
+        },
+        grant,
+    })
 }
 
 impl TakenCard {
@@ -118,7 +135,9 @@ impl TakenCard {
                 Attach::Waiting => cranos_runtime::checkpoint().await,
                 Attach::Ready => break,
                 Attach::Failed if second => {
-                    return Err(String::from("the graphics service did not give the card back"));
+                    return Err(String::from(
+                        "the graphics service did not give the card back",
+                    ));
                 }
                 Attach::Failed => {
                     second = true;
@@ -132,7 +151,14 @@ impl TakenCard {
             }
         }
         self.guard.disarm();
-        Ok(VenusClientLease { grant: self.grant, shm, nvenc: false, vrbus: false, kept: true, detached: false })
+        Ok(VenusClientLease {
+            grant: self.grant,
+            shm,
+            nvenc: false,
+            vrbus: false,
+            kept: true,
+            detached: false,
+        })
     }
 }
 
@@ -144,7 +170,13 @@ impl VenusClientLease {
         }
         while let Some((_, _, action)) = pop_guest_completion_into(self.grant, &mut []) {
             if let Some(GuestNptAction::Map(map_spans)) = action {
-                npt.apply_diff(&NptDiff { unmap_guest_ranges: Vec::new(), map_spans }, || {})?;
+                npt.apply_diff(
+                    &NptDiff {
+                        unmap_guest_ranges: Vec::new(),
+                        map_spans,
+                    },
+                    || {},
+                )?;
             }
         }
         if let ServiceState::Active(svc) = &mut *lock_state()
@@ -158,16 +190,23 @@ impl VenusClientLease {
 
 /// Returns true when the parked card of this copy exists, or when the end of its guest parks it now.
 pub fn holds(token: &CardToken) -> bool {
-    read(|svc, bridge| bridge.holds(token) || svc.keeping.iter().any(|(_, own)| own == token)).unwrap_or(false)
+    read(|svc, bridge| bridge.holds(token) || svc.keeping.iter().any(|(_, own)| own == token))
+        .unwrap_or(false)
 }
 
 /// The programs with a parked card, the longest wait first.
 pub fn parked() -> Vec<ParkedCard> {
+    if !HAS_PARKED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     read(|_, bridge| bridge.parked()).unwrap_or_default()
 }
 
 /// Returns true when this program has a parked card.
 pub fn waits_for(program: &str) -> bool {
+    if !HAS_PARKED.load(Ordering::Acquire) {
+        return false;
+    }
     parked().iter().any(|card| card.program == program)
 }
 
@@ -185,24 +224,38 @@ pub fn end(program: &str) {
 }
 
 fn end_in(svc: &mut ActiveService, program: &str) -> bool {
-    let Some(grant) = svc.bridge.as_mut().and_then(|bridge| bridge.end_parked(program)) else {
+    let Some(grant) = svc
+        .bridge
+        .as_mut()
+        .and_then(|bridge| bridge.end_parked(program))
+    else {
         return false;
     };
     for slot in &mut svc.client_slots {
         slot.take_if(|own| *own == grant);
     }
+    HAS_PARKED.store(
+        svc.bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.parked_count() > 0),
+        Ordering::Release,
+    );
     true
 }
 
-/// The service has ended with all its workers. No lease holds the parked ones.
 pub(super) fn service_ended(svc: &mut ActiveService) {
     svc.keeping.clear();
-    let cards = svc.bridge.as_ref().map(VenusBridge::parked).unwrap_or_default();
+    let cards = svc
+        .bridge
+        .as_ref()
+        .map(VenusBridge::parked)
+        .unwrap_or_default();
     for card in cards {
         if end_in(svc, &card.program) {
             svc.refcount = svc.refcount.saturating_sub(1);
         }
     }
+    HAS_PARKED.store(false, Ordering::Release);
 }
 
 /// Ends each card without a copy and deletes each copy without a card.
@@ -213,9 +266,11 @@ pub fn step() {
         return;
     }
     NEXT.store(now + CHECK_NS, Ordering::Relaxed);
-    for card in parked() {
-        if card.dead || !crate::vm_snapshot_host::has_copy(&card.program) {
-            end(&card.program);
+    if HAS_PARKED.load(Ordering::Acquire) {
+        for card in parked() {
+            if card.dead || !crate::vm_snapshot_host::has_copy(&card.program) {
+                end(&card.program);
+            }
         }
     }
     crate::vm_snapshot_host::drop_copies_without_card();

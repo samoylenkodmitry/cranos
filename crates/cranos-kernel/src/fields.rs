@@ -98,7 +98,6 @@ impl UiShared {
         );
     }
 
-    /// Returns the `histories` index for `field`, creating an empty slot once if absent.
     fn history_index(&mut self, field: InputTarget) -> usize {
         self.histories
             .iter()
@@ -160,6 +159,9 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
     let mut guard = shared.borrow_mut();
     let s = &mut *guard;
     let target = s.desktop.active_input;
+    if target == InputTarget::None {
+        return false;
+    }
     let tab = key == KeyCode::Tab && target == InputTarget::EditorBody;
     let mut edit = if s.field.0 == target {
         s.field.1
@@ -170,9 +172,13 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
     if edit_key.is_none() && !tab {
         return false;
     }
+    if s.field_text().is_none() {
+        return false;
+    }
     let hist_idx = s.history_index(target);
     let mut history = core::mem::take(&mut s.histories[hist_idx].1);
     let Some((text, rules)) = s.field_text() else {
+        s.histories[hist_idx].1 = history;
         return false;
     };
     let reply = press_field_key(

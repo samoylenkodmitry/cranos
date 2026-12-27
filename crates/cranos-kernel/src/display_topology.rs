@@ -51,22 +51,55 @@ impl KernelDisplayTopologyState {
 
     fn sync_live(&mut self) {
         let epoch = gpu_bridge::display_inventory_epoch();
-        let (source, outputs) = live_connected_outputs();
-        if self.last_epoch == epoch && self.source == source && self.outputs == outputs {
+        if let Some(inv) = gpu_bridge::display_outputs_snapshot() {
+            if self.last_epoch == epoch && self.source == "drm" {
+                return;
+            }
+            let drm = ConnectedOutput::list_from_inventory(&inv);
+            if !drm.is_empty() {
+                if self.last_epoch == epoch && self.source == "drm" && self.outputs == drm {
+                    return;
+                }
+                self.last_epoch = epoch;
+                self.source = "drm";
+                self.outputs = drm;
+                self.reconcile_live();
+                return;
+            }
+        }
+        let (w, h) = live_gop_dimensions();
+        if self.last_epoch == epoch
+            && self.source == "gop"
+            && self.outputs.len() == 1
+            && self.outputs[0]
+                .current_mode
+                .is_some_and(|m| m.width == w && m.height == h)
+        {
             return;
         }
+        let mode = ConnectorMode {
+            width: w,
+            height: h,
+            refresh_mhz: 60_000,
+            preferred: true,
+        };
         self.last_epoch = epoch;
-        self.source = source;
-        self.outputs = outputs;
+        self.source = "gop";
+        self.outputs = vec![ConnectedOutput {
+            connector_id: 1,
+            name: String::from("GOP-1"),
+            crtc: 1,
+            current_mode: Some(mode),
+            modes: vec![mode],
+        }];
+        self.reconcile_live();
+    }
+
+    fn reconcile_live(&mut self) {
         let vram_bytes = vram_arbiter::current_ui_vram_budget().total_vram_bytes;
         if let Some(topo) = self.topology.as_mut() {
-            if DisplayTopology::reconcile_into(
-                &self.outputs,
-                &self.store,
-                Some(vram_bytes),
-                topo,
-            )
-            .is_err()
+            if DisplayTopology::reconcile_into(&self.outputs, &self.store, Some(vram_bytes), topo)
+                .is_err()
             {
                 self.topology = None;
             }
@@ -80,14 +113,8 @@ impl KernelDisplayTopologyState {
 static DISPLAY_TOPOLOGY: SpinMutex<KernelDisplayTopologyState> =
     SpinMutex::new(KernelDisplayTopologyState::new());
 
-fn live_connected_outputs() -> (&'static str, Vec<ConnectedOutput>) {
-    if let Some(inv) = gpu_bridge::display_outputs_snapshot() {
-        let drm = ConnectedOutput::list_from_inventory(&inv);
-        if !drm.is_empty() {
-            return ("drm", drm);
-        }
-    }
-    let (w, h) = if let Some(info) = fb::live_fb_info()
+fn live_gop_dimensions() -> (u32, u32) {
+    if let Some(info) = fb::live_fb_info()
         && info.width > 0
         && info.height > 0
     {
@@ -99,23 +126,7 @@ fn live_connected_outputs() -> (&'static str, Vec<ConnectedOutput>) {
         (gw, gh)
     } else {
         (1920, 1080)
-    };
-    let mode = ConnectorMode {
-        width: w,
-        height: h,
-        refresh_mhz: 60_000,
-        preferred: true,
-    };
-    (
-        "gop",
-        vec![ConnectedOutput {
-            connector_id: 1,
-            name: String::from("GOP-1"),
-            crtc: 1,
-            current_mode: Some(mode),
-            modes: vec![mode],
-        }],
-    )
+    }
 }
 
 /// Returns the live multi-head display topology JSON for `GET /display/topology`.
@@ -175,9 +186,7 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
             .push(parse_monitor_patch(query_path, trimmed, name));
     }
     if update.monitors.is_empty() {
-        update
-            .monitors
-            .extend(extract_json_monitor_patches(trimmed));
+        push_json_monitor_patches(trimmed, &mut update.monitors);
     }
 
     let mut guard = DISPLAY_TOPOLOGY.lock();
@@ -242,10 +251,9 @@ fn parse_monitor_patch(query_path: &str, obj: &str, name: String) -> MonitorConf
     }
 }
 
-fn extract_json_monitor_patches(json: &str) -> Vec<MonitorConfigPatch> {
-    let mut patches = Vec::new();
+fn push_json_monitor_patches(json: &str, patches: &mut Vec<MonitorConfigPatch>) {
     let Some(mut slice) = find_monitors_array_body(json) else {
-        return patches;
+        return;
     };
     while let Some((obj, rest)) = next_json_monitor_object(slice) {
         if let Some(name) = tools::extract_json_str(obj, "name")
@@ -255,5 +263,4 @@ fn extract_json_monitor_patches(json: &str) -> Vec<MonitorConfigPatch> {
         }
         slice = rest;
     }
-    patches
 }

@@ -7,7 +7,9 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::guest_request::{AnswerGate, LinkRequest, link_page, must_ask};
-use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler, resolve_media};
+use cranos_runtime::intent::{
+    IntentResolution, IntentTarget, MediaType, NativeHandler, resolve_media,
+};
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     write_link_open_error_into, write_link_page_rel_into,
 };
@@ -28,7 +30,6 @@ use crate::shell_ui::{Popover, Shared, change};
 use crate::ui::UiAction;
 use crate::{app_registry, guest_requests, intents, live_window, system_config, tools};
 
-/// The time at which the person pressed a button of the pointer.
 static PRESSED_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The desktop calls this before a press of the pointer reaches a panel.
@@ -55,7 +56,13 @@ pub struct Question {
 pub fn resolve(media: MediaType) -> IntentResolution {
     let programs = app_registry::program_types();
     let cfg = system_config::snapshot();
-    resolve_media(media, None, &cfg.intents, &live_window::catalog(), &programs)
+    resolve_media(
+        media,
+        None,
+        &cfg.intents,
+        &live_window::catalog(),
+        &programs,
+    )
 }
 
 fn find_installed(catalog: &[Entry], key: &str) -> Option<usize> {
@@ -83,8 +90,15 @@ pub fn poll(shared: &Shared) -> bool {
         return false;
     };
     let found = resolve(request.link.media);
-    let Some(chosen) = found.candidates.into_iter().find(|c| c.target == found.default) else {
-        say(shared, String::from(link_missing_handler_note(request.link.media)));
+    let Some(chosen) = found
+        .candidates
+        .into_iter()
+        .find(|c| c.target == found.default)
+    else {
+        say(
+            shared,
+            String::from(link_missing_handler_note(request.link.media)),
+        );
         return true;
     };
     let sender = live_window::trusted_label(request.sender, request.launch_id);
@@ -94,7 +108,13 @@ pub fn poll(shared: &Shared) -> bool {
         guest_requests::is_allowed(request.sender, &chosen.target),
     );
     let gate = AnswerGate::default();
-    let question = Question { gate, request, target: chosen.target, sender, program: chosen.label };
+    let question = Question {
+        gate,
+        request,
+        target: chosen.target,
+        sender,
+        program: chosen.label,
+    };
     if ask {
         guest_requests::asked(question.request.sender);
         let mut s = shared.borrow_mut();
@@ -111,14 +131,23 @@ pub fn open_after_wait(shared: &Shared, question: &Question) {
     start(shared, question, true);
 }
 
-/// Frees the answers of an open question after its first second.
 fn turn_gate(shared: &Shared) -> bool {
-    if shared.borrow().desktop.link_question.as_ref().is_none_or(|question| question.gate.is_open()) {
+    if shared
+        .borrow()
+        .desktop
+        .link_question
+        .as_ref()
+        .is_none_or(|question| question.gate.is_open())
+    {
         return false;
     }
     let mut s = shared.borrow_mut();
     let now = crate::cpu::now_nanos();
-    let free = s.desktop.link_question.as_mut().is_some_and(|question| question.gate.turn(now));
+    let free = s
+        .desktop
+        .link_question
+        .as_mut()
+        .is_some_and(|question| question.gate.turn(now));
     if free {
         s.notify();
     }
@@ -141,10 +170,18 @@ pub fn open(shared: &Shared, question: &Question, allow: bool) {
 }
 
 fn start(shared: &Shared, question: &Question, waited: bool) {
-    let Question { request, target, program, .. } = question;
+    let Question {
+        request,
+        target,
+        program,
+        ..
+    } = question;
     let window = match target {
         IntentTarget::Native(NativeHandler::WebReader) => {
-            shared.borrow_mut().actions.push(UiAction::WebFetch(request.link.address.clone()));
+            shared
+                .borrow_mut()
+                .actions
+                .push(UiAction::WebFetch(request.link.address.clone()));
             AppId::Web
         }
         IntentTarget::Native(_) => return,
@@ -181,13 +218,19 @@ fn start(shared: &Shared, question: &Question, waited: bool) {
     s.notify();
 }
 
-fn open_in_container(index: usize, entry: &Entry, image: Image, request: &LinkRequest) -> Result<(), String> {
+fn open_in_container(
+    index: usize,
+    entry: &Entry,
+    image: Image,
+    request: &LinkRequest,
+) -> Result<(), String> {
     let address = &request.link.address;
     if live_window::deliver_link_to_running(index, address) {
         return Ok(());
     }
     let temporary = system_config::default_temporary(entry);
-    let takes_links = image == Image::Unreadable || opens_of(&app_registry::program_types(), entry).is_some();
+    let takes_links =
+        image == Image::Unreadable || opens_of(&app_registry::program_types(), entry).is_some();
     let started = if takes_links {
         intents::check_not_running(index, entry)?;
         tools::start_guest_with_link(index, temporary, address.clone())
@@ -204,7 +247,9 @@ fn open_in_container(index: usize, entry: &Entry, image: Image, request: &LinkRe
             }
         }
     };
-    started.strip_prefix("error: ").map_or(Ok(()), |reason| Err(reason.into()))
+    started
+        .strip_prefix("error: ")
+        .map_or(Ok(()), |reason| Err(reason.into()))
 }
 
 struct CachedQuestionView {
@@ -218,7 +263,12 @@ struct CachedQuestionView {
 #[composable(no_skip)]
 pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
     let (px, py, pw, ph) = compute_link_dialog_rect(screen.width, screen.height, WIDTH, HEIGHT);
-    let place = Rect { x: px, y: py, width: pw, height: ph };
+    let place = Rect {
+        x: px,
+        y: py,
+        width: pw,
+        height: ph,
+    };
     let ready = question.gate.is_open();
     let meta = LinkDialogMeta {
         sender_surface: question.request.sender.surface,
@@ -235,15 +285,24 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
         let reuse = slot.as_ref().is_some_and(|c| {
             link_dialog_cache_matches(
                 (c.sender_surface, c.launch_id, c.answers.ready),
-                (&c.text.sender, &c.text.program, &c.text.place, &c.text.address),
+                (
+                    &c.text.sender,
+                    &c.text.program,
+                    &c.text.place,
+                    &c.text.address,
+                ),
                 &meta,
             )
         });
         if !reuse {
             let existing_strings = slot.as_ref().is_some_and(|c| {
                 (c.sender_surface, c.launch_id) == (meta.sender_surface, meta.launch_id)
-                    && (&*c.text.sender, &*c.text.program, &*c.text.place, &*c.text.address)
-                        == (meta.sender_name, meta.program, meta.place, meta.address)
+                    && (
+                        &*c.text.sender,
+                        &*c.text.program,
+                        &*c.text.place,
+                        &*c.text.address,
+                    ) == (meta.sender_name, meta.program, meta.place, meta.address)
             });
             if existing_strings && let Some(c) = slot.as_ref() {
                 let mut answers = c.answers.clone();
@@ -259,7 +318,12 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
                     let shared = Rc::clone(shared);
                     Action::new(move || {
                         let mut s = shared.borrow_mut();
-                        if !s.desktop.link_question.as_ref().is_some_and(|q| takes_press(&q.gate)) {
+                        if !s
+                            .desktop
+                            .link_question
+                            .as_ref()
+                            .is_some_and(|q| takes_press(&q.gate))
+                        {
                             return;
                         }
                         let Some(question) = s.desktop.link_question.take() else {

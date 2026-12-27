@@ -217,7 +217,7 @@ impl Trace {
         if self.len == 0 {
             return;
         }
-        let mut line = String::new();
+        let mut line = String::with_capacity(256);
         write_boot_us_report_into(
             &mut line,
             source,

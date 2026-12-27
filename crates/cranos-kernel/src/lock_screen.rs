@@ -374,9 +374,11 @@ impl Cover {
 /// The shortcut of the desktop for the next keyboard layout.
 fn switches_layout(key: KeyCode, ctrl: bool, shift: bool, alt: bool) -> bool {
     let mods = HotkeyModifiers { ctrl, alt, shift, meta: input::meta_pressed() };
-    key.hotkey_name().is_some_and(|key| {
+    key.hotkey_name_str().is_some_and(|key| {
         let bindings = system_config::effective_hotkeys();
-        bindings.iter().any(|binding| binding.action == HotkeyAction::SwitchKeyboard && binding.chord.matches(mods, &key))
+        bindings
+            .iter()
+            .any(|binding| binding.action == HotkeyAction::SwitchKeyboard && binding.chord.matches(mods, key))
     })
 }
 
@@ -435,7 +437,7 @@ fn Entry(shown: &Rc<Picture>, state: &Rc<State>) {
                 Label(view.title.into(), strong(WHITE, size::HEADING), Modifier::empty().test_tag("lock:title"));
             }
             if let Some(name) = view.field {
-                let mut dots = String::new();
+                let mut dots = String::with_capacity(view.letters.saturating_mul(3));
                 format_password_dots_into(view.letters, &mut dots);
                 let cursor = Some(TextEdit::at_end(&dots));
                 let nothing = cranos_shell::text_mouse::OnEdit::new(|_| {});
@@ -475,7 +477,7 @@ fn Keys(layout: Option<&'static str>, caps_lock: bool, state: &Rc<State>) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             if let Some(name) = layout {
-                let mut label = String::new();
+                let mut label = String::with_capacity(12 + name.len());
                 format_lock_keyboard_label_into(name, &mut label);
                 PushButton("lock:keyboard".into(), label, ButtonKind::Normal, true, click(&state, Click::NextLayout));
             }
@@ -499,7 +501,7 @@ fn Ends(shown: &Rc<Picture>, state: &Rc<State>) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || match &shown.ends {
             Some(End { title, programs, cancel }) => {
-                let mut line = String::new();
+                let mut line = String::with_capacity(title.len() + 48);
                 format_lock_end_line_into(title, *programs, &mut line);
                 Label(line, text(WHITE, size::BODY), Modifier::empty().test_tag("lock:ends"));
                 if *cancel {

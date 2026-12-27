@@ -1,9 +1,3 @@
-//! Bounded concurrent window-capture worker pool with per-HWND in-flight skipping.
-//!
-//! Win32 `PrintWindow` is synchronous: if one application hangs its UI thread, a single capture
-//! worker would stall frame capture for every healthy sibling window. Running a bounded worker
-//! pool (default 4 threads) and skipping any HWND that already has an in-flight capture isolates
-//! hung windows to at most one worker slot while healthy siblings keep streaming smoothly.
 #![forbid(unsafe_code)]
 
 use std::collections::{HashSet, VecDeque};
@@ -29,7 +23,6 @@ struct SharedState<K, R> {
     completed: VecDeque<(K, u64, R)>,
 }
 
-/// Bounded concurrent capture pool preventing a hung sibling window from stalling healthy windows.
 pub struct CapturePool<K, R>
 where
     K: Copy + Eq + Hash + Send + 'static,
@@ -67,8 +60,6 @@ where
         Self { state, workers }
     }
 
-    /// Submits a capture job for `key` if and only if `key` is NOT already in flight and the
-    /// bounded queue has capacity. Returns `false` immediately when skipped.
     pub fn try_submit<F>(&self, key: K, seq: u64, work: F) -> bool
     where
         F: FnOnce() -> Option<R> + Send + 'static,
@@ -88,14 +79,11 @@ where
         true
     }
 
-    /// Returns `true` while a capture for `key` is currently queued or executing on a worker.
     pub fn is_in_flight(&self, key: K) -> bool {
         let (lock, _) = &*self.state;
         lock.lock().unwrap().in_flight.contains(&key)
     }
 
-    /// Non-blockingly drains completed capture results `(key, seq, result)` into a reusable
-    /// buffer, avoiding per-tick `Vec` allocation on the main loop.
     pub fn drain_completed_into(&self, out: &mut Vec<(K, u64, R)>) {
         out.clear();
         let (lock, _) = &*self.state;
@@ -103,16 +91,12 @@ where
         out.extend(st.completed.drain(..));
     }
 
-    /// Non-blockingly drains completed capture results `(key, seq, result)`.
     pub fn drain_completed(&self) -> Vec<(K, u64, R)> {
         let mut out = Vec::new();
         self.drain_completed_into(&mut out);
         out
     }
 
-    /// Removes any queued (unstarted) job and any unconsumed completed frame for `key` (e.g., on
-    /// window unmap). If a worker is already executing a capture for `key`, `in_flight` stays set
-    /// until that worker exits so callers never launch a concurrent capture for the same key.
     pub fn remove_key(&self, key: K) {
         let (lock, _) = &*self.state;
         let mut st = lock.lock().unwrap();
@@ -124,9 +108,6 @@ where
         st.completed.retain(|(k, _, _)| *k != key);
     }
 
-    /// Drops all queued (unstarted) jobs and all unconsumed completed frames (e.g., on session
-    /// lock or disconnect). Actively-executing workers remain tracked in `in_flight` until they
-    /// finish; callers discard their stale results via connection/lock epoch checks.
     pub fn clear_completed(&self) {
         let (lock, _) = &*self.state;
         let mut st = lock.lock().unwrap();
@@ -136,8 +117,6 @@ where
         st.completed.clear();
     }
 
-    /// Signals shutdown and joins all workers (non-blocking drop helper when callers unblock
-    /// any test barriers before dropping).
     pub fn shutdown(mut self) {
         self.signal_shutdown();
         for w in self.workers.drain(..) {

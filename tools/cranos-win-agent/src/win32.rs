@@ -1,12 +1,3 @@
-//! Pure-Rust Win32 FFI surface for `cranos-win-agent.exe` (zero external crates).
-//!
-//! Uses only inbox Windows DLLs (`kernel32`, `user32`, `gdi32`, `wtsapi32`, `advapi32`, `dwmapi`):
-//! - Positive unlocked interactive desktop detection (`OpenInputDesktop` + `WTSRegisterSessionNotification`)
-//! - Per-`run_id` Job Objects (`CreateJobObjectW` + `AssignProcessToJobObject`) for child attribution
-//! - Top-level & modal window discovery (`EnumWindows`, `GW_OWNER`, `IsWindowEnabled`, `SetPropW`)
-//! - Off-thread `PrintWindow(PW_RENDERFULLCONTENT)` BGRA capture into DIB sections
-//! - Targeted keyboard/pointer input (`SendInput`) and graceful cancellable `PostMessageW(WM_CLOSE)`
-
 #![cfg(windows)]
 #![allow(
     non_snake_case,
@@ -433,7 +424,6 @@ unsafe extern "system" {
     fn DwmFlush() -> LONG;
 }
 
-/// The edges of the whole window and of its seen part on the screen.
 fn window_edges(hwnd: HWND) -> Option<(Edges, Edges)> {
     let edges = |rect: RECT| [rect.left, rect.top, rect.right, rect.bottom];
     let (mut window, mut frame) = (RECT::default(), RECT::default());
@@ -459,7 +449,8 @@ const CRANOS_WIN_TOKEN_W: [u16; "CRANOS_WIN_TOKEN".len() + 1] =
 const CRANOS_RUN_ID_W: [u16; "CRANOS_RUN_ID".len() + 1] = ascii_to_utf16_nul(b"CRANOS_RUN_ID");
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend(s.encode_utf16());
     v.push(0);
     v
 }
@@ -537,7 +528,6 @@ impl SessionMonitor {
         }
     }
 
-    /// Positively verifies whether the interactive user desktop is unlocked (`Default` desktop).
     pub fn current_state(&self) -> GuestSessionState {
         if SESSION_LOGOFF.load(Ordering::Acquire) {
             return GuestSessionState::SigningOut;
@@ -627,9 +617,6 @@ impl Drop for TrackedJob {
     }
 }
 
-/// Windows has much work of its own after the clock of a container moved forward by hours, and it has one
-/// processor. So a program comes before this work. The agent takes its pictures with the priority of the
-/// program, and the thread that serves CranOS comes before both. The clock comes first, see `clock::serve`.
 pub fn come_before_programs() {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
@@ -639,7 +626,6 @@ pub fn come_before_programs() {
 
 pub struct RunTracker {
     jobs: Vec<TrackedJob>,
-    /// The processes of the programs that [`RunTracker::raise`] has seen.
     raised: HashSet<u32>,
 }
 
@@ -658,7 +644,8 @@ impl RunTracker {
         args: &[String],
         working_dir: &str,
     ) -> Result<u32, (u32, String)> {
-        let mut cmdline = String::new();
+        let cap = exe_path.len() + 2 + args.iter().map(|a| a.len() + 3).sum::<usize>();
+        let mut cmdline = String::with_capacity(cap);
         if exe_path.contains(' ') && !exe_path.starts_with('"') {
             cmdline.push('"');
             cmdline.push_str(exe_path);
@@ -723,9 +710,8 @@ impl RunTracker {
         }
     }
 
-    /// Maps every PID currently inside a tracked per-app Job Object back to its `run_id`.
-    pub fn pid_to_run_map(&self) -> HashMap<u32, u64> {
-        let mut out = HashMap::new();
+    pub fn pid_to_run_map_into(&self, out: &mut HashMap<u32, u64>) {
+        out.clear();
         // JOBOBJECT_BASIC_PROCESS_ID_LIST header is two DWORDs + array of usize PIDs.
         let mut raw = [0usize; 258];
         for tj in &self.jobs {
@@ -745,8 +731,8 @@ impl RunTracker {
                 if ok != 0 && ret_len >= 8 {
                     let hdr = raw.as_ptr().cast::<DWORD>();
                     let count = (*hdr.add(1) as usize).min(256);
-                    for i in 0..count {
-                        let pid = raw[1 + i] as u32;
+                    for &entry in &raw[1..1 + count] {
+                        let pid = entry as u32;
                         if pid != 0 {
                             out.insert(pid, tj.run_id);
                         }
@@ -754,11 +740,8 @@ impl RunTracker {
                 }
             }
         }
-        out
     }
 
-    /// Windows gives a new process of a program the normal priority again. The agent raises each one once, so a
-    /// program can choose another priority for its processes.
     pub fn raise(&mut self, pid_to_run: &HashMap<u32, u64>) {
         self.raised.retain(|pid| pid_to_run.contains_key(pid));
         for &pid in pid_to_run.keys() {
@@ -782,9 +765,8 @@ impl RunTracker {
         }
     }
 
-    /// Reaps exited runs whose root process & Job Object have zero live processes left.
-    pub fn reap_exited(&mut self) -> Vec<(u64, i32)> {
-        let mut exited = Vec::new();
+    pub fn reap_exited_into(&mut self, exited: &mut Vec<(u64, i32)>) {
+        exited.clear();
         let mut i = 0;
         while i < self.jobs.len() {
             let mut code: DWORD = STILL_ACTIVE;
@@ -812,7 +794,6 @@ impl RunTracker {
                 i += 1;
             }
         }
-        exited
     }
 }
 
@@ -893,27 +874,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     TRUE
 }
 
-/// Enumerates visible top-level and dialog windows belonging to CranOS-managed runs.
-///
-/// Attribution order:
-/// 1. Live per-`run_id` Job Object PID map (`pid_to_run`).
-/// 2. Persisted `CRANOS_RUN_ID` HWND property (survives a fresh helper process restart when
-///    `pid_to_run` starts empty!).
-/// 3. Owner HWND's live/persisted `run_id` (for owned modal/helper dialogs).
-///
-/// Unrelated desktop windows (`run_id == 0`) are excluded unless `include_unmanaged` is explicitly
-/// requested for diagnostics.
-pub fn enumerate_visible_windows(
+pub fn enumerate_visible_windows_into(
     pid_to_run: &HashMap<u32, u64>,
     include_unmanaged: bool,
-) -> Vec<DiscoveredWin> {
-    let mut hwnds: Vec<HWND> = Vec::new();
+    hwnds: &mut Vec<HWND>,
+    out: &mut Vec<DiscoveredWin>,
+) {
+    hwnds.clear();
+    out.clear();
     unsafe {
-        let _ = EnumWindows(enum_windows_cb, (&mut hwnds as *mut Vec<HWND>) as LPARAM);
+        let _ = EnumWindows(enum_windows_cb, (hwnds as *mut Vec<HWND>) as LPARAM);
     }
     let self_pid = unsafe { GetCurrentProcessId() };
-    let mut out = Vec::new();
-    for hwnd in hwnds {
+    for &hwnd in hwnds.iter() {
         unsafe {
             // Keep minimized (`IsIconic`) managed windows enumerated so their Dock task entry
             // stays alive and clicking it can invoke `ShowWindow(SW_RESTORE)` via `EV_FOCUS`;
@@ -1041,13 +1014,8 @@ pub fn enumerate_visible_windows(
             });
         }
     }
-    out
 }
 
-/// Captures a single HWND synchronously into a top-down 32-bit BGRA DIB section, hashes pixels
-/// with raw `(width, height)` directly in place (skipping unchanged frames with zero allocation
-/// while preserving equal-area resizes), and runs wire encoding off the main input loop inside
-/// [`cranos_win_agent::capture_pool::CapturePool`] worker threads.
 pub fn capture_and_encode_window(
     hwnd_raw: u64,
     last_frame_sig: Option<FrameSignature>,
@@ -1228,7 +1196,6 @@ fn move_cursor_window_local(hwnd: HWND, x: u32, y: u32, sent_w: u32, sent_h: u32
     }
 }
 
-/// Maps Linux evdev keycode (used uniformly by CranOS) to IBM AT Set-1 scan code + extended bit.
 fn evdev_to_scancode(code: u32) -> Option<(WORD, bool)> {
     match code {
         1..=88 => Some((code as WORD, false)),
@@ -1420,8 +1387,6 @@ pub fn dispatch_win_event(
     outcome
 }
 
-/// Releases any pending modifier evdev keys globally via `SendInput(KEYEVENTF_KEYUP)` without
-/// changing foreground focus (used when a window unmaps or the gateway disconnects mid-burst).
 pub fn release_modifier_keys(codes: &[u32]) {
     for &code in codes {
         let Some((scan, ext)) = evdev_to_scancode(code) else {
@@ -1449,8 +1414,6 @@ pub fn release_modifier_keys(codes: &[u32]) {
     }
 }
 
-/// Per-session named Win32 mutex preventing duplicate interactive `cranos-win-agent.exe`
-/// instances across logon autostart and manual troubleshooting runs.
 pub struct SingleInstanceGuard {
     handle: HANDLE,
 }
@@ -1483,7 +1446,6 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Attaches stdout/stderr to the parent console when launched interactively with `--console`.
 pub fn attach_parent_console() -> bool {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }

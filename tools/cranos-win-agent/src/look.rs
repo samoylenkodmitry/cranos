@@ -1,7 +1,3 @@
-//! Shows the look of the desktop, dark or light, to the programs of Windows.
-//!
-//! CranOS names its look before the first program starts and at each change. The values are those of the
-//! Windows settings for colors. Windows keeps them in this container only.
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 
@@ -54,7 +50,6 @@ unsafe extern "system" {
     ) -> isize;
 }
 
-/// Returns whether the setting had another value.
 fn set(key: &[u16], name: &[u16], wanted: u32) -> bool {
     let (mut now, mut size) = (0_u32, 4_u32);
     let read = unsafe {

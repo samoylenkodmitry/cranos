@@ -1,5 +1,3 @@
-//! Framed binary wire protocol shared with `cranos-runtime::win_agent_proto` and
-//! `cranos-runtime::window_protocol_v2` (zero external dependencies).
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -16,8 +14,6 @@ pub const WIN_FRAME_V2_HEADER_BYTES: usize = FRAME_HDR_BYTES + WIN_FRAME_V2_PREF
 pub const MAX_QUEUED_TX_FRAME_BYTES: usize = 16 * 1024 * 1024 + WIN_FRAME_V2_HEADER_BYTES;
 pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PIXEL_PAYLOAD: usize = 16 * 1024 * 1024;
-/// Maximum pixel payload bytes that keep both `MSG_WIN_FRAME` (`32 + data.len()`) and
-/// `MSG_WIN_FRAME_V2` (`36 + data.len()`) within `MAX_PIXEL_PAYLOAD`.
 pub const MAX_WIN_FRAME_DATA_BYTES: usize = MAX_PIXEL_PAYLOAD - WIN_FRAME_V2_PREFIX_BYTES;
 
 pub const CAP_TRUSTED_GUEST_SESSION: u32 = 1 << 0;
@@ -50,7 +46,6 @@ pub const MSG_HEARTBEAT_ACK: u16 = 12;
 pub const MSG_WIN_FRAME_V2: u16 = 13;
 pub const MSG_LOOK: u16 = 14;
 
-/// Bit offset of the 32-bit resize request number inside `WinEvent.state_flags` (`r10`).
 pub const REQUEST_SHIFT: u32 = 32;
 
 pub const META_OP_MAP: u32 = 1;
@@ -80,13 +75,6 @@ pub const EV_POINTER_LEAVE: u16 = 10;
 pub const WIN32_MOUSEEVENTF_WHEEL: u32 = 0x0800;
 pub const WIN32_MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 
-/// Translates CranOS `WHEEL` event `(a, b)` into Win32 `(MOUSEEVENTF_WHEEL|HWHEEL, delta)`.
-///
-/// Matches `live_window::pointer_v2_targeted_wheel` & `wl_headless.c`:
-/// - `a = 4`: vertical scroll up (`+120 * count`)
-/// - `a = 5`: vertical scroll down (`-120 * count`)
-/// - `a = 6`: horizontal scroll left (`-120 * count`)
-/// - `a = 7`: horizontal scroll right (`+120 * count`)
 pub fn translate_wheel_event(a: u32, b: u32) -> Option<(u32, i32)> {
     let count = b.clamp(1, 32) as i32;
     match a {
@@ -197,8 +185,6 @@ fn write_frame_hdr(dst: &mut [u8], msg_type: u16, payload_len: usize) {
     dst[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
 }
 
-/// Encodes a `MSG_HELLO` control frame directly into `out` in a single pass without intermediate
-/// payload allocation.
 pub fn encode_hello_into(
     out: &mut Vec<u8>,
     win_session_id: u32,
@@ -254,7 +240,6 @@ pub fn encode_hello(
     out
 }
 
-/// Encodes `MSG_SESSION_STATE` into a stack-resident 24-byte frame with zero heap allocation.
 #[inline]
 pub fn encode_session_state_bytes(
     state: GuestSessionState,
@@ -277,7 +262,6 @@ pub fn encode_session_state(
     encode_session_state_bytes(state, win_session_id, user_sid_hash).to_vec()
 }
 
-/// Encodes `MSG_WIN_META` into a stack-resident 240-byte frame with zero heap allocation.
 #[inline]
 pub fn encode_win_meta_bytes(
     meta: &WindowMetaV2,
@@ -296,8 +280,6 @@ pub fn encode_win_meta(meta: &WindowMetaV2, proof: WindowContinuityProof) -> Vec
     encode_win_meta_bytes(meta, proof).to_vec()
 }
 
-/// Stack-allocated outbound pixel-frame header supporting both legacy `MSG_WIN_FRAME` (40 bytes)
-/// and request-numbered `MSG_WIN_FRAME_V2` (44 bytes) without per-frame heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinFrameHeader {
     bytes: [u8; WIN_FRAME_V2_HEADER_BYTES],
@@ -474,7 +456,6 @@ pub fn encode_win_frame_v2(
     out
 }
 
-/// Encodes `MSG_LAUNCH_RESULT` (started) into a stack-resident 32-byte frame.
 #[inline]
 pub fn encode_launch_started_bytes(
     req_id: u64,
@@ -494,7 +475,6 @@ pub fn encode_launch_started(req_id: u64, run_id: u64, pid: u32) -> Vec<u8> {
     encode_launch_started_bytes(req_id, run_id, pid).to_vec()
 }
 
-/// Encodes `MSG_LAUNCH_RESULT` (failed) directly into `out` with zero intermediate payload `Vec`.
 pub fn encode_launch_failed_into(
     out: &mut Vec<u8>,
     req_id: u64,
@@ -520,12 +500,11 @@ pub fn encode_launch_failed_into(
 }
 
 pub fn encode_launch_failed(req_id: u64, run_id: u64, code: u32, message: &str) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(FRAME_HDR_BYTES + 24 + 4 + message.len());
     encode_launch_failed_into(&mut out, req_id, run_id, code, message);
     out
 }
 
-/// Encodes `MSG_RUN_EXITED` into a stack-resident 20-byte frame.
 #[inline]
 pub fn encode_run_exited_bytes(run_id: u64, exit_code: i32) -> [u8; FRAME_HDR_BYTES + 12] {
     let mut out = [0u8; FRAME_HDR_BYTES + 12];
@@ -539,7 +518,6 @@ pub fn encode_run_exited(run_id: u64, exit_code: i32) -> Vec<u8> {
     encode_run_exited_bytes(run_id, exit_code).to_vec()
 }
 
-/// Encodes a clock heartbeat frame into a stack-resident 16-byte buffer.
 #[inline]
 pub fn encode_clock_bytes(millis: u64) -> [u8; FRAME_HDR_BYTES + 8] {
     let mut out = [0u8; FRAME_HDR_BYTES + 8];
@@ -548,12 +526,10 @@ pub fn encode_clock_bytes(millis: u64) -> [u8; FRAME_HDR_BYTES + 8] {
     out
 }
 
-/// Tells the clock of this Windows in milliseconds since 1970.
 pub fn encode_clock(millis: u64) -> Vec<u8> {
     encode_clock_bytes(millis).to_vec()
 }
 
-/// Encodes a heartbeat acknowledgement frame into a stack-resident 16-byte buffer.
 #[inline]
 pub fn encode_heartbeat_ack_bytes(millis: u64) -> [u8; FRAME_HDR_BYTES + 8] {
     let mut out = [0u8; FRAME_HDR_BYTES + 8];
@@ -566,8 +542,6 @@ pub fn encode_heartbeat_ack(millis: u64) -> Vec<u8> {
     encode_heartbeat_ack_bytes(millis).to_vec()
 }
 
-/// Bounded zero-bounds-check RLE encoder writing directly into `out`, returning `false` as soon
-/// as encoded output would exceed `max_bytes`.
 #[inline]
 pub fn encode_rle_bgra_bounded_into(bgra: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> bool {
     out.clear();
@@ -602,7 +576,6 @@ pub fn encode_rle_bgra_bounded_into(bgra: &[u8], max_bytes: usize, out: &mut Vec
     true
 }
 
-/// Encodes tightly packed BGRA8 pixels directly into `out` reusing capacity.
 #[inline]
 pub fn encode_rle_bgra_into(bgra: &[u8], out: &mut Vec<u8>) {
     let _ = encode_rle_bgra_bounded_into(bgra, usize::MAX, out);
@@ -613,20 +586,12 @@ fn encode_rle_bgra_bounded(bgra: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     encode_rle_bgra_bounded_into(bgra, max_bytes, &mut out).then_some(out)
 }
 
-/// Encodes tightly packed BGRA8 pixels into bounded 5-byte RLE spans `[count-1, B, G, R, A]`.
 pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_rle_bgra_into(bgra, &mut out);
     out
 }
 
-/// Returns the deterministic transmitted raster dimensions `(wire_w, wire_h)` for a given raw
-/// Win32 window capture size `(raw_w, raw_h)`.
-///
-/// Depends strictly on `(raw_w, raw_h)` — NEVER on pixel compressibility — so switching between
-/// solid and noisy/alternating content never changes window geometry or shifts pointer offsets.
-/// Any window whose raw BGRA buffer fits inside `MAX_WIN_FRAME_DATA_BYTES` (16 MiB - 32) stays
-/// 1:1 exact; larger windows halve via `div_ceil(2)` until raw bytes fit within the cap.
 pub fn wire_raster_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
     if raw_w == 0 || raw_h == 0 {
         return None;
@@ -644,8 +609,6 @@ pub fn wire_raster_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
     None
 }
 
-/// 2×2 box-average downsampler writing directly into `out` reusing capacity, with a branchless
-/// division-free `(a + b + c + d + 2) >> 2` interior loop and exact rounding on odd edges.
 pub fn downsample_bgra_box2x2_into(
     width: u32,
     height: u32,
@@ -723,17 +686,12 @@ pub fn downsample_bgra_box2x2_into(
     (nw as u32, nh as u32)
 }
 
-/// 2×2 box-average downsampler (rounding half-up, handling odd trailing columns/rows by averaging
-/// only in-bounds source pixels so 1-px hairlines and alternating lines are retained).
 pub fn downsample_bgra_box2x2(width: u32, height: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
     let mut out = Vec::new();
     let (nw, nh) = downsample_bgra_box2x2_into(width, height, src, &mut out);
     (nw, nh, out)
 }
 
-/// Selects a deterministic, bounded wire frame guaranteed to satisfy
-/// `WIN_FRAME_PREFIX_BYTES + data.len() <= MAX_PIXEL_PAYLOAD` while keeping transmitted raster
-/// dimensions invariant across solid vs noisy pixel content.
 pub fn select_wire_frame(
     width: u32,
     height: u32,
@@ -779,9 +737,6 @@ fn scale_axis_inclusive(v: u32, src_len: u32, dst_len: u32) -> i32 {
     scaled.min(u64::from(dst_len - 1)) as i32
 }
 
-/// Maps a host `MOTION (ev_x, ev_y)` coordinate in transmitted frame space `(sent_w, sent_h)`
-/// back into the live Win32 window rectangle `(win_w, win_h)`, preserving edges and centers
-/// accurately on both even and odd dimensions (and staying exact 1:1 when unscaled).
 pub fn map_motion_to_window_offset(
     ev_x: u32,
     ev_y: u32,
@@ -816,9 +771,6 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Word-chunked 64-bit pixel-buffer hash seeded with `(width, height, byte_len)` for fast
-/// unchanged-frame detection (~8× faster than byte-wise FNV-1a at `opt-level = "z"` while
-/// distinguishing equal-area aspect-ratio resizes like `800×600` vs `600×800` with identical bytes).
 pub fn hash_bgra_frame(width: u32, height: u32, bytes: &[u8]) -> u64 {
     let dims = (u64::from(width) << 32) | u64::from(height);
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ dims;
@@ -840,11 +792,8 @@ pub fn hash_bgra_frame(width: u32, height: u32, bytes: &[u8]) -> u64 {
     h
 }
 
-/// Exact raw-capture frame identity `(raw_width, raw_height, content_hash)` used to skip
-/// unchanged captures without suppressing equal-area resizes or downsampled repeats.
 pub type FrameSignature = (u32, u32, u64);
 
-/// Worker-encoded frame ready for zero-copy enqueue into [`OutboundTxQueue`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedFrame {
     pub raw_width: u32,
@@ -862,8 +811,6 @@ impl EncodedFrame {
     }
 }
 
-/// Hashes raw BGRA pixels with `(width, height)`, skips unchanged captures with zero allocation
-/// when `last_sig == Some((width, height, hash))`, and runs deterministic wire encoding otherwise.
 pub fn encode_changed_frame(
     width: u32,
     height: u32,
@@ -894,7 +841,6 @@ pub fn encode_changed_frame(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostFrame {
-    /// A message that this agent does not know.
     Unknown,
     HelloAck {
         agent_gen: u64,
@@ -928,7 +874,6 @@ pub enum HostFrame {
     HeartbeatAck {
         millis: u64,
     },
-    /// The desktop is dark or light. It comes before the first program and at each change.
     Look {
         dark: bool,
     },
@@ -997,8 +942,6 @@ impl HostFrameDecoder {
         self.buf.extend_from_slice(chunk);
     }
 
-    /// The next message, or `None` until the rest of it is there. A message of an unknown type is
-    /// [`HostFrame::Unknown`], because a newer CranOS can send one to an older agent.
     pub fn pop(&mut self) -> Result<Option<HostFrame>, &'static str> {
         let avail = self.buf.len().saturating_sub(self.read_off);
         if avail < FRAME_HDR_BYTES {
@@ -1114,12 +1057,6 @@ impl HostFrameDecoder {
     }
 }
 
-/// Returns `true` when an incoming targeted `EV_KEY` key-down should re-assert Win32 foreground
-/// focus on `target_hwnd` before synthesizing `SendInput(KEYBDINPUT)`.
-///
-/// Preserves transient owned popups/flyouts (`fg_owner_hwnd == target_hwnd`) while recovering from
-/// Windows's cross-process foreground lock or post-modal focus handoff lag when another top-level
-/// window (or desktop) holds Win32 foreground.
 pub fn should_refocus_before_key(
     target_hwnd: u64,
     fg_hwnd: u64,
@@ -1139,7 +1076,6 @@ pub struct AgentCliOptions {
     pub addr: String,
     pub include_unmanaged: bool,
     pub attach_console: bool,
-    /// Windows starts this process as a service, see `clock`.
     pub service: bool,
     pub log_path: Option<String>,
     pub mod_release_dwell_ms: u64,
@@ -1158,8 +1094,6 @@ impl Default for AgentCliOptions {
     }
 }
 
-/// Parses `cranos-win-agent.exe` CLI flags (`--addr`, `--include-unmanaged`, `--console`, `--service`, `--log`,
-/// `--mod-release-dwell-ms`).
 pub fn parse_cli_args<I, S>(args: I) -> AgentCliOptions
 where
     I: IntoIterator<Item = S>,
@@ -1217,7 +1151,6 @@ where
 pub const MAX_QUEUED_WIN_EVENTS: usize = 4096;
 pub const DEFAULT_EVENT_BATCH_LIMIT: usize = 32;
 
-/// Returns `true` when `evdev_code` is a Linux evdev modifier key (Shift, Ctrl, Alt, Meta).
 pub const fn is_modifier_evdev_key(evdev_code: u32) -> bool {
     modifier_bit(evdev_code) != 0
 }
@@ -1237,8 +1170,6 @@ const fn modifier_bit(evdev_code: u32) -> u8 {
     }
 }
 
-/// Encodes a compile-time ASCII byte literal into a NUL-terminated UTF-16 array with zero heap
-/// allocation.
 #[inline]
 pub const fn ascii_to_utf16_nul<const N: usize>(ascii: &[u8]) -> [u16; N] {
     let mut out = [0u16; N];
@@ -1250,8 +1181,6 @@ pub const fn ascii_to_utf16_nul<const N: usize>(ascii: &[u8]) -> [u16; N] {
     out
 }
 
-/// Compares a UTF-16 code-unit slice against an ASCII byte slice case-insensitively with zero
-/// heap allocation.
 #[inline]
 pub fn utf16_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
     if wide.len() != ascii.len() {
@@ -1265,7 +1194,6 @@ pub fn utf16_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
     true
 }
 
-/// Compares a UTF-16 code-unit slice against an exact ASCII byte slice with zero heap allocation.
 #[inline]
 pub fn utf16_eq_ascii(wide: &[u16], ascii: &[u8]) -> bool {
     if wide.len() != ascii.len() {
@@ -1279,8 +1207,6 @@ pub fn utf16_eq_ascii(wide: &[u16], ascii: &[u8]) -> bool {
     true
 }
 
-/// Returns `true` when `wide` matches one of the Windows shell chrome window classes excluded
-/// from CranOS window enumeration, performing zero heap allocations.
 #[inline]
 pub fn is_ignored_shell_class_utf16(wide: &[u16]) -> bool {
     const IGNORED: [&[u8]; 8] = [
@@ -1301,7 +1227,6 @@ pub fn is_ignored_shell_class_utf16(wide: &[u16]) -> bool {
     false
 }
 
-/// Returns the filename suffix of a UTF-16 Windows/POSIX path without allocating the full path.
 #[inline]
 pub fn utf16_basename_slice(path: &[u16]) -> &[u16] {
     let mut idx = path.len();
@@ -1314,7 +1239,6 @@ pub fn utf16_basename_slice(path: &[u16]) -> &[u16] {
     path
 }
 
-/// Formats `[{elapsed_ms:>8}ms] {msg}` directly into `out` without `core::fmt`.
 #[inline]
 pub fn format_log_line_into(out: &mut String, elapsed_ms: u128, msg: &str) {
     out.clear();
@@ -1364,13 +1288,6 @@ impl QueuedWinEvent {
     }
 }
 
-/// Per-window resize-request acknowledgement tracker for `CAP_FRAME_REQUEST`.
-///
-/// Tracks the newest non-zero resize request already applied via `SetWindowPos` on the active
-/// connection (`applied`) and whether a post-apply capture carrying that exact request number has
-/// been accepted into [`OutboundTxQueue`] (`acked`). Keeping `applied` persistent after enqueue
-/// guarantees that if a later changed frame replaces an unsent forced reply in `OutboundTxQueue`
-/// under TX backpressure, the replacement frame still carries `applied` to the receiver.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResizeAckTracker {
     applied: u32,
@@ -1385,16 +1302,11 @@ impl ResizeAckTracker {
         }
     }
 
-    /// Resets state on disconnect, session lock, or surviving-window reconnect (`WinMapped`),
-    /// matching the host retiring open resize requests on those transitions.
     pub fn reset(&mut self) {
         self.applied = 0;
         self.acked = 0;
     }
 
-    /// Records that an `EV_RESIZE` carrying `state_flags` has just been applied to the Win32
-    /// window. Zero request numbers (focus corrections or old hosts) never erase a newer applied
-    /// request.
     pub fn record_applied_state_flags(&mut self, state_flags: u64) {
         let req = (state_flags >> REQUEST_SHIFT) as u32;
         if req != 0 {
@@ -1405,24 +1317,18 @@ impl ResizeAckTracker {
         }
     }
 
-    /// Request number to snapshot at capture submission time (strictly AFTER `SetWindowPos`).
     pub const fn applied_request(&self) -> u32 {
         self.applied
     }
 
-    /// Returns `true` while an applied resize still needs a post-apply frame accepted by TX.
     pub const fn needs_ack(&self) -> bool {
         self.applied != 0 && self.acked != self.applied
     }
 
-    /// Returns `true` when a completed capture stamped with `captured_request` MUST NOT be skipped
-    /// as unchanged because it answers the still-unacknowledged applied resize.
     pub const fn should_force_send(&self, captured_request: u32) -> bool {
         self.needs_ack() && captured_request == self.applied
     }
 
-    /// Marks the applied resize acknowledged ONLY when `captured_request` matches `self.applied`
-    /// and [`OutboundTxQueue::enqueue_win_frame`] accepted the frame.
     pub fn record_enqueued(&mut self, captured_request: u32) {
         if captured_request != 0 && captured_request == self.applied {
             self.acked = captured_request;
@@ -1430,22 +1336,10 @@ impl ResizeAckTracker {
     }
 }
 
-/// Ordered inbound event queue that:
-/// 1. Preserves strict FIFO order across pointer, focus, close, and keyboard events.
-/// 2. Coalesces adjacent zero-gap redundant `[Modifier UP, same Modifier DOWN]` pairs on the exact
-///    same `(local_win_id, host_token)` (turning rapid per-character Shift flaps into held spans).
-/// 3. Splits modifier-state transitions across 4 ms event-loop ticks whenever non-modifier keys
-///    were already dispatched in the same tick, preventing `Shift UP` / `Ctrl UP` / `Shift DOWN`
-///    from racing ahead of WinUI / RichEdit message queues reading live modifier state.
 #[derive(Clone, Debug, Default)]
 pub struct WinEventQueue {
     queue: VecDeque<QueuedWinEvent>,
-    /// Tracks `(local_win_id, evdev_mod_code)` currently held in Win32 via `SendInput` so an
-    /// unexpected window unmap or TCP disconnect mid-burst never leaves a modifier stuck down.
     dispatched_mods: Vec<(u32, u32)>,
-    /// Timestamp of the last dispatched non-modifier key `(local_win_id, host_token, when)` used
-    /// to anchor an optional non-blocking modifier-release dwell without extending on repeated
-    /// polls.
     last_non_mod_key_dispatch: Option<(u32, u64, Instant)>,
 }
 
@@ -1466,15 +1360,6 @@ impl WinEventQueue {
         self.queue.len()
     }
 
-    /// Records the outcome of an actually-attempted `SendInput` for a key event on
-    /// `(local_win_id, host_token)` at completion timestamp `completed_at`.
-    /// - Failed or skipped dispatches (`!succeeded`) never alter held modifier state and never
-    ///   arm or extend `last_non_mod_key_dispatch`.
-    /// - Successful modifier presses/releases update `dispatched_mods` (and a successful release
-    ///   clears any pending dwell anchor for that target).
-    /// - Successful non-modifier key dispatches anchor `last_non_mod_key_dispatch` to
-    ///   `completed_at` so any opt-in modifier-release dwell measures real post-`SendInput` hold
-    ///   time rather than batch dequeue time.
     pub fn record_key_dispatch_at(
         &mut self,
         local_win_id: u32,
@@ -1501,12 +1386,6 @@ impl WinEventQueue {
         }
     }
 
-    /// Records the outcome of an actually-attempted `SendInput` for a modifier key on
-    /// `local_win_id`. Only a confirmed successful `SendInput` updates the held modifier set:
-    /// - Successful key-down (`pressed && succeeded`) adds `(local_win_id, evdev_code)`.
-    /// - Successful key-up (`!pressed && succeeded`) clears `(local_win_id, evdev_code)`.
-    /// - Failed key-up (`!pressed && !succeeded`) intentionally preserves the held bit so a
-    ///   subsequent window unmap, session lock, or disconnect still releases the stuck modifier.
     pub fn record_modifier_dispatch(
         &mut self,
         local_win_id: u32,
@@ -1527,8 +1406,6 @@ impl WinEventQueue {
         }
     }
 
-    /// Clears all queued events on disconnect or session lock and writes deduplicated modifier
-    /// key-up evdev codes into `out` reusing capacity.
     pub fn take_all_modifier_releases_into(&mut self, out: &mut Vec<u32>) {
         out.clear();
         self.last_non_mod_key_dispatch = None;
@@ -1543,41 +1420,55 @@ impl WinEventQueue {
                 out.push(code);
             }
         }
-        let mut undispatched_downs: Vec<(u32, u32)> = Vec::new();
+        let mut inline_downs = [(0u32, 0u8); 16];
+        let mut inline_len = 0usize;
+        let mut extra_downs: Vec<(u32, u8)> = Vec::new();
         for ev in self.queue.drain(..) {
             let bit = if ev.kind == EV_KEY {
                 modifier_bit(ev.a)
             } else {
                 0
             };
-            if bit != 0 {
-                if ev.b != 0 {
-                    if !undispatched_downs.contains(&(ev.local_win_id, ev.a)) {
-                        undispatched_downs.push((ev.local_win_id, ev.a));
-                    }
-                } else if !undispatched_downs.contains(&(ev.local_win_id, ev.a)) {
-                    if (out_mask & bit) == 0 {
-                        out_mask |= bit;
-                        out.push(ev.a);
-                    }
+            if bit == 0 {
+                continue;
+            }
+            let mask = if let Some((_, m)) = inline_downs[..inline_len]
+                .iter_mut()
+                .find(|(w, _)| *w == ev.local_win_id)
+            {
+                Some(m)
+            } else if let Some((_, m)) = extra_downs.iter_mut().find(|(w, _)| *w == ev.local_win_id)
+            {
+                Some(m)
+            } else {
+                None
+            };
+            if ev.b != 0 {
+                if let Some(m) = mask {
+                    *m |= bit;
+                } else if inline_len < inline_downs.len() {
+                    inline_downs[inline_len] = (ev.local_win_id, bit);
+                    inline_len += 1;
                 } else {
-                    undispatched_downs.retain(|&(w, c)| !(w == ev.local_win_id && c == ev.a));
+                    extra_downs.push((ev.local_win_id, bit));
                 }
+            } else if let Some(m) = mask
+                && (*m & bit) != 0
+            {
+                *m &= !bit;
+            } else if (out_mask & bit) == 0 {
+                out_mask |= bit;
+                out.push(ev.a);
             }
         }
     }
 
-    /// Clears all queued events on disconnect or session lock and returns deduplicated modifier
-    /// key-up evdev codes for all currently-held dispatched modifiers (plus any queued bare
-    /// releases not preceded by an undispatched press in the same queue).
     pub fn take_all_modifier_releases(&mut self) -> Vec<u32> {
         let mut releases = Vec::new();
         self.take_all_modifier_releases_into(&mut releases);
         releases
     }
 
-    /// Removes queued events for an unmapped window and writes deduplicated modifier key-up
-    /// evdev codes into `out` with zero temporary heap allocation.
     pub fn take_window_modifier_releases_into(&mut self, local_win_id: u32, out: &mut Vec<u32>) {
         out.clear();
         if self
@@ -1631,9 +1522,6 @@ impl WinEventQueue {
         }
     }
 
-    /// Removes queued events for an unmapped window and returns deduplicated modifier key-up
-    /// evdev codes (held for that window or bare-queued for it, excluding modifiers still held by
-    /// a surviving window) so global Win32 modifier state never sticks when a window closes.
     pub fn take_window_modifier_releases(&mut self, local_win_id: u32) -> Vec<u32> {
         let mut candidates = Vec::new();
         self.take_window_modifier_releases_into(local_win_id, &mut candidates);
@@ -1693,13 +1581,10 @@ impl WinEventQueue {
         self.queue.push_back(ev);
     }
 
-    /// Pops one tick's ordered batch (at most `max_events`) with zero extra modifier-release dwell.
     pub fn pop_tick_batch(&mut self, max_events: usize) -> Vec<QueuedWinEvent> {
         self.pop_tick_batch_at(max_events, Instant::now(), Duration::ZERO)
     }
 
-    /// Pops one tick's ordered batch (at most `max_events`) into reusable `out` at timestamp `now`,
-    /// performing zero steady-state heap allocation.
     pub fn pop_tick_batch_into(
         &mut self,
         max_events: usize,
@@ -1788,9 +1673,6 @@ impl WinEventQueue {
         }
     }
 
-    /// Pops one tick's ordered batch (at most `max_events`) at timestamp `now`, honoring an
-    /// optional non-blocking `mod_release_dwell` anchored strictly at the last non-modifier key
-    /// dispatch on the same `(local_win_id, host_token)`.
     pub fn pop_tick_batch_at(
         &mut self,
         max_events: usize,
@@ -1803,8 +1685,6 @@ impl WinEventQueue {
     }
 }
 
-/// Appends `line` (ensuring a trailing `\n`) directly onto `buf` in-place while bounding byte
-/// length `<= max_bytes` without allocating a second `String`.
 pub fn append_bounded_log_into(buf: &mut String, line: &str, max_bytes: usize) {
     if max_bytes == 0 {
         buf.clear();
@@ -1834,9 +1714,6 @@ pub fn append_bounded_log_into(buf: &mut String, line: &str, max_bytes: usize) {
     buf.drain(..drop_prefix);
 }
 
-/// Appends `line` (ensuring a trailing `\n`) to `existing` while keeping the resulting byte count
-/// `<= max_bytes` by trimming whole leading lines (or tail UTF-8 bytes when a single line exceeds
-/// `max_bytes`).
 pub fn append_bounded_log(existing: &str, line: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
@@ -1908,16 +1785,6 @@ impl TxPayload {
     }
 }
 
-/// Cursor-indexed non-blocking outbound wire queue with control-frame priority and bounded
-/// per-window latest-only pixel frame replacement.
-///
-/// - Eliminates `O(N)` `Vec::drain(..n)` shifts on partial TCP writes (`O(1)` offset advance).
-/// - Streams pixel frames zero-copy from their 40- or 44-byte wire header + worker-encoded payload.
-/// - Stores control frames `<= 48` bytes inline without heap allocation (`push_control_slice`).
-/// - Never splits or drops an already-started `in_flight` TCP frame (preserving wire framing
-///   across session lock, window unmap, and backpressure).
-/// - Keeps at most one unsent pixel frame per `local_win_id` (updated in place to preserve FIFO
-///   fairness across sibling windows) within `max_queued_frame_bytes`.
 pub struct OutboundTxQueue {
     in_flight: Option<(TxPayload, usize)>,
     control: VecDeque<ControlBuf>,
@@ -1941,8 +1808,6 @@ impl OutboundTxQueue {
         }
     }
 
-    /// Enqueues a control frame from a slice, storing frames `<= 48` bytes inline with zero heap
-    /// allocation (e.g., stream magic, heartbeats, clock sync, session state, run exit, launch ack).
     #[inline]
     pub fn push_control_slice(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
@@ -1966,10 +1831,6 @@ impl OutboundTxQueue {
         }
     }
 
-    /// Enqueues a worker-encoded pixel frame for `local_win_id`, replacing any older unsent frame
-    /// for the same window in place so sibling windows are never starved and stale pixel memory
-    /// stays bounded. Returns `false` if accepting the frame would exceed `max_queued_frame_bytes`
-    /// (leaving any previously queued frame intact so callers retain their old `last_frame_hash`).
     pub fn enqueue_win_frame(
         &mut self,
         local_win_id: u32,
@@ -2001,8 +1862,6 @@ impl OutboundTxQueue {
         true
     }
 
-    /// Drops any unsent queued pixel frame for `local_win_id` (e.g., on window unmap) without
-    /// disturbing sibling windows or any already-started `in_flight` TCP frame.
     pub fn drop_window_frames(&mut self, local_win_id: u32) -> usize {
         let before = self.frames.len();
         let mut dropped_bytes = 0usize;
@@ -2018,8 +1877,6 @@ impl OutboundTxQueue {
         before - self.frames.len()
     }
 
-    /// Drops all unsent queued pixel frames (e.g., on session lock) while preserving control
-    /// frames and any already-started `in_flight` wire boundary.
     pub fn clear_frames(&mut self) -> usize {
         let count = self.frames.len();
         self.frames.clear();
@@ -2039,13 +1896,6 @@ impl OutboundTxQueue {
         self.in_flight.is_none() && self.control.is_empty() && self.frames.is_empty()
     }
 
-    /// Writes up to `max_bytes` non-blockingly into `writer`, draining priority control frames
-    /// ahead of queued pixel frames once any `in_flight` frame completes.
-    ///
-    /// Invariant: an item moves into `in_flight` ONLY after `writer.write` accepts at least one
-    /// byte (`1 <= offset < len`). An immediate zero-progress `WouldBlock` leaves queued frames in
-    /// `self.frames` with their `local_win_id` and byte accounting intact so lock, unmap, in-place
-    /// replacement, cap enforcement, and control priority still apply until byte 0 hits the wire.
     pub fn flush_nonblocking<W: std::io::Write>(
         &mut self,
         writer: &mut W,

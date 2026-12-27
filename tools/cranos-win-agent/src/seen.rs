@@ -1,15 +1,7 @@
-//! The part of a window that a person sees.
-//!
-//! Windows gives a window an invisible strip on its left, right and lower side, about 7 pixels wide, that
-//! takes the mouse for a change of the size. The picture of a window has this strip in black. So CranOS gets
-//! only the part inside of it, and all sizes and places of the desktop mean this part.
 #![forbid(unsafe_code)]
 
-/// The edges in pixels: left, top, right and lower one.
 pub type Edges = [i32; 4];
 
-/// The seen part of the whole window. `frame` comes from the window manager of Windows. It is unknown for a
-/// window without this manager, and it can be older than `window` during a change of the size.
 #[inline]
 pub fn seen_part(window: Edges, frame: Option<Edges>) -> Edges {
     let Some(frame) = frame else { return window };
@@ -26,11 +18,8 @@ pub fn seen_part(window: Edges, frame: Option<Edges>) -> Edges {
     }
 }
 
-/// Windows can give a black picture of a new window before it has put the window together. The agent waits for
-/// this many turns of the screen at most, because a program can also be black.
 pub const BLACK_TURNS: u32 = 3;
 
-/// A pixel has 4 bytes. The last one has no colour.
 #[inline]
 pub fn is_black(pixels: &[u8]) -> bool {
     const RGB_PAIR_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
@@ -46,15 +35,12 @@ pub fn is_black(pixels: &[u8]) -> bool {
     true
 }
 
-/// The size of the whole window for a wanted size of its seen part.
 #[inline]
 pub fn whole_size(window: Edges, seen: Edges, wanted: (i32, i32)) -> (i32, i32) {
     let strip = |low: usize| (window[low + 2] - window[low]) - (seen[low + 2] - seen[low]);
     (wanted.0 + strip(0), wanted.1 + strip(1))
 }
 
-/// Moves the seen part to the start of the picture and returns it. A pixel has 4 bytes, and `pixels` has the
-/// whole window.
 #[inline]
 pub fn cut(pixels: &mut [u8], window: Edges, seen: Edges) -> &[u8] {
     let whole = (window[2] - window[0]) as usize * 4;

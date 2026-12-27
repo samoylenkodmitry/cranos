@@ -17,6 +17,8 @@ use alloc::{
 const MAX_UNITS: usize = 32;
 const MAX_BYTES: usize = 16 << 20;
 const SCOPED_UNITS: usize = 256;
+/// Maximum verified source bytes granted to a single compilation unit in a `v5` scoped plan.
+pub const SCOPED_UNIT_BYTES: usize = 32 << 20;
 const SCOPED_BYTES: usize = 256 << 20;
 const SCOPED_INDEX: usize = 4 << 20;
 const SCOPED_PLAN: usize = 256 << 10;
@@ -34,7 +36,7 @@ const SCOPED_UNIT_GENERATED: usize = 64;
 const MAX_UNIT_ARGS: usize = 32;
 const SCOPED_UNIT_ARGS: usize = 96;
 const MAX_UNIT_SETTINGS: usize = 32;
-const SCOPED_UNIT_SETTINGS: usize = 128;
+const SCOPED_UNIT_SETTINGS: usize = 192;
 const MAX_MACROS_PER_UNIT: usize = 8;
 const MAX_TOTAL_MACROS: usize = 32;
 pub const MAX_MACRO_REQUEST_BYTES: usize = 512 * 1024;
@@ -652,7 +654,7 @@ impl Volume {
             .ok()
             .and_then(|s| s.strip_suffix('\n'))
             .ok_or("invalid frozen input list")?;
-        let mut remaining = MAX_BYTES;
+        let mut remaining = SCOPED_UNIT_BYTES;
         let mut source_bytes = 0usize;
         scratch.path_indices.clear();
         for (n, raw_path) in list.split('\n').enumerate() {
@@ -1056,6 +1058,7 @@ fn is_allowed_env_key(key: &str) -> bool {
             | "RUSTC_INSTALL_BINDIR"
             | "REAL_LIBRARY_PATH_VAR"
             | "ISLE_DIR"
+            | "CRANPOSE_SOURCE_REF"
     )
 }
 
@@ -1063,6 +1066,13 @@ fn is_valid_cfg_name(name: &str) -> bool {
     ident(name)
         && name.as_bytes()[0].is_ascii_lowercase()
         && !matches!(name, "test" | "debug_assertions" | "feature" | "proc_macro")
+}
+
+fn is_valid_check_cfg_name(name: &str, allow_feature: bool) -> bool {
+    ident(name)
+        && (name.as_bytes()[0].is_ascii_lowercase() || name.as_bytes()[0] == b'_')
+        && !matches!(name, "test" | "debug_assertions" | "proc_macro")
+        && (allow_feature || name != "feature")
 }
 
 fn is_valid_cfg_value(val: &str) -> bool {
@@ -1145,57 +1155,88 @@ impl Settings {
             .and_then(|s| s.strip_suffix(')'))
         {
             if let Some((name_raw, rest)) = inner.split_once(',') {
-                let name = name_raw.trim();
-                if !is_valid_cfg_name(name) {
-                    return Err("invalid frozen cfg name");
-                }
-                let values_inner = rest
-                    .trim()
+                let rest_trimmed = rest.trim();
+                if let Some(values_inner) = rest_trimmed
                     .strip_prefix("values(")
                     .and_then(|s| s.strip_suffix(')'))
-                    .ok_or("unsupported frozen compiler setting")?;
-                let mut vals = [(false, ""); 32];
-                let mut count = 0usize;
-                let mut extra_bytes = 0usize;
-                for item in values_inner.split(',') {
-                    let trimmed = item.trim();
-                    if count >= 32 {
-                        return Err("too many frozen check-cfg values");
+                {
+                    let name = name_raw.trim();
+                    if !is_valid_check_cfg_name(name, true) {
+                        return Err("invalid frozen cfg name");
                     }
-                    if trimmed == "none()" {
-                        vals[count] = (false, "none()");
-                        extra_bytes += 6;
-                    } else if let Some(val) = parse_quoted_cfg_value(trimmed) {
-                        vals[count] = (true, val);
-                        extra_bytes += val.len() + 2;
-                    } else {
+                    let mut vals = [(false, ""); 32];
+                    let mut count = 0usize;
+                    let mut extra_bytes = 0usize;
+                    for item in values_inner.split(',') {
+                        let trimmed = item.trim();
+                        if count >= 32 {
+                            return Err("too many frozen check-cfg values");
+                        }
+                        if trimmed == "none()" {
+                            vals[count] = (false, "none()");
+                            extra_bytes += 6;
+                        } else if let Some(val) = parse_quoted_cfg_value(trimmed) {
+                            vals[count] = (true, val);
+                            extra_bytes += val.len() + 2;
+                        } else {
+                            return Err("invalid frozen cfg value");
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
                         return Err("invalid frozen cfg value");
                     }
-                    count += 1;
-                }
-                if count == 0 {
-                    return Err("invalid frozen cfg value");
-                }
-                let mut s = String::with_capacity(26 + name.len() + extra_bytes + (count - 1) * 2);
-                s.push_str("--check-cfg=cfg(");
-                s.push_str(name);
-                s.push_str(", values(");
-                for (idx, &(quoted, val)) in vals[..count].iter().enumerate() {
-                    if idx > 0 {
-                        s.push_str(", ");
+                    let mut s =
+                        String::with_capacity(26 + name.len() + extra_bytes + (count - 1) * 2);
+                    s.push_str("--check-cfg=cfg(");
+                    s.push_str(name);
+                    s.push_str(", values(");
+                    for (idx, &(quoted, val)) in vals[..count].iter().enumerate() {
+                        if idx > 0 {
+                            s.push_str(", ");
+                        }
+                        if quoted {
+                            s.push('"');
+                            s.push_str(val);
+                            s.push('"');
+                        } else {
+                            s.push_str(val);
+                        }
                     }
-                    if quoted {
-                        s.push('"');
-                        s.push_str(val);
-                        s.push('"');
-                    } else {
-                        s.push_str(val);
+                    s.push_str("))");
+                    s
+                } else {
+                    let mut names = [""; 64];
+                    let mut count = 0usize;
+                    let mut names_bytes = 0usize;
+                    for item in inner.split(',') {
+                        let name = item.trim();
+                        if count >= 64
+                            || !is_valid_check_cfg_name(name, false)
+                            || names[..count].contains(&name)
+                        {
+                            return Err("invalid frozen cfg name");
+                        }
+                        names[count] = name;
+                        count += 1;
+                        names_bytes += name.len();
                     }
+                    if count == 0 {
+                        return Err("invalid frozen cfg name");
+                    }
+                    let mut s = String::with_capacity(17 + names_bytes + (count - 1) * 2);
+                    s.push_str("--check-cfg=cfg(");
+                    for (idx, &name) in names[..count].iter().enumerate() {
+                        if idx > 0 {
+                            s.push_str(", ");
+                        }
+                        s.push_str(name);
+                    }
+                    s.push(')');
+                    s
                 }
-                s.push_str("))");
-                s
             } else {
-                if !is_valid_cfg_name(inner) {
+                if !is_valid_check_cfg_name(inner, false) {
                     return Err("invalid frozen cfg name");
                 }
                 let mut s = String::with_capacity(17 + inner.len());

@@ -7,7 +7,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from build_macro_worker import PINNED_COMMIT, parse_build_script_stdout, prepare, registrar, write_rustc_metadata_obj
+from build_macro_worker import (
+    PINNED_COMMIT,
+    parse_build_script_stdout,
+    prepare,
+    registrar,
+    verify_rustc_metadata_section,
+    write_rustc_metadata_obj,
+)
 from test_macro_worker_boot import MAX_MACRO_REPLY, decode, encode
 
 
@@ -155,6 +162,55 @@ class MacroWorker(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_build_script_stdout(bad)
+
+    def test_verify_rustc_metadata_section(self):
+        import struct
+
+        def make_exec(sh_flags=0, p_flags=5, rustc_body=None, include_rustc=True):
+            payload = b"rust\x00\x00\x00\x0b" + b"proc-macro-meta-123"
+            packed = (
+                rustc_body
+                if rustc_body is not None
+                else (payload[:8] + struct.pack("<Q", len(payload)) + payload)
+            )
+            shstr = b"\x00.rustc\x00.shstrtab\x00" if include_rustc else b"\x00.shstrtab\x00"
+            phoff = 64
+            phdr = struct.pack("<IIQQQQQQ", 1, p_flags, 0, 0x8000200000, 0x8000200000, 64, 64, 4096)
+            data_off = phoff + len(phdr)
+            rustc_off = data_off
+            shstr_off = rustc_off + (len(packed) if include_rustc else 0)
+            raw_end = shstr_off + len(shstr)
+            pad = (-raw_end) & 7
+            shoff = raw_end + pad
+            shnum = 3 if include_rustc else 2
+            shstrndx = shnum - 1
+            ehdr = struct.pack(
+                "<16sHHIQQQIHHHHHH",
+                b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+                2, 62, 1, 0x8000200000, phoff, shoff, 0, 64, 56, 1, 64, shnum, shstrndx,
+            )
+            sh_null = b"\x00" * 64
+            if include_rustc:
+                sh_rustc = struct.pack("<IIQQQQIIQQ", 1, 1, sh_flags, 0, rustc_off, len(packed), 0, 0, 1, 0)
+                sh_strtab = struct.pack("<IIQQQQIIQQ", 8, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+                return ehdr + phdr + packed + shstr + (b"\x00" * pad) + sh_null + sh_rustc + sh_strtab
+            sh_strtab = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+            return ehdr + phdr + shstr + (b"\x00" * pad) + sh_null + sh_strtab
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.elf"
+            ok.write_bytes(make_exec())
+            self.assertGreater(verify_rustc_metadata_section(ok), 24)
+            for label, blob in [
+                ("wx_segment", make_exec(p_flags=7)),
+                ("alloc_rustc", make_exec(sh_flags=2)),
+                ("missing_rustc", make_exec(include_rustc=False)),
+                ("bad_magic", make_exec(rustc_body=b"nope" + b"\x00" * 32)),
+            ]:
+                bad = Path(tmp) / f"{label}.elf"
+                bad.write_bytes(blob)
+                with self.subTest(label=label), self.assertRaises(ValueError):
+                    verify_rustc_metadata_section(bad)
 
 
 if __name__ == "__main__":

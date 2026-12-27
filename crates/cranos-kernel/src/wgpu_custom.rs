@@ -101,7 +101,9 @@ struct Stats {
     vram_textures: AtomicU64,
     shaders: AtomicU64,
     passthrough_shaders: AtomicU64,
+    passthrough_rejected: AtomicU64,
     passthrough_words: AtomicU64,
+    cross_surface_denials: AtomicU64,
     compute_pipelines: AtomicU64,
     render_pipelines: AtomicU64,
     dma_copies: AtomicU64,
@@ -123,7 +125,9 @@ static GLOBAL_STATS: Stats = Stats {
     vram_textures: AtomicU64::new(0),
     shaders: AtomicU64::new(0),
     passthrough_shaders: AtomicU64::new(0),
+    passthrough_rejected: AtomicU64::new(0),
     passthrough_words: AtomicU64::new(0),
+    cross_surface_denials: AtomicU64::new(0),
     compute_pipelines: AtomicU64::new(0),
     render_pipelines: AtomicU64::new(0),
     dma_copies: AtomicU64::new(0),
@@ -1282,6 +1286,15 @@ fn authorize_stage_handle(
     match with_shader_registry(|reg| reg.authorize(handle, requester).map(|(_, &stage)| stage)) {
         Ok(Ok(stage)) => Some(stage),
         Ok(Err(err)) => {
+            if matches!(
+                err,
+                ShaderRegistryError::CrossSurfaceAccessDenied { .. }
+                    | ShaderRegistryError::InvalidOrRevokedHandle
+            ) {
+                GLOBAL_STATS
+                    .cross_surface_denials
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if let Ok(mut slot) = LAST_RENDER_ERR.lock()
                 && slot.is_none()
             {
@@ -1327,13 +1340,55 @@ fn authorize_stage_pair(
         }
         None => None,
     };
-    if let Some(err) = first_err
-        && let Ok(mut slot) = LAST_RENDER_ERR.lock()
-        && slot.is_none()
-    {
-        *slot = Some(String::from(registry_err_msg(err)));
+    if let Some(err) = first_err {
+        if matches!(
+            err,
+            ShaderRegistryError::CrossSurfaceAccessDenied { .. }
+                | ShaderRegistryError::InvalidOrRevokedHandle
+        ) {
+            GLOBAL_STATS
+                .cross_surface_denials
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut slot) = LAST_RENDER_ERR.lock()
+            && slot.is_none()
+        {
+            *slot = Some(String::from(registry_err_msg(err)));
+        }
     }
     (live_vs, live_fs)
+}
+
+fn record_cross_surface_denial() {
+    GLOBAL_STATS
+        .cross_surface_denials
+        .fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut slot) = LAST_RENDER_ERR.lock()
+        && slot.is_none()
+    {
+        *slot = Some(String::from("cross-surface shader access denied"));
+    }
+}
+
+fn authorize_render_pass_pipelines(device_surface: SurfaceScope, cmds: &[PassCmd]) -> bool {
+    let mut authorized = true;
+    for cmd in cmds {
+        if let PassCmd::SetPipeline(p) = cmd {
+            if p.owner_surface != device_surface {
+                record_cross_surface_denial();
+                authorized = false;
+                continue;
+            }
+            if p.vs_handle.is_some() || p.fs_handle.is_some() {
+                let err_before = GLOBAL_STATS.cross_surface_denials.load(Ordering::Relaxed);
+                let _ = authorize_stage_pair(p.vs_handle, p.fs_handle, device_surface);
+                if GLOBAL_STATS.cross_surface_denials.load(Ordering::Relaxed) > err_before {
+                    authorized = false;
+                }
+            }
+        }
+    }
+    authorized
 }
 
 fn resolve_packed_stage_with_key_for_surface(
@@ -3032,9 +3087,17 @@ impl DeviceInterface for CranosDevice {
                     }
                 }
             } else {
+                GLOBAL_STATS
+                    .passthrough_rejected
+                    .fetch_add(1, Ordering::Relaxed);
                 None
             }
         } else {
+            if !spirv.is_empty() {
+                GLOBAL_STATS
+                    .passthrough_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             None
         };
         let source = if handle.is_none() {
@@ -3276,11 +3339,16 @@ impl DeviceInterface for CranosDevice {
     }
     fn create_compute_pipeline(
         &self,
-        _: &wgpu::ComputePipelineDescriptor<'_>,
+        desc: &wgpu::ComputePipelineDescriptor<'_>,
     ) -> DispatchComputePipeline {
         GLOBAL_STATS
             .compute_pipelines
             .fetch_add(1, Ordering::Relaxed);
+        if let Some(sh) = desc.module.as_custom::<CranosShader>()
+            && let Some(handle) = sh.handle
+        {
+            let _ = authorize_stage_handle(handle, self.owner_surface);
+        }
         DispatchComputePipeline::custom(StubHandle)
     }
     fn create_ray_tracing_pipeline(
@@ -4094,6 +4162,9 @@ fn execute_render_pass_0xc597(
             DRY_RUN_PB_WORDS.fetch_add(words as u64, Ordering::Relaxed);
             return;
         }
+        if !authorize_render_pass_pipelines(device_surface, cmds) {
+            return;
+        }
         if let (Some(rt), Some(c)) = (rt_opt, clear_rgba)
             && let Ok(mut sh) = rt.shadow.lock()
         {
@@ -4449,6 +4520,7 @@ fn execute_render_pass_0xc597(
                         let (live_vs, live_fs) = if p.owner_surface == device_surface {
                             authorize_stage_pair(p.vs_handle, p.fs_handle, device_surface)
                         } else {
+                            record_cross_surface_denial();
                             (None, None)
                         };
                         pipeline_ready =
@@ -5351,6 +5423,423 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
             err: err_esc,
         },
     );
+    Ok(out)
+}
+
+fn push_probe_u64(out: &mut String, mut val: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+/// Verifies CRNP v2 pinned `EXPECTED_COMPILER_ID`, canonical `ShaderSource::Naga` override
+/// hashing, stale cross-Mesa/v1/cross-SM refusal, unprivileged raw SASS passthrough refusal,
+/// compiler-attributed per-surface opaque handles, cross-surface bind/submit denial, and
+/// zero-leak surface teardown revocation live inside `wgpu::custom`.
+pub fn run_shader_security_probe() -> Result<String, String> {
+    let active_sm = crate::gpu_hal::active_nvidia_sm().unwrap_or(75);
+    let pinned_id = expected_compiler_id();
+    let compiler_id_pinned = pinned_id != 0;
+
+    let surface_a = allocate_probe_surface_id();
+    let surface_b = allocate_probe_surface_id();
+    let _guard_a = SurfaceShaderGuard(surface_a.get());
+    let _guard_b = SurfaceShaderGuard(surface_b.get());
+
+    let handles_baseline = with_shader_registry(|reg| reg.handle_count()).unwrap_or(0);
+    let vs_crnv = cranos_runtime::shader_handles::encode_crnv_bytes_for_sm(
+        active_sm,
+        0,
+        nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_VS_HDR,
+        nvgpu_3d_shaders::TRI_VS_CODE,
+    );
+    let fs_crnv = cranos_runtime::shader_handles::encode_crnv_bytes_for_sm(
+        active_sm,
+        4,
+        nvgpu_3d_shaders::TRI_FS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_FS_HDR,
+        nvgpu_3d_shaders::TRI_FS_CODE,
+    );
+
+    // 1. Parse two differently commented/formatted WGSL modules with pipeline overrides into Naga IR
+    // and verify canonical span/comment invariance + IR sensitivity + WGSL domain separation.
+    const WGSL_A: &str = r#"
+override SHAPE_TIER: u32 = 0u;
+override BLUR_BLOCK: u32 = 2u;
+@vertex fn naga_vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(idx), 0.0, 0.0, 1.0);
+}
+@fragment fn naga_fs() -> @location(0) vec4<f32> {
+    let t = f32(SHAPE_TIER + BLUR_BLOCK);
+    return vec4<f32>(t, 0.25, 0.5, 1.0);
+}
+"#;
+    const WGSL_B_REFORMATTED: &str = r#"
+// Leading comment shifting every AST source span
+override SHAPE_TIER: u32 = 0u;
+/* Different whitespace and block comment */
+override BLUR_BLOCK: u32 = 2u;
+@vertex
+fn naga_vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(idx), 0.0, 0.0, 1.0);
+}
+@fragment
+fn naga_fs() -> @location(0) vec4<f32> {
+    let t = f32(SHAPE_TIER + BLUR_BLOCK);
+    return vec4<f32>(t, 0.25, 0.5, 1.0);
+}
+"#;
+    const WGSL_DIFF_IR: &str = r#"
+override SHAPE_TIER: u32 = 0u;
+override BLUR_BLOCK: u32 = 2u;
+@vertex fn naga_vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(idx), 0.0, 0.0, 1.0);
+}
+@fragment fn naga_fs() -> @location(0) vec4<f32> {
+    let t = f32(SHAPE_TIER + BLUR_BLOCK);
+    return vec4<f32>(t, 0.75, 0.5, 1.0);
+}
+"#;
+
+    let mod_a = naga::front::wgsl::parse_str(WGSL_A)
+        .map_err(|e| format_display_err("naga parse A: ", &e))?;
+    let mod_b = naga::front::wgsl::parse_str(WGSL_B_REFORMATTED)
+        .map_err(|e| format_display_err("naga parse B: ", &e))?;
+    let mod_diff = naga::front::wgsl::parse_str(WGSL_DIFF_IR)
+        .map_err(|e| format_display_err("naga parse diff: ", &e))?;
+    let hash_a = naga_hash::hash_naga_module(&mod_a);
+    let hash_b = naga_hash::hash_naga_module(&mod_b);
+    let hash_diff = naga_hash::hash_naga_module(&mod_diff);
+    let naga_span_invariant = hash_a == hash_b
+        && hash_a != hash_diff
+        && hash_a != wgsl_source_hash(WGSL_A)
+        && hash_a != 0;
+
+    let ov_canonical = cranos_runtime::shader_handles::canonical_overrides_hash(&[
+        ("SHAPE_TIER", 2.0),
+        ("BLUR_BLOCK", 4.0),
+    ]);
+    let vs_key = nvgpu_3d::CrnpStageKey {
+        source_hash: hash_a,
+        overrides_hash: ov_canonical,
+        entry_hash: nvgpu_3d::fnv1a64(b"naga_vs"),
+    };
+    let fs_key = nvgpu_3d::CrnpStageKey {
+        source_hash: hash_a,
+        overrides_hash: ov_canonical,
+        entry_hash: nvgpu_3d::fnv1a64(b"naga_fs"),
+    };
+
+    // 2. Reject stale cross-Mesa compiler_id, wildcard compiler_id==0, CRNP v1, and cross-SM packs.
+    let stale_pack = nvgpu_3d::encode_crnp_v2_pack(
+        active_sm,
+        pinned_id ^ 0x1,
+        &[(vs_key, &vs_crnv), (fs_key, &fs_crnv)],
+    );
+    let wildcard_v2_pack =
+        nvgpu_3d::encode_crnp_v2_pack(active_sm, 0, &[(vs_key, &vs_crnv), (fs_key, &fs_crnv)]);
+    let v1_pack = cranos_runtime::shader_handles::encode_crnp_v1_pack(
+        active_sm,
+        &[(hash_a, nvgpu_3d::fnv1a64(b"naga_vs"), &vs_crnv)],
+    );
+    let other_sm = if active_sm == 75 { 86 } else { 75 };
+    let wrong_sm_crnv = cranos_runtime::shader_handles::encode_crnv_bytes_for_sm(
+        other_sm,
+        0,
+        nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_VS_HDR,
+        nvgpu_3d_shaders::TRI_VS_CODE,
+    );
+    let mut bad_sm_pack =
+        nvgpu_3d::encode_crnp_v2_pack(active_sm, pinned_id, &[(vs_key, &wrong_sm_crnv)]);
+    bad_sm_pack[8..12].copy_from_slice(&99u32.to_le_bytes());
+
+    let stale_compiler_rejected =
+        register_shader_pack_for_surface(ShaderPackScope::Session, surface_a.get(), &stale_pack)
+            .is_err()
+            && register_shader_pack_for_surface(
+                ShaderPackScope::Session,
+                surface_a.get(),
+                &wildcard_v2_pack,
+            )
+            .is_err();
+    let v1_rejected =
+        register_shader_pack_for_surface(ShaderPackScope::Session, surface_a.get(), &v1_pack)
+            .is_err();
+    let cross_sm_rejected =
+        register_shader_pack_for_surface(ShaderPackScope::Session, surface_a.get(), &bad_sm_pack)
+            .is_err()
+            && register_shader_pack_for_surface(
+                ShaderPackScope::Session,
+                0,
+                &nvgpu_3d::encode_crnp_v2_pack(active_sm, pinned_id, &[(vs_key, &vs_crnv)]),
+            )
+            .is_err();
+
+    // 3. Register valid pinned CRNP v2 session pack strictly for Surface A and resolve via
+    //    `ShaderSource::Naga` with permuted pipeline override constants.
+    let valid_pack = nvgpu_3d::encode_crnp_v2_pack(
+        active_sm,
+        pinned_id,
+        &[(vs_key, &vs_crnv), (fs_key, &fs_crnv)],
+    );
+    let (_pack_id_a, _) =
+        register_shader_pack_for_surface(ShaderPackScope::Session, surface_a.get(), &valid_pack)
+            .map_err(String::from)?;
+
+    let (_inst_a, _adp_a, device_a, _queue_a) = create_gpu_context_for_surface(surface_a.get())?;
+    let (_inst_b, _adp_b, device_b, queue_b) = create_gpu_context_for_surface(surface_b.get())?;
+
+    let hits_before = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed);
+    let naga_mod_a = device_a.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("naga-sec-probe"),
+        source: wgpu::ShaderSource::Naga(alloc::borrow::Cow::Owned(mod_b)),
+    });
+    let permuted_overrides: [(&str, f64); 2] = [("BLUR_BLOCK", 4.0), ("SHAPE_TIER", 2.0)];
+    let pipe_a = device_a.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("naga-sec-pipe-a"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &naga_mod_a,
+            entry_point: Some("naga_vs"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &permuted_overrides,
+                ..Default::default()
+            },
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &naga_mod_a,
+            entry_point: Some("naga_fs"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &permuted_overrides,
+                ..Default::default()
+            },
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let naga_override_hit = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) >= hits_before + 2;
+
+    // Verify compiler-hash & owner-surface attribution on minted opaque handles.
+    let (vs_handle_a, fs_handle_a) = pipe_a
+        .as_custom::<CranosRenderPipeline>()
+        .map_or((None, None), |p| (p.vs_handle, p.fs_handle));
+    let attribution_valid = match (vs_handle_a, fs_handle_a) {
+        (Some(vh), Some(fh)) => with_shader_registry(|reg| {
+            let va = reg.attribution(vh);
+            let fa = reg.attribution(fh);
+            matches!(
+                (va, fa),
+                (Some(v), Some(f))
+                    if v.compiler_id == pinned_id
+                        && f.compiler_id == pinned_id
+                        && v.owner_surface == SurfaceScope::Surface(surface_a)
+                        && f.owner_surface == SurfaceScope::Surface(surface_a)
+                        && v.source_kind == ShaderSourceKind::Naga
+                        && f.source_kind == ShaderSourceKind::Naga
+                        && v.overrides_hash == ov_canonical
+                        && f.overrides_hash == ov_canonical
+                        && v.target_sm == active_sm
+            )
+        })
+        .unwrap_or(false),
+        _ => false,
+    };
+
+    // 4. Unprivileged raw SASS upload via `create_shader_module_passthrough` MUST fail closed.
+    let rej_before = GLOBAL_STATS.passthrough_rejected.load(Ordering::Relaxed);
+    let handles_before_pt = with_shader_registry(|reg| reg.handle_count()).unwrap_or(0);
+    let raw_vs_words = cranos_runtime::shader_handles::encode_crnv_words_for_sm(
+        active_sm,
+        0,
+        nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
+        &nvgpu_3d_shaders::TRI_VS_HDR,
+        nvgpu_3d_shaders::TRI_VS_CODE,
+    );
+    let raw_mod = unsafe {
+        device_a.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some("unpriv-raw-sass"),
+            spirv: Some(alloc::borrow::Cow::Borrowed(&raw_vs_words)),
+            ..Default::default()
+        })
+    };
+    let unpriv_handle_none = raw_mod
+        .as_custom::<CranosShader>()
+        .is_some_and(|s| s.handle.is_none());
+    let handles_after_pt = with_shader_registry(|reg| reg.handle_count()).unwrap_or(0);
+    let unprivileged_passthrough_rejected = unpriv_handle_none
+        && handles_after_pt == handles_before_pt
+        && GLOBAL_STATS.passthrough_rejected.load(Ordering::Relaxed) > rej_before;
+
+    // 5. Cross-surface isolation: Surface B cannot resolve Surface A's Naga session pack,
+    //    cannot authorize Surface A's opaque handles, and cannot execute Surface A's pipeline.
+    let hits_before_b = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed);
+    let naga_mod_b = device_b.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("naga-sec-probe-b"),
+        source: wgpu::ShaderSource::Naga(alloc::borrow::Cow::Owned(mod_a)),
+    });
+    let pipe_b_miss = device_b.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("naga-sec-pipe-b"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &naga_mod_b,
+            entry_point: Some("naga_vs"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &permuted_overrides,
+                ..Default::default()
+            },
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &naga_mod_b,
+            entry_point: Some("naga_fs"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &permuted_overrides,
+                ..Default::default()
+            },
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let b_resolved_none = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) == hits_before_b
+        && pipe_b_miss
+            .as_custom::<CranosRenderPipeline>()
+            .is_some_and(|p| p.vs_handle.is_none() && p.fs_handle.is_none());
+
+    let denials_before = GLOBAL_STATS.cross_surface_denials.load(Ordering::Relaxed);
+    let handle_auth_denied = vs_handle_a
+        .is_some_and(|h| authorize_stage_handle(h, SurfaceScope::Surface(surface_b)).is_none());
+    clear_last_render_err();
+    let rt_b = device_b.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sec-rt-b"),
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view_b = rt_b.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut enc_b = device_b.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc_b.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("cross-surface-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view_b,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipe_a);
+        pass.draw(0..3, 0..1);
+    }
+    let _ = queue_b.submit([enc_b.finish()]);
+    let submit_denied =
+        GLOBAL_STATS.cross_surface_denials.load(Ordering::Relaxed) >= denials_before + 2;
+    let cross_surface_denied = b_resolved_none && handle_auth_denied && submit_denied;
+    clear_last_render_err();
+
+    // 6. Surface A teardown revokes all its session packs and handles cleanly with 0 leaks.
+    let revoked_a = revoke_surface_shaders(surface_a.get());
+    let revoked_b = revoke_surface_shaders(surface_b.get());
+    let _ = revoked_b;
+    let post_revoke_denied = vs_handle_a
+        .is_some_and(|h| authorize_stage_handle(h, SurfaceScope::Surface(surface_a)).is_none());
+    clear_last_render_err();
+    let handles_after_revoke = with_shader_registry(|reg| reg.handle_count()).unwrap_or(usize::MAX);
+    let leaked_handles = handles_after_revoke.saturating_sub(handles_baseline);
+
+    let ok = compiler_id_pinned
+        && naga_span_invariant
+        && stale_compiler_rejected
+        && v1_rejected
+        && cross_sm_rejected
+        && naga_override_hit
+        && attribution_valid
+        && unprivileged_passthrough_rejected
+        && cross_surface_denied
+        && revoked_a >= 2
+        && post_revoke_denied
+        && leaked_handles == 0;
+
+    let mut out = String::with_capacity(384);
+    out.push_str("{\"ok\":");
+    out.push_str(if ok { "true" } else { "false" });
+    out.push_str(",\"compiler_id_pinned\":");
+    out.push_str(if compiler_id_pinned { "true" } else { "false" });
+    out.push_str(",\"expected_compiler_id\":");
+    push_probe_u64(&mut out, pinned_id);
+    out.push_str(",\"active_sm\":");
+    push_probe_u64(&mut out, u64::from(active_sm));
+    out.push_str(",\"naga_span_invariant\":");
+    out.push_str(if naga_span_invariant { "true" } else { "false" });
+    out.push_str(",\"stale_compiler_rejected\":");
+    out.push_str(if stale_compiler_rejected {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"v1_rejected\":");
+    out.push_str(if v1_rejected { "true" } else { "false" });
+    out.push_str(",\"cross_sm_rejected\":");
+    out.push_str(if cross_sm_rejected { "true" } else { "false" });
+    out.push_str(",\"naga_override_hit\":");
+    out.push_str(if naga_override_hit { "true" } else { "false" });
+    out.push_str(",\"attribution_valid\":");
+    out.push_str(if attribution_valid { "true" } else { "false" });
+    out.push_str(",\"unprivileged_passthrough_rejected\":");
+    out.push_str(if unprivileged_passthrough_rejected {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"cross_surface_denied\":");
+    out.push_str(if cross_surface_denied {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"revoked_handles\":");
+    push_probe_u64(&mut out, revoked_a as u64);
+    out.push_str(",\"post_revoke_denied\":");
+    out.push_str(if post_revoke_denied { "true" } else { "false" });
+    out.push_str(",\"leaked_handles\":");
+    push_probe_u64(&mut out, leaked_handles as u64);
+    out.push_str("}\n");
     Ok(out)
 }
 

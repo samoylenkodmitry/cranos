@@ -3786,6 +3786,21 @@ impl NetStack {
                 "application/json",
                 "{\"ok\":false,\"error\":\"built without desktop-demo,wgpu-custom features\"}\n",
             );
+        } else if method == "POST" && path_base == "/gpu/wgpu_shader_security_probe" {
+            #[cfg(feature = "wgpu-custom")]
+            match crate::wgpu_custom::run_shader_security_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "500 Internal Server Error", &err),
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/wgpu_3d_ext_probe" {
             #[cfg(feature = "wgpu-custom")]
             match crate::wgpu_custom::run_ext_3d_probe() {

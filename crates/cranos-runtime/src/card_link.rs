@@ -6,7 +6,6 @@
 //! CranOS sends this request after its last use. Each answer is checked. After a wrong one the link is lost.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -15,7 +14,7 @@ use core::ops::Range;
 use crate::card_queue::{QUEUE_BYTES, SharedMemory, is_token};
 use crate::gpu_protocol::{
     AllocHostSlotResp, Frame, FrameHeader, FrameRef, InlineWireFrame, MapBlobResp, Opcode,
-    ServiceBackingRegions, WireStatus, validate_host_slot_pfn_runs,
+    ServiceBackingRegions, WireStatus, push_hex_u64_prefixed, validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::HOST_CARD_GEN;
 use crate::iommu_domain::{MAX_READ_WINDOW_PD_PAGES, PAGE_SIZE_2M};
@@ -426,19 +425,11 @@ impl CardLink {
             .pending
             .take()
             .filter(|want| header.seq == self.seq && header.opcode == opcode(*want));
-        let want = want.ok_or_else(|| {
-            format!(
-                "the card worker answers {:?} without a request",
-                header.opcode
-            )
-        })?;
+        let want = want.ok_or_else(|| err_answer_without_request(header.opcode))?;
         let status = WireStatus::from_u32(header.status_or_flags).unwrap_or(WireStatus::Invalid);
         if status != WireStatus::Ok {
             if !frame.payload.is_empty() || matches!(want, Want::Give(_) | Want::Close) {
-                return Err(format!(
-                    "the card worker answers {:?} with {status:?}",
-                    header.opcode
-                ));
+                return Err(err_answer_with_status(header.opcode, status));
             }
             self.answer = Some(Err(match status {
                 WireStatus::Capacity => CardError::NoMemory,
@@ -459,9 +450,7 @@ impl CardLink {
                 let tokens = [tok_word as u32, (tok_word >> 32) as u32];
                 let (address, flags) = (number(head, 8), number(head, 16));
                 if !tokens.iter().all(|t| is_token(*t)) || tokens[0] == tokens[1] || flags > 1 {
-                    return Err(format!(
-                        "the queues have the tokens {tokens:x?} and the flags {flags:#x}"
-                    ));
+                    return Err(err_invalid_queue_tokens(tokens, flags));
                 }
                 self.state = State::Open;
                 let memory = self.share(QUEUES, address, OPEN_BYTES, map, pages)?;
@@ -649,9 +638,73 @@ fn check_address(address: u64, bytes: u64) -> Result<(), String> {
         .checked_add(bytes)
         .filter(|end| *end <= MOST_ADDRESS);
     if address == 0 || !address.is_multiple_of(PAGE) || end.is_none() {
-        return Err(format!(
-            "the card cannot have {bytes:#x} bytes at {address:#x}"
-        ));
+        return Err(err_bad_card_address(bytes, address));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn err_answer_without_request(opcode: Opcode) -> String {
+    let op = opcode.debug_name();
+    let mut out = String::with_capacity(42 + op.len());
+    out.push_str("the card worker answers ");
+    out.push_str(op);
+    out.push_str(" without a request");
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_answer_with_status(opcode: Opcode, status: WireStatus) -> String {
+    let op = opcode.debug_name();
+    let st = status.debug_name();
+    let mut out = String::with_capacity(30 + op.len() + st.len());
+    out.push_str("the card worker answers ");
+    out.push_str(op);
+    out.push_str(" with ");
+    out.push_str(st);
+    out
+}
+
+#[inline]
+fn push_hex_u32_lower(out: &mut String, mut v: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 8];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = HEX[(v & 0xF) as usize];
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_queue_tokens(tokens: [u32; 2], flags: u64) -> String {
+    let mut out = String::with_capacity(84);
+    out.push_str("the queues have the tokens [");
+    push_hex_u32_lower(&mut out, tokens[0]);
+    out.push_str(", ");
+    push_hex_u32_lower(&mut out, tokens[1]);
+    out.push_str("] and the flags ");
+    push_hex_u64_prefixed(&mut out, flags);
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_bad_card_address(bytes: u64, address: u64) -> String {
+    let mut out = String::with_capacity(68);
+    out.push_str("the card cannot have ");
+    push_hex_u64_prefixed(&mut out, bytes);
+    out.push_str(" bytes at ");
+    push_hex_u64_prefixed(&mut out, address);
+    out
 }

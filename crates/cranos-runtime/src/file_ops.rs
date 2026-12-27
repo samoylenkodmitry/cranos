@@ -75,15 +75,41 @@ impl Fault {
         }
     }
 
+    /// Appends the user-facing error text for `name` directly into `out` without clearing existing
+    /// content (0 allocations when `out` has capacity).
+    pub fn append_text_into(&self, name: &str, out: &mut String) {
+        match self {
+            Self::Status(status) => {
+                out.push_str(name);
+                out.push_str(": ");
+                append_cause_into(*status, out);
+            }
+            Self::Lost => {
+                out.push_str(name);
+                out.push_str(
+                    ": the disk stopped answering. Look at the folder before you try again.",
+                );
+            }
+            Self::Cancelled => out.push_str("Stopped"),
+            Self::Refused(why) => out.push_str(why),
+        }
+    }
+
     /// Formats the user-facing error text for `name` into a reusable `String` buffer (0 allocs when capacity fits).
     pub fn text_into(&self, name: &str, out: &mut String) {
         out.clear();
-        let _ = self.write_text(name, out);
+        self.append_text_into(name, out);
     }
 
     fn text(&self, name: &str) -> String {
-        let mut out = String::new();
-        let _ = self.write_text(name, &mut out);
+        let cap = match self {
+            Self::Status(status) => name.len() + 2 + cause_static(*status).map_or(32, str::len),
+            Self::Lost => name.len() + 71,
+            Self::Cancelled => 7,
+            Self::Refused(why) => why.len(),
+        };
+        let mut out = String::with_capacity(cap);
+        self.append_text_into(name, &mut out);
         out
     }
 }
@@ -114,11 +140,54 @@ pub const fn cause_static(status: i16) -> Option<&'static str> {
     Some(text)
 }
 
+#[inline]
+fn format_i32_dec(n: i32, buf: &mut [u8; 12]) -> &str {
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+/// Appends human-readable text for a file system status directly into `out` without clearing
+/// existing content or invoking `core::fmt`.
+pub fn append_cause_into(status: i16, out: &mut String) {
+    match cause_static(status) {
+        Some(text) => out.push_str(text),
+        None => {
+            out.push_str("the disk reports error ");
+            let mut buf = [0u8; 12];
+            out.push_str(format_i32_dec(-i32::from(status), &mut buf));
+        }
+    }
+}
+
+/// Writes human-readable text for a file system status into reusable buffer `out` (clearing `out` first).
+pub fn write_cause_into(status: i16, out: &mut String) {
+    out.clear();
+    append_cause_into(status, out);
+}
+
 /// Writes human-readable text for a file system status directly into `out`.
 pub fn write_cause(out: &mut impl fmt::Write, status: i16) -> fmt::Result {
     match cause_static(status) {
         Some(text) => out.write_str(text),
-        None => write!(out, "the disk reports error {}", -status),
+        None => {
+            out.write_str("the disk reports error ")?;
+            let mut buf = [0u8; 12];
+            out.write_str(format_i32_dec(-i32::from(status), &mut buf))
+        }
     }
 }
 
@@ -128,7 +197,7 @@ pub fn cause(status: i16) -> String {
         return String::from(text);
     }
     let mut out = String::with_capacity(32);
-    let _ = write_cause(&mut out, status);
+    append_cause_into(status, &mut out);
     out
 }
 
@@ -223,7 +292,10 @@ impl Ask {
             for path in &self.paths {
                 Place::parse(path)?;
             }
-            Err(alloc::format!("{} needs one path", self.op))
+            let mut msg = String::with_capacity(self.op.len() + 15);
+            msg.push_str(&self.op);
+            msg.push_str(" needs one path");
+            Err(msg)
         };
         let parse_seen = || -> Result<Vec<Seen>, String> {
             let mut items = Vec::with_capacity(self.paths.len());
@@ -235,7 +307,10 @@ impl Ask {
                 });
             }
             if items.is_empty() {
-                return Err(alloc::format!("{} needs a path", self.op));
+                let mut msg = String::with_capacity(self.op.len() + 13);
+                msg.push_str(&self.op);
+                msg.push_str(" needs a path");
+                return Err(msg);
             }
             Ok(items)
         };
@@ -262,10 +337,12 @@ impl Ask {
             }),
             "copy" | "move" => {
                 let items = parse_seen()?;
-                let to_raw = self
-                    .to
-                    .as_deref()
-                    .ok_or_else(|| alloc::format!("{} needs the folder \"to\"", self.op))?;
+                let to_raw = self.to.as_deref().ok_or_else(|| {
+                    let mut msg = String::with_capacity(self.op.len() + 22);
+                    msg.push_str(&self.op);
+                    msg.push_str(" needs the folder \"to\"");
+                    msg
+                })?;
                 let to = Place::parse(to_raw)?;
                 let clash = match self.clash.as_deref() {
                     None => None,
@@ -273,7 +350,10 @@ impl Ask {
                     Some("replace") => Some(Clash::Replace),
                     Some("skip") => Some(Clash::Skip),
                     Some(other) => {
-                        return Err(alloc::format!("CranOS does not know the answer {other}"));
+                        let mut msg = String::with_capacity(32 + other.len());
+                        msg.push_str("CranOS does not know the answer ");
+                        msg.push_str(other);
+                        return Err(msg);
                     }
                 };
                 let way = if self.op == "copy" {
@@ -304,7 +384,10 @@ impl Ask {
                 for path in &self.paths {
                     Place::parse(path)?;
                 }
-                Err(alloc::format!("CranOS does not know the change {other}"))
+                let mut msg = String::with_capacity(32 + other.len());
+                msg.push_str("CranOS does not know the change ");
+                msg.push_str(other);
+                Err(msg)
             }
         }
     }
@@ -754,8 +837,10 @@ impl<S: Storage> Disk<'_, S> {
         let made = async {
             let wanted = names::check(wanted, survey.windows_names()).map_err(Fault::Refused)?;
             let mut number = 1;
+            let mut candidate = String::new();
             loop {
-                let place = folder.child(&names::numbered(wanted, number));
+                names::numbered_into(wanted, number, &mut candidate);
+                let place = folder.child(&candidate);
                 place.check()?;
                 self.check_new(survey, &place)?;
                 match self.make_folder(&place, 0o755).await {

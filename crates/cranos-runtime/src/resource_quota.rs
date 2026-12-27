@@ -7,7 +7,7 @@
 //! 16 GiB/8c, and 64+ GiB/16+c hosts balance native Ring-3 workers, Linux/Windows containers, and
 //! optional LLM workloads without ever starving desktop rendering or core system services.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 /// Maximum concurrent tracked workloads accepted by [`ResourceArbiter`].
 pub const MAX_TRACKED_WORKLOADS: usize = 128;
@@ -344,14 +344,11 @@ impl RebalanceReport {
         self.allocations.iter().find(|a| a.id == id)
     }
 
-    /// Writes the host capacity, pressure state, and per-workload allocations as JSON into `out`
-    /// with zero heap allocations once `out` has sufficient capacity.
-    pub fn write_json_into(&self, out: &mut String) {
-        out.clear();
+    /// Appends the host capacity, pressure state, and per-workload allocations as JSON into `out`
+    /// without clearing existing content (0 heap allocations when `out` has sufficient spare capacity).
+    pub fn append_json_into(&self, out: &mut String) {
         let want = 288 + self.allocations.len().saturating_mul(192);
-        if out.capacity() < want {
-            out.reserve(want);
-        }
+        out.reserve(want);
         out.push_str("{\"ok\":true,\"total_ram_mib\":");
         push_u64_dec(out, self.capacity.total_ram_mib);
         out.push_str(",\"physical_cores\":");
@@ -413,6 +410,13 @@ impl RebalanceReport {
             out.push('}');
         }
         out.push_str("]}\n");
+    }
+
+    /// Writes the host capacity, pressure state, and per-workload allocations as JSON into `out`
+    /// with zero heap allocations once `out` has sufficient capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_json_into(out);
     }
 
     const fn total_non_protected_balloon_reclaim(&self) -> u64 {
@@ -1022,7 +1026,11 @@ pub fn run_kernel_selftest() -> Result<QuotaSelftestSummary, String> {
     for &(ram, cores) in &profiles {
         let cap = HostCapacity::from_hardware(ram, cores);
         if cap.host_desktop_reserve_mib + cap.service_reserve_mib + cap.guest_pool_mib != ram {
-            return Err(format!("reserve conservation violated on {ram} MiB"));
+            let mut msg = String::with_capacity(56);
+            msg.push_str("reserve conservation violated on ");
+            push_u64_dec(&mut msg, ram);
+            msg.push_str(" MiB");
+            return Err(msg);
         }
         if cap.guest_pool_mib <= prev_pool {
             return Err(String::from("guest pool did not scale monotonically"));
@@ -1047,15 +1055,19 @@ pub fn run_kernel_selftest() -> Result<QuotaSelftestSummary, String> {
         &cap,
     ))
     .map_err(String::from)?;
+    let mut vm_name = String::with_capacity(8);
     for id in 10..=13u64 {
         let cls = if id == 10 {
             WorkloadClass::FocusedForeground
         } else {
             WorkloadClass::ActiveBackground
         };
+        vm_name.clear();
+        vm_name.push_str("vm-");
+        push_u64_dec(&mut vm_name, id);
         let rep = arb
             .register(
-                WorkloadSpec::from_host(WorkloadId(id), &format!("vm-{id}"), cls, &cap)
+                WorkloadSpec::from_host(WorkloadId(id), &vm_name, cls, &cap)
                     .with_resident_mib(4_000),
             )
             .map_err(String::from)?;
@@ -1078,9 +1090,11 @@ pub fn run_kernel_selftest() -> Result<QuotaSelftestSummary, String> {
         .map(|a| a.cpu_share_permille)
         .sum();
     if share_sum != 1_000 {
-        return Err(format!(
-            "CPU share conservation failed: {share_sum} != 1000"
-        ));
+        let mut msg = String::with_capacity(48);
+        msg.push_str("CPU share conservation failed: ");
+        push_u64_dec(&mut msg, u64::from(share_sum));
+        msg.push_str(" != 1000");
+        return Err(msg);
     }
 
     // Inject Critical OOM via runaway temporary guest and verify deterministic containment.

@@ -4,10 +4,10 @@
 //! Shared as the single source of truth between FAT32 backup naming (`fat32.rs`), public file
 //! access filters (`/fs`, `/esp/*`, `esp_rescue`, Files app), and the kernel Wi-Fi service.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::notices::push_u64_dec;
 use crate::wifi::profile::{MAX_WIFI_STORE_BYTES, WifiProfile, WifiProfileStore};
 
 pub const WIFI_STORE_DIR: &str = "/esp/EFI/cranos";
@@ -43,12 +43,18 @@ fn backup_name_buf(file_name: &str) -> ([u8; 12], usize) {
     }
 }
 
-/// Writes the canonical `<STEM>.BAK` backup name directly into `out` with zero allocations.
-pub fn backup_file_name_into(file_name: &str, out: &mut String) {
-    out.clear();
+/// Appends the canonical `<STEM>.BAK` backup name directly into `out` without clearing existing
+/// content or allocating when `out` has capacity.
+pub fn append_backup_file_name_into(file_name: &str, out: &mut String) {
     let (buf, len) = backup_name_buf(file_name);
     let s = core::str::from_utf8(&buf[..len]).unwrap_or("RESCUE.BAK");
     out.push_str(s);
+}
+
+/// Writes the canonical `<STEM>.BAK` backup name directly into `out` with zero allocations.
+pub fn backup_file_name_into(file_name: &str, out: &mut String) {
+    out.clear();
+    append_backup_file_name_into(file_name, out);
 }
 
 /// Canonical `<STEM>.BAK` backup name rule shared by FAT32 safe writes and Wi-Fi store checks.
@@ -320,11 +326,13 @@ pub fn restore_profiles_from(io: &impl WifiStoreIo) -> (WifiProfileStore, Option
         match WifiProfileStore::decode(&raw) {
             Ok(store) => {
                 let note = if idx == 1 {
-                    Some(format!(
-                        "restored {} profile(s) from canonical backup {}",
-                        store.profiles().len(),
-                        WIFI_BACKUP_PATH
-                    ))
+                    let count = store.profiles().len() as u64;
+                    let mut s = String::with_capacity(48 + WIFI_BACKUP_PATH.len());
+                    s.push_str("restored ");
+                    push_u64_dec(&mut s, count);
+                    s.push_str(" profile(s) from canonical backup ");
+                    s.push_str(WIFI_BACKUP_PATH);
+                    Some(s)
                 } else {
                     None
                 };
@@ -332,7 +340,11 @@ pub fn restore_profiles_from(io: &impl WifiStoreIo) -> (WifiProfileStore, Option
             }
             Err(err) => {
                 if idx == 0 {
-                    primary_err = Some(format!("primary store corrupt ({err})"));
+                    let mut s = String::with_capacity(24 + err.len());
+                    s.push_str("primary store corrupt (");
+                    s.push_str(err);
+                    s.push(')');
+                    primary_err = Some(s);
                 }
             }
         }
@@ -384,9 +396,7 @@ pub fn stage_forget(
     io: &mut impl WifiStoreIo,
     ssid: &str,
 ) -> Result<bool, String> {
-    let mut staged = store.clone();
-    let removed = staged.remove(ssid);
-    if !removed {
+    if store.find(ssid).is_none() {
         // Idempotent retry path: if `ssid` was already removed from primary (e.g. after a prior
         // partial backup-scrub failure and restart), scrub `WIFI.BAK` if it still holds `ssid`.
         if let Ok(raw_bak) = io.read_complete(WIFI_BACKUP_PATH, MAX_WIFI_STORE_BYTES)
@@ -395,21 +405,31 @@ pub fn stage_forget(
         {
             let encoded = store.encode().map_err(String::from)?;
             io.write_safe(WIFI_BACKUP_PATH, &encoded).map_err(|err| {
-                format!(
-                    "profile already absent from primary, but backup scrub ({WIFI_BACKUP_PATH}) failed: {err}"
-                )
+                let mut msg = String::with_capacity(72 + WIFI_BACKUP_PATH.len() + err.len());
+                msg.push_str("profile already absent from primary, but backup scrub (");
+                msg.push_str(WIFI_BACKUP_PATH);
+                msg.push_str(") failed: ");
+                msg.push_str(&err);
+                msg
             })?;
             return Ok(true);
         }
         return Ok(false);
     }
+    let mut staged = store.clone();
+    let _ = staged.remove(ssid);
     let encoded = staged.encode().map_err(String::from)?;
     io.write_safe(WIFI_STORE_PATH, &encoded)?;
     // Primary commit is now durable on disk; update in-memory state to match primary before
     // attempting the backup scrub so RAM never diverges from what restart would restore.
     *store = staged;
     io.write_safe(WIFI_BACKUP_PATH, &encoded).map_err(|err| {
-        format!("removed profile from primary store, but backup scrub ({WIFI_BACKUP_PATH}) failed: {err}")
+        let mut msg = String::with_capacity(68 + WIFI_BACKUP_PATH.len() + err.len());
+        msg.push_str("removed profile from primary store, but backup scrub (");
+        msg.push_str(WIFI_BACKUP_PATH);
+        msg.push_str(") failed: ");
+        msg.push_str(&err);
+        msg
     })?;
     Ok(true)
 }

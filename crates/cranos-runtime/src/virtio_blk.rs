@@ -32,9 +32,10 @@ pub struct Pace {
 }
 
 impl Pace {
+    /// The disk gets a part of the request. Only the first part counts.
     #[inline]
     pub fn start(&mut self, now: u64) {
-        self.started = Some(now);
+        self.started.get_or_insert(now);
     }
 
     /// `replied`: the disk had the last reply at this time. A guest CPU can take the reply much

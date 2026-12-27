@@ -188,7 +188,7 @@ async fn read_image(
     if let Some(start) = start {
         loop {
             match start.read(offset, len) {
-                Answer::Data(data) => return Ok(data),
+                Answer::Data(data) => return Ok(data.into_vec()),
                 Answer::Soon => cranos_runtime::checkpoint().await,
                 Answer::None => break,
             }
@@ -509,6 +509,17 @@ impl GuestDiskFile {
         }
     }
 
+    /// The disk of a guest that runs on its own cores. The desktop core answers each request in `channel`, except
+    /// for data that is in the memory already.
+    pub fn proxy<'a>(&self, channel: &'a ApBlkChannel, waits: bool) -> BlkBacking<'a> {
+        BlkBacking::ApProxy {
+            len: self.len,
+            channel,
+            start: self.start.clone(),
+            waits,
+        }
+    }
+
     /// One step of the desktop core for the reads of a start. `picture` is the time of the first picture.
     /// Returns true after a piece of the image came.
     pub fn step_start(&self, picture: Option<u64>) -> bool {
@@ -731,8 +742,9 @@ impl<'a> MmioBus<'a> {
                 .is_some_and(|(dev, _)| (dev.irq_status & 1) != 0)
     }
 
-    /// The requests of the program to the card belong to this start.
-    pub fn record_card(&mut self, start: &Arc<StartRecord>) {
+    /// The reads of the program and its requests to the card belong to this start.
+    pub fn record(&mut self, start: &Arc<StartRecord>) {
+        self.blk.record = Some(start.clone());
         if let Some(venus) = &mut self.venus {
             venus.start = Some(start.clone());
         }

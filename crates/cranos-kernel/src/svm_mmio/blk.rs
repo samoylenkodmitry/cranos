@@ -2,14 +2,17 @@
 //!
 //! A request to a disk of the desktop core runs there. The guest CPU returns to the guest
 //! meanwhile. The device touches the memory of the guest only in [`BlkDevice::pump`].
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::GuestDiskFile;
 use super::device::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring};
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::guest_volume::Volume;
+use crate::start_reads::{Bytes, StartReads};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{InlineBlkDescChain, InlineBlkId};
+use cranos_runtime::start_record::{self, StartRecord};
 use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
 use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
 
@@ -29,6 +32,8 @@ pub enum BlkBacking<'a> {
     ApProxy {
         len: u64,
         channel: &'a ApBlkChannel,
+        /// Data that is in the memory already. The core of the guest takes it without the desktop core.
+        start: Option<Arc<StartReads>>,
         /// The guest CPU waits for each reply. A guest with one CPU has no loop that takes a reply.
         waits: bool,
     },
@@ -80,6 +85,15 @@ impl<'a> BlkBacking<'a> {
             Self::ApProxy { channel, .. }
             | Self::ApVolumeProxy { channel, .. }
             | Self::StoragePartProxy { channel, .. } => Some(channel),
+            _ => None,
+        }
+    }
+
+    fn known(&self, offset: u64, len: usize) -> Option<Bytes> {
+        match self {
+            Self::ApProxy {
+                start: Some(start), ..
+            } => start.look(offset, len),
             _ => None,
         }
     }
@@ -146,6 +160,7 @@ pub(super) struct BlkDevice<'a> {
     active: Option<Active>,
     pace: Pace,
     unread: bool,
+    pub(super) record: Option<Arc<StartRecord>>,
 }
 
 impl<'a> BlkDevice<'a> {
@@ -166,6 +181,7 @@ impl<'a> BlkDevice<'a> {
             active: None,
             pace: Pace::default(),
             unread: false,
+            record: None,
         }
     }
 
@@ -235,7 +251,6 @@ impl<'a> BlkDevice<'a> {
                 None if !start || !self.unread => return,
                 None => match unsafe { self.next(mem) } {
                     Some(request) => {
-                        self.pace.start(crate::cpu::now_nanos());
                         Active {
                             request,
                             sent: false,
@@ -317,7 +332,23 @@ impl<'a> BlkDevice<'a> {
                         active.request.advance(len, ok);
                         continue;
                     }
-                    Step::Read { offset, len } => Some(Request::Read(offset, len)),
+                    Step::Read { offset, len } => {
+                        let began = crate::cpu::now_nanos();
+                        if let Some(data) = self.backing.known(offset, len) {
+                            let ok = unsafe { put(&active.request, &data, mem, ensure_ram) };
+                            active.request.advance(len, ok);
+                            if let Some(record) = &self.record {
+                                let now = crate::cpu::now_nanos();
+                                record.mark(start_record::Step::Read, || now);
+                                record.read(len as u64, now.saturating_sub(began));
+                                record.part(start_record::Part::Direct, || {
+                                    now.saturating_sub(began)
+                                });
+                            }
+                            continue;
+                        }
+                        Some(Request::Read(offset, len))
+                    }
                     Step::Write { offset, len } => {
                         let data = unsafe { get(&active.request, len, mem, ensure_ram) };
                         data.map(|data| Request::Write(offset, data))
@@ -328,6 +359,7 @@ impl<'a> BlkDevice<'a> {
                     (None, _) => Some(Err(())),
                     (Some(request), None) => Some(self.backing.run(request)),
                     (Some(request), Some(channel)) => {
+                        self.pace.start(crate::cpu::now_nanos());
                         channel.submit(request);
                         active.sent = true;
                         None

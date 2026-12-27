@@ -7,8 +7,9 @@
 //! reads and never gives wrong data.
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Range;
+use core::ops::{Deref, Range};
 
 /// CranOS asks for at most so many bytes at one time. The largest request of a guest has this size too.
 pub const PIECE: u64 = 1 << 20;
@@ -222,7 +223,7 @@ impl Lists {
 
 struct Held {
     at: u64,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     unread: usize,
 }
 
@@ -236,10 +237,55 @@ impl Held {
     }
 }
 
+/// A part of a piece in the memory. Nobody copies it before the program gets it.
+#[derive(Debug)]
+pub struct Bytes {
+    piece: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Bytes {
+    pub fn into_vec(self) -> Vec<u8> {
+        match Arc::try_unwrap(self.piece) {
+            Ok(mut data) => {
+                data.truncate(self.range.end);
+                data.drain(..self.range.start);
+                data
+            }
+            Err(piece) => piece[self.range].to_vec(),
+        }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.piece[self.range.clone()]
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(data: Vec<u8>) -> Self {
+        Self {
+            range: 0..data.len(),
+            piece: Arc::new(data),
+        }
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Bytes {}
+
 /// The answer to a read of the program.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
-    Data(Vec<u8>),
+    Data(Bytes),
     /// The disk works on this part, or it is the next one.
     Soon,
     /// The program reads this part itself.
@@ -320,7 +366,7 @@ impl Ahead {
         self.held.push_back(Held {
             at: part.start,
             unread: data.len(),
-            data,
+            data: Arc::new(data),
         });
     }
 
@@ -338,22 +384,15 @@ impl Ahead {
             let held = &mut self.held[index];
             held.unread = held.unread.saturating_sub(len);
             let from = (at - held.at) as usize;
-            let whole = held.unread == 0;
+            let data = Bytes {
+                piece: held.data.clone(),
+                range: from..from + len,
+            };
             self.given = (self.given.0 + 1, self.given.1 + len as u64);
-            if !whole {
-                return Answer::Data(held.data[from..from + len].to_vec());
-            }
-            let mut data = self
-                .held
-                .remove(index)
-                .map(|held| held.data)
-                .unwrap_or_default();
-            self.held_bytes -= data.len();
-            if data.len() != len {
-                if from > 0 {
-                    data.copy_within(from..from + len, 0);
-                }
-                data.truncate(len);
+            if held.unread == 0
+                && let Some(held) = self.held.remove(index)
+            {
+                self.held_bytes -= held.data.len();
             }
             return Answer::Data(data);
         }

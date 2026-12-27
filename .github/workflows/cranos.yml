@@ -392,7 +392,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.host != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
@@ -429,6 +429,17 @@ jobs:
           # The snapshot recovery tests save more time at the workspace profile than
           # a pull request saves by compiling them at opt-level 0.
           cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info
+      - name: Keep workspace crates out of the host dependency cache
+        if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          git diff --exit-code -- Cargo.lock
+          python3 .github/scripts/cargo-cache.py "$RUNNER_TEMP/host-tests/debug/build"
+      - name: Save host test dependencies for subsequent runs
+        if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/host-tests/debug/build
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
         run: |
@@ -633,17 +644,6 @@ jobs:
           python3 scripts/linux_app/test_aur.py
           python3 scripts/linux_app/test_media_builder.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
-      - name: Keep workspace crates out of the host dependency cache
-        if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
-        run: |
-          git diff --exit-code -- Cargo.lock
-          python3 .github/scripts/cargo-cache.py "$RUNNER_TEMP/host-tests/debug/build"
-      - name: Save host test dependencies for subsequent runs
-        if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: ${{ steps.deps.outputs.cache-primary-key }}
-          path: ${{ runner.temp }}/host-tests/debug/build
 
   boot:
     needs: [plan, kernel, offline-sources]

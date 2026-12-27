@@ -19,7 +19,7 @@ use cranos_runtime::clipboard::{
     ClipboardHistory, ClipboardPolicy, ContainerClipboardGate, MAX_ENTRY_BYTES, decode_bundle,
     encode_bundle_into,
 };
-use cranos_runtime::desktop_services_hotpath::write_clipboard_status_json_into;
+use cranos_runtime::kernel_client_tasks_tray_hotpath::write_clipboard_status_json_iter_into;
 use cranos_runtime::surface::Binding;
 
 use crate::sync::SpinMutex;
@@ -100,14 +100,20 @@ pub fn revision() -> u64 {
 /// Registers a newly opened Linux container surface with its configured [`ClipboardPolicy`].
 pub fn register_container(binding: Binding, label: String, policy: ClipboardPolicy) {
     let mut st = CLIPBOARD.lock();
-    st.containers.retain(|c| c.binding != binding);
-    st.containers.push(ContainerSlot {
-        binding,
-        label,
-        gate: ContainerClipboardGate::new(policy),
-        cached_gen: 0,
-        cached_wire: Vec::new(),
-    });
+    if let Some(slot) = st.slot_mut(binding) {
+        slot.label = label;
+        slot.gate = ContainerClipboardGate::new(policy);
+        slot.cached_gen = 0;
+        slot.cached_wire.clear();
+    } else {
+        st.containers.push(ContainerSlot {
+            binding,
+            label,
+            gate: ContainerClipboardGate::new(policy),
+            cached_gen: 0,
+            cached_wire: Vec::new(),
+        });
+    }
     drop(st);
     bump_revision();
 }
@@ -310,24 +316,36 @@ pub fn clear_history() {
 pub fn ui_snapshot(focused_guest: Option<Binding>) -> ClipboardUiSnapshot {
     let st = CLIPBOARD.lock();
     let current_gen = st.history.current_generation();
-    let (current_preview, current_mimes) = st.history.current().map_or_else(
-        || (String::new(), String::new()),
-        |e| (e.preview(36), e.mime_summary()),
-    );
-    let entries: Vec<ClipboardEntrySummary> = st
-        .history
-        .entries()
-        .iter()
-        .map(|e| ClipboardEntrySummary {
+    let (current_preview, current_mimes) = match st.history.current() {
+        Some(e) => {
+            let mut preview = String::with_capacity(40);
+            e.write_preview(36, &mut preview);
+            let mut mimes = String::with_capacity(32);
+            e.write_mime_summary(&mut mimes);
+            (preview, mimes)
+        }
+        None => (String::new(), String::new()),
+    };
+    let mut entries = Vec::with_capacity(st.history.entries().len());
+    for e in st.history.entries() {
+        let mut mime_summary = String::with_capacity(32);
+        e.write_mime_summary(&mut mime_summary);
+        let mut preview = String::with_capacity(68);
+        e.write_preview(64, &mut preview);
+        let mut mime_types = Vec::with_capacity(e.offerings.len());
+        for o in &e.offerings {
+            mime_types.push(o.mime.clone());
+        }
+        entries.push(ClipboardEntrySummary {
             generation: e.generation,
             source: e.source.clone(),
-            mime_summary: e.mime_summary(),
-            mime_types: e.offerings.iter().map(|o| o.mime.clone()).collect(),
-            preview: e.preview(64),
+            mime_summary,
+            mime_types,
+            preview,
             total_bytes: e.total_bytes(),
             has_text: e.primary_text().is_some(),
-        })
-        .collect();
+        });
+    }
     let (focused_binding, focused_label, focused_policy, focused_needs_approval) = focused_guest
         .and_then(|b| st.slot(b))
         .map_or_else(
@@ -357,15 +375,17 @@ pub fn ui_snapshot(focused_guest: Option<Binding>) -> ClipboardUiSnapshot {
 /// Diagnostic & management JSON for `GET /clipboard`.
 pub fn status_json() -> String {
     let st = CLIPBOARD.lock();
-    let mut container_refs: Vec<(u64, &str, &ContainerClipboardGate)> =
-        Vec::with_capacity(st.containers.len());
-    for c in &st.containers {
-        container_refs.push((c.binding.surface, c.label.as_str(), &c.gate));
-    }
     let est = 128 + st.history.entries().len() * 256 + st.containers.len() * 160;
     let mut out = String::with_capacity(est);
     let mut preview_scratch = String::with_capacity(96);
-    write_clipboard_status_json_into(&mut out, &mut preview_scratch, &st.history, &container_refs);
+    write_clipboard_status_json_iter_into(
+        &mut out,
+        &mut preview_scratch,
+        &st.history,
+        st.containers
+            .iter()
+            .map(|c| (c.binding.surface, c.label.as_str(), &c.gate)),
+    );
     out
 }
 

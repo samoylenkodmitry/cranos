@@ -4,7 +4,7 @@
 //! Exposes `/desktop/tray` (`GET`), `/desktop/tray/invoke` (`POST`), and
 //! `/desktop/hotkeys` (`GET`) cleanly without hardcoding application identities.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use cranos_runtime::desktop_services_hotpath::{
     sanitize_tray_display_into, sanitize_tray_ident_into, write_hotkeys_json_into,
@@ -12,7 +12,10 @@ use cranos_runtime::desktop_services_hotpath::{
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::hotkeys::{HotkeyChord, HotkeyModifiers};
-use cranos_runtime::openai_sse::push_json_escape_strict;
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    StackU64Set, TrayActionPath, parse_tray_invoke_json, write_cranpose_shortcut_hint_into,
+    write_json_error_display_strict_into,
+};
 use cranos_runtime::system_tray::{
     AppHotkeyRequest, DecorationCapabilities, DecorationPolicy, DecorationRegistry, DesktopOwner,
     GlobalHotkeyBroker, MAX_TRAY_LABEL_BYTES, MAX_TRAY_MENU_ENTRIES, MAX_TRAY_SUBMENU_DEPTH,
@@ -68,39 +71,17 @@ fn format_path_action_id(path: &[usize]) -> String {
     out
 }
 
-fn parse_path_action_id(action_id: &str) -> Option<Vec<usize>> {
-    let rest = action_id.strip_prefix("path:")?;
-    if rest.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for part in rest.split('.') {
-        out.push(part.parse::<usize>().ok()?);
-    }
-    Some(out)
-}
-
 fn cranpose_shortcut_hint(sc: cranpose::menu_host::KeyShortcut) -> Option<String> {
     let m = sc.modifiers;
-    let mut out = String::new();
-    for (held, label) in [
-        (m.ctrl, "Ctrl+"),
-        (m.alt, "Alt+"),
-        (m.shift, "Shift+"),
-        (m.meta, "Super+"),
-    ] {
-        if held {
-            out.push_str(label);
-        }
-    }
     let key = cranpose_key_to_token(sc.key)?;
-    out.push_str(key);
+    let mut out = String::with_capacity(24 + key.len());
+    write_cranpose_shortcut_hint_into(&mut out, m.ctrl, m.alt, m.shift, m.meta, key);
     Some(out)
 }
 
 fn convert_cranpose_entries(
     entries: &[cranpose::menu_host::MenuEntry],
-    path: &mut Vec<usize>,
+    path: &mut [usize; MAX_TRAY_SUBMENU_DEPTH + 2],
     depth: usize,
     total_count: &mut usize,
 ) -> Vec<TrayMenuEntry> {
@@ -109,17 +90,18 @@ fn convert_cranpose_entries(
     if depth > MAX_TRAY_SUBMENU_DEPTH {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(entries.len().min(MAX_TRAY_MENU_ENTRIES));
     for (idx, entry) in entries.iter().enumerate() {
         if *total_count >= MAX_TRAY_MENU_ENTRIES {
             break;
         }
         *total_count += 1;
-        path.push(idx);
+        path[depth] = idx;
+        let path_slice = &path[..=depth];
         match entry {
             MenuEntry::Item(item) => {
                 out.push(TrayMenuEntry::Action {
-                    action_id: format_path_action_id(path),
+                    action_id: format_path_action_id(path_slice),
                     label: sanitize_display_text(&item.label, "Item", MAX_TRAY_LABEL_BYTES),
                     shortcut_hint: item.shortcut.and_then(cranpose_shortcut_hint),
                     enabled: item.enabled,
@@ -127,7 +109,7 @@ fn convert_cranpose_entries(
             }
             MenuEntry::Check(item) => {
                 out.push(TrayMenuEntry::Toggle {
-                    action_id: format_path_action_id(path),
+                    action_id: format_path_action_id(path_slice),
                     label: sanitize_display_text(&item.label, "Option", MAX_TRAY_LABEL_BYTES),
                     checked: item.checked,
                     enabled: item.enabled,
@@ -146,7 +128,6 @@ fn convert_cranpose_entries(
                 }
             }
         }
-        path.pop();
     }
     out
 }
@@ -300,13 +281,12 @@ fn sync_from_live_desktop() {
     {
         st.last_menu_rev = Some(menu_rev);
 
-        let mut live_tray_ids: Vec<u64> = Vec::with_capacity(native_trays.len());
-        let mut path_scratch = Vec::with_capacity(MAX_TRAY_SUBMENU_DEPTH + 1);
+        let mut live_tray_ids = StackU64Set::<32>::new();
+        let mut path_scratch = [0usize; MAX_TRAY_SUBMENU_DEPTH + 2];
         for t in native_trays {
-            live_tray_ids.push(t.owner);
+            live_tray_ids.insert_unique(t.owner);
             let owner = native_tray_owner(t.owner);
             let mut total = 0usize;
-            path_scratch.clear();
             let menu = convert_cranpose_entries(&t.spec.menu, &mut path_scratch, 0, &mut total);
             let icon = TrayIcon::PixelHash {
                 width: t.spec.icon.width().clamp(1, u32::from(u16::MAX)) as u16,
@@ -334,20 +314,21 @@ fn sync_from_live_desktop() {
                 st.native_tray_owners.insert(id, t.owner);
             }
         }
-        let gone_trays: Vec<(TrayId, u64)> = st
-            .native_tray_owners
-            .iter()
-            .filter(|&(_, owner_id)| !live_tray_ids.contains(owner_id))
-            .map(|(tid, oid)| (*tid, *oid))
-            .collect();
-        for (tid, oid) in gone_trays {
-            st.native_tray_owners.remove(&tid);
-            st.trays.reclaim_owner(&native_tray_owner(oid));
+        let mut gone_trays = StackU64Set::<32>::new();
+        for (&tid, &owner_id) in &st.native_tray_owners {
+            if !live_tray_ids.contains(owner_id) {
+                gone_trays.insert_unique(tid.0);
+            }
+        }
+        for tid_raw in gone_trays.iter() {
+            if let Some(oid) = st.native_tray_owners.remove(&TrayId(tid_raw)) {
+                st.trays.reclaim_owner(&native_tray_owner(oid));
+            }
         }
 
-        let mut live_shortcut_ids: Vec<u64> = Vec::with_capacity(native_shortcuts.len());
+        let mut live_shortcut_ids = StackU64Set::<32>::new();
         for s in native_shortcuts {
-            live_shortcut_ids.push(s.owner);
+            live_shortcut_ids.insert_unique(s.owner);
             if let Some(tok) = cranpose_key_to_token(s.shortcut.key) {
                 let mods = HotkeyModifiers {
                     ctrl: s.shortcut.modifiers.ctrl,
@@ -376,29 +357,27 @@ fn sync_from_live_desktop() {
                 }
             }
         }
-        let gone_shortcuts: Vec<u64> = st
-            .native_shortcut_owners
-            .iter()
-            .copied()
-            .filter(|oid| !live_shortcut_ids.contains(oid))
-            .collect();
-        for oid in gone_shortcuts {
+        let mut gone_shortcuts = StackU64Set::<32>::new();
+        for &oid in &st.native_shortcut_owners {
+            if !live_shortcut_ids.contains(oid) {
+                gone_shortcuts.insert_unique(oid);
+            }
+        }
+        for oid in gone_shortcuts.iter() {
             st.hotkeys.reclaim_owner(&native_shortcut_owner(oid));
         }
-        st.native_shortcut_owners = live_shortcut_ids;
+        st.native_shortcut_owners.clear();
+        st.native_shortcut_owners.extend(live_shortcut_ids.iter());
     }
 
-    let dead_win_ids: Vec<HostWindowId> = st
-        .decorations
-        .entries()
-        .iter()
-        .filter(|e| {
-            e.owner.is_guest() && !v2_window_meta.iter().any(|(id, ..)| *id == e.window_id)
-        })
-        .map(|e| e.window_id)
-        .collect();
-    for wid in dead_win_ids {
-        st.decorations.unmap_window(wid);
+    let mut dead_win_ids = StackU64Set::<32>::new();
+    for e in st.decorations.entries() {
+        if e.owner.is_guest() && !v2_window_meta.iter().any(|(id, ..)| *id == e.window_id) {
+            dead_win_ids.insert_unique(e.window_id.0);
+        }
+    }
+    for wid_raw in dead_win_ids.iter() {
+        st.decorations.unmap_window(HostWindowId(wid_raw));
     }
     for (wid, owner, title, caps) in v2_window_meta {
         let _ = st.decorations.negotiate_window(wid, owner, title, caps);
@@ -422,33 +401,21 @@ pub fn tray_status_json() -> String {
 
 /// Validates and dispatches a tray action (`POST /desktop/tray/invoke`).
 pub fn invoke_tray_json(body: &str) -> (&'static str, String) {
-    let parsed: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return (
-                "400 Bad Request",
-                String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
-            );
-        }
+    let mut json_scratch = String::new();
+    let Ok(req) = parse_tray_invoke_json(body, &mut json_scratch) else {
+        return (
+            "400 Bad Request",
+            String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+        );
     };
-    let Some(raw_tray_id) = parsed
-        .get("tray_id")
-        .and_then(|v| v.as_u64())
-        .filter(|id| *id > 0)
-    else {
+    let Some(raw_tray_id) = req.tray_id.filter(|id| *id > 0) else {
         return (
             "400 Bad Request",
             String::from("{\"ok\":false,\"error\":\"missing or zero tray_id\"}\n"),
         );
     };
-    let primary = parsed
-        .get("primary")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let action_id = parsed
-        .get("action_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let primary = req.primary;
+    let action_id = req.action_id.resolve(&json_scratch);
     if !primary && action_id.is_empty() {
         return (
             "400 Bad Request",
@@ -477,8 +444,8 @@ pub fn invoke_tray_json(body: &str) -> (&'static str, String) {
             let host_dispatched = if let Some(cranpose_owner) = native_owner {
                 if inv.is_primary {
                     cranpose::menu_host::invoke_tray_action(cranpose_owner)
-                } else if let Some(path) = parse_path_action_id(&inv.action_id) {
-                    cranpose::menu_host::invoke_tray_entry(cranpose_owner, &path)
+                } else if let Some(path) = TrayActionPath::parse(&inv.action_id) {
+                    cranpose::menu_host::invoke_tray_entry(cranpose_owner, path.as_slice())
                 } else {
                     false
                 }
@@ -499,11 +466,8 @@ pub fn invoke_tray_json(body: &str) -> (&'static str, String) {
                 TrayError::ActionDisabled(_) | TrayError::ForeignOwner => "403 Forbidden",
                 _ => "400 Bad Request",
             };
-            let msg = format!("{err}");
-            let mut out = String::with_capacity(32 + msg.len());
-            out.push_str("{\"ok\":false,\"error\":\"");
-            push_json_escape_strict(&mut out, &msg);
-            out.push_str("\"}\n");
+            let mut out = String::with_capacity(64);
+            write_json_error_display_strict_into(&mut out, &err);
             (status, out)
         }
     }

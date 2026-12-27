@@ -14,6 +14,9 @@ use super::disk::{OpenDisk, locate};
 use super::job::Job;
 use super::queue::{NvmeCmd, NvmeQueue};
 use super::{cpu, kprintln, mem};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    nvme_bulk_find_cid_index, nvme_bulk_lba_nlb, nvme_bulk_prp2, nvme_bulk_select_write_slot,
+};
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     nvme_bulk_piece_bytes, nvme_bulk_share, nvme_bulk_transfer_valid,
 };
@@ -106,6 +109,8 @@ pub(super) struct Bulk {
     buffers: Vec<Arc<Buffer>>,
     /// In the order of their start.
     commands: Vec<Command>,
+    /// Compact SoA copy of in-flight command IDs (`0..commands.len()`).
+    command_cids: [u16; PLACES],
     /// The first command is the oldest one since this time.
     oldest_since: u64,
     breaks: u8,
@@ -118,6 +123,7 @@ impl Bulk {
             works: true,
             buffers: Vec::new(),
             commands: Vec::with_capacity(PLACES),
+            command_cids: [0; PLACES],
             oldest_since: 0,
             breaks: 0,
         }
@@ -145,7 +151,7 @@ impl Bulk {
         }
     }
 
-    fn free_buffer(&mut self, piece: usize) -> Option<Arc<Buffer>> {
+    fn ensure_buffers(&mut self, piece: usize) {
         if self.buffers.is_empty() {
             self.buffers.reserve(PLACES);
             let buffer = || mem::alloc_dma_zeroed(piece + PAGE, PAGE).map(|data| Buffer::new(data, piece));
@@ -155,8 +161,23 @@ impl Bulk {
                 self.works = false;
             }
         }
+    }
+
+    fn free_buffer(&mut self, piece: usize) -> Option<Arc<Buffer>> {
+        self.ensure_buffers(piece);
         // A command and an answer hold a second reference.
         self.buffers.iter_mut().find_map(|buffer| Arc::get_mut(buffer).is_some().then(|| buffer.clone()))
+    }
+
+    fn free_write_buffer(&mut self, piece: usize, max_used: usize) -> Option<Arc<Buffer>> {
+        self.ensure_buffers(piece);
+        let n = self.buffers.len().min(PLACES);
+        let mut counts = [0usize; PLACES];
+        for (slot, buffer) in counts[..n].iter_mut().zip(self.buffers.iter()) {
+            *slot = Arc::strong_count(buffer);
+        }
+        let idx = nvme_bulk_select_write_slot(&counts[..n], max_used)?;
+        self.buffers.get(idx).cloned()
     }
 }
 
@@ -178,23 +199,32 @@ impl NvmeController {
     }
 
     fn send(&mut self, nsid: u32, sector: usize, at: u64, len: usize, buffer: Arc<Buffer>, writes: bool) -> Reply {
-        let lba = at / sector as u64;
+        let (cdw10, cdw11, cdw12) = nvme_bulk_lba_nlb(at, len, sector).unwrap_or_else(|| {
+            let lba = at / sector as u64;
+            (lba as u32, (lba >> 32) as u32, (len / sector - 1) as u32)
+        });
         let mut cmd = NvmeCmd::ZERO;
         (cmd.cdw0, cmd.nsid) = (if writes { 1 } else { 2 }, nsid);
-        (cmd.cdw10, cmd.cdw11, cmd.cdw12) = (lba as u32, (lba >> 32) as u32, (len / sector - 1) as u32);
+        (cmd.cdw10, cmd.cdw11, cmd.cdw12) = (cdw10, cdw11, cdw12);
         cmd.prp1 = buffer.data;
-        cmd.prp2 = match len.div_ceil(PAGE) {
-            1 => 0,
-            2 => buffer.data + PAGE as u64,
-            _ => buffer.list,
-        };
+        cmd.prp2 = nvme_bulk_prp2(buffer.data, buffer.list, len, PAGE);
         let now = cpu::now_nanos();
-        let Bulk { queue, commands, oldest_since, .. } = &mut self.bulk;
+        let Bulk { queue, commands, command_cids, oldest_since, .. } = &mut self.bulk;
         if commands.is_empty() {
             *oldest_since = now;
         }
         let reply = Reply::default();
-        let cid = queue.submit_beside(cmd, |cid| commands.iter().any(|command| command.cid == cid));
+        let cid = queue.submit_beside(cmd, |cid| {
+            let active = commands.len();
+            if active <= PLACES {
+                nvme_bulk_find_cid_index(&command_cids[..active], cid).is_some()
+            } else {
+                commands.iter().any(|command| command.cid == cid)
+            }
+        });
+        if commands.len() < PLACES {
+            command_cids[commands.len()] = cid;
+        }
         commands.push(Command { cid, buffer, len, writes, reply: Some(reply.clone()) });
         self.command_started_beside(now);
         background::set_busy();
@@ -207,7 +237,12 @@ impl NvmeController {
         let mut answered = false;
         while self.bulk.is_busy() {
             let Some(done) = self.bulk.queue.next_completion() else { break };
-            let at = self.bulk.commands.iter().position(|command| command.cid == done.cid);
+            let active = self.bulk.commands.len();
+            let at = if active <= PLACES {
+                nvme_bulk_find_cid_index(&self.bulk.command_cids[..active], done.cid)
+            } else {
+                self.bulk.commands.iter().position(|command| command.cid == done.cid)
+            };
             let Some(at) = at.filter(|_| done.queue == QUEUE) else {
                 self.bulk.breaks += 1;
                 self.bulk.queue.retire();
@@ -218,6 +253,9 @@ impl NvmeController {
                 self.bulk.oldest_since = now;
             }
             answered = true;
+            if active <= PLACES && at + 1 < active {
+                self.bulk.command_cids.copy_within(at + 1..active, at);
+            }
             let Command { buffer, len, reply, .. } = self.bulk.commands.remove(at);
             if let Some(reply) = reply {
                 let _ = reply.set(done.result.map(|_| Piece(Data::Place(buffer, len))));
@@ -327,11 +365,10 @@ impl Stream {
             return Ok(Some(Blank(Data::Own(Vec::new()))));
         }
         let piece = controller.piece();
-        let used = controller.bulk.buffers.iter().filter(|buffer| Arc::strong_count(buffer) > 1).count();
-        if used >= PLACES / 2 {
-            return Ok(None);
-        }
-        Ok(controller.bulk.free_buffer(piece).map(|buffer| Blank(Data::Place(buffer, piece))))
+        Ok(controller
+            .bulk
+            .free_write_buffer(piece, PLACES / 2)
+            .map(|buffer| Blank(Data::Place(buffer, piece))))
     }
 
     /// Brings all writes with an answer from the cache of the drive to the disk.

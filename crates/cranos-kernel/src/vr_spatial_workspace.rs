@@ -1,9 +1,13 @@
 //! In-kernel spatial VR workspace state and HTTP endpoints (`/vr/workspace`,
 //! `/vr/workspace/lift`, `/vr/workspace/dock`).
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
 use cranos_runtime::host_desktop::WindowIdentity;
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    parse_spatial_dock_json, parse_spatial_lift_json, write_json_error_display_loose_into,
+    write_window_fallback_title_into,
+};
 use cranos_runtime::vr_host_hotpath::{
     write_spatial_dock_ok_json, write_spatial_lift_ok_json, write_spatial_workspace_json,
 };
@@ -15,7 +19,6 @@ use cranos_runtime::vr_spatial_workspace::{
 use crate::desktop_bridge;
 use crate::fb::{self, SnapshotRead};
 use crate::sync::SpinMutex;
-use crate::tools::json_escape;
 
 const LOCAL_HOST_KEY: &str = "cranos-local";
 const LOCAL_HOST_LABEL: &str = "CranOS Desktop";
@@ -89,16 +92,14 @@ pub fn status_json() -> String {
 
 /// Lifts a desktop or containerized window into its own 3D VR panel (`POST /vr/workspace/lift`).
 pub fn lift_json(body: &str) -> (&'static str, String) {
-    let parsed: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return (
-                "400 Bad Request",
-                String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
-            );
-        }
+    let mut json_scratch = String::new();
+    let Ok(req) = parse_spatial_lift_json(body, &mut json_scratch) else {
+        return (
+            "400 Bad Request",
+            String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+        );
     };
-    let Some(window_id_u64) = parsed.get("window_id").and_then(|v| v.as_u64()) else {
+    let Some(window_id_u64) = req.window_id else {
         return (
             "400 Bad Request",
             String::from("{\"ok\":false,\"error\":\"missing window_id\"}\n"),
@@ -112,21 +113,12 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
     };
 
     let desktop_px = live_desktop_size_px();
-    let host_key_opt = parsed.get("host_key").and_then(|v| v.as_str());
-    let req_title = parsed.get("title").and_then(|v| v.as_str());
-    let req_container = parsed.get("container_key").and_then(|v| v.as_str());
-    let req_w = parsed
-        .get("width")
-        .and_then(|v| v.as_u64())
-        .and_then(|n| u32::try_from(n).ok());
-    let req_h = parsed
-        .get("height")
-        .and_then(|v| v.as_u64())
-        .and_then(|n| u32::try_from(n).ok());
-    let req_curvature = parsed
-        .get("curvature_rad")
-        .and_then(|v| v.as_f64())
-        .map(|f| f as f32);
+    let host_key_opt = req.host_key.map(|s| s.resolve(&json_scratch));
+    let req_title = req.title.map(|s| s.resolve(&json_scratch));
+    let req_container = req.container_key.map(|s| s.resolve(&json_scratch));
+    let req_w = req.width.and_then(|n| u32::try_from(n).ok());
+    let req_h = req.height.and_then(|n| u32::try_from(n).ok());
+    let req_curvature = req.curvature_rad.map(|f| f as f32);
 
     let local_win = if req_title.is_none()
         || req_container.is_none()
@@ -143,7 +135,11 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
     let title = req_title
         .map(String::from)
         .or_else(|| local_win.as_ref().map(|w| w.title.clone()))
-        .unwrap_or_else(|| format!("Window {window_id}"));
+        .unwrap_or_else(|| {
+            let mut s = String::with_capacity(18);
+            write_window_fallback_title_into(&mut s, window_id);
+            s
+        });
     let container_key = req_container.map(String::from).or_else(|| {
         local_win.as_ref().and_then(|w| match w.identity {
             WindowIdentity::LiveSurface(_) | WindowIdentity::HostWindow(_)
@@ -189,11 +185,9 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
                 && let Err(err) = st.workspace.set_panel_curvature(panel_id, curv)
             {
                 let _ = st.workspace.dock_panel(panel_id);
-                let msg = format!("{err}");
-                return (
-                    "400 Bad Request",
-                    format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg)),
-                );
+                let mut err_body = String::with_capacity(64);
+                write_json_error_display_loose_into(&mut err_body, &err);
+                return ("400 Bad Request", err_body);
             }
             let mut body = String::with_capacity(448);
             write_spatial_lift_ok_json(&mut body, st.workspace.panel(panel_id), st.workspace.revision());
@@ -207,31 +201,27 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
                 WorkspaceError::HostNotFound(_) => "404 Not Found",
                 _ => "400 Bad Request",
             };
-            let msg = format!("{err}");
-            (
-                status,
-                format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg)),
-            )
+            let mut err_body = String::with_capacity(64);
+            write_json_error_display_loose_into(&mut err_body, &err);
+            (status, err_body)
         }
     }
 }
 
 /// Docks a lifted 3D VR window panel back to its host (`POST /vr/workspace/dock`).
 pub fn dock_json(body: &str) -> (&'static str, String) {
-    let parsed: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return (
-                "400 Bad Request",
-                String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
-            );
-        }
+    let mut json_scratch = String::new();
+    let Ok(req) = parse_spatial_dock_json(body, &mut json_scratch) else {
+        return (
+            "400 Bad Request",
+            String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+        );
     };
 
     let mut guard = VR_SPATIAL_STATE.lock();
     let st = guard.get_or_insert_with(VrSpatialKernelState::new);
 
-    let res = if let Some(pid) = parsed.get("panel_id").and_then(|v| v.as_u64()) {
+    let res = if let Some(pid) = req.panel_id {
         if pid == 0 {
             Err(WorkspaceError::InvalidIdentifier(
                 "panel_id must be non-zero",
@@ -240,13 +230,12 @@ pub fn dock_json(body: &str) -> (&'static str, String) {
             let panel_id = SpatialPanelId(pid);
             st.workspace.dock_panel(panel_id).map(|()| panel_id)
         }
-    } else if let Some(wid) = parsed
-        .get("window_id")
-        .and_then(|v| v.as_u64())
+    } else if let Some(wid) = req
+        .window_id
         .and_then(|n| u32::try_from(n).ok())
         .filter(|w| *w > 0)
     {
-        let host_id = match parsed.get("host_key").and_then(|v| v.as_str()) {
+        let host_id = match req.host_key.map(|s| s.resolve(&json_scratch)) {
             None | Some(LOCAL_HOST_KEY) => st.local_host_id.unwrap_or(SpatialHostId(1)),
             Some(key) => st
                 .workspace
@@ -279,11 +268,9 @@ pub fn dock_json(body: &str) -> (&'static str, String) {
                 }
                 _ => "400 Bad Request",
             };
-            let msg = format!("{err}");
-            (
-                status,
-                format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg)),
-            )
+            let mut err_body = String::with_capacity(64);
+            write_json_error_display_loose_into(&mut err_body, &err);
+            (status, err_body)
         }
     }
 }

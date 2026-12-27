@@ -1,14 +1,15 @@
 //! Items, keys and menu of the launcher. `cranos_shell::launcher` draws the panel and ranks
 //! the matches.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_runtime::desktop_services_hotpath::{
     write_container_launcher_detail_into, write_prefixed_tag_str_into,
+};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    LauncherCommandKind, write_launcher_command_label_into,
 };
 use cranos_runtime::system_config::{BootApp, BuiltinBootApp, container_key};
 use cranos_runtime::text_edit::{EditKey, History, TextEdit};
@@ -199,17 +200,23 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
     items
 }
 
-/// Commands that pass the query to an app.
-fn commands(shared: &Shared, s: &UiShared, query: &str) -> Vec<LaunchItem> {
-    let command = |tag: &str, name: String, detail: &str, icon, open| LaunchItem {
-        tag: String::from(tag),
-        name,
-        detail: String::from(detail),
-        icon,
-        running: false,
-        section: None,
-        words: "",
-        open,
+/// Appends commands that pass the query to an app directly into `out`.
+fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, query: &str) {
+    let extra = if s.sys.has_model { 3 } else { 2 };
+    out.reserve(extra);
+    let command = |tag: &str, kind: LauncherCommandKind, detail: &str, icon, open| {
+        let mut name = String::with_capacity(28 + query.len());
+        write_launcher_command_label_into(&mut name, kind, query);
+        LaunchItem {
+            tag: String::from(tag),
+            name,
+            detail: String::from(detail),
+            icon,
+            running: false,
+            section: None,
+            words: "",
+            open,
+        }
     };
     let with = |id: AppId, set: fn(&mut UiShared, String), action: UiAction| {
         let (shared, query) = (Rc::clone(shared), String::from(query));
@@ -222,32 +229,29 @@ fn commands(shared: &Shared, s: &UiShared, query: &str) -> Vec<LaunchItem> {
             s.notify();
         })
     };
-    let mut items = vec![
-        command(
-            "launcher:web",
-            format!("Search the web for \u{201c}{query}\u{201d}"),
-            "Web Search",
-            AppIcon::Web,
-            with(AppId::Web, |s, q| s.web.query = q, UiAction::WebGo),
-        ),
-        command(
-            "launcher:files",
-            format!("Search files for \u{201c}{query}\u{201d}"),
-            "Files",
-            AppIcon::Files,
-            with(AppId::Files, |s, q| s.files.search_query = q, UiAction::FilesQuery),
-        ),
-    ];
+    out.push(command(
+        "launcher:web",
+        LauncherCommandKind::Web,
+        "Web Search",
+        AppIcon::Web,
+        with(AppId::Web, |s, q| s.web.query = q, UiAction::WebGo),
+    ));
+    out.push(command(
+        "launcher:files",
+        LauncherCommandKind::Files,
+        "Files",
+        AppIcon::Files,
+        with(AppId::Files, |s, q| s.files.search_query = q, UiAction::FilesQuery),
+    ));
     if s.sys.has_model {
-        items.push(command(
+        out.push(command(
             "launcher:chat",
-            format!("Ask \u{201c}{query}\u{201d}"),
+            LauncherCommandKind::Chat,
             "AI Chat",
             AppIcon::Chat,
             Action::new(act(shared, UiAction::SendPrompt(String::from(query)))),
         ));
     }
-    items
 }
 
 // Computes visible items, layout board, and empty-query grid height in one pass over `all_items`.
@@ -272,7 +276,7 @@ fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<
         None => Board::grid(&all).height(),
     };
     let mut items = search(&all, query);
-    items.append(&mut commands(shared, s, query));
+    push_commands_into(&mut items, shared, s, query);
     let board = Board::list(items.len());
     (items, board, grid_height)
 }
@@ -287,7 +291,7 @@ fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Boar
         return (all, board);
     }
     let mut items = search(&all, query);
-    items.append(&mut commands(shared, s, query));
+    push_commands_into(&mut items, shared, s, query);
     let board = Board::list(items.len());
     (items, board)
 }
@@ -431,7 +435,8 @@ fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> 
         return Vec::new();
     };
     let open = item.open.clone();
-    let mut menu: Vec<MenuItem> = vec![Command::new("Open", move || open.run()).tag("item:open").into()];
+    let mut menu: Vec<MenuItem> = Vec::with_capacity(6);
+    menu.push(Command::new("Open", move || open.run()).tag("item:open").into());
     let container = tag.strip_prefix("launcher:container:").and_then(|index| index.parse::<usize>().ok());
     let boot = if let Some(index) = container {
         let catalog = crate::live_window::catalog();

@@ -5,11 +5,13 @@
 //! Wikipedia and 11.2 GB StackOverflow title indices) using a bounded 512 KiB LRU block
 //! cache and zero full-index scans.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    XapianScoreTable, XapianTermArena, adjust_xapian_path_score,
+};
 use cranos_runtime::xapian_hwid_hotpath::{
     GlassTableRoot, extract_docdata_path, glass_branch_child, glass_leaf_lookup_exact,
     glass_leaf_lookup_ge_prefix, pack_docid, parse_chunk_postings, parse_glass_header,
@@ -149,18 +151,17 @@ impl GlassIndex {
         Ok(false)
     }
 
-    fn peek_term_freq(
+    fn peek_term_freq_into(
         &mut self,
         term: &[u8],
         read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
-    ) -> Option<(u64, Vec<u8>)> {
-        let mut tag = Vec::new();
-        if !self.lookup_exact_into(self.postlist, term, read_fn, &mut tag).ok()? {
+        tag_out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        if !self.lookup_exact_into(self.postlist, term, read_fn, tag_out).ok()? {
             return None;
         }
         let mut p = 0usize;
-        let tf = unpack_uint(&tag, &mut p)?;
-        Some((tf, tag))
+        unpack_uint(tag_out, &mut p)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -242,37 +243,42 @@ impl GlassIndex {
         }
         let want_users = tokens.iter().any(|t| t == "user" || t == "users");
 
-        // Resolve exact lowercase term (or Z-stemmed fallback) and sort rarest first.
-        let mut resolved: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::with_capacity(tokens.len());
+        // Resolve exact lowercase term (or Z-stemmed fallback) into a contiguous arena and sort rarest first.
+        let mut resolved = XapianTermArena::with_capacity(tokens.len());
         let mut stem_buf = String::with_capacity(32);
+        let mut tag_scratch = Vec::with_capacity(128);
         for tok in &tokens {
-            if let Some((tf, tag)) = self.peek_term_freq(tok.as_bytes(), read_fn) {
-                resolved.push((tok.as_bytes().to_vec(), tf, tag));
+            if let Some(tf) = self.peek_term_freq_into(tok.as_bytes(), read_fn, &mut tag_scratch) {
+                resolved.push(tok.as_bytes(), tf, &tag_scratch);
             } else if simple_english_stem_into(tok, &mut stem_buf)
-                && let Some((tf, tag)) = self.peek_term_freq(stem_buf.as_bytes(), read_fn)
+                && let Some(tf) =
+                    self.peek_term_freq_into(stem_buf.as_bytes(), read_fn, &mut tag_scratch)
             {
-                resolved.push((stem_buf.as_bytes().to_vec(), tf, tag));
+                resolved.push(stem_buf.as_bytes(), tf, &tag_scratch);
             }
         }
         if resolved.is_empty() {
             return Vec::new();
         }
-        resolved.sort_by_key(|(_, tf, _)| *tf);
+        resolved.sort_by_tf();
 
         let n_docs = (self.docdata.num_entries as f64).max(1.0);
-        let mut scores: BTreeMap<u32, (u8, f32)> = BTreeMap::new();
         let seed_cap = if resolved.len() == 1 {
             (limit * 8).clamp(48, 256)
         } else {
             MAX_POSTINGS_PER_TERM
         };
+        let mut scores = XapianScoreTable::with_capacity(seed_cap.min(1024));
         let mut posts = Vec::with_capacity(seed_cap.min(512));
         let mut seek_buf = Vec::with_capacity(64);
         let mut ckey_buf = Vec::with_capacity(64);
         let mut ctag_buf = Vec::with_capacity(512);
 
-        for (ti, (term, tf, first_tag)) in resolved.iter().enumerate() {
-            let idf = libm::log((n_docs + 1.0) / (*tf as f64 + 1.0) + 1.0) as f32;
+        for ti in 0..resolved.len() {
+            let Some((term, tf, first_tag)) = resolved.entry(ti) else {
+                break;
+            };
+            let idf = libm::log((n_docs + 1.0) / (tf as f64 + 1.0) + 1.0) as f32;
             let cap = if ti == 0 {
                 seed_cap
             } else {
@@ -289,45 +295,17 @@ impl GlassIndex {
                 &mut ctag_buf,
             );
             if ti == 0 {
-                for &(did, wdf) in &posts {
-                    let s = idf * (1.0 + libm::log1p(wdf as f64) as f32);
-                    scores.insert(did, (1, s));
-                }
+                scores.seed_term(&posts, idf);
             } else {
-                let mut matched_any = false;
-                for &(did, wdf) in &posts {
-                    if let Some(entry) = scores.get_mut(&did) {
-                        entry.0 = entry.0.saturating_add(1);
-                        entry.1 += idf * (1.0 + libm::log1p(wdf as f64) as f32);
-                        matched_any = true;
-                    }
-                }
-                // If intersection with the first term is sparse, add top docs from this term too.
-                if !matched_any || scores.len() < limit * 2 {
-                    for &(did, wdf) in posts.iter().take(256) {
-                        scores.entry(did).or_insert_with(|| {
-                            let s = idf * (1.0 + libm::log1p(wdf as f64) as f32);
-                            (1, s)
-                        });
-                    }
-                }
+                scores.accumulate_term(&posts, idf, limit);
             }
         }
 
-        let mut ranked: Vec<(u32, u8, f32)> = scores
-            .into_iter()
-            .map(|(did, (cnt, sc))| (did, cnt, sc))
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(core::cmp::Ordering::Equal))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-
         let inspect_cap = (limit * 6).clamp(24, 96);
-        let mut results: Vec<(String, f32)> = Vec::with_capacity(inspect_cap.min(ranked.len()));
+        let top_ranked = scores.rank_top_k(inspect_cap);
+        let mut results: Vec<(String, f32)> = Vec::with_capacity(top_ranked.len());
         let mut doc_buf = Vec::with_capacity(256);
-        for (did, cnt, base_score) in ranked.into_iter().take(inspect_cap) {
+        for &(did, cnt, base_score) in top_ranked {
             let (pk, plen) = pack_docid(did);
             let Ok(true) = self.lookup_exact_into(self.docdata, &pk[..plen], read_fn, &mut doc_buf)
             else {
@@ -336,12 +314,7 @@ impl GlassIndex {
             let Some(path) = extract_docdata_path(&doc_buf) else {
                 continue;
             };
-            let mut adj = (cnt as f32) * 100.0 + base_score;
-            if !want_users && (path.starts_with("C/users/") || path.starts_with("A/users/")) {
-                adj -= 80.0;
-            } else if path.starts_with("C/questions/") || path.starts_with("A/question/") {
-                adj += 15.0;
-            }
+            let adj = adjust_xapian_path_score(cnt, base_score, path, want_users);
             results.push((String::from(path), adj));
         }
         results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));

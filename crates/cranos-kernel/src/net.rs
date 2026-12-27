@@ -4222,6 +4222,37 @@ impl NetStack {
             let id = crate::tools::extract_json_u64(body_part, "id").unwrap_or(0);
             let body = crate::worker::cancel_json(id);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/services/ipc/status" {
+            let body = crate::services::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/services/ipc/revoke" {
+            match crate::services::revoke_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "POST" && path_base == "/services/ipc/mic_pcm" {
+            match crate::services::push_mic_pcm_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "POST" && path_base == "/services/ipc/camera_frame" {
+            match crate::services::enqueue_camera_frame_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "POST" && path_base == "/services/ipc/tls_fixture" {
+            match crate::services::tls_fixture_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
         } else if method == "GET" && path_base == "/toolchain/differential/status" {
             let body = crate::compiler_differential::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

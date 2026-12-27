@@ -1022,7 +1022,8 @@ pub struct PackageTxManager {
     installed_index: Vec<(u64, u16)>,
     installed_layer_index: Vec<(u64, u16)>,
     active_txs: Vec<ActiveTransaction>,
-    tx_name_pool: Vec<String>,
+    tx_name_pool: [Option<String>; MAX_CONCURRENT_TXS],
+    tx_name_pool_len: usize,
     cache: OfflineArtifactCache,
     layers: LayerRegistry,
     next_tx_id: u64,
@@ -1043,7 +1044,8 @@ impl PackageTxManager {
             installed_index: Vec::new(),
             installed_layer_index: Vec::new(),
             active_txs: Vec::new(),
-            tx_name_pool: Vec::new(),
+            tx_name_pool: [const { None }; MAX_CONCURRENT_TXS],
+            tx_name_pool_len: 0,
             cache: OfflineArtifactCache::new(cache_quota_bytes),
             layers: LayerRegistry::new(),
             next_tx_id: 0,
@@ -1058,16 +1060,24 @@ impl PackageTxManager {
     }
 
     fn take_tx_name(&mut self, name: &str) -> String {
-        let mut buf = self.tx_name_pool.pop().unwrap_or_default();
+        let mut buf = if self.tx_name_pool_len > 0 {
+            self.tx_name_pool_len -= 1;
+            self.tx_name_pool[self.tx_name_pool_len]
+                .take()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         buf.clear();
         buf.push_str(name);
         buf
     }
 
     fn recycle_tx_name(&mut self, mut buf: String) {
-        if buf.capacity() > 0 && self.tx_name_pool.len() < MAX_CONCURRENT_TXS {
+        if buf.capacity() > 0 && self.tx_name_pool_len < MAX_CONCURRENT_TXS {
             buf.clear();
-            self.tx_name_pool.push(buf);
+            self.tx_name_pool[self.tx_name_pool_len] = Some(buf);
+            self.tx_name_pool_len += 1;
         }
     }
 

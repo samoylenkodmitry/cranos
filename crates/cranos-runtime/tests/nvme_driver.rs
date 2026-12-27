@@ -9,8 +9,13 @@ use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 #[path = "../../cranos-kernel/src/nvme/background.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
 mod background;
+#[path = "../../cranos-kernel/src/blk_channel.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod blk_channel;
 #[path = "../../cranos-kernel/src/nvme/bulk.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
 mod bulk;
 #[path = "../../cranos-kernel/src/nvme/controller.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
@@ -18,15 +23,13 @@ mod controller;
 #[path = "../../cranos-kernel/src/nvme/disk.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod disk;
-#[path = "../../cranos-kernel/src/blk_channel.rs"]
-#[allow(dead_code)] // The kernel uses the rest.
-mod blk_channel;
 #[path = "../../cranos-kernel/src/guest_volume.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod guest_volume;
 #[path = "../../cranos-kernel/src/nvme/io.rs"]
 mod io;
 #[path = "../../cranos-kernel/src/nvme/job.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
 mod job;
 #[path = "../../cranos-kernel/src/nvme/queue.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
@@ -39,9 +42,9 @@ use bulk::{PLACES, Piece, Stream, Ticket};
 use controller::NvmeController;
 use disk::{OpenDisk, read_bytes, read_bytes_phys};
 use guest_volume::Volume;
-use svm_mmio::GuestDiskFile;
 use job::Job;
 use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
+use svm_mmio::GuestDiskFile;
 
 const LOCATION: (u8, u8, u8) = (1, 0, 0);
 const BOUNCE: usize = 128 * 1024;
@@ -119,10 +122,16 @@ mod svm_mmio {
         pub fn is_recovering(&self) -> bool {
             super::disk::is_recovering(0)
         }
-        pub fn read_later(&self, at: u64, len: usize) -> super::job::Work<Result<Vec<u8>, &'static str>> {
+        pub fn read_later(
+            &self,
+            at: u64,
+            len: usize,
+        ) -> super::job::Work<Result<Vec<u8>, &'static str>> {
             super::job::Work::new(async move {
                 let mut data = Vec::new();
-                super::OpenDisk::new(0)?.append_later(at, len, &mut data).await?;
+                super::OpenDisk::new(0)?
+                    .append_later(at, len, &mut data)
+                    .await?;
                 Ok(data)
             })
         }
@@ -154,7 +163,11 @@ mod pass_time {
 }
 /// No reader runs beside the desktop here.
 mod read_later {
-    pub fn read<'a>(_: usize, _: u64, _: impl FnOnce() -> &'a mut [u8]) -> Option<Result<(), &'static str>> {
+    pub fn read<'a>(
+        _: usize,
+        _: u64,
+        _: impl FnOnce() -> &'a mut [u8],
+    ) -> Option<Result<(), &'static str>> {
         None
     }
     pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
@@ -184,11 +197,11 @@ static mut DEVICE: Option<Box<Device>> = None;
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn device() -> &'static mut Device {
-    unsafe { (*(&raw mut DEVICE)).as_mut().unwrap() }
+    unsafe { (&raw mut DEVICE).as_mut().unwrap().as_mut().unwrap() }
 }
 
 fn controller() -> &'static mut NvmeController {
-    unsafe { &mut (&mut *(&raw mut NVME_CTRLS))[0] }
+    unsafe { &mut (&raw mut NVME_CTRLS).as_mut().unwrap()[0] }
 }
 
 fn rd32(addr: u64) -> u32 {
@@ -208,7 +221,11 @@ fn wr64(addr: u64, value: u64) {
 fn pci_read32(bus: u8, dev: u8, func: u8, at: u8) -> u32 {
     assert_eq!((bus, dev, func), LOCATION);
     let device = device();
-    if device.present { device.config[at as usize / 4] } else { u32::MAX }
+    if device.present {
+        device.config[at as usize / 4]
+    } else {
+        u32::MAX
+    }
 }
 fn pci_write32(_: u8, _: u8, _: u8, at: u8, value: u32) {
     let device = device();
@@ -217,7 +234,11 @@ fn pci_write32(_: u8, _: u8, _: u8, at: u8, value: u32) {
     }
     let slot = &mut device.config[at as usize / 4];
     // The upper half of the command register holds the status.
-    *slot = if at == 4 { *slot & 0xFFFF_0000 | value & 0xFFFF } else { value };
+    *slot = if at == 4 {
+        *slot & 0xFFFF_0000 | value & 0xFFFF
+    } else {
+        value
+    };
     device.tick();
 }
 fn log(at: (u8, u8, u8), event: Event) {
@@ -291,6 +312,7 @@ struct Device {
     commands: Vec<u32>,
     resets: usize,
     events: Vec<Event>,
+    check_ticks: u32,
 }
 
 impl Device {
@@ -312,6 +334,7 @@ impl Device {
     }
 
     fn unplug(&mut self) {
+        self.check_buffers();
         self.present = false;
         self.enabled = false;
         self.held = None;
@@ -330,6 +353,27 @@ impl Device {
         self.config[1] & 4 != 0
     }
 
+    fn check_buffers(&self) {
+        if let Some(held) = &self.held {
+            assert!(
+                buffer(&held.cmd) == held.memory,
+                "the driver reuses memory of a lost command"
+            );
+        }
+        if let Some(held) = &self.held_admin {
+            assert!(
+                admin_buffer(&held.cmd) == held.memory,
+                "the driver reuses memory of a lost admin command"
+            );
+        }
+        for held in &self.waiting {
+            assert!(
+                buffer(&held.cmd) == held.memory,
+                "the driver reuses memory of a waiting command"
+            );
+        }
+    }
+
     fn tick(&mut self) {
         if !self.mapped() {
             self.bar.fill(self.gone);
@@ -340,17 +384,13 @@ impl Device {
             self.bar.fill(0);
             self.visible = true;
         }
-        if let Some(held) = &self.held {
-            assert!(buffer(&held.cmd) == held.memory, "the driver reuses memory of a lost command");
-        }
-        if let Some(held) = &self.held_admin {
-            assert!(
-                admin_buffer(&held.cmd) == held.memory,
-                "the driver reuses memory of a lost admin command"
-            );
-        }
-        for held in &self.waiting {
-            assert!(buffer(&held.cmd) == held.memory, "the driver reuses memory of a waiting command");
+        // Check all in-flight DMA buffers on every lifecycle event (`answer`, `finish_held`,
+        // `unplug`, reset disable, `pass`/`wait_until` end) and periodically during busy-waits,
+        // avoiding O(N_ticks * 2 MiB) full-buffer memcmps on idle timer polls while preserving
+        // exact buffer-reuse detection.
+        self.check_ticks = self.check_ticks.wrapping_add(1);
+        if self.check_ticks.is_multiple_of(256) {
+            self.check_buffers();
         }
         if self.now >= self.held_until {
             self.finish_held(0);
@@ -360,6 +400,7 @@ impl Device {
         }
         let enable = self.bar[5] & 1 != 0;
         if self.enabled && !enable && self.stops {
+            self.check_buffers();
             // The controller finishes its transfers before it reports the stop.
             self.finish_held(0);
             self.finish_held_admin(0);
@@ -387,7 +428,10 @@ impl Device {
                     self.bar[7] |= 2;
                     return;
                 }
-                assert!(queue != 1 || self.held.is_none(), "a second command during a lost one");
+                assert!(
+                    queue != 1 || self.held.is_none(),
+                    "a second command during a lost one"
+                );
                 assert!(
                     queue != 0 || self.held_admin.is_none(),
                     "a second admin command during a lost one"
@@ -405,7 +449,11 @@ impl Device {
         if queue == 0 {
             if self.hold_admin == Some(opcode) {
                 self.hold_admin = None;
-                self.held_admin = Some(Held { queue: 0, cmd, memory: admin_buffer(&cmd).to_vec() });
+                self.held_admin = Some(Held {
+                    queue: 0,
+                    cmd,
+                    memory: admin_buffer(&cmd).to_vec(),
+                });
                 return;
             }
             let status = self.admin_transfer(&cmd);
@@ -415,9 +463,30 @@ impl Device {
         if queue == 2 {
             let len = (cmd.cdw12 as usize + 1) * 512;
             let pages = len.div_ceil(4096) as u64;
-            let page = |i: u64| if pages == 2 { cmd.prp2 } else { unsafe { *(cmd.prp2 as *const u64).add(i as usize - 1) } };
-            assert!((1..pages).all(|i| page(i) == cmd.prp1 + i * 4096), "the list names other pages");
-            self.waiting.push(Held { queue, cmd, memory: buffer(&cmd).to_vec() });
+            let page = |i: u64| {
+                if pages == 2 {
+                    cmd.prp2
+                } else {
+                    unsafe { *(cmd.prp2 as *const u64).add(i as usize - 1) }
+                }
+            };
+            assert!(
+                (1..pages).all(|i| page(i) == cmd.prp1 + i * 4096),
+                "the list names other pages"
+            );
+            let end = cmd.prp1 + len as u64;
+            for held in &self.waiting {
+                let hlen = (held.cmd.cdw12 as usize + 1) as u64 * 512;
+                assert!(
+                    end <= held.cmd.prp1 || held.cmd.prp1 + hlen <= cmd.prp1,
+                    "the driver reuses memory of a waiting command"
+                );
+            }
+            self.waiting.push(Held {
+                queue,
+                cmd,
+                memory: buffer(&cmd).to_vec(),
+            });
             if !self.collect {
                 self.answer(0, 0);
             }
@@ -426,7 +495,11 @@ impl Device {
         self.commands.push(opcode);
         if self.hold == Some(opcode) {
             self.hold = None;
-            self.held = Some(Held { queue, cmd, memory: buffer(&cmd).to_vec() });
+            self.held = Some(Held {
+                queue,
+                cmd,
+                memory: buffer(&cmd).to_vec(),
+            });
             return;
         }
         self.transfer(&cmd);
@@ -436,6 +509,10 @@ impl Device {
     /// Ends a waiting command of the second queue.
     fn answer(&mut self, at: usize, status: u32) {
         let held = self.waiting.remove(at);
+        assert!(
+            buffer(&held.cmd) == held.memory,
+            "the driver reuses memory of a waiting command"
+        );
         if status == 0 {
             self.transfer(&held.cmd);
         }
@@ -454,11 +531,12 @@ impl Device {
             1 => self.cache.push((at, buffer(cmd).to_vec())),
             2 => {
                 let mut data = self.disk[at..at + len].to_vec();
+                let end = at + len;
                 for (start, written) in &self.cache {
-                    for (i, byte) in written.iter().enumerate() {
-                        if (at..at + len).contains(&(start + i)) {
-                            data[start + i - at] = *byte;
-                        }
+                    let lo = at.max(*start);
+                    let hi = end.min(start + written.len());
+                    if lo < hi {
+                        data[lo - at..hi - at].copy_from_slice(&written[lo - start..hi - start]);
                     }
                 }
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), memory, len) };
@@ -470,12 +548,17 @@ impl Device {
     fn admin_transfer(&mut self, cmd: &NvmeCmd) -> u32 {
         match cmd.cdw0 & 0xFF {
             1 | 5 => {
-                let (number, creates_completions) = (cmd.cdw10 as u16 as usize, cmd.cdw0 & 0xFF == 5);
+                let (number, creates_completions) =
+                    (cmd.cdw10 as u16 as usize, cmd.cdw0 & 0xFF == 5);
                 if number == 2 && self.one_queue {
                     return 0x101;
                 }
                 let ring = &mut self.rings[number];
-                *(if creates_completions { &mut ring.1 } else { &mut ring.0 }) = cmd.prp1;
+                *(if creates_completions {
+                    &mut ring.1
+                } else {
+                    &mut ring.0
+                }) = cmd.prp1;
                 0
             }
             2 => {
@@ -503,7 +586,10 @@ impl Device {
                 if self.abort_works && queue == 1 && lost == Some(number) {
                     self.finish_held(7);
                 }
-                let lost = self.waiting.iter().position(|held| held.cmd.cdw0 >> 16 == number);
+                let lost = self
+                    .waiting
+                    .iter()
+                    .position(|held| held.cmd.cdw0 >> 16 == number);
                 if let Some(at) = lost.filter(|_| self.abort_works && queue == 2) {
                     self.answer(at, 7);
                 }
@@ -516,6 +602,10 @@ impl Device {
     /// The device still transfers the data of the lost command, then it completes it.
     fn finish_held(&mut self, status: u32) {
         if let Some(held) = self.held.take() {
+            assert!(
+                buffer(&held.cmd) == held.memory,
+                "the driver reuses memory of a lost command"
+            );
             if status == 0 {
                 self.transfer(&held.cmd);
             }
@@ -525,7 +615,15 @@ impl Device {
 
     fn finish_held_admin(&mut self, status: u32) {
         if let Some(held) = self.held_admin.take() {
-            let final_status = if status == 0 { self.admin_transfer(&held.cmd) } else { status };
+            assert!(
+                admin_buffer(&held.cmd) == held.memory,
+                "the driver reuses memory of a lost admin command"
+            );
+            let final_status = if status == 0 {
+                self.admin_transfer(&held.cmd)
+            } else {
+                status
+            };
             self.complete(held.queue, held.cmd, final_status);
         }
     }
@@ -538,8 +636,17 @@ impl Device {
             from ^= std::mem::take(&mut self.wrong_queue) as u32;
         }
         // The answer to the question for the number of the queues.
-        let value = if queue == 0 && cmd.cdw0 & 0xFF == 9 && !self.one_queue { cmd.cdw11 } else { 0 };
-        let entry = [value, 0, from << 16, number | status << 17 | (self.phase[queue] as u32) << 16];
+        let value = if queue == 0 && cmd.cdw0 & 0xFF == 9 && !self.one_queue {
+            cmd.cdw11
+        } else {
+            0
+        };
+        let entry = [
+            value,
+            0,
+            from << 16,
+            number | status << 17 | (self.phase[queue] as u32) << 16,
+        ];
         let ring = self.rings[queue].1 as *mut [u32; 4];
         unsafe { ring.add(self.tail[queue]).write_volatile(entry) };
         self.tail[queue] = (self.tail[queue] + 1) % Q_DEPTH;
@@ -616,6 +723,7 @@ fn boot_with(one_queue: bool) -> Machine {
             commands: Vec::new(),
             resets: 0,
             events: Vec::new(),
+            check_ticks: 0,
         }));
         NVME_DISKS = vec![NvmeNamespace {
             ctrl_idx: 0,
@@ -634,7 +742,14 @@ fn boot_with(one_queue: bool) -> Machine {
         )
     };
     let mut ctrl = NvmeController::new(
-        LOCATION, bar, 1_000, queue(0), queue(1), queue(2), page + 6 * 4096, page + 7 * 4096,
+        LOCATION,
+        bar,
+        1_000,
+        queue(0),
+        queue(1),
+        queue(2),
+        page + 6 * 4096,
+        page + 7 * 4096,
     );
     (ctrl.bounce_phys, ctrl.max_xfer_bytes) = (page + 8 * 4096, BOUNCE);
     (ctrl.serial, ctrl.model) = ("SERIAL-1".into(), "Model disk".into());
@@ -650,7 +765,10 @@ fn boot_with(one_queue: bool) -> Machine {
     for (i, byte) in device.disk.iter_mut().enumerate() {
         *byte = (i / 4096 % 200) as u8 + 1;
     }
-    Machine { _memory: memory, _lock: lock }
+    Machine {
+        _memory: memory,
+        _lock: lock,
+    }
 }
 
 /// Polls like the desktop. Each poll must be short.
@@ -659,13 +777,21 @@ fn wait_until(health: Health, limit_ms: u64) -> u64 {
     loop {
         let before = device().now;
         background::poll();
-        assert!(device().now - before <= 2 * MS, "a poll waits for the device");
+        assert!(
+            device().now - before <= 2 * MS,
+            "a poll waits for the device"
+        );
         if controller().recovery.health() == health && controller().io_q.fault().is_none()
             || controller().recovery.health() == health && health != Health::Ready
         {
+            device().check_buffers();
             return (device().now - start) / MS;
         }
-        assert!(device().now - start < limit_ms * MS, "no change to {health:?}: {:?}", device().events);
+        assert!(
+            device().now - start < limit_ms * MS,
+            "no change to {health:?}: {:?}",
+            device().events
+        );
         // The desktop draws a frame.
         device().now += MS;
         device().tick();
@@ -673,7 +799,12 @@ fn wait_until(health: Health, limit_ms: u64) -> u64 {
 }
 
 /// Runs one request to its end and returns the time in milliseconds.
-fn transfer(disk: &OpenDisk, at: usize, data: &mut [u8], write: bool) -> (Result<(), &'static str>, u64) {
+fn transfer(
+    disk: &OpenDisk,
+    at: usize,
+    data: &mut [u8],
+    write: bool,
+) -> (Result<(), &'static str>, u64) {
     let start = device().now;
     let mut cx = Context::from_waker(Waker::noop());
     let mut request = pin!(background::transfer(disk, at, data, write));
@@ -698,7 +829,9 @@ async fn save(page: usize, value: u8) -> Result<(), &'static str> {
 }
 
 fn poll<T>(request: &mut Pin<&mut impl Future<Output = T>>) -> Poll<T> {
-    request.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    request
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
 }
 
 fn read_page(page: usize) -> Result<u8, &'static str> {
@@ -731,7 +864,10 @@ fn a_command_without_an_answer_ends_in_a_reset() {
         let (result, waited) = transfer(&disk, 0, &mut [0x55; 4096], opcode != 2);
         assert_eq!(result, Err("NVMe command timeout"));
         let limit = if opcode == 0 { 10_000 } else { 5_000 };
-        assert!((limit..limit + 100).contains(&waited), "opcode {opcode}: {waited} ms");
+        assert!(
+            (limit..limit + 100).contains(&waited),
+            "opcode {opcode}: {waited} ms"
+        );
         assert!(device().held.is_some());
         // A synchronous request fails at once. It leaves the memory of the lost command alone.
         let start = device().now;
@@ -739,7 +875,10 @@ fn a_command_without_an_answer_ends_in_a_reset() {
         assert!(write_bytes(0, 0, &[9; 512]).is_err());
         assert!(device().now - start < 2 * MS);
         assert!(wait_until(Health::Ready, 26_000) >= 24_000);
-        assert_eq!(device().events[1..], [Event::ResetStarted, Event::ResetDone]);
+        assert_eq!(
+            device().events[1..],
+            [Event::ResetStarted, Event::ResetDone]
+        );
         assert!(matches!(device().events[0], Event::AbortSent(_)));
         works_again();
     }
@@ -751,7 +890,10 @@ fn an_abort_that_works_needs_no_reset() {
     (device().hold, device().abort_works) = (Some(2), true);
     assert_eq!(read_page(0), Err("NVMe command timeout"));
     assert!(wait_until(Health::Ready, 100) < 10);
-    assert_eq!((device().resets, device().events.last()), (0, Some(&Event::Finished)));
+    assert_eq!(
+        (device().resets, device().events.last()),
+        (0, Some(&Event::Finished))
+    );
     works_again();
 }
 
@@ -790,11 +932,20 @@ fn a_disk_that_owes_an_answer_for_two_seconds_is_silent() {
     assert_eq!(silent_after(10_000), None, "a disk without work");
     // The silence starts with the command. It goes on after the limit of the command and during the abort.
     device().hold = Some(2);
-    let mut read = Box::pin(async { background::transfer(&OpenDisk::new(0)?, 0, &mut [0; 4096], false).await });
-    assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let mut read = Box::pin(async {
+        background::transfer(&OpenDisk::new(0)?, 0, &mut [0; 4096], false).await
+    });
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
     let first = silent_after(29_000).unwrap();
     assert!((1_990..2_010).contains(&first), "{first} ms");
-    assert_eq!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Err("NVMe command timeout")));
+    assert_eq!(
+        read.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err("NVMe command timeout"))
+    );
     wait_until(Health::Ready, 5_000);
     assert!(!disk::is_silent(0));
     works_again();
@@ -820,13 +971,20 @@ fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
         other.write(8192, &[7; 512]).unwrap();
         (device().hold, device().abort_works) = (Some(opcode), abort_works);
         device().held_until = device().now + 28_000 * MS;
-        let (result, waited) =
-            transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0x55; 4096], opcode != 2);
+        let (result, waited) = transfer(
+            &OpenDisk::new(0).unwrap(),
+            0,
+            &mut [0x55; 4096],
+            opcode != 2,
+        );
         assert_eq!(result, Err("NVMe command timeout"));
         assert!(waited < 10_100, "{waited} ms");
         let waited = wait_until(Health::Ready, 26_000);
         assert_eq!(waited < 100, abort_works, "{waited} ms");
-        assert!(matches!(device().events[..], [Event::AbortSent(_), Event::Finished]));
+        assert!(matches!(
+            device().events[..],
+            [Event::AbortSent(_), Event::Finished]
+        ));
         assert_eq!(device().resets, 0);
         // The early abort changes nothing for a guest with a write in the cache of the drive.
         other.flush().unwrap();
@@ -843,11 +1001,20 @@ fn a_slow_flush_saves_the_data() {
     assert!(poll(&mut saves).is_pending());
     // Another user waits on the desktop core, but not for the whole flush.
     let start = device().now;
-    assert_eq!(read_bytes(0, 4096, &mut [0; 512]), Err("the NVMe disk is busy"));
+    assert_eq!(
+        read_bytes(0, 4096, &mut [0; 512]),
+        Err("the NVMe disk is busy")
+    );
     assert!(device().now - start < 5_100 * MS);
     let start = device().now;
-    assert_eq!(read_bytes(0, 4096, &mut [0; 512]), Err("the NVMe disk is busy"));
-    assert!(device().now - start < MS, "the desktop waits twice for one command");
+    assert_eq!(
+        read_bytes(0, 4096, &mut [0; 512]),
+        Err("the NVMe disk is busy")
+    );
+    assert!(
+        device().now - start < MS,
+        "the desktop waits twice for one command"
+    );
     let result = loop {
         if let Poll::Ready(result) = poll(&mut saves) {
             break result;
@@ -856,7 +1023,10 @@ fn a_slow_flush_saves_the_data() {
         device().now += MS;
     };
     assert_eq!((result, device().disk[0]), (Ok(()), 0x55));
-    assert!(device().events.is_empty(), "the driver stops a healthy disk");
+    assert!(
+        device().events.is_empty(),
+        "the driver stops a healthy disk"
+    );
     works_again();
     // The desktop core waits for its own flush too.
     (device().hold, device().held_until) = (Some(0), device().now + 4_000 * MS);
@@ -870,7 +1040,10 @@ fn a_controller_that_never_stops_keeps_the_memory() {
     (device().hold, device().stops) = (Some(2), false);
     assert!(read_page(0).is_err());
     let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
-    assert!(result.is_err() && waited < 5_100, "{result:?} after {waited} ms");
+    assert!(
+        result.is_err() && waited < 5_100,
+        "{result:?} after {waited} ms"
+    );
     wait_until(Health::Failed, 26_000);
     assert!(!device().bus_master() && device().resets == 0);
     let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
@@ -933,15 +1106,25 @@ fn a_removed_disk_fails_requests_and_returns() {
         } else {
             device().unplug();
             let (result, waited) = transfer(&old, 0, &mut [0; 4096], false);
-            assert!(result.is_err() && waited < 30, "{result:?} after {waited} ms");
+            assert!(
+                result.is_err() && waited < 30,
+                "{result:?} after {waited} ms"
+            );
         }
         wait_until(Health::Removed, 100);
         assert_eq!(read_page(0), Err("the NVMe disk was removed"));
         assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
         device().plug();
         wait_until(Health::Ready, 2_000);
-        assert_eq!(device().events, [Event::Removed, Event::Returned, Event::ResetDone]);
-        assert_eq!(device().config[22], 0x2850, "the payload size limits are lost");
+        assert_eq!(
+            device().events,
+            [Event::Removed, Event::Returned, Event::ResetDone]
+        );
+        assert_eq!(
+            device().config[22],
+            0x2850,
+            "the payload size limits are lost"
+        );
         // An old mount must not write to the disk. Its view may be wrong.
         assert_eq!(old.write(0, &[1; 512]), Err("the disk was removed"));
         assert_eq!(old.read(0, &mut [0; 512]), Err("the disk was removed"));
@@ -958,7 +1141,10 @@ fn a_disk_can_change_its_place_between_two_looks() {
     // The new device has no address. The driver sees an old address without a device.
     assert!(read_page(0).is_err());
     wait_until(Health::Ready, 2_000);
-    assert_eq!(device().events, [Event::Removed, Event::Returned, Event::ResetDone]);
+    assert_eq!(
+        device().events,
+        [Event::Removed, Event::Returned, Event::ResetDone]
+    );
     works_again();
 }
 
@@ -971,7 +1157,10 @@ fn another_disk_in_the_slot_gets_no_request() {
     device().plug();
     device().commands.clear();
     wait_until(Health::Failed, 2_000);
-    assert_eq!(device().events.last(), Some(&Event::Failed("another disk is in the slot")));
+    assert_eq!(
+        device().events.last(),
+        Some(&Event::Failed("another disk is in the slot"))
+    );
     assert!(!device().bus_master());
     assert!(read_page(0).is_err() && write_bytes(0, 0, &[1; 512]).is_err());
     assert!(device().commands.is_empty());
@@ -993,7 +1182,11 @@ fn a_reset_between_a_write_and_its_flush_is_no_save() {
     let lost = Err("a reset came between a write and its flush");
     assert_eq!(disk.flush(), lost);
     assert_eq!(disk.write(0, &[9; 512]), lost);
-    assert_eq!(disk.flush(), lost, "the error stays until the disk is opened again");
+    assert_eq!(
+        disk.flush(),
+        lost,
+        "the error stays until the disk is opened again"
+    );
     // A user without open writes continues.
     other.write(8192, &[8; 512]).unwrap();
     other.flush().unwrap();
@@ -1015,7 +1208,10 @@ fn synchronous_requests_have_a_bound_and_recover() {
     // A stopped controller ends the wait early.
     device().config[1] &= !4;
     let start = device().now;
-    assert_eq!(write_bytes(0, 0, &[3; 512]), Err("the NVMe controller stopped"));
+    assert_eq!(
+        write_bytes(0, 0, &[3; 512]),
+        Err("the NVMe controller stopped")
+    );
     assert!(device().now - start < 30 * MS);
     wait_until(Health::Ready, 2_000);
     write_bytes(0, 0, &[3; 512]).unwrap();
@@ -1056,7 +1252,10 @@ fn finish(mut job: Job) -> (OpenDisk, Result<Vec<u8>, &'static str>, u64) {
     loop {
         let before = device().now;
         let done = job.poll();
-        assert!(device().now - before <= 2 * MS, "a guest request blocks the desktop");
+        assert!(
+            device().now - before <= 2 * MS,
+            "a guest request blocks the desktop"
+        );
         if let Some((disk, result)) = done {
             return (disk, result, (device().now - start) / MS);
         }
@@ -1087,7 +1286,11 @@ fn a_job_copies_any_range_in_several_commands() {
     assert!(finish(Job::read(disk, ranges)).1 == Ok(data));
     // A range past the end of the disk fails without a command.
     device().commands.clear();
-    assert!(finish(Job::read(disk, vec![(SECTORS as u64 * 512 - 1, 2)])).1.is_err());
+    assert!(
+        finish(Job::read(disk, vec![(SECTORS as u64 * 512 - 1, 2)]))
+            .1
+            .is_err()
+    );
     assert!(device().commands.is_empty());
 }
 
@@ -1105,14 +1308,17 @@ fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
         let (_, result, waited) = finish(job);
         assert_eq!(result, Err("NVMe command timeout"));
         let limit = if opcode == 0 { 10_000 } else { 5_000 };
-        assert!((limit..limit + 100).contains(&waited), "opcode {opcode}: {waited} ms");
+        assert!(
+            (limit..limit + 100).contains(&waited),
+            "opcode {opcode}: {waited} ms"
+        );
         // The next request gets an error too. It does not block the desktop.
         let read = || Job::read(OpenDisk::new(0).unwrap(), vec![(4096, 512)]);
         let (_, result, waited) = finish(read());
         assert_eq!(result, Err("the NVMe controller is in recovery"));
         assert!((4_900..5_100).contains(&waited), "{waited} ms");
         wait_until(Health::Ready, 26_000);
-        assert_eq!(finish(read()).1, Ok(vec![2; 512].into()));
+        assert_eq!(finish(read()).1, Ok(vec![2; 512]));
     }
 }
 
@@ -1129,7 +1335,11 @@ fn a_job_without_a_wait_takes_no_time_of_any_turn() {
         })
     };
     let write = || Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], vec![9; 4096]);
-    assert!(time(write().without_wait()).iter().all(|turn| *turn < 10_000));
+    assert!(
+        time(write().without_wait())
+            .iter()
+            .all(|turn| *turn < 10_000)
+    );
     assert!(time(write()).iter().all(|turn| *turn >= 50_000));
 }
 
@@ -1159,7 +1369,10 @@ fn a_reset_after_the_write_of_a_guest_fails_its_flush() {
     device().bar[7] |= 2;
     assert!(read_page(1).is_err());
     wait_until(Health::Ready, 2_000);
-    assert_eq!(finish(Job::flush(disk)).1, Err("a reset came between a write and its flush"));
+    assert_eq!(
+        finish(Job::flush(disk)).1,
+        Err("a reset came between a write and its flush")
+    );
     assert_eq!(device().disk[0], 1);
 }
 
@@ -1181,7 +1394,10 @@ fn a_reset_before_the_guest_sees_the_end_of_its_write_fails_its_flush() {
     wait_until(Health::Ready, 2_000);
     let (disk, result, _) = finish(job);
     assert_eq!(result, Ok(vec![]));
-    assert_eq!(finish(Job::flush(disk)).1, Err("a reset came between a write and its flush"));
+    assert_eq!(
+        finish(Job::flush(disk)).1,
+        Err("a reset came between a write and its flush")
+    );
 }
 
 /// The desktop works on a read of the image until the guest gets the reply. Returns the reply, its
@@ -1213,7 +1429,7 @@ fn a_read_of_the_guest_image_waits_for_a_short_recovery() {
             assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
         }
         let (reply, waited, longest) = read_image(&channel);
-        assert_eq!(reply, Ok(vec![2; 512].into()));
+        assert_eq!(reply, Ok(vec![2; 512]));
         assert!(waited < 200 && longest < 30, "{waited} ms, {longest} ms");
         assert_eq!(device().events, [Event::ResetStarted, Event::ResetDone]);
     }
@@ -1233,9 +1449,12 @@ fn a_read_of_the_guest_image_has_a_bound() {
     // The next read has its own limit.
     let (reply, waited, longest) = read_image(&channel);
     assert_eq!(reply, Err(()));
-    assert!((5_000..5_100).contains(&waited) && longest <= 2, "{waited} ms, {longest} ms");
+    assert!(
+        (5_000..5_100).contains(&waited) && longest <= 2,
+        "{waited} ms, {longest} ms"
+    );
     wait_until(Health::Ready, 26_000);
-    assert_eq!(read_image(&channel).0, Ok(vec![2; 512].into()));
+    assert_eq!(read_image(&channel).0, Ok(vec![2; 512]));
 }
 
 #[test]
@@ -1256,7 +1475,7 @@ fn a_closed_guest_leaves_no_read_of_its_image() {
         device().now += MS;
         device().tick();
     }
-    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512].into())));
+    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512])));
     // The drive got only the read of the new guest.
     assert_eq!(device().commands, [2]);
 }
@@ -1296,7 +1515,14 @@ fn id() -> Id {
 
 /// The volume starts at the second page of the disk. A page with its header lies before the data.
 fn home() -> Result<Volume, &'static str> {
-    Volume::new(id(), VolumeBacking::Range(VolumeRange { disk: 0, base_byte: 4096, len: 64 * 1024 }))
+    Volume::new(
+        id(),
+        VolumeBacking::Range(VolumeRange {
+            disk: 0,
+            base_byte: 4096,
+            len: 64 * 1024,
+        }),
+    )
 }
 const DATA: usize = 8192;
 
@@ -1312,7 +1538,10 @@ fn guest_request(home: &mut Volume, request: Request) {
 fn close(home_volume: Volume) -> (u64, Result<(), &'static str>) {
     let start = device().now;
     drop(home_volume);
-    assert!(device().now - start <= 2 * MS, "the close waits for the disk");
+    assert!(
+        device().now - start <= 2 * MS,
+        "the close waits for the disk"
+    );
     let mut next = pin!(guest_volume::closed(id()));
     let mut answer = None;
     loop {
@@ -1325,12 +1554,22 @@ fn close(home_volume: Volume) -> (u64, Result<(), &'static str>) {
             Ok(_) => return ((device().now - start) / MS, answer.unwrap_or(Ok(()))),
             Err(error) => assert_eq!(error, "Linux home already in use"),
         }
-        assert_ne!(answer, Some(Ok(())), "the new start does not wait for the last flush");
-        assert!(device().now - start < 60_000 * MS, "the volume stays closed");
+        assert_ne!(
+            answer,
+            Some(Ok(())),
+            "the new start does not wait for the last flush"
+        );
+        assert!(
+            device().now - start < 60_000 * MS,
+            "the volume stays closed"
+        );
         let before = device().now;
         background::poll();
         guest_volume::poll_closing();
-        assert!(device().now - before <= 4 * MS, "the last flush blocks the desktop");
+        assert!(
+            device().now - before <= 4 * MS,
+            "the last flush blocks the desktop"
+        );
         device().now += MS;
         device().tick();
     }
@@ -1386,8 +1625,14 @@ fn a_volume_closes_during_a_lost_request() {
         drop(job);
         // The reset drops the cache of the drive. The volume is free after that.
         let (waited, answer) = close(volume);
-        assert!((27_900..36_000).contains(&waited), "opcode {opcode}: {waited} ms");
-        assert_eq!(answer, Err("the last program still saves its files to this Linux home"));
+        assert!(
+            (27_900..36_000).contains(&waited),
+            "opcode {opcode}: {waited} ms"
+        );
+        assert_eq!(
+            answer,
+            Err("the last program still saves its files to this Linux home")
+        );
         assert_eq!(device().resets, 1);
         wait_until(Health::Ready, 2_000);
         let mut volume = home().unwrap();
@@ -1404,7 +1649,8 @@ fn a_volume_closes_during_a_slow_request() {
             let _machine = boot();
             let mut volume = home().unwrap();
             guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
-            (device().hold, device().held_until) = (Some(opcode), device().now + seconds * 1000 * MS);
+            (device().hold, device().held_until) =
+                (Some(opcode), device().now + seconds * 1000 * MS);
             let request = match opcode {
                 2 => Request::Read(8192, 4096),
                 1 => Request::Write(4096, vec![8; 4096]),
@@ -1414,9 +1660,16 @@ fn a_volume_closes_during_a_slow_request() {
             assert!(job.poll().is_none());
             drop(job);
             let (waited, answer) = close(volume);
-            assert!((seconds * 1000 - 5..seconds * 1000 + 50).contains(&waited), "{waited} ms");
+            assert!(
+                (seconds * 1000 - 5..seconds * 1000 + 50).contains(&waited),
+                "{waited} ms"
+            );
             assert_eq!(answer.is_ok(), seconds < 10);
-            assert_eq!((device().resets, device().disk[DATA]), (0, 9), "opcode {opcode}");
+            assert_eq!(
+                (device().resets, device().disk[DATA]),
+                (0, 9),
+                "opcode {opcode}"
+            );
         }
     }
 }
@@ -1427,13 +1680,20 @@ fn a_snapshot_saves_the_volume_without_blocking_the_desktop() {
         let _machine = boot();
         let mut volume = home().unwrap();
         guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
-        let until = if lost { u64::MAX } else { device().now + 40 * MS };
+        let until = if lost {
+            u64::MAX
+        } else {
+            device().now + 40 * MS
+        };
         (device().hold, device().held_until) = (Some(0), until);
         let mut save = Box::pin(volume.save());
         let fingerprint = loop {
             let before = device().now;
             let done = save.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-            assert!(device().now - before <= 2 * MS, "a snapshot blocks the desktop");
+            assert!(
+                device().now - before <= 2 * MS,
+                "a snapshot blocks the desktop"
+            );
             if let Poll::Ready(fingerprint) = done {
                 break fingerprint;
             }
@@ -1457,11 +1717,11 @@ fn a_program_that_closes_during_the_save_gets_no_snapshot() {
         // The flush takes 40 ms. The program closes after 20 ms.
         let start = device().now;
         (device().hold, device().held_until) = (Some(0), start + 40 * MS);
-        let mut save = Box::pin(
-            volume.save_for_snapshot(|| closes && device().now >= start + 20 * MS),
-        );
+        let mut save =
+            Box::pin(volume.save_for_snapshot(|| closes && device().now >= start + 20 * MS));
         let fingerprint = loop {
-            if let Poll::Ready(found) = save.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            if let Poll::Ready(found) = save.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            {
                 break found;
             }
             background::poll();
@@ -1534,7 +1794,10 @@ fn run_admin_log(lid: u8, len: usize) -> (Result<Vec<u8>, &'static str>, u64) {
     loop {
         let before = device().now;
         let done = req.as_mut().poll(&mut cx);
-        assert!(device().now - before <= 2 * MS, "an admin log poll blocks the desktop");
+        assert!(
+            device().now - before <= 2 * MS,
+            "an admin log poll blocks the desktop"
+        );
         if let Poll::Ready(result) = done {
             return (result, (device().now - start) / MS);
         }
@@ -1665,7 +1928,10 @@ fn an_admin_log_defers_while_an_io_command_is_slow() {
         let mut admin_req = pin!(background::admin_log(0, 0x02, 512));
         assert!(admin_req.as_mut().poll(&mut cx).is_pending());
         device().tick();
-        assert!(device().held_admin.is_none(), "admin command started while I/O was slow");
+        assert!(
+            device().held_admin.is_none(),
+            "admin command started while I/O was slow"
+        );
         device().hold_admin = None;
         // Once the slow I/O finishes at +1500 ms, admin_log submits and completes cleanly.
         let mut io_done = None;
@@ -1705,7 +1971,10 @@ fn an_admin_log_defers_while_an_io_command_is_slow() {
         let mut admin_req = pin!(background::admin_log(0, 0x02, 512));
         assert!(admin_req.as_mut().poll(&mut cx).is_pending());
         device().tick();
-        assert!(device().held_admin.is_none(), "admin command started while I/O was slow");
+        assert!(
+            device().held_admin.is_none(),
+            "admin command started while I/O was slow"
+        );
         let mut io_done = None;
         let mut admin_done = None;
         while io_done.is_none() || admin_done.is_none() {
@@ -1724,13 +1993,19 @@ fn an_admin_log_defers_while_an_io_command_is_slow() {
             device().tick();
         }
         assert_eq!(io_done, Some(Err("NVMe command timeout")));
-        assert_eq!(admin_done, Some(Err("the NVMe controller accepts no admin command")));
+        assert_eq!(
+            admin_done,
+            Some(Err("the NVMe controller accepts no admin command"))
+        );
         assert!(device().held_admin.is_none());
         assert_eq!(device().hold_admin, Some(2));
         device().hold_admin = None;
         wait_until(Health::Ready, 26_000);
         assert!(matches!(device().events[0], Event::AbortSent(_)));
-        assert_eq!(device().events[1..], [Event::ResetStarted, Event::ResetDone]);
+        assert_eq!(
+            device().events[1..],
+            [Event::ResetStarted, Event::ResetDone]
+        );
         works_again();
     }
 }
@@ -1818,11 +2093,18 @@ fn a_stopped_controller_ends_admin_log_early() {
             device().tick();
         };
         assert_eq!(res, Err("the NVMe controller stopped"));
-        assert!(device().now - start < 30 * MS, "{} ms", (device().now - start) / MS);
+        assert!(
+            device().now - start < 30 * MS,
+            "{} ms",
+            (device().now - start) / MS
+        );
         wait_until(Health::Removed, 200);
         device().plug();
         wait_until(Health::Ready, 2_000);
-        assert_eq!(device().events, [Event::Removed, Event::Returned, Event::ResetDone]);
+        assert_eq!(
+            device().events,
+            [Event::Removed, Event::Returned, Event::ResetDone]
+        );
         assert_eq!(run_admin_log(0x02, 512).0, Ok(expected_smart));
         works_again();
     }
@@ -1832,7 +2114,11 @@ fn a_stopped_controller_ends_admin_log_early() {
 fn is_piece(answer: &Piece, piece: usize) -> bool {
     let first = piece * BOUNCE / 4096;
     answer.bytes().len() == BOUNCE
-        && answer.bytes().iter().enumerate().all(|(i, byte)| *byte == ((first + i / 4096) % 200) as u8 + 1)
+        && answer
+            .bytes()
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| *byte == ((first + i / 4096) % 200) as u8 + 1)
 }
 
 const PIECES: usize = SECTORS * 512 / BOUNCE;
@@ -1849,9 +2135,15 @@ fn piece_of(i: usize) -> usize {
 /// Sends as many reads as the driver takes now.
 fn send(stream: &mut Stream, urgent: bool) -> Vec<Ticket> {
     let mut tickets = Vec::new();
-    while let Some(ticket) = stream.read((piece_of(tickets.len()) * BOUNCE) as u64, BOUNCE, urgent).unwrap() {
+    while let Some(ticket) = stream
+        .read((piece_of(tickets.len()) * BOUNCE) as u64, BOUNCE, urgent)
+        .unwrap()
+    {
         tickets.push(ticket);
-        assert!(tickets.len() <= 32, "the driver takes requests without an end");
+        assert!(
+            tickets.len() <= 32,
+            "the driver takes requests without an end"
+        );
     }
     // The device sees the last command.
     device().tick();
@@ -1867,11 +2159,15 @@ fn pass(ms: u64) {
         device().tick();
     }
     background::poll();
+    device().check_buffers();
 }
 
 fn all_failed(tickets: &mut [Ticket], error: &str) {
     for ticket in tickets {
-        assert_eq!(ticket.poll().map(|answer| answer.map(|_| ())), Some(Err(error)));
+        assert_eq!(
+            ticket.poll().map(|answer| answer.map(|_| ())),
+            Some(Err(error))
+        );
         assert!(ticket.poll().is_none(), "a ticket gives two answers");
     }
 }
@@ -1879,7 +2175,10 @@ fn all_failed(tickets: &mut [Ticket], error: &str) {
 fn bulk_works() {
     device().collect = false;
     let mut stream = stream();
-    let mut ticket = stream.read(BOUNCE as u64, BOUNCE, true).unwrap().expect("no place is free");
+    let mut ticket = stream
+        .read(BOUNCE as u64, BOUNCE, true)
+        .unwrap()
+        .expect("no place is free");
     pass(20);
     assert!(is_piece(&ticket.poll().unwrap().unwrap(), 1));
     works_again();
@@ -1891,7 +2190,10 @@ fn many_reads_run_at_one_time_and_end_in_any_order() {
     device().collect = true;
     let mut stream = stream();
     let mut tickets = send(&mut stream, true);
-    assert_eq!((tickets.len(), device().waiting.len(), stream.most()), (PLACES, PLACES, PLACES));
+    assert_eq!(
+        (tickets.len(), device().waiting.len(), stream.most()),
+        (PLACES, PLACES, PLACES)
+    );
     // A guest does not wait for them.
     works_again();
     assert!(tickets.iter_mut().all(|ticket| ticket.poll().is_none()));
@@ -1900,7 +2202,10 @@ fn many_reads_run_at_one_time_and_end_in_any_order() {
     }
     background::poll();
     for (i, ticket) in tickets.iter_mut().enumerate() {
-        assert!(is_piece(&ticket.poll().unwrap().unwrap(), piece_of(i)), "read {i}");
+        assert!(
+            is_piece(&ticket.poll().unwrap().unwrap(), piece_of(i)),
+            "read {i}"
+        );
     }
     assert_eq!((device().resets, device().events.len()), (0, 0));
     drop(tickets);
@@ -1916,9 +2221,21 @@ fn a_short_read_uses_one_or_two_pages() {
         background::poll();
         let answer = ticket.poll().unwrap().unwrap();
         assert_eq!(answer.bytes().len(), len);
-        assert!(answer.bytes().iter().enumerate().all(|(i, byte)| *byte == (2 + i / 4096) as u8 + 1));
+        assert!(
+            answer
+                .bytes()
+                .iter()
+                .enumerate()
+                .all(|(i, byte)| *byte == (2 + i / 4096) as u8 + 1)
+        );
     }
-    for (at, len) in [(100, 512), (0, 100), (0, 0), (0, BOUNCE + 512), ((SECTORS * 512) as u64, 512)] {
+    for (at, len) in [
+        (100, 512),
+        (0, 100),
+        (0, 0),
+        (0, BOUNCE + 512),
+        ((SECTORS * 512) as u64, 512),
+    ] {
         assert!(stream.read(at, len, true).is_err(), "{at} {len}");
     }
 }
@@ -1932,7 +2249,10 @@ fn a_failed_read_leaves_the_other_ones() {
     device().answer(4, 2);
     device().answer(4, 0);
     background::poll();
-    assert_eq!(tickets[4].poll().unwrap().map(|_| ()), Err("NVMe command failed"));
+    assert_eq!(
+        tickets[4].poll().unwrap().map(|_| ()),
+        Err("NVMe command failed")
+    );
     assert!(is_piece(&tickets[5].poll().unwrap().unwrap(), piece_of(5)));
     assert!(tickets[6].poll().is_none());
     assert_eq!(device().events, []);
@@ -1945,9 +2265,15 @@ fn a_core_that_reads_an_answer_keeps_its_buffer() {
     let mut stream = stream();
     let mut tickets = send(&mut stream, true);
     background::poll();
-    let mut answers: Vec<Piece> = tickets.iter_mut().map(|ticket| ticket.poll().unwrap().unwrap()).collect();
+    let mut answers: Vec<Piece> = tickets
+        .iter_mut()
+        .map(|ticket| ticket.poll().unwrap().unwrap())
+        .collect();
     drop(tickets);
-    assert!(send(&mut stream, true).is_empty(), "the driver uses a buffer of another core");
+    assert!(
+        send(&mut stream, true).is_empty(),
+        "the driver uses a buffer of another core"
+    );
     // The load ends, and its last core still reads one answer. A reset comes, then the next load.
     let kept = answers.swap_remove(3);
     drop(answers);
@@ -1967,7 +2293,10 @@ fn a_core_that_reads_an_answer_keeps_its_buffer() {
         device().answer(0, 0);
     }
     pass(3);
-    assert!(is_piece(&kept, piece_of(3)), "a later read writes into the buffer of an answer");
+    assert!(
+        is_piece(&kept, piece_of(3)),
+        "a later read writes into the buffer of an answer"
+    );
     drop((kept, next));
     background::poll();
     assert_eq!(send(&mut self::stream(), true).len(), PLACES);
@@ -1980,7 +2309,10 @@ fn a_cancelled_load_leaves_its_buffers_to_the_drive() {
     drop(send(&mut stream(), true));
     pass(10);
     let mut next = stream();
-    assert!(send(&mut next, true).is_empty(), "the driver uses a buffer of the drive");
+    assert!(
+        send(&mut next, true).is_empty(),
+        "the driver uses a buffer of the drive"
+    );
     device().answer(9, 0);
     background::poll();
     let mut tickets = send(&mut next, true);
@@ -1989,7 +2321,10 @@ fn a_cancelled_load_leaves_its_buffers_to_the_drive() {
         device().answer(0, 0);
     }
     background::poll();
-    assert!(is_piece(&tickets[0].poll().unwrap().unwrap(), piece_of(0)), "a late answer reaches another load");
+    assert!(
+        is_piece(&tickets[0].poll().unwrap().unwrap(), piece_of(0)),
+        "a late answer reaches another load"
+    );
     assert_eq!((device().resets, device().events.len()), (0, 0));
 }
 
@@ -2051,9 +2386,16 @@ fn a_reset_with_many_reads_ends_them_and_makes_both_queues_again() {
     // The device still writes into the old buffers directly before it stops. `tick` checks that nobody else did.
     device().stops = false;
     pass(26_000);
-    assert!(device().events.contains(&Event::ResetStarted), "{:?}", device().events);
+    assert!(
+        device().events.contains(&Event::ResetStarted),
+        "{:?}",
+        device().events
+    );
     assert_eq!((device().resets, device().waiting.len()), (0, PLACES));
-    assert!(controller().bulk.is_busy(), "a buffer went back before the reset was done");
+    assert!(
+        controller().bulk.is_busy(),
+        "a buffer went back before the reset was done"
+    );
     device().stops = true;
     wait_until(Health::Ready, 80_000);
     assert_eq!((device().resets, device().waiting.len()), (1, 0));
@@ -2065,7 +2407,10 @@ fn a_lost_command_of_a_guest_ends_the_reads_at_the_reset() {
     let _machine = boot();
     device().hold = Some(2);
     let mut page = [0; 4096];
-    assert_eq!(transfer(&OpenDisk::new(0).unwrap(), 0, &mut page, false).0, Err("NVMe command timeout"));
+    assert_eq!(
+        transfer(&OpenDisk::new(0).unwrap(), 0, &mut page, false).0,
+        Err("NVMe command timeout")
+    );
     pass(25_500);
     assert_eq!(device().resets, 1);
 
@@ -2089,11 +2434,20 @@ fn a_removed_disk_ends_all_reads() {
     pass(30);
     all_failed(&mut tickets, "the NVMe controller stopped");
     assert_eq!(controller().recovery.health(), Health::Removed);
-    assert!(controller().bulk.is_busy(), "the driver cannot know that the drive is idle");
-    assert_eq!(stream.read(0, BOUNCE, true).map(|_| ()), Err("the NVMe disk was removed"));
+    assert!(
+        controller().bulk.is_busy(),
+        "the driver cannot know that the drive is idle"
+    );
+    assert_eq!(
+        stream.read(0, BOUNCE, true).map(|_| ()),
+        Err("the NVMe disk was removed")
+    );
     device().plug();
     wait_until(Health::Ready, 5_000);
-    assert_eq!(stream.read(0, BOUNCE, true).map(|_| ()), Err("the disk was removed"));
+    assert_eq!(
+        stream.read(0, BOUNCE, true).map(|_| ()),
+        Err("the disk was removed")
+    );
     bulk_works();
 }
 
@@ -2124,7 +2478,10 @@ fn one_after_the_other() {
     let mut tickets = send(&mut stream, true);
     assert_eq!((tickets.len(), stream.most()), (1, 1));
     for _ in 0..20 {
-        assert!(device().waiting.is_empty(), "a controller without a second queue got a command in it");
+        assert!(
+            device().waiting.is_empty(),
+            "a controller without a second queue got a command in it"
+        );
         background::poll();
         if let Some(answer) = tickets[0].poll() {
             assert!(is_piece(&answer.unwrap(), piece_of(0)));
@@ -2184,8 +2541,15 @@ fn no_two_commands_have_the_same_number() {
         let page = i % 200;
         let mut ticket = stream.read(page as u64 * 4096, 512, true).unwrap().unwrap();
         device().tick();
-        let numbers: Vec<u32> = device().waiting.iter().map(|held| held.cmd.cdw0 >> 16).collect();
-        assert!(numbers.len() == 2 && numbers[0] != numbers[1], "{numbers:?}");
+        let numbers: Vec<u32> = device()
+            .waiting
+            .iter()
+            .map(|held| held.cmd.cdw0 >> 16)
+            .collect();
+        assert!(
+            numbers.len() == 2 && numbers[0] != numbers[1],
+            "{numbers:?}"
+        );
         device().answer(1, 0);
         background::poll();
         assert_eq!(ticket.poll().unwrap().unwrap().bytes()[0], page as u8 + 1);
@@ -2201,7 +2565,10 @@ fn place(i: usize) -> usize {
 }
 
 fn try_write(stream: &mut Stream, i: usize, fill: u8) -> Result<Option<Ticket>, &'static str> {
-    let piece = stream.blank()?.expect("no memory is free").fill(&[fill; BOUNCE]);
+    let piece = stream
+        .blank()?
+        .expect("no memory is free")
+        .fill(&[fill; BOUNCE]);
     let ticket = stream.write(place(i) as u64, &piece, false);
     if device().present {
         device().tick();
@@ -2211,7 +2578,9 @@ fn try_write(stream: &mut Stream, i: usize, fill: u8) -> Result<Option<Ticket>, 
 
 /// Sends as many writes as the driver takes now.
 fn send_writes(stream: &mut Stream, fill: u8) -> Vec<Ticket> {
-    (0..PLACES).map_while(|i| try_write(stream, i, fill).unwrap()).collect()
+    (0..PLACES)
+        .map_while(|i| try_write(stream, i, fill).unwrap())
+        .collect()
 }
 
 fn answer_all() {
@@ -2223,7 +2592,9 @@ fn answer_all() {
 }
 
 fn is_on_the_disk(i: usize, fill: u8) -> bool {
-    device().disk[place(i)..place(i + 1)].iter().all(|byte| *byte == fill)
+    device().disk[place(i)..place(i + 1)]
+        .iter()
+        .all(|byte| *byte == fill)
 }
 
 fn flush(stream: &mut Stream) -> Result<(), &'static str> {
@@ -2244,10 +2615,17 @@ fn some_writes_run_at_one_time_and_a_flush_brings_them_to_the_disk() {
     pass(10);
     let mut stream = stream();
     let mut tickets = send_writes(&mut stream, 0xA5);
-    assert_eq!((tickets.len(), device().waiting.len(), stream.most()), (4, 4, 4));
+    assert_eq!(
+        (tickets.len(), device().waiting.len(), stream.most()),
+        (4, 4, 4)
+    );
     assert!(tickets.iter_mut().all(|ticket| ticket.poll().is_none()));
     answer_all();
-    assert!(tickets.iter_mut().all(|ticket| ticket.poll().unwrap().is_ok()));
+    assert!(
+        tickets
+            .iter_mut()
+            .all(|ticket| ticket.poll().unwrap().is_ok())
+    );
     assert!(!is_on_the_disk(0, 0xA5), "the test has no write cache");
     assert_eq!(flush(&mut stream), Ok(()));
     assert!((0..4).all(|i| is_on_the_disk(i, 0xA5)) && !is_on_the_disk(4, 0xA5));
@@ -2260,7 +2638,10 @@ fn some_writes_run_at_one_time_and_a_flush_brings_them_to_the_disk() {
     assert_eq!(flush(&mut stream), Ok(()));
     assert!(device().disk[4096..5120] == [7; 1024] && device().disk[5120] == 2);
     short = stream.blank().unwrap().unwrap().fill(&[7; 100]);
-    assert!(stream.write(4096, &short, true).is_err(), "a write of a part of a sector");
+    assert!(
+        stream.write(4096, &short, true).is_err(),
+        "a write of a part of a sector"
+    );
 }
 
 /// A save ends, and the next one takes the same place on the disk. An old write must not come later.
@@ -2270,22 +2651,32 @@ fn no_write_starts_before_the_end_of_a_lost_one() {
     device().collect = true;
     pass(10);
     let mut old = stream();
-    let ticket = try_write(&mut old, 0, 1).unwrap().expect("no place is free");
+    let ticket = try_write(&mut old, 0, 1)
+        .unwrap()
+        .expect("no place is free");
     assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(false));
     drop((ticket, old));
     assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(true));
     let mut next = stream();
     pass(50);
-    assert!(try_write(&mut next, 0, 2).unwrap().is_none(), "the drive can still do the old write later");
+    assert!(
+        try_write(&mut next, 0, 2).unwrap().is_none(),
+        "the drive can still do the old write later"
+    );
     // A load does not wait for it.
-    let mut load = next.read(place(5) as u64, BOUNCE, true).unwrap().expect("no place is free");
+    let mut load = next
+        .read(place(5) as u64, BOUNCE, true)
+        .unwrap()
+        .expect("no place is free");
     device().tick();
     device().answer(1, 0);
     background::poll();
     assert!(load.poll().unwrap().is_ok());
     answer_all();
     assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(false));
-    let mut ticket = try_write(&mut next, 0, 2).unwrap().expect("no place is free");
+    let mut ticket = try_write(&mut next, 0, 2)
+        .unwrap()
+        .expect("no place is free");
     answer_all();
     assert!(ticket.poll().unwrap().is_ok());
     assert_eq!(flush(&mut next), Ok(()));
@@ -2306,17 +2697,29 @@ fn a_write_without_an_answer_blocks_the_next_one_until_the_reset() {
         pass(1_000);
         let answer = try_write(&mut stream, 0, 2).map(|ticket| ticket.is_some());
         let failed = controller().recovery.health() == Health::Failed;
-        assert_eq!(answer, if failed { Err("the NVMe controller failed") } else { Ok(false) });
+        assert_eq!(
+            answer,
+            if failed {
+                Err("the NVMe controller failed")
+            } else {
+                Ok(false)
+            }
+        );
     }
     assert_eq!(controller().recovery.health(), Health::Failed);
-    assert!(controller().bulk.is_busy(), "a buffer went back before the reset was done");
+    assert!(
+        controller().bulk.is_busy(),
+        "a buffer went back before the reset was done"
+    );
     (device().stops, device().collect) = (true, false);
     wait_until(Health::Ready, 80_000);
     assert_eq!(device().resets, 1);
     // The store has to begin again.
     assert!(try_write(&mut stream, 0, 2).is_err());
     let mut next = self::stream();
-    let mut ticket = try_write(&mut next, 0, 2).unwrap().expect("no place is free");
+    let mut ticket = try_write(&mut next, 0, 2)
+        .unwrap()
+        .expect("no place is free");
     pass(1);
     assert!(ticket.poll().unwrap().is_ok());
     assert_eq!(flush(&mut next), Ok(()));
@@ -2329,7 +2732,11 @@ fn nobody_waits_for_a_lost_write_of_a_removed_disk() {
     device().collect = true;
     pass(10);
     let mut stream = stream();
-    drop(try_write(&mut stream, 0, 1).unwrap().expect("no place is free"));
+    drop(
+        try_write(&mut stream, 0, 1)
+            .unwrap()
+            .expect("no place is free"),
+    );
     let piece = stream.blank().unwrap().unwrap().fill(&[2; BOUNCE]);
     let disk = OpenDisk::new(0).unwrap();
     assert_eq!(bulk::has_lost_write(disk), Ok(true));
@@ -2338,7 +2745,10 @@ fn nobody_waits_for_a_lost_write_of_a_removed_disk() {
     assert_eq!(controller().recovery.health(), Health::Removed);
     assert!(controller().bulk.is_busy());
     assert_eq!(bulk::has_lost_write(disk), Err("the NVMe disk was removed"));
-    assert_eq!(stream.write(place(0) as u64, &piece, false).map(|_| ()), Err("the NVMe disk was removed"));
+    assert_eq!(
+        stream.write(place(0) as u64, &piece, false).map(|_| ()),
+        Err("the NVMe disk was removed")
+    );
 }
 
 /// The drive answered the write, and the reset emptied its cache.
@@ -2346,14 +2756,19 @@ fn nobody_waits_for_a_lost_write_of_a_removed_disk() {
 fn a_flush_after_a_reset_does_not_confirm_the_earlier_writes() {
     let _machine = boot();
     let mut stream = stream();
-    let mut ticket = try_write(&mut stream, 0, 1).unwrap().expect("no place is free");
+    let mut ticket = try_write(&mut stream, 0, 1)
+        .unwrap()
+        .expect("no place is free");
     pass(1);
     assert!(ticket.poll().unwrap().is_ok());
     controller().io_q.retire();
     background::wake();
     wait_until(Health::Ready, 1_000);
     assert!(!is_on_the_disk(0, 1));
-    assert_eq!(flush(&mut stream), Err("a reset came between a write and its flush"));
+    assert_eq!(
+        flush(&mut stream),
+        Err("a reset came between a write and its flush")
+    );
 }
 
 #[test]
@@ -2365,7 +2780,10 @@ fn a_save_leaves_half_of_the_buffers_to_the_loads() {
     assert_eq!(blanks.len(), PLACES / 2);
     assert_eq!(send(&mut stream(), true).len(), PLACES / 2);
     drop(blanks);
-    assert!(save.blank().unwrap().is_none(), "the load has the other half");
+    assert!(
+        save.blank().unwrap().is_none(),
+        "the load has the other half"
+    );
 }
 
 #[test]
@@ -2392,11 +2810,20 @@ fn only_a_namespace_that_cannot_be_read_counts_as_a_disk_that_did_not_start() {
     let ok = Ok(0);
     // Many drives name more namespaces than they have.
     assert_eq!(controller::namespace(ok, &reply), Ok(None));
-    assert_eq!(controller::namespace(Err(queue::NO_NAMESPACE), &reply), Ok(None));
-    assert_eq!(controller::namespace(Err("NVMe command timeout"), &reply), Err("NVMe command timeout"));
+    assert_eq!(
+        controller::namespace(Err(queue::NO_NAMESPACE), &reply),
+        Ok(None)
+    );
+    assert_eq!(
+        controller::namespace(Err("NVMe command timeout"), &reply),
+        Err("NVMe command timeout")
+    );
     reply[0] = 100;
     reply[130] = 12;
     assert_eq!(controller::namespace(ok, &reply), Ok(Some((4096, 100))));
     reply[130] = 13;
-    assert!(controller::namespace(ok, &reply).is_err(), "nobody can look at sectors of 8 KiB");
+    assert!(
+        controller::namespace(ok, &reply).is_err(),
+        "nobody can look at sectors of 8 KiB"
+    );
 }

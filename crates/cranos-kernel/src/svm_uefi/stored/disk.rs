@@ -8,10 +8,10 @@
 //! The pages that the containers change at their start lie in a small copy of their own. They come from the
 //! containers, so CranOS knows them later than the stored guest.
 
+use cranos_runtime::kept_memory::{WINDOWS, WINDOWS_PAGES};
 use cranos_runtime::kernel_submod_snap_mmio_blk_hotpath::{
     StoredDiskPageCursor, compute_processor_fingerprint,
 };
-use cranos_runtime::kept_memory::{WINDOWS, WINDOWS_PAGES};
 use cranos_runtime::packed_chunk::CHUNK;
 use cranos_runtime::virtual_nvme::{COW_PAGE_BYTES, LayerBuilder};
 use cranos_runtime::win_snapshot::StoredWindows;
@@ -28,7 +28,6 @@ const PAGES: usize = CHUNK / COW_PAGE_BYTES;
 const FULL: Missing = Missing::NotNow("the memory is full");
 const WRONG: Missing = Missing::Useless("its record does not fit its memory");
 
-/// What Windows found out about the processor at its start.
 fn processor() -> [u8; 32] {
     const LEAVES: [u32; 11] = [
         0,
@@ -57,10 +56,8 @@ fn processor() -> [u8; 32] {
     compute_processor_fingerprint(&words)
 }
 
-/// The parts of the stored guest in the order of the chunks.
 struct Parts {
     copy: Arc<StoredGuest>,
-    /// The disk and the place of each changed page.
     pages: Vec<(usize, u32)>,
 }
 
@@ -89,7 +86,10 @@ impl Parts {
         if number < ram_len {
             Some(self.copy.ram[number].1)
         } else {
-            self.copy.picture.get(number - ram_len).map(|&(_, frame)| frame)
+            self.copy
+                .picture
+                .get(number - ram_len)
+                .map(|&(_, frame)| frame)
         }
     }
 }
@@ -119,9 +119,15 @@ impl Memory for Parts {
 
 /// Queues the pages for the disk when the containers changed other ones than before. The disk has the stored guest.
 pub(in crate::svm_uefi) fn save_pages() {
-    let Some(copy) = current().filter(|_| may_save() && is_saved()) else { return };
-    let Some(record) = *copy.record.lock() else { return };
-    let Some(pages) = copy.start_pages.lock().take_for_disk() else { return };
+    let Some(copy) = current().filter(|_| may_save() && is_saved()) else {
+        return;
+    };
+    let Some(record) = *copy.record.lock() else {
+        return;
+    };
+    let Some(pages) = copy.start_pages.lock().take_for_disk() else {
+        return;
+    };
     let bytes = pages.to_bytes(&record);
     if bytes.len() > CHUNK {
         return;
@@ -138,14 +144,13 @@ pub(in crate::svm_uefi) fn save_pages() {
     });
 }
 
-/// The disk has the last list of pages or gets it now. A save can fail, for example without a free place.
 pub(super) fn has_pages() -> bool {
     save::time_left_ns(WINDOWS_PAGES).is_some() || save::is_saved(WINDOWS_PAGES)
 }
 
-/// The pages for the stored guest with this record. Without them the first containers copy each page at its first write.
 async fn load_pages(record: &[u8; 32], urgent: impl Fn() -> bool) -> Option<PageSet> {
-    let check = async |_: &[u8], bytes: usize| crate::vm_snapshot_host::has_room(bytes).map_err(|_| FULL);
+    let check =
+        async |_: &[u8], bytes: usize| crate::vm_snapshot_host::has_room(bytes).map_err(|_| FULL);
     let loaded = system::load(WINDOWS_PAGES, check, urgent).await.ok()?;
     let _owner = Frames(loaded.owner);
     // SAFETY: the frame belongs to `_owner`, and nobody else knows it.
@@ -153,22 +158,24 @@ async fn load_pages(record: &[u8; 32], urgent: impl Fn() -> bool) -> Option<Page
     PageSet::from_bytes(bytes, record)
 }
 
-/// A copy can go to the disk. After the first password the store first overwrites a copy with the key of the
-/// firmware.
 fn may_save() -> bool {
     store_key::can_save(Kind::Systems) && !store_key::has_old_system()
 }
 
-/// The disk can have a copy, and its key comes with the password of a person.
 pub(in crate::svm_uefi) fn waits_for_key() -> bool {
     !store_key::is_settled() && crate::vm_snapshot_store::may_have_slot(WINDOWS)
 }
 
-/// Queues the copy for the disk when it is not there yet.
 pub(in crate::svm_uefi) fn save() {
-    let Some(copy) = current().filter(|copy| copy.quiet) else { return };
+    let Some(copy) = current().filter(|copy| copy.quiet) else {
+        return;
+    };
     if !may_save() || copy.saved.swap(true, Ordering::Relaxed) {
         return;
+    }
+    let mut disks = Vec::with_capacity(copy.disks.len());
+    for disk in &copy.disks {
+        disks.push(disk.runs());
     }
     let record = StoredWindows {
         processor: processor(),
@@ -176,7 +183,7 @@ pub(in crate::svm_uefi) fn save() {
         others: copy.others.clone(),
         network_card: copy.network_card,
         agent: copy.agent.clone(),
-        disks: copy.disks.iter().map(|disk| disk.runs()).collect(),
+        disks,
     };
     let (mem_mib, vcpus) = (copy.manifest.source.mem_mib, copy.processors() as u8);
     match record.encode() {
@@ -197,8 +204,6 @@ pub(in crate::svm_uefi) fn save() {
     }
 }
 
-/// The disk does not have the copy any more, and the copy in the RAM can go there again. The memory of closed
-/// programs pushed it out and the store has more room now, or CranOS removed it together with its old key.
 pub(in crate::svm_uefi) fn save_again() {
     if let Some(copy) = current().filter(|_| !is_saving() && !save::is_saved(WINDOWS)) {
         copy.saved.store(false, Ordering::Relaxed);
@@ -206,14 +211,15 @@ pub(in crate::svm_uefi) fn save_again() {
     }
 }
 
-/// The save reads the copy now.
 pub(super) fn is_saving() -> bool {
     save::time_left_ns(WINDOWS).is_some()
 }
 
-/// The next start of CranOS finds the copy on the disk.
 pub(super) fn is_saved() -> bool {
-    let tried = STORED.lock().as_ref().is_some_and(|copy| copy.saved.load(Ordering::Relaxed));
+    let tried = STORED
+        .lock()
+        .as_ref()
+        .is_some_and(|copy| copy.saved.load(Ordering::Relaxed));
     tried && save::is_saved(WINDOWS)
 }
 
@@ -236,7 +242,6 @@ pub(super) fn state() -> &'static str {
     }
 }
 
-/// The frames that a load left behind.
 struct Frames(SparseVmId);
 
 impl Drop for Frames {
@@ -245,15 +250,14 @@ impl Drop for Frames {
     }
 }
 
-/// Loads the copy from the disk when it fits `container`. Its number of processors can differ from the setting. Programs
-/// use it until CranOS has the other copy, see [`windows_base`].
 pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(), Missing> {
     // A click can come before the store is open. Without this wait the disk seems to have no copy.
     crate::vm_snapshot_store::opened().await;
     if system::disk_mib(WINDOWS).is_none() {
         return Err(Missing::NoCopy);
     }
-    let machine = Machine::open(&container).map_err(|_| Missing::NotNow("the disk with Windows does not open"))?;
+    let machine = Machine::open(&container)
+        .map_err(|_| Missing::NotNow("the disk with Windows does not open"))?;
     let wanted = source_of(&machine.fw_bytes, &machine.disk, machine.ram_bytes);
     let wanted = wanted.map_err(|_| Missing::NotNow("the disk with Windows gives no answer"))?;
     let room = machine.one_container();
@@ -265,7 +269,11 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
             && record.others.len() < MOST_PROCESSORS
             && record.agent.is_some() == container.agent_mode
             && record.network_card == (container.network != GuestNetwork::NoCard)
-            && record.manifest.source.validate_for_restore(&wanted, false).is_ok();
+            && record
+                .manifest
+                .source
+                .validate_for_restore(&wanted, false)
+                .is_ok();
         if !fits {
             return Err(Missing::Unfit);
         }
@@ -280,7 +288,11 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
     let copy = Arc::new(put_together(loaded).await?);
     *copy.record.lock() = Some(record);
     let pages = load_pages(&record, urgent).await.unwrap_or_default();
-    kprintln!("[uefi] the stored guest came from the disk: {}, {} known pages", copy.describe(), pages.count());
+    kprintln!(
+        "[uefi] the stored guest came from the disk: {}, {} known pages",
+        copy.describe(),
+        pages.count()
+    );
     *copy.start_pages.lock() = StartPages::from_disk(pages);
     let old = STORED.lock().replace(copy);
     drop(old);
@@ -291,10 +303,17 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
     let owner = Frames(loaded.owner);
     let record = StoredWindows::decode(&loaded.about).map_err(|_| WRONG)?;
     let manifest = record.manifest;
-    let numbers = manifest.ram_chunks.iter().map(|chunk| chunk.chunk_idx as usize).chain(0..manifest.fb_chunks.len());
+    let numbers = manifest
+        .ram_chunks
+        .iter()
+        .map(|chunk| chunk.chunk_idx as usize)
+        .chain(0..manifest.fb_chunks.len());
     let count = manifest.ram_chunks.len() + manifest.fb_chunks.len();
     let (memory, changes) = loaded.frames.split_at_checked(count).ok_or(WRONG)?;
-    let mut layers: Vec<_> = record.disks.into_iter().map(LayerBuilder::new).collect();
+    let mut layers = Vec::with_capacity(record.disks.len());
+    for runs in record.disks {
+        layers.push(LayerBuilder::new(runs));
+    }
     let total_pages: usize = layers.iter().map(LayerBuilder::pages).sum();
     if total_pages.div_ceil(PAGES) != changes.len() {
         return Err(WRONG);
@@ -323,7 +342,10 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
         mem::free_sparse_guest_frame(owner.0, frame);
         cranos_runtime::checkpoint().await;
     }
-    let disks = layers.into_iter().map(|layer| layer.finish().map(Arc::new)).collect::<Option<Vec<_>>>().ok_or(WRONG)?;
+    let mut disks = Vec::with_capacity(layers.len());
+    for layer in layers {
+        disks.push(Arc::new(layer.finish().ok_or(WRONG)?));
+    }
     let mut ram = Vec::with_capacity(count);
     ram.extend(numbers.zip(memory.iter().copied()));
     if !mem::keep_guest_frames(owner.0, &ram) {

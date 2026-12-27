@@ -5,6 +5,8 @@
 //! small groups of pages. A piece with many changed pages becomes one private piece again, because the
 //! processor finds an address in it with fewer steps.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -17,7 +19,6 @@ pub const PAGES: usize = (PAGE_2M / PAGE_4K) as usize;
 
 const NAME: &[u8; 16] = b"cranos pages 1\0\0";
 const HEAD: usize = NAME.len() + 32 + 4;
-/// The number of a piece and its bits.
 const ROW: usize = 4 + PAGES / 8;
 
 /// Pages of the memory of a guest, with one bit for each page of a piece.
@@ -88,7 +89,8 @@ impl PageSet {
         bytes.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
         for (&piece, bits) in &self.0 {
             bytes.extend_from_slice(&(piece as u32).to_le_bytes());
-            bits.iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
+            bits.iter()
+                .for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
         }
         bytes
     }
@@ -98,32 +100,73 @@ impl PageSet {
         let rows = bytes.strip_prefix(NAME)?.strip_prefix(of)?;
         let (count, rows) = rows.split_first_chunk::<4>()?;
         let rows = rows.get(..(u32::from_le_bytes(*count) as usize).checked_mul(ROW)?)?;
-        let row = |row: &[u8]| {
-            let (piece, bits) = row.split_first_chunk::<4>()?;
-            let word = |at: usize| bits[at * 8..].first_chunk::<8>().map_or(0, |word| u64::from_le_bytes(*word));
-            Some((u32::from_le_bytes(*piece) as usize, core::array::from_fn(word)))
-        };
-        rows.chunks_exact(ROW).map(row).collect::<Option<_>>().map(Self)
+        let (row_chunks, _) = rows.as_chunks::<ROW>();
+        let mut map = BTreeMap::new();
+        for chunk in row_chunks {
+            let piece = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            let bits = core::array::from_fn(|at| {
+                let off = 4 + at * 8;
+                u64::from_le_bytes([
+                    chunk[off],
+                    chunk[off + 1],
+                    chunk[off + 2],
+                    chunk[off + 3],
+                    chunk[off + 4],
+                    chunk[off + 5],
+                    chunk[off + 6],
+                    chunk[off + 7],
+                ])
+            });
+            map.insert(piece, bits);
+        }
+        Some(Self(map))
     }
 
     // The pages that are in both sets.
     fn both(&self, other: &Self) -> Self {
-        let both = self.0.iter().filter_map(|(piece, bits)| {
-            let others = other.0.get(piece)?;
-            let bits = core::array::from_fn(|word| bits[word] & others[word]);
-            (count(&bits) > 0).then_some((*piece, bits))
-        });
-        Self(both.collect())
+        let mut map = BTreeMap::new();
+        for (&piece, bits) in &self.0 {
+            let Some(others) = other.0.get(&piece) else {
+                continue;
+            };
+            let masked = core::array::from_fn(|word| bits[word] & others[word]);
+            if count(&masked) > 0 {
+                map.insert(piece, masked);
+            }
+        }
+        Self(map)
+    }
+
+    // Counts intersecting set pages without allocating a temporary `BTreeMap`.
+    fn count_both(&self, other: &Self) -> usize {
+        let (small, large) = if self.0.len() <= other.0.len() {
+            (&self.0, &other.0)
+        } else {
+            (&other.0, &self.0)
+        };
+        let mut total = 0usize;
+        for (piece, bits) in small {
+            if let Some(others) = large.get(piece) {
+                for word in 0..(PAGES / 64) {
+                    total += (bits[word] & others[word]).count_ones() as usize;
+                }
+            }
+        }
+        total
     }
 
     // The first pieces, with at most `most` pages.
     fn up_to(self, most: usize) -> Self {
-        let mut pages = 0;
-        let fits = |(_, bits): &(usize, [u64; PAGES / 64])| {
-            pages += count(bits);
-            pages <= most
-        };
-        Self(self.0.into_iter().take_while(fits).collect())
+        let mut pages = 0usize;
+        let mut map = BTreeMap::new();
+        for (piece, bits) in self.0 {
+            pages += count(&bits);
+            if pages > most {
+                break;
+            }
+            map.insert(piece, bits);
+        }
+        Self(map)
     }
 }
 
@@ -186,7 +229,7 @@ impl StartPages {
             .map_or_else(|| changed.clone(), |last| last.both(&changed));
         self.known = Arc::new(known.up_to(Self::MOST));
         self.last = Some(changed);
-        let same = self.known.both(&self.saved).count();
+        let same = self.known.count_both(&self.saved);
         let most = self.known.count().max(self.saved.count());
         self.is_new = most - same > most / 8;
     }
@@ -195,7 +238,12 @@ impl StartPages {
     pub fn from_disk(saved: PageSet) -> Self {
         let known = Arc::new(saved.up_to(Self::MOST));
         let last = (known.count() > 0).then(|| PageSet::clone(&known));
-        Self { last, saved: known.clone(), known, is_new: false }
+        Self {
+            last,
+            saved: known.clone(),
+            known,
+            is_new: false,
+        }
     }
 
     pub fn known(&self) -> Arc<PageSet> {

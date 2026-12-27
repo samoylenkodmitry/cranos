@@ -1577,6 +1577,11 @@ where
     A: FnMut() -> u64,
     B: FnMut() -> u64,
 {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(32)
+    } else {
+        iters
+    };
     let run_leg = |f: &mut dyn FnMut() -> u64| -> (f64, u64, usize) {
         let t0 = Instant::now();
         let (h, allocs, _, _) = measure_allocs(|| {

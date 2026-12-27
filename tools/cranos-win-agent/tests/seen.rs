@@ -2,7 +2,7 @@ use cranos_win_agent::seen::{cut, is_black, seen_part, whole_size};
 
 const WINDOW: [i32; 4] = [100, 50, 110, 58];
 
-/// A picture whose pixels hold their place in the window.
+// A picture whose pixels hold their place in the window.
 fn picture(window: [i32; 4]) -> Vec<u8> {
     let (w, h) = (window[2] - window[0], window[3] - window[1]);
     (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 7, 255])).collect()
@@ -53,7 +53,7 @@ fn one_pixel_with_a_colour_makes_a_picture() {
     }
 }
 
-/// The desktop asks for a size of the seen part and gets a picture of this size.
+// The desktop asks for a size of the seen part and gets a picture of this size.
 #[test]
 fn a_new_size_counts_without_the_strip() {
     let (window, seen) = ([0, 0, 491, 437], [7, 0, 484, 430]);

@@ -1,10 +1,10 @@
-//! Icon files of programs from a Linux image.
+// Icon files of programs from a Linux image.
 
 use cranos_shell::picture::{FILE_BYTES, Picture};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 
-/// Icon file with a red square of `side` pixels in the middle.
+// Icon file with a red square of `side` pixels in the middle.
 fn file(side: usize) -> Vec<u8> {
     let mut file = b"CRANICO1".to_vec();
     file.extend([128u32.to_le_bytes(), 128u32.to_le_bytes()].concat());

@@ -1,4 +1,4 @@
-//! The variable of the firmware as a loader sees it.
+// The variable of the firmware as a loader sees it.
 
 use cranos_boot_info::board_key::{
     ATTRIBUTES, BUFFER, BoardKey, Found, Id, LEN, Retired, Secret, Variable, mix, obtain, retire,
@@ -9,7 +9,7 @@ struct Firmware {
     variable: Option<(Vec<u8>, u32)>,
     writes: u32,
     refuses: bool,
-    /// The firmware says yes and keeps other bytes.
+    // The firmware says yes and keeps other bytes.
     forgets: bool,
     silent: bool,
 }
@@ -40,7 +40,7 @@ impl Variable for Firmware {
 }
 
 impl Firmware {
-    /// One start of the computer. `seed` makes the random bytes.
+    // One start of the computer. `seed` makes the random bytes.
     fn start(&mut self, retired: &[Retired], seed: u8) -> Option<(Id, Secret)> {
         obtain(self, retired, || Some(([seed; 32], [seed + 100; 32]))).take()
     }

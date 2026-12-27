@@ -62,7 +62,6 @@ pub(super) struct StoredGuest {
     agent: Option<LocalTcpServer>,
     quiet: bool,
     start_pages: SpinMutex<StartPages>,
-    /// The hash of the record of this copy on the disk.
     record: SpinMutex<Option<[u8; 32]>>,
     saved: AtomicBool,
     starts: AtomicU64,

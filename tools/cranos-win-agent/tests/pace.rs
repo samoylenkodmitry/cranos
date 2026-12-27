@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use cranos_win_agent::pace::{FAST, Pace, SLOW};
 
-/// Counts the pictures in some seconds. `changes(ms)` tells if a picture at this time shows a change.
+// Counts the pictures in some seconds. `changes(ms)` tells if a picture at this time shows a change.
 fn pictures(pace: &mut Pace, start: Instant, from_ms: u64, to_ms: u64, changes: impl Fn(u64, u64) -> bool) -> u32 {
     let (mut at, mut last, mut count) = (from_ms, from_ms, 0);
     while at < to_ms {

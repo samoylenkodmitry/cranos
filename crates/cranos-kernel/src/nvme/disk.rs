@@ -5,20 +5,22 @@ use cranos_runtime::nvme_recovery::{Client, Epoch};
 
 type Result<T> = core::result::Result<T, &'static str>;
 
-/// The controller of the disk, the identifier of the namespace and its sector size.
+// The controller of the disk, the identifier of the namespace and its sector size.
 pub(super) fn locate(
     index: usize,
     offset: u64,
     len: u64,
 ) -> Result<(&'static mut NvmeController, u32, usize)> {
-    let disk = unsafe { &*(&raw const NVME_DISKS) }
+    let disks = &raw const NVME_DISKS;
+    let disk = unsafe { &*disks }
         .get(index)
         .ok_or("invalid NVMe disk index")?;
     let bytes = disk.total_sectors.saturating_mul(disk.sector_size as u64);
     if offset.checked_add(len).is_none_or(|end| end > bytes) {
         return Err("NVMe request past the end of the disk");
     }
-    let controller = unsafe { &mut *(&raw mut NVME_CTRLS) }
+    let ctrls = &raw mut NVME_CTRLS;
+    let controller = unsafe { &mut *ctrls }
         .get_mut(disk.ctrl_idx)
         .ok_or("invalid NVMe controller")?;
     Ok((controller, disk.nsid, disk.sector_size))
@@ -90,7 +92,7 @@ impl OpenDisk {
         self.client.flushed();
     }
 
-    /// The drive can hold a write of this user in its cache.
+    // The drive can hold a write of this user in its cache.
     pub(crate) fn needs_flush(&self) -> bool {
         self.client.needs_flush()
     }

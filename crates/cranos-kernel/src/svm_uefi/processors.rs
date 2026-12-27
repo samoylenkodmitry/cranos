@@ -8,13 +8,12 @@
 //! The holder of the lock can call the desktop core, see [`own_core::on_desktop`]. The desktop core never takes
 //! this lock while the pool has the guest.
 
-use core::fmt;
 use core::sync::atomic::AtomicU32;
 
 use cranos_runtime::kernel_cfg_winbase_hotpath::{
-    InlineSmallText, UefiProcessorsStatusView, format_too_few_cores_reason,
-    windows_processor_count_for_cores, write_uefi_processors_status_json_fmt,
+    UefiProcessorsStatusView, format_too_few_cores_reason, windows_processor_count_for_cores,
 };
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::format_uefi_processors_status_json_into_stack;
 use cranos_runtime::page_change::{Changes, Inside};
 use cranos_runtime::windows_container::MOST_PROCESSORS;
 
@@ -61,54 +60,35 @@ pub(super) fn count_for_firmware(own: Option<usize>) -> usize {
     own.map_or_else(|| poll_core_policy().2, |count| count.clamp(1, MOST_PROCESSORS))
 }
 
-/// Zero-DOM display wrapper streaming `/vm/uefi/status` `processors` JSON with canonical sorted keys.
-pub(super) struct ProcessorsStatusJson {
-    count: Option<usize>,
-    stored: Option<usize>,
-    setting: usize,
-    next: usize,
-    guest_aps: usize,
-    preparation: InlineSmallText<128>,
-    lock_waits: u64,
-    lock_wait_us: u64,
-    longest_lock_wait_us: u64,
-}
-
-impl fmt::Display for ProcessorsStatusJson {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_uefi_processors_status_json_fmt(
-            f,
-            &UefiProcessorsStatusView {
-                count: self.count,
-                stored: self.stored,
-                setting: self.setting,
-                next: self.next,
-                guest_aps: self.guest_aps,
-                preparation: self.preparation.as_str(),
-                lock_waits: self.lock_waits,
-                lock_wait_us: self.lock_wait_us,
-                longest_lock_wait_us: self.longest_lock_wait_us,
-            },
-        )
-    }
-}
-
-/// `running`: the number of the guest that runs now.
-pub(super) fn status_json(running: Option<usize>) -> ProcessorsStatusJson {
-    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / (cpu::tsc_hz() / 1_000_000).max(1);
+/// Streams `/vm/uefi/status` `processors` JSON on a stack buffer directly into `f`, releasing
+/// `windows_base`'s lock before invoking `f`.
+pub(super) fn with_status_json<R>(running: Option<usize>, f: impl FnOnce(&str) -> R) -> R {
+    let ticks_per_us = (cpu::tsc_hz() / 1_000_000).max(1);
     let (setting, guest_aps, next) = poll_core_policy();
     let stored = stored::processors();
-    let preparation = windows_base::with_last_end(InlineSmallText::from_str_slice);
-    ProcessorsStatusJson {
-        count: running,
-        stored,
-        setting,
-        next,
-        guest_aps,
-        preparation,
-        lock_waits: LOCK_WAITS.load(Ordering::Relaxed),
-        lock_wait_us: us(&LOCK_WAIT_TICKS),
-        longest_lock_wait_us: us(&LONGEST_LOCK_WAIT_TICKS),
+    let lock_waits = LOCK_WAITS.load(Ordering::Relaxed);
+    let lock_wait_us = LOCK_WAIT_TICKS.load(Ordering::Relaxed) / ticks_per_us;
+    let longest_lock_wait_us = LONGEST_LOCK_WAIT_TICKS.load(Ordering::Relaxed) / ticks_per_us;
+    let mut buf = [0u8; 384];
+    let res = windows_base::with_last_end(|preparation| {
+        format_uefi_processors_status_json_into_stack(
+            &mut buf,
+            &UefiProcessorsStatusView {
+                count: running,
+                stored,
+                setting,
+                next,
+                guest_aps,
+                preparation,
+                lock_waits,
+                lock_wait_us,
+                longest_lock_wait_us,
+            },
+        )
+    });
+    match res {
+        Ok(len) => f(core::str::from_utf8(&buf[..len]).unwrap_or("")),
+        Err(heap) => f(&heap),
     }
 }
 

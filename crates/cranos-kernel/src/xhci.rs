@@ -91,8 +91,8 @@ struct PciXhci {
     bar0: u64,
 }
 
-fn find_all_xhci_pci(devices: &[pci::Device]) -> (Vec<PciXhci>, bool) {
-    let mut found = Vec::new();
+fn find_all_xhci_pci(devices: &[pci::Device]) -> (XhciInlineVec<PciXhci, 16>, bool) {
+    let mut found = XhciInlineVec::<PciXhci, 16>::new();
     let mut has_intel_ehci = false;
     for d in devices {
         if d.class != 0x0C || d.subclass != 0x03 {
@@ -108,7 +108,7 @@ fn find_all_xhci_pci(devices: &[pci::Device]) -> (Vec<PciXhci>, bool) {
         let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);
         // Enable memory space and bus mastering without clearing status bits.
         pci_write32(d.bus, d.dev, d.func, 0x04, (cmd & 0xFFFF) | 0x06);
-        found.push(PciXhci {
+        let _ = found.push(PciXhci {
             bus: d.bus,
             dev: d.dev,
             func: d.func,
@@ -973,7 +973,13 @@ impl XhciController {
 
     fn pass_on(&mut self, ev: Trb) {
         match decode_xhci_event_trb(ev.param, ev.status, ev.control) {
-            XhciEventKind::Transfer { .. } => self.dispatch_transfer_event(ev),
+            XhciEventKind::Transfer {
+                slot_id,
+                dci,
+                cc,
+                residual,
+                trb_addr,
+            } => self.dispatch_transfer_decoded(ev, slot_id, dci, cc, residual, trb_addr),
             XhciEventKind::PortStatusChange { port } => self.stash_hotplug_port(port),
             XhciEventKind::CommandCompletion { .. } => self.take_stick_command(&ev),
             XhciEventKind::Other(_) => {}
@@ -981,9 +987,6 @@ impl XhciController {
     }
 
     fn dispatch_transfer_event(&mut self, ev: Trb) {
-        if !self.sticks.is_empty() && self.take_stick_transfer(&ev) {
-            return;
-        }
         let XhciEventKind::Transfer {
             slot_id,
             dci,
@@ -994,6 +997,21 @@ impl XhciController {
         else {
             return;
         };
+        self.dispatch_transfer_decoded(ev, slot_id, dci, cc, residual, trb_addr);
+    }
+
+    fn dispatch_transfer_decoded(
+        &mut self,
+        ev: Trb,
+        slot_id: u8,
+        dci: u8,
+        cc: u8,
+        residual: usize,
+        trb_addr: u64,
+    ) {
+        if !self.sticks.is_empty() && self.take_stick_transfer(&ev) {
+            return;
+        }
         let cc = u32::from(cc);
         let slot_flags = self.slot_dispatch.flags(slot_id);
 
@@ -3634,7 +3652,9 @@ impl XhciController {
             self.recover_halted_ncm();
             let hotplug_mask = core::mem::take(&mut self.pending_hotplug_mask);
             self.scan_hotplug_ports(cpu::now_nanos(), hotplug_mask);
-            self.step_hubs(cpu::now_nanos());
+            if !self.hubs.is_empty() {
+                self.step_hubs(cpu::now_nanos());
+            }
         }
     }
 
@@ -4368,9 +4388,9 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
         }
         return true;
     }
-    let slots: Vec<ControllerSlot> = controllers
-        .into_iter()
-        .map(|pci| ControllerSlot {
+    let mut slots = Vec::with_capacity(controllers.len());
+    for pci in controllers {
+        slots.push(ControllerSlot {
             pci,
             ctrl: None,
             max_slots: 0,
@@ -4378,8 +4398,8 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
             bios_cap_off: None,
             erst_phys: 0,
             evt_ring_phys: 0,
-        })
-        .collect();
+        });
+    }
     let scheduler = ParallelXhciInit::new(slots.len());
     unsafe {
         XHCI_INIT = Some(XhciInit {

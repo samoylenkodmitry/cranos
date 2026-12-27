@@ -22,6 +22,7 @@ use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
     write_disk_no_stamp_err_into, write_stored_guest_proc_mismatch_err_into,
     write_win_snapshot_error_into,
 };
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::with_stored_guest_describe;
 use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::WinSnapshotSha256;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     StoredGuestStatusView, disk_rev_tag_path, encode_hex_16_stack, push_own_disk_tag_into,
@@ -109,7 +110,11 @@ pub(super) fn source_of(
         DiskSource::Raw { disk_idx, hw_identity } => (hw_identity.as_str(), disk_stamp(*disk_idx)),
         DiskSource::Memory { .. } => return Err(String::from("the guest has only disks of CranOS")),
     };
-    let mut own_disks = String::new();
+    let mut own_disks = if own.is_empty() {
+        String::new()
+    } else {
+        String::with_capacity(own.len().saturating_mul(80))
+    };
     for disk in own {
         let DiskSource::Memory { name, bytes } = &disk.source else {
             return Err(String::from("only a guest with one own disk can be stored"));
@@ -122,7 +127,8 @@ pub(super) fn source_of(
         write_disk_no_stamp_err_into(&mut msg, path, &err);
         msg
     })?;
-    let mut disk_rev_tag = String::new();
+    let mut disk_rev_tag =
+        String::with_capacity(own_disks.len() + path.len() + stamp.len() + 4);
     write_disk_rev_tag_into(&mut disk_rev_tag, &own_disks, path, &stamp);
     Ok(WinSourceFingerprint {
         firmware_sha256: sha256_bytes(firmware),
@@ -504,7 +510,7 @@ impl StoredGuest {
     }
 
     fn describe(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(80 + self.manifest.source.disk_rev_tag.len());
         write_stored_guest_describe_into(
             &mut out,
             self.processors(),
@@ -532,7 +538,7 @@ impl StoredGuest {
 }
 
 fn damaged(why: &'static str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(29 + why.len());
     write_prefixed_err_into(&mut out, "the stored guest is damaged: ", why);
     out
 }
@@ -601,20 +607,34 @@ pub fn status_json(with_hash: bool) -> String {
     match copy {
         None => write_stored_guest_status_json_into(&mut out, None),
         Some(copy) => {
-            let about = copy.describe();
             let start_pages = copy.start_pages.lock().known().count();
-            let view = StoredGuestStatusView {
-                about: &about,
-                processors: copy.processors(),
-                ram_bytes: copy.ram.len() as u64 * PAGE_2M,
-                disk_bytes: copy.changed_pages() as u64 * 4096,
-                quiet: copy.quiet,
-                disk: disk::state(),
-                start_pages,
-                starts: copy.starts.load(Ordering::Relaxed),
-                hash: with_hash.then(|| copy.hash()),
-            };
-            write_stored_guest_status_json_into(&mut out, Some(&view));
+            let ram_bytes = copy.ram.len() as u64 * PAGE_2M;
+            let changed_pages = copy.changed_pages();
+            let disk_bytes = changed_pages as u64 * 4096;
+            let starts = copy.starts.load(Ordering::Relaxed);
+            let hash = with_hash.then(|| copy.hash());
+            let disk_state = disk::state();
+            with_stored_guest_describe(
+                copy.processors(),
+                copy.ram.len(),
+                copy.manifest.source.mem_mib,
+                changed_pages,
+                &copy.manifest.source.disk_rev_tag,
+                |about| {
+                    let view = StoredGuestStatusView {
+                        about,
+                        processors: copy.processors(),
+                        ram_bytes,
+                        disk_bytes,
+                        quiet: copy.quiet,
+                        disk: disk_state,
+                        start_pages,
+                        starts,
+                        hash,
+                    };
+                    write_stored_guest_status_json_into(&mut out, Some(&view));
+                },
+            );
         }
     }
     out

@@ -239,6 +239,7 @@ pub mod kernel_mmio_snap_tls_hotpath;
 pub mod kernel_io_fs_xhci_ax200_hotpath;
 pub mod kernel_lib_spine_hotpath;
 pub mod kernel_io_pass2_fs_hda_uefi_hotpath;
+pub mod kernel_pass3_svm_uefi_hw_hotpath;
 pub mod kernel_session_docs_hotpath;
 pub mod kernel_storage_nvme_zim_elf_hotpath;
 pub mod kernel_sysui_fs_intents_hotpath;

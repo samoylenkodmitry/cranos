@@ -30,6 +30,9 @@ use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
     HdaSynthVoiceKind, hda_classify_voice_token, hda_decode_pci_bdf,
     hda_sort_pci_indices_analog_first, hda_state_label,
 };
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::{
+    HdaSetupVerbBuf, hda_amp_gain_step_from_cap, hda_dac_volume_gain_step,
+};
 use cranos_runtime::process::is_device_range;
 
 use crate::cpu;
@@ -152,7 +155,7 @@ struct HdaController {
     mic_channels: u8,
     mic_fmt: u16,
     /// The answered settings of the output and input paths. A controller reset clears them.
-    setup: Vec<(u8, u32)>,
+    setup: HdaSetupVerbBuf,
     corb_phys: u64,
     rirb_phys: u64,
     corb_entries: usize,
@@ -433,7 +436,7 @@ impl HdaController {
     /// Send a setting and keep it for the restoration of the codec.
     fn set(&mut self, nid: u8, payload: u32) {
         if self.verb(nid, payload).is_some() {
-            self.setup.push((nid, payload));
+            self.setup.push(nid, payload);
         }
     }
 
@@ -484,11 +487,7 @@ impl HdaController {
                 let amp_cap = self.get_param(nid, 0x12);
                 let nsteps = (amp_cap >> 8) & 0x7F;
                 let init_vol = crate::audio::config().volume_pct as u32;
-                let gain = if nsteps > 0 {
-                    ((nsteps * init_vol) / 100).min(nsteps).min(0x7F)
-                } else {
-                    0
-                };
+                let gain = hda_dac_volume_gain_step(nsteps, init_vol);
                 self.set(nid, 0x3B000 | gain);
                 dac_info = Some((nid, nsteps));
             }
@@ -567,18 +566,7 @@ impl HdaController {
         let param = if is_input { 0x0D } else { 0x12 };
         let cap_nid = if (wcaps & (1 << 7)) != 0 { nid } else { afg_nid };
         let amp_cap = self.get_param(cap_nid, param);
-        let nsteps = (amp_cap >> 8) & 0x7F;
-        let offset = amp_cap & 0x7F;
-        if nsteps == 0 {
-            0
-        } else if offset > 0 {
-            offset.min(nsteps)
-        } else if prefer_mid {
-            nsteps / 2
-        } else {
-            0
-        }
-        .min(0x7F)
+        hda_amp_gain_step_from_cap(amp_cap, prefer_mid)
     }
 
     fn configure_input_path(
@@ -905,16 +893,22 @@ impl HdaController {
         start_rings(self.bar0, self.corb_phys, self.rirb_phys);
         self.corb_wp = 0;
         self.rirb_rp = 0;
-        let setup = core::mem::take(&mut self.setup);
-        let done = setup.iter().enumerate().all(|(i, &(nid, payload))| {
+        let setup_len = self.setup.len();
+        let mut done = true;
+        for i in 0..setup_len {
+            let Some((nid, payload)) = self.setup.get(i) else {
+                break;
+            };
             let answered = self.verb(nid, payload).is_some();
             if i == 0 {
                 // The first setting powers the function group.
                 cpu::busy_wait_us(1_000);
             }
-            answered
-        });
-        self.setup = setup;
+            if !answered {
+                done = false;
+                break;
+            }
+        }
         if !done {
             return Attempt::Failed;
         }
@@ -929,7 +923,7 @@ impl HdaController {
             let payload = if vol == 0 {
                 0x3B080u32 // Output Left+Right amp mute bit (bit 7)
             } else {
-                0x3B000u32 | (nsteps * vol / 100).min(0x7F)
+                0x3B000u32 | hda_dac_volume_gain_step(nsteps, vol)
             };
             let _ = self.verb(nid, payload);
         }
@@ -1049,7 +1043,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             mic_pin_nids: InlineCopyVec::new_with(0),
             mic_channels: 2,
             mic_fmt: FMT_48KHZ_16BIT_STEREO,
-            setup: Vec::new(),
+            setup: HdaSetupVerbBuf::new(),
             corb_phys,
             rirb_phys,
             corb_entries,
@@ -1268,7 +1262,10 @@ pub fn poll_mic() {
     if !MIC_RUNNING.load(Ordering::Acquire) || !is_mic_ready() {
         return;
     }
+    let forward_auto = crate::audio::config().mic_source == cranos_runtime::audio::MicSource::Auto
+        && !crate::vr_runtime::is_connected();
     let mut raw = [0u8; MIC_CHUNK_BYTES];
+    let mut stereo = [0u8; MIC_CHUNK_BYTES * 2];
     for _ in 0..(MIC_BUF_BYTES / MIC_CHUNK_BYTES) {
         let chunk = {
             let Some(mut device) = DEVICE.try_lock() else {
@@ -1316,22 +1313,15 @@ pub fn poll_mic() {
             (raw_take, channels)
         };
         let (raw_take, channels) = chunk;
-        let forward_auto = crate::audio::config().mic_source == cranos_runtime::audio::MicSource::Auto
-            && !crate::vr_runtime::is_connected();
-        if channels == 1 {
-            let mut stereo = [0u8; MIC_CHUNK_BYTES * 2];
+        let stereo_bytes = if channels == 1 {
             let out_len = upmix_mono_s16le_to_stereo(&raw[..raw_take], &mut stereo);
-            let stereo_bytes = &stereo[..out_len];
-            MIC_RING.lock().push_stereo_s16le(stereo_bytes);
-            if forward_auto {
-                crate::audio::push_mic_pcm(stereo_bytes);
-            }
+            &stereo[..out_len]
         } else {
-            let stereo_bytes = &raw[..raw_take];
-            MIC_RING.lock().push_stereo_s16le(stereo_bytes);
-            if forward_auto {
-                crate::audio::push_mic_pcm(stereo_bytes);
-            }
+            &raw[..raw_take]
+        };
+        MIC_RING.lock().push_stereo_s16le(stereo_bytes);
+        if forward_auto {
+            crate::audio::push_mic_pcm(stereo_bytes);
         }
     }
 }

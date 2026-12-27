@@ -35,9 +35,12 @@ use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
 use cranos_runtime::guest_room::Need;
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::{
+    next_page_chunk_len, write_hex_lower_bytes_into,
+};
 use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
     NvmePciSummaryFields, UefiCowRejectView, UefiRegsView, UefiResultJsonView, UefiStatusJsonView,
-    UefiVbeView, UefiWinAgentView, join_lines_into, push_capped_trace_with, push_hex_byte_lower,
+    UefiVbeView, UefiWinAgentView, join_lines_into, push_capped_trace_with,
     sync_string_vec_in_place, write_cow_full_error_into, write_eoi_retrigger_trace_into,
     write_managed_image_rev_tag_into, write_nvme_pci_summary_into, write_rdmsr_trace_into,
     write_uefi_result_json_into, write_uefi_status_json_into, write_utf8_lossy_tail_into,
@@ -772,24 +775,19 @@ pub fn status_json() -> String {
     let count = (running || st.running)
         .then_some(st.processors)
         .filter(|count| *count > 0);
-    let mut processors_buf = InlineFmtBuf::<384>::new();
-    let _ = core::fmt::write(
-        &mut processors_buf,
-        format_args!("{}", processors::status_json(count)),
-    );
-    let processors = processors_buf.as_str();
-    let cap = 2048
-        + core_waits.len()
-        + processors.len()
-        + st.nvme_pci_summary.len()
-        + st.trace_tail.len()
-        + st.debug_tail.len()
-        + st.serial_tail.len()
-        + st.nvme_trace_tail.len() * 48;
-    let mut out = String::with_capacity(cap);
-    write_uefi_status_json_into(
-        &mut out,
-        &UefiStatusJsonView {
+    processors::with_status_json(count, |processors| {
+        let cap = 2048
+            + core_waits.len()
+            + processors.len()
+            + st.nvme_pci_summary.len()
+            + st.trace_tail.len()
+            + st.debug_tail.len()
+            + st.serial_tail.len()
+            + st.nvme_trace_tail.len() * 48;
+        let mut out = String::with_capacity(cap);
+        write_uefi_status_json_into(
+            &mut out,
+            &UefiStatusJsonView {
             running: running || st.running,
             in_pool,
             core_waits_json: core_waits,
@@ -900,13 +898,14 @@ pub fn status_json() -> String {
             nvme_trace_tail: &st.nvme_trace_tail,
             hypercalls: &st.hypercalls,
             unseen_events: st.unseen_events,
-            processors_json: &processors,
-            trace_tail: &st.trace_tail,
-            debug_tail: &st.debug_tail,
-            serial_tail: &st.serial_tail,
-        },
-    );
-    out
+                processors_json: processors,
+                trace_tail: &st.trace_tail,
+                debug_tail: &st.debug_tail,
+                serial_tail: &st.serial_tail,
+            },
+        );
+        out
+    })
 }
 
 struct SparseVmFramesGuard(SparseVmId);
@@ -2189,6 +2188,7 @@ fn remap_bochs_fb(
     if old_gpa != 0 {
         diff.unmap_guest_ranges.push(old_gpa..old_gpa + BOCHS_FB_SIZE);
     }
+    diff.map_spans.reserve(BOCHS_FB_FRAMES);
     for (i, &hpa) in fb_frames.iter().enumerate() {
         diff.map_spans.push(NptSpan {
             guest_gpa: new_gpa + (i as u64) * PAGE_2M,
@@ -2525,6 +2525,42 @@ impl UefiDebugView<'_> {
         st.last_rip = snap.last_rip;
     }
 
+    fn read_linear_prefix(
+        &self,
+        cr0: u64,
+        cr3: u64,
+        cr4: u64,
+        efer: u64,
+        start_va: u64,
+        dst: &mut [u8],
+    ) -> usize {
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let cur_va = start_va.wrapping_add(copied as u64);
+            let chunk = next_page_chunk_len(cur_va, dst.len() - copied);
+            let Some(gpa_base) =
+                (unsafe { translate_any_mode(self.guest_mem, cr0, cr3, cr4, efer, cur_va) })
+            else {
+                break;
+            };
+            for i in 0..chunk {
+                let Some(byte) = (unsafe {
+                    read_phys_u8(
+                        self.guest_mem,
+                        self.flash_gpa,
+                        self.flash_frames,
+                        gpa_base + i as u64,
+                    )
+                }) else {
+                    return copied;
+                };
+                dst[copied] = byte;
+                copied += 1;
+            }
+        }
+        copied
+    }
+
     fn apply_debug(&self, st: &mut UefiStatus, last_rip: u64) {
         let snap_rax = unsafe { rd_u64(self.vmcb, SAVE_RAX) };
         let snap_rsp = unsafe { rd_u64(self.vmcb, SAVE_RSP) };
@@ -2545,72 +2581,39 @@ impl UefiDebugView<'_> {
         st.last_cr2 = snap_cr2;
         st.last_cr3 = snap_cr3;
         st.last_cr4 = snap_cr4;
-        st.last_pre_code_hex.clear();
-        for bi in (1u64..=16).rev() {
-            if let Some(gpa) = unsafe {
-                translate_any_mode(
-                    self.guest_mem,
-                    snap_cr0,
-                    snap_cr3,
-                    snap_cr4,
-                    snap_efer,
-                    last_rip.wrapping_sub(bi),
-                )
-            } && let Some(byte) =
-                unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
-            {
-                push_hex_byte_lower(&mut st.last_pre_code_hex, byte);
-            } else {
-                break;
-            }
-        }
-        st.last_code_hex.clear();
-        for bi in 0u64..16 {
-            if let Some(gpa) = unsafe {
-                translate_any_mode(
-                    self.guest_mem,
-                    snap_cr0,
-                    snap_cr3,
-                    snap_cr4,
-                    snap_efer,
-                    last_rip.wrapping_add(bi),
-                )
-            } && let Some(byte) =
-                unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
-            {
-                push_hex_byte_lower(&mut st.last_code_hex, byte);
-            } else {
-                break;
-            }
-        }
+        let mut pre_bytes = [0u8; 16];
+        let pre_len = self.read_linear_prefix(
+            snap_cr0,
+            snap_cr3,
+            snap_cr4,
+            snap_efer,
+            last_rip.wrapping_sub(16),
+            &mut pre_bytes,
+        );
+        write_hex_lower_bytes_into(&mut st.last_pre_code_hex, &pre_bytes[..pre_len]);
+        let mut code_bytes = [0u8; 16];
+        let code_len = self.read_linear_prefix(
+            snap_cr0,
+            snap_cr3,
+            snap_cr4,
+            snap_efer,
+            last_rip,
+            &mut code_bytes,
+        );
+        write_hex_lower_bytes_into(&mut st.last_code_hex, &code_bytes[..code_len]);
         st.stack_top.clear();
-        for si in 0u64..8 {
-            let mut q = [0u8; 8];
-            let mut ok = true;
-            for b in 0u64..8 {
-                if let Some(gpa) = unsafe {
-                    translate_any_mode(
-                        self.guest_mem,
-                        snap_cr0,
-                        snap_cr3,
-                        snap_cr4,
-                        snap_efer,
-                        snap_rsp.wrapping_add(si * 8 + b),
-                    )
-                } && let Some(byte) =
-                    unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
-                {
-                    q[b as usize] = byte;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                st.stack_top.push(u64::from_le_bytes(q));
-            } else {
-                break;
-            }
+        let mut stack_bytes = [0u8; 64];
+        let stack_len = self.read_linear_prefix(
+            snap_cr0,
+            snap_cr3,
+            snap_cr4,
+            snap_efer,
+            snap_rsp,
+            &mut stack_bytes,
+        );
+        let (stack_qwords, _) = stack_bytes[..stack_len].as_chunks::<8>();
+        for chunk in stack_qwords {
+            st.stack_top.push(u64::from_le_bytes(*chunk));
         }
         st.bugcheck_data.clear();
         if last_rip >= 0xFFFF_8000_0000_0000 {
@@ -2618,20 +2621,15 @@ impl UefiDebugView<'_> {
             let start_cand = last_rip & !0x1F_FFFF;
             for step in 0u64..16 {
                 let cand = start_cand.wrapping_sub(step * 0x20_0000);
-                let b0 = unsafe {
+                // `cand` is 2 MiB-aligned, so `cand` and `cand + 1` always share one 4 KiB page.
+                let Some(gpa) = (unsafe {
                     translate_any_mode(self.guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand)
-                        .and_then(|g| read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, g))
+                }) else {
+                    continue;
                 };
+                let b0 = unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) };
                 let b1 = unsafe {
-                    translate_any_mode(
-                        self.guest_mem,
-                        snap_cr0,
-                        snap_cr3,
-                        snap_cr4,
-                        snap_efer,
-                        cand + 1,
-                    )
-                    .and_then(|g| read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, g))
+                    read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa + 1)
                 };
                 if b0 == Some(b'M') && b1 == Some(b'Z') {
                     ntos_base = Some(cand);
@@ -2640,36 +2638,21 @@ impl UefiDebugView<'_> {
             }
             if let Some(base) = ntos_base {
                 let bc_va = base.wrapping_add(0x00F4_6BE0);
+                let mut bc_bytes = [0u8; 40];
+                let bc_len = self.read_linear_prefix(
+                    snap_cr0,
+                    snap_cr3,
+                    snap_cr4,
+                    snap_efer,
+                    bc_va,
+                    &mut bc_bytes,
+                );
                 let mut tmp = [0u64; 5];
                 let mut tmp_len = 0usize;
-                for qi in 0u64..5 {
-                    let mut q = [0u8; 8];
-                    let mut ok = true;
-                    for b in 0u64..8 {
-                        if let Some(gpa) = unsafe {
-                            translate_any_mode(
-                                self.guest_mem,
-                                snap_cr0,
-                                snap_cr3,
-                                snap_cr4,
-                                snap_efer,
-                                bc_va.wrapping_add(qi * 8 + b),
-                            )
-                        } && let Some(byte) = unsafe {
-                            read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa)
-                        } {
-                            q[b as usize] = byte;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        tmp[tmp_len] = u64::from_le_bytes(q);
-                        tmp_len += 1;
-                    } else {
-                        break;
-                    }
+                let (bc_qwords, _) = bc_bytes[..bc_len].as_chunks::<8>();
+                for chunk in bc_qwords {
+                    tmp[tmp_len] = u64::from_le_bytes(*chunk);
+                    tmp_len += 1;
                 }
                 if tmp_len > 0 && tmp[0] != 0 {
                     st.bugcheck_data.extend_from_slice(&tmp[..tmp_len]);
@@ -2765,19 +2748,21 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let machine = Machine::open(&cfg)?;
     let (one_container, own) = (machine.one_container(), machine.own_bytes());
     let Machine { fw_path, fw_bytes, mut disk, mem_mib, ram_bytes } = machine;
-    let active_backing = cfg
-        .backing_override
-        .clone()
-        .unwrap_or_else(|| disk.active_backing(disk_spec, agent_mode));
     // Live overlay lifetime ID stays fixed across warm resets (which retain dirty CoW pages)
     // and advances on every fresh overlay boot so a new VM warns independently.
     let overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.fetch_add(1, Ordering::Relaxed));
-    let overlay_container = resolve_overlay_container(
-        overlay_id,
-        &active_backing,
-        cfg.container_label.as_deref(),
-    );
-    *UEFI_ACTIVE_BACKING.lock() = Some(active_backing);
+    let overlay_container = if let Some(ov) = cfg.backing_override.as_ref() {
+        resolve_overlay_container(overlay_id, ov, cfg.container_label.as_deref())
+    } else {
+        let active_backing = disk.active_backing(disk_spec, agent_mode);
+        let container = resolve_overlay_container(
+            overlay_id,
+            &active_backing,
+            cfg.container_label.as_deref(),
+        );
+        *UEFI_ACTIVE_BACKING.lock() = Some(active_backing);
+        container
+    };
     if cfg.role != Role::Preparation {
         TEMP_DISK_TRACKER
             .lock()

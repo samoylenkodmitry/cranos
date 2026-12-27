@@ -17,8 +17,8 @@ use super::*;
 use crate::store_key::{self, Kind};
 use cranos_runtime::kernel_cfg_winbase_hotpath::{
     format_too_few_cores_reason, format_windows_ended_before_ready,
-    write_windows_ended_before_ready_into,
 };
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::is_normal_uefi_shutdown_reason;
 
 type Load = Pin<Box<dyn Future<Output = Result<(), Missing>> + Send>>;
 
@@ -243,11 +243,16 @@ pub fn poll() {
         if base.wanted.is_none() && (now < base.next_load_ns || !crate::vm_snapshot_store::prefetch_is_done()) {
             return;
         }
-        let last = base.wanted.clone().or_else(|| base.last.clone());
-        match last.or_else(crate::app_registry::first_windows_container) {
-            Some(container) => {
+        let candidate = base
+            .wanted
+            .as_ref()
+            .or(base.last.as_ref())
+            .map(preparation)
+            .or_else(|| crate::app_registry::first_windows_container().map(into_preparation));
+        match candidate {
+            Some(prep) => {
                 base.disk_asked = true;
-                *LOAD.lock() = Some(Box::pin(stored::disk::load(preparation(&container))));
+                *LOAD.lock() = Some(Box::pin(stored::disk::load(prep)));
             }
             None => base.next_load_ns = now + FIRST_NS,
         }
@@ -261,10 +266,10 @@ pub fn poll() {
             .last
             .as_ref()
             .filter(|_| stored::is_there())
-            .cloned()
-            .or_else(crate::app_registry::first_windows_container)
+            .map(preparation)
+            .or_else(|| crate::app_registry::first_windows_container().map(into_preparation))
         {
-            Some(container) => preparation(&container),
+            Some(prep) => prep,
             None => {
                 base.next_try_ns = now + FIRST_NS;
                 return;
@@ -283,22 +288,24 @@ pub fn poll() {
 
 /// The same Windows before it has a program. It has the network card of the container and reaches only
 /// CranOS, so the copy holds no open connection.
+fn into_preparation(mut container: UefiVmLaunchConfig) -> UefiVmLaunchConfig {
+    container.role = Role::Preparation;
+    container.network = GuestNetwork::AgentOnly;
+    container.open_window = false;
+    container.title = None;
+    container
+}
+
 fn preparation(container: &UefiVmLaunchConfig) -> UefiVmLaunchConfig {
-    UefiVmLaunchConfig {
-        role: Role::Preparation,
-        network: GuestNetwork::AgentOnly,
-        open_window: false,
-        title: None,
-        ..container.clone()
-    }
+    into_preparation(container.clone())
 }
 
 /// The desktop has messages of its own for these errors of the disk layer.
 const DISK_ERRORS: [&str; 4] = ["cow_overlay_full", "host_memory_low", "alloc_failed", "cow_write_failed"];
 
 fn error_of_last_guest() -> Option<String> {
-    let why = UEFI_STATUS.lock().shutdown_reason.clone();
-    (!matches!(why.as_str(), "" | "stopped by user" | "timeout" | "ACPI S5 shutdown")).then_some(why)
+    let st = UEFI_STATUS.lock();
+    (!is_normal_uefi_shutdown_reason(&st.shutdown_reason)).then(|| st.shutdown_reason.clone())
 }
 
 impl Base {
@@ -327,7 +334,7 @@ impl Base {
                 let count = stored::processors().unwrap_or_default();
                 kprintln!("[windows-base] the stored Windows is {kind} with {count} processors, the preparation ended: {end}");
                 self.problem.clear();
-                let soon = end == "stored" || self.prepared_for != processors::setting().next;
+                let soon = end == "stored" || self.prepared_for != processors::poll_core_policy().2;
                 self.next_try_ns = now + if soon { FIRST_NS } else { AGAIN_NS };
                 self.last_end = end;
                 return;
@@ -340,8 +347,7 @@ impl Base {
                 kprintln!("[windows-base] the container ended: {why}");
                 // The next container could end in the same way, so CranOS waits for the next click.
                 if crate::win_agent_host::is_waited_for() {
-                    let mut msg = String::new();
-                    write_windows_ended_before_ready_into(&mut msg, &why);
+                    let msg = format_windows_ended_before_ready(&why);
                     crate::win_agent_host::drop_waiting(&msg);
                 } else if !DISK_ERRORS.contains(&why.as_str()) {
                     *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));

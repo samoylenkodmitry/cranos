@@ -22,6 +22,10 @@ use cranos_runtime::gpu_audio_session_hotpath::retain_non_ecam_bar_mappings;
 use cranos_runtime::iommu_domain::{
     PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFuncInfo,
 };
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::{
+    DesiredMsiRoute, InlineDesiredMsiRoutes, InlinePciAddrList, MsiRouteKey, MsiSlotBinding,
+    find_msi_slot, parse_pci_interrupt_caps, reconcile_msi_slot_bindings,
+};
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
     extract_primary_bar1_mapping, extract_primary_bar1_spec, first_pending_guest_vector,
     format_invalid_host_pci_bdf_err, format_invalid_pci_vendor_err, msix_trap_table_window,
@@ -30,8 +34,7 @@ use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
 use cranos_runtime::npt_plan::{NptPlan, PAGE_4K};
 use cranos_runtime::pci_passthrough::{
     AccessWidth, BarKind, BarMapping, BarSpec, ConfigWriteEffect, HostConfigBackend, MsiCapSpec,
-    MsixCapSpec, PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PassthroughFuncSpec, PciAddress,
-    PciPassthroughBus,
+    MsixCapSpec, PassthroughFuncSpec, PciAddress, PciPassthroughBus,
 };
 
 use crate::idt::{self, GPU_MSI_VECTOR_BASE, GPU_MSI_VECTOR_COUNT};
@@ -101,7 +104,7 @@ enum BackendKind {
 }
 
 struct BareMetalPciBackend {
-    allowed: Vec<PciAddress>,
+    allowed: InlinePciAddrList<8>,
     may_reset: bool,
 }
 
@@ -171,7 +174,8 @@ pub fn discover_gpu_slot_specs(funcs: &[PciFuncInfo]) -> Result<Vec<PassthroughF
         }
 
         let (bars, rom) = probe_bars_and_rom_quiesced(f.bus, f.dev, f.func);
-        let (msi, msix) = parse_interrupt_caps(&config_snapshot);
+        let caps = parse_pci_interrupt_caps(&config_snapshot);
+        let (msi, msix) = (caps.msi, caps.msix);
 
         let subsys_vendor_id = u16::from_le_bytes([config_snapshot[0x2C], config_snapshot[0x2D]]);
         let subsys_id = u16::from_le_bytes([config_snapshot[0x2E], config_snapshot[0x2F]]);
@@ -314,74 +318,6 @@ fn probe_bars_and_rom_quiesced(
     (bars, rom)
 }
 
-fn parse_interrupt_caps(cfg: &[u8; 256]) -> (Option<MsiCapSpec>, Option<MsixCapSpec>) {
-    let status = u16::from_le_bytes([cfg[0x06], cfg[0x07]]);
-    if (status & (1 << 4)) == 0 {
-        return (None, None);
-    }
-    let mut msi = None;
-    let mut msix = None;
-    let mut ptr = cfg[0x34] & 0xFC;
-    for _ in 0..48 {
-        if ptr < 0x40 || (ptr as usize) + 4 > 256 {
-            break;
-        }
-        let id = cfg[ptr as usize];
-        let next = cfg[ptr as usize + 1] & 0xFC;
-        if id == PCI_CAP_ID_MSI && msi.is_none() {
-            let ctrl = u16::from_le_bytes([cfg[ptr as usize + 2], cfg[ptr as usize + 3]]);
-            msi = Some(MsiCapSpec {
-                cap_offset: ptr,
-                is_64bit: (ctrl & (1 << 7)) != 0,
-                per_vector_masking: (ctrl & (1 << 8)) != 0,
-                max_vectors_log2: ((ctrl >> 1) & 0x07) as u8,
-            });
-        } else if id == PCI_CAP_ID_MSIX && msix.is_none() && (ptr as usize) + 12 <= 256 {
-            let ctrl = u16::from_le_bytes([cfg[ptr as usize + 2], cfg[ptr as usize + 3]]);
-            let table_reg = u32::from_le_bytes([
-                cfg[ptr as usize + 4],
-                cfg[ptr as usize + 5],
-                cfg[ptr as usize + 6],
-                cfg[ptr as usize + 7],
-            ]);
-            let pba_reg = u32::from_le_bytes([
-                cfg[ptr as usize + 8],
-                cfg[ptr as usize + 9],
-                cfg[ptr as usize + 10],
-                cfg[ptr as usize + 11],
-            ]);
-            msix = Some(MsixCapSpec {
-                cap_offset: ptr,
-                table_size: (ctrl & 0x07FF) + 1,
-                table_bar: (table_reg & 0x07) as u8,
-                table_offset: table_reg & !0x07,
-                pba_bar: (pba_reg & 0x07) as u8,
-                pba_offset: pba_reg & !0x07,
-            });
-        }
-        if next == 0 || next == ptr {
-            break;
-        }
-        ptr = next;
-    }
-    (msi, msix)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RouteKey {
-    guest_addr: PciAddress,
-    /// `None` for legacy MSI, `Some(entry_idx)` for MSI-X table entry.
-    entry_idx: Option<u16>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SlotBinding {
-    key: RouteKey,
-    guest_vector: u8,
-    guest_dest: u8,
-    guest_logical: bool,
-}
-
 /// RAII claim on `ACTIVE_GPU_INSTANCE` acquired BEFORE any physical PCI BAR probing.
 struct ActiveGpuClaim(u64);
 
@@ -428,8 +364,7 @@ pub struct GpuPassthroughRuntime {
     active_traps: Vec<ActiveMsixTrap>,
     mappings_scratch: Vec<BarMapping>,
     claimed_scratch: Vec<Range<u64>>,
-    desired_routes_scratch: Vec<(RouteKey, u8, u8, bool)>,
-    slot_bindings: [Option<SlotBinding>; GPU_MSI_VECTOR_COUNT],
+    slot_bindings: [Option<MsiSlotBinding>; GPU_MSI_VECTOR_COUNT],
     cached_primary_bar1: Option<(Range<u64>, u64)>,
     synthetic_pending_slots: u32,
     pending_guest_vectors: [u64; 4],
@@ -455,7 +390,12 @@ impl GpuPassthroughRuntime {
         // performs zero PCI config writes on the active GPU.
         let claim = ActiveGpuClaim::acquire()?;
         let specs = discover_gpu_slot_specs(funcs)?;
-        let allowed: Vec<PciAddress> = specs.iter().map(|s| s.host_addr).collect();
+        let mut allowed = InlinePciAddrList::<8>::new();
+        for s in &specs {
+            if !allowed.push(s.host_addr) {
+                return Err(String::from("GPU passthrough slot exceeds 8 PCI functions"));
+            }
+        }
         let instance_id = claim.into_id();
         let mut rt = match Self::from_specs(
             instance_id,
@@ -573,10 +513,9 @@ impl GpuPassthroughRuntime {
                 unmap_guest_ranges: Vec::new(),
                 map_spans: Vec::new(),
             },
-            active_traps: Vec::new(),
+            active_traps: Vec::with_capacity(4),
             mappings_scratch: Vec::with_capacity(16),
             claimed_scratch: Vec::with_capacity(16),
-            desired_routes_scratch: Vec::with_capacity(GPU_MSI_VECTOR_COUNT),
             slot_bindings: [None; GPU_MSI_VECTOR_COUNT],
             cached_primary_bar1: None,
             synthetic_pending_slots: 0,
@@ -789,7 +728,7 @@ impl GpuPassthroughRuntime {
 
     /// Returns the assigned host vector slot (`0..16`) for MSI-X `(guest_func, entry_idx)`.
     pub fn msix_slot(&self, guest_func: u8, entry_idx: u16) -> Option<usize> {
-        let key = RouteKey {
+        let key = MsiRouteKey {
             guest_addr: PciAddress {
                 bus: 0,
                 dev: VIRTUAL_GPU_DEV,
@@ -797,9 +736,7 @@ impl GpuPassthroughRuntime {
             },
             entry_idx: Some(entry_idx),
         };
-        self.slot_bindings
-            .iter()
-            .position(|b| b.is_some_and(|b| b.key == key))
+        find_msi_slot(&self.slot_bindings, key)
     }
 
     /// Drains any fired host (or synthetic probe) GPU MSI/MSI-X vectors into the guest pending
@@ -1018,9 +955,8 @@ impl GpuPassthroughRuntime {
     }
 
     fn sync_physical_interrupts(&mut self) {
-        // 1. Collect all currently enabled, unmasked guest MSI / MSI-X routes into reusable scratch.
-        let mut desired = core::mem::take(&mut self.desired_routes_scratch);
-        desired.clear();
+        // 1. Collect all currently enabled, unmasked guest MSI / MSI-X routes on the stack.
+        let mut desired = InlineDesiredMsiRoutes::<32>::new();
         for f in &self.funcs {
             if f.msi.is_some()
                 && let Some(route) = self.bus.msi_route(f.guest_addr)
@@ -1028,15 +964,15 @@ impl GpuPassthroughRuntime {
                 && !route.masked
                 && route.vector >= 0x20
             {
-                desired.push((
-                    RouteKey {
+                desired.push(DesiredMsiRoute {
+                    key: MsiRouteKey {
                         guest_addr: f.guest_addr,
                         entry_idx: None,
                     },
-                    route.vector,
-                    route.dest_apic_id,
-                    (route.address & 4) != 0,
-                ));
+                    guest_vector: route.vector,
+                    guest_dest: route.dest_apic_id,
+                    guest_logical: (route.address & 4) != 0,
+                });
             }
             if let Some(msix) = f.msix {
                 for entry in 0..msix.table_size {
@@ -1045,15 +981,15 @@ impl GpuPassthroughRuntime {
                         && !route.masked
                         && route.vector >= 0x20
                     {
-                        desired.push((
-                            RouteKey {
+                        desired.push(DesiredMsiRoute {
+                            key: MsiRouteKey {
                                 guest_addr: f.guest_addr,
                                 entry_idx: Some(entry),
                             },
-                            route.vector,
-                            route.dest_apic_id,
-                            (route.address & 4) != 0,
-                        ));
+                            guest_vector: route.vector,
+                            guest_dest: route.dest_apic_id,
+                            guest_logical: (route.address & 4) != 0,
+                        });
                     }
                 }
             }
@@ -1065,58 +1001,13 @@ impl GpuPassthroughRuntime {
             self.disable_all_physical_interrupts();
         }
 
-        // 3. Preserve stable slot indices for unchanged active routes; retire (drain and discard
-        //    pending host latch bits for) any slot whose route was masked, removed, or re-vectored.
-        for slot in 0..GPU_MSI_VECTOR_COUNT {
-            let Some(existing) = self.slot_bindings[slot] else {
-                continue;
-            };
-            match desired.iter().find(|(k, _, _, _)| *k == existing.key) {
-                Some(&(_, new_vec, new_dest, new_log))
-                    if new_vec == existing.guest_vector
-                        && new_dest == existing.guest_dest
-                        && new_log == existing.guest_logical =>
-                {
-                    // Unchanged route keeps its exact slot and any legitimate pending bit.
-                }
-                Some(&(_, new_vec, new_dest, new_log)) => {
-                    // Guest changed vector/dest on same route: drain stale pending latch while masked.
-                    self.clear_slot_pending(slot);
-                    self.slot_bindings[slot] = Some(SlotBinding {
-                        key: existing.key,
-                        guest_vector: new_vec,
-                        guest_dest: new_dest,
-                        guest_logical: new_log,
-                    });
-                }
-                None => {
-                    // Route disabled/masked: drain stale pending latch while masked and free slot.
-                    self.clear_slot_pending(slot);
-                    self.slot_bindings[slot] = None;
-                }
-            }
+        // 3 & 4. Reconcile slot bindings preserving unchanged routes and draining pending latches
+        //        for every retired, re-vectored, or newly bound host slot.
+        let mut clear_mask =
+            reconcile_msi_slot_bindings(&mut self.slot_bindings, desired.as_slice());
+        while let Some(slot) = pop_next_set_slot(&mut clear_mask) {
+            self.clear_slot_pending(slot);
         }
-
-        // 4. Assign free slots to newly enabled routes without disturbing already-bound slots.
-        for &(key, guest_vector, guest_dest, guest_logical) in &desired {
-            if self
-                .slot_bindings
-                .iter()
-                .any(|b| b.is_some_and(|b| b.key == key))
-            {
-                continue;
-            }
-            if let Some(free_slot) = self.slot_bindings.iter().position(|b| b.is_none()) {
-                self.clear_slot_pending(free_slot);
-                self.slot_bindings[free_slot] = Some(SlotBinding {
-                    key,
-                    guest_vector,
-                    guest_dest,
-                    guest_logical,
-                });
-            }
-        }
-        self.desired_routes_scratch = desired;
 
         if !self.backend.as_bare_metal() {
             return;
@@ -1130,15 +1021,11 @@ impl GpuPassthroughRuntime {
             let a = f.host_addr;
             if let Some(msi) = f.msi {
                 let ctrl = pci_read16(a.bus, a.dev, a.func, msi.cap_offset + 2) & !1;
-                let key = RouteKey {
+                let key = MsiRouteKey {
                     guest_addr: f.guest_addr,
                     entry_idx: None,
                 };
-                if let Some(slot) = self
-                    .slot_bindings
-                    .iter()
-                    .position(|b| b.is_some_and(|b| b.key == key))
-                {
+                if let Some(slot) = find_msi_slot(&self.slot_bindings, key) {
                     let host_vec = (GPU_MSI_VECTOR_BASE as u16) + (slot as u16);
                     pci_write32(a.bus, a.dev, a.func, msi.cap_offset + 4, host_msi_addr);
                     if msi.is_64bit {
@@ -1176,15 +1063,11 @@ impl GpuPassthroughRuntime {
                     {
                         for entry in 0..msix.table_size {
                             let entry_pa = table_pa + (entry as u64) * 16;
-                            let key = RouteKey {
+                            let key = MsiRouteKey {
                                 guest_addr: f.guest_addr,
                                 entry_idx: Some(entry),
                             };
-                            if let Some(slot) = self
-                                .slot_bindings
-                                .iter()
-                                .position(|b| b.is_some_and(|b| b.key == key))
-                            {
+                            if let Some(slot) = find_msi_slot(&self.slot_bindings, key) {
                                 let host_vec = (GPU_MSI_VECTOR_BASE as u32) + (slot as u32);
                                 unsafe {
                                     write_volatile((entry_pa + 12) as *mut u32, 1);

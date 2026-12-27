@@ -2,8 +2,8 @@
 //! between probes. A configured boot can drain the same sequence before use.
 
 use crate::{
-    ahci, block, boot_trace::Trace, cpu, exfat, ext4, fat32, hda, iso9660, kprintln, net, ntfs, nvme, pci,
-    ui::UiShared, wifi, xhci,
+    ahci, block, boot_trace::Trace, cpu, exfat, ext4, fat32, hda, iso9660, kprintln, net, ntfs,
+    nvme, pci, ui::UiShared, wifi, xhci,
 };
 use cranos_boot_info::BootInfo;
 use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
@@ -137,10 +137,9 @@ impl Startup {
             Probe::Usb { started } => {
                 let wifi_progressed = self.step_wifi_background(info, false);
                 let xhci_sleep = blocking_settle && !wifi_progressed;
-                if !started && xhci::begin_init(pci::devices()) {
-                    trace.mark("usb");
-                    Probe::UsbVolumes
-                } else if xhci::step_init(info.pml4_phys_addr, xhci_sleep) {
+                if (!started && xhci::begin_init(pci::devices()))
+                    || xhci::step_init(info.pml4_phys_addr, xhci_sleep)
+                {
                     trace.mark("usb");
                     Probe::UsbVolumes
                 } else {
@@ -210,8 +209,6 @@ impl Startup {
         };
     }
 
-    /// The readers of CranOS look at the sticks once, at the start. A stick that does not open in
-    /// time appears later like a stick that comes later.
     fn waits_for_sticks(&mut self) -> bool {
         const LIMIT: u64 = 4_000_000_000;
         xhci::poll();
@@ -222,7 +219,12 @@ impl Startup {
     pub fn input_summary(&self) -> String {
         let scanning = matches!(
             self.next,
-            Probe::Disks | Probe::Sata | Probe::CoreVolumes | Probe::Audio | Probe::Ethernet | Probe::Usb { .. }
+            Probe::Disks
+                | Probe::Sata
+                | Probe::CoreVolumes
+                | Probe::Audio
+                | Probe::Ethernet
+                | Probe::Usb { .. }
         );
         if scanning {
             return String::from("Scanning USB + PS/2");

@@ -16,7 +16,6 @@ use naga::{
     Statement, StorageAccess, TypeInner,
 };
 
-/// Result of parsing, validating, policy-checking, and lowering WGSL source to SPIR-V 1.3.
 #[derive(Clone, Debug)]
 pub(super) struct SpirvLowering {
     pub spirv: Vec<u8>,
@@ -54,10 +53,7 @@ fn disallowed(policy: ShaderCompilePolicy, reason: &str) -> WgslPipelineError {
     }
 }
 
-fn check_block_policy(
-    block: &Block,
-    policy: ShaderCompilePolicy,
-) -> Result<(), WgslPipelineError> {
+fn check_block_policy(block: &Block, policy: ShaderCompilePolicy) -> Result<(), WgslPipelineError> {
     for stmt in block.iter() {
         match stmt {
             Statement::Block(inner) => check_block_policy(inner, policy)?,
@@ -76,7 +72,9 @@ fn check_block_policy(
                 check_block_policy(body, policy)?;
                 check_block_policy(continuing, policy)?;
             }
-            Statement::Atomic { .. } | Statement::ImageAtomic { .. } if !policy.allows_atomics() => {
+            Statement::Atomic { .. } | Statement::ImageAtomic { .. }
+                if !policy.allows_atomics() =>
+            {
                 return Err(disallowed(
                     policy,
                     "atomic memory or image operations are disallowed under restricted policy",
@@ -88,8 +86,13 @@ fn check_block_policy(
                     "storage image writes are disallowed under restricted policy",
                 ));
             }
-            Statement::RayQuery { .. } | Statement::RayPipelineFunction(_) | Statement::HitObject { .. } => {
-                return Err(disallowed(policy, "ray tracing instructions are disallowed"));
+            Statement::RayQuery { .. }
+            | Statement::RayPipelineFunction(_)
+            | Statement::HitObject { .. } => {
+                return Err(disallowed(
+                    policy,
+                    "ray tracing instructions are disallowed",
+                ));
             }
             Statement::SubgroupBallot { .. }
             | Statement::SubgroupGather { .. }
@@ -218,8 +221,6 @@ fn enforce_module_policy(
     Ok(())
 }
 
-/// Validates WGSL source, checks capability/stage policy, computes canonical structural Naga IR
-/// digest, lowers pipeline overrides, emits Vulkan SPIR-V 1.3, and runs structural SPIR-V checks.
 pub(super) fn compile_wgsl_to_spirv(
     source: &str,
     stage: ShaderStage,

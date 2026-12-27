@@ -2,14 +2,14 @@
 //! volume. Recheck both runs and the displayed choice before applying a click.
 use super::*;
 use crate::private_volume::PrivateFiles;
-use cranos_shell::controls::{Action as Click, ButtonKind, PushButton};
-use cranos_shell::theme::{palette, size, space, strong, text};
 use cranos_runtime::kernel_session_docs_hotpath::{
     format_native_doc_access_into, format_native_doc_choice_into, format_native_doc_target_into,
     format_native_doc_title_into, format_native_doc_verified_into,
 };
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::SmallItemList;
 use cranos_runtime::{files, lifecycle::allocate_id};
+use cranos_shell::controls::{Action as Click, ButtonKind, PushButton};
+use cranos_shell::theme::{palette, size, space, strong, text};
 use std::boxed::Box as Heap;
 
 type Job = core::pin::Pin<Heap<dyn Future<Output = files::Result<Reply>> + Send>>;
@@ -166,7 +166,8 @@ fn act(revision: u64, action: Action) {
                 && process.services.files.is_ok()
             {
                 p.message.clear();
-                p.message.push_str("The selection changed. Choose the file again.");
+                p.message
+                    .push_str("The selection changed. Choose the file again.");
                 let selected = &mut process.services.selected;
                 if matches!(action, Action::Revoke(_)) {
                     if selected
@@ -230,10 +231,8 @@ fn dialog() -> Option<Dialog> {
             );
             button_count += 1;
             if p.key().is_some() {
-                buttons[button_count] = (
-                    if p.backup { "Restore" } else { "Back up" },
-                    Action::Copy,
-                );
+                buttons[button_count] =
+                    (if p.backup { "Restore" } else { "Back up" }, Action::Copy);
                 button_count += 1;
             }
         }
@@ -254,19 +253,20 @@ fn dialog() -> Option<Dialog> {
             .as_ref()
             .filter(|s| s.from_owner(&files.current))
         {
-            let mut label = String::new();
+            let mut label = String::with_capacity(28 + grant.key().len() + other.file.len());
             format_native_doc_target_into(Some(grant.key()), &other.file, &mut label);
             targets.push((label, Action::Revoke(run)));
         } else if p.job.is_none() && !p.backup && p.key().is_some() {
-            let mut label = String::new();
+            let mut label = String::with_capacity(20 + other.file.len());
             format_native_doc_target_into(None, &other.file, &mut label);
             targets.push((label, Action::Share(run)));
         }
     }
-    let mut title = String::new();
+    let mut title = String::with_capacity(24 + owner.file.len());
     format_native_doc_title_into(p.backup, &owner.file, &mut title);
     let mut choice = String::new();
     if let Some(k) = p.key() {
+        choice.reserve(32 + k.len());
         format_native_doc_choice_into(p.index + 1, p.names.len(), k, &mut choice);
     }
     Some(Dialog {
@@ -312,25 +312,40 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
                 move || {
                     let p = palette();
                     if !body.choice.is_empty() {
-                        Text(body.choice.clone(), Modifier::empty(), strong(p.label, size::BODY));
+                        Text(
+                            body.choice.clone(),
+                            Modifier::empty(),
+                            strong(p.label, size::BODY),
+                        );
                     }
                     let buttons = body.buttons;
                     let button_count = body.button_count;
                     Row(
                         Modifier::empty().fill_max_width(),
-                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                         move || {
                             for &(label, action) in &buttons[..button_count] {
                                 let kind = match action {
                                     Action::Copy => ButtonKind::Primary,
                                     _ => ButtonKind::Normal,
                                 };
-                                PushButton(String::new(), String::from(label), kind, true, move || act(id, action));
+                                PushButton(
+                                    String::new(),
+                                    String::from(label),
+                                    kind,
+                                    true,
+                                    move || act(id, action),
+                                );
                             }
                         },
                     );
                     if !body.message.is_empty() {
-                        Text(body.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                        Text(
+                            body.message.clone(),
+                            Modifier::empty(),
+                            text(p.label_secondary, size::CAPTION),
+                        );
                     }
                     for (label, action) in body.targets.iter() {
                         let action = *action;
@@ -338,7 +353,9 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
                             Action::Revoke(_) => ButtonKind::Destructive,
                             _ => ButtonKind::Normal,
                         };
-                        PushButton(String::new(), label.clone(), kind, true, move || act(id, action));
+                        PushButton(String::new(), label.clone(), kind, true, move || {
+                            act(id, action)
+                        });
                     }
                 },
             );

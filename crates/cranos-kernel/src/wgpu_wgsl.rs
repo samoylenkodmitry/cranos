@@ -4,12 +4,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::backdrop_effect::MAX_UNIFORM_BYTES;
 use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::wgsl_pipeline::{
     ShaderCompilePolicy, ShaderStage, WgslPipelineError, validate_entry_identifier,
     validate_spirv_binary, validate_wgsl_source,
 };
 use naga::back::spv;
+use naga::proc::Layouter;
 use naga::valid::{Capabilities, ShaderStages, SubgroupOperationSet, ValidationFlags, Validator};
 use naga::{
     AddressSpace, Block, Expression, Function, ImageClass, Module, ShaderStage as NagaStage,
@@ -20,6 +22,7 @@ use naga::{
 pub(super) struct SpirvLowering {
     pub spirv: Vec<u8>,
     pub naga_hash: u64,
+    pub uniform_bytes: usize,
 }
 
 const fn to_naga_stage(stage: ShaderStage) -> NagaStage {
@@ -260,6 +263,23 @@ pub(super) fn compile_wgsl_to_spirv(
         .validate(&module)
         .map_err(|err| WgslPipelineError::WgslValidationError(err.emit_to_string(source)))?;
 
+    let mut layouter = Layouter::default();
+    layouter
+        .update(module.to_ctx())
+        .map_err(|err| WgslPipelineError::WgslValidationError(display_to_string(&err, 64)))?;
+    let mut uniform_bytes = 0usize;
+    for (_, gv) in module.global_variables.iter() {
+        if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Immediate) {
+            uniform_bytes = uniform_bytes.saturating_add(layouter[gv.ty].size as usize);
+        }
+    }
+    if policy == ShaderCompilePolicy::Restricted && uniform_bytes > MAX_UNIFORM_BYTES {
+        return Err(disallowed(
+            policy,
+            "uniform block exceeds 256-byte restricted backdrop cap",
+        ));
+    }
+
     let naga_hash = super::naga_hash::hash_naga_module(&module);
 
     let (eff_mod, eff_info) = naga::back::pipeline_constants::process_overrides(
@@ -285,5 +305,21 @@ pub(super) fn compile_wgsl_to_spirv(
     let spirv = cranos_runtime::wgpu_batch::encode_spirv_words_le(&words);
 
     let _ = validate_spirv_binary(&spirv, Some(stage), Some(entry), policy)?;
-    Ok(SpirvLowering { spirv, naga_hash })
+    Ok(SpirvLowering {
+        spirv,
+        naga_hash,
+        uniform_bytes,
+    })
+}
+
+pub(super) fn validate_backdrop_wgsl_pass(
+    source: &str,
+    entry: &str,
+) -> Result<SpirvLowering, WgslPipelineError> {
+    compile_wgsl_to_spirv(
+        source,
+        ShaderStage::Fragment,
+        entry,
+        ShaderCompilePolicy::Restricted,
+    )
 }

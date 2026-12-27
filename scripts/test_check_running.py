@@ -371,7 +371,7 @@ def versions():
         found = states(folder)
         assert found.pop("a prepared Linux program") == ("not run", "needs --prepare"), out
         assert all(state == "pass" for state, _ in found.values()), out
-        assert "guest runs 1, first read 3" in out and "leave the guest: intr 30, hlt 3\n" in out, out
+        assert "guest runs 1, first read 3" in out and "stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n" in out, out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
         code, out = run(folder, Fake(version="b2"), *ALL)
         assert code == 0 and "before: a10000000000, now: b20000000000" in out, out

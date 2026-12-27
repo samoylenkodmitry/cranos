@@ -10,7 +10,6 @@
 //! - Exposes the precompiled `sm_75` `ui_aurora_1080p` procedural shader (2,176 B SASS, tucked
 //!   inside pre-watermark padding) and `POST /gpu/ui_bench` paired comparison benchmark.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
@@ -23,6 +22,13 @@ use crate::nvgpu;
 use crate::nvgpu_exec::{self, ComputeState};
 use crate::nvgpu_ui_kernels;
 use crate::sync::SpinMutex;
+use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
+    encode_ui_aurora_params, encode_ui_composite_rect_params, encode_ui_frost_h_params,
+    encode_ui_frost_v_masked_params, encode_ui_glass_h_params, encode_ui_glass_v_tint_params,
+    write_ui_attach_msg_into, write_ui_avx2_fallback_into, write_ui_corner_xor_err_into,
+    write_ui_frost_scratch_err_into, write_ui_glass_scratch_err_into,
+    write_ui_gop_range_err_into, write_ui_readback_mismatch_err_into,
+};
 use cranos_runtime::nvgpu_host_hotpath::{
     UiBenchSnapshot, VsyncStatusSnapshot, write_ui_bench_json_into, write_vsync_status_json_into,
 };
@@ -255,10 +261,9 @@ pub fn attach() -> String {
     let res = nvgpu_exec::with_compute(|st| {
         let layout = st.vram_layout();
         if !layout.covers_fixed_ui_range(vram_off, fb_bytes) {
-            return Err(format!(
-                "GOP off {:#x}+{}B exceeds fixed UI layout ceiling {:#x}",
-                vram_off, fb_bytes, layout.pt_vram_base
-            ));
+            let mut err = String::with_capacity(80);
+            write_ui_gop_range_err_into(&mut err, vram_off, fb_bytes, layout.pt_vram_base);
+            return Err(err);
         }
         let gop_va = st.map_vram_fixed(vram_off, fb_bytes, true)?;
         // Map the transient per-frame scratch `[gop_scratch_base .. gop_scratch_end)` strictly
@@ -297,10 +302,9 @@ pub fn attach() -> String {
             st.download_bytes_from_vram(gop_va + px_idx * 4, &mut buf)?;
             let gpu_px = u32::from_le_bytes(buf);
             if gpu_px != bar1_px {
-                return Err(format!(
-                    "readback mismatch at ({},{}): bar1={:#010x} gpu={:#010x}",
-                    sx, sy, bar1_px, gpu_px
-                ));
+                let mut err = String::with_capacity(72);
+                write_ui_readback_mismatch_err_into(&mut err, sx, sy, bar1_px, gpu_px);
+                return Err(err);
             }
         }
 
@@ -318,10 +322,9 @@ pub fn attach() -> String {
         dl_res?;
         let got = u32::from_le_bytes(rd) & 0x00FF_FFFF;
         if got != probe {
-            return Err(format!(
-                "corner XOR proof failed: expected={:#010x} got={:#010x}",
-                probe, got
-            ));
+            let mut err = String::with_capacity(64);
+            write_ui_corner_xor_err_into(&mut err, probe, got);
+            return Err(err);
         }
 
         let active_head = probe_active_head(st.bar0());
@@ -352,13 +355,14 @@ pub fn attach() -> String {
 
     match res {
         Ok(ui) => {
-            let msg = format!(
-                "RTX 2070 DMA {}x{} @vram+{:#x} scratch={}MiB ui_pool={}MiB (verified)",
+            let mut msg = String::with_capacity(88);
+            write_ui_attach_msg_into(
+                &mut msg,
                 ui.width,
                 ui.height,
                 ui.vram_off,
-                ui.scratch_bytes >> 20,
-                ui.ui_pool_bytes >> 20,
+                ui.scratch_bytes,
+                ui.ui_pool_bytes,
             );
             kprintln!("[nvgpu-ui] attached: {} (0 MiB model VRAM)", msg);
             let pool_info = (ui.ui_pool_phys, ui.ui_pool_va, ui.ui_pool_bytes);
@@ -371,7 +375,9 @@ pub fn attach() -> String {
         }
         Err(e) => {
             kprintln!("[nvgpu-ui] fallback to AVX2 WC: {}", e);
-            format!("avx2-fallback({})", e)
+            let mut out = String::with_capacity(16 + e.len());
+            write_ui_avx2_fallback_into(&mut out, &e);
+            out
         }
     }
 }
@@ -619,18 +625,19 @@ pub fn composite_vram_rect(
         | (u32::from(straight_alpha) << 2)
         | (u32::from(opacity) << 8);
     // Exact CUDA sm_75 ABI parameter layout (56 bytes, p_src 8-byte aligned at offset 16).
-    let mut p = [0u8; 56];
-    p[0..8].copy_from_slice(&dst_va.to_le_bytes());
-    p[8..12].copy_from_slice(&dst_pitch_px.to_le_bytes());
-    p[16..24].copy_from_slice(&src_va.to_le_bytes());
-    p[24..28].copy_from_slice(&src_pitch_px.to_le_bytes());
-    p[28..32].copy_from_slice(&dst_x.to_le_bytes());
-    p[32..36].copy_from_slice(&dst_y.to_le_bytes());
-    p[36..40].copy_from_slice(&src_x.to_le_bytes());
-    p[40..44].copy_from_slice(&src_y.to_le_bytes());
-    p[44..48].copy_from_slice(&w.to_le_bytes());
-    p[48..52].copy_from_slice(&h.to_le_bytes());
-    p[52..56].copy_from_slice(&flags.to_le_bytes());
+    let p = encode_ui_composite_rect_params(
+        dst_va,
+        dst_pitch_px,
+        src_va,
+        src_pitch_px,
+        dst_x,
+        dst_y,
+        src_x,
+        src_y,
+        w,
+        h,
+        flags,
+    );
     let grid_x = w.saturating_mul(h).div_ceil(256);
     nvgpu_exec::with_compute(|st| {
         st.launch_single_sync(
@@ -687,46 +694,46 @@ pub fn frost_vram_rect(
     }
     let scratch_need = (vw as u64).saturating_mul(hh as u64).saturating_mul(4);
     if scratch_need > ui.scratch_bytes {
-        return Err(format!(
-            "frost H-pass scratch {} KiB exceeds gop_scratch {} KiB",
-            scratch_need >> 10,
-            ui.scratch_bytes >> 10
-        ));
+        let mut err = String::with_capacity(64);
+        write_ui_frost_scratch_err_into(&mut err, scratch_need, ui.scratch_bytes);
+        return Err(err);
     }
 
     // Horizontal pass (56 bytes, p_dst at offset 16).
-    let mut ph = [0u8; 56];
-    ph[0..8].copy_from_slice(&dst_va.to_le_bytes());
-    ph[8..12].copy_from_slice(&dst_pitch_px.to_le_bytes());
-    ph[16..24].copy_from_slice(&ui.scratch_va.to_le_bytes());
-    ph[24..28].copy_from_slice(&vw.to_le_bytes());
-    ph[28..32].copy_from_slice(&dst_x.to_le_bytes());
-    ph[32..36].copy_from_slice(&hy0.to_le_bytes());
-    ph[36..40].copy_from_slice(&vw.to_le_bytes());
-    ph[40..44].copy_from_slice(&hh.to_le_bytes());
-    ph[44..48].copy_from_slice(&bound_x0.to_le_bytes());
-    ph[48..52].copy_from_slice(&bound_x1.to_le_bytes());
-    ph[52..56].copy_from_slice(&r.to_le_bytes());
+    let ph = encode_ui_frost_h_params(
+        dst_va,
+        dst_pitch_px,
+        ui.scratch_va,
+        vw,
+        dst_x,
+        hy0,
+        vw,
+        hh,
+        bound_x0,
+        bound_x1,
+        r,
+    );
 
     // Vertical masked pass (88 bytes, p_mask at 16, p_dst at 32).
-    let mut pv = [0u8; 88];
-    pv[0..8].copy_from_slice(&ui.scratch_va.to_le_bytes());
-    pv[8..12].copy_from_slice(&vw.to_le_bytes());
-    pv[16..24].copy_from_slice(&mask_va.to_le_bytes());
-    pv[24..28].copy_from_slice(&mask_pitch_px.to_le_bytes());
-    pv[32..40].copy_from_slice(&dst_va.to_le_bytes());
-    pv[40..44].copy_from_slice(&dst_pitch_px.to_le_bytes());
-    pv[44..48].copy_from_slice(&dst_x.to_le_bytes());
-    pv[48..52].copy_from_slice(&dst_y.to_le_bytes());
-    pv[52..56].copy_from_slice(&mask_x.to_le_bytes());
-    pv[56..60].copy_from_slice(&mask_y.to_le_bytes());
-    pv[60..64].copy_from_slice(&vw.to_le_bytes());
-    pv[64..68].copy_from_slice(&vh.to_le_bytes());
-    pv[68..72].copy_from_slice(&hy0.to_le_bytes());
-    pv[72..76].copy_from_slice(&bound_y0.to_le_bytes());
-    pv[76..80].copy_from_slice(&bound_y1.to_le_bytes());
-    pv[80..84].copy_from_slice(&r.to_le_bytes());
-    pv[84..88].copy_from_slice(&u32::from(opacity).to_le_bytes());
+    let pv = encode_ui_frost_v_masked_params(
+        ui.scratch_va,
+        vw,
+        mask_va,
+        mask_pitch_px,
+        dst_va,
+        dst_pitch_px,
+        dst_x,
+        dst_y,
+        mask_x,
+        mask_y,
+        vw,
+        vh,
+        hy0,
+        bound_y0,
+        bound_y1,
+        r,
+        u32::from(opacity),
+    );
 
     let grid_h = vw.saturating_mul(hh).div_ceil(256);
     let grid_v = vw.saturating_mul(vh).div_ceil(256);
@@ -751,13 +758,14 @@ pub fn frost_vram_rect(
 }
 
 fn launch_aurora(st: &mut ComputeState, ui: &UiGpuState, frame_idx: u32) -> Result<(), String> {
-    let mut p = [0u8; 28];
-    p[0..8].copy_from_slice(&ui.gop_va.to_le_bytes());
-    p[8..12].copy_from_slice(&ui.width.to_le_bytes());
-    p[12..16].copy_from_slice(&ui.height.to_le_bytes());
-    p[16..20].copy_from_slice(&ui.stride_px.to_le_bytes());
-    p[20..24].copy_from_slice(&frame_idx.to_le_bytes());
-    p[24..28].copy_from_slice(&(if ui.is_bgrx { 1u32 } else { 0u32 }).to_le_bytes());
+    let p = encode_ui_aurora_params(
+        ui.gop_va,
+        ui.width,
+        ui.height,
+        ui.stride_px,
+        frame_idx,
+        ui.is_bgrx,
+    );
     let grid_x = ui.width.saturating_mul(ui.height).div_ceil(256);
     st.launch_single_sync(
         &nvgpu_ui_kernels::K_UI_AURORA_1080P,
@@ -862,40 +870,38 @@ pub fn apply_glass_blur_rect(
     let rh = h.min(ui.height - y);
     let need = (rw as u64).saturating_mul(rh as u64).saturating_mul(4);
     if need > ui.scratch_bytes {
-        return Err(format!(
-            "glass blur rect {}x{} ({} KiB) exceeds GOP scratch ({} KiB)",
-            rw,
-            rh,
-            need >> 10,
-            ui.scratch_bytes >> 10
-        ));
+        let mut err = String::with_capacity(80);
+        write_ui_glass_scratch_err_into(&mut err, rw, rh, need, ui.scratch_bytes);
+        return Err(err);
     }
     let rad = radius.clamp(1, 12);
     let tint_packed = pack_rgb_tint(tint_rgb, ui.is_bgrx);
     let grid_x = rw.saturating_mul(rh).div_ceil(256);
 
-    let mut ph = [0u8; 44];
-    ph[0..8].copy_from_slice(&ui.gop_va.to_le_bytes());
-    ph[8..16].copy_from_slice(&ui.scratch_va.to_le_bytes());
-    ph[16..20].copy_from_slice(&x.to_le_bytes());
-    ph[20..24].copy_from_slice(&y.to_le_bytes());
-    ph[24..28].copy_from_slice(&rw.to_le_bytes());
-    ph[28..32].copy_from_slice(&rh.to_le_bytes());
-    ph[32..36].copy_from_slice(&ui.width.to_le_bytes());
-    ph[36..40].copy_from_slice(&ui.stride_px.to_le_bytes());
-    ph[40..44].copy_from_slice(&rad.to_le_bytes());
+    let ph = encode_ui_glass_h_params(
+        ui.gop_va,
+        ui.scratch_va,
+        x,
+        y,
+        rw,
+        rh,
+        ui.width,
+        ui.stride_px,
+        rad,
+    );
 
-    let mut pv = [0u8; 48];
-    pv[0..8].copy_from_slice(&ui.scratch_va.to_le_bytes());
-    pv[8..16].copy_from_slice(&ui.gop_va.to_le_bytes());
-    pv[16..20].copy_from_slice(&x.to_le_bytes());
-    pv[20..24].copy_from_slice(&y.to_le_bytes());
-    pv[24..28].copy_from_slice(&rw.to_le_bytes());
-    pv[28..32].copy_from_slice(&rh.to_le_bytes());
-    pv[32..36].copy_from_slice(&ui.stride_px.to_le_bytes());
-    pv[36..40].copy_from_slice(&rad.to_le_bytes());
-    pv[40..44].copy_from_slice(&tint_packed.to_le_bytes());
-    pv[44..48].copy_from_slice(&(alpha_u8 as u32).to_le_bytes());
+    let pv = encode_ui_glass_v_tint_params(
+        ui.scratch_va,
+        ui.gop_va,
+        x,
+        y,
+        rw,
+        rh,
+        ui.stride_px,
+        rad,
+        tint_packed,
+        alpha_u8,
+    );
 
     if !crate::vram_arbiter::can_submit_ui_gpu() {
         return Err(String::from("GPU busy with LLM decode/DMA; yielded"));

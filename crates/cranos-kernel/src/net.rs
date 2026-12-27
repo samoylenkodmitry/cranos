@@ -2529,6 +2529,8 @@ impl NetStack {
             if let Some(c) = crate::nvgpu::sensor_c() {
                 let _ = write!(body, ",\"gpu_sensor_c\":{c:.1}");
             }
+            let (share, rests_ms) = crate::power::model_pace();
+            let _ = write!(body, ",\"model_share_percent\":{share},\"model_rests_ms\":{rests_ms}");
             let _ = write!(
                 body,
                 ",\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":",
@@ -4237,6 +4239,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_bootstrap_driver_sandbox_probe" {
             let (status, body) = crate::vtx::run_vtx_bootstrap_driver_sandbox_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_gpu_shared_arbiter_capture_probe" {
+            let (status, body) = crate::vtx::run_vtx_gpu_shared_arbiter_capture_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_boot_linux" {
             let img_path = query_param(path, "path")

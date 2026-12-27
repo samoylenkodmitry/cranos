@@ -2,12 +2,15 @@
 //! persistence (`CRANSHD0.DAT` / `CRANSHD1.DAT`), boot recovery, and HTTP diagnostics.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
 use cranos_runtime::gpu_audio_session_hotpath::{EspCrnpPackView, write_shader_verify_json_into};
+use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
+    format_display_err, format_path_colon_display_err, format_prefixed_display_err,
+    join_strs_into,
+};
 use cranos_runtime::shader_handles::{
     CrnpStageKey, crnp_header, encode_crnp_v2_pack, encode_crnv_bytes_for_sm, fnv1a64,
 };
@@ -103,7 +106,13 @@ pub fn restore() {
     st.unreadable_banks = restored.unreadable_banks;
     st.corrupt_banks = restored.corrupt_banks;
     st.warnings = restored.warnings;
-    st.store_unavailable = suspend.then(|| st.warnings.join("; "));
+    st.store_unavailable = if suspend {
+        let mut s = String::new();
+        join_strs_into(&mut s, &st.warnings, "; ");
+        Some(s)
+    } else {
+        None
+    };
 }
 
 /// Returns compact JSON describing the multi-SM shader pack matrix and provenance store state.
@@ -167,7 +176,7 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
             entry_hash: fnv1a64(b"selfcheck_fs"),
         };
         let pack = encode_crnp_v2_pack(sm, SELF_CHECK_COMPILER_ID, &[(key, &crnv)]);
-        let arch = ShaderSmArch::from_u32(sm).map_err(|e| format!("{e}"))?;
+        let arch = ShaderSmArch::from_u32(sm).map_err(format_display_err)?;
         let input = [ShaderPackInput {
             wgsl_sha256: sha256_bytes(wgsl),
             naga_ir_sha256: sha256_bytes(naga_ir),
@@ -184,7 +193,7 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
             &input,
             &pack,
         )
-        .map_err(|e| format!("{e}"))?;
+        .map_err(format_display_err)?;
         Ok((manifest, pack))
     };
 
@@ -205,7 +214,7 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
             pack_bytes: &p2,
         },
     ];
-    verify_reproducible_pack_builds(&captures).map_err(|e| format!("{e}"))?;
+    verify_reproducible_pack_builds(&captures).map_err(format_display_err)?;
 
     let (m_drift, p_drift) = build_fixture(75, 0x22)?;
     let drifted = [
@@ -233,7 +242,7 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
         m0,
         &p0,
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(format_display_err)?;
     let (m86, p86) = build_fixture(86, 0x33)?;
     install_recovery_tx(
         &io,
@@ -243,7 +252,7 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
         m86,
         &p86,
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(format_display_err)?;
     stage_candidate_tx(
         &io,
         &mut store,
@@ -253,7 +262,7 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
         &p_drift,
         true,
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(format_display_err)?;
     promote_candidate_tx(
         &io,
         &mut store,
@@ -262,9 +271,9 @@ fn run_in_memory_matrix_self_check() -> Result<(), String> {
         &p_drift,
         None,
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(format_display_err)?;
     let (slot, _) = rollback_sm_tx(&io, &mut store, &mut active_bank, ShaderSmArch::Sm75)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(format_display_err)?;
     if slot != ActivePackSlot::Recovery {
         return Err(String::from("rollback self-check did not restore Recovery"));
     }
@@ -282,7 +291,10 @@ pub fn verify_self_check_json() -> Result<String, String> {
     {
         let st = STORE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = &st.store_unavailable {
-            return Err(format!("shader pack store unavailable: {err}"));
+            return Err(format_prefixed_display_err(
+                "shader pack store unavailable: ",
+                err,
+            ));
         }
     }
 
@@ -294,13 +306,14 @@ pub fn verify_self_check_json() -> Result<String, String> {
             match Fat32ShaderStoreIo.read_bank(path) {
                 Ok(Some(bytes)) => {
                     esp_banks_present += 1;
-                    ShaderPackStore::decode_ref(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                    ShaderPackStore::decode_ref(&bytes)
+                        .map_err(|e| format_path_colon_display_err(path, e))?;
                     esp_banks_valid += 1;
                 }
                 Ok(None) => {}
                 Err(err) => {
                     if !err.contains("no ESP") && !err.contains("not mounted") {
-                        return Err(format!("{path}: {err}"));
+                        return Err(format_path_colon_display_err(path, err));
                     }
                 }
             }

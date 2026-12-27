@@ -5,6 +5,7 @@
 //! Ring-0 hardware bindings (PCIe, MMIO, GPU BAR0/1, MSR, I/O ports, x86_64 JIT) and live GOP
 //! framebuffer drawing so it can write, run, debug, and register its own OS programs live.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
@@ -14,6 +15,10 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
+    ram_path_matches, write_index_oob_err_into, write_step_limit_err_into,
+    write_undefined_var_err_into, write_unexpected_char_err_into, write_unknown_control_err_into,
+};
 use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::tool_json_hotpath::{
     parse_underscored_f64, parse_underscored_i64_or_u64, parse_underscored_u64_radix,
@@ -89,8 +94,7 @@ pub fn ram_commit_batch(writes: &[(String, String)]) -> Result<(), &'static str>
 }
 
 pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
-    let norm = norm_ram_path(path);
-    if norm == "/ram/" {
+    if ram_path_matches("/ram/", path) {
         return Err("filename cannot be empty");
     }
     if content.len() > MAX_RAM_FILE_BYTES {
@@ -98,28 +102,28 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
     }
     unsafe {
         let files = &mut *(&raw mut RAM_FILES);
-        if let Some((_, body)) = files.iter_mut().find(|(p, _)| p == &norm) {
-            *body = String::from(content);
+        if let Some((_, body)) = files.iter_mut().find(|(p, _)| ram_path_matches(p, path)) {
+            body.clear();
+            body.push_str(content);
             RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
             return Ok(body.len());
         }
         if files.len() >= MAX_RAM_FILES {
             return Err("/ram directory full (max 128 files)");
         }
-        files.push((norm, String::from(content)));
+        files.push((norm_ram_path(path), String::from(content)));
     }
     RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
     Ok(content.len())
 }
 
 pub fn ram_append(path: &str, content: &str) -> Result<usize, &'static str> {
-    let norm = norm_ram_path(path);
-    if norm == "/ram/" {
+    if ram_path_matches("/ram/", path) {
         return Err("filename cannot be empty");
     }
     unsafe {
         let files = &mut *(&raw mut RAM_FILES);
-        if let Some((_, body)) = files.iter_mut().find(|(p, _)| p == &norm) {
+        if let Some((_, body)) = files.iter_mut().find(|(p, _)| ram_path_matches(p, path)) {
             if body.len().saturating_add(content.len()) > MAX_RAM_FILE_BYTES {
                 return Err("file exceeds 256 KiB /ram limit");
             }
@@ -133,33 +137,38 @@ pub fn ram_append(path: &str, content: &str) -> Result<usize, &'static str> {
         if files.len() >= MAX_RAM_FILES {
             return Err("/ram directory full (max 128 files)");
         }
-        files.push((norm, String::from(content)));
+        files.push((norm_ram_path(path), String::from(content)));
     }
     RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
     Ok(content.len())
 }
 
 pub fn ram_read(path: &str) -> Option<String> {
-    let norm = norm_ram_path(path);
     unsafe {
         let files = &*(&raw const RAM_FILES);
-        files.iter().find(|(p, _)| p == &norm).map(|(_, c)| c.clone())
+        files
+            .iter()
+            .find(|(p, _)| ram_path_matches(p, path))
+            .map(|(_, c)| c.clone())
     }
 }
 
 pub fn ram_list() -> Vec<(String, usize)> {
     unsafe {
         let files = &*(&raw const RAM_FILES);
-        files.iter().map(|(p, c)| (p.clone(), c.len())).collect()
+        let mut out = Vec::with_capacity(files.len());
+        for (p, c) in files {
+            out.push((p.clone(), c.len()));
+        }
+        out
     }
 }
 
 pub fn ram_remove(path: &str) -> bool {
-    let norm = norm_ram_path(path);
     unsafe {
         let files = &mut *(&raw mut RAM_FILES);
         let before = files.len();
-        files.retain(|(p, _)| p != &norm);
+        files.retain(|(p, _)| !ram_path_matches(p, path));
         if files.len() != before {
             RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
             return true;
@@ -181,35 +190,25 @@ pub fn ram_scripts() -> Vec<String> {
 }
 
 pub fn ram_delete(path: &str) -> bool {
-    let norm = norm_ram_path(path);
-    unsafe {
-        let files = &mut *(&raw mut RAM_FILES);
-        let before = files.len();
-        files.retain(|(p, _)| p != &norm);
-        if files.len() != before {
-            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
-            return true;
-        }
-    }
-    false
+    ram_remove(path)
 }
 
 /// Atomic compile-before-swap write for `/ram/` scripts (`.cs`) and Ring-3 assembly (`.asm`).
 /// On lex, parse, or assembly failure, any existing live `/ram/` file remains untouched in RAM.
 pub fn ram_hot_reload(path: &str, content: &str) -> Result<usize, String> {
-    let norm = norm_ram_path(path);
-    if norm == "/ram/" {
+    if ram_path_matches("/ram/", path) {
         return Err(String::from("filename cannot be empty"));
     }
     if content.len() > MAX_RAM_FILE_BYTES {
         return Err(String::from("file exceeds 256 KiB /ram limit"));
     }
-    if norm.ends_with(".cs") {
+    let trimmed = path.trim();
+    if trimmed.ends_with(".cs") {
         let _ = check_script(content)?;
-    } else if norm.ends_with(".asm") {
+    } else if trimmed.ends_with(".asm") {
         let _ = crate::sandbox::validate_x86_ring3(content)?;
     }
-    ram_write(&norm, content).map_err(String::from)
+    ram_write(path, content).map_err(String::from)
 }
 
 pub fn ram_snapshot() -> Vec<(String, String)> {
@@ -357,11 +356,11 @@ pub fn find_custom_tool(name: &str) -> Option<CustomTool> {
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq)]
-enum Tok {
+enum Tok<'a> {
     Int(i64),
     Float(f64),
-    Str(String),
-    Ident(String),
+    Str(Cow<'a, str>),
+    Ident(&'a str),
     KwLet,
     KwFn,
     KwIf,
@@ -412,7 +411,7 @@ enum Tok {
     Eof,
 }
 
-fn lex(src: &str) -> Result<Vec<Tok>, String> {
+fn lex<'a>(src: &'a str) -> Result<Vec<Tok<'a>>, String> {
     let b = src.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::with_capacity(b.len() / 4 + 4);
@@ -442,9 +441,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             if i < b.len() && b[i] == q {
-                let s = String::from(&src[fast_start..i]);
+                out.push(Tok::Str(Cow::Borrowed(&src[fast_start..i])));
                 i += 1;
-                out.push(Tok::Str(s));
                 continue;
             }
             let mut s = String::with_capacity((i - fast_start) + 16);
@@ -476,7 +474,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 return Err(String::from("unterminated string literal"));
             }
             i += 1;
-            out.push(Tok::Str(s));
+            out.push(Tok::Str(Cow::Owned(s)));
             continue;
         }
         if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X' | b'b' | b'B')) {
@@ -486,7 +484,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             while i < b.len()
                 && (b[i] == b'_'
                     || (radix == 16 && b[i].is_ascii_hexdigit())
-                    || (radix == 2 && (b[i] == b'0' || b[i] == b'1')))
+                    || (radix == 2 && (b[i] == b'0' || b'1' == b[i])))
             {
                 i += 1;
             }
@@ -539,7 +537,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 "true" => Tok::KwTrue,
                 "false" => Tok::KwFalse,
                 "null" | "none" => Tok::KwNull,
-                _ => Tok::Ident(String::from(ident)),
+                _ => Tok::Ident(ident),
             };
             out.push(tok);
             continue;
@@ -580,7 +578,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             (b'=', _) => (Tok::Eq, 1),
             (b'<', _) => (Tok::Lt, 1),
             (b'>', _) => (Tok::Gt, 1),
-            _ => return Err(format!("unexpected character '{}'", c as char)),
+            _ => {
+                let mut msg = String::new();
+                write_unexpected_char_err_into(&mut msg, c as char);
+                return Err(msg);
+            }
         };
         out.push(tok);
         i += adv;
@@ -634,6 +636,23 @@ enum Expr {
     Field(Box<Expr>, String),
     Closure(Vec<String>, Rc<Vec<Stmt>>),
     If(Box<Expr>, Vec<Stmt>, Vec<Stmt>),
+}
+
+impl Expr {
+    #[inline]
+    fn is_side_effect_free(&self) -> bool {
+        match self {
+            Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Var(_) => true,
+            Expr::Unary(_, inner) => inner.is_side_effect_free(),
+            Expr::Binary(_, lhs, rhs) => lhs.is_side_effect_free() && rhs.is_side_effect_free(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -707,7 +726,9 @@ impl ScriptProgram {
         names.block(&self.stmts);
         for name in names.called.difference(&names.bound) {
             if !known.contains(name) {
-                return Err(format!("unknown control '{name}'"));
+                let mut msg = String::new();
+                write_unknown_control_err_into(&mut msg, name);
+                return Err(msg);
             }
         }
         Ok(())
@@ -729,17 +750,17 @@ enum Stmt {
     Continue,
 }
 
-struct Parser {
-    toks: Vec<Tok>,
+struct Parser<'a> {
+    toks: Vec<Tok<'a>>,
     pos: usize,
 }
 
-impl Parser {
-    fn peek(&self) -> &Tok {
+impl<'a> Parser<'a> {
+    fn peek(&self) -> &Tok<'a> {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
     }
 
-    fn next(&mut self) -> Tok {
+    fn next(&mut self) -> Tok<'a> {
         let t = self.peek().clone();
         if self.pos < self.toks.len() {
             self.pos += 1;
@@ -747,7 +768,7 @@ impl Parser {
         t
     }
 
-    fn eat(&mut self, want: &Tok) -> bool {
+    fn eat(&mut self, want: &Tok<'a>) -> bool {
         if self.peek() == want {
             self.pos += 1;
             true
@@ -756,7 +777,7 @@ impl Parser {
         }
     }
 
-    fn expect(&mut self, want: &Tok) -> Result<(), String> {
+    fn expect(&mut self, want: &Tok<'a>) -> Result<(), String> {
         if self.eat(want) {
             Ok(())
         } else {
@@ -766,7 +787,7 @@ impl Parser {
 
     fn expect_ident(&mut self) -> Result<String, String> {
         match self.next() {
-            Tok::Ident(s) => Ok(s),
+            Tok::Ident(s) => Ok(String::from(s)),
             other => Err(format!("expected identifier, got {:?}", other)),
         }
     }
@@ -905,7 +926,7 @@ impl Parser {
                     if self.eat(&Tok::RBracket) {
                         if self.eat(&Tok::Eq) {
                             let name = match &self.toks[save] {
-                                Tok::Ident(s) => s.clone(),
+                                Tok::Ident(s) => String::from(*s),
                                 _ => unreachable!(),
                             };
                             let val_e = self.parse_expr()?;
@@ -921,7 +942,7 @@ impl Parser {
                         };
                         if let Some(op) = idx_op {
                             let name = match &self.toks[save] {
-                                Tok::Ident(s) => s.clone(),
+                                Tok::Ident(s) => String::from(*s),
                                 _ => unreachable!(),
                             };
                             self.next();
@@ -1118,7 +1139,7 @@ impl Parser {
         match self.next() {
             Tok::Int(v) => Ok(Expr::Int(v)),
             Tok::Float(v) => Ok(Expr::Float(v)),
-            Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Str(s) => Ok(Expr::Str(s.into_owned())),
             Tok::KwTrue => Ok(Expr::Bool(true)),
             Tok::KwFalse => Ok(Expr::Bool(false)),
             Tok::KwNull => Ok(Expr::Null),
@@ -1164,7 +1185,8 @@ impl Parser {
                 };
                 Ok(Expr::If(Box::new(cond), then_b, else_b))
             }
-            Tok::Ident(name) => {
+            Tok::Ident(ident) => {
+                let name = String::from(ident);
                 if self.eat(&Tok::LParen) {
                     let mut args = Vec::new();
                     while *self.peek() != Tok::RParen && *self.peek() != Tok::Eof {
@@ -1394,9 +1416,21 @@ impl Vm {
             fb::pump_live_mid_inference();
         }
         if cur > self.max_steps {
-            return Err(format!("step limit exceeded ({} steps)", self.max_steps));
+            let mut msg = String::new();
+            write_step_limit_err_into(&mut msg, self.max_steps);
+            return Err(msg);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn borrow_var(&self, name: &str) -> Option<&Val> {
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, v)) = scope.iter().find(|(n, _)| n == name) {
+                return Some(v);
+            }
+        }
+        None
     }
 
     fn set_local(&mut self, name: String, val: Val) {
@@ -1409,6 +1443,17 @@ impl Vm {
         }
     }
 
+    #[inline]
+    fn set_local_str(&mut self, name: &str, val: Val) {
+        if let Some(top) = self.scopes.last_mut() {
+            if let Some((_, slot)) = top.iter_mut().find(|(n, _)| n == name) {
+                *slot = val;
+            } else {
+                top.push((String::from(name), val));
+            }
+        }
+    }
+
     fn assign_var(&mut self, name: &str, val: Val) {
         for scope in self.scopes.iter_mut().rev() {
             if let Some((_, slot)) = scope.iter_mut().find(|(n, _)| n == name) {
@@ -1416,16 +1461,16 @@ impl Vm {
                 return;
             }
         }
-        self.set_local(String::from(name), val);
+        self.set_local_str(name, val);
     }
 
     fn get_var(&self, name: &str) -> Result<Val, String> {
-        for scope in self.scopes.iter().rev() {
-            if let Some((_, v)) = scope.iter().find(|(n, _)| n == name) {
-                return Ok(v.clone());
-            }
+        if let Some(v) = self.borrow_var(name) {
+            return Ok(v.clone());
         }
-        Err(format!("undefined variable '{}'", name))
+        let mut msg = String::new();
+        write_undefined_var_err_into(&mut msg, name);
+        Err(msg)
     }
 
     fn push_scope(&mut self) {
@@ -1480,7 +1525,7 @@ impl Vm {
         match st {
             Stmt::Let(name, expr) => {
                 let v = self.eval(expr, host)?;
-                self.set_local(name.clone(), v);
+                self.set_local_str(name, v);
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::Assign(name, expr) => {
@@ -1494,7 +1539,9 @@ impl Vm {
                 for scope in self.scopes.iter_mut().rev() {
                     if let Some((_, Val::List(items))) = scope.iter_mut().find(|(n, _)| n == name) {
                         if idx < 0 || (idx as usize) >= items.len() {
-                            return Err(format!("index {} out of bounds", idx));
+                            let mut msg = String::new();
+                            write_index_oob_err_into(&mut msg, "index ", idx, " out of bounds");
+                            return Err(msg);
                         }
                         items[idx as usize] = val;
                         return Ok(Flow::Normal(Val::Null));
@@ -1602,23 +1649,60 @@ impl Vm {
                 Ok(Val::List(out))
             }
             Expr::Index(base_e, idx_e) => {
+                let index_val = |base: &Val, idx: i64| -> Result<Val, String> {
+                    match base {
+                        Val::List(v) => {
+                            if idx < 0 || (idx as usize) >= v.len() {
+                                let mut msg = String::new();
+                                write_index_oob_err_into(
+                                    &mut msg,
+                                    "list index ",
+                                    idx,
+                                    " out of bounds",
+                                );
+                                return Err(msg);
+                            }
+                            Ok(v[idx as usize].clone())
+                        }
+                        Val::Str(s) => {
+                            if idx < 0 || (idx as usize) >= s.len() {
+                                let mut msg = String::new();
+                                write_index_oob_err_into(
+                                    &mut msg,
+                                    "string index ",
+                                    idx,
+                                    " out of bounds",
+                                );
+                                return Err(msg);
+                            }
+                            Ok(Val::Int(s.as_bytes()[idx as usize] as i64))
+                        }
+                        _ => Err(String::from("cannot index non-list/string")),
+                    }
+                };
+                if let Expr::Var(vname) = base_e.as_ref()
+                    && idx_e.is_side_effect_free()
+                {
+                    self.tick()?;
+                    if self.borrow_var(vname).is_some() {
+                        let idx = self.eval(idx_e, host.as_deref_mut())?.as_i64()?;
+                        if let Some(base) = self.borrow_var(vname) {
+                            return index_val(base, idx);
+                        }
+                    } else if let Some(global) =
+                        host.as_deref_mut().and_then(|h| h.resolve_global(vname))
+                    {
+                        let idx = self.eval(idx_e, host.as_deref_mut())?.as_i64()?;
+                        return index_val(&global, idx);
+                    } else {
+                        let mut msg = String::new();
+                        write_undefined_var_err_into(&mut msg, vname);
+                        return Err(msg);
+                    }
+                }
                 let base = self.eval(base_e, host.as_deref_mut())?;
                 let idx = self.eval(idx_e, host)?.as_i64()?;
-                match base {
-                    Val::List(v) => {
-                        if idx < 0 || (idx as usize) >= v.len() {
-                            return Err(format!("list index {} out of bounds", idx));
-                        }
-                        Ok(v[idx as usize].clone())
-                    }
-                    Val::Str(s) => {
-                        if idx < 0 || (idx as usize) >= s.len() {
-                            return Err(format!("string index {} out of bounds", idx));
-                        }
-                        Ok(Val::Int(s.as_bytes()[idx as usize] as i64))
-                    }
-                    _ => Err(String::from("cannot index non-list/string")),
-                }
+                index_val(&base, idx)
             }
             Expr::Unary(op, inner) => {
                 let v = self.eval(inner, host)?;
@@ -1645,6 +1729,25 @@ impl Vm {
                 self.eval_binary(*op, l, r)
             }
             Expr::Call(name, arg_exprs) => {
+                if name == "len"
+                    && arg_exprs.len() == 1
+                    && host.is_none()
+                    && !self.funcs.iter().any(|(n, _, _)| n == "len")
+                    && !matches!(self.borrow_var("len"), Some(Val::Closure(_)))
+                    && let Expr::Var(vname) = &arg_exprs[0]
+                {
+                    self.tick()?;
+                    return match self.borrow_var(vname) {
+                        Some(Val::List(v)) => Ok(Val::Int(v.len() as i64)),
+                        Some(Val::Str(s)) => Ok(Val::Int(s.len() as i64)),
+                        Some(_) => Ok(Val::Int(0)),
+                        None => {
+                            let mut msg = String::new();
+                            write_undefined_var_err_into(&mut msg, vname);
+                            Err(msg)
+                        }
+                    };
+                }
                 let mut args = Vec::with_capacity(arg_exprs.len());
                 for a in arg_exprs {
                     args.push(self.eval(a, host.as_deref_mut())?);
@@ -1652,6 +1755,19 @@ impl Vm {
                 self.eval_call(name, args, host)
             }
             Expr::MethodCall(recv_e, name, arg_exprs) => {
+                if name == "len"
+                    && arg_exprs.is_empty()
+                    && let Expr::Var(vname) = recv_e.as_ref()
+                    && let Some(val) = self.borrow_var(vname)
+                    && matches!(val, Val::List(_) | Val::Str(_))
+                {
+                    self.tick()?;
+                    return match self.borrow_var(vname) {
+                        Some(Val::List(items)) => Ok(Val::Int(items.len() as i64)),
+                        Some(Val::Str(s)) => Ok(Val::Int(s.len() as i64)),
+                        _ => unreachable!(),
+                    };
+                }
                 let recv = self.eval(recv_e, host.as_deref_mut())?;
                 let mut args = Vec::with_capacity(arg_exprs.len());
                 for a in arg_exprs {
@@ -2039,9 +2155,21 @@ impl Vm {
                 let idx = args.first().ok_or("block_read(disk_idx,byte_offset,len)")?.as_i64()?.max(0) as usize;
                 let off = args.get(1).ok_or("block_read")?.as_i64()?.max(0) as u64;
                 let len = args.get(2).ok_or("block_read")?.as_i64()?.clamp(0, 16_384) as usize;
-                let mut buf = vec![0u8; len];
-                crate::block::read_bytes(idx, off, &mut buf).map_err(String::from)?;
-                Ok(Val::List(buf.into_iter().map(|b| Val::Int(b as i64)).collect()))
+                let mut vals = Vec::with_capacity(len);
+                if len <= 512 {
+                    let mut stack = [0u8; 512];
+                    crate::block::read_bytes(idx, off, &mut stack[..len]).map_err(String::from)?;
+                    for &b in &stack[..len] {
+                        vals.push(Val::Int(b as i64));
+                    }
+                } else {
+                    let mut buf = vec![0u8; len];
+                    crate::block::read_bytes(idx, off, &mut buf).map_err(String::from)?;
+                    for &b in &buf {
+                        vals.push(Val::Int(b as i64));
+                    }
+                }
+                Ok(Val::List(vals))
             }
             "usb_disks" => {
                 let mut rows = Vec::new();

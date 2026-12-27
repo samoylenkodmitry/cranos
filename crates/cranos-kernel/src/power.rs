@@ -29,7 +29,7 @@ use cranos_runtime::power_policy::{
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, START_HOLD_NS, SUSTAINED_CPU_HITS,
     SUSTAINED_GPU_HITS,
     advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
+    card_temperature, evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
     is_light_work, is_too_warm_for_extra_work, select_fan_curves, select_fan_duty_step, select_pstate,
     should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
 };
@@ -129,6 +129,8 @@ static TARGET_BOOST: AtomicBool = AtomicBool::new(false);
 static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
+/// The share of the time for the model in percent, and the time of its rests on a warm card in ms.
+static MODEL_PACE: (AtomicU8, AtomicU64) = (AtomicU8::new(100), AtomicU64::new(0));
 static GPU_COOLING: AtomicBool = AtomicBool::new(false);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_DUTY: AtomicU8 = AtomicU8::new(0);
@@ -647,6 +649,22 @@ pub fn is_too_warm() -> bool {
     TOO_WARM.load(Ordering::Relaxed)
 }
 
+pub(crate) fn set_model_pace(share: f32, rests_ns: u64) {
+    MODEL_PACE.0.store((share * 100.0 + 0.5) as u8, Ordering::Relaxed);
+    MODEL_PACE.1.store(rests_ns / 1_000_000, Ordering::Relaxed);
+}
+
+/// The share of the time for the model in percent, and the time of its rests in ms.
+pub(crate) fn model_pace() -> (u8, u64) {
+    (MODEL_PACE.0.load(Ordering::Relaxed), MODEL_PACE.1.load(Ordering::Relaxed))
+}
+
+/// The last temperature of the card, see [`card_temperature`].
+pub(crate) fn card_c() -> Option<f32> {
+    let controller = Some(LAST_GPU_TEMP_C.load(Ordering::Acquire)).filter(|&c| c > 0);
+    card_temperature(controller, crate::nvgpu::sensor_c())
+}
+
 pub fn is_gpu_cooling() -> bool {
     GPU_COOLING.load(Ordering::Acquire)
 }
@@ -855,13 +873,15 @@ pub fn tick(busy: bool) -> bool {
         if should_poll_gpu_temp(now, last_gpu, gpu_iv) {
             LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
             let sample = read_clevo_ec_gpu_temp_c();
-            let cooling = gpu_cooling(is_gpu_cooling(), sample, sensor);
+            // A controller that misses one read keeps the state.
+            let card = card_temperature(sample, sensor.filter(|_| !has_ec));
+            let cooling = gpu_cooling(is_gpu_cooling(), card);
             if let Some(gt) = sample {
                 LAST_GPU_TEMP_C.store(gt, Ordering::Release);
                 let _ = record_smoothed(&GPU_HIST, &GPU_HIST_IDX, &GPU_HIST_LEN, &SMOOTH_GPU_C, gt);
             }
             if GPU_COOLING.swap(cooling, Ordering::AcqRel) != cooling {
-                let gpu_t = sensor.unwrap_or_else(|| LAST_GPU_TEMP_C.load(Ordering::Relaxed).into());
+                let gpu_t = card.unwrap_or(0.0);
                 kprintln!(
                     "[power] graphics card {gpu_t:.0} C, work of the model {}",
                     if cooling { "waits" } else { "goes on" }

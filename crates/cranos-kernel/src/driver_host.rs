@@ -33,8 +33,8 @@ use cranos_runtime::driver_sdk::{
     SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
     USB_EP_DESC_WIRE_LEN, USB_IFACE_DESC_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN,
     USB_MAX_IFACE_EPS, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader, UsbControlReqHeader,
-    driver_elf_filename_buf, hex_decode_into, hex_encode_into, persist_registry_to,
-    restore_registry_from, truncate_utf8_bytes,
+    driver_elf_filename_buf, hex_decode_into, persist_registry_to, restore_registry_from,
+    truncate_utf8_bytes,
 };
 use cranos_runtime::driver_service::{
     SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceChannel, ServiceIpcHeader,
@@ -42,6 +42,10 @@ use cranos_runtime::driver_service::{
 use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DriverTeardownAction, PciDeviceTarget, RamDisposition, TeardownReset,
     classify_driver_drain_evidence, driver_teardown_action,
+};
+use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
+    format_fault_recovery_pass_detail, format_sanitized_log_line, hex_encode_lower,
+    parse_driver_fault_request, parse_driver_install_request, parse_named_driver_request,
 };
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     BootRestoredDriverJsonView, CameraDriverJsonView, CompletedTrialSummaryView, DriverJobDoneView,
@@ -1043,9 +1047,7 @@ pub fn push_hid_report(report: HidReport) {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    let mut raw = vec![0u8; bytes.len() * 2];
-    let _ = hex_encode_into(bytes, &mut raw);
-    String::from_utf8(raw).unwrap_or_default()
+    hex_encode_lower(bytes)
 }
 
 fn hex_decode_32(text: &str) -> Result<[u8; 32], String> {
@@ -2336,10 +2338,7 @@ async fn run_single_trial(
             DriverJobReport::from_outcome(manifest, elf_hex, passed, out, stdout)
         }
         Err(err) => {
-            let safe_err: String = truncate_utf8_bytes(&err, 160)
-                .chars()
-                .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
-                .collect();
+            let safe_err = format_sanitized_log_line(&err, 160);
             kprintln!(
                 "[driver] trial failed name={} rev={} err={}",
                 manifest.name,
@@ -2501,8 +2500,12 @@ async fn run_fault_recovery_trial(
     let detail = if let Some(err) = failure.as_ref() {
         err.clone()
     } else {
-        format!(
-            "recovered {completed}/{fault_rounds} faults ({crash_recoveries} Ring-3 #UD crashes), resets={sim_resets}, revoked={total_revoked}"
+        format_fault_recovery_pass_detail(
+            completed,
+            fault_rounds,
+            crash_recoveries,
+            sim_resets,
+            total_revoked,
         )
     };
     HOST.lock()
@@ -2540,19 +2543,12 @@ pub fn cancel_json(id: u64) -> String {
 
 /// Promotes a trial-verified driver to persistent two-bank ESP storage atomically.
 pub fn install_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid install JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("install payload must be a JSON object"));
-    }
-    let name = req_str(&parsed, "name")?;
-    let expected_rev = opt_u32_none(&parsed, "revision")?;
-    let expected_sha = opt_str(&parsed, "elf_sha256")?
-        .map(hex_decode_32)
-        .transpose()?;
-    let expected_source_sha = opt_str(&parsed, "source_sha256")?
-        .map(hex_decode_32)
-        .transpose()?;
+    let mut scratch = String::new();
+    let req = parse_driver_install_request(body, &mut scratch)?;
+    let name = req.name;
+    let expected_rev = req.expected_rev;
+    let expected_sha = req.expected_elf_sha256.map(hex_decode_32).transpose()?;
+    let expected_source_sha = req.expected_source_sha256.map(hex_decode_32).transpose()?;
 
     let iommu_ok = iommu_pci_isolatable();
     let (pending, mut staged_registry) = {
@@ -2630,12 +2626,13 @@ pub fn install_json(body: &str) -> Result<String, String> {
 
 /// Rolls back an installed driver to its previous revision and persists the inactive bank.
 pub fn rollback_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid rollback JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("rollback payload must be a JSON object"));
-    }
-    let name = req_str(&parsed, "name")?;
+    let mut scratch = String::new();
+    let name = parse_named_driver_request(
+        body,
+        &mut scratch,
+        "invalid rollback JSON",
+        "rollback payload must be a JSON object",
+    )?;
 
     let mut staged_registry = HOST.lock().registry.clone();
     let rev = staged_registry.rollback(name)?;
@@ -2666,12 +2663,13 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
 
 /// Removes an installed driver from the persistent two-bank registry.
 pub fn uninstall_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid uninstall JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("uninstall payload must be a JSON object"));
-    }
-    let name = req_str(&parsed, "name")?;
+    let mut scratch = String::new();
+    let name = parse_named_driver_request(
+        body,
+        &mut scratch,
+        "invalid uninstall JSON",
+        "uninstall payload must be a JSON object",
+    )?;
 
     let mut staged_registry = HOST.lock().registry.clone();
     let removed = staged_registry.uninstall(name)?;
@@ -2685,21 +2683,18 @@ pub fn uninstall_json(body: &str) -> Result<String, String> {
 
 /// Injects or resets a fault on a simulated peripheral.
 pub fn fault_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid fault JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("fault payload must be a JSON object"));
-    }
-    let device_id = opt_u32(&parsed, "device_id", 1)?;
-    let action = match opt_str(&parsed, "fault_action")? {
+    let mut scratch = String::new();
+    let req = parse_driver_fault_request(body, &mut scratch)?;
+    let device_id = req.device_id;
+    let action = match req.fault_action {
         Some(a) => a,
-        None => match opt_str(&parsed, "action")? {
+        None => match req.action {
             Some(a @ ("inject" | "reset")) => a,
             Some("fault") | None => "inject",
             Some(other) => return Err(format!("unknown fault action '{other}'")),
         },
     };
-    let mode_str = opt_str(&parsed, "mode")?;
+    let mode_str = req.mode;
     let mut host = HOST.lock();
     host.ensure_default_sim();
     let dev = host
@@ -2810,8 +2805,9 @@ pub fn status_json() -> String {
     let busy = slot.busy();
     let running_id = slot.running_id();
     drop(slot);
-    let (services_running, service_autostart_pending, services_json) =
-        crate::driver_service::status_snapshot();
+    let mut services_json = String::new();
+    let (services_running, service_autostart_pending) =
+        crate::driver_service::status_snapshot_into(&mut services_json);
     let usb_hids = xhci::generic_hid_devices();
     let usb_interfaces = xhci::generic_usb_devices();
     let iommu_hw = iommu_hw_present();
@@ -2908,12 +2904,7 @@ pub fn status_json() -> String {
         );
     }
     out.push_str("],\"services\":[");
-    for (i, s) in services_json.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(s);
-    }
+    out.push_str(&services_json);
     out.push_str("],\"boot_restored\":[");
     for (i, b) in host.boot_restored.iter().enumerate() {
         if i > 0 {
@@ -2943,7 +2934,7 @@ pub fn status_json() -> String {
 /// matching isolated Ring-3 `usb_interface` drivers, and camera frame lease pool bounds.
 pub fn camera_status_json() -> String {
     let cameras_raw = xhci::generic_uvc_cameras();
-    let (services_running, _, _) = crate::driver_service::status_snapshot();
+    let services_running = crate::driver_service::running_count_snapshot();
     let mut out = String::with_capacity(512 + cameras_raw.len() * 384);
     write_camera_status_header_into(&mut out, services_running);
     for (i, cam) in cameras_raw.iter().enumerate() {

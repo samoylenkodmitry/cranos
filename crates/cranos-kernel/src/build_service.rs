@@ -8,6 +8,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
+    append_capped_compiler_log_into, build_probe_elf64_rel_into, write_linux_vm_metrics_into,
+    write_native_build_metrics_into,
+};
 use cranos_runtime::kernel_zim_config_hotpath::{
     CargoPipelineProbeView, FrozenProvenance, append_tool_provenance, format_linux_serial_into,
     write_cargo_pipeline_probe_json, write_frozen_provenance, write_pinned_builds_report,
@@ -217,13 +221,18 @@ fn format_linux_serial(raw: &[u8]) -> String {
 }
 
 fn from_linux_vm(res: VmExecOutput) -> BuildExecution {
+    let mut metrics = String::new();
+    write_linux_vm_metrics_into(
+        res.exit_code,
+        u64::from(res.total_exits),
+        u64::from(res.blk_reads),
+        res.arena_bytes_after,
+        &mut metrics,
+    );
     BuildExecution {
         backend: BuildBackend::LinuxGuest,
         fallback_log: format_linux_serial(&res.serial_out),
-        metrics: format!(
-            "vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}",
-            res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
-        ),
+        metrics,
         arena_bytes_after: res.arena_bytes_after,
         out_files: res.out_files,
     }
@@ -478,7 +487,7 @@ async fn run_native_workspace(
     );
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
-    let mut compiler_log = String::new();
+    let mut compiler_log = String::with_capacity(if large_build { 65536 } else { 4096 });
     let rustc_memory_limit = if large_build {
         free_heap
             .saturating_sub(512 << 20)
@@ -527,9 +536,8 @@ async fn run_native_workspace(
                 comp.peak_bytes >> 20
             );
         }
-        let comp_err = String::from_utf8_lossy(&comp.stderr);
-        let comp_out = String::from_utf8_lossy(&comp.stdout);
         if comp.fault_vector.is_some() || comp.exit_code != 0 {
+            let comp_err = String::from_utf8_lossy(&comp.stderr);
             let detail = if comp_err.trim().is_empty() {
                 format!(
                     "native rustc failed exit={} fault={:?} rip={:#x}",
@@ -561,15 +569,8 @@ async fn run_native_workspace(
             .finish_stage(&ws)
             .map_err(|err| format!("native build stage {i} seal budget failed: {err}"))?;
         const MAX_COMPILER_LOG_BYTES: usize = 256 * 1024;
-        for chunk in [comp_out.as_ref(), comp_err.as_ref()] {
-            let text = chunk.trim_end();
-            let remaining = MAX_COMPILER_LOG_BYTES.saturating_sub(compiler_log.len());
-            if !text.is_empty() && remaining > 1 {
-                let end = text.floor_char_boundary(remaining - 1);
-                compiler_log.push_str(&text[..end]);
-                compiler_log.push('\n');
-            }
-        }
+        append_capped_compiler_log_into(&mut compiler_log, &comp.stdout, MAX_COMPILER_LOG_BYTES);
+        append_capped_compiler_log_into(&mut compiler_log, &comp.stderr, MAX_COMPILER_LOG_BYTES);
     }
     drop(rustc_elf);
 
@@ -647,27 +648,25 @@ async fn run_native_workspace(
     let ld_proc = HeadlessProcess::load(&ld_elf, ld_cfg)?;
     drop(ld_elf);
     let (linked, ws) = worker::run_loaded_worker(ld_proc, ws).await?;
-    let ld_out = String::from_utf8_lossy(&linked.stdout);
-    let ld_err = String::from_utf8_lossy(&linked.stderr);
-    let mut combined_log = String::new();
-    for chunk in [compiler_log.as_str(), ld_out.as_ref(), ld_err.as_ref()] {
-        if !chunk.trim().is_empty() {
-            if !combined_log.is_empty() {
-                combined_log.push('\n');
-            }
-            combined_log.push_str(chunk.trim_end());
-        }
+    let mut combined_log = String::with_capacity(compiler_log.len() + linked.stdout.len() + linked.stderr.len() + 2);
+    append_capped_compiler_log_into(&mut combined_log, compiler_log.as_bytes(), usize::MAX);
+    append_capped_compiler_log_into(&mut combined_log, &linked.stdout, usize::MAX);
+    append_capped_compiler_log_into(&mut combined_log, &linked.stderr, usize::MAX);
+    if combined_log.ends_with('\n') {
+        combined_log.pop();
     }
     let arena_after = mem::vm_arena_used_bytes();
-    let metrics = format!(
-        "backend=native layout={} rustc_slices={} rustc_peak_mib={} ld_slices={} ld_peak_mib={} worker_allocated_after={} arena_bytes_after={}{provenance}",
+    let mut metrics = String::new();
+    write_native_build_metrics_into(
         spec.layout.as_str(),
         rustc_slices,
-        rustc_peak >> 20,
+        rustc_peak,
         linked.slices,
-        linked.peak_bytes >> 20,
+        linked.peak_bytes,
         process::allocated(),
-        arena_after
+        arena_after,
+        &provenance,
+        &mut metrics,
     );
     if linked.fault_vector.is_some() || linked.exit_code != 0 {
         let exit_code = if linked.fault_vector.is_some() && linked.exit_code == 0 {
@@ -775,104 +774,8 @@ fn build_probe_elf64_rel(
     sym_defs: &[(&str, u8, u16, u64, u64)],
     relas: &[(u64, u32, u32, i64)],
 ) -> Vec<u8> {
-    let mut shstrtab = alloc::vec![0u8];
-    let add_str = |tab: &mut Vec<u8>, s: &str| -> u32 {
-        let off = tab.len() as u32;
-        tab.extend_from_slice(s.as_bytes());
-        tab.push(0);
-        off
-    };
-    let n_shstr = add_str(&mut shstrtab, ".shstrtab");
-    let n_str = add_str(&mut shstrtab, ".strtab");
-    let n_text = add_str(&mut shstrtab, ".text");
-    let n_rodata = add_str(&mut shstrtab, ".rodata");
-    let n_sym = add_str(&mut shstrtab, ".symtab");
-    let n_rela = add_str(&mut shstrtab, ".rela.text");
-
-    let mut strtab = alloc::vec![0u8];
-    let mut symtab = alloc::vec![0u8; 24]; // STN_UNDEF
-    for &(name, info, shndx, value, size) in sym_defs {
-        let name_off = add_str(&mut strtab, name);
-        let mut ent = [0u8; 24];
-        ent[0..4].copy_from_slice(&name_off.to_le_bytes());
-        ent[4] = info;
-        ent[6..8].copy_from_slice(&shndx.to_le_bytes());
-        ent[8..16].copy_from_slice(&value.to_le_bytes());
-        ent[16..24].copy_from_slice(&size.to_le_bytes());
-        symtab.extend_from_slice(&ent);
-    }
-
-    let mut rela_bytes = Vec::with_capacity(relas.len() * 24);
-    for &(r_offset, sym_idx, r_type, r_addend) in relas {
-        let r_info = ((sym_idx as u64) << 32) | (r_type as u64);
-        rela_bytes.extend_from_slice(&r_offset.to_le_bytes());
-        rela_bytes.extend_from_slice(&r_info.to_le_bytes());
-        rela_bytes.extend_from_slice(&r_addend.to_le_bytes());
-    }
-
-    let mut out = alloc::vec![0u8; 64];
-    let append_sec = |buf: &mut Vec<u8>, data: &[u8], align: usize| -> u64 {
-        while !buf.len().is_multiple_of(align) {
-            buf.push(0);
-        }
-        let off = buf.len() as u64;
-        buf.extend_from_slice(data);
-        off
-    };
-    let off_shstr = append_sec(&mut out, &shstrtab, 1);
-    let off_str = append_sec(&mut out, &strtab, 1);
-    let off_text = append_sec(&mut out, text, 16);
-    let off_rodata = append_sec(&mut out, rodata, 8);
-    let off_sym = append_sec(&mut out, &symtab, 8);
-    let off_rela = append_sec(&mut out, &rela_bytes, 8);
-    while !out.len().is_multiple_of(8) {
-        out.push(0);
-    }
-    let shoff = out.len() as u64;
-
-    let push_shdr = |buf: &mut Vec<u8>,
-                     sh_name: u32,
-                     sh_type: u32,
-                     sh_flags: u64,
-                     sh_offset: u64,
-                     sh_size: u64,
-                     sh_link: u32,
-                     sh_info: u32,
-                     sh_addralign: u64,
-                     sh_entsize: u64| {
-        let mut sh = [0u8; 64];
-        sh[0..4].copy_from_slice(&sh_name.to_le_bytes());
-        sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
-        sh[8..16].copy_from_slice(&sh_flags.to_le_bytes());
-        sh[24..32].copy_from_slice(&sh_offset.to_le_bytes());
-        sh[32..40].copy_from_slice(&sh_size.to_le_bytes());
-        sh[40..44].copy_from_slice(&sh_link.to_le_bytes());
-        sh[44..48].copy_from_slice(&sh_info.to_le_bytes());
-        sh[48..56].copy_from_slice(&sh_addralign.to_le_bytes());
-        sh[56..64].copy_from_slice(&sh_entsize.to_le_bytes());
-        buf.extend_from_slice(&sh);
-    };
-
-    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0); // [0] NULL
-    push_shdr(&mut out, n_shstr, 3, 0, off_shstr, shstrtab.len() as u64, 0, 0, 1, 0); // [1] .shstrtab
-    push_shdr(&mut out, n_str, 3, 0, off_str, strtab.len() as u64, 0, 0, 1, 0); // [2] .strtab
-    push_shdr(&mut out, n_text, 1, 0x6, off_text, text.len() as u64, 0, 0, 16, 0); // [3] .text
-    push_shdr(&mut out, n_rodata, 1, 0x2, off_rodata, rodata.len() as u64, 0, 0, 8, 0); // [4] .rodata
-    push_shdr(&mut out, n_sym, 2, 0, off_sym, symtab.len() as u64, 2, 1, 8, 24); // [5] .symtab
-    push_shdr(&mut out, n_rela, 4, 0, off_rela, rela_bytes.len() as u64, 5, 3, 8, 24); // [6] .rela.text
-
-    out[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-    out[4] = 2; // ELFCLASS64
-    out[5] = 1; // ELFDATA2LSB
-    out[6] = 1; // EV_CURRENT
-    out[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
-    out[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-    out[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    out[40..48].copy_from_slice(&shoff.to_le_bytes());
-    out[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    out[60..62].copy_from_slice(&7u16.to_le_bytes()); // e_shnum
-    out[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+    let mut out = Vec::new();
+    build_probe_elf64_rel_into(text, rodata, sym_defs, relas, &mut out);
     out
 }
 
@@ -1076,14 +979,8 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         .linked_bins
         .first()
         .ok_or_else(|| String::from("pipeline produced no linked binary"))?;
-    let elf_bytes = store
-        .get_verified(&bin1.cache_key)
-        .map_err(|_| String::from("linked ELF integrity check failed"))?
-        .ok_or_else(|| String::from("linked ELF missing from artifact store"))?
-        .bytes
-        .clone();
-
-    // Execute the freshly linked static ELF64 binary directly inside a real Ring-3 HeadlessProcess.
+    // Execute the freshly linked static ELF64 binary directly inside a real Ring-3 HeadlessProcess
+    // without cloning the ELF vector.
     let worker_cfg = WorkerConfig {
         args: alloc::vec![String::from("pipe-app")],
         env: Vec::new(),
@@ -1093,8 +990,14 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         time_budget_ns: 5_000_000_000,
         depth: 0,
     };
-    let proc = HeadlessProcess::load(&elf_bytes, worker_cfg)
-        .map_err(|e| format!("Ring-3 load failed: {e}"))?;
+    let proc = {
+        let elf_entry = store
+            .get_verified(&bin1.cache_key)
+            .map_err(|_| String::from("linked ELF integrity check failed"))?
+            .ok_or_else(|| String::from("linked ELF missing from artifact store"))?;
+        HeadlessProcess::load(&elf_entry.bytes, worker_cfg)
+            .map_err(|e| format!("Ring-3 load failed: {e}"))?
+    };
     let (outcome, _ws) = cranos_runtime::drive(
         worker::run_loaded_worker(proc, Workspace::default()),
         || {

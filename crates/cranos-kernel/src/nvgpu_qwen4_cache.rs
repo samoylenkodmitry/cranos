@@ -146,8 +146,8 @@ impl ExpertCacheBuildJob {
     ) -> Result<Self, String> {
         let n_layers = model.layers.len().min(MAX_LAYERS);
         let mut layer_bucket = [u8::MAX; MAX_LAYERS];
-        let mut buckets: Vec<CacheBucketState> = Vec::new();
-        let mut meta: Vec<BucketQuantMeta> = Vec::new();
+        let mut buckets: Vec<CacheBucketState> = Vec::with_capacity(4);
+        let mut meta: Vec<BucketQuantMeta> = Vec::with_capacity(4);
         let mut supported_layers = 0usize;
 
         for il in 0..n_layers {
@@ -191,7 +191,9 @@ impl ExpertCacheBuildJob {
                     u_off,
                     d_off,
                 });
-                buckets.push(CacheBucketState::new(stride, vec![il]));
+                let mut layers_vec = Vec::with_capacity(n_layers.saturating_sub(il));
+                layers_vec.push(il);
+                buckets.push(CacheBucketState::new(stride, layers_vec));
                 layer_bucket[il] = bi as u8;
             }
         }
@@ -220,16 +222,32 @@ impl ExpertCacheBuildJob {
         };
 
         if supported_layers > 0 && solo_budget_bytes >= (8 << 20) {
-            let classes: Vec<PartClass> = buckets
-                .iter()
-                .map(|b| PartClass {
-                    parts: b.layers.len() * model.config.n_experts,
-                    part_bytes: b.stride,
-                })
-                .collect();
-            let solo_slot_counts = divide_parts(solo_budget_bytes, &classes);
+            let mut stack_classes = [PartClass {
+                parts: 0,
+                part_bytes: 0,
+            }; 16];
+            let heap_classes: Vec<PartClass>;
+            let classes: &[PartClass] = if buckets.len() <= stack_classes.len() {
+                for (dst, b) in stack_classes.iter_mut().zip(&buckets) {
+                    *dst = PartClass {
+                        parts: b.layers.len() * model.config.n_experts,
+                        part_bytes: b.stride,
+                    };
+                }
+                &stack_classes[..buckets.len()]
+            } else {
+                heap_classes = buckets
+                    .iter()
+                    .map(|b| PartClass {
+                        parts: b.layers.len() * model.config.n_experts,
+                        part_bytes: b.stride,
+                    })
+                    .collect();
+                &heap_classes
+            };
+            let solo_slot_counts = divide_parts(solo_budget_bytes, classes);
             slot_counts = if budget_bytes >= (8 << 20) {
-                divide_parts(budget_bytes, &classes)
+                divide_parts(budget_bytes, classes)
             } else {
                 vec![0; buckets.len()]
             };

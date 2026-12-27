@@ -1,14 +1,15 @@
-//! Assemble x86-64 text sections for hosted Cranelift.
-//! Local PC-relative references are resolved in place; cross-section and external
-//! RIP-relative / branch references emit ELF `R_X86_64_PC32` / `R_X86_64_PLT32`
-//! relocations. Absolute fixups remain rejected.
+// Assemble x86-64 text sections for hosted Cranelift.
+// Local PC-relative references are resolved in place; cross-section and external
+// RIP-relative / branch references emit ELF `R_X86_64_PC32` / `R_X86_64_PLT32`
+// relocations. Absolute fixups remain rejected.
+#![forbid(unsafe_code)]
+
 use asm_kit::{Arch, Assembler, RelocKind, ResourceLimits};
 use object::write::{Object, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
     SymbolScope, elf,
 };
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -19,42 +20,111 @@ const MAX_STMTS_PER_LINE: usize = 16;
 const MAX_SECTION_STACK: usize = 64;
 const MAX_ALIGN: u32 = 4096;
 const EXT_TAIL_PAD: usize = 132;
+const BATCH_FLUSH_BYTES: usize = 32 * 1024;
 const RESERVED: &str = "__cranos_asm_";
 const END: &str = "__cranos_asm_end_";
 const LOCAL: &str = "__cranos_asm_num_";
 const TAIL: &str = "__cranos_asm_tail_";
 
+// Reusable scratch buffers for `assemble_into` to avoid repeated heap allocations
+// across assembly invocations.
+#[derive(Default)]
+pub struct AssembleBuffer {
+    comment_buf: String,
+    label_buf: String,
+    ref_buf: String,
+    batch_buf: String,
+    patch_buf: Vec<u8>,
+}
+
+impl AssembleBuffer {
+    // Creates an empty reusable buffer set with no pre-allocated capacity.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[inline]
+fn lower_ascii_into<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > N {
+        return None;
+    }
+    for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    core::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+#[inline]
+fn strip_line_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            return raw[..i].trim();
+        }
+        i += 1;
+    }
+    raw.trim()
+}
+
+#[inline]
 fn name(s: &str) -> Result<&str, String> {
     let s = s.trim();
-    if s.is_empty()
+    let bytes = s.as_bytes();
+    if bytes.is_empty()
         || s.starts_with(RESERVED)
-        || s.starts_with(|c: char| c.is_ascii_digit())
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b))
+        || bytes[0].is_ascii_digit()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
     {
         return Err("invalid symbol".into());
     }
     Ok(s)
 }
 
+#[inline]
+fn is_valid_symbol_name(s: &str) -> bool {
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && !s.starts_with(RESERVED)
+        && !bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+}
+
+#[inline]
 fn numeric_label(s: &str) -> Option<u32> {
     let s = s.trim();
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
     s.parse().ok()
 }
 
+#[inline]
 fn numeric_ref(token: &str) -> Option<(u32, bool)> {
-    let (digits, forward) = if let Some(d) = token.strip_suffix('f') {
-        (d, true)
-    } else {
-        (token.strip_suffix('b')?, false)
+    let bytes = token.as_bytes();
+    let (&last, prefix) = bytes.split_last()?;
+    let forward = match last {
+        b'f' => true,
+        b'b' => false,
+        _ => return None,
     };
-    Some((numeric_label(digits)?, forward))
+    if prefix.is_empty() || !prefix.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let digits = &token[..prefix.len()];
+    Some((digits.parse().ok()?, forward))
 }
 
+#[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
 }
@@ -67,7 +137,7 @@ struct Text<'a> {
     sized: BTreeSet<&'a str>,
     numeric_counts: BTreeMap<u32, usize>,
     pending_forward: BTreeMap<u32, usize>,
-    candidate_externals: BTreeSet<String>,
+    candidate_externals: BTreeSet<&'a str>,
 }
 
 impl Default for Text<'_> {
@@ -116,11 +186,17 @@ impl Text<'_> {
         occ
     }
 
-    fn resolve_numeric_refs<'a>(&mut self, args: &'a str) -> Result<Cow<'a, str>, &'static str> {
+    // Resolves `Nf`/`Nb` numeric label references into `out` when present.
+    // Returns `Ok(true)` if `out` was populated, `Ok(false)` if `args` needed no rewriting.
+    fn resolve_numeric_refs_into(
+        &mut self,
+        args: &str,
+        out: &mut String,
+    ) -> Result<bool, &'static str> {
         let bytes = args.as_bytes();
         let mut i = 0;
         let mut copied = 0;
-        let mut out = String::new();
+        let mut rewritten = false;
         while i < bytes.len() {
             if !is_word_byte(bytes[i]) {
                 i += 1;
@@ -144,28 +220,50 @@ impl Text<'_> {
                 }
                 count
             };
-            if out.is_empty() {
-                out.reserve(args.len() + 32);
+            if !rewritten {
+                out.clear();
+                let need = args.len() + 32;
+                if out.capacity() < need {
+                    out.reserve(need - out.len());
+                }
+                rewritten = true;
             }
             out.push_str(&args[copied..start]);
             let _ = write!(out, "{LOCAL}{n}_{occ}");
             copied = i;
         }
-        if copied == 0 {
-            Ok(Cow::Borrowed(args))
-        } else {
+        if rewritten {
             out.push_str(&args[copied..]);
-            Ok(Cow::Owned(out))
         }
+        Ok(rewritten)
     }
 }
 
-fn strip_block_comments(source: &str) -> Result<Cow<'_, str>, String> {
+#[inline]
+fn flush_batch(
+    encoder: &mut Assembler,
+    batch_buf: &mut String,
+    first_line: &mut usize,
+) -> Result<(), String> {
+    if batch_buf.is_empty() {
+        return Ok(());
+    }
+    let res = encoder.emit(batch_buf);
+    batch_buf.clear();
+    let line = *first_line;
+    *first_line = 0;
+    res.map(|_| ()).map_err(|e| format!("line {line}: {e}"))
+}
+
+fn strip_block_comments_into<'a>(source: &'a str, out: &'a mut String) -> Result<&'a str, String> {
     if !source.contains("/*") {
-        return Ok(Cow::Borrowed(source));
+        return Ok(source);
     }
     let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
+    out.clear();
+    if out.capacity() < source.len() {
+        out.reserve(source.len() - out.len());
+    }
     let mut i = 0;
     let mut copied = 0;
     let mut in_line = false;
@@ -215,16 +313,31 @@ fn strip_block_comments(source: &str) -> Result<Cow<'_, str>, String> {
         i += 1;
     }
     out.push_str(&source[copied..]);
-    Ok(Cow::Owned(out))
+    Ok(out.as_str())
 }
 
+// Assembles an x86-64 ELF relocatable object from `source` into a newly allocated buffer.
 pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
+    let mut buf = AssembleBuffer::new();
+    let mut out = Vec::new();
+    assemble_into(source, &mut buf, &mut out)?;
+    Ok(out)
+}
+
+// Assembles an x86-64 ELF relocatable object from `source` into `out`, reusing `buf` and `out`
+// across invocations. Output bytes are bit-identical to `assemble`.
+pub fn assemble_into(
+    source: &str,
+    buf: &mut AssembleBuffer,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     if source.len() > MAX_SOURCE {
         return Err("assembly exceeds source limit".into());
     }
-    let stripped = strip_block_comments(source)?;
-    let source = stripped.as_ref();
-    let mut sections = BTreeMap::<&str, Text>::new();
+    let source = strip_block_comments_into(source, &mut buf.comment_buf)?;
+    buf.batch_buf.clear();
+    let mut batch_line = 0usize;
+    let mut sections = BTreeMap::<&str, Text<'_>>::new();
     let mut section = ".text";
     let mut section_stack: Vec<&str> = Vec::new();
     let mut globals = BTreeSet::new();
@@ -236,18 +349,12 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     let mut total_numeric = 0usize;
     let mut intel = false;
     for (index, raw) in source.lines().enumerate() {
-        let line = raw
-            .split("//")
-            .next()
-            .unwrap()
-            .split('#')
-            .next()
-            .unwrap()
-            .trim();
+        let line = strip_line_comment(raw);
         if line.is_empty() {
             continue;
         }
-        let fail = |reason: &str| format!("line {}: {reason}", index + 1);
+        let line_no = index + 1;
+        let fail = |reason: &str| format!("line {line_no}: {reason}");
         if line.len() > 2048 || !line.is_ascii() {
             return Err(fail("expected one ASCII statement"));
         }
@@ -260,15 +367,30 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
         match op {
             ".intel_syntax" if args == "noprefix" => intel = true,
             ".att_syntax" if args.is_empty() || args == "prefix" => intel = false,
-            ".text" if args.is_empty() => section = ".text",
+            ".text" if args.is_empty() => {
+                if section != ".text" && !buf.batch_buf.is_empty() {
+                    let text = sections.entry(section).or_default();
+                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                }
+                section = ".text";
+            }
             ".section" => {
-                section = parse_text_section(args).map_err(fail)?;
+                let next = parse_text_section(args).map_err(fail)?;
+                if next != section && !buf.batch_buf.is_empty() {
+                    let text = sections.entry(section).or_default();
+                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                }
+                section = next;
             }
             ".pushsection" => {
                 if section_stack.len() >= MAX_SECTION_STACK {
                     return Err(fail("section stack overflow"));
                 }
                 let next = parse_text_section(args).map_err(fail)?;
+                if next != section && !buf.batch_buf.is_empty() {
+                    let text = sections.entry(section).or_default();
+                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                }
                 section_stack.push(section);
                 section = next;
             }
@@ -276,9 +398,14 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 if !args.is_empty() {
                     return Err(fail("unexpected popsection arguments"));
                 }
-                section = section_stack
+                let prev = section_stack
                     .pop()
                     .ok_or_else(|| fail("popsection without pushsection"))?;
+                if prev != section && !buf.batch_buf.is_empty() {
+                    let text = sections.entry(section).or_default();
+                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                }
+                section = prev;
             }
             ".balign" => {
                 let align: u32 = args
@@ -287,6 +414,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     .filter(|&n: &u32| n.is_power_of_two() && (1..=MAX_ALIGN).contains(&n))
                     .ok_or_else(|| fail("invalid alignment"))?;
                 let text = sections.entry(section).or_default();
+                flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
                 text.align = text.align.max(u64::from(align));
                 text.encoder.align(align);
             }
@@ -298,6 +426,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     .ok_or_else(|| fail("invalid alignment"))?;
                 let align = 1u32 << shift;
                 let text = sections.entry(section).or_default();
+                flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
                 text.align = text.align.max(u64::from(align));
                 text.encoder.align(align);
             }
@@ -341,8 +470,12 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 {
                     return Err(fail("expected .size symbol, .-symbol in defining section"));
                 }
+                flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                buf.label_buf.clear();
+                buf.label_buf.push_str(END);
+                buf.label_buf.push_str(id);
                 text.encoder
-                    .label(&format!("{END}{id}"))
+                    .label(&buf.label_buf)
                     .map_err(|e| fail(&e.to_string()))?;
             }
             // DWARF CFI unwind annotations are no-ops on CranOS panic=abort targets
@@ -372,15 +505,20 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     }
                     let text = sections.entry(section).or_default();
                     let occ = text.define_numeric(n);
-                    text.encoder
-                        .label(&format!("{LOCAL}{n}_{occ}"))
-                        .map_err(|e| fail(&e.to_string()))?;
+                    if buf.batch_buf.is_empty() {
+                        batch_line = line_no;
+                    }
+                    let _ = writeln!(buf.batch_buf, "{LOCAL}{n}_{occ}:");
+                    if buf.batch_buf.len() >= BATCH_FLUSH_BYTES {
+                        flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                    }
                 } else {
                     let id = name(raw_label)?;
                     if !defined.insert(id) || defined.len() + total_numeric > MAX_LABELS {
                         return Err(fail("duplicate label or too many labels"));
                     }
                     let text = sections.entry(section).or_default();
+                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
                     text.encoder.label(id).map_err(|e| fail(&e.to_string()))?;
                     text.labels.push(id);
                     text.local_labels.insert(id);
@@ -398,10 +536,23 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     if stmt.is_empty() {
                         return Err(fail("empty statement"));
                     }
-                    emit_intel_instruction(text, stmt, intel).map_err(|e| fail(&e))?;
+                    emit_intel_instruction(
+                        text,
+                        stmt,
+                        intel,
+                        line_no,
+                        &mut buf.ref_buf,
+                        &mut buf.batch_buf,
+                        &mut batch_line,
+                    )
+                    .map_err(|e| fail(&e))?;
                 }
             }
         }
+    }
+    if !buf.batch_buf.is_empty() {
+        let text = sections.entry(section).or_default();
+        flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
     }
     if defined.is_empty()
         || !globals.is_subset(&defined)
@@ -414,16 +565,16 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     }
     let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     let mut remaining = MAX_TEXT;
-    let mut symbol_ids: BTreeMap<String, SymbolId> = BTreeMap::new();
-    let mut pending_relocs: Vec<(SectionId, u64, String, i64, u32)> = Vec::new();
+    let mut symbol_ids: BTreeMap<&str, SymbolId> = BTreeMap::new();
+    let mut pending_relocs: Vec<(SectionId, u64, &str, i64, u32)> = Vec::new();
     for (section, mut text) in sections {
         if !text.pending_forward.is_empty() {
             return Err("undefined forward numeric label".into());
         }
-        let external_syms: BTreeSet<String> = text
+        let external_syms: BTreeSet<&str> = text
             .candidate_externals
             .into_iter()
-            .filter(|sym| !text.local_labels.contains(sym.as_str()))
+            .filter(|sym| !text.local_labels.contains(sym))
             .collect();
         if defined.len() + total_numeric + external_syms.len() > MAX_LABELS {
             return Err("too many labels".into());
@@ -433,7 +584,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
             text.encoder
                 .db(&[0x90; EXT_TAIL_PAD])
                 .map_err(|e| e.to_string())?;
-            for sym in &external_syms {
+            for &sym in &external_syms {
                 text.encoder.label(sym).map_err(|e| e.to_string())?;
             }
         }
@@ -447,51 +598,65 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
         if real_len == 0 || real_len > remaining {
             return Err("empty or oversized text".into());
         }
-        let mut bytes = code.bytes()[..real_len].to_vec();
-        let mut section_relocs: Vec<(u64, String, i64, u32)> = Vec::new();
-        for r in code.relocations() {
-            if r.kind != RelocKind::X86Relative {
-                return Err("unsupported assembly relocation".into());
-            }
-            if !external_syms.contains(&r.label) {
-                continue;
-            }
-            if r.size != 4 || r.offset + 4 > bytes.len() {
-                return Err("unsupported external relocation width".into());
-            }
-            let patched = i32::from_le_bytes(
-                bytes[r.offset..r.offset + 4]
-                    .try_into()
-                    .map_err(|_| "relocation slice mismatch")?,
-            ) as i64;
-            let target = i64::try_from(
-                code.label_address(&r.label)
-                    .ok_or("missing external tail label")?,
-            )
-            .map_err(|_| "external label offset overflow")?;
-            // asm-kit patched `target - (offset + 4 + trailing_bytes) + r.addend`,
-            // so `patched - target + offset` yields the exact ELF RELA addend
-            // `-(4 + trailing_bytes) + r.addend`.
-            let elf_addend = patched - target + (r.offset as i64);
-            let is_branch = (r.offset >= 1 && matches!(bytes[r.offset - 1], 0xe8 | 0xe9))
-                || (r.offset >= 2
-                    && bytes[r.offset - 2] == 0x0f
-                    && (0x80..=0x8f).contains(&bytes[r.offset - 1]));
-            let r_type = if is_branch {
-                elf::R_X86_64_PLT32
-            } else {
-                elf::R_X86_64_PC32
-            };
-            bytes[r.offset..r.offset + 4].copy_from_slice(&[0; 4]);
-            section_relocs.push((r.offset as u64, r.label.clone(), elf_addend, r_type));
-        }
-        remaining -= bytes.len();
         let sid = elf.add_section(Vec::new(), section.as_bytes().to_vec(), SectionKind::Text);
-        elf.append_section_data(sid, &bytes, text.align);
+        if external_syms.is_empty() {
+            for r in code.relocations() {
+                if r.kind != RelocKind::X86Relative {
+                    return Err("unsupported assembly relocation".into());
+                }
+            }
+            remaining -= real_len;
+            elf.append_section_data(sid, &code.bytes()[..real_len], text.align);
+        } else {
+            buf.patch_buf.clear();
+            buf.patch_buf.extend_from_slice(&code.bytes()[..real_len]);
+            let bytes = buf.patch_buf.as_mut_slice();
+            for r in code.relocations() {
+                if r.kind != RelocKind::X86Relative {
+                    return Err("unsupported assembly relocation".into());
+                }
+                let Some(&ext_label) = external_syms.get(r.label.as_str()) else {
+                    continue;
+                };
+                if r.size != 4 || r.offset + 4 > bytes.len() {
+                    return Err("unsupported external relocation width".into());
+                }
+                let patched = i32::from_le_bytes(
+                    bytes[r.offset..r.offset + 4]
+                        .try_into()
+                        .map_err(|_| "relocation slice mismatch")?,
+                ) as i64;
+                let target = i64::try_from(
+                    code.label_address(ext_label)
+                        .ok_or("missing external tail label")?,
+                )
+                .map_err(|_| "external label offset overflow")?;
+                // asm-kit patched `target - (offset + 4 + trailing_bytes) + r.addend`,
+                // so `patched - target + offset` yields the exact ELF RELA addend
+                // `-(4 + trailing_bytes) + r.addend`.
+                let elf_addend = patched - target + (r.offset as i64);
+                let is_branch = (r.offset >= 1 && matches!(bytes[r.offset - 1], 0xe8 | 0xe9))
+                    || (r.offset >= 2
+                        && bytes[r.offset - 2] == 0x0f
+                        && (0x80..=0x8f).contains(&bytes[r.offset - 1]));
+                let r_type = if is_branch {
+                    elf::R_X86_64_PLT32
+                } else {
+                    elf::R_X86_64_PC32
+                };
+                bytes[r.offset..r.offset + 4].copy_from_slice(&[0; 4]);
+                pending_relocs.push((sid, r.offset as u64, ext_label, elf_addend, r_type));
+            }
+            remaining -= bytes.len();
+            elf.append_section_data(sid, bytes, text.align);
+        }
         for id in text.labels {
             let start = code.label_address(id).ok_or("missing label")?;
             let size = if text.sized.contains(id) {
-                code.label_address(&format!("{END}{id}"))
+                buf.label_buf.clear();
+                buf.label_buf.push_str(END);
+                buf.label_buf.push_str(id);
+                code.label_address(&buf.label_buf)
                     .ok_or("missing end label")?
                     .checked_sub(start)
                     .ok_or("invalid symbol range")?
@@ -549,14 +714,11 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 section: SymbolSection::Section(sid),
                 flags,
             });
-            symbol_ids.insert(String::from(id), sym_id);
-        }
-        for (offset, label, addend, r_type) in section_relocs {
-            pending_relocs.push((sid, offset, label, addend, r_type));
+            symbol_ids.insert(id, sym_id);
         }
     }
     for (sid, offset, label, addend, r_type) in pending_relocs {
-        let sym_id = match symbol_ids.get(&label) {
+        let sym_id = match symbol_ids.get(label) {
             Some(&id) => id,
             None => {
                 let id = elf.add_symbol(Symbol {
@@ -584,47 +746,89 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    elf.write().map_err(|e| e.to_string())
+    out.clear();
+    elf.emit(out).map_err(|e| e.to_string())
 }
 
-fn emit_intel_instruction(text: &mut Text<'_>, stmt: &str, intel: bool) -> Result<(), String> {
+fn emit_intel_instruction<'a>(
+    text: &mut Text<'a>,
+    stmt: &'a str,
+    intel: bool,
+    line_no: usize,
+    ref_buf: &mut String,
+    batch_buf: &mut String,
+    batch_line: &mut usize,
+) -> Result<(), String> {
     let (op, args) = stmt.split_once(char::is_whitespace).unwrap_or((stmt, ""));
     let args = args.trim();
+    let op_bytes = op.as_bytes();
     // Only instruction lines go through the encoder's parser. Do not
     // pass directives, macros, data definitions or nested expressions.
     if !intel
-        || !op.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !op.bytes().all(|b| b.is_ascii_alphanumeric())
-        || matches!(
-            op.to_ascii_lowercase().as_str(),
-            "db" | "dw" | "dd" | "dq" | "times" | "org" | "equ" | "align"
-        )
+        || op_bytes.is_empty()
+        || !op_bytes[0].is_ascii_alphabetic()
+        || !op_bytes.iter().all(u8::is_ascii_alphanumeric)
         || args.contains([':', '(', ')', '\\', '"', '\'', '%', '=', '{', '}'])
     {
         return Err("expected Intel instruction or supported directive".into());
     }
-    let resolved = text.resolve_numeric_refs(args).map_err(String::from)?;
-    record_pc_rel_external_candidate(text, op, &resolved);
-    if let Some(bytes) = fma4(op, &resolved).map_err(String::from)? {
-        text.encoder.db(&bytes)
-    } else if let Some((bytes, len)) = system_op(op, &resolved).map_err(String::from)? {
-        text.encoder.db(&bytes[..len])
-    } else if matches!(resolved, Cow::Borrowed(_)) {
-        text.encoder.emit(stmt)
-    } else {
-        text.encoder.emit(&format!("{op} {resolved}"))
+    let mut op_buf = [0u8; 24];
+    let op_lo = lower_ascii_into(op, &mut op_buf).unwrap_or("");
+    if matches!(
+        op_lo,
+        "db" | "dw" | "dd" | "dq" | "times" | "org" | "equ" | "align"
+    ) {
+        return Err("expected Intel instruction or supported directive".into());
     }
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    // External symbols never start with digits or `RESERVED`, so they are always verbatim
+    // substrings of `args` (`&'a str`) even when numeric labels are also rewritten.
+    record_pc_rel_external_candidate(text, op_lo, args);
+    let rewritten = text
+        .resolve_numeric_refs_into(args, ref_buf)
+        .map_err(String::from)?;
+    let resolved_args: &str = if rewritten { ref_buf.as_str() } else { args };
+    if let Some(bytes) = fma4_lower(op_lo, resolved_args).map_err(String::from)? {
+        flush_batch(&mut text.encoder, batch_buf, batch_line)?;
+        text.encoder
+            .db(&bytes)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else if let Some((bytes, len)) =
+        system_op_lower(op_lo, resolved_args).map_err(String::from)?
+    {
+        flush_batch(&mut text.encoder, batch_buf, batch_line)?;
+        text.encoder
+            .db(&bytes[..len])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        if batch_buf.is_empty() {
+            *batch_line = line_no;
+        }
+        if !rewritten {
+            batch_buf.push_str(stmt);
+        } else {
+            batch_buf.push_str(op);
+            batch_buf.push(' ');
+            batch_buf.push_str(resolved_args);
+        }
+        batch_buf.push('\n');
+        if batch_buf.len() >= BATCH_FLUSH_BYTES {
+            flush_batch(&mut text.encoder, batch_buf, batch_line)?;
+        }
+        Ok(())
+    }
 }
 
+#[inline]
 fn is_external_symbol(tok: &str) -> bool {
-    !tok.starts_with(".L") && name(tok).is_ok() && !is_x86_register(tok)
+    !tok.starts_with(".L") && is_valid_symbol_name(tok) && !is_x86_register(tok)
 }
 
-fn is_pc_rel_branch_op(op: &str) -> bool {
+#[inline]
+fn is_pc_rel_branch_op_lower(op_lo: &str) -> bool {
     matches!(
-        op.to_ascii_lowercase().as_str(),
+        op_lo,
         "call"
             | "jmp"
             | "ja"
@@ -660,65 +864,78 @@ fn is_pc_rel_branch_op(op: &str) -> bool {
     )
 }
 
-fn is_x86_register(tok: &str) -> bool {
-    let lo = tok.to_ascii_lowercase();
-    if matches!(
-        lo.as_str(),
-        "rax"
-            | "rbx"
-            | "rcx"
-            | "rdx"
-            | "rsi"
-            | "rdi"
-            | "rbp"
-            | "rsp"
-            | "rip"
-            | "eax"
-            | "ebx"
-            | "ecx"
-            | "edx"
-            | "esi"
-            | "edi"
-            | "ebp"
-            | "esp"
-            | "eip"
-            | "ax"
-            | "bx"
-            | "cx"
-            | "dx"
-            | "si"
-            | "di"
-            | "bp"
-            | "sp"
-            | "al"
-            | "bl"
-            | "cl"
-            | "dl"
-            | "sil"
-            | "dil"
-            | "bpl"
-            | "spl"
-            | "ah"
-            | "bh"
-            | "ch"
-            | "dh"
-            | "cs"
-            | "ds"
-            | "es"
-            | "fs"
-            | "gs"
-            | "ss"
-    ) {
-        return true;
+#[inline]
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
+    } else {
+        None
     }
-    if let Some(rest) = lo.strip_prefix('r') {
-        let digits = rest.strip_suffix(['d', 'w', 'b']).unwrap_or(rest);
-        if matches!(digits.parse::<u8>(), Ok(8..=15)) {
+}
+
+fn is_x86_register(tok: &str) -> bool {
+    let mut buf = [0u8; 8];
+    if let Some(lo) = lower_ascii_into(tok, &mut buf) {
+        if matches!(
+            lo,
+            "rax"
+                | "rbx"
+                | "rcx"
+                | "rdx"
+                | "rsi"
+                | "rdi"
+                | "rbp"
+                | "rsp"
+                | "rip"
+                | "eax"
+                | "ebx"
+                | "ecx"
+                | "edx"
+                | "esi"
+                | "edi"
+                | "ebp"
+                | "esp"
+                | "eip"
+                | "ax"
+                | "bx"
+                | "cx"
+                | "dx"
+                | "si"
+                | "di"
+                | "bp"
+                | "sp"
+                | "al"
+                | "bl"
+                | "cl"
+                | "dl"
+                | "sil"
+                | "dil"
+                | "bpl"
+                | "spl"
+                | "ah"
+                | "bh"
+                | "ch"
+                | "dh"
+                | "cs"
+                | "ds"
+                | "es"
+                | "fs"
+                | "gs"
+                | "ss"
+        ) {
             return true;
+        }
+        if let Some(rest) = lo.strip_prefix('r') {
+            let digits = rest.strip_suffix(['d', 'w', 'b']).unwrap_or(rest);
+            if matches!(digits.parse::<u8>(), Ok(8..=15)) {
+                return true;
+            }
         }
     }
     for prefix in ["xmm", "ymm", "zmm", "cr", "dr", "mm", "st"] {
-        if let Some(rest) = lo.strip_prefix(prefix)
+        if let Some(rest) = strip_ascii_prefix_ignore_case(tok, prefix)
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_digit())
         {
@@ -728,9 +945,9 @@ fn is_x86_register(tok: &str) -> bool {
     false
 }
 
-fn record_pc_rel_external_candidate(text: &mut Text<'_>, op: &str, args: &str) {
-    if is_pc_rel_branch_op(op) && is_external_symbol(args) {
-        text.candidate_externals.insert(String::from(args));
+fn record_pc_rel_external_candidate<'a>(text: &mut Text<'a>, op_lo: &str, args: &'a str) {
+    if is_pc_rel_branch_op_lower(op_lo) && is_external_symbol(args) {
+        text.candidate_externals.insert(args);
         return;
     }
     let Some(open) = args.find('[') else {
@@ -753,16 +970,18 @@ fn record_pc_rel_external_candidate(text: &mut Text<'_>, op: &str, args: &str) {
         .unwrap_or(rhs.len());
     let sym = &rhs[..end];
     if is_external_symbol(sym) {
-        text.candidate_externals.insert(String::from(sym));
+        text.candidate_externals.insert(sym);
     }
 }
 
 // asm-kit 0.2.1 supports FMA3 but lacks the four-register VEX forms.
 // Keep the original operation and operand order, including for scalar
 // instructions whose upper lanes come from the first source register.
-fn fma4(op: &str, args: &str) -> Result<Option<[u8; 6]>, &'static str> {
-    let lower = op.to_ascii_lowercase();
-    let (family, ty) = lower.split_at(lower.len().saturating_sub(2));
+fn fma4_lower(lower: &str, args: &str) -> Result<Option<[u8; 6]>, &'static str> {
+    if lower.len() < 8 || !lower.starts_with("vf") {
+        return Ok(None);
+    }
+    let (family, ty) = lower.split_at(lower.len() - 2);
     let base = match family {
         "vfmadd" => 0x68,
         "vfmsub" => 0x6c,
@@ -780,8 +999,7 @@ fn fma4(op: &str, args: &str) -> Result<Option<[u8; 6]>, &'static str> {
             "sd" if base >= 0x68 => 3,
             _ => return Err("invalid FMA4 type"),
         };
-    let args = args.to_ascii_lowercase();
-    let wide = args.starts_with("ymm");
+    let wide = strip_ascii_prefix_ignore_case(args, "ymm").is_some();
     if wide && ty.starts_with('s') {
         return Err("scalar FMA4 requires XMM registers");
     }
@@ -790,7 +1008,7 @@ fn fma4(op: &str, args: &str) -> Result<Option<[u8; 6]>, &'static str> {
     let mut reg = || {
         operands
             .next()
-            .and_then(|s| s.trim().strip_prefix(prefix))
+            .and_then(|s| strip_ascii_prefix_ignore_case(s.trim(), prefix))
             .and_then(|s| s.parse::<u8>().ok())
             .filter(|&n| n < 16)
             .ok_or("expected four matching FMA4 vector registers")
@@ -813,10 +1031,9 @@ fn fma4(op: &str, args: &str) -> Result<Option<[u8; 6]>, &'static str> {
 // asm-kit 0.2.1 omits several x86-64 system and AMD SVM instructions used by the
 // bare-metal kernel (`retfq`, SVM `vmrun`/`vmmcall`/`vmload`/`vmsave`/`stgi`/`clgi`,
 // `lgdt`/`lidt`/`invlpg`, `ltr`, and `mov` to/from control registers `cr0`/`cr2`/`cr3`/`cr4`/`cr8`).
-fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
-    let lower = op.to_ascii_lowercase();
+fn system_op_lower(lower: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
     let args = args.trim();
-    match lower.as_str() {
+    match lower {
         "retfq" => {
             if !args.is_empty() {
                 return Err("retfq takes no operands");
@@ -827,7 +1044,7 @@ fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static 
             if !args.is_empty() {
                 return Err("SVM instruction takes no operands");
             }
-            let b2 = match lower.as_str() {
+            let b2 = match lower {
                 "vmmcall" => 0xd9,
                 "stgi" => 0xdc,
                 "clgi" => 0xdd,
@@ -839,7 +1056,7 @@ fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static 
             if !args.is_empty() && !args.eq_ignore_ascii_case("rax") {
                 return Err("SVM instruction expects rax or no operand");
             }
-            let b2 = match lower.as_str() {
+            let b2 = match lower {
                 "vmrun" => 0xd8,
                 "vmload" => 0xda,
                 "vmsave" => 0xdb,
@@ -848,7 +1065,7 @@ fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static 
             Ok(Some(([0x0f, 0x01, b2, 0, 0, 0, 0, 0, 0], 3)))
         }
         "lgdt" | "lidt" | "invlpg" => {
-            let ext = match lower.as_str() {
+            let ext = match lower {
                 "lgdt" => 2u8,
                 "lidt" => 3u8,
                 "invlpg" => 7u8,
@@ -880,8 +1097,10 @@ fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static 
     }
 }
 
+#[inline]
 fn gpr64(s: &str) -> Option<u8> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; 4];
+    match lower_ascii_into(s.trim(), &mut buf)? {
         "rax" => Some(0),
         "rcx" => Some(1),
         "rdx" => Some(2),
@@ -902,8 +1121,10 @@ fn gpr64(s: &str) -> Option<u8> {
     }
 }
 
+#[inline]
 fn gpr16(s: &str) -> Option<u8> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; 4];
+    match lower_ascii_into(s.trim(), &mut buf)? {
         "ax" => Some(0),
         "cx" => Some(1),
         "dx" => Some(2),
@@ -924,8 +1145,10 @@ fn gpr16(s: &str) -> Option<u8> {
     }
 }
 
+#[inline]
 fn gpr32(s: &str) -> Option<u8> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; 4];
+    match lower_ascii_into(s.trim(), &mut buf)? {
         "eax" => Some(0),
         "ecx" => Some(1),
         "edx" => Some(2),
@@ -946,14 +1169,19 @@ fn gpr32(s: &str) -> Option<u8> {
     }
 }
 
+#[inline]
 fn seg_reg(s: &str) -> Option<u8> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "es" => Some(0),
-        "cs" => Some(1),
-        "ss" => Some(2),
-        "ds" => Some(3),
-        "fs" => Some(4),
-        "gs" => Some(5),
+    let b = s.trim().as_bytes();
+    if b.len() != 2 {
+        return None;
+    }
+    match (b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()) {
+        (b'e', b's') => Some(0),
+        (b'c', b's') => Some(1),
+        (b's', b's') => Some(2),
+        (b'd', b's') => Some(3),
+        (b'f', b's') => Some(4),
+        (b'g', b's') => Some(5),
         _ => None,
     }
 }
@@ -1014,13 +1242,18 @@ fn encode_mov_sreg(args: &str) -> Result<Option<([u8; 9], usize)>, &'static str>
     }
 }
 
+#[inline]
 fn control_reg(s: &str) -> Option<u8> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "cr0" => Some(0),
-        "cr2" => Some(2),
-        "cr3" => Some(3),
-        "cr4" => Some(4),
-        "cr8" => Some(8),
+    let b = s.trim().as_bytes();
+    if b.len() != 3 || !b[0].eq_ignore_ascii_case(&b'c') || !b[1].eq_ignore_ascii_case(&b'r') {
+        return None;
+    }
+    match b[2] {
+        b'0' => Some(0),
+        b'2' => Some(2),
+        b'3' => Some(3),
+        b'4' => Some(4),
+        b'8' => Some(8),
         _ => None,
     }
 }
@@ -1085,16 +1318,21 @@ fn encode_0f01_mem(ext: u8, raw_args: &str) -> Result<([u8; 9], usize), &'static
     Ok((out, n))
 }
 
+#[inline]
+fn is_cr_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 2
+        && b[0].eq_ignore_ascii_case(&b'c')
+        && b[1].eq_ignore_ascii_case(&b'r')
+        && b[2..].iter().all(u8::is_ascii_digit)
+}
+
 fn encode_mov_cr(args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
     let Some((dst, src)) = args.split_once(',') else {
         return Ok(None);
     };
     let dst = dst.trim();
     let src = src.trim();
-    let is_cr_like = |s: &str| {
-        let lo = s.to_ascii_lowercase();
-        lo.starts_with("cr") && lo.len() > 2 && lo[2..].bytes().all(|b| b.is_ascii_digit())
-    };
     if !is_cr_like(dst) && !is_cr_like(src) {
         return Ok(None);
     }

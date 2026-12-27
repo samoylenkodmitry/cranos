@@ -8,7 +8,6 @@
 //!   gives each of them to a FAT volume with enough space while the desktop goes on. See [`poll`].
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -21,6 +20,10 @@ use cranos_runtime::capture_storage::{
     classify_capture_file, is_safe_capture_filename,
 };
 use cranos_runtime::host_desktop::DesktopPixelFormat;
+use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
+    format_capture_limit_err, join_slash_into, write_vr_capture_filename_into,
+};
+use cranos_runtime::live_surface_batch::write_hex_lower;
 use cranos_runtime::vr_host_hotpath::{
     AnnexBCodec, ends_with_ascii_ignore_case, inspect_annex_b_bitstream, write_capture_answer_json,
     write_capture_list_json, write_capture_retry_all_json,
@@ -29,7 +32,7 @@ use cranos_runtime::work_state::{SaveToken, WorkState};
 use cranvr_host_core::{
     CutoutOutput, Mp4Summary, Mp4VideoCodec, Mp4Writer, PackedImage, PixelFormat, cut_from_packed,
 };
-use cranvr_proto::identity::{Identity, KEY_LEN, from_hex, to_hex};
+use cranvr_proto::identity::{Identity, KEY_LEN, from_hex};
 use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureEvent};
 use cranvr_proto::wire::Codec;
 
@@ -105,7 +108,7 @@ pub fn load_paired_keys() -> Vec<[u8; KEY_LEN]> {
 pub fn save_paired_keys(keys: &[[u8; KEY_LEN]]) {
     let mut text = String::with_capacity(keys.len().saturating_mul(KEY_LEN * 2 + 1));
     for key in keys {
-        text.push_str(&to_hex(key));
+        write_hex_lower(&mut text, key);
         text.push('\n');
     }
     match fat32::save(PAIRED_ESP_PATH, text.as_bytes()) {
@@ -129,15 +132,15 @@ fn store_lock() -> MutexGuard<'static, CaptureStore> {
 }
 
 fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
-    if let Some(at) = crate::local_time::now().filter(|at| at.year >= 2020) {
-        format!(
-            "{prefix}-{:04}-{:02}-{:02}-{:02}{:02}{:02}-{seq:03}.{ext}",
-            at.year, at.month, at.day, at.hour, at.minute, at.second
-        )
+    let at = crate::local_time::now();
+    let ms = if at.as_ref().is_some_and(|dt| dt.year >= 2020) {
+        0
     } else {
-        let ms = cpu::now_nanos() / 1_000_000;
-        format!("{prefix}-t{ms:09}-{seq:03}.{ext}")
-    }
+        cpu::now_nanos() / 1_000_000
+    };
+    let mut out = String::with_capacity(prefix.len() + ext.len() + 26);
+    write_vr_capture_filename_into(&mut out, prefix, ext, seq, at, ms);
+    out
 }
 
 /// Adds the pictures and the recordings of the disks to the list. Only a remote request needs the list. The
@@ -150,9 +153,10 @@ fn ensure_hydrated() {
     roots.push(String::from("/esp/CRANOS"));
 
     let mut discovered = Vec::new();
-    for root in roots {
+    let mut dir = String::with_capacity(96);
+    for root in &roots {
         for (subdir, is_video_dir) in [(SCREENSHOTS_SUBDIR, false), (RECORDINGS_SUBDIR, true)] {
-            let dir = format!("{root}/{subdir}");
+            join_slash_into(&mut dir, root, subdir);
             let Ok(items) = fat32::list_dir(&dir) else {
                 continue;
             };
@@ -163,7 +167,8 @@ fn ensure_hydrated() {
                 let Some((kind, content_type)) = classify_capture_file(&name, is_video_dir) else {
                     continue;
                 };
-                let full_path = format!("{dir}/{name}");
+                let mut full_path = String::with_capacity(dir.len() + 1 + name.len());
+                join_slash_into(&mut full_path, &dir, &name);
                 discovered.push((name, kind, content_type, size as usize, full_path));
             }
         }
@@ -227,7 +232,7 @@ struct Job {
 impl Job {
     /// Gives the file to the writer of the volume.
     fn write(&mut self, mut target: CaptureTarget) -> Result<Option<String>, &'static str> {
-        target.full_path = format!("{}/{}", target.full_dir, self.name);
+        join_slash_into(&mut target.full_path, &target.full_dir, &self.name);
         let number = fat32::save_new(&target.full_path, Arc::clone(&self.bytes), target.min_free_reserve)?;
         self.step = Step::Write(number, target);
         Ok(None)
@@ -455,24 +460,32 @@ pub fn read_capture(name: &str) -> Option<(&'static str, Arc<Vec<u8>>)> {
         return None;
     }
     ensure_hydrated();
-    let (content_type, cached, persisted_path, size_bytes) = {
+    enum CaptureLookup {
+        Cached(&'static str, Arc<Vec<u8>>),
+        Disk(&'static str, String, usize),
+    }
+    let found = {
         let st = store_lock();
         let entry = st.find_by_name(clean)?;
-        (
-            entry.content_type,
-            entry.bytes.clone(),
-            entry.persisted_path.clone(),
-            entry.size_bytes,
-        )
+        if let Some(bytes) = entry.bytes.as_ref() {
+            CaptureLookup::Cached(entry.content_type, Arc::clone(bytes))
+        } else {
+            CaptureLookup::Disk(
+                entry.content_type,
+                entry.persisted_path.clone()?,
+                entry.size_bytes,
+            )
+        }
     };
-    if let Some(bytes) = cached {
-        return Some((content_type, bytes));
+    match found {
+        CaptureLookup::Cached(content_type, bytes) => Some((content_type, bytes)),
+        CaptureLookup::Disk(content_type, path, size_bytes) => {
+            let limit = size_bytes.max(1).min(MAX_SINGLE_CAPTURE_BYTES);
+            fat32::read_complete(&path, limit)
+                .ok()
+                .map(|bytes| (content_type, Arc::new(bytes)))
+        }
     }
-    let path = persisted_path?;
-    let limit = size_bytes.max(1).min(MAX_SINGLE_CAPTURE_BYTES);
-    fat32::read_complete(&path, limit)
-        .ok()
-        .map(|bytes| (content_type, Arc::new(bytes)))
 }
 
 pub fn capture_count() -> usize {
@@ -787,9 +800,8 @@ impl BareMetalClientCaptureReceiver {
                 if expected == 0 || expected > MAX_SINGLE_CAPTURE_BYTES {
                     return Some(ClientCaptureNotice::Error {
                         kind,
-                        message: format!(
-                            "Headset capture exceeds {} MiB limit.",
-                            MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024)
+                        message: format_capture_limit_err(
+                            MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024),
                         ),
                     });
                 }

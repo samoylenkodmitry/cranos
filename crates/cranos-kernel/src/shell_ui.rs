@@ -4,6 +4,7 @@
 //! kernel. Each part reads `UiShared` while it composes and compares `rev`, so it follows
 //! each `UiShared::notify`.
 
+use alloc::borrow::Cow;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -22,6 +23,11 @@ use cranos_runtime::compose_shell_files_hotpath::{
 };
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
 use cranos_runtime::hotkeys::HotkeyAction;
+use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
+    shell_banner_rows, shell_battery_level_index, shell_wallpaper_band_rows,
+    write_numbered_program_name_into, write_shell_ram_programs_warning_into,
+    write_shell_unsaved_files_warning_into, write_shortcut_modifiers_into,
+};
 use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
 use cranos_runtime::ui_frame_hotpath::{
     ModelActivityKind, workspace_number_str, write_guest_name_into, write_keyboard_pill_into,
@@ -170,10 +176,14 @@ impl Front {
     }
 
     fn name(&self) -> String {
+        self.name_cow().into_owned()
+    }
+
+    fn name_cow(&self) -> Cow<'_, str> {
         match self {
-            Self::Desktop => String::from("Desktop"),
-            Self::Builtin(id) => window_name(*id),
-            Self::Guest(_, name) | Self::Native(name) => name.clone(),
+            Self::Desktop => Cow::Borrowed("Desktop"),
+            Self::Builtin(id) => Cow::Owned(window_name(*id)),
+            Self::Guest(_, name) | Self::Native(name) => Cow::Borrowed(name.as_str()),
         }
     }
 }
@@ -206,7 +216,7 @@ fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
         x += width;
     };
     add(Slot::Own(BarMenu::System), String::new());
-    let front_name = front.name();
+    let front_name = front.name_cow();
     let mut name = String::with_capacity(front_name.len().min(36) + 3);
     write_truncated_bar_title_into(&mut name, &front_name, 32);
     add(Slot::Own(BarMenu::App), name);
@@ -370,7 +380,7 @@ fn link_symbol(link: Option<&crate::net::DesktopLink>) -> Symbol {
 fn battery_look(supply: Supply, battery: &Battery) -> (Symbol, Option<Color>) {
     let symbol = match battery.flow {
         Flow::Charging => Symbol::BatteryCharging,
-        _ => Symbol::Battery((battery.percent + 12) / 25),
+        _ => Symbol::Battery(shell_battery_level_index(battery.percent)),
     };
     (symbol, (!supply.plugged && battery.percent <= battery::LOW[0]).then(|| palette().red))
 }
@@ -1058,11 +1068,7 @@ fn host_entries(
 fn shortcut_hint(shortcut: cranpose::menu_host::KeyShortcut) -> String {
     let m = shortcut.modifiers;
     let mut out = String::with_capacity(24);
-    for (held, name) in [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+"), (m.meta, "Super+")] {
-        if held {
-            out.push_str(name);
-        }
-    }
+    write_shortcut_modifiers_into(&mut out, m.ctrl, m.alt, m.shift, m.meta);
     let _ = write!(out, "{:?}", shortcut.key);
     out
 }
@@ -1403,38 +1409,15 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
     let programs = crate::vm_snapshot_host::only_in_ram();
     if !programs.is_empty() {
         let mut line = String::with_capacity(64 + programs.len() * 16);
-        for (i, name) in programs.iter().enumerate() {
-            if i > 0 {
-                line.push_str(", ");
-            }
-            line.push_str(name);
-        }
-        line.push_str(" will start new, because no disk has a place for the memory.");
+        write_shell_ram_programs_warning_into(&mut line, &programs);
         push_lost(&line);
     }
     let files = shared.borrow().editor.files_in_memory();
-    if let Some((first, more)) = files.split_first() {
+    if let Some((first, _)) = files.split_first() {
         let mut line = String::with_capacity(96 + first.len());
-        line.push_str(AppId::Editor.name());
-        line.push_str(" keeps files only until the restart. You will lose ");
-        match more.len() {
-            0..=2 => {
-                for (i, name) in files.iter().enumerate() {
-                    if i > 0 {
-                        line.push_str(", ");
-                    }
-                    line.push_str(name);
-                }
-            }
-            count => {
-                line.push_str(first);
-                line.push_str(" and ");
-                cranos_runtime::openai_sse::push_u64_dec(&mut line, count as u64);
-                line.push_str(" more files");
-            }
+        if write_shell_unsaved_files_warning_into(&mut line, AppId::Editor.name(), &files) {
+            push_lost(&line);
         }
-        line.push('.');
-        push_lost(&line);
     }
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
@@ -1655,33 +1638,36 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         rect
     };
     // A program can still show its own question, so these panels stay beside its window.
-    let ends: Vec<_> = crate::session_end::panels()
-        .into_iter()
-        .map(|(panel, view)| {
-            let mut body = String::new();
-            write_end_lines_joined_into(&view.lines, 6, &mut body);
-            let rows: usize = if body.is_empty() { 0 } else { body.split('\n').map(banner_rows).sum() };
-            (panel, Rc::new((view, body)), 64.0 + 17.0 * rows as f32 + 34.0)
-        })
-        .collect();
-    let height: f32 = ends.iter().map(|end| end.2 + 2.0 * GAP).sum();
-    let (ends_x, mut ends_y) = ends_corner(&s.desktop, height - 2.0 * GAP);
-    let usual = (ends_x, ends_y) == (x, TOP_BAR_H + 2.0 * GAP);
-    for (panel, data, height) in ends {
-        let shared = Rc::clone(shared);
-        let rect = if usual {
-            place(height)
-        } else {
-            Rect { x: ends_x, y: ends_y, width: BANNER_W, height }
-        };
-        ends_y += height + 2.0 * GAP;
-        cranpose::key(panel, move || {
-            let shared = Rc::clone(&shared);
-            let data = Rc::clone(&data);
-            Banner(end_tag(panel, "__session_end"), rect, move || {
-                EndPanel(&shared, panel, &data);
+    let end_panels = crate::session_end::panels();
+    if !end_panels.is_empty() {
+        let ends: Vec<_> = end_panels
+            .into_iter()
+            .map(|(panel, view)| {
+                let mut body = String::new();
+                write_end_lines_joined_into(&view.lines, 6, &mut body);
+                let rows: usize = if body.is_empty() { 0 } else { body.split('\n').map(banner_rows).sum() };
+                (panel, Rc::new((view, body)), 64.0 + 17.0 * rows as f32 + 34.0)
+            })
+            .collect();
+        let height: f32 = ends.iter().map(|end| end.2 + 2.0 * GAP).sum();
+        let (ends_x, mut ends_y) = ends_corner(&s.desktop, height - 2.0 * GAP);
+        let usual = (ends_x, ends_y) == (x, TOP_BAR_H + 2.0 * GAP);
+        for (panel, data, height) in ends {
+            let shared = Rc::clone(shared);
+            let rect = if usual {
+                place(height)
+            } else {
+                Rect { x: ends_x, y: ends_y, width: BANNER_W, height }
+            };
+            ends_y += height + 2.0 * GAP;
+            cranpose::key(panel, move || {
+                let shared = Rc::clone(&shared);
+                let data = Rc::clone(&data);
+                Banner(end_tag(panel, "__session_end"), rect, move || {
+                    EndPanel(&shared, panel, &data);
+                });
             });
-        });
+        }
     }
     for panel in crate::ended_programs::panels() {
         let rect = place(64.0 + 17.0 * banner_rows(&panel.text) as f32 + 34.0);
@@ -1760,7 +1746,7 @@ fn ends_corner(d: &DesktopState, height: f32) -> (f32, f32) {
 }
 
 fn banner_rows(line: &str) -> usize {
-    (parts::text_width(line, size::BODY) / (BANNER_W - 80.0)) as usize + 1
+    shell_banner_rows(parts::text_width(line, size::BODY), BANNER_W)
 }
 
 /// The panel of a program has the number of its surface in each tag.
@@ -1932,24 +1918,40 @@ pub fn guest_name(task: &V2DockTask) -> String {
 /// Programs with a unique name for each one.
 pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
     let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
-    let mut labels: Vec<String> = Vec::with_capacity(programs.len());
+    let mut inline_dups = [false; 32];
+    let mut spill_dups = if programs.len() > inline_dups.len() {
+        alloc::vec![false; programs.len()]
+    } else {
+        Vec::new()
+    };
+    let dup_slice: &mut [bool] = if spill_dups.is_empty() {
+        &mut inline_dups[..programs.len()]
+    } else {
+        &mut spill_dups
+    };
     mark_duplicate_names_in(
         &programs,
         |item| item.name.as_str(),
         |idx, dup| {
-            let item = &programs[idx];
-            if dup {
-                let mut s = String::with_capacity(item.name.len() + 24);
-                s.push_str(&item.name);
-                s.push_str(" #");
-                cranos_runtime::openai_sse::push_u64_dec(&mut s, item.status.run.unwrap_or(item.status.handle));
-                labels.push(s);
-            } else {
-                labels.push(item.name.clone());
-            }
+            dup_slice[idx] = dup;
         },
     );
-    programs.into_iter().zip(labels).collect()
+    let mut out = Vec::with_capacity(programs.len());
+    for (idx, item) in programs.into_iter().enumerate() {
+        let label = if dup_slice[idx] {
+            let mut s = String::with_capacity(item.name.len() + 24);
+            write_numbered_program_name_into(
+                &mut s,
+                &item.name,
+                item.status.run.unwrap_or(item.status.handle),
+            );
+            s
+        } else {
+            item.name.clone()
+        };
+        out.push((item, label));
+    }
+    out
 }
 
 pub fn running_programs() -> Vec<(Entry, String)> {
@@ -2011,7 +2013,7 @@ impl Drawing {
         }
         let (out, columns) = (self.pixels.as_mut_ptr() as usize, self.columns.as_mut_ptr() as usize);
         crate::smp::parallel_run(workers, &|worker, total| {
-            let (from, end) = (first + rows * worker / total, first + rows * (worker + 1) / total);
+            let (from, end) = shell_wallpaper_band_rows(first, rows, worker, total);
             // SAFETY: each worker has its own rows and its own columns, and `parallel_run` returns
             // after the last worker, while both vectors are alive.
             let (band, columns) = unsafe {

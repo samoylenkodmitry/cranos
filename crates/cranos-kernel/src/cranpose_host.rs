@@ -32,6 +32,10 @@ pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 use cranpose_ui::{Point, PointerIcon, SemanticsNode, Size};
 
 use cranos_runtime::desktop_host_openai_hotpath::{ControlOwnerKind, write_control_owner_into};
+use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
+    CranposeAsciiKey, PixelBox, clamp_window_drag_xy, clip_pixel_box, compute_window_damage_box,
+    intersect_pixel_box, map_cranpose_char_key, union_pixel_box,
+};
 use cranos_runtime::ui_frame_hotpath::clip_control_rect;
 use cranos_shell::edge;
 
@@ -286,17 +290,26 @@ impl ManagedWindow {
 
     fn damage_rect(&self, scale: f32, screen_px_w: u32, screen_px_h: u32) -> Option<PixelRect> {
         let (ow, oh) = self.outer_size();
-        let mut x0 = libm::floorf(self.outer_x * scale) as i32;
-        let mut y0 = libm::floorf(self.outer_y * scale) as i32;
-        let mut x1 = libm::ceilf((self.outer_x + ow) * scale) as i32;
-        let mut y1 = libm::ceilf((self.outer_y + oh) * scale) as i32;
-        if self.shadow {
-            x0 -= libm::ceilf(edge::LEFT * scale) as i32;
-            y0 -= libm::ceilf(edge::TOP * scale) as i32;
-            x1 += libm::ceilf(edge::RIGHT * scale) as i32;
-            y1 += libm::ceilf(edge::BOTTOM * scale) as i32;
-        }
-        clip_rect(x0, y0, x1, y1, screen_px_w, screen_px_h)
+        compute_window_damage_box(
+            self.outer_x,
+            self.outer_y,
+            ow,
+            oh,
+            self.shadow,
+            edge::LEFT,
+            edge::TOP,
+            edge::RIGHT,
+            edge::BOTTOM,
+            scale,
+            screen_px_w,
+            screen_px_h,
+        )
+        .map(|b| PixelRect {
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+        })
     }
 
     fn decor_resize_dir(&self, lx: f32, ly: f32) -> Option<WindowResizeDirection> {
@@ -352,70 +365,59 @@ fn level_rank(level: WindowLevel) -> u8 {
 }
 
 fn clip_rect(x0: i32, y0: i32, x1: i32, y1: i32, max_w: u32, max_h: u32) -> Option<PixelRect> {
-    let cx0 = x0.max(0).min(max_w as i32);
-    let cy0 = y0.max(0).min(max_h as i32);
-    let cx1 = x1.max(0).min(max_w as i32);
-    let cy1 = y1.max(0).min(max_h as i32);
-    if cx1 <= cx0 || cy1 <= cy0 {
-        None
-    } else {
-        Some(PixelRect {
-            x: cx0 as u32,
-            y: cy0 as u32,
-            width: (cx1 - cx0) as u32,
-            height: (cy1 - cy0) as u32,
-        })
-    }
+    clip_pixel_box(x0, y0, x1, y1, max_w, max_h).map(|b| PixelRect {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+    })
 }
 
 fn union_rect(acc: Option<PixelRect>, next: PixelRect) -> Option<PixelRect> {
-    if next.width == 0 || next.height == 0 {
-        return acc;
-    }
-    match acc {
-        None => Some(next),
-        Some(cur) => {
-            let x0 = cur.x.min(next.x);
-            let y0 = cur.y.min(next.y);
-            let x1 = cur
-                .x
-                .saturating_add(cur.width)
-                .max(next.x.saturating_add(next.width));
-            let y1 = cur
-                .y
-                .saturating_add(cur.height)
-                .max(next.y.saturating_add(next.height));
-            Some(PixelRect {
-                x: x0,
-                y: y0,
-                width: x1 - x0,
-                height: y1 - y0,
-            })
-        }
-    }
+    let acc_box = acc.map(|a| PixelBox {
+        x: a.x,
+        y: a.y,
+        width: a.width,
+        height: a.height,
+    });
+    union_pixel_box(
+        acc_box,
+        PixelBox {
+            x: next.x,
+            y: next.y,
+            width: next.width,
+            height: next.height,
+        },
+    )
+    .map(|b| PixelRect {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+    })
 }
 
 fn intersect_rect(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = a
-        .x
-        .saturating_add(a.width)
-        .min(b.x.saturating_add(b.width));
-    let y1 = a
-        .y
-        .saturating_add(a.height)
-        .min(b.y.saturating_add(b.height));
-    if x1 <= x0 || y1 <= y0 {
-        None
-    } else {
-        Some(PixelRect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        })
-    }
+    intersect_pixel_box(
+        PixelBox {
+            x: a.x,
+            y: a.y,
+            width: a.width,
+            height: a.height,
+        },
+        PixelBox {
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+        },
+    )
+    .map(|r| PixelRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    })
 }
 
 fn approx_pt(a: Option<Point>, b: Option<(f32, f32)>) -> bool {
@@ -772,16 +774,17 @@ impl WindowRouter {
     fn clamp_drag_position(&self, idx: usize, x: f32, y: f32) -> (f32, f32) {
         let win = &self.windows[idx];
         let (ow, _) = win.outer_size();
-        let min_y = if !win.decorations && win.level == WindowLevel::Normal {
-            self.work_area_top
-        } else {
-            0.0
-        };
-        let max_y = (self.screen_h - self.work_area_bottom - DECOR_TITLE_H).max(min_y);
-        let margin = 64.0f32.min(ow * 0.5);
-        (
-            x.clamp(-ow + margin, (self.screen_w - margin).max(0.0)),
-            y.clamp(min_y, max_y),
+        clamp_window_drag_xy(
+            x,
+            y,
+            ow,
+            win.decorations,
+            win.level == WindowLevel::Normal,
+            self.work_area_top,
+            self.work_area_bottom,
+            self.screen_w,
+            self.screen_h,
+            DECOR_TITLE_H,
         )
     }
 
@@ -1974,10 +1977,10 @@ impl CranposeHost {
             }
         }
         let win_id = win.id;
-        let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == win_id)
-        else {
+        let Some(surf_idx) = self.window_surfaces.iter().position(|(id, _)| *id == win_id) else {
             return false;
         };
+        let cached = &mut self.window_surfaces[surf_idx].1;
         if cached.width != cw || cached.height != ch {
             return false;
         }
@@ -2007,9 +2010,7 @@ impl CranposeHost {
             }
         }
 
-        let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win_id) else {
-            return false;
-        };
+        let cached = &self.window_surfaces[surf_idx].1;
         hw_fb.hide_cursor();
         let top = body_top_px.max(corner);
         let copy = |hw_fb: &mut fb::Framebuffer, x: u32, y: u32, w: u32, h: u32| {
@@ -2106,8 +2107,8 @@ impl CranposeHost {
             size: (self.width_px as f32 / scale, self.height_px as f32 / scale),
         });
 
-        let mut out = Vec::new();
-        let mut found = Vec::new();
+        let mut out = Vec::with_capacity(windows.len() * 16);
+        let mut found = Vec::with_capacity(64);
         self.shell.set_semantics_enabled(true);
         for window in windows {
             let shell = &mut self.shell;
@@ -2127,9 +2128,13 @@ impl CranposeHost {
                 for (node, mut c) in found.drain(..) {
                     let (cx, cy) = (c.x + c.w * 0.5, c.y + c.h * 0.5);
                     let on_top = router.hit_test(origin.0 + cx, origin.1 + cy) == window.root;
-                    let hits = surface.scene().hit_test(cx, cy);
                     c.reachable = on_top
-                        && (!c.clickable || hits.iter().any(|hit| hit.node_id() == node));
+                        && (!c.clickable
+                            || surface
+                                .scene()
+                                .hit_test(cx, cy)
+                                .iter()
+                                .any(|hit| hit.node_id() == node));
                     c.x += origin.0;
                     c.y += origin.1;
                     out.push(c);
@@ -2533,7 +2538,7 @@ enum LayerBuf<'a> {
 }
 
 impl<'a> LayerBuf<'a> {
-    fn empty_layer() -> crate::gpu_compositor::DesktopLayerInput<'a> {
+    const fn empty_layer() -> crate::gpu_compositor::DesktopLayerInput<'static> {
         crate::gpu_compositor::DesktopLayerInput {
             host_id: cranos_runtime::focus_contract::HostWindowId(0),
             node_id: 0,
@@ -2553,7 +2558,7 @@ impl<'a> LayerBuf<'a> {
     fn with_capacity(needed: usize) -> Self {
         if needed <= INLINE_GPU_LAYERS {
             Self::Inline {
-                buf: core::array::from_fn(|_| Self::empty_layer()),
+                buf: [const { Self::empty_layer() }; INLINE_GPU_LAYERS],
                 len: 0,
             }
         } else {
@@ -2669,50 +2674,50 @@ fn fill_clipped(
 /// and global `cranpose::menu_host::dispatch_shortcut` matching.
 pub fn keycode_to_cranpose_key(key: KeyCode) -> Option<Key> {
     Some(match key {
-        KeyCode::Char(c) => match c.to_ascii_uppercase() {
-            ' ' => Key::Spacebar,
-            'A' => Key::A,
-            'B' => Key::B,
-            'C' => Key::C,
-            'D' => Key::D,
-            'E' => Key::E,
-            'F' => Key::F,
-            'G' => Key::G,
-            'H' => Key::H,
-            'I' => Key::I,
-            'J' => Key::J,
-            'K' => Key::K,
-            'L' => Key::L,
-            'M' => Key::M,
-            'N' => Key::N,
-            'O' => Key::O,
-            'P' => Key::P,
-            'Q' => Key::Q,
-            'R' => Key::R,
-            'S' => Key::S,
-            'T' => Key::T,
-            'U' => Key::U,
-            'V' => Key::V,
-            'W' => Key::W,
-            'X' => Key::X,
-            'Y' => Key::Y,
-            'Z' => Key::Z,
-            '0' => Key::Zero,
-            '1' => Key::One,
-            '2' => Key::Two,
-            '3' => Key::Three,
-            '4' => Key::Four,
-            '5' => Key::Five,
-            '6' => Key::Six,
-            '7' => Key::Seven,
-            '8' => Key::Eight,
-            '9' => Key::Nine,
-            ',' => Key::Comma,
-            '.' => Key::Period,
-            '/' => Key::Slash,
-            '-' => Key::Minus,
-            '=' => Key::Equals,
-            _ => Key::Unknown,
+        KeyCode::Char(c) => match map_cranpose_char_key(c) {
+            CranposeAsciiKey::Unknown => Key::Unknown,
+            CranposeAsciiKey::Spacebar => Key::Spacebar,
+            CranposeAsciiKey::A => Key::A,
+            CranposeAsciiKey::B => Key::B,
+            CranposeAsciiKey::C => Key::C,
+            CranposeAsciiKey::D => Key::D,
+            CranposeAsciiKey::E => Key::E,
+            CranposeAsciiKey::F => Key::F,
+            CranposeAsciiKey::G => Key::G,
+            CranposeAsciiKey::H => Key::H,
+            CranposeAsciiKey::I => Key::I,
+            CranposeAsciiKey::J => Key::J,
+            CranposeAsciiKey::K => Key::K,
+            CranposeAsciiKey::L => Key::L,
+            CranposeAsciiKey::M => Key::M,
+            CranposeAsciiKey::N => Key::N,
+            CranposeAsciiKey::O => Key::O,
+            CranposeAsciiKey::P => Key::P,
+            CranposeAsciiKey::Q => Key::Q,
+            CranposeAsciiKey::R => Key::R,
+            CranposeAsciiKey::S => Key::S,
+            CranposeAsciiKey::T => Key::T,
+            CranposeAsciiKey::U => Key::U,
+            CranposeAsciiKey::V => Key::V,
+            CranposeAsciiKey::W => Key::W,
+            CranposeAsciiKey::X => Key::X,
+            CranposeAsciiKey::Y => Key::Y,
+            CranposeAsciiKey::Z => Key::Z,
+            CranposeAsciiKey::Zero => Key::Zero,
+            CranposeAsciiKey::One => Key::One,
+            CranposeAsciiKey::Two => Key::Two,
+            CranposeAsciiKey::Three => Key::Three,
+            CranposeAsciiKey::Four => Key::Four,
+            CranposeAsciiKey::Five => Key::Five,
+            CranposeAsciiKey::Six => Key::Six,
+            CranposeAsciiKey::Seven => Key::Seven,
+            CranposeAsciiKey::Eight => Key::Eight,
+            CranposeAsciiKey::Nine => Key::Nine,
+            CranposeAsciiKey::Comma => Key::Comma,
+            CranposeAsciiKey::Period => Key::Period,
+            CranposeAsciiKey::Slash => Key::Slash,
+            CranposeAsciiKey::Minus => Key::Minus,
+            CranposeAsciiKey::Equals => Key::Equals,
         },
         KeyCode::Enter => Key::Enter,
         KeyCode::Backspace => Key::Backspace,

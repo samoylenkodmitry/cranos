@@ -95,6 +95,7 @@ pub mod host_desktop;
 pub mod host_nvenc;
 pub mod kept_close;
 pub mod kernel_60hz_livewin_gpu_hotpath;
+pub mod kernel_60hz_pass3_compose_vr_livewin_hotpath;
 pub mod kernel_policy_endpoints_hotpath;
 pub mod kernel_prep_bulk_worker_tls_hotpath;
 pub mod kernel_adb_ui_openai_snap_hotpath;

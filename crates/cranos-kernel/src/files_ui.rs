@@ -890,21 +890,44 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
     if !files_ui_can_preview_selection(&state.selected_path, state.selection.names().len()) {
         return None;
     }
-    let path = state.selected_path.clone();
-    let entry = state.entries.iter().find(|e| path_matches_entry(&state.current_path, &e.name, &path));
+    let path = state.selected_path.as_str();
+    let entry = state
+        .entries
+        .iter()
+        .find(|e| path_matches_entry(&state.current_path, &e.name, path));
     let is_dir = found.media == MediaType::Directory;
     let category = if is_dir { "Folder" } else { found.media.category() };
-    let mut detail = String::new();
-    write_preview_detail_into(category, entry.filter(|_| !is_dir).map(|e| e.size), &mut detail);
-    let (menu_path, menu_found) = (path.clone(), found.clone());
+    let mut detail = String::with_capacity(category.len() + 24);
+    write_preview_detail_into(
+        category,
+        entry.filter(|_| !is_dir).map(|e| e.size),
+        &mut detail,
+    );
     Some(Preview {
-        name: String::from(last_name(&path)),
+        name: String::from(last_name(path)),
         kind: kind_of(found.media),
         detail,
-        text: if state.preview_path == path { state.preview_text.clone() } else { String::new() },
-        app: found.candidates.iter().find(|c| c.is_default).map_or_else(|| String::from("Choose"), |c| c.label.clone()),
-        open: act(shared, open_action(path, is_dir)),
-        other_apps: open_menu(shared, move |shared| open_with(shared, &menu_path, &menu_found, has_model)),
+        text: if state.preview_path == path {
+            state.preview_text.clone()
+        } else {
+            String::new()
+        },
+        app: found
+            .candidates
+            .iter()
+            .find(|c| c.is_default)
+            .map_or_else(|| String::from("Choose"), |c| c.label.clone()),
+        open: act(shared, open_action(String::from(path), is_dir)),
+        other_apps: open_menu(shared, move |shared| {
+            let (menu_path, menu_found) = {
+                let s = shared.0.borrow();
+                let Some(found) = s.files.intent_resolution.clone() else {
+                    return Vec::new();
+                };
+                (s.files.selected_path.clone(), found)
+            };
+            open_with(shared, &menu_path, &menu_found, has_model)
+        }),
     })
 }
 

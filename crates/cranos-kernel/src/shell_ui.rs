@@ -120,7 +120,7 @@ pub fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
 #[composable]
 pub fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
     let level = WindowLevel::Overlay;
-    let config = WindowConfig::borderless(name.clone(), place.width, place.height)
+    let config = WindowConfig::borderless(name, place.width, place.height)
         .with_position(place.x, place.y)
         .with_shadow(true)
         .with_level(level)
@@ -1343,6 +1343,7 @@ fn TilePair(left: impl Fn() + 'static, right: impl Fn() + 'static) {
 #[composable]
 fn ControlGroup(title: String, value: String, content: impl Fn() + 'static) {
     let p = palette();
+    let header = Rc::new((title, value));
     let content = Rc::new(content);
     Column(
         Modifier::empty()
@@ -1353,14 +1354,14 @@ fn ControlGroup(title: String, value: String, content: impl Fn() + 'static) {
             .padding_symmetric(10.0, space::S),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(6.0)),
         move || {
-            let (title, value) = (title.clone(), value.clone());
+            let header = Rc::clone(&header);
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Label(title.clone(), strong(p.label, size::BODY), Modifier::empty().weight(1.0));
-                    if !value.is_empty() {
-                        Text(value.clone(), Modifier::empty(), text(p.label_secondary, size::SMALL));
+                    Label(header.0.clone(), strong(p.label, size::BODY), Modifier::empty().weight(1.0));
+                    if !header.1.is_empty() {
+                        Text(header.1.clone(), Modifier::empty(), text(p.label_secondary, size::SMALL));
                     }
                 },
             );
@@ -1559,7 +1560,7 @@ fn ClipboardContainer(
     binding: cranos_runtime::surface::Binding,
 ) {
     let shared = Rc::clone(shared);
-    let label = clip.focused_label.clone();
+    let label = Rc::new(clip.focused_label.clone());
     let auto = clip.focused_policy == ClipboardPolicy::Auto;
     let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
     Row(
@@ -1570,10 +1571,10 @@ fn ClipboardContainer(
         move || {
             let p = palette();
             Column(Modifier::empty().weight(1.0), ColumnSpec::default(), {
-                let label = label.clone();
+                let label = Rc::clone(&label);
                 move || {
                     Label("Send to".into(), text(p.label_secondary, size::SMALL), Modifier::empty());
-                    Label(label.clone(), strong(p.label, size::BODY), Modifier::empty());
+                    Label((*label).clone(), strong(p.label, size::BODY), Modifier::empty());
                 }
             });
             let policy = Rc::clone(&shared);
@@ -1605,7 +1606,7 @@ fn ClipboardRow(
     let generation = entry.generation;
     let mut about = String::new();
     write_clipboard_about_into(&entry.source, &entry.mime_summary, entry.total_bytes, &mut about);
-    let preview = entry.preview;
+    let texts = Rc::new((entry.preview, about));
     let fill = if current { palette().group } else { Color::TRANSPARENT };
     Row(
         Modifier::empty()
@@ -1619,13 +1620,13 @@ fn ClipboardRow(
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let p = palette();
-            let (preview, about) = (preview.clone(), about.clone());
+            let texts = Rc::clone(&texts);
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    Label(preview.clone(), text(p.label, size::BODY), Modifier::empty());
-                    Label(about.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
+                    Label(texts.0.clone(), text(p.label, size::BODY), Modifier::empty());
+                    Label(texts.1.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
                 },
             );
             let run = Rc::clone(&shared);
@@ -1711,8 +1712,8 @@ fn Notifications(shared: &Shared, s: &UiShared) {
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
         return;
     }
-    let toast = s.desktop.toast_text.clone();
-    if !toast.is_empty() {
+    if !s.desktop.toast_text.is_empty() {
+        let toast = s.desktop.toast_text.clone();
         let height = 42.0 + 17.0 * banner_rows(&toast).min(5) as f32;
         Banner("__toast".into(), place(height), move || {
             Message(Symbol::Info, "CranOS".into(), toast.clone());
@@ -1722,8 +1723,9 @@ fn Notifications(shared: &Shared, s: &UiShared) {
     if !waiting.is_empty() {
         let height = 40.0 + 32.0 * waiting.len().min(4) as f32;
         let shared = Rc::clone(shared);
+        let waiting = Rc::new(waiting);
         Banner("__windows_launches".into(), place(height), move || {
-            WaitingApps(&shared, waiting.clone());
+            WaitingApps(&shared, Rc::clone(&waiting));
         });
     }
     if let Some(warning) = crate::svm_uefi::active_temp_disk_warning() {
@@ -1735,13 +1737,14 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         about.reserve(1 + scope.len());
         about.push(' ');
         about.push_str(&scope);
+        let copy = Rc::new((title, about));
         Banner("__windows_temp_disk".into(), place(136.0), move || {
             let shared = Rc::clone(&shared);
-            let (title, about) = (title.clone(), about.clone());
+            let copy = Rc::clone(&copy);
             Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-                let (title, about) = (title.clone(), about.clone());
+                let copy = Rc::clone(&copy);
                 Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
-                    Message(Symbol::Drive, title.clone(), about.clone());
+                    Message(Symbol::Drive, copy.0.clone(), copy.1.clone());
                 });
                 let dismiss = Rc::new(act(&shared, UiAction::DismissWindowsTempDiskWarning(id)));
                 Row(
@@ -1862,19 +1865,20 @@ fn EndedPanel(shared: &Shared, shown: &Rc<crate::ended_programs::Shown>) {
 
 #[composable]
 fn Message(symbol: Symbol, title: String, body: String) {
+    let copy = Rc::new((title, body));
     Row(
         Modifier::empty().fill_max_size().padding_symmetric(space::M, 11.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
             let p = palette();
             parts::RoundSymbol(symbol, true, 32.0);
-            let (title, body) = (title.clone(), body.clone());
+            let copy = Rc::clone(&copy);
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    Label(title.clone(), strong(p.label, size::BODY), Modifier::empty());
-                    Text(body.clone(), Modifier::empty(), text(p.label, size::BODY));
+                    Label(copy.0.clone(), strong(p.label, size::BODY), Modifier::empty());
+                    Text(copy.1.clone(), Modifier::empty(), text(p.label, size::BODY));
                 },
             );
         },
@@ -1882,7 +1886,7 @@ fn Message(symbol: Symbol, title: String, body: String) {
 }
 
 #[composable(no_skip)]
-fn WaitingApps(shared: &Shared, waiting: Vec<(cranos_runtime::win_lifecycle::RunId, String)>) {
+fn WaitingApps(shared: &Shared, waiting: Rc<Vec<(cranos_runtime::win_lifecycle::RunId, String)>>) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let shared = Rc::clone(shared);
     Column(
@@ -1895,14 +1899,14 @@ fn WaitingApps(shared: &Shared, waiting: Vec<(cranos_runtime::win_lifecycle::Run
                 _ => "CranOS prepares Windows",
             };
             Label(title.into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
-            for (run, label) in &waiting {
+            for (idx, (run, _)) in waiting.iter().enumerate() {
                 let cancel = Rc::new(act(&shared, UiAction::CancelWindowsLaunch(*run)));
-                let label = label.clone();
+                let waiting_row = Rc::clone(&waiting);
                 Row(
                     Modifier::empty().fill_max_width().height(32.0),
                     RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                     move || {
-                        Label(label.clone(), text(p.label_secondary, size::BODY), Modifier::empty().weight(1.0));
+                        Label(waiting_row[idx].1.clone(), text(p.label_secondary, size::BODY), Modifier::empty().weight(1.0));
                         let cancel = Rc::clone(&cancel);
                         PushButton(String::new(), "Cancel".into(), ButtonKind::Normal, true, move || cancel());
                     },

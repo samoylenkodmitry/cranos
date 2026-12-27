@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::guest_request::AnswerGate;
+use cranos_runtime::kernel_audio_acpi_native_hotpath::old_memory_text_height;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::old_memory::{Act, Answer, Kept, Next, OldMemory, Question, Start};
 use cranos_runtime::system_config::{container_key, container_key_eq};
@@ -48,7 +49,9 @@ pub fn programs() -> Option<Vec<Kept>> {
     let catalog = live_window::catalog();
     let kept = copies.into_iter().map(|(name, has_password)| Kept {
         label: vm_snapshot_host::program_label(&name),
-        has_files: catalog.iter().any(|one| session_end::memory_name(one) == name && one.has_persistent_home()),
+        has_files: catalog
+            .iter()
+            .any(|one| one.has_persistent_home() && session_end::memory_name(one) == name),
         has_password,
         name,
     });
@@ -132,8 +135,7 @@ pub fn answer(shared: &Shared, question: Question, answer: Answer) {
 
 /// The height of a text in a field of this width.
 fn height(line: &str, size: f32) -> f32 {
-    let lines = 1.0 + libm::floorf(cranos_shell::shell::text_width(line, size) / (WIDTH - 3.0 * space::L));
-    lines * libm::ceilf(size * 1.4)
+    old_memory_text_height(cranos_shell::shell::text_width(line, size), WIDTH, space::L, size)
 }
 
 /// The panel with the question. No key gives an answer. Escape and a click beside the panel mean "Later".

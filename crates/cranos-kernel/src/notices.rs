@@ -126,9 +126,10 @@ pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
         if y > d.screen_h - DOCK_AREA_H {
             break;
         }
-        let shared = shared.clone();
-        Banner(name.into(), place, move || {
-            let (shared, id) = (shared.clone(), text.id);
+        let shared = Rc::clone(shared);
+        let id = text.id;
+        Banner(String::from(name), place, move || {
+            let shared = Rc::clone(&shared);
             let hide = Action::new(move || {
                 let mut s = shared.borrow_mut();
                 s.desktop.notices.list.end_banner(id);
@@ -148,7 +149,11 @@ pub fn Panel(shared: &Shared, d: &DesktopState) {
         width: WIDTH,
         height: PANEL_HEIGHT.min(d.screen_h - TOP_BAR_H - DOCK_AREA_H - 2.0 * GAP),
     };
-    let notices: Vec<NoticeText> = d.notices.list.recent().map(|n| text_of(shared, n)).collect();
+    let recent = d.notices.list.recent();
+    let mut notices = Vec::with_capacity(recent.size_hint().0);
+    for n in recent {
+        notices.push(text_of(shared, n));
+    }
     let clear = Action::new(change(shared, |d| {
         d.notices.list.clear();
         d.notices.open = true;

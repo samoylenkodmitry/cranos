@@ -1,10 +1,10 @@
 //! In-kernel `WGSL -> Naga IR -> SPIR-V 1.3` parser, validator, capability policy filter,
 //! and canonical `CRNP_NAGA_V1` key generator.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_audio_acpi_native_hotpath::display_to_string;
 use cranos_runtime::wgsl_pipeline::{
     ShaderCompilePolicy, ShaderStage, WgslPipelineError, validate_entry_identifier,
     validate_spirv_binary, validate_wgsl_source,
@@ -267,7 +267,7 @@ pub(super) fn compile_wgsl_to_spirv(
         Some((naga_stage, entry)),
         &naga::back::PipelineConstants::default(),
     )
-    .map_err(|err| WgslPipelineError::WgslValidationError(format!("{err}")))?;
+    .map_err(|err| WgslPipelineError::WgslValidationError(display_to_string(&err, 64)))?;
 
     let spv_opts = spv::Options {
         lang_version: (1, 3),
@@ -279,7 +279,7 @@ pub(super) fn compile_wgsl_to_spirv(
         entry_point: String::from(entry),
     };
     let words = spv::write_vec(&eff_mod, &eff_info, &spv_opts, Some(&pipe_opts))
-        .map_err(|err| WgslPipelineError::SpirvEmitError(format!("{err}")))?;
+        .map_err(|err| WgslPipelineError::SpirvEmitError(display_to_string(&err, 64)))?;
 
     let spirv = cranos_runtime::wgpu_batch::encode_spirv_words_le(&words);
 

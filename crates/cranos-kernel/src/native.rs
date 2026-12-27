@@ -10,6 +10,7 @@ use crate::{
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::{
+    kernel_audio_acpi_native_hotpath::clamp_native_window_size,
     lifecycle::{Command, Lifecycle},
     scheduler::FrameClock,
     surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
@@ -457,10 +458,7 @@ fn resize(id: Binding, w: f32, h: f32) {
     else {
         return;
     };
-    let size = (
-        (w.round() as u32).clamp(300, 1920),
-        ((h - HEADER_H).round() as u32).clamp(120, 1080),
-    );
+    let size = clamp_native_window_size(w, h, HEADER_H);
     if v.requested.unwrap_or((v.width, v.height)) != size {
         v.requested = Some(size);
         v.channel.push(id, RESIZE, size.0, size.1, cpu::now_nanos());
@@ -499,37 +497,47 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
 #[composable(no_skip)]
 pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let windows = {
+    let mut stack_windows = [const { None }; 4];
+    let mut stack_len = 0usize;
+    let mut overflow_windows = Vec::new();
+    {
         let list = apps();
-        if !list
-            .iter()
-            .any(|app| app.process.is_some() && app.view.as_ref().is_some_and(|v| v.front.is_some()))
-        {
-            Vec::new()
-        } else {
-            list.iter()
-                .enumerate()
-                .filter_map(|(n, app)| {
-                    let v = app.view.as_ref()?;
-                    let (width, height) = v.requested.unwrap_or((v.width, v.height));
-                    Some((
-                        n,
-                        app.process.as_ref()?.adaptive,
-                        app.process.as_ref()?.services.files.is_ok(),
-                        app.life.status().handle,
-                        app.name.clone(),
-                        v.channel.id,
-                        v.focus_gen,
-                        width as f32,
-                        height as f32,
-                        v.front.clone()?,
-                        v.channel.frames,
-                    ))
-                })
-                .collect()
+        for (n, app) in list.iter().enumerate() {
+            let (Some(process), Some(v)) = (app.process.as_ref(), app.view.as_ref()) else {
+                continue;
+            };
+            let Some(front_img) = v.front.clone() else {
+                continue;
+            };
+            let (width, height) = v.requested.unwrap_or((v.width, v.height));
+            let item = (
+                n,
+                process.adaptive,
+                process.services.files.is_ok(),
+                app.life.status().handle,
+                app.name.clone(),
+                v.channel.id,
+                v.focus_gen,
+                width as f32,
+                height as f32,
+                front_img,
+                v.channel.frames,
+            );
+            if stack_len < stack_windows.len() {
+                stack_windows[stack_len] = Some(item);
+                stack_len += 1;
+            } else {
+                overflow_windows.push(item);
+            }
         }
-    };
-    for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in windows {
+    }
+    for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in
+        stack_windows
+            .into_iter()
+            .take(stack_len)
+            .flatten()
+            .chain(overflow_windows)
+    {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
             let place = first_place(100.0 + index as f32 * 50., w, h + HEADER_H);
             let state = rememberWindowStateAt(place.x, place.y, w, h + HEADER_H);

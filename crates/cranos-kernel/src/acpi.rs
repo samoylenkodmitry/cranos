@@ -1,4 +1,3 @@
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -8,6 +7,9 @@ use cranos_runtime::acpi_sleep::{
     FACS_WAKING_VECTOR_OFFSET, FACS_X_WAKING_VECTOR_OFFSET, FacsError, FacsHeader, PowerPorts,
     SleepType, WAKE_STATUS, facs_address as parse_facs_address, find_s3, find_s5, parse_facs,
     sleep_writes, validate_waking_vector,
+};
+use cranos_runtime::kernel_audio_acpi_native_hotpath::{
+    acpi_table_checksum_valid, write_acpi_invalid_rsdp_into,
 };
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     AcpiTableAuditRow, write_acpi_audit_header_into, write_acpi_audit_row_into,
@@ -235,7 +237,10 @@ pub struct PowerOff {
 
 /// Copies of the tables with the byte code of the firmware.
 pub fn code_tables() -> Vec<Vec<u8>> {
-    let mut tables: Vec<Vec<u8>> = find_table_bytes(b"DSDT").into_iter().collect();
+    let mut tables: Vec<Vec<u8>> = Vec::with_capacity(16);
+    if let Some(dsdt) = find_table_bytes(b"DSDT") {
+        tables.push(dsdt);
+    }
     tables.extend((0..64).map_while(|i| find_table_bytes_nth(b"SSDT", i)));
     tables
 }
@@ -393,11 +398,7 @@ fn verify_checksum(addr: u64, len: usize) -> bool {
         return false;
     }
     let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
-    let mut sum = 0u8;
-    for &b in slice {
-        sum = sum.wrapping_add(b);
-    }
-    sum == 0
+    acpi_table_checksum_valid(slice)
 }
 
 /// Audits all ACPI firmware tables (XSDT/RSDT) directly from physical RAM, verifying
@@ -409,7 +410,9 @@ pub fn audit_tables_report() -> String {
     }
     let rsdp1 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV1) };
     if &rsdp1.signature != b"RSD PTR " {
-        return format!("ACPI RSDP invalid signature @ {:#x}", rsdp_addr);
+        let mut out = String::with_capacity(48);
+        write_acpi_invalid_rsdp_into(&mut out, rsdp_addr);
+        return out;
     }
     let (table_addrs, table_count) = collect_table_addrs(rsdp_addr);
     let mut out = String::with_capacity(128 + table_count * 84);
@@ -543,7 +546,7 @@ pub fn parse_madt(rsdp_addr: u64) -> Option<MadtInfo> {
         core::ptr::read_unaligned((madt_addr as usize + core::mem::size_of::<SdtHeader>()) as *const u32)
     } as u64;
 
-    let mut apic_ids = Vec::new();
+    let mut apic_ids = Vec::with_capacity(32);
     let mut off = base_hdr_len;
     while off + 2 <= total_len {
         let ptr = (madt_addr as usize + off) as *const u8;

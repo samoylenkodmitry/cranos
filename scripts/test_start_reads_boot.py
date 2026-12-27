@@ -3,8 +3,8 @@
 
 CranOS keeps a list of the parts that a start reads. It writes the list beside the image and reads these parts
 ahead at the next start, see crates/cranos-runtime/src/start_reads.rs. Between two power-ons this test changes
-the disk: it puts another image under the same name, and it breaks the list. The program must show its own color
-each time, so an old list never gives old data. The test also closes a program right after its click.
+the disk: it puts another image under the same name, it breaks the list, and it forbids new files. The program must
+show its own color each time, so an old list never gives old data. The test also closes a program right after its click.
 The test runs on Linux with KVM, nested SVM and debugfs. It needs no GPU.
 """
 import argparse
@@ -26,7 +26,8 @@ from test_rust_app import Desktop
 
 START = 2048 * 512
 # The App Installer writes its images into this folder. Only the storage service reads it.
-IMAGE, LIST = "/cranos/images/first.img", "/cranos/images/first.img.reads"
+FOLDER = "/cranos/images"
+IMAGE, LIST = FOLDER + "/first.img", FOLDER + "/first.img.reads"
 READS = re.compile(r"\[start\] first picture after (\d+) ms: .*?, (\d+) reads with (\d+) KiB took (\d+) ms")
 AHEAD = re.compile(r"\[start\] (\d+) reads with (\d+) KiB came from the memory\. "
                    r"The start used (\d+) KiB in (\d+) parts of its image\.")
@@ -64,6 +65,14 @@ class Disk:
         out.unlink(missing_ok=True)
         self.run(f"dump {LIST} {out}")
         return out.read_text() if out.exists() else None
+
+    def files(self):
+        return sorted(line.split("/")[5] for line in self.run(f"ls -p {FOLDER}").splitlines() if line.startswith("/"))
+
+    def forbid_changes(self):
+        """Linux makes no new file in a folder with this flag."""
+        flags = int(re.search(r"Flags: (0x[0-9a-f]+)", self.run(f"stat {FOLDER}"))[1], 16)
+        self.run(f"set_inode_field {FOLDER} flags {flags | 0x10:#x}")
 
     def put(self, source, target):
         self.run(f"rm {target}", f"write {source} {target}")
@@ -139,7 +148,7 @@ def main():
         build_multi_image_disk([image, store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
         shutil.rmtree(tmp / "root")
         disk = Disk(tmp / "data.img", tmp)
-        disk.run("mkdir /cranos/images", f"ln /cranos/first.img {IMAGE}", "unlink /cranos/first.img")
+        disk.run(f"mkdir {FOLDER}", f"ln /cranos/first.img {IMAGE}", "unlink /cranos/first.img")
         assert disk.list() is None
 
         with Computer(tmp, args.capture, "1-no-list") as computer:
@@ -158,6 +167,7 @@ def main():
             _, ahead, _ = computer.start(COLORS[0])
             assert ahead, "a start after an early end has no data in the memory"
             print("PASS the end of a program right after its click changes nothing for the next start", flush=True)
+        assert disk.files() == [".", "..", "first.img", "first.img.reads"], disk.files()
 
         # The two images differ only in the script of the program, so its place in the list stays the same.
         disk.put(make_image(tmp, COLORS[1]), IMAGE)
@@ -173,6 +183,16 @@ def main():
                 assert reads and not ahead, (reads, ahead)
             assert disk.list().startswith("cranos start reads 1\nprogram "), "no new list replaced the broken one"
         print("PASS a start repairs a broken list", flush=True)
+
+        disk.run(f"rm {LIST}")
+        disk.forbid_changes()
+        with Computer(tmp, args.capture, "5-no-new-files") as computer:
+            for start in range(2):
+                reads, ahead, _ = computer.start(COLORS[1])
+                assert ahead >= reads * 3 // 4 if start else not ahead, (reads, ahead)
+            assert "the list of the parts is not on the disk" in computer.log.read_text(errors="replace")
+        assert disk.files() == [".", "..", "first.img"], disk.files()
+        print("PASS a program starts without a place for its list, and the memory keeps the list", flush=True)
 
 
 if __name__ == "__main__":

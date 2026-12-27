@@ -2,7 +2,7 @@
 //! capability-mediated Ring-3 GPU driver SDK (`GET /drivers/gpu/status`,
 //! `POST /drivers/gpu/probe`, `POST /drivers/gpu/reset`, Track F Stage 4 Priority #6).
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::gpu_audio_session_hotpath::{
@@ -12,9 +12,16 @@ use cranos_runtime::gpu_audio_session_hotpath::{
 };
 use cranos_runtime::gpu_driver_sdk::{
     GpuDriverHarness, GpuDriverId, GpuDriverLifecycle, GpuDriverManifest, GpuFaultReason,
-    GpuSdkProbeSummary, SimulatedGpuDevice, run_adversarial_and_recovery_probe,
+    GpuSdkError, GpuSdkProbeSummary, SimulatedGpuDevice, run_adversarial_and_recovery_probe,
 };
 use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::write_gpu_probe_invariant_err_into;
+use cranos_runtime::kernel_tail_13mod_hotpath::append_gpu_sdk_error_into;
+
+fn gpu_err_string(err: GpuSdkError) -> String {
+    let mut msg = String::with_capacity(72);
+    append_gpu_sdk_error_into(&err, &mut msg);
+    msg
+}
 
 use crate::cpu;
 use crate::sync::SpinMutex;
@@ -49,7 +56,7 @@ impl GpuDriverSdkState {
             let manifest = GpuDriverManifest::default_turing("nv_turing_ring3", digest, 1);
             let mut harness =
                 GpuDriverHarness::new(GpuDriverId(1), SimulatedGpuDevice::new_turing());
-            harness.start(manifest, now_ms).map_err(|e| e.to_string())?;
+            harness.start(manifest, now_ms).map_err(gpu_err_string)?;
             self.harness = Some(harness);
         }
         Ok(self.harness.as_mut().unwrap())
@@ -112,9 +119,11 @@ pub(crate) fn status_json() -> String {
 }
 
 pub(crate) fn probe_json() -> Result<String, String> {
-    let summary =
-        run_adversarial_and_recovery_probe(KERNEL_PROBE_ADVERSARIAL_ITERS, KERNEL_PROBE_RECOVERY_CYCLES)
-            .map_err(|e| e.to_string())?;
+    let summary = run_adversarial_and_recovery_probe(
+        KERNEL_PROBE_ADVERSARIAL_ITERS,
+        KERNEL_PROBE_RECOVERY_CYCLES,
+    )
+    .map_err(gpu_err_string)?;
     if summary.unauthorized_succeeded != 0
         || summary.leaked_vram_bytes != 0
         || summary.leaked_dma_bytes != 0
@@ -142,7 +151,7 @@ pub(crate) fn reset_json() -> Result<String, String> {
         let harness = st.ensure_harness(now_ms)?;
         let report = harness
             .fault_and_recover(GpuFaultReason::OperatorReset, now_ms)
-            .map_err(|e| e.to_string())?;
+            .map_err(gpu_err_string)?;
         let lc = harness.lifecycle();
         st.reset_runs = st.reset_runs.saturating_add(1);
         st.last_reset_flr = report.flr_count;

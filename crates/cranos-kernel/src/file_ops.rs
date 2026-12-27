@@ -225,34 +225,47 @@ fn volumes(sleep: bool) -> Vec<Volume> {
 /// Files and folders that a setting names or a running program uses.
 fn claims() -> Vec<Claim> {
     let parts = bridge::snapshot_status().partitions;
-    let vols: Vec<&str> = parts.iter().map(|part| part.vol.as_str()).collect();
+    let mut vols_stack = [""; 16];
+    let mut vols_heap = Vec::new();
+    let vols: &[&str] = if parts.len() <= vols_stack.len() {
+        for (slot, part) in vols_stack.iter_mut().zip(parts.iter()) {
+            *slot = part.vol.as_str();
+        }
+        &vols_stack[..parts.len()]
+    } else {
+        vols_heap.extend(parts.iter().map(|part| part.vol.as_str()));
+        &vols_heap
+    };
     let catalog = crate::live_window::catalog();
     let mut out = Vec::with_capacity(catalog.len().saturating_mul(2).saturating_add(8));
     for (index, entry) in catalog.iter().enumerate() {
         let folders = entry.home_dir.iter().map(String::as_str).chain(entry.mounts.iter().map(|mount| mount.host_path.as_str()));
-        out.extend(rules::needs(&entry.label, crate::live_window::is_in_use(index), entry.image(), folders, &vols));
+        out.extend(rules::needs(&entry.label, crate::live_window::is_in_use(index), entry.image(), folders, vols));
     }
     for profile in crate::system_config::profiles() {
         let folders = profile.home_dir.iter().map(String::as_str).chain(profile.mounts.iter().map(|mount| mount.host_path.as_str()));
-        out.extend(rules::needs(&profile.label, false, &profile.image, folders, &vols));
+        out.extend(rules::needs(&profile.label, false, &profile.image, folders, vols));
     }
     // A program can also have a single file open that the person handed to it.
-    let labels: Vec<_> = catalog
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| Some((crate::live_window::running_binding_for_app(index)?, entry.label.as_str())))
-        .collect();
-    let mut path_buf = String::with_capacity(64);
+    let mut path_buf = String::new();
     for used in crate::vfs_ro::guest_paths().into_iter().filter(|used| used.writable) {
-        let label = labels.iter().find(|(id, _)| *id == used.id).map_or("A program", |(_, label)| label);
+        let label = catalog
+            .iter()
+            .enumerate()
+            .find(|(index, _)| crate::live_window::running_binding_for_app(*index) == Some(used.id))
+            .map_or("A program", |(_, entry)| entry.label.as_str());
+        let need = 1 + used.vol.len() + used.path.len();
+        if path_buf.capacity() < need {
+            path_buf.reserve(64.max(need) - path_buf.len());
+        }
         write_file_ops_vol_path_into(&mut path_buf, &used.vol, &used.path);
         out.extend(rules::needs(label, true, "", [path_buf.as_str()], &[]));
     }
     let windows = "Windows";
-    out.extend(rules::needs(windows, false, DEFAULT_WIN11_IMAGE_PATH, [], &vols));
+    out.extend(rules::needs(windows, false, DEFAULT_WIN11_IMAGE_PATH, [], vols));
     match crate::svm_uefi::active_backing_mode() {
         Some(cranos_runtime::win_lifecycle::ActiveWindowsBacking::ManagedImage { image_path, .. }) => {
-            out.extend(rules::needs(windows, true, &image_path, [], &vols));
+            out.extend(rules::needs(windows, true, &image_path, [], vols));
         }
         // This Windows reads the partitions of the computer itself.
         Some(_) => out.extend(
@@ -473,6 +486,10 @@ fn known(vol: &str) -> Option<Survey> {
     WORK.lock().known.iter().find(|known| known.vol == vol)?.survey.clone().ok()
 }
 
+fn has_known_survey(vol: &str) -> bool {
+    WORK.lock().known.iter().find(|known| known.vol == vol).is_some_and(|known| known.survey.is_ok())
+}
+
 /// Local time for the Trash, as other Linux desktops write it.
 pub fn date() -> String {
     let now = crate::local_time::now().unwrap_or_else(|| DateTime::from_unix(0));
@@ -501,7 +518,8 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "ok": true }))
         }
         "access" => {
-            let mut places = Vec::new();
+            let paths_cap = json["paths"].as_array().map_or(0, Vec::len) + usize::from(json["path"].is_string());
+            let mut places = Vec::with_capacity(paths_cap);
             let mut parse_err: Option<String> = None;
             let raw_paths = json["paths"]
                 .as_array()
@@ -529,7 +547,7 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
                     if wants_look(vol) {
                         ask_look(Place::root(vol), false);
                     }
-                    (closed(vol).or_else(|| refusal(&places)), known(vol).is_some())
+                    (closed(vol).or_else(|| refusal(&places)), has_known_survey(vol))
                 }
                 Some(why) => (Some(why), true),
             };
@@ -537,12 +555,15 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
         }
         _ => {
             let text = |key: &str| json[key].as_str().map(String::from);
-            let mut paths: Vec<String> = json["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|path| path.as_str().map(String::from))
-                .collect();
+            let paths_cap = json["paths"].as_array().map_or(0, Vec::len) + usize::from(json["path"].is_string());
+            let mut paths = Vec::with_capacity(paths_cap);
+            paths.extend(
+                json["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| path.as_str().map(String::from)),
+            );
             paths.extend(text("path"));
             let ask = Ask { op: String::from(op), paths, name: text("name"), confirm: json["confirm"] == true, to: text("to"), clash: text("clash") };
             let change = ask.change(date())?;
@@ -557,7 +578,9 @@ fn status(id: u64) -> Option<serde_json::Value> {
     if let Some(report) = work.reports.iter().find(|report| report.id == id) {
         return Some(match &report.result {
             Ok(done) => {
-                let places: Vec<String> = done.places.iter().map(Place::shown).collect();
+                let places = serde_json::Value::Array(
+                    done.places.iter().map(|place| serde_json::Value::String(place.shown())).collect(),
+                );
                 // With names in `asks` the change did nothing. A new one needs the answer in `clash`.
                 let state = if done.asks.is_empty() { "done" } else { "asks" };
                 serde_json::json!({ "ok": true, "id": id, "state": state, "message": done.message, "places": places, "asks": done.asks })

@@ -9,7 +9,6 @@ pub(crate) mod direct_vfs;
 mod pool;
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -25,6 +24,7 @@ use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
     InlineHpaBuf, PageWaitsSnap, SerialChunkBuf, SmpExitStatsSnap,
 };
+use cranos_runtime::kernel_tail_13mod_hotpath::append_smp_snapshot_name_into;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::page_change::{Changes, Inside};
 use cranos_runtime::start_record::{Part, StartRecord, Step};
@@ -541,13 +541,20 @@ fn alloc_vcpu_dma_array<const N: usize>(
     Ok(pages)
 }
 
-fn ensure_vcpu_dma_pages(slot: SmpSlot, count: usize) -> Result<Vec<VcpuDmaPages>, String> {
+fn ensure_vcpu_dma_pages(slot: SmpSlot) -> Result<[VcpuDmaPages; MAX_VM_VCPUS], String> {
     match slot {
-        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
-            Ok(alloc_vcpu_dma_array(&SMP_APP_PAGES[i])?[..count].to_vec())
-        }
+        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => alloc_vcpu_dma_array(&SMP_APP_PAGES[i]),
         SmpSlot::App(_) => Err(String::from("invalid SMP app slot index")),
-        SmpSlot::GpuService => Ok(alloc_vcpu_dma_array(&SMP_SVC_PAGES)?[..count].to_vec()),
+        SmpSlot::GpuService => {
+            let mut pages = [VcpuDmaPages {
+                vmcb_pa: 0,
+                hsave_pa: 0,
+                host_vmcb_pa: 0,
+            }; MAX_VM_VCPUS];
+            pages[..GPU_SERVICE_MAX_VCPUS]
+                .copy_from_slice(&alloc_vcpu_dma_array(&SMP_SVC_PAGES)?);
+            Ok(pages)
+        }
     }
 }
 
@@ -4336,23 +4343,11 @@ unsafe fn perform_pooled_snapshot_capture(
         (dev_snap, plat)
     };
 
-    let app_key = capture_cfg.map_or_else(|| String::from("smp_app"), |c| c.app_key.clone());
+    let raw_key = capture_cfg.map_or("smp_app", |c| c.app_key.as_str());
     let image_size = platform_snap.image.size;
     let is_base_template = (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_BASE_TEMPLATE) != 0;
-    let snap_name = if is_base_template {
-        if app_key.starts_with("base:") {
-            app_key.clone()
-        } else {
-            format!("base:{app_key}")
-        }
-    } else {
-        format!("app:{app_key}")
-    };
-    let store_key = if is_base_template {
-        snap_name.clone()
-    } else {
-        app_key.clone()
-    };
+    let mut snap_name = String::with_capacity(5 + raw_key.len());
+    append_smp_snapshot_name_into(Some(raw_key), is_base_template, &mut snap_name);
     let store_home_seq = if is_base_template { 0 } else { home_write_seq };
 
     // A passed-through device could still write into the memory. No processor of the guest runs again
@@ -4396,6 +4391,11 @@ unsafe fn perform_pooled_snapshot_capture(
                     {
                         crate::gpu_bridge::parking::expect(client.grant, token);
                     }
+                    let store_key = if is_base_template {
+                        snap_name
+                    } else {
+                        String::from(raw_key)
+                    };
                     crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
                         snap,
                         key: store_key,
@@ -4437,7 +4437,7 @@ pub(crate) async fn run_smp_guest<'a>(
     if !(2..=max_vcpus).contains(&vcpu_count) {
         return Err(String::from("invalid SMP vCPU handle count"));
     }
-    let dma_pages = ensure_vcpu_dma_pages(slot, vcpu_count)?;
+    let dma_pages = ensure_vcpu_dma_pages(slot)?;
     let mode = args.reservation.take_mode();
     let pooled_slot = match (&mode, slot) {
         (ReservationMode::Pooled { active: true, .. }, SmpSlot::App(i)) => Some(i),
@@ -4575,97 +4575,102 @@ pub(crate) async fn run_smp_guest<'a>(
             crate::zygote_bridge::set_group_pooled_slot(id, Some(slot_idx));
         }
 
-        let (vcpus, init_states): (Box<[UnsafeCell<VcpuExecContext>]>, Option<Vec<InitialVcpuState>>) =
-            if let Some((ref snap, _)) = restore_bundle
-                && let Some(ref plat) = snap.manifest.platform
-            {
-                let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                let intercept_xsetbv = crate::svm::probe_host_xsave_avx().is_some();
-                let mut states = Vec::with_capacity(vcpu_count);
-                let vec: Vec<UnsafeCell<VcpuExecContext>> = (0..vcpu_count)
-                    .map(|i| {
-                        let vc_snap = snap
-                            .manifest
-                            .vcpus
-                            .get(i)
-                            .cloned()
-                            .unwrap_or_else(|| VcpuSnapshot {
-                                vcpu_id: i as u8,
-                                ..VcpuSnapshot::default()
-                            });
-                        let meta = plat.smp_vcpus.get(i);
-                        if let Some(m) = meta {
-                            shared.notify[i].ldr.store(m.lapic.ldr, Ordering::Release);
-                            shared.notify[i].restore_irr(m.irr);
-                            if m.initialized {
-                                shared.notify[i].sipi_vector.store(0, Ordering::Release);
-                            }
-                            states.push(if !m.initialized {
-                                InitialVcpuState::WaitingSipi
-                            } else {
-                                // Start every initialized vCPU Runnable so its first 1-us slice
-                                // drains IRR/timers/vcpu0 IRQs and registers its exact LAPIC timer
-                                // deadline in the pool scheduler instead of stranding in Halted.
-                                InitialVcpuState::Runnable
-                            });
-                        } else {
-                            states.push(if i == 0 {
-                                InitialVcpuState::Runnable
-                            } else {
-                                InitialVcpuState::WaitingSipi
-                            });
-                        }
-                        UnsafeCell::new(unsafe {
-                            VcpuExecContext::from_snapshot(
-                                i as u8,
-                                dma_pages[i].vmcb_pa,
-                                1,
-                                &shared,
-                                &vc_snap,
-                                meta,
-                                plat.capture_tsc,
-                                snap.manifest.tsc_hz,
-                                now_tsc,
-                                intercept_xsetbv,
-                            )
-                        })
-                    })
-                    .collect();
-                let cap_vcpu = plat
-                    .smp_vcpus
-                    .iter()
-                    .position(|m| m.capturing)
-                    .unwrap_or(0);
-                crate::kprintln!(
-                    "[vm-snapshot-smp] restoring '{}' ({} vcpus, cap_vcpu={}, pic_imr={:#x}, pic_vec={:#x}, cookie_gpa={:#x})",
-                    snap.name,
-                    vcpu_count,
-                    cap_vcpu,
-                    snap.manifest.device.pic_master_imr,
-                    snap.manifest.device.pic_master_vec,
-                    plat.cookie_gpa,
-                );
-                (vec.into_boxed_slice(), Some(states))
-            } else {
-                let vec: Vec<UnsafeCell<VcpuExecContext>> = (0..vcpu_count)
-                    .map(|i| {
-                        UnsafeCell::new(VcpuExecContext::new(
-                            i as u8,
-                            dma_pages[i].vmcb_pa,
-                            1,
-                            args.entry_gpa,
-                            args.initial_rsi,
-                            args.initial_rsp,
-                            tsc_hz,
-                        ))
-                    })
-                    .collect();
-                (vec.into_boxed_slice(), None)
-            };
+        let (vcpus, init_states): (
+            Box<[UnsafeCell<VcpuExecContext>]>,
+            Option<[InitialVcpuState; MAX_VM_VCPUS]>,
+        ) = if let Some((ref snap, _)) = restore_bundle
+            && let Some(ref plat) = snap.manifest.platform
+        {
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let intercept_xsetbv = crate::svm::probe_host_xsave_avx().is_some();
+            let mut states = [InitialVcpuState::WaitingSipi; MAX_VM_VCPUS];
+            let mut vec: Vec<UnsafeCell<VcpuExecContext>> = Vec::with_capacity(vcpu_count);
+            for i in 0..vcpu_count {
+                let vc_snap = snap
+                    .manifest
+                    .vcpus
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| VcpuSnapshot {
+                        vcpu_id: i as u8,
+                        ..VcpuSnapshot::default()
+                    });
+                let meta = plat.smp_vcpus.get(i);
+                if let Some(m) = meta {
+                    shared.notify[i].ldr.store(m.lapic.ldr, Ordering::Release);
+                    shared.notify[i].restore_irr(m.irr);
+                    if m.initialized {
+                        shared.notify[i].sipi_vector.store(0, Ordering::Release);
+                    }
+                    states[i] = if !m.initialized {
+                        InitialVcpuState::WaitingSipi
+                    } else {
+                        // Start every initialized vCPU Runnable so its first 1-us slice
+                        // drains IRR/timers/vcpu0 IRQs and registers its exact LAPIC timer
+                        // deadline in the pool scheduler instead of stranding in Halted.
+                        InitialVcpuState::Runnable
+                    };
+                } else {
+                    states[i] = if i == 0 {
+                        InitialVcpuState::Runnable
+                    } else {
+                        InitialVcpuState::WaitingSipi
+                    };
+                }
+                vec.push(UnsafeCell::new(unsafe {
+                    VcpuExecContext::from_snapshot(
+                        i as u8,
+                        dma_pages[i].vmcb_pa,
+                        1,
+                        &shared,
+                        &vc_snap,
+                        meta,
+                        plat.capture_tsc,
+                        snap.manifest.tsc_hz,
+                        now_tsc,
+                        intercept_xsetbv,
+                    )
+                }));
+            }
+            let cap_vcpu = plat
+                .smp_vcpus
+                .iter()
+                .position(|m| m.capturing)
+                .unwrap_or(0);
+            crate::kprintln!(
+                "[vm-snapshot-smp] restoring '{}' ({} vcpus, cap_vcpu={}, pic_imr={:#x}, pic_vec={:#x}, cookie_gpa={:#x})",
+                snap.name,
+                vcpu_count,
+                cap_vcpu,
+                snap.manifest.device.pic_master_imr,
+                snap.manifest.device.pic_master_vec,
+                plat.cookie_gpa,
+            );
+            (vec.into_boxed_slice(), Some(states))
+        } else {
+            let mut vec: Vec<UnsafeCell<VcpuExecContext>> = Vec::with_capacity(vcpu_count);
+            for i in 0..vcpu_count {
+                vec.push(UnsafeCell::new(VcpuExecContext::new(
+                    i as u8,
+                    dma_pages[i].vmcb_pa,
+                    1,
+                    args.entry_gpa,
+                    args.initial_rsi,
+                    args.initial_rsp,
+                    tsc_hz,
+                )));
+            }
+            (vec.into_boxed_slice(), None)
+        };
         let shared_static_ptr = (&*shared as *const SmpShared<'a>) as *const SmpShared<'static>;
         let vcpus_ptr = (&*vcpus) as *const [UnsafeCell<VcpuExecContext>];
         let attach_res = if let Some(ref states) = init_states {
-            pool::attach_pooled_vm_with_states(slot_idx, states, shared_static_ptr, vcpus_ptr)
+            pool::attach_pooled_vm_with_states(
+                slot_idx,
+                &states[..vcpu_count],
+                shared_static_ptr,
+                vcpus_ptr,
+            )
         } else {
             pool::attach_pooled_vm(slot_idx, vcpu_count, shared_static_ptr, vcpus_ptr)
         };
@@ -4811,16 +4816,16 @@ pub(crate) async fn run_smp_guest<'a>(
             });
         }
         let runners = runners.into_boxed_slice();
-        let mut dispatch: Vec<(ApHandle, extern "C" fn(*mut ()), *mut ())> =
-            Vec::with_capacity(vcpu_count);
+        let mut dispatch: [(ApHandle, extern "C" fn(*mut ()), *mut ()); MAX_VM_VCPUS] =
+            [(handles[0], smp_vcpu_entry, core::ptr::null_mut()); MAX_VM_VCPUS];
         for (i, &h) in handles.iter().enumerate() {
-            dispatch.push((
+            dispatch[i] = (
                 h,
                 smp_vcpu_entry,
                 (&runners[i] as *const VcpuRunner) as *mut (),
-            ));
+            );
         }
-        unsafe { crate::smp::start_dedicated_aps(&dispatch) };
+        unsafe { crate::smp::start_dedicated_aps(&dispatch[..vcpu_count]) };
         runners
     };
 

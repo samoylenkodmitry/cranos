@@ -32,6 +32,10 @@ use cranos_runtime::fb_kvm_stream_hotpath::{
 };
 use cranos_runtime::host_desktop::{CursorSnapshot, DesktopPixelFormat};
 use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::encode_topdown_bmp_into;
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    fb_clip_signed_rect_i32, fb_clip_signed_rect_i64, fb_darken_shadow_row_u32,
+    fb_step_live_pointer, fb_ui_present_avg_us,
+};
 
 use crate::sync::SpinMutex;
 
@@ -422,11 +426,13 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
     let Some(snap) = snapshot else {
         return;
     };
-    let Some((ref guest_range, host_base)) = raw_bar1 else {
+    let Some((guest_start, guest_end, host_base)) =
+        raw_bar1.as_ref().map(|(r, h)| (r.start, r.end, *h))
+    else {
         return;
     };
-    let bar1_len = guest_range.end.saturating_sub(guest_range.start);
-    if advertised_lfb_base != Some(guest_range.start)
+    let bar1_len = guest_end.saturating_sub(guest_start);
+    if advertised_lfb_base != Some(guest_start)
         || host_base != geom.phys_base
         || reserved_bytes == 0
         || bar1_len < reserved_bytes
@@ -435,8 +441,8 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
             "[fb] BAR1 console check skipped (gen={} advertised={:?} bar1={:#x}..{:#x} host={:#x} gop={:#x})",
             generation,
             advertised_lfb_base,
-            guest_range.start,
-            guest_range.end,
+            guest_start,
+            guest_end,
             host_base,
             geom.phys_base,
         );
@@ -467,7 +473,7 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
         let mapping = st.lifecycle.verify_service(
             generation,
             advertised_lfb_base,
-            raw_bar1.clone(),
+            raw_bar1,
             geom.phys_base,
             reserved_bytes,
             check,
@@ -782,7 +788,6 @@ pub fn has_avx2() -> bool {
 pub fn ui_present_stats() -> UiPresentStats {
     let gpu = UI_GPU_BLITS.load(Ordering::Relaxed);
     let cpu = UI_CPU_BLITS.load(Ordering::Relaxed);
-    let total_blits = gpu.saturating_add(cpu);
     let total_us = UI_TOTAL_US.load(Ordering::Relaxed);
     let mode = if crate::gpu_compositor::is_gpu_active() {
         "RTX 2070 GPU Compositor"
@@ -796,7 +801,7 @@ pub fn ui_present_stats() -> UiPresentStats {
     UiPresentStats {
         mode,
         last_us: UI_LAST_US.load(Ordering::Relaxed),
-        avg_us: if total_blits > 0 { total_us / total_blits } else { 0 },
+        avg_us: fb_ui_present_avg_us(total_us, gpu, cpu),
         gpu_blits: gpu,
         cpu_blits: cpu,
         total_bytes: UI_TOTAL_BYTES.load(Ordering::Relaxed),
@@ -1246,21 +1251,15 @@ fn pump_live_without_net_inner(llm_busy: bool) {
         let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
         if !ptr.is_null() {
             let fb = unsafe { &mut *ptr };
-            let max_x = fb.width.saturating_sub(1);
-            let max_y = fb.height.saturating_sub(1);
-            let (nx, ny) = if let Some((ax, ay)) = abs {
-                (
-                    ((ax as u64 * max_x as u64) / 32767) as u32,
-                    ((ay as u64 * max_y as u64) / 32767) as u32,
-                )
-            } else {
-                let cx = LIVE_CURSOR_X.load(Ordering::Relaxed) as i32;
-                let cy = LIVE_CURSOR_Y.load(Ordering::Relaxed) as i32;
-                (
-                    (cx + dx).clamp(0, max_x as i32) as u32,
-                    (cy + dy).clamp(0, max_y as i32) as u32,
-                )
-            };
+            let (nx, ny) = fb_step_live_pointer(
+                LIVE_CURSOR_X.load(Ordering::Relaxed),
+                LIVE_CURSOR_Y.load(Ordering::Relaxed),
+                dx,
+                dy,
+                abs,
+                fb.width,
+                fb.height,
+            );
             LIVE_CURSOR_X.store(nx, Ordering::Relaxed);
             LIVE_CURSOR_Y.store(ny, Ordering::Relaxed);
             LIVE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
@@ -1589,13 +1588,9 @@ pub fn canvas_rect(x: i64, y: i64, w: i64, h: i64, rgb: u32) {
         return;
     }
     let fb = unsafe { &mut *ptr };
-    let x0 = x.max(0).min(fb.width as i64) as usize;
-    let y0 = y.max(0).min(fb.height as i64) as usize;
-    let x1 = (x + w).max(0).min(fb.width as i64) as usize;
-    let y1 = (y + h).max(0).min(fb.height as i64) as usize;
-    if x1 <= x0 || y1 <= y0 {
+    let Some((x0, y0, x1, y1)) = fb_clip_signed_rect_i64(x, y, w, h, fb.width, fb.height) else {
         return;
-    }
+    };
     let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
     let (dst, stride) = unsafe { canvas_target(fb) };
     let span = x1 - x0;
@@ -1612,13 +1607,9 @@ pub fn canvas_grad_v(x: i64, y: i64, w: i64, h: i64, rgb_top: u32, rgb_bot: u32)
         return;
     }
     let fb = unsafe { &mut *ptr };
-    let x0 = x.max(0).min(fb.width as i64) as usize;
-    let y0 = y.max(0).min(fb.height as i64) as usize;
-    let x1 = (x + w).max(0).min(fb.width as i64) as usize;
-    let y1 = (y + h).max(0).min(fb.height as i64) as usize;
-    if x1 <= x0 || y1 <= y0 {
+    let Some((x0, y0, x1, y1)) = fb_clip_signed_rect_i64(x, y, w, h, fb.width, fb.height) else {
         return;
-    }
+    };
     let (dst, stride) = unsafe { canvas_target(fb) };
     let r0 = ((rgb_top >> 16) & 0xFF) as i32;
     let g0 = ((rgb_top >> 8) & 0xFF) as i32;
@@ -2268,13 +2259,11 @@ impl Framebuffer {
         if self.shadow.len() != fb_w * (self.height as usize) {
             return;
         }
-        let x0 = x.max(0).min(self.width as i32) as usize;
-        let y0 = y.max(0).min(self.height as i32) as usize;
-        let x1 = x.saturating_add(w).max(0).min(self.width as i32) as usize;
-        let y1 = y.saturating_add(h).max(0).min(self.height as i32) as usize;
-        if x1 <= x0 || y1 <= y0 {
+        let Some((x0, y0, x1, y1)) =
+            fb_clip_signed_rect_i32(x, y, w, h, self.width, self.height)
+        else {
             return;
-        }
+        };
         if a == 255 {
             let packed = self.pack_rgb(r, g, b);
             for row in y0..y1 {
@@ -2372,12 +2361,7 @@ impl Framebuffer {
         let Some(row) = self.shadow.get_mut(start..start + cover.len()) else {
             return;
         };
-        for (px, &c) in row.iter_mut().zip(cover) {
-            let keep = 256 - ((u32::from(c) * strength + 127) >> 8);
-            let outer = ((*px & 0x00FF_00FF) * keep >> 8) & 0x00FF_00FF;
-            let inner = ((*px & 0x0000_FF00) * keep >> 8) & 0x0000_FF00;
-            *px = outer | inner;
-        }
+        fb_darken_shadow_row_u32(row, cover, strength);
     }
 
     /// Composites a sub-rectangle of row-major straight-alpha RGBA8 pixels into `self.shadow`.
@@ -2401,17 +2385,20 @@ impl Framebuffer {
         if self.shadow.len() != fb_w * (self.height as usize) {
             return;
         }
-        let x0 = dst_x.max(0).min(self.width as i32);
-        let y0 = dst_y.max(0).min(self.height as i32);
-        let x1 = dst_x.saturating_add(w as i32).max(0).min(self.width as i32);
-        let y1 = dst_y.saturating_add(h as i32).max(0).min(self.height as i32);
-        if x1 <= x0 || y1 <= y0 {
+        let Some((x0, y0, x1, y1)) = fb_clip_signed_rect_i64(
+            dst_x as i64,
+            dst_y as i64,
+            w as i64,
+            h as i64,
+            self.width,
+            self.height,
+        ) else {
             return;
-        }
-        let skip_x = (x0 - dst_x) as usize;
-        let skip_y = (y0 - dst_y) as usize;
-        let copy_w = (x1 - x0) as usize;
-        let copy_h = (y1 - y0) as usize;
+        };
+        let skip_x = (x0 as i64 - dst_x as i64) as usize;
+        let skip_y = (y0 as i64 - dst_y as i64) as usize;
+        let copy_w = x1 - x0;
+        let copy_h = y1 - y0;
         let stride_bytes = (src_stride_px as usize) * 4;
         let bgrx = self.format == PixelFormat::Bgrx8;
         #[cfg(feature = "avx2")]
@@ -2423,7 +2410,7 @@ impl Framebuffer {
             if src_off + copy_w * 4 > rgba.len() {
                 break;
             }
-            let sh_off = (y0 as usize + row) * fb_w + x0 as usize;
+            let sh_off = (y0 + row) * fb_w + x0;
             if !transparent {
                 #[cfg(feature = "avx2")]
                 if avx2 {

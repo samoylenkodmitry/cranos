@@ -18,15 +18,16 @@ use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     remote_window_sample_corner_center, write_remote_dims_err_into,
     write_remote_len_mismatch_err_into, write_remote_unsupported_fmt_err_into,
 };
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    remote_window_copy_rgba_into, remote_window_elapsed_us, remote_window_is_valid_input_kind,
+    remote_window_validate_frame_payload,
+};
 
 use crate::cpu;
 use crate::live_window::{self, Lease};
 use crate::net::NetTcpStream;
 
 const CMD_PULL_FRAME: u8 = 1;
-const CMD_POINTER_MOVE: u8 = 2;
-const CMD_POINTER_BUTTON: u8 = 3;
-const CMD_KEY_EVENT: u8 = 4;
 const CMD_CLOSE: u8 = 5;
 
 const HEADER_BYTES: usize = 20;
@@ -165,7 +166,7 @@ fn pull(present: bool) -> Result<String, String> {
         return Err(err);
     }
     let wire_len = u32::from_le_bytes(len_buf) as usize;
-    if wire_len != payload_len {
+    if !remote_window_validate_frame_payload(wire_len, payload_len) {
         close_active(false);
         let mut msg = String::with_capacity(72);
         write_remote_len_mismatch_err_into(&mut msg, wire_len, payload_len);
@@ -183,14 +184,13 @@ fn pull(present: bool) -> Result<String, String> {
     s.height = h;
     s.seq = seq;
     s.frames = s.frames.saturating_add(1);
-    s.last_pull_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
+    s.last_pull_us = remote_window_elapsed_us(t0, cpu::now_nanos());
     if present {
         if s.display.is_none() {
             s.display = Some(Lease::attach(0, Some((s.dst_x, s.dst_y)))?);
         }
         let id = s.display.as_ref().unwrap().0;
-        s.present_rgba.clear();
-        s.present_rgba.extend_from_slice(&s.frame_rgba);
+        remote_window_copy_rgba_into(&mut s.present_rgba, &s.frame_rgba);
         if !live_window::publish(id, w, h, &mut s.present_rgba) {
             return Err("remote surface retired".into());
         }
@@ -217,7 +217,7 @@ fn pull(present: bool) -> Result<String, String> {
 }
 
 fn send_input(kind: u8, flags: u16, a: i32, b: i32) -> Result<String, String> {
-    if !matches!(kind, CMD_POINTER_MOVE | CMD_POINTER_BUTTON | CMD_KEY_EVENT) {
+    if !remote_window_is_valid_input_kind(kind) {
         return Err(String::from("remote input kind must be 2, 3, or 4"));
     }
     let s = unsafe { (*(&raw mut SESSION)).as_mut() }

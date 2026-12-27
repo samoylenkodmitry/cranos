@@ -5,6 +5,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 pub use cranos_runtime::gpu_hal_arch::{GpuArch, GpuClassIds};
 use cranos_runtime::gpu_hal_arch::{
@@ -17,6 +18,9 @@ use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
 };
 use cranos_runtime::kernel_core_loop_hotpath::{
     GpuHalDeviceRow, GpuHalStatusSnapshot, write_gpu_hal_status_json_into,
+};
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    GpuHalDeviceRowBuf, gpu_hal_cbuf0_size, gpu_hal_clamp_launch_dim,
 };
 
 use crate::nvgpu;
@@ -88,7 +92,7 @@ pub fn fill_qmd_v03_00_header(
     if desc.cbuf0_va != 0 {
         constant_buffers[0] = Some(ConstantBufferDesc {
             gpu_va: desc.cbuf0_va,
-            size_bytes: desc.kernel.cbuf0_size.max(0x180),
+            size_bytes: gpu_hal_cbuf0_size(desc.kernel.cbuf0_size),
             invalidate: true,
         });
     }
@@ -116,7 +120,7 @@ pub fn fill_qmd_v03_00_header(
     Ok(())
 }
 
-fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16)) {
+fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16) -> ControlFlow<()>) {
     for bus in 0u8..=255 {
         for dev in 0u8..32 {
             let id0 = ring0::pci_read32(bus, dev, 0, 0x00);
@@ -127,7 +131,9 @@ fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16)) {
             for func in 0u8..max_fn {
                 let id = ring0::pci_read32(bus, dev, func, 0x00);
                 let (vendor, device) = gpu_hal_pci_vendor_device(id);
-                visit(bus, dev, func, vendor, device);
+                if visit(bus, dev, func, vendor, device).is_break() {
+                    return;
+                }
             }
         }
     }
@@ -140,6 +146,7 @@ pub fn pci_probe_virtio_gpu() -> Vec<(u8, u8, u8, u16)> {
         if vendor == VIRTIO_VENDOR_ID && device == VIRTIO_GPU_DEVICE_ID {
             out.push((bus, dev, func, device));
         }
+        ControlFlow::Continue(())
     });
     out
 }
@@ -149,10 +156,10 @@ pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
     let mut found = Vec::new();
     scan_pci(|bus, dev, func, vendor_id, device_id| {
         if vendor_id != NVIDIA_VENDOR_ID {
-            return;
+            return ControlFlow::Continue(());
         }
         if !gpu_hal_pci_is_display_class(ring0::pci_read32(bus, dev, func, 0x08)) {
-            return;
+            return ControlFlow::Continue(());
         }
         let arch = GpuArch::from_pci_device(device_id);
         found.push(GpuDeviceProbe {
@@ -165,6 +172,7 @@ pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
             classes: arch.classes(),
             compute_driver_ready: arch == GpuArch::TuringSm75,
         });
+        ControlFlow::Continue(())
     });
     found
 }
@@ -174,13 +182,17 @@ pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
 pub fn active_nvidia_sm() -> Option<u32> {
     let mut found = None;
     scan_pci(|bus, dev, func, vendor_id, device_id| {
-        if found.is_some() || vendor_id != NVIDIA_VENDOR_ID {
-            return;
+        if vendor_id != NVIDIA_VENDOR_ID {
+            return ControlFlow::Continue(());
         }
         if !gpu_hal_pci_is_display_class(ring0::pci_read32(bus, dev, func, 0x08)) {
-            return;
+            return ControlFlow::Continue(());
         }
-        found = GpuArch::from_pci_device(device_id).sm_number();
+        if let Some(sm) = GpuArch::from_pci_device(device_id).sm_number() {
+            found = Some(sm);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
     });
     found
 }
@@ -234,13 +246,13 @@ impl GpuHal for TuringGpuHal {
             desc.kernel,
             desc.prog_va,
             desc.cbuf0_va,
-            desc.grid[0].max(1),
-            desc.block[0].max(1),
+            gpu_hal_clamp_launch_dim(desc.grid[0]),
+            gpu_hal_clamp_launch_dim(desc.block[0]),
         );
-        qmd.set_bits(431, 416, desc.grid[1].max(1) as u64);
-        qmd.set_bits(463, 448, desc.grid[2].max(1) as u64);
-        qmd.set_bits(623, 608, desc.block[1].max(1) as u64);
-        qmd.set_bits(639, 624, desc.block[2].max(1) as u64);
+        qmd.set_bits(431, 416, gpu_hal_clamp_launch_dim(desc.grid[1]) as u64);
+        qmd.set_bits(463, 448, gpu_hal_clamp_launch_dim(desc.grid[2]) as u64);
+        qmd.set_bits(623, 608, gpu_hal_clamp_launch_dim(desc.block[1]) as u64);
+        qmd.set_bits(639, 624, gpu_hal_clamp_launch_dim(desc.block[2]) as u64);
         qmd_bytes.copy_from_slice(&qmd.bytes);
         Ok(())
     }
@@ -287,32 +299,21 @@ pub fn status_json() -> String {
             Err(err_buf.as_str())
         }
     };
-    let mut stack_rows = [GpuHalDeviceRow {
-        bus: 0,
-        dev: 0,
-        func: 0,
-        vendor_id: 0,
-        device_id: 0,
-        arch: GpuArch::Other,
-        classes: None,
-        compute_driver_ready: false,
-    }; 8];
-    let mut row_count = 0usize;
-    let mut overflow_rows = Vec::new();
+    let mut rows = GpuHalDeviceRowBuf::new();
     let mut virtio_gpu_count = 0usize;
     scan_pci(|bus, dev, func, vendor_id, device_id| {
         if vendor_id == VIRTIO_VENDOR_ID && device_id == VIRTIO_GPU_DEVICE_ID {
             virtio_gpu_count += 1;
-            return;
+            return ControlFlow::Continue(());
         }
         if vendor_id != NVIDIA_VENDOR_ID {
-            return;
+            return ControlFlow::Continue(());
         }
         if !gpu_hal_pci_is_display_class(ring0::pci_read32(bus, dev, func, 0x08)) {
-            return;
+            return ControlFlow::Continue(());
         }
         let arch = GpuArch::from_pci_device(device_id);
-        let row = GpuHalDeviceRow {
+        rows.push(GpuHalDeviceRow {
             bus,
             dev,
             func,
@@ -321,23 +322,10 @@ pub fn status_json() -> String {
             arch,
             classes: arch.classes(),
             compute_driver_ready: arch == GpuArch::TuringSm75,
-        };
-        if !overflow_rows.is_empty() {
-            overflow_rows.push(row);
-        } else if row_count < stack_rows.len() {
-            stack_rows[row_count] = row;
-            row_count += 1;
-        } else {
-            overflow_rows.reserve(stack_rows.len() + 4);
-            overflow_rows.extend_from_slice(&stack_rows);
-            overflow_rows.push(row);
-        }
+        });
+        ControlFlow::Continue(())
     });
-    let rows_slice: &[GpuHalDeviceRow] = if overflow_rows.is_empty() {
-        &stack_rows[..row_count]
-    } else {
-        &overflow_rows
-    };
+    let rows_slice = rows.as_slice();
     let snap = GpuHalStatusSnapshot {
         ready: telem.ready,
         vram_used_mib: telem.vram_used_mib,

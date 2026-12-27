@@ -126,19 +126,22 @@ def build_image(
             raise ValueError(f"FAT32 max single file size is 4 GiB - 1 ({name})")
 
     total_payload = efi_size + model_size + slot_b_size + extra_size
+    # When Slot B is present, reserve space for STABLE0.ELF, STABLE1.ELF, and an
+    # atomic COW replacement copy alongside BOOTX64.EFI and SLOTB.ELF.
+    slot_slack = (slot_b_size * 3 + 64 * 1024 * 1024) if slot_b_size else 0
     # Choose cluster size so total_clusters >= 66000 (strict FAT32 threshold = 65525).
     if compact_fat32 and total_payload < 240 * 1024 * 1024:
         spc = 2  # 1 KiB clusters for compact El Torito efiboot.img
         min_part_bytes = 70 * 1024 * 1024
-        slack_bytes = 8 * 1024 * 1024
+        slack_bytes = max(8 * 1024 * 1024, slot_slack)
     elif total_payload < 1200 * 1024 * 1024:
         spc = 8  # 4 KiB clusters
         min_part_bytes = 300 * 1024 * 1024
-        slack_bytes = 96 * 1024 * 1024
+        slack_bytes = max(96 * 1024 * 1024, slot_slack)
     else:
         spc = 32  # 16 KiB clusters
         min_part_bytes = 1200 * 1024 * 1024
-        slack_bytes = 96 * 1024 * 1024
+        slack_bytes = max(96 * 1024 * 1024, slot_slack)
 
     cluster_bytes = spc * SECTOR
     part_bytes = max(min_part_bytes, total_payload + slack_bytes)

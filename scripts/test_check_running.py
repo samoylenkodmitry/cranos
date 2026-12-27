@@ -117,7 +117,7 @@ class Fake:
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
-            "/vm/status": lambda: dict(smp_exits=dict(intr=10 * self.next, hlt=self.next, msr=0)),
+            "/vm/status": lambda: dict(smp_exits=dict(hlt=self.next, intr=10 * self.next, msr=0)),
             "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2") | (
                 {} if "older" in self.faults else dict(processors=1 + ("two processors" in self.faults))),
             "/vm/uefi/status": lambda: dict(
@@ -371,7 +371,7 @@ def versions():
         found = states(folder)
         assert found.pop("a prepared Linux program") == ("not run", "needs --prepare"), out
         assert all(state == "pass" for state, _ in found.values()), out
-        assert "guest runs 1, first read 3" in out and "leave the guest: intr 10, hlt 1\n" in out, out
+        assert "guest runs 1, first read 3" in out and "leave the guest: intr 30, hlt 3\n" in out, out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
         code, out = run(folder, Fake(version="b2"), *ALL)
         assert code == 0 and "before: a10000000000, now: b20000000000" in out, out

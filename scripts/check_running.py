@@ -195,10 +195,6 @@ class Live(Machine):
                 self.d.client.delete_copy(self.own_copy)
             self.own_copy = None
 
-    def exits(self):
-        """Return how often guests gave their processors to CranOS so far, for each reason."""
-        return self.d.get("/vm/status")["smp_exits"]
-
     def start(self, label):
         """Start a program in a temporary session. Return its surface, its window and the seconds to its picture."""
         catalog = self.catalog()
@@ -211,7 +207,7 @@ class Live(Machine):
             raise NotRun("CranOS keeps the memory of this program for a person. This check would delete it")
         if self.d.get("/vr/desktop/status")["granted"]:
             raise NotRun("a headset uses the desktop")
-        exits, sessions = self.exits(), self.sessions()
+        sessions = self.sessions()
         mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         try:
             surface = start_entry(self.d, found[0])
@@ -231,9 +227,9 @@ class Live(Machine):
 
         host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
-        # Other open programs count too.
-        more = sorted(((now - exits[name], name) for name, now in self.exits().items()), reverse=True)
-        self.steps.note("reasons to leave the guest: " + ", ".join(f"{name} {count}" for count, name in more if count))
+        # The count begins at 0 with each start. Other open programs count too.
+        exits = sorted(self.d.get("/vm/status")["smp_exits"].items(), key=lambda exit: -exit[1])
+        self.steps.note("reasons to leave the guest: " + ", ".join(f"{name} {count}" for name, count in exits if count))
         log = self.log_after(mark)
         # The seconds also hold the answers of the network interface, and a desktop at rest answers later.
         steps = START_STEPS.search(log)

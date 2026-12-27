@@ -622,35 +622,33 @@ static enum cranos_gpu_status give_shaders(const uint8_t *payload, size_t len) {
     return CRANOS_GPU_OK;
 }
 
-/* The worker of the container writes the files as the user of the folder. Another worker only closes them. The files
- * of an earlier start in this service are newer. */
-static void use_given_shaders(const struct shader_store *shaders) {
+/* The worker writes the files as the user of the folder. The files of an earlier start in this service are newer. */
+static void write_shaders(const struct shader_store *shaders, struct moved_shaders *files) {
     char path[256];
-    if (shaders && g_given.len && shaders->container == g_given.container
-        && shader_store_path(shaders, path, sizeof(path)) && shader_folder_is_empty(path)) {
-        void *data = mmap(NULL, g_given.len, PROT_READ, MAP_PRIVATE, g_given.fd, 0);
+    if (files->len && shader_store_path(shaders, path, sizeof(path)) && shader_folder_is_empty(path)) {
+        void *data = mmap(NULL, files->len, PROT_READ, MAP_PRIVATE, files->fd, 0);
         if (data != MAP_FAILED) {
-            shader_files_write(path, data, g_given.len);
-            munmap(data, g_given.len);
+            shader_files_write(path, data, files->len);
+            munmap(data, files->len);
         }
     }
-    drop_shaders(&g_given);
+    drop_shaders(files);
 }
 
 /* Reads the folder of a container without a worker. The user of the folder does this. */
-static void read_shaders(uint64_t container) {
+static void read_shaders(uint64_t container, struct moved_shaders *files) {
     char path[256];
     struct shader_store *store = shader_store_find(container);
-    drop_shaders(&g_taken);
-    g_taken.container = container;
+    drop_shaders(files);
+    files->container = container;
     if (!store || shader_store_in_use(store) || !shader_store_path(store, path, sizeof(path))) return;
-    g_taken.fd = memfd_create("shaders", MFD_CLOEXEC);
+    files->fd = memfd_create("shaders", MFD_CLOEXEC);
     struct stat st;
-    if (g_taken.fd < 0) return;
+    if (files->fd < 0) return;
     pid_t pid = fork();
-    if (pid == 0) _exit(shader_store_take_user(store) && shader_files_pack(path, g_taken.fd) ? 0 : 1);
-    if (shader_store_wait(pid) && fstat(g_taken.fd, &st) == 0
-        && (uint64_t)st.st_size <= CRANOS_GPU_MAX_SHADER_FILES) g_taken.len = (size_t)st.st_size;
+    if (pid == 0) _exit(shader_store_take_user(store) && shader_files_pack(path, files->fd) ? 0 : 1);
+    if (shader_store_wait(pid) && fstat(files->fd, &st) == 0
+        && (uint64_t)st.st_size <= CRANOS_GPU_MAX_SHADER_FILES) files->len = (size_t)st.st_size;
 }
 
 /* The length of the answer in `out`, or 0 for a wrong request. */
@@ -659,7 +657,7 @@ static size_t take_shaders(const uint8_t *payload, size_t len, uint8_t *out) {
     if (len != sizeof(req)) return 0;
     memcpy(&req, payload, sizeof(req));
     if (!req.container) return 0;
-    if (req.offset == 0) read_shaders(req.container);
+    if (req.offset == 0) read_shaders(req.container, &g_taken);
     if (req.container != g_taken.container || req.offset > g_taken.len) return 0;
     struct cranos_gpu_shaders_take_resp resp = {.size = g_taken.len};
     size_t part = g_taken.len - req.offset;
@@ -670,9 +668,27 @@ static size_t take_shaders(const uint8_t *payload, size_t len, uint8_t *out) {
     return sizeof(resp) + part;
 }
 
+/* The service gives its program to the ready worker. False when the service ends the worker. */
+static bool wait_for_program(int sock_fd, uint32_t *client_gen, uint32_t *offered, const struct shader_store *shaders) {
+    struct cranos_gpu_msg_hdr open;
+    struct moved_shaders files = {.fd = -1};
+    uint64_t len = 0;
+    if (recv_msg_with_fd_deadline(sock_fd, &open, (uint8_t *)&len, sizeof(len), &files.fd, -1) != 0
+        || open.opcode != CRANOS_GPU_OP_CLIENT_OPEN) return false;
+    /* A render server that ended during the wait gives no context. The service then starts another worker. */
+    siginfo_t ended = {0};
+    if (waitid(P_ALL, 0, &ended, WEXITED | WNOHANG | WNOWAIT) != 0 || ended.si_pid) return false;
+    *client_gen = open.client_generation;
+    *offered = open.status_or_flags;
+    if (files.fd >= 0) files.len = len;
+    write_shaders(shaders, &files);
+    return true;
+}
+
+/* A worker with the number 0 has no program yet. */
 static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint32_t offered,
                               const struct shader_store *shaders) {
-    if ((shaders && !shader_store_use(shaders))
+    if ((shaders && !shader_store_use(shaders, client_gen != 0))
         || !take_user(shaders ? shader_store_user(shaders) : WORKER_USER(client_gen))) {
         perror("cranos_gpu_service: user of a worker");
         _exit(3);
@@ -680,13 +696,18 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
 
-    use_given_shaders(shaders);
+    if (client_gen && shaders && shaders->container == g_given.container) write_shaders(shaders, &g_given);
+    drop_shaders(&g_given);
 
     // The window server of a guest makes a context, and its program makes another one. The renderer
     // prepares a process with an instance of the driver for each, see virgl-ready-instance.patch.
     setenv("VIRGL_RENDER_SPARES", "2", 0);
     uint32_t max_ver = 0, max_size = 0;
     int rc = init_venus_renderer(&max_ver, &max_size, notify >= 0);
+    if (!client_gen && (rc != 0 || !wait_for_program(sock_fd, &client_gen, &offered, shaders))) {
+        if (rc == 0) virgl_renderer_cleanup(NULL);
+        _exit(rc != 0);
+    }
     struct cranos_gpu_client_open_resp init_resp;
     memset(&init_resp, 0, sizeof(init_resp));
     init_resp.worker_pid = (uint32_t)getpid();
@@ -1121,6 +1142,20 @@ struct pinned_blob {
  * trusted CGPU dispatch include it. Guest allocation never visits it. */
 #define ENCODER_COUNT (CRANOS_GPU_MAX_CLIENTS + CRANOS_GPU_HOST_CHANNELS)
 static struct client_slot g_clients[ENCODER_COUNT];
+
+/* A worker that has a renderer before its program starts, see "A ready worker" in docs/venus-guest.md. */
+struct worker {
+    pid_t pid;
+    int sock_fd;
+    int events;
+};
+
+static struct worker g_ready = {.sock_fd = -1, .events = -1};
+static struct shader_store *g_ready_shaders;
+/* The service makes the next one some time after the last start or end of a program, because two setups of the driver
+ * at once take longer. A negative time stands for a service without a ready worker. */
+static int g_ready_delay_ms = -1;
+static int64_t g_ready_at;
 static struct host_pool g_host_pools[CRANOS_GPU_HOST_CHANNELS];
 static struct pinned_blob g_pins[MAX_PINNED_BLOBS];
 static uint32_t g_highest_generation = 0;
@@ -1454,6 +1489,7 @@ static bool nvenc_drain_complete(void) {
 }
 
 static bool shader_store_in_use(const struct shader_store *store) {
+    if (g_ready.pid > 0 && g_ready_shaders == store) return true;
     for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
         if (g_clients[i].in_use && g_clients[i].shaders == store) return true;
     }
@@ -1622,8 +1658,130 @@ static bool drain_aux_events(int out_fd, uint8_t *resp_buf, struct pollfd *fds, 
     return true;
 }
 
+static bool start_worker(struct worker *worker, uint32_t gen, uint32_t offered, const struct shader_store *shaders,
+                         int in_fd, int out_fd) {
+    int sv[2], pipefd[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
+    if ((offered & CRANOS_GPU_CLIENT_FLAG_FENCE_READY) && pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) < 0)
+        pipefd[0] = pipefd[1] = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        g_use_hypercall = false;
+        g_host_in_fd = -1;
+        g_host_out_fd = -1;
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        close(sv[0]);
+        if (in_fd != STDIN_FILENO && in_fd != sv[1]) close(in_fd);
+        if (out_fd != STDOUT_FILENO && out_fd != in_fd && out_fd != sv[1]) close(out_fd);
+        close_host_fds();
+        for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
+            if (g_clients[i].events >= 0) close(g_clients[i].events);
+            if (g_clients[i].encoder) close(g_clients[i].encoder->fd);
+            if (g_clients[i].sock_fd >= 0) close(g_clients[i].sock_fd);
+        }
+        if (g_ready.events >= 0) close(g_ready.events);
+        if (g_ready.sock_fd >= 0) close(g_ready.sock_fd);
+        for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
+            if (g_pins[i].fd >= 0) close(g_pins[i].fd);
+        }
+        drop_shaders(&g_taken);
+        if (display_receipt >= 0) close(display_receipt);
+        if (scanout.fd >= 0 && scanout.generation != gen) {
+            close(scanout.fd);
+            scanout.fd = -1;
+        }
+        run_client_worker(sv[1], gen, pipefd[1], offered, shaders);
+    }
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    close(sv[1]);
+    if (pid < 0) {
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        close(sv[0]);
+        return false;
+    }
+    int sndbuf = 65536;
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    *worker = (struct worker){.pid = pid, .sock_fd = sv[0], .events = pipefd[0]};
+    return true;
+}
+
+static void plan_ready_worker(void) {
+    if (g_ready_delay_ms >= 0) g_ready_at = deadline_after_ms(g_ready_delay_ms);
+}
+
+static void start_ready_worker(int in_fd, int out_fd) {
+    g_ready_at = 0;
+    /* This also removes the files of programs without a container. */
+    struct shader_store *shaders = shader_store_new();
+    if (g_ready.pid > 0 || !shaders) return;
+    struct worker worker;
+    if (!start_worker(&worker, 0, CRANOS_GPU_CLIENT_FLAG_FENCE_READY, shaders, in_fd, out_fd)) return;
+    g_ready = worker;
+    g_ready_shaders = shaders;
+}
+
+static void forget_ready_worker(void) {
+    if (g_ready.events >= 0) close(g_ready.events);
+    if (g_ready.sock_fd >= 0) close(g_ready.sock_fd);
+    g_ready = (struct worker){.sock_fd = -1, .events = -1};
+}
+
+/* The worker ends when its socket closes. A worker that stays in the driver keeps its folder. */
+static bool end_ready_worker(void) {
+    if (g_ready.sock_fd >= 0) close(g_ready.sock_fd);
+    g_ready.sock_fd = -1;
+    if (!try_reap_pid(g_ready.pid, deadline_after_ms(WORKER_CLOSE_TIMEOUT_MS))) return false;
+    forget_ready_worker();
+    return true;
+}
+
+/* Gives a program to the ready worker. Its folder gets the files of the last start of the container. `named` tells
+ * that the container keeps the folder. */
+static bool take_ready_worker(struct worker *worker, uint32_t gen, uint32_t offered, uint64_t container, bool *named) {
+    if (g_ready.sock_fd < 0 || !(offered & CRANOS_GPU_CLIENT_FLAG_FENCE_READY)
+        || (scanout.fd >= 0 && scanout.generation == gen)) return false;
+    struct shader_store *last = shader_store_find(container);
+    struct moved_shaders files = {.fd = -1};
+    *named = container && !(last && shader_store_in_use(last));
+    if (*named && last) read_shaders(container, &files);
+    const struct moved_shaders *from = files.len ? &files : &g_given;
+    if (!*named || from->container != container) from = NULL;
+    uint64_t len = from ? from->len : 0;
+    bool sent = send_msg_with_fd_deadline(g_ready.sock_fd, CRANOS_GPU_OP_CLIENT_OPEN, offered, gen, 0, &len, sizeof(len),
+                                          len ? from->fd : -1, deadline_after_ms(g_worker_init_timeout_ms));
+    drop_shaders(&files);
+    if (!sent) {
+        (void)end_ready_worker();
+        return false;
+    }
+    *worker = g_ready;
+    g_ready = (struct worker){.sock_fd = -1, .events = -1};
+    g_ready_shaders->left = true;
+    return true;
+}
+
+/* The first answer of a worker tells that its renderer works. */
+static bool worker_answers(const struct worker *worker, uint32_t gen, struct cranos_gpu_msg_hdr *hdr, uint8_t *resp_buf) {
+    return set_nonblocking(worker->sock_fd)
+        && recv_msg_deadline(worker->sock_fd, hdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
+                             deadline_after_ms(g_worker_init_timeout_ms)) == 0
+        && hdr->opcode == CRANOS_GPU_OP_CLIENT_OPEN
+        && hdr->client_generation == gen
+        && hdr->seq == 0
+        && hdr->status_or_flags == CRANOS_GPU_OK
+        && hdr->payload_len == sizeof(struct cranos_gpu_client_open_resp);
+}
+
+/* False when the process stays in the driver. */
+static bool drop_worker(const struct worker *worker) {
+    if (worker->events >= 0) close(worker->events);
+    close(worker->sock_fd);
+    return try_reap_pid(worker->pid, monotonic_ns());
+}
+
 static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint8_t *resp_buf) {
     for (;;) {
+        if (g_ready_at && monotonic_ns() >= g_ready_at) start_ready_worker(in_fd, out_fd);
         bool have_buffered = in_rx && in_rx->pos < in_rx->len;
         if (!have_buffered && g_use_hypercall && in_fd == g_host_in_fd && in_rx) {
             uint64_t hc_n = hc_gpu_svc_recv(in_rx->buf, sizeof(in_rx->buf), 0);
@@ -1644,6 +1802,10 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
         int nv_idx = 1 + CRANOS_GPU_MAX_CLIENTS;
         int card_idx = nv_idx + ENCODER_COUNT;
         int timeout_ms = -1;
+        if (g_ready_at) {
+            int64_t ns = g_ready_at - monotonic_ns();
+            timeout_ms = ns <= 0 ? 0 : (int)((ns + 999999LL) / 1000000LL);
+        }
         for (unsigned i = 0; i < ENCODER_COUNT; i++) {
             const struct nvenc_link *nv = g_clients[i].encoder;
             bool busy = nv && nv->worker_op;
@@ -1697,6 +1859,7 @@ static void reap_workers(int out_fd) {
     pid_t dead_pid;
     while ((dead_pid = waitpid(-1, &st, WNOHANG)) > 0) {
         card_reap_pid(&g_card, dead_pid, out_fd);
+        if (dead_pid == g_ready.pid) forget_ready_worker();
         for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
             if (g_clients[i].in_use && g_clients[i].pid == dead_pid) {
                 struct nvenc_link *nv = g_clients[i].encoder;
@@ -1831,20 +1994,6 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_tes
     close(sv[0]);
 }
 
-/* The first instance of the driver after a power-on waits for the disk. A process makes one here and ends. The
- * files of the driver are then in memory for the first program. `reap_workers` takes the end of the process. */
-static void load_driver_files(void) {
-    if (fork() != 0) return;
-    if (!take_user(PROBE_USER)) _exit(3);
-    prctl(PR_SET_PDEATHSIG, SIGKILL);
-    close_host_fds();
-    if (scanout.fd >= 0) close(scanout.fd);
-    if (display_receipt >= 0) close(display_receipt);
-    const VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    VkInstance instance;
-    _exit(vkCreateInstance(&info, NULL, &instance) != VK_SUCCESS);
-}
-
 /* Standalone self-test used during Milestone 2b bare-metal GPU-service boot verification. */
 static int run_self_test(void) {
     struct cranos_gpu_hello_resp hello;
@@ -1948,6 +2097,8 @@ int main(int argc, char **argv) {
             g_card.worker_args[g_card.worker_argc++] = argv[++i];
         } else if (strcmp(argv[i], "--shader-folder") == 0 && i + 1 < argc) {
             g_shader_folder = argv[++i];
+        } else if (strcmp(argv[i], "--ready-worker") == 0 && i + 1 < argc) {
+            g_ready_delay_ms = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--test-hang-probe") == 0) {
             g_test_hang_probe = true;
         } else if (strcmp(argv[i], "--self-test") == 0) {
@@ -2023,7 +2174,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    load_driver_files();
+    /* The first instance after a power-on waits for the disk, so the first worker does not wait for a program. */
+    if (g_ready_delay_ms >= 0) g_ready_at = monotonic_ns();
     uint8_t *req_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     uint8_t *resp_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     struct host_rx_buf *in_rx = (struct host_rx_buf *)calloc(1, sizeof(*in_rx));
@@ -2185,6 +2337,7 @@ int main(int argc, char **argv) {
                     if (g_pins[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
                 }
                 if (card_busy(&g_card)) status = CRANOS_GPU_ERR_RENDERER;
+                if (status == CRANOS_GPU_OK && !end_ready_worker()) status = CRANOS_GPU_ERR_RENDERER;
                 if (status == CRANOS_GPU_OK && (!nvenc_drain_complete() || !display_drained())) {
                     status = CRANOS_GPU_ERR_RENDERER;
                 }
@@ -2247,83 +2400,48 @@ int main(int argc, char **argv) {
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_CAPACITY, gen, hdr.seq, NULL, 0);
                 continue;
             }
-            int sv[2];
-            if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
-                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
-                continue;
-            }
-            int pipefd[2] = {-1, -1};
-            if (hdr.status_or_flags & CRANOS_GPU_CLIENT_FLAG_FENCE_READY) {
-                if (pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) < 0)
-                    pipefd[0] = pipefd[1] = -1;
-            }
             struct cranos_gpu_client_open_req open_req = {0};
             if (hdr.payload_len == sizeof(open_req)) memcpy(&open_req, req_buf, sizeof(open_req));
-            struct shader_store *shaders = shader_store_open(open_req.container);
-            pid_t pid = fork();
-            if (pid < 0) {
-                if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
-                close(sv[0]);
-                close(sv[1]);
-                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
-                continue;
+            uint64_t container = open_req.container;
+            struct shader_store *shaders = NULL, *last = NULL;
+            struct worker worker;
+            struct cranos_gpu_msg_hdr init_hdr;
+            bool named = false;
+            bool ready = take_ready_worker(&worker, gen, hdr.status_or_flags, container, &named);
+            plan_ready_worker();
+            if (ready) {
+                shaders = g_ready_shaders;
+                if (named) last = shader_store_find(container);
+                if (!worker_answers(&worker, gen, &init_hdr, resp_buf)) {
+                    /* A process that stays in the driver keeps the folder. */
+                    shaders->broken = !drop_worker(&worker);
+                    ready = false;
+                }
             }
-            if (pid == 0) {
-                g_use_hypercall = false;
-                g_host_in_fd = -1;
-                g_host_out_fd = -1;
-                if (pipefd[0] >= 0) close(pipefd[0]);
-                close(sv[0]);
-                if (in_fd != STDIN_FILENO && in_fd != sv[1]) close(in_fd);
-                if (out_fd != STDOUT_FILENO && out_fd != in_fd && out_fd != sv[1]) close(out_fd);
-                close_host_fds();
-                for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
-                    if (g_clients[i].events >= 0) close(g_clients[i].events);
-                    if (g_clients[i].encoder) close(g_clients[i].encoder->fd);
-                    if (g_clients[i].sock_fd >= 0) close(g_clients[i].sock_fd);
+            bool ok_open = ready;
+            if (!ready) {
+                shaders = shader_store_open(container);
+                named = shaders != NULL;
+                if (!start_worker(&worker, gen, hdr.status_or_flags, shaders, in_fd, out_fd)) {
+                    send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
+                    continue;
                 }
-                for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
-                    if (g_pins[i].fd >= 0) close(g_pins[i].fd);
-                }
-                drop_shaders(&g_taken);
-                if (display_receipt >= 0) close(display_receipt);
-                if (scanout.fd >= 0 && scanout.generation != gen) {
+                if (scanout.fd >= 0 && scanout.generation == gen) {
                     close(scanout.fd);
                     scanout.fd = -1;
                 }
-                run_client_worker(sv[1], gen, pipefd[1], hdr.status_or_flags, shaders);
+                ok_open = worker_answers(&worker, gen, &init_hdr, resp_buf);
             }
-            if (scanout.fd >= 0 && scanout.generation == gen) {
-                close(scanout.fd);
-                scanout.fd = -1;
-            }
-            if (pipefd[1] >= 0) close(pipefd[1]);
-            close(sv[1]);
-            if (shaders && shaders->container == g_given.container) drop_shaders(&g_given);
-
-            int64_t init_deadline = deadline_after_ms(g_worker_init_timeout_ms);
-            int sndbuf = 65536;
-            (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-            struct cranos_gpu_msg_hdr init_hdr;
-            bool ok_open = set_nonblocking(sv[0])
-                && recv_msg_deadline(sv[0], &init_hdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
-                                     init_deadline) == 0
-                && init_hdr.opcode == CRANOS_GPU_OP_CLIENT_OPEN
-                && init_hdr.client_generation == gen
-                && init_hdr.seq == 0
-                && init_hdr.status_or_flags == CRANOS_GPU_OK
-                && init_hdr.payload_len == sizeof(struct cranos_gpu_client_open_resp);
+            if (named && g_given.container == container) drop_shaders(&g_given);
             if (!ok_open) {
-                if (pipefd[0] >= 0) close(pipefd[0]);
-                close(sv[0]);
                 g_highest_generation = gen;
-                if (!try_reap_pid(pid, monotonic_ns())) {
+                if (!drop_worker(&worker)) {
                     free_slot->in_use = true;
                     free_slot->dead = true;
                     free_slot->quarantined = true;
                     free_slot->closed_by_host = true;
                     free_slot->generation = gen;
-                    free_slot->pid = pid;
+                    free_slot->pid = worker.pid;
                     free_slot->sock_fd = -1;
                     free_slot->shaders = shaders;
                 }
@@ -2336,11 +2454,20 @@ int main(int argc, char **argv) {
             free_slot->quarantined = false;
             free_slot->closed_by_host = false;
             free_slot->generation = gen;
-            free_slot->pid = pid;
-            free_slot->sock_fd = sv[0];
-            free_slot->events = pipefd[0];
+            free_slot->pid = worker.pid;
+            free_slot->sock_fd = worker.sock_fd;
+            free_slot->events = worker.events;
             free_slot->shaders = shaders;
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, gen, hdr.seq, resp_buf, init_hdr.payload_len);
+            if (ready && named) {
+                /* The files moved to the folder of this worker. */
+                if (last) {
+                    last->container = 0;
+                    last->left = true;
+                }
+                shaders->left = false;
+                shader_store_name(shaders, container);
+            }
             continue;
         }
 
@@ -2353,6 +2480,7 @@ int main(int argc, char **argv) {
             }
             close_client_slot(slot);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, NULL, 0);
+            plan_ready_worker();
             continue;
         }
 

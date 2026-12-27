@@ -137,7 +137,7 @@ fi
 # The compiled shaders of the containers, see shader_store.h. Without this place each start compiles them again.
 shader_args=()
 if mkdir -p /run/shaders && mount -n -t tmpfs -o size=10%,nr_inodes=64k,mode=711,nosuid,nodev,noexec tmpfs /run/shaders; then
-    shader_args=(--shader-folder /run/shaders)
+    shader_args=(--shader-folder /run/shaders --ready-worker 3000)
 fi
 
 if [[ -c /dev/hvc0 ]]; then

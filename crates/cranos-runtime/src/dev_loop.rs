@@ -431,8 +431,12 @@ impl SourceSnapshotStore {
         self.snapshots.is_empty()
     }
 
+    #[inline]
     pub fn get(&self, id: u64) -> Option<&SourceSnapshot> {
-        self.snapshots.iter().find(|s| s.id == id)
+        self.snapshots
+            .binary_search_by_key(&id, |s| s.id)
+            .ok()
+            .map(|idx| &self.snapshots[idx])
     }
 
     pub fn get_by_sha256(&self, sha256: [u8; 32]) -> Option<&SourceSnapshot> {
@@ -881,45 +885,72 @@ fn sanitize_bounded_utf8(raw: &str, max_bytes: usize) -> String {
     clean
 }
 
-/// Computes the deterministic SHA-256 hash binding every field of `r` and `r.prev_hash`.
-pub fn compute_receipt_hash(r: &DevReceipt) -> [u8; 32] {
+struct ReceiptHashFields<'a> {
+    id: u64,
+    timestamp_ns: u64,
+    op: u8,
+    caller: u8,
+    ok: bool,
+    policy_denied: bool,
+    prev_hash: [u8; 32],
+    input_sha256: Option<[u8; 32]>,
+    artifact_sha256: Option<[u8; 32]>,
+    parent_receipt_id: Option<u64>,
+    subject: &'a [u8],
+    detail: &'a [u8],
+}
+
+fn compute_receipt_hash_fields(f: &ReceiptHashFields<'_>) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"CRNDEV_R1");
-    h.update(r.id.to_le_bytes());
-    h.update(r.timestamp_ns.to_le_bytes());
-    h.update([
-        r.op as u8,
-        r.caller as u8,
-        u8::from(r.ok),
-        u8::from(r.policy_denied),
-    ]);
-    h.update(r.prev_hash);
-    match r.input_sha256 {
+    h.update(f.id.to_le_bytes());
+    h.update(f.timestamp_ns.to_le_bytes());
+    h.update([f.op, f.caller, u8::from(f.ok), u8::from(f.policy_denied)]);
+    h.update(f.prev_hash);
+    match f.input_sha256 {
         Some(dig) => {
             h.update([1]);
             h.update(dig);
         }
         None => h.update([0]),
     }
-    match r.artifact_sha256 {
+    match f.artifact_sha256 {
         Some(dig) => {
             h.update([1]);
             h.update(dig);
         }
         None => h.update([0]),
     }
-    match r.parent_receipt_id {
+    match f.parent_receipt_id {
         Some(pid) => {
             h.update([1]);
             h.update(pid.to_le_bytes());
         }
         None => h.update([0]),
     }
-    h.update((r.subject.len() as u32).to_le_bytes());
-    h.update(r.subject.as_bytes());
-    h.update((r.detail.len() as u32).to_le_bytes());
-    h.update(r.detail.as_bytes());
+    h.update((f.subject.len() as u32).to_le_bytes());
+    h.update(f.subject);
+    h.update((f.detail.len() as u32).to_le_bytes());
+    h.update(f.detail);
     h.finalize().into()
+}
+
+/// Computes the deterministic SHA-256 hash binding every field of `r` and `r.prev_hash`.
+pub fn compute_receipt_hash(r: &DevReceipt) -> [u8; 32] {
+    compute_receipt_hash_fields(&ReceiptHashFields {
+        id: r.id,
+        timestamp_ns: r.timestamp_ns,
+        op: r.op as u8,
+        caller: r.caller as u8,
+        ok: r.ok,
+        policy_denied: r.policy_denied,
+        prev_hash: r.prev_hash,
+        input_sha256: r.input_sha256,
+        artifact_sha256: r.artifact_sha256,
+        parent_receipt_id: r.parent_receipt_id,
+        subject: r.subject.as_bytes(),
+        detail: r.detail.as_bytes(),
+    })
 }
 
 /// Durable hash-chained development receipt ledger and user-authorized autonomy policy.
@@ -1375,6 +1406,117 @@ impl DevLedger {
             && self.receipts == other.receipts
     }
 
+    /// Validates a `CRNDEV01` binary envelope (length, CRC32, magic, version, policy bits,
+    /// UTF-8 bounds, and complete SHA-256 hash chain) without allocating any heap buffers,
+    /// returning `(generation, receipt_count)`.
+    pub fn verify_encoded_bytes(raw: &[u8]) -> Result<(u64, usize), String> {
+        if raw.len() < 8 + 4 + 8 + 8 + 8 + 32 + 4 + 8 + 4 + 4 || raw.len() > MAX_DEV_STORE_BYTES {
+            return Err(String::from("dev ledger blob length out of bounds"));
+        }
+        let body = &raw[..raw.len() - 4];
+        let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+        if crc32_ieee(body) != expected_crc {
+            return Err(String::from("dev ledger CRC32 mismatch"));
+        }
+        let mut cur = Cursor::new(body);
+        if cur.take(8)? != DEV_STORE_MAGIC {
+            return Err(String::from("dev ledger magic mismatch"));
+        }
+        let version = cur.u32()?;
+        if version != DEV_STORE_VERSION {
+            return Err(format!("unsupported dev ledger version {version}"));
+        }
+        let generation = cur.u64()?;
+        let next_receipt_id = cur.u64()?;
+        let chain_anchor_id = cur.u64()?;
+        let chain_anchor_hash = cur.hash32()?;
+        let policy_bits = cur.u8()?;
+        let pad = cur.take(3)?;
+        if pad != [0, 0, 0] {
+            return Err(String::from("non-zero reserved policy padding bytes"));
+        }
+        let policy_rev = cur.u64()?;
+        let _policy = AutonomyPolicy::from_bits(policy_bits, policy_rev)
+            .ok_or_else(|| String::from("invalid reserved autonomy policy flag bit"))?;
+        let count = cur.u32()? as usize;
+        if count > MAX_DEV_RECEIPTS {
+            return Err(format!(
+                "dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"
+            ));
+        }
+        if next_receipt_id == 0 {
+            return Err(String::from("dev ledger next_receipt_id cannot be zero"));
+        }
+        if chain_anchor_id == 0 && chain_anchor_hash != [0; 32] {
+            return Err(String::from(
+                "dev ledger anchor hash must be zero when chain_anchor_id is zero",
+            ));
+        }
+        let mut expected_prev = chain_anchor_hash;
+        let mut expected_id = chain_anchor_id
+            .checked_add(1)
+            .ok_or_else(|| String::from("dev ledger chain_anchor_id overflow"))?;
+        for _ in 0..count {
+            let id = cur.u64()?;
+            let timestamp_ns = cur.u64()?;
+            let op = DevOp::from_u8(cur.u8()?)
+                .ok_or_else(|| String::from("invalid DevOp discriminant in ledger"))?;
+            let caller = DevCaller::from_u8(cur.u8()?)
+                .ok_or_else(|| String::from("invalid DevCaller discriminant in ledger"))?;
+            let ok = cur.bool()?;
+            let policy_denied = cur.bool()?;
+            let input_sha256 = cur.opt_hash32()?;
+            let artifact_sha256 = cur.opt_hash32()?;
+            let parent_receipt_id = match cur.u8()? {
+                0 => None,
+                1 => Some(cur.u64()?),
+                _ => return Err(String::from("invalid parent_receipt_id tag")),
+            };
+            let subject_slice = cur.str_slice(MAX_RECEIPT_SUBJECT_BYTES)?;
+            let detail_slice = cur.str_slice(MAX_RECEIPT_DETAIL_BYTES)?;
+            let prev_hash = cur.hash32()?;
+            let entry_hash = cur.hash32()?;
+            if id != expected_id {
+                return Err(format!(
+                    "dev receipt id={id} violates strict consecutive chain (expected {expected_id})"
+                ));
+            }
+            if prev_hash != expected_prev {
+                return Err(format!("dev receipt id={id} prev_hash chain break"));
+            }
+            let computed = compute_receipt_hash_fields(&ReceiptHashFields {
+                id,
+                timestamp_ns,
+                op: op as u8,
+                caller: caller as u8,
+                ok,
+                policy_denied,
+                prev_hash,
+                input_sha256,
+                artifact_sha256,
+                parent_receipt_id,
+                subject: subject_slice.as_bytes(),
+                detail: detail_slice.as_bytes(),
+            });
+            if entry_hash != computed {
+                return Err(format!("dev receipt id={id} entry_hash mismatch"));
+            }
+            expected_prev = entry_hash;
+            expected_id = id
+                .checked_add(1)
+                .ok_or_else(|| String::from("dev receipt id overflow"))?;
+        }
+        if cur.remaining() != 0 {
+            return Err(String::from("trailing bytes in dev ledger envelope"));
+        }
+        if expected_id != next_receipt_id {
+            return Err(format!(
+                "dev ledger next_receipt_id={next_receipt_id} does not match chain end {expected_id}"
+            ));
+        }
+        Ok((generation, count))
+    }
+
     /// Decodes and verifies a `CRNDEV01` binary envelope (magic, version, CRC32, AND full SHA-256 chain).
     pub fn decode(raw: &[u8]) -> Result<Self, String> {
         let mut ledger = Self::new();
@@ -1616,40 +1758,52 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
     }
 }
 
+struct DevReconcileCtx<'a> {
+    target_bank: usize,
+    active_bank: Option<usize>,
+    expected_prev_gen: u64,
+    staged: &'a DevLedger,
+    expected_next_gen: u64,
+    expected_encoded: &'a [u8],
+}
+
 // Reconciles an uncertain write or readback on `target_bank` by re-reading validated banks.
 // - Exact match of `staged` with `expected_next_gen` on `target_bank` -> committed (`Ok`).
 // - Confirmed prior generation intact without any newer valid generation -> `AbortedClean`.
 // - Otherwise (unreadable banks or unexpected newer generation) -> `Ambiguous`.
 fn reconcile_after_write<IO: DevStoreIo>(
     io: &IO,
-    target_bank: usize,
-    active_bank: Option<usize>,
-    expected_prev_gen: u64,
-    staged: &DevLedger,
-    expected_next_gen: u64,
+    ctx: &DevReconcileCtx<'_>,
     cause: String,
 ) -> Result<(usize, u64), DevPersistError> {
+    let target_bank = ctx.target_bank;
+    let active_bank = ctx.active_bank;
+    let expected_prev_gen = ctx.expected_prev_gen;
+    let expected_next_gen = ctx.expected_next_gen;
     let target_name = DEV_STORE_BANKS[target_bank];
     let target_read = io.read_bank(target_name);
-    if let Ok(Some(bytes)) = &target_read
-        && let Ok(parsed) = DevLedger::decode(bytes)
-    {
-        if parsed.matches_with_generation(staged, expected_next_gen) {
+    if let Ok(Some(bytes)) = &target_read {
+        if bytes.as_slice() == ctx.expected_encoded {
             return Ok((target_bank, expected_next_gen));
         }
-        if parsed.generation > expected_prev_gen {
-            return Err(DevPersistError::Ambiguous(format!(
-                "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {}",
-                parsed.generation, expected_next_gen
-            )));
+        if let Ok(parsed) = DevLedger::decode(bytes) {
+            if parsed.matches_with_generation(ctx.staged, expected_next_gen) {
+                return Ok((target_bank, expected_next_gen));
+            }
+            if parsed.generation > expected_prev_gen {
+                return Err(DevPersistError::Ambiguous(format!(
+                    "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {}",
+                    parsed.generation, expected_next_gen
+                )));
+            }
         }
     }
     // Check whether target_bank could be read cleanly (absent, corrupt/torn, or <= expected_prev_gen).
     let target_cleanly_not_committed = match target_read {
         Ok(None) => true,
-        Ok(Some(bytes)) => match DevLedger::decode(&bytes) {
+        Ok(Some(bytes)) => match DevLedger::verify_encoded_bytes(&bytes) {
             Err(_) => true,
-            Ok(parsed) => parsed.generation <= expected_prev_gen,
+            Ok((bank_gen, _)) => bank_gen <= expected_prev_gen,
         },
         Err(_) => false,
     };
@@ -1663,13 +1817,12 @@ fn reconcile_after_write<IO: DevStoreIo>(
         Some(prev_bank) => {
             let prev_name = DEV_STORE_BANKS[prev_bank];
             match io.read_bank(prev_name) {
-                Ok(Some(bytes)) => match DevLedger::decode(&bytes) {
-                    Ok(parsed) if parsed.generation == expected_prev_gen => {
+                Ok(Some(bytes)) => match DevLedger::verify_encoded_bytes(&bytes) {
+                    Ok((bank_gen, _)) if bank_gen == expected_prev_gen => {
                         Err(DevPersistError::AbortedClean(cause))
                     }
-                    Ok(parsed) => Err(DevPersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} generation {} != expected {expected_prev_gen}",
-                        parsed.generation
+                    Ok((bank_gen, _)) => Err(DevPersistError::Ambiguous(format!(
+                        "{cause}; prior bank {prev_bank} generation {bank_gen} != expected {expected_prev_gen}"
                     ))),
                     Err(e) => Err(DevPersistError::Ambiguous(format!(
                         "{cause}; prior bank {prev_bank} no longer valid: {e}"
@@ -1688,14 +1841,13 @@ fn reconcile_after_write<IO: DevStoreIo>(
             let other_bank = 1 - target_bank;
             match io.read_bank(DEV_STORE_BANKS[other_bank]) {
                 Ok(None) => Err(DevPersistError::AbortedClean(cause)),
-                Ok(Some(bytes)) => match DevLedger::decode(&bytes) {
+                Ok(Some(bytes)) => match DevLedger::verify_encoded_bytes(&bytes) {
                     Err(_) => Err(DevPersistError::AbortedClean(cause)),
-                    Ok(parsed) if parsed.generation <= expected_prev_gen => {
+                    Ok((bank_gen, _)) if bank_gen <= expected_prev_gen => {
                         Err(DevPersistError::AbortedClean(cause))
                     }
-                    Ok(parsed) => Err(DevPersistError::Ambiguous(format!(
-                        "{cause}; sibling bank {other_bank} holds unexpected generation {}",
-                        parsed.generation
+                    Ok((bank_gen, _)) => Err(DevPersistError::Ambiguous(format!(
+                        "{cause}; sibling bank {other_bank} holds unexpected generation {bank_gen}"
                     ))),
                 },
                 Err(e) => Err(DevPersistError::Ambiguous(format!(
@@ -1731,15 +1883,15 @@ pub fn commit_ledger_into<IO: DevStoreIo>(
         None => 0,
     };
     let target_name = DEV_STORE_BANKS[target_bank];
-    // Preflight destination bank: fail closed cleanly BEFORE writing if unreadable or newer.
+    // Preflight destination bank with zero heap allocations: fail closed cleanly BEFORE writing
+    // if unreadable or newer.
     match io.read_bank(target_name) {
         Ok(Some(existing)) => {
-            if let Ok(parsed) = DevLedger::decode(&existing)
-                && parsed.generation > expected_prev_gen
+            if let Ok((existing_gen, _)) = DevLedger::verify_encoded_bytes(&existing)
+                && existing_gen > expected_prev_gen
             {
                 return Err(DevPersistError::AbortedClean(format!(
-                    "destination bank {target_bank} holds newer generation {} > {}",
-                    parsed.generation, expected_prev_gen
+                    "destination bank {target_bank} holds newer generation {existing_gen} > {expected_prev_gen}"
                 )));
             }
         }
@@ -1758,14 +1910,19 @@ pub fn commit_ledger_into<IO: DevStoreIo>(
         .encode_with_generation_into(next_gen, encoded_buf)
         .map_err(DevPersistError::AbortedClean)?;
 
+    let ctx = DevReconcileCtx {
+        target_bank,
+        active_bank,
+        expected_prev_gen,
+        staged,
+        expected_next_gen: next_gen,
+        expected_encoded: encoded_buf,
+    };
+
     if let Err(write_err) = io.write_bank(target_name, encoded_buf) {
         return reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            staged,
-            next_gen,
+            &ctx,
             format!("write to {target_name} failed: {write_err}"),
         );
     }
@@ -1774,29 +1931,17 @@ pub fn commit_ledger_into<IO: DevStoreIo>(
         Ok(Some(read_back)) if read_back == *encoded_buf => Ok((target_bank, next_gen)),
         Ok(Some(_)) => reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            staged,
-            next_gen,
+            &ctx,
             format!("destination bank {target_name} readback mismatch"),
         ),
         Ok(None) => reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            staged,
-            next_gen,
+            &ctx,
             format!("destination bank {target_name} missing on readback"),
         ),
         Err(read_err) => reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            staged,
-            next_gen,
+            &ctx,
             format!("destination bank {target_name} readback failed: {read_err}"),
         ),
     }
@@ -1871,6 +2016,46 @@ pub fn hex_decode_32(s: &str) -> Result<[u8; 32], &'static str> {
         out[i] = (hi << 4) | lo;
     }
     Ok(out)
+}
+
+pub(crate) fn escape_json_control_space_into(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7F {
+            if i > start {
+                out.push_str(&s[start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => out.push(' '),
+            }
+            start = i + 1;
+            i += 1;
+        } else if b >= 0x80 {
+            let ch = s[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ch.is_control() {
+                if i > start {
+                    out.push_str(&s[start..i]);
+                }
+                out.push(' ');
+                start = i + ch_len;
+            }
+            i += ch_len;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {

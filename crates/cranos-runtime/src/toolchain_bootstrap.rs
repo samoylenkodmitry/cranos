@@ -516,6 +516,10 @@ impl DifferentialCorpus {
             });
         }
         let mut seen = [""; MAX_DIFF_CASES];
+        let mut h = Sha256::new();
+        h.update(b"CRNBST01:DIFF");
+        h.update(self.reference_rustc_sha256);
+        h.update((self.cases.len() as u32).to_le_bytes());
         for (seen_len, case) in self.cases.iter().enumerate() {
             validate_ascii_field("case.name", &case.name, MAX_TEXT_LEN, false)?;
             let name = case.name.as_str();
@@ -550,8 +554,14 @@ impl DifferentialCorpus {
                     candidate_exit_code: case.candidate_exit_code,
                 });
             }
+            hash_str(&mut h, name);
+            h.update(case.reference_rustc_sha256);
+            h.update(case.reference_output_sha256);
+            h.update(case.candidate_output_sha256);
+            h.update(case.reference_exit_code.to_le_bytes());
+            h.update(case.candidate_exit_code.to_le_bytes());
         }
-        Ok(self.corpus_sha256())
+        Ok(h.finalize().into())
     }
 }
 
@@ -568,16 +578,30 @@ pub struct BootstrapChain {
     pub differential: DifferentialCorpus,
 }
 
+fn compute_chain_provenance_hash(
+    stage_a_hash: [u8; 32],
+    stage_b_hash: [u8; 32],
+    stage_c_hash: [u8; 32],
+    differential_corpus_sha256: [u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"CRNBST01:CHAIN");
+    h.update(stage_a_hash);
+    h.update(stage_b_hash);
+    h.update(stage_c_hash);
+    h.update(differential_corpus_sha256);
+    h.finalize().into()
+}
+
 impl BootstrapChain {
     /// Computes the canonical SHA-256 provenance commitment binding A, B, C, and differential results.
     pub fn chain_provenance_hash(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"CRNBST01:CHAIN");
-        h.update(self.stage_a.provenance_hash());
-        h.update(self.stage_b.provenance_hash());
-        h.update(self.stage_c.provenance_hash());
-        h.update(self.differential.corpus_sha256());
-        h.finalize().into()
+        compute_chain_provenance_hash(
+            self.stage_a.provenance_hash(),
+            self.stage_b.provenance_hash(),
+            self.stage_c.provenance_hash(),
+            self.differential.corpus_sha256(),
+        )
     }
 }
 
@@ -731,7 +755,12 @@ pub fn verify_bootstrap_equivalence(
     let stage_a_hash = chain.stage_a.provenance_hash();
     let stage_b_hash = chain.stage_b.provenance_hash();
     let stage_c_hash = chain.stage_c.provenance_hash();
-    let candidate_provenance_hash = chain.chain_provenance_hash();
+    let candidate_provenance_hash = compute_chain_provenance_hash(
+        stage_a_hash,
+        stage_b_hash,
+        stage_c_hash,
+        differential_corpus_sha256,
+    );
 
     Ok(EquivalenceVerdict {
         candidate_provenance_hash,
@@ -1362,16 +1391,42 @@ impl ToolchainBootstrapStore {
         Ok(())
     }
 
+    /// Exact encoded byte length of this store as a `CRNBST01` binary envelope.
+    pub fn encoded_byte_len(&self) -> usize {
+        let mut len = 8 + 4 + 8 + 8 + 4 + 8 + 8 + 32 + 4 + 4;
+        for rec in [
+            self.recovery.as_ref(),
+            self.stable.as_ref(),
+            self.previous_stable.as_ref(),
+            self.candidate.as_ref(),
+        ] {
+            len += encoded_opt_record_len(rec);
+        }
+        for r in &self.receipts {
+            len += 8 + 8 + 4;
+            len += if r.provenance_hash.is_some() { 33 } else { 1 };
+            len += if r.compiler_sha256.is_some() { 33 } else { 1 };
+            len += 2 + r.detail.len();
+            len += 64;
+        }
+        len
+    }
+
     fn encode_with_generation_into(
         &self,
         ledger_generation: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), BootstrapError> {
         self.verify_integrity()?;
+        let exact_len = self.encoded_byte_len();
+        if exact_len > MAX_BOOTSTRAP_STORE_BYTES {
+            return Err(BootstrapError::CorruptLedger(format!(
+                "encoded bootstrap ledger ({exact_len} B) exceeds {MAX_BOOTSTRAP_STORE_BYTES} B limit"
+            )));
+        }
         out.clear();
-        let want = 512 + self.receipts.len() * 144;
-        if out.capacity() < want {
-            out.reserve(want - out.len());
+        if out.capacity() < exact_len {
+            out.reserve(exact_len);
         }
         out.extend_from_slice(BOOTSTRAP_STORE_MAGIC);
         out.extend_from_slice(&BOOTSTRAP_STORE_VERSION.to_le_bytes());
@@ -1402,13 +1457,6 @@ impl ToolchainBootstrapStore {
         }
         let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
-        if out.len() > MAX_BOOTSTRAP_STORE_BYTES {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "encoded bootstrap ledger ({} B) exceeds {} B limit",
-                out.len(),
-                MAX_BOOTSTRAP_STORE_BYTES
-            )));
-        }
         Ok(())
     }
 
@@ -1419,7 +1467,7 @@ impl ToolchainBootstrapStore {
 
     /// Encodes the store into a CRC32-authenticated `CRNBST01` binary envelope.
     pub fn encode(&self) -> Result<Vec<u8>, BootstrapError> {
-        let mut out = Vec::with_capacity(512 + self.receipts.len() * 144);
+        let mut out = Vec::with_capacity(self.encoded_byte_len());
         self.encode_into(&mut out)?;
         Ok(out)
     }
@@ -1435,9 +1483,31 @@ impl ToolchainBootstrapStore {
         ))
     }
 
-    /// Decodes and verifies a `CRNBST01` binary envelope (length, CRC32, magic, version,
-    /// slot invariants, and complete SHA-256 receipt chain).
-    pub fn decode(raw: &[u8]) -> Result<Self, BootstrapError> {
+    fn reset_empty(&mut self) {
+        self.ledger_generation = 0;
+        self.toolchain_generation = 0;
+        self.active_slot = ToolchainSlot::Recovery;
+        self.recovery = None;
+        self.stable = None;
+        self.previous_stable = None;
+        self.candidate = None;
+        self.next_receipt_id = 1;
+        self.chain_anchor_id = 0;
+        self.chain_anchor_hash = ZERO_HASH;
+        self.receipts.clear();
+    }
+
+    /// Decodes and verifies a `CRNBST01` binary envelope into `self`, reusing slot and receipt
+    /// buffers for zero steady-state heap allocations once capacities are warmed.
+    pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), BootstrapError> {
+        let res = self.decode_inner(raw);
+        if res.is_err() {
+            self.reset_empty();
+        }
+        res
+    }
+
+    fn decode_inner(&mut self, raw: &[u8]) -> Result<(), BootstrapError> {
         const MIN_BYTES: usize = 8 + 4 + 8 + 8 + 4 + 8 + 8 + 32 + 4 + 4 + 4;
         if raw.len() < MIN_BYTES || raw.len() > MAX_BOOTSTRAP_STORE_BYTES {
             return Err(BootstrapError::CorruptLedger(String::from(
@@ -1476,18 +1546,27 @@ impl ToolchainBootstrapStore {
         let next_receipt_id = cur.u64()?;
         let chain_anchor_id = cur.u64()?;
         let chain_anchor_hash = cur.hash32()?;
-        let recovery = read_opt_record(&mut cur)?;
-        let stable = read_opt_record(&mut cur)?;
-        let previous_stable = read_opt_record(&mut cur)?;
-        let candidate = read_opt_record(&mut cur)?;
+        read_opt_record_into(&mut cur, &mut self.recovery)?;
+        read_opt_record_into(&mut cur, &mut self.stable)?;
+        read_opt_record_into(&mut cur, &mut self.previous_stable)?;
+        read_opt_record_into(&mut cur, &mut self.candidate)?;
         let receipt_count = cur.u32()? as usize;
         if receipt_count > MAX_RECEIPTS {
             return Err(BootstrapError::CorruptLedger(format!(
                 "receipt count {receipt_count} exceeds {MAX_RECEIPTS}"
             )));
         }
-        let mut receipts = Vec::with_capacity(receipt_count);
-        for _ in 0..receipt_count {
+        self.ledger_generation = ledger_generation;
+        self.toolchain_generation = toolchain_generation;
+        self.active_slot = active_slot;
+        self.next_receipt_id = next_receipt_id;
+        self.chain_anchor_id = chain_anchor_id;
+        self.chain_anchor_hash = chain_anchor_hash;
+        self.receipts.truncate(receipt_count);
+        if self.receipts.capacity() < receipt_count {
+            self.receipts.reserve(receipt_count - self.receipts.len());
+        }
+        for idx in 0..receipt_count {
             let id = cur.u64()?;
             let timestamp_ns = cur.u64()?;
             let action = BootstrapAction::from_u8(cur.u8()?).ok_or_else(|| {
@@ -1504,41 +1583,63 @@ impl ToolchainBootstrapStore {
             }
             let provenance_hash = cur.opt_hash32()?;
             let compiler_sha256 = cur.opt_hash32()?;
-            let detail = cur.string(MAX_TEXT_LEN)?;
+            let detail_slice = cur.str_slice(MAX_TEXT_LEN)?;
             let prev_hash = cur.hash32()?;
             let entry_hash = cur.hash32()?;
-            receipts.push(BootstrapReceipt {
-                id,
-                timestamp_ns,
-                action,
-                resulting_slot,
-                ok,
-                provenance_hash,
-                compiler_sha256,
-                detail,
-                prev_hash,
-                entry_hash,
-            });
+            if let Some(slot) = self.receipts.get_mut(idx) {
+                slot.id = id;
+                slot.timestamp_ns = timestamp_ns;
+                slot.action = action;
+                slot.resulting_slot = resulting_slot;
+                slot.ok = ok;
+                slot.provenance_hash = provenance_hash;
+                slot.compiler_sha256 = compiler_sha256;
+                slot.detail.clear();
+                slot.detail.push_str(detail_slice);
+                slot.prev_hash = prev_hash;
+                slot.entry_hash = entry_hash;
+            } else {
+                self.receipts.push(BootstrapReceipt {
+                    id,
+                    timestamp_ns,
+                    action,
+                    resulting_slot,
+                    ok,
+                    provenance_hash,
+                    compiler_sha256,
+                    detail: String::from(detail_slice),
+                    prev_hash,
+                    entry_hash,
+                });
+            }
         }
         if cur.remaining() != 0 {
             return Err(BootstrapError::CorruptLedger(String::from(
                 "trailing bytes in bootstrap ledger envelope",
             )));
         }
-        let store = Self {
-            ledger_generation,
-            toolchain_generation,
-            active_slot,
-            recovery,
-            stable,
-            previous_stable,
-            candidate,
-            next_receipt_id,
-            chain_anchor_id,
-            chain_anchor_hash,
-            receipts,
-        };
-        store.verify_integrity()?;
+        self.verify_integrity()
+    }
+
+    fn matches_with_generation(&self, other: &Self, expected_gen: u64) -> bool {
+        self.ledger_generation == expected_gen
+            && self.toolchain_generation == other.toolchain_generation
+            && self.active_slot == other.active_slot
+            && self.recovery == other.recovery
+            && self.stable == other.stable
+            && self.previous_stable == other.previous_stable
+            && self.candidate == other.candidate
+            && self.next_receipt_id == other.next_receipt_id
+            && self.chain_anchor_id == other.chain_anchor_id
+            && self.chain_anchor_hash == other.chain_anchor_hash
+            && self.receipts == other.receipts
+    }
+
+    /// Decodes and verifies a `CRNBST01` binary envelope (length, CRC32, magic, version,
+    /// slot invariants, and complete SHA-256 receipt chain).
+    pub fn decode(raw: &[u8]) -> Result<Self, BootstrapError> {
+        let mut store = Self::new();
+        store.decode_into(raw)?;
         Ok(store)
     }
 
@@ -1551,31 +1652,43 @@ impl ToolchainBootstrapStore {
         compiler_sha256: Option<[u8; 32]>,
         detail: String,
     ) -> &BootstrapReceipt {
-        if self.receipts.len() >= MAX_RECEIPTS {
-            let evicted = self.receipts.remove(0);
-            self.chain_anchor_id = evicted.id;
-            self.chain_anchor_hash = evicted.entry_hash;
-        }
         let prev_hash = self
             .receipts
             .last()
             .map_or(self.chain_anchor_hash, |r| r.entry_hash);
         let id = self.next_receipt_id;
         self.next_receipt_id = self.next_receipt_id.saturating_add(1);
-        let mut receipt = BootstrapReceipt {
-            id,
-            timestamp_ns,
-            action,
-            resulting_slot: self.active_slot,
-            ok,
-            provenance_hash,
-            compiler_sha256,
-            detail,
-            prev_hash,
-            entry_hash: ZERO_HASH,
-        };
-        receipt.entry_hash = receipt.compute_entry_hash();
-        self.receipts.push(receipt);
+        if self.receipts.len() >= MAX_RECEIPTS {
+            let mut reused = self.receipts.remove(0);
+            self.chain_anchor_id = reused.id;
+            self.chain_anchor_hash = reused.entry_hash;
+            reused.id = id;
+            reused.timestamp_ns = timestamp_ns;
+            reused.action = action;
+            reused.resulting_slot = self.active_slot;
+            reused.ok = ok;
+            reused.provenance_hash = provenance_hash;
+            reused.compiler_sha256 = compiler_sha256;
+            reused.detail = detail;
+            reused.prev_hash = prev_hash;
+            reused.entry_hash = reused.compute_entry_hash();
+            self.receipts.push(reused);
+        } else {
+            let mut receipt = BootstrapReceipt {
+                id,
+                timestamp_ns,
+                action,
+                resulting_slot: self.active_slot,
+                ok,
+                provenance_hash,
+                compiler_sha256,
+                detail,
+                prev_hash,
+                entry_hash: ZERO_HASH,
+            };
+            receipt.entry_hash = receipt.compute_entry_hash();
+            self.receipts.push(receipt);
+        }
         self.receipts.last().unwrap()
     }
 }
@@ -1805,7 +1918,7 @@ pub fn commit_store_to<IO: BootstrapStoreIo>(
     expected_prev_gen: u64,
     active_bank: Option<usize>,
 ) -> Result<(usize, u64), BootstrapPersistError> {
-    let mut encode_buf = Vec::with_capacity(512 + staged.receipts.len() * 144);
+    let mut encode_buf = Vec::with_capacity(staged.encoded_byte_len());
     commit_store_to_with_buf(io, staged, expected_prev_gen, active_bank, &mut encode_buf)
 }
 
@@ -1834,9 +1947,7 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
             return Ok((target_bank, next_gen));
         }
         if let Ok(parsed) = ToolchainBootstrapStore::decode(bytes) {
-            let mut staged_committed = ctx.staged.clone();
-            staged_committed.ledger_generation = next_gen;
-            if parsed == staged_committed {
+            if parsed.matches_with_generation(ctx.staged, next_gen) {
                 return Ok((target_bank, next_gen));
             }
             if parsed.ledger_generation > expected_prev_gen {
@@ -2216,10 +2327,11 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
     })
 }
 
+#[inline]
 fn hashes_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
+    let mut diff = 0u64;
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
     }
     diff == 0
 }
@@ -2355,9 +2467,40 @@ fn write_opt_record(out: &mut Vec<u8>, rec: Option<&ToolchainRecord>) {
     }
 }
 
-fn read_opt_record(cur: &mut Cursor<'_>) -> Result<Option<ToolchainRecord>, BootstrapError> {
+fn encoded_opt_record_len(rec: Option<&ToolchainRecord>) -> usize {
+    match rec {
+        None => 1,
+        Some(r) => {
+            1 + 8
+                + 6 * 32
+                + if r.built_kernel_sha256.is_some() {
+                    33
+                } else {
+                    1
+                }
+                + if r.differential_corpus_sha256.is_some() {
+                    33
+                } else {
+                    1
+                }
+                + 2
+                + r.target_triple.len()
+                + 2
+                + r.deterministic_flags.len()
+                + 2
+        }
+    }
+}
+
+fn read_opt_record_into(
+    cur: &mut Cursor<'_>,
+    slot: &mut Option<ToolchainRecord>,
+) -> Result<(), BootstrapError> {
     match cur.u8()? {
-        0 => Ok(None),
+        0 => {
+            *slot = None;
+            Ok(())
+        }
         1 => {
             let generation = cur.u64()?;
             let provenance_hash = cur.hash32()?;
@@ -2368,25 +2511,44 @@ fn read_opt_record(cur: &mut Cursor<'_>) -> Result<Option<ToolchainRecord>, Boot
             let built_artifact_sha256 = cur.hash32()?;
             let built_kernel_sha256 = cur.opt_hash32()?;
             let differential_corpus_sha256 = cur.opt_hash32()?;
-            let target_triple = cur.string(MAX_TARGET_LEN)?;
-            let deterministic_flags = cur.string(MAX_FLAGS_LEN)?;
+            let target_triple = cur.str_slice(MAX_TARGET_LEN)?;
+            let deterministic_flags = cur.str_slice(MAX_FLAGS_LEN)?;
             let verified_equivalence = cur.bool()?;
             let verified_differential = cur.bool()?;
-            Ok(Some(ToolchainRecord {
-                generation,
-                provenance_hash,
-                compiler_sha256,
-                linker_sha256,
-                sysroot_manifest_sha256,
-                source_closure_sha256,
-                built_artifact_sha256,
-                built_kernel_sha256,
-                differential_corpus_sha256,
-                target_triple,
-                deterministic_flags,
-                verified_equivalence,
-                verified_differential,
-            }))
+            if let Some(existing) = slot.as_mut() {
+                existing.generation = generation;
+                existing.provenance_hash = provenance_hash;
+                existing.compiler_sha256 = compiler_sha256;
+                existing.linker_sha256 = linker_sha256;
+                existing.sysroot_manifest_sha256 = sysroot_manifest_sha256;
+                existing.source_closure_sha256 = source_closure_sha256;
+                existing.built_artifact_sha256 = built_artifact_sha256;
+                existing.built_kernel_sha256 = built_kernel_sha256;
+                existing.differential_corpus_sha256 = differential_corpus_sha256;
+                existing.target_triple.clear();
+                existing.target_triple.push_str(target_triple);
+                existing.deterministic_flags.clear();
+                existing.deterministic_flags.push_str(deterministic_flags);
+                existing.verified_equivalence = verified_equivalence;
+                existing.verified_differential = verified_differential;
+            } else {
+                *slot = Some(ToolchainRecord {
+                    generation,
+                    provenance_hash,
+                    compiler_sha256,
+                    linker_sha256,
+                    sysroot_manifest_sha256,
+                    source_closure_sha256,
+                    built_artifact_sha256,
+                    built_kernel_sha256,
+                    differential_corpus_sha256,
+                    target_triple: String::from(target_triple),
+                    deterministic_flags: String::from(deterministic_flags),
+                    verified_equivalence,
+                    verified_differential,
+                });
+            }
+            Ok(())
         }
         _ => Err(BootstrapError::CorruptLedger(String::from(
             "invalid optional toolchain record tag",
@@ -2472,9 +2634,5 @@ impl<'a> Cursor<'a> {
         core::str::from_utf8(bytes).map_err(|_| {
             BootstrapError::CorruptLedger(String::from("non-UTF-8 string in bootstrap ledger"))
         })
-    }
-
-    fn string(&mut self, max_len: usize) -> Result<String, BootstrapError> {
-        self.str_slice(max_len).map(String::from)
     }
 }

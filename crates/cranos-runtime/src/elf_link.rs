@@ -361,6 +361,7 @@ impl<V: Copy + Default> FlatSpanMap<V> {
     }
 
     fn reset_with_capacity(&mut self, expected: usize) {
+        let was_non_empty = self.len != 0;
         self.len = 0;
         let needed = (expected.saturating_mul(10) / 7 + 1)
             .next_power_of_two()
@@ -376,7 +377,7 @@ impl<V: Copy + Default> FlatSpanMap<V> {
                     val: V::default(),
                 },
             );
-        } else if !self.slots.is_empty() {
+        } else if was_non_empty {
             self.slots.fill(SpanSlot {
                 hash: 0,
                 span: ByteSpan::EMPTY,
@@ -601,8 +602,8 @@ impl FlatGotMap {
     }
 
     fn clear(&mut self) {
-        self.len = 0;
-        if !self.slots.is_empty() {
+        if self.len != 0 {
+            self.len = 0;
             self.slots.fill(GotSlot {
                 hash: 0,
                 key: GotKey::Local { obj: 0, sym: 0 },
@@ -886,7 +887,7 @@ pub struct LinkScratch {
     globals: FlatSpanMap<GlobalDef>,
     got_map: FlatGotMap,
     got_keys: Vec<GotKey>,
-    used_commons: Vec<ByteSpan>,
+    used_commons: Vec<(ByteSpan, u64)>,
     queue: VecDeque<(u32, u32)>,
     buckets_flat: Vec<(u32, u32)>,
 }
@@ -994,15 +995,13 @@ impl LinkScratch {
         self.globals.reset_with_capacity(est_globals);
         if est_archive_syms > 0 {
             self.archive_index.reset_with_capacity(est_archive_syms);
-        } else {
+        } else if self.archive_index.len != 0 {
             self.archive_index.len = 0;
-            if !self.archive_index.slots.is_empty() {
-                self.archive_index.slots.fill(SpanSlot {
-                    hash: 0,
-                    span: ByteSpan::EMPTY,
-                    val: ArchiveHead::default(),
-                });
-            }
+            self.archive_index.slots.fill(SpanSlot {
+                hash: 0,
+                span: ByteSpan::EMPTY,
+                val: ArchiveHead::default(),
+            });
         }
     }
 }
@@ -1207,11 +1206,13 @@ fn parse_and_register_object(
             .ok_or_else(|| format!("{}: truncated .symtab", err_name()))?;
         let count = st_size / ent;
         scratch.symbols.reserve(count);
-        for i in 0..count {
-            let off = i * ent;
-            let st_name = rd_u32(sym_bytes, off).ok_or("st_name")?;
-            let bind = sym_bytes[off + 4] >> 4;
-            let raw_shndx = rd_u16(sym_bytes, off + 6).ok_or("st_shndx")? as u32;
+        let mut push_sym = |i: usize,
+                            st_name: u32,
+                            bind: u8,
+                            raw_shndx: u32,
+                            value: u64,
+                            size: u64|
+         -> Result<(), String> {
             let shndx = if raw_shndx == SHN_XINDEX {
                 symtab_shndx_data
                     .and_then(|d| rd_u32(d, i * 4))
@@ -1219,8 +1220,6 @@ fn parse_and_register_object(
             } else {
                 raw_shndx
             };
-            let value = rd_u64(sym_bytes, off + 8).ok_or("st_value")?;
-            let size = rd_u64(sym_bytes, off + 16).ok_or("st_size")?;
             let (name_span, name_hash) = if bind == STB_LOCAL || st_name == 0 {
                 (ByteSpan::EMPTY, 0)
             } else {
@@ -1249,6 +1248,33 @@ fn parse_and_register_object(
                 resolved_va: 0,
                 resolved_got_va: 0,
             });
+            Ok(())
+        };
+        if ent == 24 {
+            for (i, chunk) in sym_bytes.as_chunks::<24>().0.iter().enumerate() {
+                let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let bind = chunk[4] >> 4;
+                let raw_shndx = u16::from_le_bytes([chunk[6], chunk[7]]) as u32;
+                let value = u64::from_le_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                    chunk[15],
+                ]);
+                let size = u64::from_le_bytes([
+                    chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                    chunk[23],
+                ]);
+                push_sym(i, st_name, bind, raw_shndx, value, size)?;
+            }
+        } else {
+            for i in 0..count {
+                let off = i * ent;
+                let st_name = rd_u32(sym_bytes, off).ok_or("st_name")?;
+                let bind = sym_bytes[off + 4] >> 4;
+                let raw_shndx = rd_u16(sym_bytes, off + 6).ok_or("st_shndx")? as u32;
+                let value = rd_u64(sym_bytes, off + 8).ok_or("st_value")?;
+                let size = rd_u64(sym_bytes, off + 16).ok_or("st_size")?;
+                push_sym(i, st_name, bind, raw_shndx, value, size)?;
+            }
         }
     }
     let sym_len = scratch.symbols.len() - sym_start;
@@ -1724,23 +1750,32 @@ fn scan_elf_defined_globals_into(
         return Ok(());
     };
     let str_abs = obj_span.off as usize + str_off;
-    for i in 0..(st_size / entsize) {
-        let off = i * entsize;
-        let bind = st_bytes[off + 4] >> 4;
-        if bind != STB_GLOBAL && bind != STB_WEAK {
-            continue;
+    let mut record_global = |name_off: usize, bind: u8, shndx: u32| {
+        if (bind != STB_GLOBAL && bind != STB_WEAK) || shndx == SHN_UNDEF {
+            return;
         }
-        let shndx = rd_u16(st_bytes, off + 6).unwrap_or(0) as u32;
-        if shndx == SHN_UNDEF {
-            continue;
-        }
-        let name_off = rd_u32(st_bytes, off).unwrap_or(0) as usize;
         let sym_bytes = read_cstr_bytes(strtab, name_off);
         if let Some(span) = ByteSpan::from_bounds(input_idx, str_abs + name_off, sym_bytes.len())
             && !span.is_empty()
         {
             let h = hash_bytes(sym_bytes);
             insert_archive_symbol(inputs, span, h, member_idx, scratch);
+        }
+    };
+    if entsize == 24 {
+        for chunk in st_bytes.as_chunks::<24>().0 {
+            let bind = chunk[4] >> 4;
+            let shndx = u16::from_le_bytes([chunk[6], chunk[7]]) as u32;
+            let name_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            record_global(name_off, bind, shndx);
+        }
+    } else {
+        for i in 0..(st_size / entsize) {
+            let off = i * entsize;
+            let bind = st_bytes[off + 4] >> 4;
+            let shndx = rd_u16(st_bytes, off + 6).unwrap_or(0) as u32;
+            let name_off = rd_u32(st_bytes, off).unwrap_or(0) as usize;
+            record_global(name_off, bind, shndx);
         }
     }
     Ok(())
@@ -1768,6 +1803,28 @@ fn for_each_rela_in_slice(
     entsize: usize,
     mut f: impl FnMut(u64, usize, u32, i64) -> Result<(), String>,
 ) -> Result<(), String> {
+    if entsize == 24 {
+        for chunk in rbytes.as_chunks::<24>().0 {
+            let r_offset = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let r_info = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            let r_addend = i64::from_le_bytes([
+                chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                chunk[23],
+            ]);
+            f(
+                r_offset,
+                (r_info >> 32) as usize,
+                (r_info & 0xffff_ffff) as u32,
+                r_addend,
+            )?;
+        }
+        return Ok(());
+    }
     let count = rbytes.len() / entsize;
     for i in 0..count {
         let off = i * entsize;
@@ -2161,10 +2218,10 @@ pub fn link_into<'a>(
                 if is_linker_synthesized(sym_bytes) {
                     return Ok(());
                 }
-                if !scratch
+                let mut def = scratch
                     .globals
-                    .contains_with_hash(inputs, sym_bytes, sym.name_hash)
-                {
+                    .get_mut_with_hash(inputs, sym_bytes, sym.name_hash);
+                if def.is_none() {
                     load_archive_for_symbol(
                         sym_bytes,
                         sym.name_hash,
@@ -2172,11 +2229,11 @@ pub fn link_into<'a>(
                         scratch,
                         archive_members_loaded,
                     )?;
+                    def = scratch
+                        .globals
+                        .get_mut_with_hash(inputs, sym_bytes, sym.name_hash);
                 }
-                match scratch
-                    .globals
-                    .get_mut_with_hash(inputs, sym_bytes, sym.name_hash)
-                {
+                match def {
                     Some(GlobalDef::Defined { obj, dense_sec, .. }) => {
                         let target_o = *obj as usize;
                         let target_d = *dense_sec as usize;
@@ -2185,7 +2242,7 @@ pub fn link_into<'a>(
                     Some(GlobalDef::Common { used, .. }) => {
                         if !*used {
                             *used = true;
-                            scratch.used_commons.push(sym.name);
+                            scratch.used_commons.push((sym.name, sym.name_hash));
                         }
                     }
                     Some(GlobalDef::Abs { .. }) => {}
@@ -2315,7 +2372,7 @@ pub fn link_into<'a>(
         .sort_unstable_by(|a, b| cmp_got_key(inputs, *a, *b));
     scratch
         .used_commons
-        .sort_unstable_by(|a, b| a.bytes(inputs).cmp(b.bytes(inputs)));
+        .sort_unstable_by(|(a, _), (b, _)| a.bytes(inputs).cmp(b.bytes(inputs)));
 
     fn place_meta(
         list: &[(u32, u32)],
@@ -2480,13 +2537,11 @@ pub fn link_into<'a>(
                     sec.seg_idx = rw_seg_idx as u8;
                     bss_cur = bss_cur.checked_add(sec.size).ok_or("bss overflow")?;
                 }
-                for &span in &scratch.used_commons {
+                for &(span, sym_hash) in &scratch.used_commons {
                     let name = span.bytes(inputs);
                     if let Some(GlobalDef::Common {
                         size, align, va, ..
-                    }) = scratch
-                        .globals
-                        .get_mut_with_hash(inputs, name, hash_bytes(name))
+                    }) = scratch.globals.get_mut_with_hash(inputs, name, sym_hash)
                     {
                         bss_cur = align_up(bss_cur, *align).ok_or("common overflow")?;
                         *va = bss_cur;
@@ -2654,13 +2709,11 @@ pub fn link_into<'a>(
                     sec.seg_idx = rw_seg_idx as u8;
                     bss_cur = bss_cur.checked_add(sec.size).ok_or("bss overflow")?;
                 }
-                for &span in &scratch.used_commons {
+                for &(span, sym_hash) in &scratch.used_commons {
                     let name = span.bytes(inputs);
                     if let Some(GlobalDef::Common {
                         size, align, va, ..
-                    }) = scratch
-                        .globals
-                        .get_mut_with_hash(inputs, name, hash_bytes(name))
+                    }) = scratch.globals.get_mut_with_hash(inputs, name, sym_hash)
                     {
                         bss_cur = align_up(bss_cur, *align).ok_or("common overflow")?;
                         *va = bss_cur;
@@ -2884,16 +2937,17 @@ pub fn link_into<'a>(
                         return Err(format!("invalid symbol index {sym_idx}"));
                     }
                     let abs_sym = obj_meta.sym_start as usize + sym_idx;
-                    let cached = scratch.symbols[abs_sym];
-                    let s_va = if cached.sym_state != 0 {
-                        cached.resolved_va
+                    let mut sym = scratch.symbols[abs_sym];
+                    let s_va = if sym.sym_state != 0 {
+                        sym.resolved_va
                     } else {
                         let va = resolve_sym_uncached(o_idx, sym_idx, scratch)?;
+                        sym.resolved_va = va;
+                        sym.sym_state = 1;
                         scratch.symbols[abs_sym].resolved_va = va;
                         scratch.symbols[abs_sym].sym_state = 1;
                         va
                     };
-                    let sym = scratch.symbols[abs_sym];
                     let a = addend as i128;
                     let s = s_va as i128;
                     let p = p_va as i128;
@@ -2955,7 +3009,7 @@ pub fn link_into<'a>(
 
                     match r_type {
                         R_X86_64_64 => {
-                            let v = (s + a) as u64;
+                            let v = s_va.wrapping_add(addend as u64);
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_PC32 | R_X86_64_PLT32 => {
@@ -3046,11 +3100,11 @@ pub fn link_into<'a>(
                             patch_in_place(out_elf, &[v as u8])?;
                         }
                         R_X86_64_PC64 => {
-                            let v = (s + a - p) as i64;
+                            let v = s_va.wrapping_add(addend as u64).wrapping_sub(p_va);
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTOFF64 | R_X86_64_PLTOFF64 => {
-                            let v = (s + a - got_base_va as i128) as i64;
+                            let v = s_va.wrapping_add(addend as u64).wrapping_sub(got_base_va);
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTPC32 => {
@@ -3060,7 +3114,7 @@ pub fn link_into<'a>(
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTPC64 => {
-                            let v = (got_base_va as i128 + a - p) as i64;
+                            let v = got_base_va.wrapping_add(addend as u64).wrapping_sub(p_va);
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOT64 => {

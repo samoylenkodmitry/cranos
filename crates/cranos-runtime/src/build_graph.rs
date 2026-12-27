@@ -23,7 +23,6 @@ use alloc::{
     vec::Vec,
 };
 use core::cmp::Ordering;
-use core::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
@@ -516,14 +515,24 @@ impl SandboxBuildDirectives {
 pub struct ArtifactFingerprint(pub [u8; 32]);
 
 impl ArtifactFingerprint {
-    /// Writes the 64-char lowercase hex fingerprint directly into `out` without allocating.
-    pub fn write_hex(self, out: &mut impl core::fmt::Write) {
+    /// Formats the 256-bit fingerprint into a stack-allocated 64-byte lowercase ASCII hex array.
+    #[inline]
+    pub const fn to_hex_array(self) -> [u8; 64] {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut buf = [0u8; 64];
-        for (i, &b) in self.0.iter().enumerate() {
+        let mut i = 0usize;
+        while i < 32 {
+            let b = self.0[i];
             buf[i * 2] = HEX[(b >> 4) as usize];
             buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+            i += 1;
         }
+        buf
+    }
+
+    /// Writes the 64-char lowercase hex fingerprint directly into `out` without allocating.
+    pub fn write_hex(self, out: &mut impl core::fmt::Write) {
+        let buf = self.to_hex_array();
         if let Ok(s) = core::str::from_utf8(&buf) {
             let _ = out.write_str(s);
         }
@@ -692,7 +701,8 @@ impl WorkspaceGraph {
                     for bdep in &spec.build_dependencies {
                         let bdep_alias = scratch.arena.intern(&bdep.dep_name);
                         if !bdep.optional || scratch.is_opt_active(unit_idx, bdep_alias) {
-                            scratch.activate_dep_edge(specs, unit_idx, plane, bdep)?;
+                            scratch
+                                .activate_dep_edge_sym(specs, unit_idx, plane, bdep, bdep_alias)?;
                         }
                     }
                 } else {
@@ -705,7 +715,8 @@ impl WorkspaceGraph {
                     for dep in &spec.dependencies {
                         let dep_alias = scratch.arena.intern(&dep.dep_name);
                         if !dep.optional || scratch.is_opt_active(unit_idx, dep_alias) {
-                            scratch.activate_dep_edge(specs, unit_idx, plane, dep)?;
+                            scratch
+                                .activate_dep_edge_sym(specs, unit_idx, plane, dep, dep_alias)?;
                         }
                     }
                 }
@@ -729,7 +740,7 @@ impl WorkspaceGraph {
                     };
                     for bdep in &spec.build_dependencies {
                         if bdep.optional && bdep.dep_name == scratch.arena.get(opt_sym) {
-                            scratch.activate_dep_edge(specs, unit_idx, plane, bdep)?;
+                            scratch.activate_dep_edge_sym(specs, unit_idx, plane, bdep, opt_sym)?;
                         }
                     }
                 }
@@ -749,7 +760,7 @@ impl WorkspaceGraph {
                 } {
                     for dep in &spec.dependencies {
                         if dep.optional && dep.dep_name == scratch.arena.get(opt_sym) {
-                            scratch.activate_dep_edge(specs, unit_idx, plane, dep)?;
+                            scratch.activate_dep_edge_sym(specs, unit_idx, plane, dep, opt_sym)?;
                         }
                     }
                     // Promote any earlier `<alias>?/<feat>` rules whose weak optional dep just activated.
@@ -1137,11 +1148,12 @@ struct StringArena {
 
 impl StringArena {
     fn clear(&mut self) {
+        let was_non_empty = !self.spans.is_empty();
         self.text.clear();
         self.spans.clear();
         if self.slots.len() < 64 {
             self.slots.resize(64, HashSlot::EMPTY);
-        } else {
+        } else if was_non_empty {
             self.slots.fill(HashSlot::EMPTY);
         }
     }
@@ -1474,13 +1486,24 @@ impl ResolveScratch {
         parent_plane: BuildPlane,
         dep: &DependencySpec,
     ) -> Result<(), BuildGraphError> {
+        let alias_sym = self.arena.intern(&dep.dep_name);
+        self.activate_dep_edge_sym(specs, parent_idx, parent_plane, dep, alias_sym)
+    }
+
+    fn activate_dep_edge_sym(
+        &mut self,
+        specs: &[Option<&PackageSpec>],
+        parent_idx: u32,
+        parent_plane: BuildPlane,
+        dep: &DependencySpec,
+        alias_sym: u32,
+    ) -> Result<(), BuildGraphError> {
         let dep_idx = self
             .find_pkg_idx(specs, &dep.pkg)
             .ok_or_else(|| BuildGraphError::MissingPackage(dep.pkg.name.clone()))?;
         let dep_spec = specs[dep_idx as usize].expect("bounded package index");
         let target_plane = dep_target_plane(parent_plane, dep, dep_spec);
         let target_idx = self.ensure_unit(dep_idx, target_plane, false);
-        let alias_sym = self.arena.intern(&dep.dep_name);
         self.ensure_edge(parent_idx, alias_sym, target_idx);
         if dep.default_features && dep_spec.features.contains_key("default") {
             self.queue_feature(target_idx, "default", dep_spec)?;
@@ -1648,17 +1671,12 @@ pub struct PlannedWaveSummary {
 /// SHA-256 artifact fingerprinting, and incremental cache verification across 100+ crate DAGs.
 #[derive(Clone, Debug, Default)]
 pub struct PlanScratch {
-    deps_flat: Vec<usize>,
-    dep_starts: Vec<usize>,
-    dep_lens: Vec<usize>,
-    rev_counts: Vec<usize>,
-    rev_starts: Vec<usize>,
+    rev_offsets: Vec<usize>,
     rev_cursor: Vec<usize>,
     rev_targets: Vec<usize>,
     in_deg: Vec<usize>,
     waves_of: Vec<usize>,
     queue: VecDeque<usize>,
-    wave_counts: Vec<usize>,
     wave_offsets: Vec<usize>,
     order_indices: Vec<usize>,
     fingerprints: Vec<ArtifactFingerprint>,
@@ -1671,17 +1689,12 @@ impl PlanScratch {
     /// Creates an empty reusable wave planner scratch space.
     pub const fn new() -> Self {
         Self {
-            deps_flat: Vec::new(),
-            dep_starts: Vec::new(),
-            dep_lens: Vec::new(),
-            rev_counts: Vec::new(),
-            rev_starts: Vec::new(),
+            rev_offsets: Vec::new(),
             rev_cursor: Vec::new(),
             rev_targets: Vec::new(),
             in_deg: Vec::new(),
             waves_of: Vec::new(),
             queue: VecDeque::new(),
-            wave_counts: Vec::new(),
             wave_offsets: Vec::new(),
             order_indices: Vec::new(),
             fingerprints: Vec::new(),
@@ -1749,47 +1762,36 @@ impl PlanScratch {
             });
         }
 
-        self.dep_starts.clear();
-        self.dep_lens.clear();
-        self.deps_flat.clear();
-        self.rev_counts.clear();
-        self.rev_counts.resize(n, 0);
+        self.rev_offsets.clear();
+        self.rev_offsets.resize(n + 1, 0);
         self.in_deg.clear();
         self.waves_of.clear();
         self.waves_of.resize(n, 0);
         self.queue.clear();
 
         for (i, node) in resolve.nodes[..n].iter().enumerate() {
-            let start = self.deps_flat.len();
-            self.dep_starts.push(start);
             let edges = &node.edges;
             let len = edges.len();
-            self.dep_lens.push(len);
             self.in_deg.push(len);
             if len == 0 {
                 self.queue.push_back(i);
             }
             for &(_, dst) in edges {
-                let d = dst as usize;
-                self.deps_flat.push(d);
-                self.rev_counts[d] += 1;
+                self.rev_offsets[dst as usize + 1] += 1;
             }
         }
 
-        self.rev_starts.clear();
-        let mut total_rev = 0usize;
-        for &c in &self.rev_counts {
-            self.rev_starts.push(total_rev);
-            total_rev += c;
+        for i in 0..n {
+            self.rev_offsets[i + 1] += self.rev_offsets[i];
         }
+        let total_rev = self.rev_offsets[n];
         self.rev_cursor.clear();
-        self.rev_cursor.extend_from_slice(&self.rev_starts);
+        self.rev_cursor.extend_from_slice(&self.rev_offsets[..n]);
         self.rev_targets.clear();
         self.rev_targets.resize(total_rev, 0);
-        for i in 0..n {
-            let st = self.dep_starts[i];
-            let en = st + self.dep_lens[i];
-            for &d in &self.deps_flat[st..en] {
+        for (i, node) in resolve.nodes[..n].iter().enumerate() {
+            for &(_, dst) in &node.edges {
+                let d = dst as usize;
                 let pos = self.rev_cursor[d];
                 self.rev_cursor[d] = pos + 1;
                 self.rev_targets[pos] = i;
@@ -1801,8 +1803,8 @@ impl PlanScratch {
         while let Some(u) = self.queue.pop_front() {
             processed += 1;
             let next_wave = self.waves_of[u] + 1;
-            let st = self.rev_starts[u];
-            let en = st + self.rev_counts[u];
+            let st = self.rev_offsets[u];
+            let en = self.rev_offsets[u + 1];
             for &consumer in &self.rev_targets[st..en] {
                 if next_wave > self.waves_of[consumer] {
                     self.waves_of[consumer] = next_wave;
@@ -1823,21 +1825,19 @@ impl PlanScratch {
         }
 
         let wave_count = max_wave + 1;
-        self.wave_counts.clear();
-        self.wave_counts.resize(wave_count, 0);
-        for &w in &self.waves_of {
-            self.wave_counts[w] += 1;
-        }
         self.wave_offsets.clear();
-        let mut off = 0usize;
-        for &c in &self.wave_counts {
-            self.wave_offsets.push(off);
-            off += c;
+        self.wave_offsets.resize(wave_count + 1, 0);
+        for &w in &self.waves_of {
+            self.wave_offsets[w + 1] += 1;
+        }
+        for w in 0..wave_count {
+            self.wave_offsets[w + 1] += self.wave_offsets[w];
         }
         self.order_indices.clear();
         self.order_indices.resize(n, 0);
         self.rev_cursor.clear();
-        self.rev_cursor.extend_from_slice(&self.wave_offsets);
+        self.rev_cursor
+            .extend_from_slice(&self.wave_offsets[..wave_count]);
         for (i, &w) in self.waves_of.iter().enumerate() {
             let pos = self.rev_cursor[w];
             self.rev_cursor[w] = pos + 1;
@@ -1846,7 +1846,7 @@ impl PlanScratch {
 
         for w in 0..wave_count {
             let st = self.wave_offsets[w];
-            let en = st + self.wave_counts[w];
+            let en = self.wave_offsets[w + 1];
             self.order_indices[st..en].sort_by(|&ia, &ib| {
                 let na = &resolve.nodes[ia];
                 let nb = &resolve.nodes[ib];
@@ -2030,15 +2030,18 @@ pub fn plan_execution_waves(
     }
 
     let units: Vec<(&BuildUnitKey, &ResolvedUnit)> = graph.units.iter().collect();
-    let mut in_deg = vec![0usize; n];
-    let mut rev_counts = vec![0usize; n];
-    let mut dep_edges = Vec::with_capacity(n * 2);
+    let total_edges: usize = units.iter().map(|(_, u)| u.deps.len()).sum();
+    let mut in_deg = Vec::with_capacity(n);
+    let mut rev_offsets = vec![0usize; n + 1];
+    let mut dep_starts = Vec::with_capacity(n + 1);
+    let mut dep_indices = Vec::with_capacity(total_edges);
     let mut waves_of = vec![0usize; n];
     let mut queue = VecDeque::with_capacity(n);
 
     for (i, (_, unit)) in units.iter().enumerate() {
-        in_deg[i] = unit.deps.len();
-        if in_deg[i] == 0 {
+        dep_starts.push(dep_indices.len());
+        in_deg.push(unit.deps.len());
+        if unit.deps.is_empty() {
             queue.push_back(i);
         }
         for (_, dep_key) in &unit.deps {
@@ -2047,23 +2050,24 @@ pub fn plan_execution_waves(
                     "unresolved dependency in wave scheduler",
                 )]));
             };
-            rev_counts[dep_idx] += 1;
-            dep_edges.push((dep_idx, i));
+            rev_offsets[dep_idx + 1] += 1;
+            dep_indices.push(dep_idx);
         }
     }
+    dep_starts.push(dep_indices.len());
 
-    let mut rev_starts = Vec::with_capacity(n);
-    let mut total_rev = 0usize;
-    for &c in &rev_counts {
-        rev_starts.push(total_rev);
-        total_rev += c;
+    for i in 0..n {
+        rev_offsets[i + 1] += rev_offsets[i];
     }
-    let mut rev_cursor = rev_starts.clone();
+    let total_rev = rev_offsets[n];
+    let mut cursor = rev_offsets[..n].to_vec();
     let mut rev_targets = vec![0usize; total_rev];
-    for (dep_idx, consumer) in dep_edges {
-        let pos = rev_cursor[dep_idx];
-        rev_cursor[dep_idx] = pos + 1;
-        rev_targets[pos] = consumer;
+    for i in 0..n {
+        for &dep_idx in &dep_indices[dep_starts[i]..dep_starts[i + 1]] {
+            let pos = cursor[dep_idx];
+            cursor[dep_idx] = pos + 1;
+            rev_targets[pos] = i;
+        }
     }
 
     let mut processed = 0usize;
@@ -2071,8 +2075,8 @@ pub fn plan_execution_waves(
     while let Some(u) = queue.pop_front() {
         processed += 1;
         let next_wave = waves_of[u] + 1;
-        let st = rev_starts[u];
-        let en = st + rev_counts[u];
+        let st = rev_offsets[u];
+        let en = rev_offsets[u + 1];
         for &consumer in &rev_targets[st..en] {
             if next_wave > waves_of[consumer] {
                 waves_of[consumer] = next_wave;
@@ -2093,21 +2097,19 @@ pub fn plan_execution_waves(
     }
 
     let wave_count = max_wave + 1;
-    let mut wave_counts = vec![0usize; wave_count];
+    let mut wave_offsets = vec![0usize; wave_count + 1];
     for &w in &waves_of {
-        wave_counts[w] += 1;
+        wave_offsets[w + 1] += 1;
     }
-    let mut wave_offsets = Vec::with_capacity(wave_count);
-    let mut off = 0usize;
-    for &c in &wave_counts {
-        wave_offsets.push(off);
-        off += c;
+    for w in 0..wave_count {
+        wave_offsets[w + 1] += wave_offsets[w];
     }
     let mut order_indices = vec![0usize; n];
-    let mut bucket_cursor = wave_offsets.clone();
+    cursor.clear();
+    cursor.extend_from_slice(&wave_offsets[..wave_count]);
     for (i, &w) in waves_of.iter().enumerate() {
-        let pos = bucket_cursor[w];
-        bucket_cursor[w] = pos + 1;
+        let pos = cursor[w];
+        cursor[w] = pos + 1;
         order_indices[pos] = i;
     }
 
@@ -2119,7 +2121,7 @@ pub fn plan_execution_waves(
 
     for wave_idx in 0..wave_count {
         let st = wave_offsets[wave_idx];
-        let en = st + wave_counts[wave_idx];
+        let en = wave_offsets[wave_idx + 1];
         let bucket = &mut order_indices[st..en];
         bucket.sort_by(|&ia, &ib| {
             let ka = units[ia].0;
@@ -2144,12 +2146,10 @@ pub fn plan_execution_waves(
                 None
             };
 
+            let dep_idxs = &dep_indices[dep_starts[idx]..dep_starts[idx + 1]];
             let mut dep_fps: Vec<(String, ArtifactFingerprint)> =
                 Vec::with_capacity(unit.deps.len());
-            for (alias, dep_key) in &unit.deps {
-                let dep_idx = units
-                    .binary_search_by_key(&dep_key, |(k, _)| *k)
-                    .expect("validated dependency index");
+            for ((alias, dep_key), &dep_idx) in unit.deps.iter().zip(dep_idxs) {
                 let dfp = fingerprints[dep_idx];
                 let plane_s = dep_key.plane.as_str();
                 let mut label = String::with_capacity(
@@ -2438,19 +2438,24 @@ pub struct BuildGraphSelftestReport {
 impl BuildGraphSelftestReport {
     /// Writes the selftest report as JSON directly into `out`.
     pub fn write_json_into(&self, out: &mut String) {
-        let _ = write!(
-            out,
-            "{{\"ok\":{},\"total_checks\":{},\"passed_checks\":{},\"waves\":{},\"units_planned\":{},\"incremental_cache_hits\":{},\"incremental_rebuilds\":{},\"rejected_invalid_cases\":{},\"detail\":\"",
-            self.ok,
-            self.total_checks,
-            self.passed_checks,
-            self.waves,
-            self.units_planned,
-            self.incremental_cache_hits,
-            self.incremental_rebuilds,
-            self.rejected_invalid_cases,
-        );
-        escape_json_into(out, &self.detail);
+        out.push_str("{\"ok\":");
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(",\"total_checks\":");
+        crate::notices::push_u64_dec(out, self.total_checks as u64);
+        out.push_str(",\"passed_checks\":");
+        crate::notices::push_u64_dec(out, self.passed_checks as u64);
+        out.push_str(",\"waves\":");
+        crate::notices::push_u64_dec(out, self.waves as u64);
+        out.push_str(",\"units_planned\":");
+        crate::notices::push_u64_dec(out, self.units_planned as u64);
+        out.push_str(",\"incremental_cache_hits\":");
+        crate::notices::push_u64_dec(out, self.incremental_cache_hits as u64);
+        out.push_str(",\"incremental_rebuilds\":");
+        crate::notices::push_u64_dec(out, self.incremental_rebuilds as u64);
+        out.push_str(",\"rejected_invalid_cases\":");
+        crate::notices::push_u64_dec(out, self.rejected_invalid_cases as u64);
+        out.push_str(",\"detail\":\"");
+        crate::dev_loop::escape_json_control_space_into(out, &self.detail);
         out.push_str("\"}\n");
     }
 
@@ -2530,8 +2535,9 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
         default_features: true,
         features: Vec::new(),
     };
+    let mut scratch = ResolveScratch::new();
     let graph = ws
-        .resolve(&req)
+        .resolve_with_scratch(&req, &mut scratch)
         .map_err(|e| format!("resolve failed: {e:?}"))?;
 
     // Check 1: host/target plane isolation on `shared-geom`.
@@ -2541,10 +2547,8 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
     let shared_target = graph
         .unit(&shared_id, BuildPlane::TargetLib, false)
         .ok_or_else(|| String::from("missing target unit for shared-geom"))?;
-    if !shared_host.unified_features.contains(&String::from("std"))
-        || shared_target
-            .unified_features
-            .contains(&String::from("std"))
+    if !shared_host.unified_features.iter().any(|f| f == "std")
+        || shared_target.unified_features.iter().any(|f| f == "std")
     {
         return Err(String::from("host std feature leaked into target unit"));
     }
@@ -2573,16 +2577,18 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
         .map_err(|e| format!("plan1 failed: {e:?}"))?;
     let mut cache = IncrementalArtifactCache::new(64, 4 * 1024 * 1024);
     for u in &plan1.build_order {
-        let payload = u.fingerprint.to_hex().into_bytes();
-        let sha: [u8; 32] = Sha256::digest(&payload).into();
+        let hex_arr = u.fingerprint.to_hex_array();
+        let sha: [u8; 32] = Sha256::digest(hex_arr).into();
         cache
-            .insert(u.fingerprint, sha, payload)
+            .insert(u.fingerprint, sha, hex_arr.to_vec())
             .map_err(|e| format!("cache insert: {e:?}"))?;
     }
 
     ws.update_source_sha256(&rt_id, [0x99; 32])
         .map_err(|e| format!("source update: {e:?}"))?;
-    let graph2 = ws.resolve(&req).map_err(|e| format!("resolve2: {e:?}"))?;
+    let graph2 = ws
+        .resolve_with_scratch(&req, &mut scratch)
+        .map_err(|e| format!("resolve2: {e:?}"))?;
     let plan2 = plan_execution_waves(&graph2, &env, Some(&cache), &bs_map)
         .map_err(|e| format!("plan2: {e:?}"))?;
     if plan2.cache_hits == 0 || plan2.rebuilds != 2 {
@@ -2604,12 +2610,15 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
         PackageSpec::new(b.clone(), [2; 32])
             .with_dep(DependencySpec::required(a.clone(), DepKind::Normal)),
     );
-    let cyc_res = cyc.resolve(&BuildRequest {
-        root: a,
-        root_plane: BuildPlane::TargetBin,
-        default_features: true,
-        features: Vec::new(),
-    });
+    let cyc_res = cyc.resolve_into_scratch(
+        &BuildRequest {
+            root: a,
+            root_plane: BuildPlane::TargetBin,
+            default_features: true,
+            features: Vec::new(),
+        },
+        &mut scratch,
+    );
     if matches!(cyc_res, Err(BuildGraphError::DependencyCycle(_))) {
         rejected += 1;
     } else {
@@ -2621,11 +2630,7 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
         .find_unit(&macro_id, BuildPlane::HostProcMacro, false)
         .ok_or_else(|| String::from("missing macro plan"))?;
     let root_plan = plan1
-        .find_unit(
-            &PackageId::new("app-kernel", "0.1.0"),
-            BuildPlane::TargetKernel,
-            false,
-        )
+        .find_unit(&req.root, BuildPlane::TargetKernel, false)
         .ok_or_else(|| String::from("missing kernel plan"))?;
     if macro_plan.wave >= root_plan.wave {
         return Err(String::from("host proc-macro did not precede kernel wave"));
@@ -2975,18 +2980,4 @@ fn compute_plan_digest(order: &[BuildUnitPlan]) -> [u8; 32] {
         );
     }
     h.finalize().into()
-}
-
-fn escape_json_into(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
-        }
-    }
 }

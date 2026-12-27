@@ -312,6 +312,7 @@ pub struct WinAgentHost {
     // The look of the desktop that the agent has, or 0.
     look: u64,
     frames_decoded: u64,
+    first_picture_ns: Option<u64>,
     events_sent: u64,
     launches_sent: u64,
     launches_succeeded: u64,
@@ -358,6 +359,7 @@ impl WinAgentHost {
             last_heartbeat_tx_ns: 0,
             look: 0,
             frames_decoded: 0,
+            first_picture_ns: None,
             events_sent: 0,
             launches_sent: 0,
             launches_succeeded: 0,
@@ -425,6 +427,11 @@ impl WinAgentHost {
 
     pub fn tcp_opt_mut(&mut self) -> Option<&mut LocalTcpServer> {
         self.enabled.then_some(&mut self.tcp)
+    }
+
+    /// The time of the first picture of a program in this container.
+    pub fn first_picture_ns(&self) -> Option<u64> {
+        self.first_picture_ns
     }
 
     /// Returns `true` when outbound TCP segments, unread TCP bytes, or buffered coalesced wire
@@ -1081,6 +1088,7 @@ impl WinAgentHost {
                 };
                 if live_window::present_v2(b, &desc, rgba) == 0 {
                     self.frames_decoded = self.frames_decoded.saturating_add(1);
+                    self.first_picture_ns.get_or_insert_with(crate::cpu::now_nanos);
                 }
             }
             AgentFrame::LaunchResult {

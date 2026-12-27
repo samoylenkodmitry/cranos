@@ -666,7 +666,9 @@ fn follow_catalog() {
     let mut rules = Rules::new(rule_rows);
     if old_system {
         // The firmware had the key of this copy, and the copy can hold the sign-in of the person.
-        rules = rules.without_system(cranos_runtime::kept_memory::WINDOWS);
+        for system in [cranos_runtime::kept_memory::WINDOWS, cranos_runtime::kept_memory::WINDOWS_PAGES] {
+            rules = rules.without_system(system);
+        }
     }
     *seen = (catalog, old_system);
     drop(seen);

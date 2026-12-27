@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::start_reads::{Ahead, Answer, Lists, Reads, is_over};
+use cranos_runtime::start_reads::{Ahead, Answer, Lists, Reads, end_of_start};
 use cranos_runtime::vfs_bridge::MAX_VFS_BULK_PAYLOAD_BYTES;
 
 use crate::nvme::Work;
@@ -195,7 +195,7 @@ impl StartReads {
             }
             return false;
         }
-        if !is_over(crate::cpu::now_nanos(), self.began, picture) {
+        if crate::cpu::now_nanos() < end_of_start(self.began, picture) {
             return self.advance(&mut state);
         }
         let (reads, bytes) = state.ahead.given();

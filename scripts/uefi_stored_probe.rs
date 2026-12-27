@@ -26,7 +26,7 @@ type Handle = *mut u8;
 type Status = usize;
 
 const STEP_100NS: u64 = 2_000_000;
-/// A reset inside a container starts the firmware, not the stored copy. The working guest has none.
+/// A reset inside a container starts the firmware, not the stored copy. A guest with the text `WORK` or `LONG` has none.
 const RESET_AT: u64 = 80;
 /// A block before the first partition. No file system uses it.
 const BLOCK: u64 = 1000;
@@ -286,6 +286,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         let mut n = 0u64;
         check("read", (disk.read)(disk, media, BLOCK + 1, 512, sector.0.as_mut_ptr().cast()));
         let works = sector.0[0] == u64::from_le_bytes(*b"WORK\0\0\0\0");
+        let resets = !works && sector.0[0] != u64::from_le_bytes(*b"LONG\0\0\0\0");
         let two = sector.0[1] == second_processor::WANTED;
         let waits = sector.0[1] == u64::from_le_bytes(*b"WAIT\0\0\0\0");
         let rests = sector.0[1] == u64::from_le_bytes(*b"REST\0\0\0\0");
@@ -332,7 +333,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
             put_number(" page=", page_time(page.0.as_ptr()));
             put_number(" clock=", u64::from(time.hour) * 3600 + u64::from(time.minute) * 60 + u64::from(time.second));
             put("\r\n");
-            if n == RESET_AT && !works {
+            if n == RESET_AT && resets {
                 (runtime.reset_system)(1, 0, 0, null());
             }
         }

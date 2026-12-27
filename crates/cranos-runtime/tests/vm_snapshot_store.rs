@@ -2919,8 +2919,12 @@ impl vm_snapshot_store::pack::Memory for System {
 }
 
 fn start_system(fill: u8) {
-    let about = vec![fill; 6000];
-    save::start_system(save::System { memory: std::sync::Arc::new(System(fill)), key: SYSTEM, label: "Other", about, mem_mib: 6, vcpus: 2 });
+    start_system_in(fill, false);
+}
+
+fn start_system_in(fill: u8, only_free: bool) {
+    let (memory, about) = (std::sync::Arc::new(System(fill)), vec![fill; 6000]);
+    save::start_system(save::System { memory, key: SYSTEM, label: "Other", about, mem_mib: 6, vcpus: 2, only_free });
 }
 
 fn save_system(fill: u8) -> bool {
@@ -3016,6 +3020,29 @@ fn mine_and_system(has_space: bool) {
         true => copies(),
         false => full_store_after(copies),
     }
+}
+
+#[test]
+fn a_small_copy_of_a_system_takes_only_a_free_place() {
+    let _lock = boot();
+    full_store_after(|| {
+        save("mine", 9).unwrap();
+        assert!(save_system(1));
+        start_copy("spare", 5, 4, true);
+        while pass() {}
+    });
+    let save_small = |fill| {
+        start_system_in(fill, true);
+        while pass() {}
+        save::is_saved(SYSTEM)
+    };
+    assert!(!save_small(2));
+    assert_eq!((load_system(), load("mine")), (Ok(1), Some(9)), "the save took the place of another copy");
+    assert!(vm_snapshot_store::is_prepared("spare"), "the save took the place of a prepared program");
+    assert!(forget("spare"));
+    while pass() {}
+    assert!(save_small(2));
+    assert_eq!((load_system(), load("mine")), (Ok(2), Some(9)));
 }
 
 /// With a place for both the disk has a whole system at any time, also when a prepared program gives this place. A

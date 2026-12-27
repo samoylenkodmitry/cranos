@@ -6,7 +6,7 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
 1. CranOS stores the guest and saves it. The drive holds no text of the guest, and nothing but the variables
    of the firmware holds the key.
 2. After a power-off a container goes on at the next count. No firmware runs, and all bytes of the copy are
-   the same.
+   the same. CranOS knows the pages that a container changed before the power-off.
 3. The drive is in a computer without the key. The guest starts from the firmware, and CranOS saves a new copy.
 4. The image of the guest has one changed byte. The guest starts from the firmware.
 5. A person sets a password. The copy with the key of the firmware leaves the drive, and a copy with a key
@@ -125,6 +125,15 @@ def store_and_save(cranos: Cranos, count: int, **options) -> tuple[Run, dict]:
     return base, cranos.call("/vm/uefi/stored?hash=1")
 
 
+def teach(computer: Computer, cranos: Cranos, base: Run) -> int:
+    """CranOS looks at the pages of a container without a picture 30 s after its start. Then they go to the drive."""
+    one = Run(cranos, base)
+    one.until(lambda _: cranos.call("/vm/uefi/stored")["start_pages"], 60)
+    cranos.stop()
+    computer.wait_for_log("persisted 'base:@windows-pages'", 30)
+    return cranos.call("/vm/uefi/stored")["start_pages"]
+
+
 def wait_until_saved(cranos: Cranos) -> None:
     begin = time.monotonic()
     while (stored := cranos.call("/vm/uefi/stored"))["disk"] != "saved":
@@ -172,19 +181,24 @@ def unlock(computer: Computer) -> None:
 def exercise(computer: Computer) -> None:
     with computer.on() as cranos:
         base, stored = store_and_save(cranos, 8)
+        pages = teach(computer, cranos, base)
     check_drive(computer)
     print("PASS the drive holds the guest only encrypted", flush=True)
 
     with computer.on() as cranos:
         goes_on(cranos, base, stored)
-    print("PASS the guest goes on after a power-off", flush=True)
+        assert cranos.call("/vm/uefi/stored")["start_pages"] == pages, "the drive has other pages"
+    print(f"PASS the guest goes on after a power-off, and CranOS knows {pages} of its pages", flush=True)
 
     computer.variables.rename(computer.tmp / "old.fd")
     with computer.on() as cranos:
         base, stored = store_and_save(cranos, 12)
+        assert not cranos.call("/vm/uefi/stored")["start_pages"], "these pages belong to the copy without a key"
+        pages = teach(computer, cranos, base)
     assert "this computer has no key for it" in computer.log, "the log does not name the reason"
     with computer.on() as cranos:
         goes_on(cranos, base, stored)
+        assert cranos.call("/vm/uefi/stored")["start_pages"] == pages, "the drive has other pages"
     print("PASS a computer without the key makes a new copy", flush=True)
 
     change_one_byte(computer.data)
@@ -289,10 +303,10 @@ def main() -> None:
                             str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
         image, esp, data, store = tmp / "probe.img", tmp / "esp.img", tmp / "data.img", tmp / "empty.img"
         build_image(str(guest), str(image), None)
-        if args.two:
-            with open(image, "r+b") as file:
-                file.seek((BLOCK + 1) * 512)
-                file.write(b"WORK".ljust(8, b"\0") + b"TWO".ljust(8, b"\0"))
+        with open(image, "r+b") as file:
+            file.seek((BLOCK + 1) * 512)
+            # A container must live for 30 s.
+            file.write(b"WORK".ljust(8, b"\0") + b"TWO".ljust(8, b"\0") if args.two else b"LONG")
         build_image(str(args.efi), str(esp), None)
         older = args.older_efi and tmp / "older.img"
         if older:

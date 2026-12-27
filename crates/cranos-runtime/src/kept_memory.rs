@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 
 /// The name of the stored Windows in the store.
 pub const WINDOWS: &str = "base:@windows";
+/// The pages that a container of the stored Windows changes at its start, see [`crate::page_copies::StartPages`].
+pub const WINDOWS_PAGES: &str = "base:@windows-pages";
 
 /// The image and the program of a copy. The rest of its name has the graphics and the home.
 fn program_of(copy: &str) -> &str {

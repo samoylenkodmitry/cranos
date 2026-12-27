@@ -90,6 +90,8 @@ pub struct System {
     pub about: Vec<u8>,
     pub mem_mib: u32,
     pub vcpus: u8,
+    /// It takes no place of another copy.
+    pub only_free: bool,
 }
 
 /// A copy that is not on the disk yet.
@@ -456,6 +458,7 @@ struct Source {
     memory: Arc<dyn Memory>,
     about: About,
     rank: Rank,
+    only_free: bool,
     version: u64,
     /// The entry for the index. Its place comes later.
     entry: SnapshotStoreSlot,
@@ -467,6 +470,7 @@ impl Source {
         let manifest = snap.manifest.clone();
         Self {
             rank: if prepared { Rank::Prepared } else { Rank::Person },
+            only_free: false,
             version: manifest.platform.as_ref().map_or(0, |platform| platform.image.version()),
             entry: SnapshotStoreSlot {
                 app_key: key,
@@ -483,9 +487,10 @@ impl Source {
     }
 
     fn system(system: System) -> Self {
-        let System { memory, key, about, mem_mib, vcpus, .. } = system;
+        let System { memory, key, about, mem_mib, vcpus, only_free, .. } = system;
         Self {
             rank: Rank::System,
+            only_free,
             version: 0,
             entry: SnapshotStoreSlot {
                 app_key: key.into(),
@@ -501,7 +506,7 @@ impl Source {
 }
 
 async fn write(source: Source) -> Result<(), String> {
-    let Source { memory, about, rank, version, entry } = source;
+    let Source { memory, about, rank, only_free, version, entry } = source;
     let key = entry.app_key.clone();
     let began = now_nanos();
     BEGAN_NS.store(began, Ordering::Relaxed);
@@ -554,6 +559,7 @@ async fn write(source: Source) -> Result<(), String> {
     // A chunk has 2 MiB. Each pass over it counts as a half.
     let (place, room, mib) = match place {
         Some(place) => (place, most_bytes, 2),
+        None if only_free => return Err(String::from("no free place")),
         None => {
             let began = now_nanos();
             let mut stored = Vec::with_capacity(count);

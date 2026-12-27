@@ -30,7 +30,7 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
 };
 use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::with_stored_guest_describe;
 use cranos_runtime::npt_plan::PAGE_2M;
-use cranos_runtime::page_copies::PageSet;
+use cranos_runtime::page_copies::{PageSet, StartPages};
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
 use cranos_runtime::win_platform::{
     AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet,
@@ -62,6 +62,8 @@ pub(super) struct StoredGuest {
     agent: Option<LocalTcpServer>,
     quiet: bool,
     start_pages: SpinMutex<StartPages>,
+    /// The hash of the record of this copy on the disk.
+    record: SpinMutex<Option<[u8; 32]>>,
     saved: AtomicBool,
     starts: AtomicU64,
 }
@@ -322,6 +324,7 @@ pub(super) fn keep(
         agent: guest.agent,
         quiet,
         start_pages: SpinMutex::default(),
+        record: SpinMutex::new(None),
         saved: AtomicBool::new(false),
         starts: AtomicU64::new(0),
     });
@@ -400,7 +403,11 @@ impl StoredGuest {
     }
 
     pub(super) fn learn(&self, changed: PageSet) {
-        self.start_pages.lock().learn(changed);
+        let mut pages = self.start_pages.lock();
+        if !disk::has_pages() {
+            pages.save_again();
+        }
+        pages.learn(changed);
     }
 
     pub(super) unsafe fn draw_picture(&self, frames: &[u64; BOCHS_FB_FRAMES]) {

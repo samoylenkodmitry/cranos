@@ -1,5 +1,5 @@
 //! The list of the parts that a program reads at its start, and the reads before the program needs them.
-use cranos_runtime::start_reads::{Ahead, Answer, Lists, PIECE, Reads, is_over};
+use cranos_runtime::start_reads::{Ahead, Answer, Lists, PIECE, Reads, end_of_start};
 
 const KIB: u64 = 1 << 10;
 
@@ -219,9 +219,7 @@ fn a_long_start_gets_all_its_data_from_the_memory() {
 #[test]
 fn a_start_ends_also_without_a_picture() {
     const SECOND: u64 = 1_000_000_000;
-    assert!(!is_over(5 * SECOND, SECOND, None));
-    assert!(!is_over(5 * SECOND, SECOND, Some(5 * SECOND - 1)));
-    assert!(is_over(6 * SECOND, SECOND, Some(5 * SECOND)));
-    assert!(!is_over(31 * SECOND - 1, SECOND, None));
-    assert!(is_over(31 * SECOND, SECOND, None));
+    assert_eq!(end_of_start(SECOND, Some(5 * SECOND)), 6 * SECOND);
+    assert_eq!(end_of_start(SECOND, None), 31 * SECOND);
+    assert_eq!(end_of_start(SECOND, Some(40 * SECOND)), 31 * SECOND);
 }

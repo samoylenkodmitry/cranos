@@ -4,14 +4,18 @@
 //!
 //! Only a quiet copy goes to the disk. An early one would repeat the work after a start of Windows in each
 //! container, on every day.
+//!
+//! The pages that the containers change at their start lie in a small copy of their own. They come from the
+//! containers, so CranOS knows them later than the stored guest.
 
 use cranos_runtime::kernel_submod_snap_mmio_blk_hotpath::{
     StoredDiskPageCursor, compute_processor_fingerprint,
 };
-use cranos_runtime::kept_memory::WINDOWS;
+use cranos_runtime::kept_memory::{WINDOWS, WINDOWS_PAGES};
 use cranos_runtime::packed_chunk::CHUNK;
 use cranos_runtime::virtual_nvme::{COW_PAGE_BYTES, LayerBuilder};
 use cranos_runtime::win_snapshot::StoredWindows;
+use sha2::{Digest, Sha256};
 
 use super::super::Machine;
 use super::*;
@@ -113,6 +117,55 @@ impl Memory for Parts {
     }
 }
 
+/// A [`PageSet`] with zeros behind it.
+struct Pages(Vec<u8>);
+
+impl Memory for Pages {
+    fn chunks(&self) -> usize {
+        1
+    }
+
+    fn chunk(&self, _number: usize) -> Option<&[u8]> {
+        Some(&self.0)
+    }
+}
+
+/// Queues the pages for the disk when the containers changed other ones than before. The disk has the stored guest.
+pub(in crate::svm_uefi) fn save_pages() {
+    let Some(copy) = current().filter(|_| may_save() && is_saved()) else { return };
+    let Some(record) = *copy.record.lock() else { return };
+    let Some(pages) = copy.start_pages.lock().take_for_disk() else { return };
+    let mut bytes = pages.to_bytes(&record);
+    if bytes.len() > CHUNK {
+        return;
+    }
+    bytes.resize(CHUNK, 0);
+    save::start_system(System {
+        memory: Arc::new(Pages(bytes)),
+        key: WINDOWS_PAGES,
+        label: "Windows",
+        about: Vec::new(),
+        mem_mib: (CHUNK >> 20) as u32,
+        vcpus: 1,
+        only_free: true,
+    });
+}
+
+/// The disk has the last list of pages or gets it now. A save can fail, for example without a free place.
+pub(super) fn has_pages() -> bool {
+    save::time_left_ns(WINDOWS_PAGES).is_some() || save::is_saved(WINDOWS_PAGES)
+}
+
+/// The pages for the stored guest with this record. Without them the first containers copy each page at its first write.
+async fn load_pages(record: &[u8; 32], urgent: impl Fn() -> bool) -> Option<PageSet> {
+    let check = async |_: &[u8], bytes: usize| crate::vm_snapshot_host::has_room(bytes).map_err(|_| FULL);
+    let loaded = system::load(WINDOWS_PAGES, check, urgent).await.ok()?;
+    let _owner = Frames(loaded.owner);
+    // SAFETY: the frame belongs to `_owner`, and nobody else knows it.
+    let bytes = unsafe { core::slice::from_raw_parts(*loaded.frames.first()? as *const u8, CHUNK) };
+    PageSet::from_bytes(bytes, record)
+}
+
 /// A copy can go to the disk. After the first password the store first overwrites a copy with the key of the
 /// firmware.
 fn may_save() -> bool {
@@ -140,14 +193,18 @@ pub(in crate::svm_uefi) fn save() {
     };
     let (mem_mib, vcpus) = (copy.manifest.source.mem_mib, copy.processors() as u8);
     match record.encode() {
-        Ok(about) => save::start_system(System {
-            memory: Arc::new(Parts::new(copy)),
-            key: WINDOWS,
-            label: "Windows",
-            about,
-            mem_mib,
-            vcpus,
-        }),
+        Ok(about) => {
+            *copy.record.lock() = Some(Sha256::digest(&about).into());
+            save::start_system(System {
+                memory: Arc::new(Parts::new(copy)),
+                key: WINDOWS,
+                label: "Windows",
+                about,
+                mem_mib,
+                vcpus,
+                only_free: false,
+            });
+        }
         Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),
     }
 }
@@ -157,6 +214,7 @@ pub(in crate::svm_uefi) fn save() {
 pub(in crate::svm_uefi) fn save_again() {
     if let Some(copy) = current().filter(|_| !is_saving() && !save::is_saved(WINDOWS)) {
         copy.saved.store(false, Ordering::Relaxed);
+        copy.start_pages.lock().save_again();
     }
 }
 
@@ -176,7 +234,8 @@ pub(super) fn cancel() {
 }
 
 pub(super) fn delete() -> bool {
-    crate::vm_snapshot_store::delete_slot(WINDOWS)
+    let had_pages = crate::vm_snapshot_store::delete_slot(WINDOWS_PAGES);
+    crate::vm_snapshot_store::delete_slot(WINDOWS) | had_pages
 }
 
 pub(super) fn state() -> &'static str {
@@ -228,8 +287,13 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
         }
         crate::vm_snapshot_host::has_room(need).map_err(|_| FULL)
     };
-    let copy = Arc::new(put_together(system::load(WINDOWS, check, urgent).await?).await?);
-    kprintln!("[uefi] the stored guest came from the disk: {}", copy.describe());
+    let loaded = system::load(WINDOWS, check, urgent).await?;
+    let record = Sha256::digest(&loaded.about).into();
+    let copy = Arc::new(put_together(loaded).await?);
+    *copy.record.lock() = Some(record);
+    let pages = load_pages(&record, urgent).await.unwrap_or_default();
+    kprintln!("[uefi] the stored guest came from the disk: {}, {} known pages", copy.describe(), pages.count());
+    *copy.start_pages.lock() = StartPages::from_disk(pages);
     let old = STORED.lock().replace(copy);
     drop(old);
     Ok(())
@@ -290,6 +354,7 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
         // No other copy goes to the disk.
         quiet: true,
         start_pages: SpinMutex::default(),
+        record: SpinMutex::new(None),
         saved: AtomicBool::new(true),
         starts: AtomicU64::new(0),
     })

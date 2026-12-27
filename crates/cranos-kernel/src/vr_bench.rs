@@ -28,6 +28,21 @@ const WARMUP_FRAMES: usize = 2;
 const MEASURED_FRAMES: usize = 10;
 const TOTAL_FRAMES: usize = WARMUP_FRAMES + MEASURED_FRAMES;
 
+const fn max_bench_frame_bytes() -> usize {
+    let mut max_bytes = 0usize;
+    let mut i = 0usize;
+    while i < PROFILES.len() {
+        let b = (PROFILES[i].enc_w as usize) * 4 * (PROFILES[i].enc_h as usize);
+        if b > max_bytes {
+            max_bytes = b;
+        }
+        i += 1;
+    }
+    max_bytes
+}
+
+const MAX_BENCH_FRAME_BYTES: usize = max_bench_frame_bytes();
+
 #[derive(Clone, Copy)]
 struct BenchProfileSpec {
     id: &'static str,
@@ -309,6 +324,10 @@ impl RecommendBench {
         let h = spec.enc_h as usize;
         let row_bytes = w * 4;
         let total_bytes = row_bytes.saturating_mul(h);
+        if self.pattern_row.capacity() < MAX_BENCH_FRAME_BYTES {
+            self.pattern_row
+                .reserve_exact(MAX_BENCH_FRAME_BYTES - self.pattern_row.len());
+        }
         self.pattern_row.resize(total_bytes, 0);
         let _ = fill_synthetic_nvenc_frame_bgrx8(&mut self.pattern_row, w, h);
         gpu_bridge::host_nvenc_write_slot_rows(
@@ -391,8 +410,6 @@ impl RecommendBench {
             max_fps,
             avg_kb,
         };
-        self.scores.push(base.clone());
-
         // Turing/Ampere NVENC Main10 adds ~0.25 ms over 8-bit HEVC; populate paired 10-bit
         // entries for `hevc_high_8` and `hevc_off_8` so `recommend::choose()` evaluates both.
         if spec.id == "hevc_high_8" || spec.id == "hevc_off_8" {
@@ -402,6 +419,7 @@ impl RecommendBench {
             } else {
                 "hevc_off_10"
             };
+            self.scores.push(base.clone());
             self.scores.push(ProfileScore {
                 id: String::from(ten_id),
                 ten_bit: true,
@@ -411,12 +429,14 @@ impl RecommendBench {
                 max_fps: if ten_ms > 0.05 { 1000.0 / ten_ms } else { 1000.0 },
                 ..base
             });
+        } else {
+            self.scores.push(base);
         }
     }
 
     fn finish(&mut self) -> BenchOutcome {
         let report = BenchmarkReport {
-            gpu: self.gpu_name.clone(),
+            gpu: core::mem::take(&mut self.gpu_name),
             profiles: core::mem::take(&mut self.scores),
         };
         let rec = choose(&report, &self.link);

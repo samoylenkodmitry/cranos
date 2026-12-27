@@ -26,6 +26,10 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     mmio_extract_subword, mmio_shift_subword, write_ext4_image_path_into,
     write_storage_image_path_into,
 };
+use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
+    format_joined_3, format_joined_5, format_mmio_image_err, format_mmio_op_stat_failed_err,
+    format_mmio_op_stat_status_err,
+};
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::storage_service::{
@@ -129,6 +133,7 @@ async fn read_ext4(file: Arc<SpinMutex<OpenFile>>, offset: u64, len: usize) -> R
         return Ok(data);
     }
     let mut disk = OpenDisk::new(index)?;
+    data.reserve(len);
     for (place, len) in places {
         match place {
             None => data.resize(data.len() + len, 0),
@@ -191,13 +196,20 @@ impl GuestDiskFile {
         );
         let no_ext4_volumes = ext4_err == "no ext4 NVMe volumes mounted";
         if !ext4_confirmed_absent && !no_ext4_volumes {
-            return Err(alloc::format!("cannot open container image {path}: {ext4_err}"));
+            return Err(format_joined_5(
+                "cannot open container image ",
+                path,
+                ": ",
+                ext4_err,
+                "",
+            ));
         }
         let img_name = extract_valid_img_name(path);
         let snap = crate::storage_bridge::snapshot_status();
         let mut storage_uncertain: Option<alloc::string::String> = None;
         let mut probed_any_storage_partition = false;
         let mut path_buf = alloc::string::String::new();
+        let mut alt_path = alloc::string::String::new();
 
         for p in &snap.partitions {
             if p.esp {
@@ -210,9 +222,10 @@ impl GuestDiskFile {
                     };
                     if !crate::storage_bridge::is_service_ready() {
                         if storage_uncertain.is_none() {
-                            storage_uncertain = Some(alloc::format!(
-                                "storage-service not ready for volume '{}'",
-                                p.vol
+                            storage_uncertain = Some(format_joined_3(
+                                "storage-service not ready for volume '",
+                                &p.vol,
+                                "'",
                             ));
                         }
                         continue;
@@ -246,24 +259,25 @@ impl GuestDiskFile {
                                 || rep.status == cranos_runtime::vfs_bridge::STATUS_ENOTDIR => {}
                         Ok(rep) if rep.status == cranos_runtime::vfs_bridge::STATUS_OK => {
                             if storage_uncertain.is_none() {
-                                storage_uncertain = Some(alloc::format!(
-                                    "storage-service path '{path_buf}' is not a regular non-empty image"
+                                storage_uncertain = Some(format_joined_3(
+                                    "storage-service path '",
+                                    &path_buf,
+                                    "' is not a regular non-empty image",
                                 ));
                             }
                         }
                         Ok(rep) => {
                             if storage_uncertain.is_none() {
-                                storage_uncertain = Some(alloc::format!(
-                                    "storage-service OP_STAT on '{path_buf}' returned status {}",
-                                    rep.status
+                                storage_uncertain = Some(format_mmio_op_stat_status_err(
+                                    &path_buf,
+                                    rep.status,
                                 ));
                             }
                         }
                         Err(st) => {
                             if storage_uncertain.is_none() {
-                                storage_uncertain = Some(alloc::format!(
-                                    "storage-service OP_STAT on '{path_buf}' failed ({st})"
-                                ));
+                                storage_uncertain =
+                                    Some(format_mmio_op_stat_failed_err(&path_buf, st));
                             }
                         }
                     }
@@ -271,36 +285,45 @@ impl GuestDiskFile {
                 "storage_mounting" | "unmounting" => {
                     if storage_uncertain.is_none() {
                         let why = crate::storage_bridge::why_silent(&p.vol);
-                        storage_uncertain =
-                            Some(why.unwrap_or_else(|| alloc::format!("volume '{}' is {}", p.vol, p.owner)));
+                        storage_uncertain = Some(why.unwrap_or_else(|| {
+                            format_joined_5("volume '", &p.vol, "' is ", p.owner, "")
+                        }));
                     }
                 }
                 _ => {
                     if p.fs != "ext4" {
                         if storage_uncertain.is_none() {
-                            storage_uncertain = Some(alloc::format!(
-                                "volume '{}' ({}) is not mounted by storage-service",
-                                p.vol, p.fs
+                            storage_uncertain = Some(format_joined_5(
+                                "volume '",
+                                &p.vol,
+                                "' (",
+                                &p.fs,
+                                ") is not mounted by storage-service",
                             ));
                         }
                     } else if let Some(img_name) = img_name {
                         write_storage_image_path_into(&mut path_buf, &p.vol, img_name);
-                        let mut alt_path = alloc::string::String::new();
                         write_ext4_image_path_into(&mut alt_path, &p.vol, img_name);
                         alt_path.push_str(".img");
                         match OpenFile::open(&alt_path) {
                             Ok(_) => {
                                 if storage_uncertain.is_none() {
-                                    storage_uncertain = Some(alloc::format!(
-                                        "storage-service is unavailable for '{path_buf}'"
+                                    storage_uncertain = Some(format_joined_3(
+                                        "storage-service is unavailable for '",
+                                        &path_buf,
+                                        "'",
                                     ));
                                 }
                             }
                             Err("path not found") | Err("path not found on any mounted ext4 volume") => {}
                             Err(err) => {
                                 if storage_uncertain.is_none() {
-                                    storage_uncertain = Some(alloc::format!(
-                                        "cannot probe '{alt_path}': {err}"
+                                    storage_uncertain = Some(format_joined_5(
+                                        "cannot probe '",
+                                        &alt_path,
+                                        "': ",
+                                        err,
+                                        "",
                                     ));
                                 }
                             }
@@ -311,24 +334,22 @@ impl GuestDiskFile {
         }
 
         if let Some(reason) = storage_uncertain {
-            if let Some(svc_err) = storage_err {
-                return Err(alloc::format!(
-                    "container image unavailable for {path}: {reason}; {svc_err}"
-                ));
-            }
-            return Err(alloc::format!("container image unavailable for {path}: {reason}"));
-        }
-        if no_ext4_volumes && !probed_any_storage_partition {
-            if let Some(svc_err) = storage_err {
-                return Err(alloc::format!(
-                    "container image lookup unavailable for {path}: {ext4_err}; {svc_err}"
-                ));
-            }
-            return Err(alloc::format!(
-                "container image lookup unavailable for {path}: {ext4_err}"
+            return Err(format_mmio_image_err(
+                "unavailable",
+                path,
+                &reason,
+                storage_err,
             ));
         }
-        Err(alloc::format!("container image not found: {path}"))
+        if no_ext4_volumes && !probed_any_storage_partition {
+            return Err(format_mmio_image_err(
+                "lookup unavailable",
+                path,
+                ext4_err,
+                storage_err,
+            ));
+        }
+        Err(format_joined_3("container image not found: ", path, ""))
     }
 
     /// Opens an image to read a few files in it, for example the picture of a program. The App

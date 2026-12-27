@@ -16,7 +16,7 @@
 
 #define CARD_ANSWER "CRANOS_VENUS_OPAQUE_FD"
 
-static int script_reads_card_answer(const char *path) {
+static inline int script_reads_card_answer(const char *path) {
     FILE *f = fopen(path, "re");
     if (!f) return 0;
     char *line = NULL;
@@ -29,7 +29,7 @@ static int script_reads_card_answer(const char *path) {
 }
 
 /* The script of a group starts the scripts of its members. */
-static int program_reads_card_answer(const char *apps, const char *program) {
+static inline int program_reads_card_answer(const char *apps, const char *program) {
     char path[512];
     if (strcmp(program, "shared") != 0) {
         snprintf(path, sizeof(path), "%s/%s.sh", apps, program);
@@ -50,7 +50,7 @@ static int program_reads_card_answer(const char *apps, const char *program) {
 
 /* The process of the new program calls this before its `exec`. A card that never answers does not hold
  * the program forever. */
-static void wait_for_card_answer(const char *apps, const char *program, const char *opaque, int limit_ms) {
+static inline void wait_for_card_answer(const char *apps, const char *program, const char *opaque, int limit_ms) {
     if (!program_reads_card_answer(apps, program)) return;
     char later[512];
     snprintf(later, sizeof(later), "%s.later", opaque);

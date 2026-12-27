@@ -1440,6 +1440,12 @@ pub enum PendingHttpAction {
         path: String,
         text: String,
     },
+    Files {
+        conn_idx: usize,
+        action: String,
+        path: String,
+        dst: Option<String>,
+    },
     ZimList {
         conn_idx: usize,
         rescan: bool,
@@ -5441,23 +5447,16 @@ impl NetStack {
         } else if method == "POST" && path_base == "/storage/vfs" {
             match serde_json::from_str::<serde_json::Value>(body_part) {
                 Ok(v) => {
-                    let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
-                    let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
-                    let dst = v.get("dst").and_then(|x| x.as_str());
-                    if action == "write" {
-                        let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                        self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-                        self.pending_http_actions.push(PendingHttpAction::WriteText {
-                            conn_idx,
-                            path: String::from(path),
-                            text: String::from(text),
-                        });
-                        return;
-                    }
-                    match crate::storage_bridge::host_vfs_op(action, path, dst) {
-                        Ok(json) => self.send_api_json_line(conn_idx, "200 OK", &json),
-                        Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
-                    }
+                    let field = |name: &str| v.get(name).and_then(|x| x.as_str()).map(String::from);
+                    let action = field("action").unwrap_or_default();
+                    let path = field("path").unwrap_or_default();
+                    // The disk can be slow. The desktop goes on until the answer comes.
+                    self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+                    self.pending_http_actions.push(if action == "write" {
+                        PendingHttpAction::WriteText { conn_idx, path, text: field("text").unwrap_or_default() }
+                    } else {
+                        PendingHttpAction::Files { conn_idx, action, path, dst: field("dst") }
+                    });
                 }
                 Err(_) => self.send_api_http_response(
                     conn_idx,

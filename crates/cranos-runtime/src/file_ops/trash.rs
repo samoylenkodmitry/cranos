@@ -170,7 +170,11 @@ impl<S: Storage> Disk<'_, S> {
         self.trash_one(place, date).await
     }
 
-    pub(super) async fn from_trash(&self, kept: &Place, place: &Place) -> Result<(), Fault> {
+    pub(super) async fn restore_from_trash(
+        &self,
+        kept: &Place,
+        place: &Place,
+    ) -> Result<(), Fault> {
         self.rename(kept, place).await?;
         self.sync_parent(place).await?;
         self.unlink(&info_of(kept.vol(), kept.name())).await

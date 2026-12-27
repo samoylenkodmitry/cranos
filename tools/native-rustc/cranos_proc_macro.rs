@@ -1,11 +1,12 @@
-//! Isolated Ring-3 proc-macro execution for the native CranOS rustc host.
-//!
-//! Each expansion writes a bounded `CRNMAC1` token request into the compiler
-//! workspace, spawns the verified static worker ELF via `SYS_SPAWN_WAIT` (which
-//! the kernel runs in a fresh, read-only Ring-3 address space with no child
-//! spawning), validates the `CRNMAC1` reply, and re-parses the expanded Rust
-//! tokens with the invocation's call-site hygiene context.
+// Isolated Ring-3 proc-macro execution for the native CranOS rustc host.
+//
+// Each expansion writes a bounded `CRNMAC1` token request into the compiler
+// workspace, spawns the verified static worker ELF via `SYS_SPAWN_WAIT` (which
+// the kernel runs in a fresh, read-only Ring-3 address space with no child
+// spawning), validates the `CRNMAC1` reply, and re-parses the expanded Rust
+// tokens with the invocation's call-site hygiene context.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,8 +19,8 @@ use rustc_parse::parser::{AllowConstBlockItems, ForceCollect, Parser};
 use rustc_parse::source_str_to_stream;
 use rustc_span::{FileName, Span, Symbol};
 
-use crate::base::{self, Annotatable, ExpandResult, ExtCtxt, MultiItemModifier};
-use crate::diagnostics;
+use crate::base::{self as expand_base, Annotatable, ExpandResult, ExtCtxt, MultiItemModifier};
+use crate::diagnostics as expand_diag;
 
 const MAX_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_REPLY_BYTES: usize = 4000 * 1024;
@@ -66,10 +67,84 @@ impl Drop for ReqFileGuard {
 
 enum DecodedReply {
     V1(String),
-    V2(String),
+    V2 { buf: String, body_start: usize },
 }
 
-fn decode_reply_payload(rest: &str) -> Result<String, String> {
+fn format_usize_dec(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[idx..]).unwrap_or("0")
+}
+
+fn push_usize_dec(out: &mut String, n: usize) {
+    let mut buf = [0u8; 20];
+    out.push_str(format_usize_dec(n, &mut buf));
+}
+
+#[cold]
+fn err_with_usize(prefix: &str, value: usize) -> String {
+    let mut msg = String::with_capacity(prefix.len() + 20);
+    msg.push_str(prefix);
+    push_usize_dec(&mut msg, value);
+    msg
+}
+
+#[cold]
+fn err_request_limit(total: usize) -> String {
+    let mut msg = String::with_capacity(72);
+    msg.push_str("proc-macro request (");
+    push_usize_dec(&mut msg, total);
+    msg.push_str(" bytes) exceeds ");
+    push_usize_dec(&mut msg, MAX_REQUEST_BYTES);
+    msg.push_str("-byte limit");
+    msg
+}
+
+#[cold]
+fn err_write_req(err: &std::io::Error) -> String {
+    let mut msg = String::with_capacity(64);
+    let _ = write!(&mut msg, "failed to write proc-macro request: {err}");
+    msg
+}
+
+#[cold]
+fn err_worker_run(worker_path: &Path, err: &std::io::Error) -> String {
+    let mut msg = String::with_capacity(96);
+    let _ = write!(
+        &mut msg,
+        "proc-macro worker '{}' failed to run: {err}",
+        worker_path.display()
+    );
+    msg
+}
+
+#[cold]
+fn err_worker_exit(status: std::process::ExitStatus) -> String {
+    let mut msg = String::with_capacity(48);
+    let _ = write!(&mut msg, "proc-macro worker exited with {status}");
+    msg
+}
+
+#[cold]
+fn err_unknown_tag(tag: &str) -> String {
+    let mut msg = String::with_capacity(30 + tag.len());
+    msg.push_str("unknown CRNMAC2 record tag '");
+    msg.push_str(tag);
+    msg.push('\'');
+    msg
+}
+
+fn parse_reply_body_start(text: &str, prefix: &str) -> Result<Option<usize>, String> {
+    let Some(rest) = text.strip_prefix(prefix) else {
+        return Ok(None);
+    };
     let (len_str, body) = rest
         .split_once('\n')
         .ok_or_else(|| String::from("missing proc-macro reply length"))?;
@@ -84,21 +159,66 @@ fn decode_reply_payload(rest: &str) -> Result<String, String> {
         .parse::<usize>()
         .map_err(|_| String::from("invalid proc-macro reply length"))?;
     if len > MAX_REPLY_BYTES || body.len() != len {
-        return Err(String::from("proc-macro reply length mismatch or exceeds limit"));
+        return Err(String::from(
+            "proc-macro reply length mismatch or exceeds limit",
+        ));
     }
-    Ok(String::from(body))
+    Ok(Some(text.len() - body.len()))
 }
 
-fn decode_reply(stdout: &[u8]) -> Result<DecodedReply, String> {
-    let text = std::str::from_utf8(stdout)
+fn decode_reply(stdout: Vec<u8>) -> Result<DecodedReply, String> {
+    let mut text = String::from_utf8(stdout)
         .map_err(|_| String::from("proc-macro reply is not valid UTF-8"))?;
-    if let Some(rest) = text.strip_prefix("CRNMAC2\n") {
-        Ok(DecodedReply::V2(decode_reply_payload(rest)?))
-    } else if let Some(rest) = text.strip_prefix("CRNMAC1\n") {
-        Ok(DecodedReply::V1(decode_reply_payload(rest)?))
-    } else {
-        Err(String::from("invalid proc-macro reply protocol"))
+    if let Some(body_start) = parse_reply_body_start(&text, "CRNMAC2\n")? {
+        return Ok(DecodedReply::V2 {
+            buf: text,
+            body_start,
+        });
     }
+    if let Some(body_start) = parse_reply_body_start(&text, "CRNMAC1\n")? {
+        text.drain(..body_start);
+        return Ok(DecodedReply::V1(text));
+    }
+    Err(String::from("invalid proc-macro reply protocol"))
+}
+
+fn encode_request_into(
+    out: &mut String,
+    prefix: &str,
+    slot: usize,
+    attr: &str,
+    input: &str,
+) -> Result<(), String> {
+    let mut slot_buf = [0u8; 20];
+    let slot_dec = format_usize_dec(slot, &mut slot_buf);
+    let mut attr_buf = [0u8; 20];
+    let attr_dec = format_usize_dec(attr.len(), &mut attr_buf);
+    let header_len = prefix
+        .len()
+        .saturating_add(2)
+        .saturating_add(slot_dec.len())
+        .saturating_add(1)
+        .saturating_add(attr_dec.len())
+        .saturating_add(1);
+    let total = header_len
+        .saturating_add(attr.len())
+        .saturating_add(input.len());
+    if total > MAX_REQUEST_BYTES {
+        return Err(err_request_limit(total));
+    }
+    out.clear();
+    if out.capacity() < total {
+        out.reserve(total - out.len());
+    }
+    out.push_str(prefix);
+    out.push_str("\n#");
+    out.push_str(slot_dec);
+    out.push('\n');
+    out.push_str(attr_dec);
+    out.push('\n');
+    out.push_str(attr);
+    out.push_str(input);
+    Ok(())
 }
 
 fn invoke_worker_with_prefix(
@@ -107,21 +227,11 @@ fn invoke_worker_with_prefix(
     slot: usize,
     attr: &str,
     input: &str,
+    payload: &mut String,
 ) -> Result<DecodedReply, String> {
-    let header = format!("{prefix}\n#{slot}\n{}\n", attr.len());
-    let total = header.len() + attr.len() + input.len();
-    if total > MAX_REQUEST_BYTES {
-        return Err(format!(
-            "proc-macro request ({total} bytes) exceeds {MAX_REQUEST_BYTES}-byte limit"
-        ));
-    }
-    let mut payload = String::with_capacity(total);
-    payload.push_str(&header);
-    payload.push_str(attr);
-    payload.push_str(input);
+    encode_request_into(payload, prefix, slot, attr, input)?;
 
-    std::fs::write(REQ_FILE_PATH, payload.as_bytes())
-        .map_err(|e| format!("failed to write proc-macro request: {e}"))?;
+    std::fs::write(REQ_FILE_PATH, payload.as_bytes()).map_err(|e| err_write_req(&e))?;
     let _guard = ReqFileGuard;
 
     let mut cmd = Command::new(worker_path);
@@ -132,19 +242,17 @@ fn invoke_worker_with_prefix(
             cmd.env(key, val);
         }
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("proc-macro worker '{}' failed to run: {e}", worker_path.display()))?;
+    let output = cmd.output().map_err(|e| err_worker_run(worker_path, &e))?;
     if !output.status.success() || !output.stderr.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         return Err(if detail.is_empty() {
-            format!("proc-macro worker exited with {}", output.status)
+            err_worker_exit(output.status)
         } else {
             String::from(detail)
         });
     }
-    decode_reply(&output.stdout)
+    decode_reply(output.stdout)
 }
 
 fn invoke_worker(
@@ -153,10 +261,11 @@ fn invoke_worker(
     attr: &str,
     input: &str,
 ) -> Result<DecodedReply, String> {
-    match invoke_worker_with_prefix(worker_path, "CRNMAC2", slot, attr, input) {
+    let mut payload = String::new();
+    match invoke_worker_with_prefix(worker_path, "CRNMAC2", slot, attr, input, &mut payload) {
         Ok(reply) => Ok(reply),
         Err(err) if err == "invalid protocol" => {
-            invoke_worker_with_prefix(worker_path, "CRNMAC1", slot, attr, input)
+            invoke_worker_with_prefix(worker_path, "CRNMAC1", slot, attr, input, &mut payload)
         }
         Err(err) => Err(err),
     }
@@ -176,7 +285,10 @@ impl SpanTable {
             2 => Ok(self.def_site),
             3 => Ok(self.mixed_site),
             4 => Ok(self.caller),
-            _ => Err(format!("invalid proc-macro span code {code}")),
+            _ => Err(err_with_usize(
+                "invalid proc-macro span code ",
+                usize::from(code),
+            )),
         }
     }
 }
@@ -249,7 +361,7 @@ fn punct_kind(ch: u8) -> Result<tk::TokenKind, String> {
         b'$' => tk::Dollar,
         b'?' => tk::Question,
         b'\'' => tk::SingleQuote,
-        _ => return Err(format!("invalid CRNMAC2 punct byte {ch}")),
+        _ => return Err(err_with_usize("invalid CRNMAC2 punct byte ", usize::from(ch))),
     })
 }
 
@@ -284,7 +396,12 @@ fn decode_v2_items(
                     1 => tk::Delimiter::Brace,
                     2 => tk::Delimiter::Bracket,
                     3 => tk::Delimiter::Invisible(tk::InvisibleOrigin::ProcMacro),
-                    _ => return Err(format!("invalid CRNMAC2 delimiter {delim_tag}")),
+                    _ => {
+                        return Err(err_with_usize(
+                            "invalid CRNMAC2 delimiter ",
+                            usize::from(delim_tag),
+                        ));
+                    }
                 };
                 let inner = decode_v2_items(ecx, spans, reader, child_count, depth + 1)?;
                 stream.push_tree_with_gluing(tokenstream::TokenTree::Delimited(
@@ -307,7 +424,12 @@ fn decode_v2_items(
                     0 => tk::IdentKind::Normal,
                     1 => tk::IdentKind::Raw,
                     2 => tk::IdentKind::ForcedKeyword,
-                    _ => return Err(format!("invalid CRNMAC2 ident kind {kind_tag}")),
+                    _ => {
+                        return Err(err_with_usize(
+                            "invalid CRNMAC2 ident kind ",
+                            usize::from(kind_tag),
+                        ));
+                    }
                 };
                 let sym = Symbol::intern(text);
                 ecx.sess.psess.symbol_gallery.insert(sym, span);
@@ -327,7 +449,12 @@ fn decode_v2_items(
                 stream.push_tree_with_gluing(match joint {
                     0 => tokenstream::TokenTree::token_alone(kind, span),
                     1 => tokenstream::TokenTree::token_joint(kind, span),
-                    _ => return Err(format!("invalid CRNMAC2 punct spacing {joint}")),
+                    _ => {
+                        return Err(err_with_usize(
+                            "invalid CRNMAC2 punct spacing ",
+                            usize::from(joint),
+                        ));
+                    }
                 });
             }
             "L" => {
@@ -353,7 +480,12 @@ fn decode_v2_items(
                     7 => tk::ByteStrRaw(hashes),
                     8 => tk::CStr,
                     9 => tk::CStrRaw(hashes),
-                    _ => return Err(format!("invalid CRNMAC2 literal kind {kind_tag}")),
+                    _ => {
+                        return Err(err_with_usize(
+                            "invalid CRNMAC2 literal kind ",
+                            usize::from(kind_tag),
+                        ));
+                    }
                 };
                 let suffix = if suf_text.is_empty() {
                     None
@@ -380,7 +512,7 @@ fn decode_v2_items(
                     ));
                 }
             }
-            _ => return Err(format!("unknown CRNMAC2 record tag '{tag}'")),
+            _ => return Err(err_unknown_tag(tag)),
         }
     }
     Ok(stream)
@@ -405,14 +537,16 @@ fn expand_to_stream(
     let reply = invoke_worker(worker_path, slot, attr, input)?;
     let expn_data = ecx.current_expansion.id.expn_data();
     match reply {
-        DecodedReply::V2(body) => {
+        DecodedReply::V2 { buf, body_start } => {
             let spans = SpanTable {
                 call_site: ecx.with_call_site_ctxt(expn_data.call_site),
                 def_site: ecx.with_def_site_ctxt(expn_data.call_site),
                 mixed_site: ecx.with_mixed_site_ctxt(expn_data.call_site),
                 caller: expn_data.call_site,
             };
-            let mut reader = V2Reader { rest: &body };
+            let mut reader = V2Reader {
+                rest: &buf[body_start..],
+            };
             let root_count = parse_usize(Some(reader.next_line()?))?;
             let stream = decode_v2_items(ecx, &spans, &mut reader, root_count, 0)?;
             if !reader.rest.is_empty() {
@@ -437,7 +571,7 @@ pub struct CranosBangProcMacro {
     pub slot: usize,
 }
 
-impl base::BangProcMacro for CranosBangProcMacro {
+impl expand_base::BangProcMacro for CranosBangProcMacro {
     fn expand(
         &self,
         ecx: &mut ExtCtxt<'_>,
@@ -446,9 +580,9 @@ impl base::BangProcMacro for CranosBangProcMacro {
     ) -> Result<TokenStream, ErrorGuaranteed> {
         let input_src = pprust::tts_to_string(&input);
         expand_to_stream(ecx, &self.worker_path, self.slot, "", &input_src).map_err(|message| {
-            ecx.dcx().emit_err(diagnostics::ProcMacroPanicked {
+            ecx.dcx().emit_err(expand_diag::ProcMacroPanicked {
                 span,
-                message: Some(diagnostics::ProcMacroPanickedHelp { message }),
+                message: Some(expand_diag::ProcMacroPanickedHelp { message }),
             })
         })
     }
@@ -459,7 +593,7 @@ pub struct CranosAttrProcMacro {
     pub slot: usize,
 }
 
-impl base::AttrProcMacro for CranosAttrProcMacro {
+impl expand_base::AttrProcMacro for CranosAttrProcMacro {
     fn expand(
         &self,
         ecx: &mut ExtCtxt<'_>,
@@ -471,9 +605,9 @@ impl base::AttrProcMacro for CranosAttrProcMacro {
         let input_src = pprust::tts_to_string(&annotated);
         expand_to_stream(ecx, &self.worker_path, self.slot, &attr_src, &input_src).map_err(
             |message| {
-                ecx.dcx().emit_err(diagnostics::CustomAttributePanicked {
+                ecx.dcx().emit_err(expand_diag::CustomAttributePanicked {
                     span,
-                    message: Some(diagnostics::CustomAttributePanickedHelp { message }),
+                    message: Some(expand_diag::CustomAttributePanickedHelp { message }),
                 })
             },
         )
@@ -499,9 +633,9 @@ impl MultiItemModifier for CranosDeriveProcMacro {
         let output = match expand_to_stream(ecx, &self.worker_path, self.slot, "", &input_src) {
             Ok(stream) => stream,
             Err(message) => {
-                ecx.dcx().emit_err(diagnostics::ProcMacroDerivePanicked {
+                ecx.dcx().emit_err(expand_diag::ProcMacroDerivePanicked {
                     span,
-                    message: Some(diagnostics::ProcMacroDerivePanickedHelp { message }),
+                    message: Some(expand_diag::ProcMacroDerivePanickedHelp { message }),
                 });
                 return ExpandResult::Ready(vec![]);
             }
@@ -534,7 +668,7 @@ impl MultiItemModifier for CranosDeriveProcMacro {
             }
         }
         if ecx.dcx().err_count() > error_count_before {
-            ecx.dcx().emit_err(diagnostics::ProcMacroDeriveTokens { span });
+            ecx.dcx().emit_err(expand_diag::ProcMacroDeriveTokens { span });
         }
         ExpandResult::Ready(items)
     }

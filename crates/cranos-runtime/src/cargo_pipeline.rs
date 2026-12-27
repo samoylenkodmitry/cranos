@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
@@ -628,7 +628,9 @@ impl MemoryArtifactStore {
             }
             store.occupied = vec![false; cap];
             store.keys = vec![[0u8; 32]; cap];
-            store.vals = (0..cap).map(|_| None).collect();
+            let mut vals = Vec::with_capacity(cap);
+            vals.resize_with(cap, || None);
+            store.vals = vals;
             store.seqs = vec![0u64; cap];
         }
         store
@@ -654,13 +656,36 @@ impl MemoryArtifactStore {
         if self.total_payload_bytes <= max_payload_bytes || self.len == 0 {
             return 0;
         }
-        let mut live: Vec<(u64, [u8; 32], usize)> = Vec::with_capacity(self.len);
-        for i in 0..self.occupied.len() {
-            if self.occupied[i] {
-                live.push((self.seqs[i], self.keys[i], i));
+        let mut stack_live = [0usize; 128];
+        let mut heap_live: Vec<usize> = Vec::new();
+        let live_slots: &[usize] = if self.len <= stack_live.len() {
+            let mut n = 0usize;
+            for (i, &occ) in self.occupied.iter().enumerate() {
+                if occ {
+                    stack_live[n] = i;
+                    n += 1;
+                }
             }
-        }
-        live.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            stack_live[..n].sort_unstable_by(|&a, &b| {
+                self.seqs[a]
+                    .cmp(&self.seqs[b])
+                    .then_with(|| self.keys[a].cmp(&self.keys[b]))
+            });
+            &stack_live[..n]
+        } else {
+            heap_live.reserve(self.len);
+            for (i, &occ) in self.occupied.iter().enumerate() {
+                if occ {
+                    heap_live.push(i);
+                }
+            }
+            heap_live.sort_unstable_by(|&a, &b| {
+                self.seqs[a]
+                    .cmp(&self.seqs[b])
+                    .then_with(|| self.keys[a].cmp(&self.keys[b]))
+            });
+            heap_live.as_slice()
+        };
 
         let mut remaining_bytes = self.total_payload_bytes;
         let mut evicted = 0usize;
@@ -670,7 +695,7 @@ impl MemoryArtifactStore {
         if !use_stack {
             heap_drop.resize(self.occupied.len(), false);
         }
-        for &(_, _, slot) in &live {
+        for &slot in live_slots {
             if remaining_bytes <= max_payload_bytes {
                 break;
             }
@@ -710,7 +735,9 @@ impl MemoryArtifactStore {
             let mask = new_cap - 1;
             self.occupied = vec![false; new_cap];
             self.keys = vec![[0u8; 32]; new_cap];
-            self.vals = (0..new_cap).map(|_| None).collect();
+            let mut vals = Vec::with_capacity(new_cap);
+            vals.resize_with(new_cap, || None);
+            self.vals = vals;
             self.seqs = vec![0u64; new_cap];
             for i in 0..old_occ.len() {
                 let dropped = if use_stack {
@@ -743,7 +770,11 @@ impl MemoryArtifactStore {
     /// Serializes this store into a deterministic, crash-safe `CRNART01` binary snapshot
     /// protected by header CRC32, body CRC32, and whole-blob SHA-256.
     pub fn encode_crnart01(&self) -> Result<Vec<u8>, ArtifactCodecError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(
+            CRNART01_HEADER_BYTES
+                .saturating_add(self.len.saturating_mul(72))
+                .saturating_add(self.total_payload_bytes),
+        );
         self.encode_crnart01_into(&mut out)?;
         Ok(out)
     }
@@ -1009,7 +1040,8 @@ impl MemoryArtifactStore {
         let mask = new_cap - 1;
         let mut new_occ = vec![false; new_cap];
         let mut new_keys = vec![[0u8; 32]; new_cap];
-        let mut new_vals: Vec<Option<StoredArtifact>> = (0..new_cap).map(|_| None).collect();
+        let mut new_vals: Vec<Option<StoredArtifact>> = Vec::with_capacity(new_cap);
+        new_vals.resize_with(new_cap, || None);
         let mut new_seqs = vec![0u64; new_cap];
 
         let old_occ = core::mem::take(&mut self.occupied);
@@ -2364,10 +2396,9 @@ impl CargoPipeline {
                         if compiled.kind == ArtifactKind::RlibArchive && config.verify_rlib_archives
                         {
                             Archive::parse(&compiled.bytes).map_err(|err| {
-                                PipelineError::ArchiveInvalid {
-                                    unit: uid,
-                                    message: format!("{err}"),
-                                }
+                                let mut message = String::with_capacity(64);
+                                let _ = fmt::write(&mut message, format_args!("{err}"));
+                                PipelineError::ArchiveInvalid { unit: uid, message }
                             })?;
                         }
                         store.put(

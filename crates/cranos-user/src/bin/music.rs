@@ -24,7 +24,7 @@ impl AudioSink for RenderTarget {}
 
 fn play(out: &mut [u8], key: u8, frames: usize) -> u64 {
     let target = Rc::new(RefCell::new(None));
-    let device = target.clone();
+    let device = Rc::clone(&target);
     let player = MusicPlayer::new(MusicOutput::new(move |mut renderer| {
         renderer.set_device_format(audio::RATE as f32, 2);
         *device.borrow_mut() = Some(renderer);
@@ -36,7 +36,7 @@ fn play(out: &mut [u8], key: u8, frames: usize) -> u64 {
     for chunk in out[..frames * 4].chunks_mut(samples.len() * 2) {
         let n = chunk.len() / 2;
         let _ = renderer.render(&mut samples[..n]);
-        for (dst, sample) in chunk.chunks_exact_mut(2).zip(&samples) {
+        for (dst, sample) in chunk.chunks_exact_mut(2).zip(&samples[..n]) {
             dst.copy_from_slice(&((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
         }
     }

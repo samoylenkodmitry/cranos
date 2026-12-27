@@ -476,7 +476,7 @@ impl<S: Storage> Disk<'_, S> {
             return match named.await {
                 Ok(()) => self.sync(job.to).await.map(|()| to),
                 Err(Fault::Lost) => Err(Fault::Lost),
-                Err(fault) => match self.from_trash(&kept, old).await {
+                Err(fault) => match self.restore_from_trash(&kept, old).await {
                     Ok(()) => Err(fault),
                     Err(_) => Err(Fault::Refused(add(
                         &fault.text(name),

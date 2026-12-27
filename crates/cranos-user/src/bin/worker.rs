@@ -9,24 +9,6 @@ mod sys;
 
 use core::arch::asm;
 
-fn read_arg(index: usize) -> Option<String> {
-    let mut buf = [0u8; 256];
-    let n = sys::argv(index, &mut buf);
-    if n < 0 {
-        return None;
-    }
-    core::str::from_utf8(&buf[..n as usize]).ok().map(String::from)
-}
-
-fn read_env(key: &str) -> Option<String> {
-    let mut buf = [0u8; 256];
-    let n = sys::getenv(key, &mut buf);
-    if n < 0 {
-        return None;
-    }
-    core::str::from_utf8(&buf[..n as usize]).ok().map(String::from)
-}
-
 fn run_selftest() -> i32 {
     // 1. Verify Rust std args/env wired through hosted pal.rs.
     let arg1 = std::env::args().nth(1);
@@ -244,12 +226,15 @@ unsafe extern "C" fn _start(version: u64) -> ! {
     unsafe { mem::init() };
     pal::enable_headless();
 
-    let mode = read_arg(1).unwrap_or_else(|| String::from("selftest"));
-    let code = match mode.as_str() {
+    let mut mode_buf = [0u8; 256];
+    let mode = sys::argv_str(1, &mut mode_buf).unwrap_or("selftest");
+    let code = match mode {
         "selftest" => run_selftest(),
         "child_ok" => {
-            let payload = read_arg(2).unwrap_or_default();
-            let val = read_env("CHILD_KEY").unwrap_or_default();
+            let mut payload_buf = [0u8; 256];
+            let mut val_buf = [0u8; 256];
+            let payload = sys::argv_str(2, &mut payload_buf).unwrap_or("");
+            let val = sys::getenv_str("CHILD_KEY", &mut val_buf).unwrap_or("");
             let fd = sys::open("out/child.txt", sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
             if fd >= 0 {
                 let mut stack = [0u8; 520];
@@ -264,9 +249,9 @@ unsafe extern "C" fn _start(version: u64) -> ! {
                 } else {
                     let mut msg = String::with_capacity(need);
                     msg.push_str("child:");
-                    msg.push_str(&payload);
+                    msg.push_str(payload);
                     msg.push(':');
-                    msg.push_str(&val);
+                    msg.push_str(val);
                     let _ = sys::write(fd as u64, msg.as_bytes());
                 }
                 let _ = sys::close(fd as u64);

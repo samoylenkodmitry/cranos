@@ -10,7 +10,7 @@ use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
     SymbolScope, elf,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const MAX_SOURCE: usize = 512 * 1024;
@@ -26,21 +26,181 @@ const END: &str = "__cranos_asm_end_";
 const LOCAL: &str = "__cranos_asm_num_";
 const TAIL: &str = "__cranos_asm_tail_";
 
+const LOCAL_NUM_SMALL: usize = 16;
+
+const SYM_DEFINED: u16 = 1 << 0;
+const SYM_GLOBAL: u16 = 1 << 1;
+const SYM_WEAK: u16 = 1 << 2;
+const SYM_HIDDEN: u16 = 1 << 3;
+const SYM_PROTECTED: u16 = 1 << 4;
+const SYM_FUNCTION: u16 = 1 << 5;
+const SYM_SIZED: u16 = 1 << 6;
+const SYM_ATTR_MASK: u16 = SYM_GLOBAL | SYM_WEAK | SYM_HIDDEN | SYM_PROTECTED | SYM_FUNCTION;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SliceSpan {
+    start: u32,
+    len: u32,
+}
+
+const TEXT_SECTION_SPAN: SliceSpan = SliceSpan {
+    start: u32::MAX,
+    len: 5,
+};
+
+#[inline]
+fn span_in_source(source: &str, sub: &str) -> SliceSpan {
+    let base = source.as_ptr() as usize;
+    let ptr = sub.as_ptr() as usize;
+    if let Some(off) = ptr.checked_sub(base)
+        && off.checked_add(sub.len()).is_some_and(|end| end <= source.len())
+        && source.as_bytes().get(off..off + sub.len()) == Some(sub.as_bytes())
+    {
+        return SliceSpan {
+            start: off as u32,
+            len: sub.len() as u32,
+        };
+    }
+    TEXT_SECTION_SPAN
+}
+
+#[inline]
+fn resolve_span(source: &str, span: SliceSpan) -> &str {
+    if span.start == u32::MAX {
+        ".text"
+    } else {
+        let start = span.start as usize;
+        &source[start..start + span.len as usize]
+    }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0x517cc1b727220a95u64;
+    for &b in bytes {
+        h = h.rotate_left(5) ^ u64::from(b);
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    h
+}
+
+#[derive(Clone, Copy)]
+struct SymRecord {
+    span: SliceSpan,
+    hash: u64,
+    flags: u16,
+    def_sec: u16,
+    sym_id: Option<SymbolId>,
+}
+
+struct PendingReloc {
+    sid: SectionId,
+    offset: u64,
+    ext_sym_idx: u32,
+    addend: i64,
+    r_type: u32,
+}
+
 // Reusable scratch buffers for `assemble_into` to avoid repeated heap allocations
 // across assembly invocations.
 #[derive(Default)]
 pub struct AssembleBuffer {
     comment_buf: String,
+    scratch: AssembleScratch,
+}
+
+#[derive(Default)]
+struct AssembleScratch {
     label_buf: String,
     ref_buf: String,
     batch_buf: String,
+    batch_line: usize,
     patch_buf: Vec<u8>,
+    sym_records: Vec<SymRecord>,
+    sym_buckets: Vec<(u32, u32)>,
+    sym_gen: u32,
+    section_stack: Vec<SliceSpan>,
+    pending_relocs: Vec<PendingReloc>,
+    ext_scratch: Vec<u32>,
+    sec_order: Vec<usize>,
+    defined_labels: Vec<(u16, u32)>,
+    ext_candidates: Vec<(u16, u32)>,
 }
 
 impl AssembleBuffer {
     // Creates an empty reusable buffer set with no pre-allocated capacity.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl AssembleScratch {
+    fn reset_tables(&mut self) {
+        self.sym_records.clear();
+        self.sym_gen = self.sym_gen.wrapping_add(1);
+        if self.sym_gen == 0 {
+            self.sym_buckets.fill((0, 0));
+            self.sym_gen = 1;
+        }
+        self.section_stack.clear();
+        self.pending_relocs.clear();
+        self.ext_scratch.clear();
+        self.sec_order.clear();
+        self.defined_labels.clear();
+        self.ext_candidates.clear();
+        self.batch_buf.clear();
+        self.batch_line = 0;
+    }
+
+    fn rehash_syms(&mut self) {
+        let new_cap = if self.sym_buckets.is_empty() {
+            64
+        } else {
+            self.sym_buckets.len() * 2
+        };
+        self.sym_buckets.resize(new_cap, (0, 0));
+        self.sym_buckets.fill((0, 0));
+        let mask = new_cap - 1;
+        let cur_gen = self.sym_gen;
+        for (idx, rec) in self.sym_records.iter().enumerate() {
+            let mut slot = (rec.hash as usize) & mask;
+            while self.sym_buckets[slot].0 == cur_gen {
+                slot = (slot + 1) & mask;
+            }
+            self.sym_buckets[slot] = (cur_gen, idx as u32);
+        }
+    }
+
+    fn intern_sym(&mut self, source: &str, sym: &str) -> usize {
+        if self.sym_buckets.is_empty()
+            || (self.sym_records.len() + 1) * 2 >= self.sym_buckets.len()
+        {
+            self.rehash_syms();
+        }
+        let hash = hash_bytes(sym.as_bytes());
+        let mask = self.sym_buckets.len() - 1;
+        let cur_gen = self.sym_gen;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let (entry_gen, entry_idx) = self.sym_buckets[slot];
+            if entry_gen != cur_gen {
+                let idx = self.sym_records.len();
+                self.sym_records.push(SymRecord {
+                    span: span_in_source(source, sym),
+                    hash,
+                    flags: 0,
+                    def_sec: u16::MAX,
+                    sym_id: None,
+                });
+                self.sym_buckets[slot] = (cur_gen, idx as u32);
+                return idx;
+            }
+            let rec = &self.sym_records[entry_idx as usize];
+            if rec.hash == hash && resolve_span(source, rec.span) == sym {
+                return entry_idx as usize;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 }
 
@@ -71,7 +231,7 @@ fn strip_line_comment(raw: &str) -> &str {
 }
 
 #[inline]
-fn name(s: &str) -> Result<&str, String> {
+fn name(s: &str) -> Result<&str, &'static str> {
     let s = s.trim();
     let bytes = s.as_bytes();
     if bytes.is_empty()
@@ -81,9 +241,48 @@ fn name(s: &str) -> Result<&str, String> {
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
     {
-        return Err("invalid symbol".into());
+        return Err("invalid symbol");
     }
     Ok(s)
+}
+
+#[cold]
+fn line_error(line: usize, reason: &str) -> String {
+    let mut out = String::with_capacity(16 + reason.len());
+    out.push_str("line ");
+    push_usize_dec(&mut out, line);
+    out.push_str(": ");
+    out.push_str(reason);
+    out
+}
+
+#[cold]
+fn line_error_display(line: usize, err: &dyn core::fmt::Display) -> String {
+    let mut out = String::with_capacity(64);
+    let _ = write!(&mut out, "line {line}: {err}");
+    out
+}
+
+#[inline]
+fn push_usize_dec(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_u32_dec(out: &mut String, n: u32) {
+    push_usize_dec(out, n as usize);
 }
 
 #[inline]
@@ -129,19 +328,19 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
 }
 
-struct Text<'a> {
-    encoder: Assembler,
+struct Text {
+    name_span: SliceSpan,
+    sec_idx: u16,
+    encoder: Option<Assembler>,
     align: u64,
-    labels: Vec<&'a str>,
-    local_labels: BTreeSet<&'a str>,
-    sized: BTreeSet<&'a str>,
-    numeric_counts: BTreeMap<u32, usize>,
-    pending_forward: BTreeMap<u32, usize>,
-    candidate_externals: BTreeSet<&'a str>,
+    small_num_counts: [u32; LOCAL_NUM_SMALL],
+    small_pending_fwd: u16,
+    large_num_counts: BTreeMap<u32, usize>,
+    large_pending_fwd: BTreeMap<u32, usize>,
 }
 
-impl Default for Text<'_> {
-    fn default() -> Self {
+impl Text {
+    fn new(name_span: SliceSpan, sec_idx: u16) -> Self {
         let mut encoder = Assembler::new(Arch::X86_64);
         encoder.limits(ResourceLimits {
             max_output_bytes: MAX_TEXT + EXT_TAIL_PAD,
@@ -150,15 +349,22 @@ impl Default for Text<'_> {
             ..Default::default()
         });
         Self {
-            encoder,
+            name_span,
+            sec_idx,
+            encoder: Some(encoder),
             align: 1,
-            labels: Vec::new(),
-            local_labels: BTreeSet::new(),
-            sized: BTreeSet::new(),
-            numeric_counts: BTreeMap::new(),
-            pending_forward: BTreeMap::new(),
-            candidate_externals: BTreeSet::new(),
+            small_num_counts: [0; LOCAL_NUM_SMALL],
+            small_pending_fwd: 0,
+            large_num_counts: BTreeMap::new(),
+            large_pending_fwd: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    fn encoder_mut(&mut self) -> &mut Assembler {
+        self.encoder
+            .as_mut()
+            .expect("assembler encoder present during emit")
     }
 }
 
@@ -175,13 +381,31 @@ fn parse_text_section(args: &str) -> Result<&str, &'static str> {
     Ok(id)
 }
 
-impl Text<'_> {
+#[inline]
+fn has_numeric_ref_pattern(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i].is_ascii_digit() && matches!(bytes[i + 1], b'f' | b'b') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+impl Text {
     fn define_numeric(&mut self, n: u32) -> usize {
-        let entry = self.numeric_counts.entry(n).or_insert(0);
+        if (n as usize) < LOCAL_NUM_SMALL {
+            let slot = n as usize;
+            self.small_num_counts[slot] += 1;
+            self.small_pending_fwd &= !(1u16 << slot);
+            return self.small_num_counts[slot] as usize;
+        }
+        let entry = self.large_num_counts.entry(n).or_insert(0);
         *entry += 1;
         let occ = *entry;
-        if self.pending_forward.get(&n) == Some(&occ) {
-            self.pending_forward.remove(&n);
+        if self.large_pending_fwd.get(&n) == Some(&occ) {
+            self.large_pending_fwd.remove(&n);
         }
         occ
     }
@@ -194,6 +418,9 @@ impl Text<'_> {
         out: &mut String,
     ) -> Result<bool, &'static str> {
         let bytes = args.as_bytes();
+        if !has_numeric_ref_pattern(bytes) {
+            return Ok(false);
+        }
         let mut i = 0;
         let mut copied = 0;
         let mut rewritten = false;
@@ -209,16 +436,30 @@ impl Text<'_> {
             let Some((n, forward)) = numeric_ref(&args[start..i]) else {
                 continue;
             };
-            let count = self.numeric_counts.get(&n).copied().unwrap_or(0);
-            let occ = if forward {
-                let next = count + 1;
-                self.pending_forward.insert(n, next);
-                next
-            } else {
-                if count == 0 {
-                    return Err("undefined backward numeric label");
+            let occ = if (n as usize) < LOCAL_NUM_SMALL {
+                let slot = n as usize;
+                let count = self.small_num_counts[slot] as usize;
+                if forward {
+                    self.small_pending_fwd |= 1u16 << slot;
+                    count + 1
+                } else {
+                    if count == 0 {
+                        return Err("undefined backward numeric label");
+                    }
+                    count
                 }
-                count
+            } else {
+                let count = self.large_num_counts.get(&n).copied().unwrap_or(0);
+                if forward {
+                    let next = count + 1;
+                    self.large_pending_fwd.insert(n, next);
+                    next
+                } else {
+                    if count == 0 {
+                        return Err("undefined backward numeric label");
+                    }
+                    count
+                }
             };
             if !rewritten {
                 out.clear();
@@ -229,7 +470,10 @@ impl Text<'_> {
                 rewritten = true;
             }
             out.push_str(&args[copied..start]);
-            let _ = write!(out, "{LOCAL}{n}_{occ}");
+            out.push_str(LOCAL);
+            push_u32_dec(out, n);
+            out.push('_');
+            push_usize_dec(out, occ);
             copied = i;
         }
         if rewritten {
@@ -252,7 +496,7 @@ fn flush_batch(
     batch_buf.clear();
     let line = *first_line;
     *first_line = 0;
-    res.map(|_| ()).map_err(|e| format!("line {line}: {e}"))
+    res.map(|_| ()).map_err(|e| line_error_display(line, &e))
 }
 
 fn strip_block_comments_into<'a>(source: &'a str, out: &'a mut String) -> Result<&'a str, String> {
@@ -324,6 +568,41 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[inline]
+fn split_op_args(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_whitespace() {
+            return (&line[..i], line[i + 1..].trim());
+        }
+    }
+    (line, "")
+}
+
+#[inline]
+fn ensure_section(
+    sections: &mut Vec<Text>,
+    cached: &mut Option<usize>,
+    source: &str,
+    section_span: SliceSpan,
+) -> usize {
+    if let Some(idx) = *cached {
+        return idx;
+    }
+    let name = resolve_span(source, section_span);
+    if let Some(idx) = sections
+        .iter()
+        .position(|t| resolve_span(source, t.name_span) == name)
+    {
+        *cached = Some(idx);
+        return idx;
+    }
+    let idx = sections.len();
+    sections.push(Text::new(section_span, idx as u16));
+    *cached = Some(idx);
+    idx
+}
+
 // Assembles an x86-64 ELF relocatable object from `source` into `out`, reusing `buf` and `out`
 // across invocations. Output bytes are bit-identical to `assemble`.
 pub fn assemble_into(
@@ -335,17 +614,12 @@ pub fn assemble_into(
         return Err("assembly exceeds source limit".into());
     }
     let source = strip_block_comments_into(source, &mut buf.comment_buf)?;
-    buf.batch_buf.clear();
-    let mut batch_line = 0usize;
-    let mut sections = BTreeMap::<&str, Text<'_>>::new();
-    let mut section = ".text";
-    let mut section_stack: Vec<&str> = Vec::new();
-    let mut globals = BTreeSet::new();
-    let mut weaks = BTreeSet::new();
-    let mut hidden = BTreeSet::new();
-    let mut protected = BTreeSet::new();
-    let mut defined = BTreeSet::new();
-    let mut functions = BTreeSet::new();
+    let scratch = &mut buf.scratch;
+    scratch.reset_tables();
+    let mut sections: Vec<Text> = Vec::with_capacity(1);
+    let mut active_span = TEXT_SECTION_SPAN;
+    let mut active_idx: Option<usize> = None;
+    let mut total_defined = 0usize;
     let mut total_numeric = 0usize;
     let mut intel = false;
     for (index, raw) in source.lines().enumerate() {
@@ -354,129 +628,174 @@ pub fn assemble_into(
             continue;
         }
         let line_no = index + 1;
-        let fail = |reason: &str| format!("line {line_no}: {reason}");
         if line.len() > 2048 || !line.is_ascii() {
-            return Err(fail("expected one ASCII statement"));
+            return Err(line_error(line_no, "expected one ASCII statement"));
         }
         let is_directive_or_label = line.starts_with('.') || line.ends_with(':');
         if is_directive_or_label && line.contains(';') {
-            return Err(fail("expected one ASCII statement"));
+            return Err(line_error(line_no, "expected one ASCII statement"));
         }
-        let (op, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let args = args.trim();
+        let (op, args) = split_op_args(line);
         match op {
             ".intel_syntax" if args == "noprefix" => intel = true,
             ".att_syntax" if args.is_empty() || args == "prefix" => intel = false,
             ".text" if args.is_empty() => {
-                if section != ".text" && !buf.batch_buf.is_empty() {
-                    let text = sections.entry(section).or_default();
-                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                if resolve_span(source, active_span) != ".text" && !scratch.batch_buf.is_empty() {
+                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    flush_batch(
+                        sections[sec_idx].encoder_mut(),
+                        &mut scratch.batch_buf,
+                        &mut scratch.batch_line,
+                    )?;
                 }
-                section = ".text";
+                active_span = TEXT_SECTION_SPAN;
+                active_idx = None;
             }
             ".section" => {
-                let next = parse_text_section(args).map_err(fail)?;
-                if next != section && !buf.batch_buf.is_empty() {
-                    let text = sections.entry(section).or_default();
-                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                let next = parse_text_section(args).map_err(|r| line_error(line_no, r))?;
+                if next != resolve_span(source, active_span) && !scratch.batch_buf.is_empty() {
+                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    flush_batch(
+                        sections[sec_idx].encoder_mut(),
+                        &mut scratch.batch_buf,
+                        &mut scratch.batch_line,
+                    )?;
                 }
-                section = next;
+                active_span = span_in_source(source, next);
+                active_idx = None;
             }
             ".pushsection" => {
-                if section_stack.len() >= MAX_SECTION_STACK {
-                    return Err(fail("section stack overflow"));
+                if scratch.section_stack.len() >= MAX_SECTION_STACK {
+                    return Err(line_error(line_no, "section stack overflow"));
                 }
-                let next = parse_text_section(args).map_err(fail)?;
-                if next != section && !buf.batch_buf.is_empty() {
-                    let text = sections.entry(section).or_default();
-                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                let next = parse_text_section(args).map_err(|r| line_error(line_no, r))?;
+                if next != resolve_span(source, active_span) && !scratch.batch_buf.is_empty() {
+                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    flush_batch(
+                        sections[sec_idx].encoder_mut(),
+                        &mut scratch.batch_buf,
+                        &mut scratch.batch_line,
+                    )?;
                 }
-                section_stack.push(section);
-                section = next;
+                scratch.section_stack.push(active_span);
+                active_span = span_in_source(source, next);
+                active_idx = None;
             }
             ".popsection" => {
                 if !args.is_empty() {
-                    return Err(fail("unexpected popsection arguments"));
+                    return Err(line_error(line_no, "unexpected popsection arguments"));
                 }
-                let prev = section_stack
+                let prev = scratch
+                    .section_stack
                     .pop()
-                    .ok_or_else(|| fail("popsection without pushsection"))?;
-                if prev != section && !buf.batch_buf.is_empty() {
-                    let text = sections.entry(section).or_default();
-                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                    .ok_or_else(|| line_error(line_no, "popsection without pushsection"))?;
+                if resolve_span(source, prev) != resolve_span(source, active_span)
+                    && !scratch.batch_buf.is_empty()
+                {
+                    let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    flush_batch(
+                        sections[sec_idx].encoder_mut(),
+                        &mut scratch.batch_buf,
+                        &mut scratch.batch_line,
+                    )?;
                 }
-                section = prev;
+                active_span = prev;
+                active_idx = None;
             }
             ".balign" => {
                 let align: u32 = args
                     .parse()
                     .ok()
                     .filter(|&n: &u32| n.is_power_of_two() && (1..=MAX_ALIGN).contains(&n))
-                    .ok_or_else(|| fail("invalid alignment"))?;
-                let text = sections.entry(section).or_default();
-                flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                    .ok_or_else(|| line_error(line_no, "invalid alignment"))?;
+                let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                let text = &mut sections[sec_idx];
+                flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
                 text.align = text.align.max(u64::from(align));
-                text.encoder.align(align);
+                text.encoder_mut().align(align);
             }
             ".p2align" => {
                 let shift: u32 = args
                     .parse()
                     .ok()
                     .filter(|&k: &u32| k <= MAX_ALIGN.trailing_zeros())
-                    .ok_or_else(|| fail("invalid alignment"))?;
+                    .ok_or_else(|| line_error(line_no, "invalid alignment"))?;
                 let align = 1u32 << shift;
-                let text = sections.entry(section).or_default();
-                flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                let text = &mut sections[sec_idx];
+                flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
                 text.align = text.align.max(u64::from(align));
-                text.encoder.align(align);
+                text.encoder_mut().align(align);
             }
             ".global" | ".globl" => {
-                globals.insert(name(args)?);
+                let sym = name(args).map_err(String::from)?;
+                let idx = scratch.intern_sym(source, sym);
+                scratch.sym_records[idx].flags |= SYM_GLOBAL;
             }
             ".weak" => {
-                weaks.insert(name(args)?);
+                let sym = name(args).map_err(String::from)?;
+                let idx = scratch.intern_sym(source, sym);
+                scratch.sym_records[idx].flags |= SYM_WEAK;
             }
             ".hidden" => {
-                let id = name(args)?;
-                if protected.contains(id) {
-                    return Err(fail("conflicting symbol visibility"));
+                let sym = name(args).map_err(String::from)?;
+                let idx = scratch.intern_sym(source, sym);
+                if (scratch.sym_records[idx].flags & SYM_PROTECTED) != 0 {
+                    return Err(line_error(line_no, "conflicting symbol visibility"));
                 }
-                hidden.insert(id);
+                scratch.sym_records[idx].flags |= SYM_HIDDEN;
             }
             ".protected" => {
-                let id = name(args)?;
-                if hidden.contains(id) {
-                    return Err(fail("conflicting symbol visibility"));
+                let sym = name(args).map_err(String::from)?;
+                let idx = scratch.intern_sym(source, sym);
+                if (scratch.sym_records[idx].flags & SYM_HIDDEN) != 0 {
+                    return Err(line_error(line_no, "conflicting symbol visibility"));
                 }
-                protected.insert(id);
+                scratch.sym_records[idx].flags |= SYM_PROTECTED;
             }
             ".type" => {
-                let (id, ty) = args.split_once(',').ok_or_else(|| fail("missing type"))?;
+                let (id, ty) = args
+                    .split_once(',')
+                    .ok_or_else(|| line_error(line_no, "missing type"))?;
                 if !matches!(ty.trim(), "@function" | "%function") {
-                    return Err(fail("expected function type"));
+                    return Err(line_error(line_no, "expected function type"));
                 }
-                functions.insert(name(id)?);
+                let sym = name(id).map_err(String::from)?;
+                let idx = scratch.intern_sym(source, sym);
+                scratch.sym_records[idx].flags |= SYM_FUNCTION;
             }
             ".size" => {
-                let (id, expr) = args.split_once(',').ok_or_else(|| fail("missing size"))?;
-                let id = name(id)?;
-                let text = sections.entry(section).or_default();
+                let (id, expr) = args
+                    .split_once(',')
+                    .ok_or_else(|| line_error(line_no, "missing size"))?;
+                let sym = name(id).map_err(String::from)?;
                 let size_sym = expr
                     .trim()
                     .strip_prefix('.')
                     .and_then(|rest| rest.trim_start().strip_prefix('-'))
                     .map(str::trim);
-                if size_sym != Some(id) || !text.local_labels.contains(id) || !text.sized.insert(id)
+                let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+                let idx = scratch.intern_sym(source, sym);
+                let rec = &mut scratch.sym_records[idx];
+                if size_sym != Some(sym)
+                    || (rec.flags & SYM_DEFINED) == 0
+                    || rec.def_sec as usize != sec_idx
+                    || (rec.flags & SYM_SIZED) != 0
                 {
-                    return Err(fail("expected .size symbol, .-symbol in defining section"));
+                    return Err(line_error(
+                        line_no,
+                        "expected .size symbol, .-symbol in defining section",
+                    ));
                 }
-                flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
-                buf.label_buf.clear();
-                buf.label_buf.push_str(END);
-                buf.label_buf.push_str(id);
-                text.encoder
-                    .label(&buf.label_buf)
-                    .map_err(|e| fail(&e.to_string()))?;
+                rec.flags |= SYM_SIZED;
+                let text = &mut sections[sec_idx];
+                flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+                scratch.label_buf.clear();
+                scratch.label_buf.push_str(END);
+                scratch.label_buf.push_str(sym);
+                text.encoder_mut()
+                    .label(&scratch.label_buf)
+                    .map_err(|e| line_error_display(line_no, &e))?;
             }
             // DWARF CFI unwind annotations are no-ops on CranOS panic=abort targets
             // whose linker scripts discard `.eh_frame`.
@@ -500,96 +819,140 @@ pub fn assemble_into(
                 let raw_label = &line[..line.len() - 1];
                 if let Some(n) = numeric_label(raw_label) {
                     total_numeric += 1;
-                    if defined.len() + total_numeric > MAX_LABELS {
-                        return Err(fail("duplicate label or too many labels"));
+                    if total_defined + total_numeric > MAX_LABELS {
+                        return Err(line_error(line_no, "duplicate label or too many labels"));
                     }
-                    let text = sections.entry(section).or_default();
-                    let occ = text.define_numeric(n);
-                    if buf.batch_buf.is_empty() {
-                        batch_line = line_no;
+                    let sec_idx =
+                        ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    let occ = sections[sec_idx].define_numeric(n);
+                    if scratch.batch_buf.is_empty() {
+                        scratch.batch_line = line_no;
                     }
-                    let _ = writeln!(buf.batch_buf, "{LOCAL}{n}_{occ}:");
-                    if buf.batch_buf.len() >= BATCH_FLUSH_BYTES {
-                        flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+                    scratch.batch_buf.push_str(LOCAL);
+                    push_u32_dec(&mut scratch.batch_buf, n);
+                    scratch.batch_buf.push('_');
+                    push_usize_dec(&mut scratch.batch_buf, occ);
+                    scratch.batch_buf.push_str(":\n");
+                    if scratch.batch_buf.len() >= BATCH_FLUSH_BYTES {
+                        flush_batch(
+                            sections[sec_idx].encoder_mut(),
+                            &mut scratch.batch_buf,
+                            &mut scratch.batch_line,
+                        )?;
                     }
                 } else {
-                    let id = name(raw_label)?;
-                    if !defined.insert(id) || defined.len() + total_numeric > MAX_LABELS {
-                        return Err(fail("duplicate label or too many labels"));
+                    let sym = name(raw_label).map_err(String::from)?;
+                    let sec_idx =
+                        ensure_section(&mut sections, &mut active_idx, source, active_span);
+                    let idx = scratch.intern_sym(source, sym);
+                    let rec = &mut scratch.sym_records[idx];
+                    total_defined += 1;
+                    if (rec.flags & SYM_DEFINED) != 0 || total_defined + total_numeric > MAX_LABELS {
+                        return Err(line_error(line_no, "duplicate label or too many labels"));
                     }
-                    let text = sections.entry(section).or_default();
-                    flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
-                    text.encoder.label(id).map_err(|e| fail(&e.to_string()))?;
-                    text.labels.push(id);
-                    text.local_labels.insert(id);
+                    rec.flags |= SYM_DEFINED;
+                    rec.def_sec = sec_idx as u16;
+                    let text = &mut sections[sec_idx];
+                    flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+                    text.encoder_mut()
+                        .label(sym)
+                        .map_err(|e| line_error_display(line_no, &e))?;
+                    scratch.defined_labels.push((sec_idx as u16, idx as u32));
                 }
             }
             _ => {
-                let text = sections.entry(section).or_default();
+                let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
                 let mut stmt_count = 0usize;
                 for raw_stmt in line.split(';') {
                     stmt_count += 1;
                     if stmt_count > MAX_STMTS_PER_LINE {
-                        return Err(fail("too many statements on one line"));
+                        return Err(line_error(line_no, "too many statements on one line"));
                     }
                     let stmt = raw_stmt.trim();
                     if stmt.is_empty() {
-                        return Err(fail("empty statement"));
+                        return Err(line_error(line_no, "empty statement"));
                     }
                     emit_intel_instruction(
-                        text,
+                        &mut sections[sec_idx],
                         stmt,
                         intel,
                         line_no,
-                        &mut buf.ref_buf,
-                        &mut buf.batch_buf,
-                        &mut batch_line,
-                    )
-                    .map_err(|e| fail(&e))?;
+                        source,
+                        scratch,
+                    )?;
                 }
             }
         }
     }
-    if !buf.batch_buf.is_empty() {
-        let text = sections.entry(section).or_default();
-        flush_batch(&mut text.encoder, &mut buf.batch_buf, &mut batch_line)?;
+    if !scratch.batch_buf.is_empty() {
+        let sec_idx = ensure_section(&mut sections, &mut active_idx, source, active_span);
+        flush_batch(
+            sections[sec_idx].encoder_mut(),
+            &mut scratch.batch_buf,
+            &mut scratch.batch_line,
+        )?;
     }
-    if defined.is_empty()
-        || !globals.is_subset(&defined)
-        || !weaks.is_subset(&defined)
-        || !hidden.is_subset(&defined)
-        || !protected.is_subset(&defined)
-        || !functions.is_subset(&defined)
+    if total_defined == 0
+        || scratch
+            .sym_records
+            .iter()
+            .any(|rec| (rec.flags & SYM_ATTR_MASK) != 0 && (rec.flags & SYM_DEFINED) == 0)
     {
         return Err("missing assembly symbol definition".into());
     }
+    scratch.sec_order.extend(0..sections.len());
+    if scratch.sec_order.len() > 1 {
+        let secs = &sections;
+        scratch.sec_order.sort_by(|&a, &b| {
+            resolve_span(source, secs[a].name_span).cmp(resolve_span(source, secs[b].name_span))
+        });
+    }
+
     let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     let mut remaining = MAX_TEXT;
-    let mut symbol_ids: BTreeMap<&str, SymbolId> = BTreeMap::new();
-    let mut pending_relocs: Vec<(SectionId, u64, &str, i64, u32)> = Vec::new();
-    for (section, mut text) in sections {
-        if !text.pending_forward.is_empty() {
+    for sec_idx_pos in 0..scratch.sec_order.len() {
+        let sec_idx = scratch.sec_order[sec_idx_pos];
+        let text = &mut sections[sec_idx];
+        if text.small_pending_fwd != 0 || !text.large_pending_fwd.is_empty() {
             return Err("undefined forward numeric label".into());
         }
-        let external_syms: BTreeSet<&str> = text
-            .candidate_externals
-            .into_iter()
-            .filter(|sym| !text.local_labels.contains(sym))
-            .collect();
-        if defined.len() + total_numeric + external_syms.len() > MAX_LABELS {
-            return Err("too many labels".into());
-        }
-        if !external_syms.is_empty() {
-            text.encoder.label(TAIL).map_err(|e| e.to_string())?;
-            text.encoder
-                .db(&[0x90; EXT_TAIL_PAD])
-                .map_err(|e| e.to_string())?;
-            for &sym in &external_syms {
-                text.encoder.label(sym).map_err(|e| e.to_string())?;
+        scratch.ext_scratch.clear();
+        for &(cand_sec, cand_idx) in &scratch.ext_candidates {
+            if cand_sec as usize != sec_idx {
+                continue;
+            }
+            let rec = &scratch.sym_records[cand_idx as usize];
+            if (rec.flags & SYM_DEFINED) == 0 || rec.def_sec as usize != sec_idx {
+                scratch.ext_scratch.push(cand_idx);
             }
         }
-        let code = text.encoder.finish().map_err(|e| e.to_string())?;
-        let real_len = if external_syms.is_empty() {
+        if scratch.ext_scratch.len() > 1 {
+            let records = &scratch.sym_records;
+            scratch.ext_scratch.sort_by(|&a, &b| {
+                resolve_span(source, records[a as usize].span)
+                    .cmp(resolve_span(source, records[b as usize].span))
+            });
+        }
+        if total_defined + total_numeric + scratch.ext_scratch.len() > MAX_LABELS {
+            return Err("too many labels".into());
+        }
+        let has_exts = !scratch.ext_scratch.is_empty();
+        if has_exts {
+            let enc = text.encoder_mut();
+            enc.label(TAIL).map_err(|e| e.to_string())?;
+            enc.db(&[0x90; EXT_TAIL_PAD]).map_err(|e| e.to_string())?;
+            for &sym_idx in &scratch.ext_scratch {
+                let sym = resolve_span(source, scratch.sym_records[sym_idx as usize].span);
+                enc.label(sym).map_err(|e| e.to_string())?;
+            }
+        }
+        let code = text
+            .encoder
+            .take()
+            .ok_or_else(|| String::from("missing assembler encoder"))?
+            .finish()
+            .map_err(|e| e.to_string())?;
+        let real_len = if !has_exts {
             code.len()
         } else {
             usize::try_from(code.label_address(TAIL).ok_or("missing tail label")?)
@@ -598,8 +961,9 @@ pub fn assemble_into(
         if real_len == 0 || real_len > remaining {
             return Err("empty or oversized text".into());
         }
-        let sid = elf.add_section(Vec::new(), section.as_bytes().to_vec(), SectionKind::Text);
-        if external_syms.is_empty() {
+        let sec_name = resolve_span(source, text.name_span);
+        let sid = elf.add_section(Vec::new(), sec_name.as_bytes().to_vec(), SectionKind::Text);
+        if !has_exts {
             for r in code.relocations() {
                 if r.kind != RelocKind::X86Relative {
                     return Err("unsupported assembly relocation".into());
@@ -608,16 +972,23 @@ pub fn assemble_into(
             remaining -= real_len;
             elf.append_section_data(sid, &code.bytes()[..real_len], text.align);
         } else {
-            buf.patch_buf.clear();
-            buf.patch_buf.extend_from_slice(&code.bytes()[..real_len]);
-            let bytes = buf.patch_buf.as_mut_slice();
+            scratch.patch_buf.clear();
+            scratch
+                .patch_buf
+                .extend_from_slice(&code.bytes()[..real_len]);
+            let bytes = scratch.patch_buf.as_mut_slice();
             for r in code.relocations() {
                 if r.kind != RelocKind::X86Relative {
                     return Err("unsupported assembly relocation".into());
                 }
-                let Some(&ext_label) = external_syms.get(r.label.as_str()) else {
+                let rname = r.label.as_str();
+                let found = scratch.ext_scratch.binary_search_by(|&sym_idx| {
+                    resolve_span(source, scratch.sym_records[sym_idx as usize].span).cmp(rname)
+                });
+                let Ok(pos) = found else {
                     continue;
                 };
+                let ext_sym_idx = scratch.ext_scratch[pos];
                 if r.size != 4 || r.offset + 4 > bytes.len() {
                     return Err("unsupported external relocation width".into());
                 }
@@ -627,7 +998,7 @@ pub fn assemble_into(
                         .map_err(|_| "relocation slice mismatch")?,
                 ) as i64;
                 let target = i64::try_from(
-                    code.label_address(ext_label)
+                    code.label_address(rname)
                         .ok_or("missing external tail label")?,
                 )
                 .map_err(|_| "external label offset overflow")?;
@@ -645,29 +1016,41 @@ pub fn assemble_into(
                     elf::R_X86_64_PC32
                 };
                 bytes[r.offset..r.offset + 4].copy_from_slice(&[0; 4]);
-                pending_relocs.push((sid, r.offset as u64, ext_label, elf_addend, r_type));
+                scratch.pending_relocs.push(PendingReloc {
+                    sid,
+                    offset: r.offset as u64,
+                    ext_sym_idx,
+                    addend: elf_addend,
+                    r_type,
+                });
             }
             remaining -= bytes.len();
             elf.append_section_data(sid, bytes, text.align);
         }
-        for id in text.labels {
-            let start = code.label_address(id).ok_or("missing label")?;
-            let size = if text.sized.contains(id) {
-                buf.label_buf.clear();
-                buf.label_buf.push_str(END);
-                buf.label_buf.push_str(id);
-                code.label_address(&buf.label_buf)
+        for lbl_pos in 0..scratch.defined_labels.len() {
+            let (lbl_sec, id_u32) = scratch.defined_labels[lbl_pos];
+            if lbl_sec as usize != sec_idx {
+                continue;
+            }
+            let rec = scratch.sym_records[id_u32 as usize];
+            let sym_name = resolve_span(source, rec.span);
+            let start = code.label_address(sym_name).ok_or("missing label")?;
+            let size = if (rec.flags & SYM_SIZED) != 0 {
+                scratch.label_buf.clear();
+                scratch.label_buf.push_str(END);
+                scratch.label_buf.push_str(sym_name);
+                code.label_address(&scratch.label_buf)
                     .ok_or("missing end label")?
                     .checked_sub(start)
                     .ok_or("invalid symbol range")?
             } else {
                 0
             };
-            let is_weak = weaks.contains(id);
-            let is_global = globals.contains(id) || is_weak;
-            let is_hidden = hidden.contains(id);
-            let is_protected = protected.contains(id);
-            let is_func = functions.contains(id) || is_global;
+            let is_weak = (rec.flags & SYM_WEAK) != 0;
+            let is_global = (rec.flags & SYM_GLOBAL) != 0 || is_weak;
+            let is_hidden = (rec.flags & SYM_HIDDEN) != 0;
+            let is_protected = (rec.flags & SYM_PROTECTED) != 0;
+            let is_func = (rec.flags & SYM_FUNCTION) != 0 || is_global;
             let st_bind = if is_weak {
                 elf::STB_WEAK
             } else if is_global {
@@ -701,7 +1084,7 @@ pub fn assemble_into(
                 SymbolScope::Compilation
             };
             let sym_id = elf.add_symbol(Symbol {
-                name: id.as_bytes().to_vec(),
+                name: sym_name.as_bytes().to_vec(),
                 value: start,
                 size,
                 kind: if is_func {
@@ -714,13 +1097,15 @@ pub fn assemble_into(
                 section: SymbolSection::Section(sid),
                 flags,
             });
-            symbol_ids.insert(id, sym_id);
+            scratch.sym_records[id_u32 as usize].sym_id = Some(sym_id);
         }
     }
-    for (sid, offset, label, addend, r_type) in pending_relocs {
-        let sym_id = match symbol_ids.get(label) {
-            Some(&id) => id,
+    for rel in &scratch.pending_relocs {
+        let rec = &mut scratch.sym_records[rel.ext_sym_idx as usize];
+        let sym_id = match rec.sym_id {
+            Some(id) => id,
             None => {
+                let label = resolve_span(source, rec.span);
                 let id = elf.add_symbol(Symbol {
                     name: label.as_bytes().to_vec(),
                     value: 0,
@@ -731,17 +1116,17 @@ pub fn assemble_into(
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
                 });
-                symbol_ids.insert(label, id);
+                rec.sym_id = Some(id);
                 id
             }
         };
         elf.add_relocation(
-            sid,
+            rel.sid,
             Relocation {
-                offset,
+                offset: rel.offset,
                 symbol: sym_id,
-                addend,
-                flags: RelocationFlags::Elf { r_type },
+                addend: rel.addend,
+                flags: RelocationFlags::Elf { r_type: rel.r_type },
             },
         )
         .map_err(|e| e.to_string())?;
@@ -750,17 +1135,15 @@ pub fn assemble_into(
     elf.emit(out).map_err(|e| e.to_string())
 }
 
-fn emit_intel_instruction<'a>(
-    text: &mut Text<'a>,
-    stmt: &'a str,
+fn emit_intel_instruction(
+    text: &mut Text,
+    stmt: &str,
     intel: bool,
     line_no: usize,
-    ref_buf: &mut String,
-    batch_buf: &mut String,
-    batch_line: &mut usize,
+    source_slice: &str,
+    scratch: &mut AssembleScratch,
 ) -> Result<(), String> {
-    let (op, args) = stmt.split_once(char::is_whitespace).unwrap_or((stmt, ""));
-    let args = args.trim();
+    let (op, args) = split_op_args(stmt);
     let op_bytes = op.as_bytes();
     // Only instruction lines go through the encoder's parser. Do not
     // pass directives, macros, data definitions or nested expressions.
@@ -768,9 +1151,17 @@ fn emit_intel_instruction<'a>(
         || op_bytes.is_empty()
         || !op_bytes[0].is_ascii_alphabetic()
         || !op_bytes.iter().all(u8::is_ascii_alphanumeric)
-        || args.contains([':', '(', ')', '\\', '"', '\'', '%', '=', '{', '}'])
+        || args.as_bytes().iter().any(|&b| {
+            matches!(
+                b,
+                b':' | b'(' | b')' | b'\\' | b'"' | b'\'' | b'%' | b'=' | b'{' | b'}'
+            )
+        })
     {
-        return Err("expected Intel instruction or supported directive".into());
+        return Err(line_error(
+            line_no,
+            "expected Intel instruction or supported directive",
+        ));
     }
     let mut op_buf = [0u8; 24];
     let op_lo = lower_ascii_into(op, &mut op_buf).unwrap_or("");
@@ -778,43 +1169,50 @@ fn emit_intel_instruction<'a>(
         op_lo,
         "db" | "dw" | "dd" | "dq" | "times" | "org" | "equ" | "align"
     ) {
-        return Err("expected Intel instruction or supported directive".into());
+        return Err(line_error(
+            line_no,
+            "expected Intel instruction or supported directive",
+        ));
     }
     // External symbols never start with digits or `RESERVED`, so they are always verbatim
-    // substrings of `args` (`&'a str`) even when numeric labels are also rewritten.
-    record_pc_rel_external_candidate(text, op_lo, args);
+    // substrings of `args` even when numeric labels are also rewritten.
+    record_pc_rel_external_candidate(text.sec_idx, op_lo, args, source_slice, scratch);
     let rewritten = text
-        .resolve_numeric_refs_into(args, ref_buf)
-        .map_err(String::from)?;
-    let resolved_args: &str = if rewritten { ref_buf.as_str() } else { args };
-    if let Some(bytes) = fma4_lower(op_lo, resolved_args).map_err(String::from)? {
-        flush_batch(&mut text.encoder, batch_buf, batch_line)?;
-        text.encoder
+        .resolve_numeric_refs_into(args, &mut scratch.ref_buf)
+        .map_err(|r| line_error(line_no, r))?;
+    let resolved_args: &str = if rewritten {
+        scratch.ref_buf.as_str()
+    } else {
+        args
+    };
+    if let Some(bytes) = fma4_lower(op_lo, resolved_args).map_err(|r| line_error(line_no, r))? {
+        flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+        text.encoder_mut()
             .db(&bytes)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| line_error_display(line_no, &e))
     } else if let Some((bytes, len)) =
-        system_op_lower(op_lo, resolved_args).map_err(String::from)?
+        system_op_lower(op_lo, resolved_args).map_err(|r| line_error(line_no, r))?
     {
-        flush_batch(&mut text.encoder, batch_buf, batch_line)?;
-        text.encoder
+        flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
+        text.encoder_mut()
             .db(&bytes[..len])
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| line_error_display(line_no, &e))
     } else {
-        if batch_buf.is_empty() {
-            *batch_line = line_no;
+        if scratch.batch_buf.is_empty() {
+            scratch.batch_line = line_no;
         }
         if !rewritten {
-            batch_buf.push_str(stmt);
+            scratch.batch_buf.push_str(stmt);
         } else {
-            batch_buf.push_str(op);
-            batch_buf.push(' ');
-            batch_buf.push_str(resolved_args);
+            scratch.batch_buf.push_str(op);
+            scratch.batch_buf.push(' ');
+            scratch.batch_buf.push_str(resolved_args);
         }
-        batch_buf.push('\n');
-        if batch_buf.len() >= BATCH_FLUSH_BYTES {
-            flush_batch(&mut text.encoder, batch_buf, batch_line)?;
+        scratch.batch_buf.push('\n');
+        if scratch.batch_buf.len() >= BATCH_FLUSH_BYTES {
+            flush_batch(text.encoder_mut(), &mut scratch.batch_buf, &mut scratch.batch_line)?;
         }
         Ok(())
     }
@@ -945,9 +1343,24 @@ fn is_x86_register(tok: &str) -> bool {
     false
 }
 
-fn record_pc_rel_external_candidate<'a>(text: &mut Text<'a>, op_lo: &str, args: &'a str) {
+#[inline]
+fn record_ext_cand(scratch: &mut AssembleScratch, sec_idx: u16, sym_idx: u32) {
+    let pair = (sec_idx, sym_idx);
+    if !scratch.ext_candidates.contains(&pair) {
+        scratch.ext_candidates.push(pair);
+    }
+}
+
+fn record_pc_rel_external_candidate(
+    sec_idx: u16,
+    op_lo: &str,
+    args: &str,
+    source_slice: &str,
+    scratch: &mut AssembleScratch,
+) {
     if is_pc_rel_branch_op_lower(op_lo) && is_external_symbol(args) {
-        text.candidate_externals.insert(args);
+        let idx = scratch.intern_sym(source_slice, args) as u32;
+        record_ext_cand(scratch, sec_idx, idx);
         return;
     }
     let Some(open) = args.find('[') else {
@@ -970,7 +1383,8 @@ fn record_pc_rel_external_candidate<'a>(text: &mut Text<'a>, op_lo: &str, args: 
         .unwrap_or(rhs.len());
     let sym = &rhs[..end];
     if is_external_symbol(sym) {
-        text.candidate_externals.insert(sym);
+        let idx = scratch.intern_sym(source_slice, sym) as u32;
+        record_ext_cand(scratch, sec_idx, idx);
     }
 }
 

@@ -263,18 +263,26 @@ pub fn snapshot() -> AudioUiSnapshot {
     let hda_summary = hda::summary_line();
     let stream = hda::stream::status();
     let (speakers_active, headset_active) = effective_sinks();
-    let st = AUDIO.lock();
+    let (cfg, mic_peak_pct, mic_packets, mic_buffered_bytes) = {
+        let st = AUDIO.lock();
+        (
+            st.cfg,
+            audio_peak_to_pct(st.mic.peak),
+            st.mic.packets_in,
+            st.mic.buffered_bytes(),
+        )
+    };
     AudioUiSnapshot {
-        cfg: st.cfg,
+        cfg,
         hda_ready,
         hda_summary,
         headset_connected,
         speakers_active,
         headset_active,
         out_peak_pct: audio_peak_to_pct(stream.peak),
-        mic_peak_pct: audio_peak_to_pct(st.mic.peak),
-        mic_packets: st.mic.packets_in,
-        mic_buffered_bytes: st.mic.buffered_bytes(),
+        mic_peak_pct,
+        mic_packets,
+        mic_buffered_bytes,
         underruns: stream.underruns,
         causes: stream.causes,
         dropped_frames: stream.dropped_frames,

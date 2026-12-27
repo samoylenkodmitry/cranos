@@ -32,6 +32,7 @@ use cranos_runtime::compositor::{
     PixelRect, SWAPCHAIN_SLOTS, SurfaceCompositePlan, SurfaceContentDirty, SurfaceDamageTracker,
     SurfaceLayerInput,
 };
+use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::wgpu_host_plan_slot_zero_alloc;
 use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::{
     wgpu_host_back_slot, wgpu_host_clamp_surface_dims, wgpu_host_union_damage_rects,
     write_wgpu_render_failed_err_into,
@@ -198,6 +199,7 @@ pub struct CranposeWgpuHost {
     win_targets: Vec<GpuWindowTarget>,
     damage: SurfaceDamageTracker,
     layer_inputs: Vec<SurfaceLayerInput>,
+    plan_scratch: SurfaceCompositePlan,
     stats: WgpuCompositeStats,
     last_gpu_active: bool,
     pending_flip: bool,
@@ -262,6 +264,10 @@ impl CranposeWgpuHost {
             win_targets: Vec::with_capacity(8),
             damage: SurfaceDamageTracker::new(w, h),
             layer_inputs: Vec::with_capacity(8),
+            plan_scratch: SurfaceCompositePlan {
+                layers: Vec::with_capacity(8),
+                ..SurfaceCompositePlan::default()
+            },
             stats: WgpuCompositeStats::default(),
             last_gpu_active: crate::nvgpu_ui::is_ready(),
             pending_flip: false,
@@ -685,15 +691,15 @@ impl CranposeWgpuHost {
             self.damage.mark_full_damage();
         }
         let back_slot = self.current_back_slot();
-        let Some(plan) = self.damage.plan_slot(back_slot, true) else {
+        if !wgpu_host_plan_slot_zero_alloc(&self.damage, back_slot, true, &mut self.plan_scratch) {
             self.stats.zero_damage_skips += 1;
             crate::gpu_compositor::record_wgpu_zero_damage_skip();
             return Ok(false);
-        };
+        }
 
         let (back_tex, _) = self.target.back();
         let primary_tex = &self.primary_target.as_ref().unwrap().texture;
-        let damaged_px = plan.damaged_pixels();
+        let damaged_px = self.plan_scratch.damaged_pixels();
         let layers_composited = if gpu_active {
             Self::composite_plan_gpu(
                 &self.gpu.device,
@@ -701,17 +707,17 @@ impl CranposeWgpuHost {
                 back_tex,
                 primary_tex,
                 &self.win_targets,
-                &plan,
+                &self.plan_scratch,
             )?;
             self.stats.gpu_composites += 1;
-            plan.layers.len() as u64
+            self.plan_scratch.layers.len() as u64
         } else {
             let count = Self::composite_plan_cpu(
                 back_tex,
                 primary_tex,
                 &self.win_targets,
                 &self.layer_inputs,
-                &plan,
+                &self.plan_scratch,
                 PixelRect::new(0, 0, width, height),
             )?;
             self.stats.cpu_composites += 1;
@@ -720,9 +726,10 @@ impl CranposeWgpuHost {
 
         self.stats.layers_composited += layers_composited;
         self.stats.damaged_px = self.stats.damaged_px.saturating_add(damaged_px);
-        self.stats.last_damage = Some(plan.damage);
+        self.stats.last_damage = Some(self.plan_scratch.damage);
         crate::gpu_compositor::record_wgpu_composite(gpu_active, damaged_px, layers_composited);
-        self.damage.commit_slot_rendered(back_slot, plan.damage_epoch);
+        self.damage
+            .commit_slot_rendered(back_slot, self.plan_scratch.damage_epoch);
         Ok(true)
     }
 

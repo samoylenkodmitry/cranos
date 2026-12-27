@@ -11,6 +11,10 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyModifiers};
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    lock_screen_enter_enabled, lock_screen_logical_area, lock_screen_next_clock_deadline,
+    lock_screen_should_poll_clock,
+};
 use cranos_runtime::kernel_session_docs_hotpath::{
     format_lock_end_line_into, format_lock_keyboard_label_into, format_password_dots_into,
 };
@@ -164,8 +168,8 @@ struct Picture {
     /// The active layout, when the person can choose another one.
     layout: Option<&'static str>,
     caps_lock: bool,
-    time: String,
-    date: String,
+    time: Rc<str>,
+    date: Rc<str>,
     ends: Option<End>,
 }
 
@@ -193,8 +197,8 @@ fn picture((time, date): (String, String), dark: bool) -> Picture {
         layout: keyboard.can_switch.then(|| keyboard.layout.name()),
         caps_lock: keyboard.caps_lock,
         screen: SCREEN.lock().view(cpu::now_nanos()),
-        time,
-        date,
+        time: Rc::from(time),
+        date: Rc::from(date),
         ends: session_end::session_view().map(|view| End {
             title: view.title,
             programs: session_end::open_programs(),
@@ -223,6 +227,8 @@ struct State {
 pub struct Cover {
     host: CranposeHost,
     state: Rc<State>,
+    /// Reusable drain buffer avoiding per-click `Vec` reallocation in `poll()`.
+    clicks_drain: Vec<Click>,
     /// The next look at the hardware clock.
     clock_ns: u64,
     _look: OtherInterface,
@@ -248,12 +254,12 @@ impl Cover {
         });
         let shown = Rc::clone(&state);
         let look = OtherInterface::begin();
-        let area = (width as f32 / scale, height as f32 / scale);
+        let area = lock_screen_logical_area(width, height, scale);
         let host = CranposeHost::new(width, height, scale, SystemTheme::Dark, fonts, move || {
             LockApp(&shown, area);
         });
         COVERS.store(true, Ordering::Release);
-        Self { host, state, clock_ns: 0, _look: look }
+        Self { host, state, clicks_drain: Vec::new(), clock_ns: 0, _look: look }
     }
 
     pub fn host(&mut self) -> &mut CranposeHost {
@@ -286,11 +292,15 @@ impl Cover {
 
     /// Does the clicks and takes the new state into the picture.
     pub fn poll(&mut self, dark: bool) {
-        let mut clicks = self.state.clicks.borrow_mut();
-        if !clicks.is_empty() {
-            let pending = core::mem::take(&mut *clicks);
-            drop(clicks);
-            for click in pending {
+        self.clicks_drain.clear();
+        {
+            let mut clicks = self.state.clicks.borrow_mut();
+            if !clicks.is_empty() {
+                core::mem::swap(&mut *clicks, &mut self.clicks_drain);
+            }
+        }
+        if !self.clicks_drain.is_empty() {
+            for click in self.clicks_drain.drain(..) {
                 match click {
                     Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
                     Click::Cancel => with(Screen::cancel),
@@ -303,8 +313,6 @@ impl Cover {
                     Click::KeepRunning => session_end::cancel(session_end::SESSION),
                 }
             }
-        } else {
-            drop(clicks);
         }
         if dark {
             let changed = {
@@ -323,8 +331,8 @@ impl Cover {
             return;
         }
         let now = cpu::now_nanos();
-        let next_clock = if now >= self.clock_ns || self.state.picture.borrow().dark {
-            self.clock_ns = now + 1_000_000_000;
+        let next_clock = if lock_screen_should_poll_clock(now, self.clock_ns, self.state.picture.borrow().dark) {
+            self.clock_ns = lock_screen_next_clock_deadline(now);
             Some(clock())
         } else {
             None
@@ -342,7 +350,7 @@ impl Cover {
             let mut cur = self.state.picture.borrow_mut();
             let clock_changed = next_clock
                 .as_ref()
-                .is_some_and(|(t, d)| *t != cur.time || *d != cur.date);
+                .is_some_and(|(t, d)| t.as_str() != cur.time.as_ref() || d.as_str() != cur.date.as_ref());
             if cur.dark
                 || cur.layout != layout
                 || cur.caps_lock != caps_lock
@@ -350,7 +358,10 @@ impl Cover {
                 || cur.ends != ends
                 || clock_changed
             {
-                let (time, date) = next_clock.unwrap_or_else(|| (cur.time.clone(), cur.date.clone()));
+                let (time, date) = match next_clock {
+                    Some((t, d)) => (Rc::from(t), Rc::from(d)),
+                    None => (Rc::clone(&cur.time), Rc::clone(&cur.date)),
+                };
                 *cur = Rc::new(Picture {
                     dark: false,
                     layout,
@@ -406,8 +417,8 @@ fn LockApp(state: &Rc<State>, (width, height): (f32, f32)) {
             ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
             move || {
                 Spacer(Modifier::empty().height(height * 0.1));
-                Label(shown.date.clone(), strong(GRAY, size::TITLE), Modifier::empty());
-                Label(shown.time.clone(), strong(WHITE, 72.0), Modifier::empty().test_tag("lock:time"));
+                Label(String::from(shown.date.as_ref()), strong(GRAY, size::TITLE), Modifier::empty());
+                Label(String::from(shown.time.as_ref()), strong(WHITE, 72.0), Modifier::empty().test_tag("lock:time"));
                 Spacer(Modifier::empty().weight(1.0));
                 Entry(&shown, &state);
                 Spacer(Modifier::empty().height(height * 0.08));
@@ -446,7 +457,10 @@ fn Entry(shown: &Rc<Picture>, state: &Rc<State>) {
             // The line keeps its place, so nothing moves when a message appears.
             let message = if view.busy && view.message.is_empty() { "Checking…".into() } else { view.message.clone() };
             Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
-            let (enter, cancel) = (view.field.is_some() && !view.busy && view.letters > 0, view.cancel);
+            let (enter, cancel) = (
+                lock_screen_enter_enabled(view.field.is_some(), view.busy, view.letters),
+                view.cancel,
+            );
             if view.field.is_some() {
                 Keys(shown.layout, shown.caps_lock, &state);
             }

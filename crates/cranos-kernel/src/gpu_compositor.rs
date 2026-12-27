@@ -37,6 +37,9 @@ use cranos_runtime::compositor::{
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::p99_u64;
+use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
+    gpu_comp_clamp_backdrop_radius, gpu_comp_clip_layer_blit, gpu_comp_plan_work_scratch,
+};
 use cranos_runtime::vram_layout::TextureFootprint;
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
     GpuCompositorStatusSnapshot, write_gpu_compositor_status_json_into,
@@ -437,7 +440,7 @@ impl GpuCompositorState {
             (fp.pitch_size, 4096),
             (fp.pitch_size, 4096),
         ];
-        let bundle = vram_arbiter::alloc_persistent_ui_bundle(&reqs, false, 1)?;
+        let bundle = vram_arbiter::alloc_persistent_ui_bundle_fixed(&reqs, false, 1)?;
         // Bundle succeeded -> move old scene to deferred retirement (never reclaiming while
         // any CaptureLease or GPU fence is still live!).
         self.retire_active_scene();
@@ -1090,15 +1093,11 @@ pub fn compose_and_present(
     // 2b. If a partial frosted frame expands `read_bounds` beyond `sub.damage` AND two aligned
     // work areas cannot fit inside transient `gop_scratch`, replan as full-screen damage with
     // all visible layers so `back_va` never suffers clamped border blur outside `sub.damage`.
-    let rb0 = sub.read_bounds;
-    let rb0_bytes = (rb0.width as u64)
-        .saturating_mul(rb0.height as u64)
-        .saturating_mul(4);
-    let rb0_aligned = (rb0_bytes + 4095) & !4095;
-    let fits_work_scratch = nvgpu_ui::gop_scratch_region()
-        .is_some_and(|(_, scr_bytes)| rb0_aligned.saturating_mul(2) <= scr_bytes);
-    if rb0 != sub.damage
-        && !fits_work_scratch
+    let scratch_region = nvgpu_ui::gop_scratch_region();
+    let initial_plan =
+        gpu_comp_plan_work_scratch(sub.read_bounds, sub.damage, 0, 0, scratch_region);
+    if sub.read_bounds != sub.damage
+        && !initial_plan.fits_work_scratch
         && let Some((full_sub, full_planned)) = st.scene.as_mut().unwrap().replan_full_screen(sub)
     {
         sub = full_sub;
@@ -1177,18 +1176,17 @@ pub fn compose_and_present(
     let primary_pitch_px = st.primary_tex.as_ref().unwrap().pitch_bytes / 4;
     let is_bgrx = nvgpu_ui::gop_geometry().is_some_and(|(_, _, _, bgrx)| bgrx);
     let rb = sub.read_bounds;
-    let rb_bytes = (rb.width as u64).saturating_mul(rb.height as u64).saturating_mul(4);
-    let rb_aligned = (rb_bytes + 4095) & !4095;
-    let use_work_scratch = rb != sub.damage
-        && nvgpu_ui::gop_scratch_region()
-            .is_some_and(|(_, scr_bytes)| rb_aligned.saturating_mul(2) <= scr_bytes);
-    let (target_va, target_pitch_px, ox, oy, b_x0, b_y0, b_x1, b_y1) = if use_work_scratch {
-        let (scr_va, scr_bytes) = nvgpu_ui::gop_scratch_region().unwrap();
-        let work_va = scr_va + (scr_bytes - rb_aligned);
-        (work_va, rb.width, rb.x as i32, rb.y as i32, 0u32, 0u32, rb.width, rb.height)
-    } else {
-        (back_va, back_pitch_px, 0i32, 0i32, rb.x, rb.y, rb.right(), rb.bottom())
-    };
+    let plan =
+        gpu_comp_plan_work_scratch(rb, sub.damage, back_va, back_pitch_px, scratch_region);
+    let use_work_scratch = plan.use_work_scratch;
+    let target_va = plan.target_va;
+    let target_pitch_px = plan.target_pitch_px;
+    let ox = plan.offset_x;
+    let oy = plan.offset_y;
+    let b_x0 = plan.bounds_x0;
+    let b_y0 = plan.bounds_y0;
+    let b_x1 = plan.bounds_x1;
+    let b_y1 = plan.bounds_y1;
 
     if nvgpu_ui::composite_vram_rect(
         target_va,
@@ -1218,23 +1216,18 @@ pub fn compose_and_present(
             continue;
         };
         let wt = &st.window_textures[wt_idx];
-        let Some(dst_bounds) = PixelRect::clip_signed(
+        let Some(blit) = gpu_comp_clip_layer_blit(
             pl.dst_x,
             pl.dst_y,
-            pl.dst_x.saturating_add(pl.src_crop.width as i32),
-            pl.dst_y.saturating_add(pl.src_crop.height as i32),
+            pl.src_crop,
             width,
             height,
+            rb,
+            ox,
+            oy,
         ) else {
             continue;
         };
-        let Some(vis) = dst_bounds.intersect(rb) else {
-            continue;
-        };
-        let src_x = pl.src_crop.x + (vis.x as i32 - pl.dst_x) as u32;
-        let src_y = pl.src_crop.y + (vis.y as i32 - pl.dst_y) as u32;
-        let td_x = (vis.x as i32 - ox) as u32;
-        let td_y = (vis.y as i32 - oy) as u32;
         let tex_pitch_px = wt.pitch_bytes / 4;
         if pl.has_backdrop_effect && pl.substitutes_protected {
             // Never let the raw in-place GPU frost shader read live protected VRAM pixels;
@@ -1242,22 +1235,23 @@ pub fn compose_and_present(
             st.protected_substitutions += 1;
             return abort_to_cpu_fallback(st, sub);
         }
-        let clamped_radius = pl
-            .backdrop_margin_px
-            .max(u32::from(pl.backdrop_blur_radius))
-            .min(MAX_CUMULATIVE_MARGIN_PX) as u8;
+        let clamped_radius = gpu_comp_clamp_backdrop_radius(
+            pl.backdrop_margin_px,
+            pl.backdrop_blur_radius,
+            MAX_CUMULATIVE_MARGIN_PX,
+        );
         if clamped_radius > 0
             && nvgpu_ui::frost_vram_rect(
                 target_va,
                 target_pitch_px,
                 wt.slice.gpu_va,
                 tex_pitch_px,
-                td_x,
-                td_y,
-                src_x,
-                src_y,
-                vis.width,
-                vis.height,
+                blit.target_x,
+                blit.target_y,
+                blit.src_x,
+                blit.src_y,
+                blit.width,
+                blit.height,
                 b_x0,
                 b_y0,
                 b_x1,
@@ -1277,12 +1271,12 @@ pub fn compose_and_present(
             target_pitch_px,
             wt.slice.gpu_va,
             tex_pitch_px,
-            td_x,
-            td_y,
-            src_x,
-            src_y,
-            vis.width,
-            vis.height,
+            blit.target_x,
+            blit.target_y,
+            blit.src_x,
+            blit.src_y,
+            blit.width,
+            blit.height,
             pl.translucent,
             is_bgrx,
             true,

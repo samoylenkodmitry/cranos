@@ -574,7 +574,7 @@ pub fn parse_ipv4_addr(s: &str) -> Option<[u8; 4]> {
 pub fn parse_mac_addr(s: &str) -> Option<[u8; 6]> {
     let mut mac = [0u8; 6];
     let mut count = 0usize;
-    for part in s.trim().split(|c| c == ':' || c == '-') {
+    for part in s.trim().split([':', '-']) {
         if count >= 6 || part.is_empty() || part.len() > 2 {
             return None;
         }
@@ -1217,7 +1217,11 @@ pub const fn compute_pte_indices(va: u64) -> Option<PteIndices> {
 /// for [`cranos_kernel::process::Space::map_inner`], returning the page-aligned byte length.
 #[inline]
 pub const fn validate_map_range(va: u64, len: usize, page_size: usize) -> Option<usize> {
-    if page_size == 0 || !page_size.is_power_of_two() || len == 0 || va % (page_size as u64) != 0 {
+    if page_size == 0
+        || !page_size.is_power_of_two()
+        || len == 0
+        || !va.is_multiple_of(page_size as u64)
+    {
         return None;
     }
     let Some(aligned) = len.checked_next_multiple_of(page_size) else {

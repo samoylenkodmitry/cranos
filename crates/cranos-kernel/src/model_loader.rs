@@ -1768,7 +1768,7 @@ impl ActiveModelLoad {
         {
             let mut s = shared.borrow_mut();
             if let Some(lp) = s.loading_progress.as_mut() {
-                lp.stage = String::from("Attaching shared graphics card...");
+                assign_str(&mut lp.stage, "Attaching shared graphics card...");
             }
             s.notify();
         }

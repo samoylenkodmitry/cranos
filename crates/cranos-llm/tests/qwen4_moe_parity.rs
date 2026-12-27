@@ -457,10 +457,10 @@ fn eval_routed_experts_grouped_matches_single_token_under_short_worker_pool() {
             let mut miss_weights = [[0.0f32; 8]; 6];
             for (ei, m) in miss_masks.iter_mut().enumerate() {
                 let mut mask = 0u32;
-                for t in 0..b_tok {
+                for (t, weight_slot) in miss_weights[ei].iter_mut().enumerate().take(b_tok) {
                     if (ei + t) % 2 == 0 || t == b_tok - 1 {
                         mask |= 1u32 << t;
-                        miss_weights[ei][t] = 0.08 + 0.03 * ((ei + t) as f32);
+                        *weight_slot = 0.08 + 0.03 * ((ei + t) as f32);
                     }
                 }
                 *m = mask;

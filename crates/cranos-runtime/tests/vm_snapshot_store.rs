@@ -1476,7 +1476,8 @@ fn check_entries(at: &str) {
 
 #[test]
 fn a_power_cut_at_any_step_leaves_no_half_copy() {
-    let lost: [(&str, fn(usize, usize) -> bool); 4] = [
+    type LossProbe<'a> = (&'a str, fn(usize, usize) -> bool);
+    let lost: [LossProbe<'_>; 4] = [
         ("no write", |_, _| false),
         ("all writes", |_, _| true),
         ("the last write", |i, len| i + 1 == len),
@@ -2076,7 +2077,9 @@ fn a_free_core_copies_and_hashes_the_memory_of_a_save() {
     let _lock = boot();
     smp::FREE_CORE.store(true, Ordering::Relaxed);
     start_large("one", 1, 3);
-    (0..50).for_each(|_| drop(pass()));
+    (0..50).for_each(|_| {
+        let _ = pass();
+    });
     assert!(disk().sent.is_empty() && disk().on_their_way == 0, "the desktop core copied the memory");
     let mut turns = 0;
     while pass() {
@@ -2796,7 +2799,9 @@ fn a_late_write_of_an_ended_save_lands_on_nothing_new() {
             // One chunk takes 30 ms and a pass 1 ms.
             disk().read_ns = 30_000_000;
             start_large("safe/safe", 1, 5);
-            (0..steps).for_each(|_| drop(pass()));
+            (0..steps).for_each(|_| {
+                let _ = pass();
+            });
             late += usize::from(!disk().sent.is_empty());
             if wipes {
                 switch(&[("safe/safe", false)]);
@@ -2805,7 +2810,9 @@ fn a_late_write_of_an_ended_save_lands_on_nothing_new() {
             } else {
                 save::cancel("safe/safe");
                 save_large("notes/notes", 2, 6).unwrap();
-                (0..200).for_each(|_| drop(pass()));
+                (0..200).for_each(|_| {
+                    let _ = pass();
+                });
                 assert_eq!(load("notes/notes"), Some(2), "after {steps} steps");
             }
         }
@@ -3854,7 +3861,8 @@ fn a_removal_during_a_load_ends_after_it() {
 
 #[test]
 fn a_power_cut_while_older_copies_close_loses_none() {
-    let lost: [(&str, fn(usize, usize) -> bool); 3] =
+    type LossProbe<'a> = (&'a str, fn(usize, usize) -> bool);
+    let lost: [LossProbe<'_>; 3] =
         [("no write", |_, _| false), ("all writes", |_, _| true), ("the last write", |i, len| i + 1 == len)];
     for (begin, (name, kept)) in lost.into_iter().enumerate() {
         let mut steps = 1 + 3 * begin;

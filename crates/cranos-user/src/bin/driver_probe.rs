@@ -40,29 +40,37 @@ use cranos_runtime::ld_userdrv_zygote_hotpath::{
     write_usb_echo_err_into, write_usb_echo_ok_into, write_usb_svc_pong_into,
 };
 
-fn read_arg(index: usize) -> Option<String> {
-    let mut buf = [0u8; 256];
-    let n = sys::argv(index, &mut buf);
-    if n < 0 {
-        return None;
-    }
-    String::from_utf8(buf[..n as usize].to_vec()).ok()
+struct GrantList {
+    entries: [Option<GrantInfoEntry>; MAX_DRIVER_GRANTS],
+    len: usize,
 }
 
-fn load_grants() -> Result<Vec<GrantInfoEntry>, i32> {
+impl GrantList {
+    fn iter(&self) -> impl Iterator<Item = &GrantInfoEntry> {
+        self.entries[..self.len].iter().flatten()
+    }
+}
+
+fn load_grants() -> Result<GrantList, i32> {
     let mut buf = [0u8; GRANT_INFO_WIRE_LEN * MAX_DRIVER_GRANTS];
     let n = sys::drv_info(&mut buf);
     if n <= 0 || (n as usize) % GRANT_INFO_WIRE_LEN != 0 {
         eprintln!("drv_info failed: {n}");
         return Err(10);
     }
-    let mut out = Vec::with_capacity((n as usize) / GRANT_INFO_WIRE_LEN);
+    let mut out = GrantList {
+        entries: [None; MAX_DRIVER_GRANTS],
+        len: 0,
+    };
     for chunk in buf[..n as usize].chunks_exact(GRANT_INFO_WIRE_LEN) {
         let Some(entry) = GrantInfoEntry::decode(chunk) else {
             eprintln!("bad GrantInfoEntry wire bytes");
             return Err(11);
         };
-        out.push(entry);
+        if out.len < MAX_DRIVER_GRANTS {
+            out.entries[out.len] = Some(entry);
+            out.len += 1;
+        }
     }
     Ok(out)
 }
@@ -268,6 +276,22 @@ fn run_hid_poll(expect_min: usize) -> i32 {
     0
 }
 
+fn usb_control_frame<const N: usize>(
+    handle: u64,
+    hdr: UsbControlReqHeader,
+    bm_req: u8,
+    data: &mut [u8],
+) -> i64 {
+    let mut buf = [0u8; N];
+    let total = encode_usb_control_frame_into(hdr, data, &mut buf).unwrap_or(USB_CONTROL_HDR_LEN);
+    let ret = sys::drv_usb_control(handle, &mut buf[..total]);
+    if ret > 0 && (bm_req & 0x80) != 0 {
+        let n = (ret as usize).min(data.len());
+        data[..n].copy_from_slice(&buf[USB_CONTROL_HDR_LEN..USB_CONTROL_HDR_LEN + n]);
+    }
+    ret
+}
+
 fn usb_control_req(
     handle: u64,
     bm_req: u8,
@@ -278,15 +302,11 @@ fn usb_control_req(
     timeout_ms: u32,
 ) -> i64 {
     let hdr = UsbControlReqHeader::new(bm_req, b_req, w_val, w_idx, data.len() as u16, timeout_ms);
+    if data.len() <= 64 {
+        return usb_control_frame::<{ USB_CONTROL_HDR_LEN + 64 }>(handle, hdr, bm_req, data);
+    }
     if data.len() <= 512 {
-        let mut buf = [0u8; USB_CONTROL_HDR_LEN + 512];
-        let total = encode_usb_control_frame_into(hdr, data, &mut buf).unwrap_or(USB_CONTROL_HDR_LEN);
-        let ret = sys::drv_usb_control(handle, &mut buf[..total]);
-        if ret > 0 && (bm_req & 0x80) != 0 {
-            let n = (ret as usize).min(data.len());
-            data[..n].copy_from_slice(&buf[USB_CONTROL_HDR_LEN..USB_CONTROL_HDR_LEN + n]);
-        }
-        return ret;
+        return usb_control_frame::<{ USB_CONTROL_HDR_LEN + 512 }>(handle, hdr, bm_req, data);
     }
     let mut buf = vec![0u8; USB_CONTROL_HDR_LEN + data.len()];
     let _ = encode_usb_control_frame_into(hdr, data, &mut buf);
@@ -303,9 +323,16 @@ fn usb_bulk_out_req(handle: u64, ep_addr: u8, payload: &[u8], timeout_ms: u32) -
         ep_addr,
         timeout_ms,
     };
+    if payload.len() <= 64 {
+        let mut buf = [0u8; USB_BULK_HDR_LEN + 64];
+        let total =
+            encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
+        return sys::drv_usb_bulk_out(handle, &buf[..total]);
+    }
     if payload.len() <= 512 {
         let mut buf = [0u8; USB_BULK_HDR_LEN + 512];
-        let total = encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
+        let total =
+            encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
         return sys::drv_usb_bulk_out(handle, &buf[..total]);
     }
     let mut buf = vec![0u8; USB_BULK_HDR_LEN + payload.len()];
@@ -313,20 +340,31 @@ fn usb_bulk_out_req(handle: u64, ep_addr: u8, payload: &[u8], timeout_ms: u32) -
     sys::drv_usb_bulk_out(handle, &buf)
 }
 
+fn usb_bulk_in_frame<const N: usize>(
+    handle: u64,
+    hdr: UsbBulkReqHeader,
+    dst: &mut [u8],
+) -> i64 {
+    let mut buf = [0u8; N];
+    let total = encode_usb_bulk_frame_into(hdr, dst, false, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
+    let ret = sys::drv_usb_bulk_in(handle, &mut buf[..total]);
+    if ret > 0 {
+        let n = (ret as usize).min(dst.len());
+        dst[..n].copy_from_slice(&buf[USB_BULK_HDR_LEN..USB_BULK_HDR_LEN + n]);
+    }
+    ret
+}
+
 fn usb_bulk_in_req(handle: u64, ep_addr: u8, dst: &mut [u8], timeout_ms: u32) -> i64 {
     let hdr = UsbBulkReqHeader {
         ep_addr,
         timeout_ms,
     };
+    if dst.len() <= 64 {
+        return usb_bulk_in_frame::<{ USB_BULK_HDR_LEN + 64 }>(handle, hdr, dst);
+    }
     if dst.len() <= 512 {
-        let mut buf = [0u8; USB_BULK_HDR_LEN + 512];
-        let total = encode_usb_bulk_frame_into(hdr, dst, false, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
-        let ret = sys::drv_usb_bulk_in(handle, &mut buf[..total]);
-        if ret > 0 {
-            let n = (ret as usize).min(dst.len());
-            dst[..n].copy_from_slice(&buf[USB_BULK_HDR_LEN..USB_BULK_HDR_LEN + n]);
-        }
-        return ret;
+        return usb_bulk_in_frame::<{ USB_BULK_HDR_LEN + 512 }>(handle, hdr, dst);
     }
     let mut buf = vec![0u8; USB_BULK_HDR_LEN + dst.len()];
     let _ = encode_usb_bulk_frame_into(hdr, dst, false, &mut buf);
@@ -367,21 +405,26 @@ fn verify_device_descriptor(handle: u64, vid: u16, pid: u16) -> Result<(), i32> 
     Ok(())
 }
 
-fn ftdi_echo_roundtrip(
+fn ftdi_echo_roundtrip_into(
     handle: u64,
     in_ep: u8,
     out_ep: u8,
     in_mps: usize,
     payload: &[u8],
+    collected: &mut Vec<u8>,
 ) -> Result<usize, (i32, usize)> {
+    collected.clear();
+    if collected.capacity() < payload.len() {
+        collected.reserve(payload.len() - collected.len());
+    }
     let sent = usb_bulk_out_req(handle, out_ep, payload, 25);
     if sent != payload.len() as i64 {
         eprintln!("usb_bulk_out failed: sent={sent} expected={}", payload.len());
         return Err((70, 0));
     }
     let pkt_mps = in_mps.clamp(8, 512);
-    let mut rx = vec![0u8; pkt_mps];
-    let mut collected = Vec::with_capacity(payload.len());
+    let mut rx_buf = [0u8; 512];
+    let rx = &mut rx_buf[..pkt_mps];
     // The echo peer runs on the host. Give it one deadline across short packets
     // and empty reads. Keep each USB poll short and never resend the payload.
     let deadline = sys::clock_nanos().saturating_add(3_000_000_000);
@@ -391,7 +434,7 @@ fn ftdi_echo_roundtrip(
             break;
         }
         let timeout_ms = left.div_ceil(1_000_000).min(15) as u32;
-        let got = usb_bulk_in_req(handle, in_ep, &mut rx, timeout_ms);
+        let got = usb_bulk_in_req(handle, in_ep, rx, timeout_ms);
         if got == sys::EAGAIN || got == 0 {
             continue;
         }
@@ -406,21 +449,32 @@ fn ftdi_echo_roundtrip(
                 collected.extend_from_slice(&pkt[2..]);
             }
         }
-        if collected.len() >= payload.len() || !payload.starts_with(&collected) {
+        if collected.len() >= payload.len() || !payload.starts_with(collected) {
             break;
         }
     }
-    if collected != payload {
+    if collected.as_slice() != payload {
         eprintln!(
             "FTDI echo mismatch: got={} ({:?}), expected={} ({:?})",
             collected.len(),
-            String::from_utf8_lossy(&collected),
+            String::from_utf8_lossy(collected),
             payload.len(),
             String::from_utf8_lossy(payload)
         );
         return Err((72, collected.len()));
     }
     Ok(collected.len())
+}
+
+fn ftdi_echo_roundtrip(
+    handle: u64,
+    in_ep: u8,
+    out_ep: u8,
+    in_mps: usize,
+    payload: &[u8],
+) -> Result<usize, (i32, usize)> {
+    let mut collected = Vec::with_capacity(payload.len());
+    ftdi_echo_roundtrip_into(handle, in_ep, out_ep, in_mps, payload, &mut collected)
 }
 
 fn run_usb_control_only() -> i32 {
@@ -1254,6 +1308,7 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
     let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
     let mut reply_buf = String::with_capacity(256);
     let mut wire_buf = Vec::with_capacity(256);
+    let mut rx_collected = Vec::with_capacity(256);
     loop {
         let (req_id, payload_len) = match virtio_pci::svc_poll_into(&mut buf) {
             Ok(v) => v,
@@ -1270,7 +1325,14 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
             wire_buf.extend_from_slice(body.as_bytes());
             wire_buf.push(b'\n');
             let start = sys::clock_nanos();
-            match ftdi_echo_roundtrip(h, in_ep, out_ep, in_mps, &wire_buf) {
+            match ftdi_echo_roundtrip_into(
+                h,
+                in_ep,
+                out_ep,
+                in_mps,
+                &wire_buf,
+                &mut rx_collected,
+            ) {
                 Ok(n) => {
                     write_usb_echo_ok_into(&mut reply_buf, n, body);
                     if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
@@ -1531,18 +1593,22 @@ unsafe extern "C" fn _start(version: u64) -> ! {
     unsafe { mem::init() };
     pal::enable_headless();
 
-    let mode = read_arg(1).unwrap_or_else(|| String::from("autostart"));
-    let code = match mode.as_str() {
+    let mut mode_buf = [0u8; 256];
+    let mut arg2_buf = [0u8; 64];
+    let mode = sys::argv_str(1, &mut mode_buf).unwrap_or("autostart");
+    let code = match mode {
         "autostart" => run_autostart(),
         "service" => run_service(),
         "service_denied_trial" => run_service_denied_trial(),
         "sim_probe" => {
-            let round = read_arg(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let round = sys::argv_str(2, &mut arg2_buf)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             run_sim_probe(round)
         }
         "invalid_1000" => run_invalid_1000(),
         "hid_poll" => {
-            let min = read_arg(2)
+            let min = sys::argv_str(2, &mut arg2_buf)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
             run_hid_poll(min)

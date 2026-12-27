@@ -1298,7 +1298,7 @@ impl AppCatalog {
 
     /// Returns all dock-pinned entries sorted cleanly by canonical ID.
     pub fn dock_pinned_apps(&self) -> Vec<&CatalogEntry> {
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(self.entries.len().min(16));
         self.dock_pinned_apps_into(&mut list);
         list
     }

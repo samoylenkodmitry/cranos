@@ -818,7 +818,11 @@ fn validate_and_normalize_spec(
     if spec.mounts.len() > MAX_MOUNTS_PER_CONTAINER {
         return Err(MountPolicyError::TooManyMounts);
     }
-    let mut tmp = String::new();
+    let mut tmp = if spec.mounts.is_empty() {
+        String::new()
+    } else {
+        String::with_capacity(64)
+    };
     for rule in &mut spec.mounts {
         if !is_valid_safe_token(rule.volume.as_str(), MAX_VOLUME_ID_BYTES) {
             return Err(MountPolicyError::InvalidVolumeId);
@@ -1653,7 +1657,11 @@ impl ContainerMountBroker {
         container_id: &ContainerId,
         now_ms: u64,
     ) -> Result<ContainerVisibilityReport, MountPolicyError> {
-        let mut visible_mounts = Vec::new();
+        let cap = self
+            .containers
+            .get(container_id.as_str())
+            .map_or(0, |s| s.mounts.len().saturating_add(4));
+        let mut visible_mounts = Vec::with_capacity(cap);
         let spec = self
             .list_visible_mounts_into(container_id.as_str(), now_ms, &mut visible_mounts)?
             .clone();
@@ -1761,7 +1769,8 @@ impl ContainerMountBroker {
 
     /// Serializes registered container policies and portal grants into a deterministic text schema.
     pub fn encode_policy(&self) -> String {
-        let mut out = String::new();
+        let mut out =
+            String::with_capacity(64 + self.containers.len() * 192 + self.portals.len() * 128);
         self.encode_policy_into(&mut out);
         out
     }
@@ -1798,8 +1807,8 @@ impl ContainerMountBroker {
 
         let mut containers: BTreeMap<ContainerId, ContainerIsolationSpec> = BTreeMap::new();
         let mut portals: BTreeMap<PortalGrantId, PortalGrant> = BTreeMap::new();
-        let mut decode_buf = Vec::new();
-        let mut decode_str = String::new();
+        let mut decode_buf = Vec::with_capacity(64);
+        let mut decode_str = String::with_capacity(64);
 
         for line in lines {
             let (fields, n) = match split_fields_stack::<12>(line) {

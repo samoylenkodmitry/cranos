@@ -251,14 +251,14 @@ impl ContainerProfile {
     }
 
     fn build_launch_entry(&self, spec: LaunchEntrySpec<'_>) -> Result<Entry, &'static str> {
+        if self.home.is_some() && self.home_dir.is_some() {
+            return Err("choose either CRANVOL1 home or native directory home");
+        }
         let resolved_group = if spec.shared {
             Some(String::from(spec.share_group.unwrap_or(self.id.as_str())))
         } else {
             None
         };
-        if self.home.is_some() && self.home_dir.is_some() {
-            return Err("choose either CRANVOL1 home or native directory home");
-        }
         let (home, home_dir) = if spec.include_home {
             if let Some(ref hd) = self.home_dir {
                 (None, Some(hd.clone()))
@@ -409,11 +409,11 @@ fn target_member_indices(
         if !is_catalog_user_entry(entry) {
             continue;
         }
-        let prof_id = ids.profile_id(entry);
+        let matches_id = ids.profile_id_eq(entry, &target.id);
         let matches_home = target.home_dir.is_some()
             && entry.home_dir == target.home_dir
             && entry.share_group == target.share_group;
-        if entry.image() == target.image && (prof_id == target.id || matches_home) {
+        if entry.image() == target.image && (matches_id || matches_home) {
             members.push(idx);
         }
     }
@@ -512,7 +512,10 @@ pub fn add_app_to_container(
     let mut promoted = !target.shared;
     for &idx in &members {
         if entries[idx].share_group.as_deref() != Some(group.as_str()) {
-            entries[idx].share_group = Some(group.clone());
+            match entries[idx].share_group.as_mut() {
+                Some(existing) => assign_str(existing, &group),
+                None => entries[idx].share_group = Some(group.clone()),
+            }
             promoted = true;
         }
         if entries[idx].home_dir.is_none()
@@ -528,15 +531,20 @@ pub fn add_app_to_container(
         target.id.clone()
     } else {
         let mut ids = LinuxIds::new(saved);
-        let mut resolved = None;
+        let mut resolved: Option<String> = None;
         for entry in entries.iter() {
             if !is_catalog_user_entry(entry) {
                 continue;
             }
-            let pid = ids.profile_id(entry);
-            if entry.image() == target.image && entry.program() == program {
-                resolved = Some(pid);
-            }
+            let is_match = entry.image() == target.image && entry.program() == program;
+            ids.with_profile_id(entry, |pid| {
+                if is_match {
+                    match resolved.as_mut() {
+                        Some(dst) => assign_str(dst, pid),
+                        None => resolved = Some(String::from(pid)),
+                    }
+                }
+            });
         }
         resolved.unwrap_or_else(|| target.id.clone())
     };
@@ -562,14 +570,18 @@ pub fn reconcile_promoted_container_config(
         && (!profile.shared || profile.share_group.as_deref() != Some(group.as_str()))
     {
         profile.shared = true;
-        profile.share_group = Some(group.clone());
+        match profile.share_group.as_mut() {
+            Some(existing) => assign_str(existing, group),
+            None => profile.share_group = Some(group.clone()),
+        }
         changed = true;
     }
     if added.profile_id != old_profile_id {
         for app in &mut cfg.apps {
-            if matches!(&app.container_target, ContainerTarget::Assigned(id) if id == old_profile_id)
+            if let ContainerTarget::Assigned(ref mut id) = app.container_target
+                && id == old_profile_id
             {
-                app.container_target = ContainerTarget::Assigned(added.profile_id.clone());
+                assign_str(id, &added.profile_id);
                 changed = true;
             }
         }
@@ -783,7 +795,7 @@ impl<'a> LinuxIds<'a> {
         })
     }
 
-    fn profile_id(&mut self, entry: &Entry) -> String {
+    fn with_profile_id<R>(&mut self, entry: &Entry, f: impl FnOnce(&str) -> R) -> R {
         let name = entry
             .share_group
             .as_deref()
@@ -791,52 +803,51 @@ impl<'a> LinuxIds<'a> {
         let img = entry.image();
         let parts = [img, "_", name];
         let raw_len = img.len() + 1 + name.len();
-        linux_id_parts(&parts, raw_len, img, &mut self.profile_prefixes, |old| {
-            let assigned = |a: &AppRecord| matches!(&a.container_target, ContainerTarget::Assigned(id) if id == old);
-            // A dedicated profile belongs to one program. Keep its home with that
-            // program even when another row now precedes it in the catalog.
-            if entry.share_group.is_none()
-                && !entry.vrbus
-                && let Some(owner) = self.saved.apps.iter().find(|a| {
-                    assigned(a)
-                        && a.source == AppSource::Linux
-                        && sanitized_parts_eq(&[img, "_", &a.command], old)
-                })
-            {
-                return owner.command == entry.program();
-            }
-            raw_len == 64
-                || self
-                    .saved
-                    .profiles
-                    .iter()
-                    .any(|p| p.id == old && p.image == img)
-                || self.saved.apps.iter().any(assigned)
-        })
+        with_linux_id_parts(
+            &parts,
+            raw_len,
+            img,
+            &mut self.profile_prefixes,
+            |old| {
+                let assigned = |a: &AppRecord| matches!(&a.container_target, ContainerTarget::Assigned(id) if id == old);
+                // A dedicated profile belongs to one program. Keep its home with that
+                // program even when another row now precedes it in the catalog.
+                if entry.share_group.is_none()
+                    && !entry.vrbus
+                    && let Some(owner) = self.saved.apps.iter().find(|a| {
+                        assigned(a)
+                            && a.source == AppSource::Linux
+                            && sanitized_parts_eq(&[img, "_", &a.command], old)
+                    })
+                {
+                    return owner.command == entry.program();
+                }
+                raw_len == 64
+                    || self
+                        .saved
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == old && p.image == img)
+                    || self.saved.apps.iter().any(assigned)
+            },
+            f,
+        )
+    }
+
+    fn profile_id(&mut self, entry: &Entry) -> String {
+        self.with_profile_id(entry, |s| String::from(s))
+    }
+
+    fn profile_id_eq(&mut self, entry: &Entry, expected: &str) -> bool {
+        self.with_profile_id(entry, |id| id == expected)
     }
 }
 
-fn sanitize_parts(parts: &[&str], out_len_hint: usize) -> String {
-    let mut out = String::with_capacity(out_len_hint.min(64));
-    for part in parts {
-        for b in part.bytes() {
-            if out.len() >= 64 {
-                break;
-            }
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-                out.push(b.to_ascii_lowercase() as char);
-            } else {
-                out.push('_');
-            }
-        }
-        if out.len() >= 64 {
-            break;
-        }
-    }
-    if out.is_empty() {
-        out.push_str("item");
-    }
-    out
+fn sanitize_parts(parts: &[&str], _out_len_hint: usize) -> String {
+    let mut buf = [0u8; 64];
+    let len = sanitize_parts_to_stack(parts, &mut buf);
+    let s = core::str::from_utf8(&buf[..len]).unwrap_or("item");
+    String::from(s)
 }
 
 #[inline]
@@ -895,6 +906,34 @@ fn compact_linux_id_to_stack(parts: &[&str], image: &str, buf: &mut [u8; 61]) ->
     prefix_len + 17
 }
 
+fn with_linux_id_parts<R>(
+    parts: &[&str],
+    raw_len: usize,
+    image: &str,
+    prefixes: &mut Vec<(String, String)>,
+    referenced: impl FnOnce(&str) -> bool,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    let mut san_buf = [0u8; 64];
+    let san_len = sanitize_parts_to_stack(parts, &mut san_buf);
+    let san_str = core::str::from_utf8(&san_buf[..san_len]).unwrap_or("item");
+    if raw_len < 64 {
+        return f(san_str);
+    }
+    let mut compact_buf = [0u8; 61];
+    let compact_len = compact_linux_id_to_stack(parts, image, &mut compact_buf);
+    let compact = core::str::from_utf8(&compact_buf[..compact_len]).unwrap_or("item");
+    if let Some((_, owner)) = prefixes.iter().find(|(key, _)| key.as_str() == san_str) {
+        if owner.as_str() == compact {
+            return f(san_str);
+        }
+    } else if referenced(san_str) {
+        prefixes.push((String::from(san_str), String::from(compact)));
+        return f(san_str);
+    }
+    f(compact)
+}
+
 fn linux_id_parts(
     parts: &[&str],
     raw_len: usize,
@@ -902,24 +941,9 @@ fn linux_id_parts(
     prefixes: &mut Vec<(String, String)>,
     referenced: impl FnOnce(&str) -> bool,
 ) -> String {
-    let id = sanitize_parts(parts, raw_len);
-    if raw_len < 64 {
-        return id;
-    }
-    let mut compact_buf = [0u8; 61];
-    let compact_len = compact_linux_id_to_stack(parts, image, &mut compact_buf);
-    let compact = core::str::from_utf8(&compact_buf[..compact_len]).unwrap();
-    if let Some((_, owner)) = prefixes.iter().find(|(key, _)| *key == id) {
-        if owner == compact {
-            return id;
-        }
-    } else if referenced(&id) {
-        let owned_compact = String::from(compact);
-        prefixes.push((id.clone(), owned_compact));
-        return id;
-    }
-
-    String::from(compact)
+    with_linux_id_parts(parts, raw_len, image, prefixes, referenced, |s| {
+        String::from(s)
+    })
 }
 
 /// The installer can encounter either a retained ID or the new form.
@@ -1709,10 +1733,23 @@ fn has_unsafe_path_segments(path: &str) -> bool {
         || path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-/// Resolves a non-Steam Windows [`AppRecord`]'s executable strictly inside its granted
-/// `library_root` (mapped at `/host/winapp/...`), keeping executable + workdir + args completely
-/// separate from any document handoff (`CRANOS_OPEN_FILE`).
-pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'static str> {
+/// Zero-allocation borrowed validation view of a non-Steam Windows [`AppRecord`]'s Wine launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WineLaunchRef<'a> {
+    /// Executable inside a granted host library root, mapped at `/host/<alias>/<relative_exe>`.
+    LibraryMounted {
+        host_root: &'a str,
+        relative_exe: &'a str,
+    },
+    /// Guest-internal Windows drive-letter executable path (e.g. `C:\Program Files\...\app.exe`).
+    GuestDrive { exe: &'a str },
+}
+
+/// Validates a non-Steam Windows [`AppRecord`]'s Wine executable path and optional `library_root`
+/// confinement with zero heap allocations.
+pub fn validate_wine_app_launch_ref<'a>(
+    app: &'a AppRecord,
+) -> Result<WineLaunchRef<'a>, &'static str> {
     let cmd = app.command.trim();
     if has_unsafe_path_segments(cmd) {
         return Err("invalid Wine executable path");
@@ -1731,26 +1768,9 @@ pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'
         if rel.is_empty() || has_unsafe_path_segments(rel) {
             return Err("invalid relative Wine executable path");
         }
-        let mut guest_exe = String::with_capacity(13 + rel.len());
-        guest_exe.push_str("/host/winapp/");
-        guest_exe.push_str(rel);
-        let guest_workdir = guest_exe
-            .rfind('/')
-            .filter(|&pos| pos > 0)
-            .map(|pos| String::from(&guest_exe[..pos]));
-        let spec = WineLaunchSpec {
-            exe: guest_exe,
-            workdir: guest_workdir,
-            args: Vec::new(),
-        };
-        spec.validate()?;
-        Ok(ResolvedWineLaunch {
-            mount: Some(ContainerMount {
-                alias: String::from("winapp"),
-                host_path: String::from(clean_root),
-                mode: MountMode::CopyOnWrite,
-            }),
-            spec,
+        Ok(WineLaunchRef::LibraryMounted {
+            host_root: clean_root,
+            relative_exe: rel,
         })
     } else {
         let bytes = cmd.as_bytes();
@@ -1758,13 +1778,57 @@ pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'
         if !is_win_drive {
             return Err("Wine executable requires a granted library root or Windows drive path");
         }
-        let spec = WineLaunchSpec {
-            exe: String::from(cmd),
-            workdir: None,
-            args: Vec::new(),
-        };
-        spec.validate()?;
-        Ok(ResolvedWineLaunch { mount: None, spec })
+        Ok(WineLaunchRef::GuestDrive { exe: cmd })
+    }
+}
+
+fn build_mounted_wine_spec(alias: &str, rel: &str) -> Result<WineLaunchSpec, &'static str> {
+    let mut guest_exe = String::with_capacity(7 + alias.len() + rel.len());
+    guest_exe.push_str("/host/");
+    guest_exe.push_str(alias);
+    guest_exe.push('/');
+    guest_exe.push_str(rel);
+    let guest_workdir = guest_exe
+        .rfind('/')
+        .filter(|&pos| pos > 0)
+        .map(|pos| String::from(&guest_exe[..pos]));
+    let spec = WineLaunchSpec {
+        exe: guest_exe,
+        workdir: guest_workdir,
+        args: Vec::new(),
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// Resolves a non-Steam Windows [`AppRecord`]'s executable strictly inside its granted
+/// `library_root` (mapped at `/host/winapp/...`), keeping executable + workdir + args completely
+/// separate from any document handoff (`CRANOS_OPEN_FILE`).
+pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'static str> {
+    match validate_wine_app_launch_ref(app)? {
+        WineLaunchRef::LibraryMounted {
+            host_root,
+            relative_exe,
+        } => {
+            let spec = build_mounted_wine_spec("winapp", relative_exe)?;
+            Ok(ResolvedWineLaunch {
+                mount: Some(ContainerMount {
+                    alias: String::from("winapp"),
+                    host_path: String::from(host_root),
+                    mode: MountMode::CopyOnWrite,
+                }),
+                spec,
+            })
+        }
+        WineLaunchRef::GuestDrive { exe } => {
+            let spec = WineLaunchSpec {
+                exe: String::from(exe),
+                workdir: None,
+                args: Vec::new(),
+            };
+            spec.validate()?;
+            Ok(ResolvedWineLaunch { mount: None, spec })
+        }
     }
 }
 
@@ -2104,64 +2168,69 @@ pub fn resolve_wine_placement(
     let (mut expected, temporary) = build_placement_entry(prof, program, &app.label, is_dedicated)?;
 
     if program == "wine" && app.command != "wine" && !app.command.is_empty() {
-        let mut resolved = resolve_wine_app_launch(app).map_err(String::from)?;
-        if let Some(m) = resolved.mount.take() {
-            let req_path = m.host_path.trim_end_matches('/');
-            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == m.alias) {
-                if existing_alias.host_path.trim_end_matches('/') != req_path
-                    || existing_alias.mode != m.mode
-                {
-                    return Err(join_parts(&[
-                        "Container profile '",
-                        &prof.id,
-                        "' mount alias '",
-                        &existing_alias.alias,
-                        "' (",
-                        &existing_alias.host_path,
-                        ":",
-                        mount_mode_debug_str(existing_alias.mode),
-                        ") conflicts with required Wine root '",
-                        req_path,
-                        "'",
-                    ]));
+        let launch_ref = validate_wine_app_launch_ref(app).map_err(String::from)?;
+        let spec = match launch_ref {
+            WineLaunchRef::LibraryMounted {
+                host_root: req_path,
+                relative_exe,
+            } => {
+                let effective_alias: &str;
+                if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == "winapp") {
+                    if existing_alias.host_path.trim_end_matches('/') != req_path
+                        || existing_alias.mode != MountMode::CopyOnWrite
+                    {
+                        return Err(join_parts(&[
+                            "Container profile '",
+                            &prof.id,
+                            "' mount alias '",
+                            &existing_alias.alias,
+                            "' (",
+                            &existing_alias.host_path,
+                            ":",
+                            mount_mode_debug_str(existing_alias.mode),
+                            ") conflicts with required Wine root '",
+                            req_path,
+                            "'",
+                        ]));
+                    }
+                    effective_alias = "winapp";
+                    build_mounted_wine_spec(effective_alias, relative_exe).map_err(String::from)?
+                } else if let Some(existing_path) = expected.mounts.iter().find(|e| {
+                    e.host_path.trim_end_matches('/') == req_path
+                        && e.mode == MountMode::CopyOnWrite
+                }) {
+                    effective_alias = existing_path.alias.as_str();
+                    build_mounted_wine_spec(effective_alias, relative_exe).map_err(String::from)?
+                } else if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
+                    return Err(err_mount_table_full(&prof.id, "Wine root", req_path));
+                } else {
+                    let spec =
+                        build_mounted_wine_spec("winapp", relative_exe).map_err(String::from)?;
+                    expected.mounts.push(ContainerMount {
+                        alias: String::from("winapp"),
+                        host_path: String::from(req_path),
+                        mode: MountMode::CopyOnWrite,
+                    });
+                    spec
                 }
-            } else if let Some(existing_path) = expected
-                .mounts
-                .iter()
-                .find(|e| e.host_path.trim_end_matches('/') == req_path && e.mode == m.mode)
-            {
-                if let Some(rel) = resolved.spec.exe.strip_prefix("/host/winapp/") {
-                    let mut exe = String::with_capacity(7 + existing_path.alias.len() + rel.len());
-                    exe.push_str("/host/");
-                    exe.push_str(&existing_path.alias);
-                    exe.push('/');
-                    exe.push_str(rel);
-                    resolved.spec.workdir = exe
-                        .rfind('/')
-                        .filter(|&p| p > 0)
-                        .map(|p| String::from(&exe[..p]));
-                    resolved.spec.exe = exe;
-                }
-            } else if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
-                return Err(err_mount_table_full(&prof.id, "Wine root", req_path));
-            } else {
-                expected.mounts.push(m);
             }
-        }
-        expected = expected
-            .with_wine_launch(resolved.spec)
-            .map_err(String::from)?;
+            WineLaunchRef::GuestDrive { exe } => {
+                let spec = WineLaunchSpec {
+                    exe: String::from(exe),
+                    workdir: None,
+                    args: Vec::new(),
+                };
+                spec.validate().map_err(String::from)?;
+                spec
+            }
+        };
+        expected = expected.with_wine_launch(spec).map_err(String::from)?;
     } else if let Some(ref root) = app.library_root {
         let clean = root.trim().trim_end_matches('/');
         if !clean.is_empty() {
-            let m = ContainerMount {
-                alias: String::from("winapp"),
-                host_path: String::from(clean),
-                mode: MountMode::CopyOnWrite,
-            };
-            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == m.alias) {
+            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == "winapp") {
                 if existing_alias.host_path.trim_end_matches('/') != clean
-                    || existing_alias.mode != m.mode
+                    || existing_alias.mode != MountMode::CopyOnWrite
                 {
                     return Err(join_parts(&[
                         "Container profile '",
@@ -2173,11 +2242,9 @@ pub fn resolve_wine_placement(
                         "'",
                     ]));
                 }
-            } else if !expected
-                .mounts
-                .iter()
-                .any(|e| e.host_path.trim_end_matches('/') == clean && e.mode == m.mode)
-            {
+            } else if !expected.mounts.iter().any(|e| {
+                e.host_path.trim_end_matches('/') == clean && e.mode == MountMode::CopyOnWrite
+            }) {
                 if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
                     return Err(err_mount_table_full(
                         &prof.id,
@@ -2185,7 +2252,11 @@ pub fn resolve_wine_placement(
                         clean,
                     ));
                 }
-                expected.mounts.push(m);
+                expected.mounts.push(ContainerMount {
+                    alias: String::from("winapp"),
+                    host_path: String::from(clean),
+                    mode: MountMode::CopyOnWrite,
+                });
             }
         }
     }
@@ -2290,8 +2361,8 @@ pub fn apply_saved_app_overrides(discovered: &mut Vec<AppRecord>, saved_apps: Ve
         .saturating_mul(2)
         .next_power_of_two()
         .max(64);
-    if cap <= 512 {
-        let mut stack_table = [HashSlot::EMPTY; 512];
+    if cap <= 1024 {
+        let mut stack_table = [HashSlot::EMPTY; 1024];
         index_and_apply_saved(discovered, saved_apps, &mut stack_table[..cap]);
     } else {
         let mut table = alloc::vec![HashSlot::EMPTY; cap];
@@ -2727,6 +2798,49 @@ impl CatalogIndex {
                         && p.home_dir == entry.home_dir
                 }))
         })
+    }
+
+    /// Resolves the managed Linux+Wine container profile for `app` using the O(1) profile &
+    /// catalog indices with zero heap allocations on hit.
+    pub fn resolve_wine_profile<'a>(
+        &self,
+        app: &AppRecord,
+        profiles: &'a [ContainerProfile],
+        catalog: &[Entry],
+        discovered_image_programs: &[(String, Vec<String>)],
+    ) -> Result<&'a ContainerProfile, String> {
+        let supports_wine = |image: &str| {
+            self.image_supports_program_indexed(image, "wine", catalog, discovered_image_programs)
+                || self.image_supports_program_indexed(
+                    image,
+                    "steam",
+                    catalog,
+                    discovered_image_programs,
+                )
+                || image_supports_wine(image, catalog, discovered_image_programs)
+        };
+        match &app.container_target {
+            ContainerTarget::Assigned(pid) => self
+                .find_profile(profiles, pid)
+                .ok_or_else(|| err_assigned_profile_not_found("Wine ", pid, &app.label)),
+            ContainerTarget::AnyShared => profiles
+                .iter()
+                .find(|p| p.shared && supports_wine(&p.image))
+                .or_else(|| profiles.iter().find(|p| supports_wine(&p.image)))
+                .ok_or_else(|| {
+                    String::from(
+                        "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
+                    )
+                }),
+            ContainerTarget::Dedicated => profiles
+                .iter()
+                .find(|p| supports_wine(&p.image))
+                .ok_or_else(|| {
+                    String::from(
+                        "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
+                    )
+                }),
+        }
     }
 
     /// Resolves a borrowed Windows 11 VM placement target in O(1) time with zero heap allocations.

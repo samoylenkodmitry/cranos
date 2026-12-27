@@ -852,24 +852,26 @@ pub fn build_provenance_manifest(
         })?;
 
     let mut entries = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        validate_entry_identifier(input.entry_point)
-            .map_err(|e| ShaderPackStoreError::InvalidManifest(err_entry_id_msg(input.entry_point, e, false)))?;
+    let crnp_index = CrnpTableIndex::build(pack_bytes, hdr.entry_count);
+    for (idx, input) in inputs.iter().enumerate() {
+        validate_entry_identifier(input.entry_point).map_err(|e| {
+            ShaderPackStoreError::InvalidManifest(err_entry_id_msg(input.entry_point, e, false))
+        })?;
         let entry_hash = fnv1a64(input.entry_point.as_bytes());
         let key = CrnpStageKey {
             source_hash: input.source_hash,
             overrides_hash: input.overrides_hash,
             entry_hash,
         };
-        let raw_crnv =
-            lookup_crnp_v2_entry(pack_bytes, table_end, hdr.entry_count, key).ok_or_else(|| {
-                ShaderPackStoreError::MissingArchiveEntry {
-                    entry_point: String::from(input.entry_point),
-                    source_hash: input.source_hash,
-                }
+        let raw_crnv = crnp_index
+            .lookup(pack_bytes, table_end, hdr.entry_count, key, idx)
+            .ok_or_else(|| ShaderPackStoreError::MissingArchiveEntry {
+                entry_point: String::from(input.entry_point),
+                source_hash: input.source_hash,
             })?;
-        let blob = parse_crnv(raw_crnv)
-            .ok_or_else(|| ShaderPackStoreError::InvalidCrnpArchive(err_corrupt_crnv_msg(input.entry_point)))?;
+        let blob = parse_crnv(raw_crnv).ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(err_corrupt_crnv_msg(input.entry_point))
+        })?;
         if blob.sm != target_sm.as_u32() {
             return Err(ShaderPackStoreError::SmMismatch {
                 expected: target_sm.as_u32(),
@@ -908,28 +910,101 @@ pub fn build_provenance_manifest(
     Ok(manifest)
 }
 
-fn lookup_crnp_v2_entry(
-    pack: &[u8],
-    table_end: usize,
-    entry_count: usize,
-    key: CrnpStageKey,
-) -> Option<&[u8]> {
-    for i in 0..entry_count {
-        let base = 24 + i * 32;
-        let sh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
-        let oh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
-        let eh = u64::from_le_bytes(pack[base + 16..base + 24].try_into().ok()?);
-        if sh == key.source_hash && oh == key.overrides_hash && eh == key.entry_hash {
-            let off = u32::from_le_bytes(pack[base + 24..base + 28].try_into().ok()?) as usize;
-            let len = u32::from_le_bytes(pack[base + 28..base + 32].try_into().ok()?) as usize;
-            if off < table_end {
-                return None;
+#[inline]
+fn crnp_entry_key_at(pack: &[u8], idx: usize) -> Option<CrnpStageKey> {
+    let base = 24 + idx * 32;
+    let slice = pack.get(base..base + 24)?;
+    Some(CrnpStageKey {
+        source_hash: u64::from_le_bytes(slice[0..8].try_into().ok()?),
+        overrides_hash: u64::from_le_bytes(slice[8..16].try_into().ok()?),
+        entry_hash: u64::from_le_bytes(slice[16..24].try_into().ok()?),
+    })
+}
+
+#[inline]
+fn crnp_entry_slice_at(pack: &[u8], table_end: usize, idx: usize) -> Option<&[u8]> {
+    let base = 24 + idx * 32;
+    let off = u32::from_le_bytes(pack.get(base + 24..base + 28)?.try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(pack.get(base + 28..base + 32)?.try_into().ok()?) as usize;
+    if off < table_end {
+        return None;
+    }
+    let end = off.checked_add(len)?;
+    pack.get(off..end)
+}
+
+struct CrnpTableIndex {
+    hashed: bool,
+    slots: [u16; 512],
+}
+
+impl CrnpTableIndex {
+    fn build(pack: &[u8], entry_count: usize) -> Self {
+        let mut slots = [0u16; 512];
+        if entry_count <= 16 || entry_count > MAX_MANIFEST_ENTRIES {
+            return Self {
+                hashed: false,
+                slots,
+            };
+        }
+        for i in 0..entry_count {
+            let Some(key) = crnp_entry_key_at(pack, i) else {
+                return Self {
+                    hashed: false,
+                    slots,
+                };
+            };
+            let mut slot_idx = stage_key_hash(key) & 511;
+            loop {
+                let existing = slots[slot_idx];
+                if existing == 0 {
+                    slots[slot_idx] = (i + 1) as u16;
+                    break;
+                }
+                if crnp_entry_key_at(pack, usize::from(existing - 1)) == Some(key) {
+                    break;
+                }
+                slot_idx = (slot_idx + 1) & 511;
             }
-            let end = off.checked_add(len)?;
-            return pack.get(off..end);
+        }
+        Self {
+            hashed: true,
+            slots,
         }
     }
-    None
+
+    fn lookup<'a>(
+        &self,
+        pack: &'a [u8],
+        table_end: usize,
+        entry_count: usize,
+        key: CrnpStageKey,
+        hint_idx: usize,
+    ) -> Option<&'a [u8]> {
+        if !self.hashed {
+            if hint_idx < entry_count && crnp_entry_key_at(pack, hint_idx) == Some(key) {
+                return crnp_entry_slice_at(pack, table_end, hint_idx);
+            }
+            for i in 0..entry_count {
+                if crnp_entry_key_at(pack, i) == Some(key) {
+                    return crnp_entry_slice_at(pack, table_end, i);
+                }
+            }
+            return None;
+        }
+        let mut slot_idx = stage_key_hash(key) & 511;
+        loop {
+            let existing = self.slots[slot_idx];
+            if existing == 0 {
+                return None;
+            }
+            let idx = usize::from(existing - 1);
+            if crnp_entry_key_at(pack, idx) == Some(key) {
+                return crnp_entry_slice_at(pack, table_end, idx);
+            }
+            slot_idx = (slot_idx + 1) & 511;
+        }
+    }
 }
 
 fn verify_pack_archive_header_and_entries<'a, I>(
@@ -983,14 +1058,17 @@ where
         .ok_or_else(|| {
             ShaderPackStoreError::InvalidCrnpArchive(String::from("CRNP table overflow"))
         })?;
-    for (stage_key, stage, entry_point, source_hash, sass_sha256) in entries {
-        let raw_crnv = lookup_crnp_v2_entry(pack_bytes, table_end, hdr.entry_count, stage_key)
+    let crnp_index = CrnpTableIndex::build(pack_bytes, hdr.entry_count);
+    for (idx, (stage_key, stage, entry_point, source_hash, sass_sha256)) in entries.enumerate() {
+        let raw_crnv = crnp_index
+            .lookup(pack_bytes, table_end, hdr.entry_count, stage_key, idx)
             .ok_or_else(|| ShaderPackStoreError::MissingArchiveEntry {
                 entry_point: String::from(entry_point),
                 source_hash,
             })?;
-        let blob = parse_crnv(raw_crnv)
-            .ok_or_else(|| ShaderPackStoreError::InvalidCrnpArchive(err_corrupt_crnv_msg(entry_point)))?;
+        let blob = parse_crnv(raw_crnv).ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(err_corrupt_crnv_msg(entry_point))
+        })?;
         if blob.sm != target_sm.as_u32() {
             return Err(ShaderPackStoreError::SmMismatch {
                 expected: target_sm.as_u32(),
@@ -1048,8 +1126,22 @@ pub fn verify_reproducible_pack_builds(
             got: captures.len(),
         });
     }
-    for (idx, cap) in captures.iter().enumerate() {
-        verify_pack_manifest_and_archive(cap.manifest, cap.pack_bytes).map_err(|err| {
+    let base = captures[0];
+    verify_pack_manifest_and_archive(base.manifest, base.pack_bytes).map_err(|err| {
+        ReproducibilityMismatch::PackVerificationFailed {
+            build_index: 0,
+            reason: err.to_error_string(),
+        }
+    })?;
+
+    let mut exact_match = [false; REQUIRED_REPRODUCIBLE_BUILDS];
+    exact_match[0] = true;
+    for (idx, cur) in captures.iter().enumerate().skip(1) {
+        if cur.manifest == base.manifest && cur.pack_bytes == base.pack_bytes {
+            exact_match[idx] = true;
+            continue;
+        }
+        verify_pack_manifest_and_archive(cur.manifest, cur.pack_bytes).map_err(|err| {
             ReproducibilityMismatch::PackVerificationFailed {
                 build_index: idx,
                 reason: err.to_error_string(),
@@ -1057,8 +1149,10 @@ pub fn verify_reproducible_pack_builds(
         })?;
     }
 
-    let base = captures[0];
     for (build_index, cur) in captures.iter().enumerate().skip(1) {
+        if exact_match[build_index] {
+            continue;
+        }
         if cur.manifest.compiler_id != base.manifest.compiler_id {
             return Err(ReproducibilityMismatch::CompilerIdDrift {
                 build_index,
@@ -2237,21 +2331,21 @@ pub fn restore_store_from<IO: ShaderStoreIo>(
     io: &IO,
     fallback_compiler_id: u64,
 ) -> RestoredShaderStore {
-    let mut best: Option<(usize, ShaderPackStore)> = None;
+    let mut best: Option<(usize, u64, Vec<u8>)> = None;
     let mut unreadable_banks = 0usize;
     let mut corrupt_banks = 0usize;
     let mut warnings = Vec::new();
     for (bank, path) in SHADER_STORE_BANKS.iter().enumerate() {
         match io.read_bank(path) {
-            Ok(Some(raw)) => match ShaderPackStore::decode(&raw) {
-                Ok(store) => {
+            Ok(Some(raw)) => match ShaderPackStore::decode_ref(&raw) {
+                Ok(view) => {
                     if fallback_compiler_id != 0
-                        && store.pinned_compiler_id != 0
-                        && store.pinned_compiler_id != fallback_compiler_id
+                        && view.pinned_compiler_id != 0
+                        && view.pinned_compiler_id != fallback_compiler_id
                     {
                         corrupt_banks += 1;
                         let mut w = warn_bank_header(bank, path, "compiler_id ");
-                        push_hex_u64_0x16(&mut w, store.pinned_compiler_id);
+                        push_hex_u64_0x16(&mut w, view.pinned_compiler_id);
                         w.push_str(" != pinned ");
                         push_hex_u64_0x16(&mut w, fallback_compiler_id);
                         warnings.push(w);
@@ -2259,10 +2353,11 @@ pub fn restore_store_from<IO: ShaderStoreIo>(
                     }
                     let take = match &best {
                         None => true,
-                        Some((_, cur)) => store.generation > cur.generation,
+                        Some((_, cur_gen, _)) => view.generation > *cur_gen,
                     };
                     if take {
-                        best = Some((bank, store));
+                        let generation = view.generation;
+                        best = Some((bank, generation, raw));
                     }
                 }
                 Err(err) => {
@@ -2282,13 +2377,18 @@ pub fn restore_store_from<IO: ShaderStoreIo>(
         }
     }
     match best {
-        Some((bank, store)) => RestoredShaderStore {
-            store,
-            active_bank: Some(bank),
-            unreadable_banks,
-            corrupt_banks,
-            warnings,
-        },
+        Some((bank, _, raw)) => {
+            let store = ShaderPackStore::decode_ref(&raw)
+                .expect("winning bank already validated")
+                .to_owned_store();
+            RestoredShaderStore {
+                store,
+                active_bank: Some(bank),
+                unreadable_banks,
+                corrupt_banks,
+                warnings,
+            }
+        }
         None => RestoredShaderStore {
             store: ShaderPackStore::new(fallback_compiler_id),
             active_bank: None,
@@ -2467,13 +2567,14 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
     }
 }
 
-/// Crash-safely commits `staged` to the inactive bank (`1 - active_bank`) with preflight checks,
-/// durable write, mandatory byte-exact readback confirmation, and validated reconciliation.
-pub fn commit_store_to<IO: ShaderStoreIo>(
+/// Crash-safely commits `staged` to the inactive bank (`1 - active_bank`), reusing `encoded`
+/// across commits to avoid per-commit serialization buffer allocations.
+pub fn commit_store_to_with_buf<IO: ShaderStoreIo>(
     io: &IO,
     staged: &ShaderPackStore,
     expected_prev_gen: u64,
     active_bank: Option<usize>,
+    encoded: &mut Vec<u8>,
 ) -> Result<(usize, u64), ShaderStorePersistError> {
     let target_bank = match active_bank {
         Some(cur) => 1 - cur,
@@ -2509,9 +2610,8 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
     let next_gen = expected_prev_gen.checked_add(1).ok_or_else(|| {
         ShaderStorePersistError::AbortedClean(String::from("shader store generation overflow"))
     })?;
-    let mut encoded = Vec::new();
     staged
-        .encode_with_generation_into(next_gen, &mut encoded)
+        .encode_with_generation_into(next_gen, encoded)
         .map_err(ShaderStorePersistError::AbortedClean)?;
 
     let mut attempt = WriteAttempt {
@@ -2520,11 +2620,11 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
         expected_prev_gen,
         expected_next_gen: next_gen,
         staged,
-        encoded: &encoded,
+        encoded: encoded.as_slice(),
         recover_if_committed: true,
     };
 
-    if let Err(write_err) = io.write_bank(target_name, &encoded) {
+    if let Err(write_err) = io.write_bank(target_name, encoded.as_slice()) {
         return reconcile_after_write(
             io,
             &attempt,
@@ -2533,7 +2633,7 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
     }
 
     match io.read_bank(target_name) {
-        Ok(Some(read_back)) if read_back == encoded => Ok((target_bank, next_gen)),
+        Ok(Some(read_back)) if read_back == *encoded => Ok((target_bank, next_gen)),
         Ok(Some(_)) => {
             attempt.recover_if_committed = false;
             reconcile_after_write(
@@ -2568,6 +2668,18 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
     }
 }
 
+/// Crash-safely commits `staged` to the inactive bank (`1 - active_bank`) with preflight checks,
+/// durable write, mandatory byte-exact readback confirmation, and validated reconciliation.
+pub fn commit_store_to<IO: ShaderStoreIo>(
+    io: &IO,
+    staged: &ShaderPackStore,
+    expected_prev_gen: u64,
+    active_bank: Option<usize>,
+) -> Result<(usize, u64), ShaderStorePersistError> {
+    let mut encoded = Vec::new();
+    commit_store_to_with_buf(io, staged, expected_prev_gen, active_bank, &mut encoded)
+}
+
 fn verify_pack_admission(
     store: &ShaderPackStore,
     expected_sm: ShaderSmArch,
@@ -2589,19 +2701,6 @@ fn verify_pack_admission(
     verify_pack_manifest_and_archive(manifest, pack_bytes)
 }
 
-fn commit_staged_store<IO: ShaderStoreIo>(
-    io: &IO,
-    store: &mut ShaderPackStore,
-    active_bank: &mut Option<usize>,
-    mut staged: ShaderPackStore,
-) -> Result<usize, ShaderPackStoreError> {
-    let (bank, new_gen) = commit_store_to(io, &staged, store.generation, *active_bank)?;
-    staged.generation = new_gen;
-    *store = staged;
-    *active_bank = Some(bank);
-    Ok(bank)
-}
-
 /// Pins an immutable `Recovery` baseline shader pack for `expected_sm` on first install.
 pub fn install_recovery_tx<IO: ShaderStoreIo>(
     io: &IO,
@@ -2615,16 +2714,33 @@ pub fn install_recovery_tx<IO: ShaderStoreIo>(
         return Err(ShaderPackStoreError::RecoveryAlreadyPinned(expected_sm));
     }
     verify_pack_admission(store, expected_sm, &manifest, pack_bytes)?;
-    let mut staged = store.clone();
-    if staged.pinned_compiler_id == 0 {
-        staged.pinned_compiler_id = manifest.compiler_id;
+    let prev_gen = store.generation;
+    let prev_compiler_id = store.pinned_compiler_id;
+    let prev_active_slot = store.slot(expected_sm).active_slot;
+    if store.pinned_compiler_id == 0 {
+        store.pinned_compiler_id = manifest.compiler_id;
     }
-    let slot = staged.slot_mut(expected_sm);
-    slot.recovery = Some(manifest);
-    if slot.active_slot == ActivePackSlot::Empty {
-        slot.active_slot = ActivePackSlot::Recovery;
+    {
+        let slot = store.slot_mut(expected_sm);
+        slot.recovery = Some(manifest);
+        if slot.active_slot == ActivePackSlot::Empty {
+            slot.active_slot = ActivePackSlot::Recovery;
+        }
     }
-    commit_staged_store(io, store, active_bank, staged)
+    match commit_store_to(io, store, prev_gen, *active_bank) {
+        Ok((bank, new_gen)) => {
+            store.generation = new_gen;
+            *active_bank = Some(bank);
+            Ok(bank)
+        }
+        Err(err) => {
+            store.pinned_compiler_id = prev_compiler_id;
+            let slot = store.slot_mut(expected_sm);
+            slot.recovery = None;
+            slot.active_slot = prev_active_slot;
+            Err(err.into())
+        }
+    }
 }
 
 /// Stages a verified `Candidate` shader pack for `expected_sm` and durably persists it before
@@ -2639,16 +2755,34 @@ pub fn stage_candidate_tx<IO: ShaderStoreIo>(
     trial: bool,
 ) -> Result<usize, ShaderPackStoreError> {
     verify_pack_admission(store, expected_sm, &manifest, pack_bytes)?;
-    let mut staged = store.clone();
-    if staged.pinned_compiler_id == 0 {
-        staged.pinned_compiler_id = manifest.compiler_id;
+    let prev_gen = store.generation;
+    let prev_compiler_id = store.pinned_compiler_id;
+    let prev_active_slot = store.slot(expected_sm).active_slot;
+    if store.pinned_compiler_id == 0 {
+        store.pinned_compiler_id = manifest.compiler_id;
     }
-    let slot = staged.slot_mut(expected_sm);
-    slot.candidate = Some(manifest);
-    if trial {
-        slot.active_slot = ActivePackSlot::Candidate;
+    let prev_candidate = {
+        let slot = store.slot_mut(expected_sm);
+        let old = slot.candidate.replace(manifest);
+        if trial {
+            slot.active_slot = ActivePackSlot::Candidate;
+        }
+        old
+    };
+    match commit_store_to(io, store, prev_gen, *active_bank) {
+        Ok((bank, new_gen)) => {
+            store.generation = new_gen;
+            *active_bank = Some(bank);
+            Ok(bank)
+        }
+        Err(err) => {
+            store.pinned_compiler_id = prev_compiler_id;
+            let slot = store.slot_mut(expected_sm);
+            slot.candidate = prev_candidate;
+            slot.active_slot = prev_active_slot;
+            Err(err.into())
+        }
     }
-    commit_staged_store(io, store, active_bank, staged)
 }
 
 /// Verifies a staged `Candidate` for `sm` against `pack_bytes` (and optional 3-build captures),
@@ -2695,12 +2829,32 @@ pub fn promote_candidate_tx<IO: ShaderStoreIo>(
         return Err(err);
     }
 
-    let mut staged = store.clone();
-    let slot = staged.slot_mut(sm);
-    slot.stable = slot.candidate.take();
-    slot.active_slot = ActivePackSlot::Stable;
-    staged.promotions = staged.promotions.saturating_add(1);
-    commit_staged_store(io, store, active_bank, staged)
+    let prev_gen = store.generation;
+    let prev_promotions = store.promotions;
+    let prev_active_slot = store.slot(sm).active_slot;
+    let prev_stable = {
+        let slot = store.slot_mut(sm);
+        let old_stable = slot.stable.take();
+        slot.stable = slot.candidate.take();
+        slot.active_slot = ActivePackSlot::Stable;
+        old_stable
+    };
+    store.promotions = store.promotions.saturating_add(1);
+    match commit_store_to(io, store, prev_gen, *active_bank) {
+        Ok((bank, new_gen)) => {
+            store.generation = new_gen;
+            *active_bank = Some(bank);
+            Ok(bank)
+        }
+        Err(err) => {
+            store.promotions = prev_promotions;
+            let slot = store.slot_mut(sm);
+            slot.candidate = slot.stable.take();
+            slot.stable = prev_stable;
+            slot.active_slot = prev_active_slot;
+            Err(err.into())
+        }
+    }
 }
 
 /// Atomically rolls back `sm` one trust tier (`Candidate -> Stable`, or `Stable -> Recovery`) and
@@ -2711,15 +2865,15 @@ pub fn rollback_sm_tx<IO: ShaderStoreIo>(
     active_bank: &mut Option<usize>,
     sm: ShaderSmArch,
 ) -> Result<(ActivePackSlot, usize), ShaderPackStoreError> {
-    let mut staged = store.clone();
-    let next_active = {
-        let slot = staged.slot_mut(sm);
+    let prev_gen = store.generation;
+    let prev_rollbacks = store.rollbacks;
+    let (drop_candidate, next_active) = {
+        let slot = store.slot(sm);
         if slot.candidate.is_some() || slot.active_slot == ActivePackSlot::Candidate {
-            slot.candidate = None;
             if slot.stable.is_some() {
-                slot.active_slot = ActivePackSlot::Stable;
+                (true, ActivePackSlot::Stable)
             } else if slot.recovery.is_some() {
-                slot.active_slot = ActivePackSlot::Recovery;
+                (true, ActivePackSlot::Recovery)
             } else {
                 return Err(ShaderPackStoreError::NoRollbackTarget(sm));
             }
@@ -2727,14 +2881,39 @@ pub fn rollback_sm_tx<IO: ShaderStoreIo>(
             if slot.recovery.is_none() {
                 return Err(ShaderPackStoreError::NoRollbackTarget(sm));
             }
-            slot.stable = None;
-            slot.active_slot = ActivePackSlot::Recovery;
+            (false, ActivePackSlot::Recovery)
         } else {
             return Err(ShaderPackStoreError::NoRollbackTarget(sm));
         }
-        slot.active_slot
     };
-    staged.rollbacks = staged.rollbacks.saturating_add(1);
-    let bank = commit_staged_store(io, store, active_bank, staged)?;
-    Ok((next_active, bank))
+    let prev_active_slot = store.slot(sm).active_slot;
+    let removed_manifest = {
+        let slot = store.slot_mut(sm);
+        let removed = if drop_candidate {
+            slot.candidate.take()
+        } else {
+            slot.stable.take()
+        };
+        slot.active_slot = next_active;
+        removed
+    };
+    store.rollbacks = store.rollbacks.saturating_add(1);
+    match commit_store_to(io, store, prev_gen, *active_bank) {
+        Ok((bank, new_gen)) => {
+            store.generation = new_gen;
+            *active_bank = Some(bank);
+            Ok((next_active, bank))
+        }
+        Err(err) => {
+            store.rollbacks = prev_rollbacks;
+            let slot = store.slot_mut(sm);
+            if drop_candidate {
+                slot.candidate = removed_manifest;
+            } else {
+                slot.stable = removed_manifest;
+            }
+            slot.active_slot = prev_active_slot;
+            Err(err.into())
+        }
+    }
 }

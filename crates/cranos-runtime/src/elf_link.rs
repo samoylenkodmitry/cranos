@@ -386,8 +386,7 @@ impl<V: Copy + Default> FlatSpanMap<V> {
         }
     }
 
-    fn grow(&mut self) {
-        let new_cap = (self.slots.len() * 2).max(64);
+    fn grow_to(&mut self, new_cap: usize) {
         let mask = new_cap - 1;
         let mut next = vec![
             SpanSlot {
@@ -408,6 +407,24 @@ impl<V: Copy + Default> FlatSpanMap<V> {
             next[idx] = *slot;
         }
         self.slots = next;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        self.grow_to(new_cap);
+    }
+
+    fn ensure_capacity(&mut self, additional: usize) {
+        let target_len = self.len.saturating_add(additional);
+        if target_len.saturating_mul(10) < self.slots.len().saturating_mul(7) {
+            return;
+        }
+        let needed = (target_len.saturating_mul(10) / 7 + 1)
+            .next_power_of_two()
+            .max(64);
+        if needed > self.slots.len() {
+            self.grow_to(needed);
+        }
     }
 
     #[inline]
@@ -1345,9 +1362,14 @@ fn parse_and_register_object(
     let mut shndx_sec_cand: Option<(usize, usize, u32)> = None;
     let mut has_groups = false;
     let mut has_relas = false;
+    let mut alloc_count = 0usize;
     for i in 0..shnum {
         let base = sh_base(i);
         let sh_type = rd_u32(bytes, base + 4).ok_or("sh_type")?;
+        let flags = rd_u64(bytes, base + 8).ok_or("sh_flags")?;
+        if (flags & SHF_ALLOC) != 0 {
+            alloc_count += 1;
+        }
         if sh_type == SHT_SYMTAB && symtab_idx.is_none() {
             symtab_idx = Some(i);
         } else if sh_type == SHT_SYMTAB_SHNDX && shndx_sec_cand.is_none() {
@@ -1500,6 +1522,7 @@ fn parse_and_register_object(
     let sym_len = scratch.symbols.len() - sym_start;
 
     let sec_start = scratch.sections.len();
+    scratch.sections.reserve(alloc_count);
     let shndx_start = scratch.shndx_to_dense.len();
     scratch
         .shndx_to_dense
@@ -1990,6 +2013,9 @@ fn parse_archive_into(
     }
 
     if use_embedded_symtab {
+        scratch
+            .archive_index
+            .ensure_capacity(archive.symbol_count());
         let mut last_lookup: Option<(u64, Option<u32>)> = None;
         for (sym_name, target_offset) in archive.iter_symbols() {
             if sym_name.is_empty() {
@@ -2516,11 +2542,44 @@ pub fn link_into<'a>(
                                  kind_counts: &mut [usize; 8]|
          -> Result<(), String> {
             let rbytes = rela_span.bytes(inputs);
-            for_each_rela_in_slice(rbytes, entsize, |_off, sym_idx, _r_type, _addend| {
+            for_each_rela_in_slice(rbytes, entsize, |_off, sym_idx, r_type, _addend| {
                 if sym_idx >= obj_meta.sym_len as usize {
                     return Err(err_reloc_sym_idx_in_obj(&obj_meta, inputs, sym_idx));
                 }
                 let sym = scratch.symbols[obj_meta.sym_start as usize + sym_idx];
+                if matches!(
+                    r_type,
+                    R_X86_64_GOTPCREL
+                        | R_X86_64_GOTPCRELX
+                        | R_X86_64_REX_GOTPCRELX
+                        | R_X86_64_GOT32
+                        | R_X86_64_GOT64
+                        | R_X86_64_GOTPCREL64
+                ) {
+                    let (key, h) = if sym.bind == STB_LOCAL {
+                        let k = GotKey::Local {
+                            obj: o_idx,
+                            sym: sym_idx,
+                        };
+                        (k, hash_got_key(k))
+                    } else {
+                        let h = if sym.name_hash != 0 {
+                            sym.name_hash
+                        } else {
+                            hash_bytes(sym.name.bytes(inputs))
+                        };
+                        (
+                            GotKey::Global {
+                                span: sym.name,
+                                hash: h,
+                            },
+                            h,
+                        )
+                    };
+                    if scratch.got_map.insert_if_absent(inputs, key, h) {
+                        scratch.got_keys.push(key);
+                    }
+                }
                 if sym.bind == STB_LOCAL {
                     if sym.shndx != SHN_UNDEF
                         && sym.shndx != SHN_ABS
@@ -2622,69 +2681,15 @@ pub fn link_into<'a>(
     let obj_count = scratch.objects.len();
     for o_idx in 0..obj_count {
         let obj_meta = scratch.objects[o_idx];
-        let has_extra = obj_meta.extra_len > 0;
+        let sec_base = obj_meta.sec_start as usize;
         for d_idx in 0..obj_meta.sec_len as usize {
-            let sec = scratch.sections[obj_meta.sec_start as usize + d_idx];
+            let sec = scratch.sections[sec_base + d_idx];
             if !sec.live {
                 continue;
             }
             let k = sec.kind as usize;
             scratch.buckets_flat[cursors[k]] = (o_idx as u32, d_idx as u32);
             cursors[k] += 1;
-
-            let mut scan_got = |rela_span: ByteSpan, entsize: usize| -> Result<(), String> {
-                let rbytes = rela_span.bytes(inputs);
-                for_each_rela_in_slice(rbytes, entsize, |_off, sym_idx, r_type, _addend| {
-                    if matches!(
-                        r_type,
-                        R_X86_64_GOTPCREL
-                            | R_X86_64_GOTPCRELX
-                            | R_X86_64_REX_GOTPCRELX
-                            | R_X86_64_GOT32
-                            | R_X86_64_GOT64
-                            | R_X86_64_GOTPCREL64
-                    ) {
-                        let sym = scratch.symbols[obj_meta.sym_start as usize + sym_idx];
-                        let (key, h) = if sym.bind == STB_LOCAL {
-                            let k = GotKey::Local {
-                                obj: o_idx,
-                                sym: sym_idx,
-                            };
-                            (k, hash_got_key(k))
-                        } else {
-                            let h = if sym.name_hash != 0 {
-                                sym.name_hash
-                            } else {
-                                hash_bytes(sym.name.bytes(inputs))
-                            };
-                            (
-                                GotKey::Global {
-                                    span: sym.name,
-                                    hash: h,
-                                },
-                                h,
-                            )
-                        };
-                        if scratch.got_map.insert_if_absent(inputs, key, h) {
-                            scratch.got_keys.push(key);
-                        }
-                    }
-                    Ok(())
-                })
-            };
-
-            if !sec.rela.is_empty() {
-                scan_got(sec.rela, sec.rela_entsize as usize)?;
-            }
-            if has_extra {
-                for e_idx in 0..obj_meta.extra_len as usize {
-                    let (target_d, rela_span, ent) =
-                        scratch.extra_relas[obj_meta.extra_start as usize + e_idx];
-                    if target_d == d_idx as u32 {
-                        scan_got(rela_span, ent as usize)?;
-                    }
-                }
-            }
         }
     }
 
@@ -3107,16 +3112,22 @@ pub fn link_into<'a>(
     out_elf.clear();
     out_elf.resize(total_file_len, 0);
 
-    for sec in &mut scratch.sections {
-        if !sec.live || !sec.placed || matches!(sec.kind, SecKind::Bss | SecKind::Tbss) {
-            continue;
-        }
-        let seg = segs[sec.seg_idx as usize];
-        let file_off = seg.file_off + (sec.va - seg.vaddr) as usize;
-        sec.file_off = file_off;
-        if !sec.data.is_empty() {
-            let src = sec.data.bytes(inputs);
-            out_elf[file_off..file_off + src.len()].copy_from_slice(src);
+    for kind in [0usize, 1, 2, 3, 4, 6] {
+        let range = starts[kind]..starts[kind] + kind_counts[kind];
+        for b_idx in range {
+            let (o_u32, d_u32) = scratch.buckets_flat[b_idx];
+            let meta = scratch.objects[o_u32 as usize];
+            let sec = &mut scratch.sections[meta.sec_start as usize + d_u32 as usize];
+            if !sec.placed {
+                continue;
+            }
+            let seg = segs[sec.seg_idx as usize];
+            let file_off = seg.file_off + (sec.va - seg.vaddr) as usize;
+            sec.file_off = file_off;
+            if !sec.data.is_empty() {
+                let src = sec.data.bytes(inputs);
+                out_elf[file_off..file_off + src.len()].copy_from_slice(src);
+            }
         }
     }
 
@@ -3126,17 +3137,19 @@ pub fn link_into<'a>(
                           allow_undef_weak: bool,
                           scratch: &LinkScratch|
      -> Result<u64, String> {
-        match name_bytes {
-            b"_GLOBAL_OFFSET_TABLE_" => return Ok(got_base_va),
-            b"__init_array_start" => return Ok(init_array_start),
-            b"__init_array_end" => return Ok(init_array_end),
-            b"__ehdr_start" => return Ok(ehdr_va),
-            b"__bss_start" => return Ok(bss_start_va),
-            b"__bss_end" => return Ok(end_va),
-            b"_edata" => return Ok(edata_va),
-            b"_end" => return Ok(end_va),
-            b"__dso_handle" => return Ok(0),
-            _ => {}
+        if name_bytes.first() == Some(&b'_') {
+            match name_bytes {
+                b"_GLOBAL_OFFSET_TABLE_" => return Ok(got_base_va),
+                b"__init_array_start" => return Ok(init_array_start),
+                b"__init_array_end" => return Ok(init_array_end),
+                b"__ehdr_start" => return Ok(ehdr_va),
+                b"__bss_start" => return Ok(bss_start_va),
+                b"__bss_end" => return Ok(end_va),
+                b"_edata" => return Ok(edata_va),
+                b"_end" => return Ok(end_va),
+                b"__dso_handle" => return Ok(0),
+                _ => {}
+            }
         }
         let h = if name_hash != 0 {
             name_hash
@@ -3229,12 +3242,16 @@ pub fn link_into<'a>(
         }
     }
 
-    for o_idx in 0..obj_count {
-        let obj_meta = scratch.objects[o_idx];
-        let has_extra = obj_meta.extra_len > 0;
-        for d_idx in 0..obj_meta.sec_len as usize {
+    for kind in [0usize, 1, 2, 3, 4, 6] {
+        let range = starts[kind]..starts[kind] + kind_counts[kind];
+        for b_idx in range {
+            let (o_u32, d_u32) = scratch.buckets_flat[b_idx];
+            let o_idx = o_u32 as usize;
+            let d_idx = d_u32 as usize;
+            let obj_meta = scratch.objects[o_idx];
+            let has_extra = obj_meta.extra_len > 0;
             let sec = scratch.sections[obj_meta.sec_start as usize + d_idx];
-            if !sec.live || !sec.placed || matches!(sec.kind, SecKind::Bss | SecKind::Tbss) {
+            if !sec.placed {
                 continue;
             }
             if sec.rela.is_empty() && !has_extra {

@@ -149,7 +149,7 @@ def check_running(port, tmp, *words):
 def exercise(tmp, args, stored):
     proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
                                  # CranOS prepares a program only with 4 GiB of free memory.
-                                 memory_mib=16384 if stored else 12288 if args.service else 8192)
+                                 memory_mib=16384)
     try:
         desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(desktop)

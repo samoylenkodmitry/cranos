@@ -140,7 +140,11 @@ fn run_selftest() -> i32 {
 
     let mut list_buf = [0u8; 1024];
     let ln = sys::list("out", &mut list_buf);
-    if ln <= 0 || !core::str::from_utf8(&list_buf[..ln as usize]).unwrap_or("").contains("out/copy.bin") {
+    if ln <= 0
+        || !core::str::from_utf8(&list_buf[..ln as usize])
+            .unwrap_or("")
+            .contains("out/copy.bin")
+    {
         eprintln!("list out failed: {ln}");
         return 46;
     }
@@ -166,7 +170,10 @@ fn run_selftest() -> i32 {
     };
     let child_stdout = String::from_utf8_lossy(&rep.stdout);
     if rep.exit_code != 7 || rep.fault_vector != 0 || !child_stdout.contains("CHILD_OK:alpha:42") {
-        eprintln!("child_ok mismatch: rc={} vec={} out={child_stdout:?}", rep.exit_code, rep.fault_vector);
+        eprintln!(
+            "child_ok mismatch: rc={} vec={} out={child_stdout:?}",
+            rep.exit_code, rep.fault_vector
+        );
         return 52;
     }
 
@@ -205,7 +212,10 @@ fn run_selftest() -> i32 {
     }
     let rep = sys::decode_spawn_reply(&reply_buf[..rn as usize]).unwrap();
     if rep.exit_code != 99 || rep.fault_vector != 0 {
-        eprintln!("expected depth-guard rc=99, got rc={} vec={}", rep.exit_code, rep.fault_vector);
+        eprintln!(
+            "expected depth-guard rc=99, got rc={} vec={}",
+            rep.exit_code, rep.fault_vector
+        );
         return 58;
     }
 

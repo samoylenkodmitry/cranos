@@ -17,8 +17,8 @@ use cranos_runtime::ld_userdrv_zygote_hotpath::{
 };
 
 use crate::virtio_pci::{
-    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, dma_read_inline, dma_write_inline,
-    encode_desc, svc_poll_into, svc_reply_inline,
+    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, VirtioQueueSpec, dma_read_inline,
+    dma_write_inline, encode_desc, svc_poll_into, svc_reply_inline,
 };
 use crate::{pci_dma_info, pci_mmio_read, sys};
 
@@ -72,12 +72,14 @@ struct VirtioGpu {
 impl VirtioGpu {
     fn init(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfoEntry) -> Result<Self, i32> {
         let (queue, _feat_lo, num_scanouts) = VirtioModernQueue::init(
-            mmio,
-            dma,
-            irq,
-            VIRTIO_GPU_DEVICE_ID,
-            16,
-            "vgpu",
+            VirtioQueueSpec {
+                mmio,
+                dma,
+                irq,
+                expected_device_id: VIRTIO_GPU_DEVICE_ID,
+                min_device_cfg_len: 16,
+                tag: "vgpu",
+            },
             |_dev_feat_lo| 0,
             |mmio_h, device_off| {
                 // struct virtio_gpu_config: events_read(0), events_clear(4), num_scanouts(8), num_capsets(12)
@@ -164,7 +166,10 @@ impl VirtioGpu {
             .submit_and_wait(&chain, CMD_TIMEOUT_NS, "vgpu")
             .map_err(GpuError::Fatal)?;
         if used_len < 24 || (used_len as usize) > resp.len() {
-            eprintln!("vgpu malformed used_len={used_len} (resp_cap={})", resp.len());
+            eprintln!(
+                "vgpu malformed used_len={used_len} (resp_cap={})",
+                resp.len()
+            );
             return Err(GpuError::Fatal(224));
         }
         if dma_read_inline(self.queue.dma_h, RESP_BUF_OFF, resp) != resp.len() as i64 {

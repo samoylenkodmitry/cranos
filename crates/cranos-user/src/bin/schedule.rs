@@ -58,8 +58,8 @@ unsafe extern "C" fn _start(
         [23, 92, 182, 255]
     };
     let buf = unsafe { core::slice::from_raw_parts_mut(pixels, 256 * 128 * 4) };
-    for pixel in buf.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&color);
+    for pixel in buf.as_chunks_mut::<4>().0 {
+        *pixel = color;
     }
     frame_reply(256, 128)
 }

@@ -156,7 +156,7 @@ pub fn getenv(key: &str, buf: &mut [u8]) -> i64 {
 }
 
 /// Reads CLI argument `index` as UTF-8 `&str` into caller stack scratch without heap allocation.
-pub fn argv_str<'a>(index: usize, buf: &'a mut [u8]) -> Option<&'a str> {
+pub fn argv_str(index: usize, buf: &mut [u8]) -> Option<&str> {
     let n = argv(index, buf);
     let len = usize::try_from(n).ok()?;
     let slice = buf.get(..len)?;

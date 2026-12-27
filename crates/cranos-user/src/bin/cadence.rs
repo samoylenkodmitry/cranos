@@ -34,9 +34,9 @@ unsafe extern "C" fn _start(
     }
     let x = (STEP.load(Ordering::Relaxed) % 97) * 3 * 4;
     let image = unsafe { core::slice::from_raw_parts_mut(pixels, SIZE) };
-    for row in image.chunks_exact_mut(ROW) {
-        for pixel in row.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[21, 62, 91, 255]);
+    for row in image.as_chunks_mut::<ROW>().0 {
+        for pixel in row.as_chunks_mut::<4>().0 {
+            *pixel = [21, 62, 91, 255];
         }
         row[x..x + 24 * 4].fill(255);
     }

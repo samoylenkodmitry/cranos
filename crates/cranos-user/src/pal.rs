@@ -179,7 +179,11 @@ pub extern "C" fn sys_getenv(
     if !HEADLESS.load(Ordering::Acquire) || varname.is_null() {
         return usize::MAX;
     }
-    let cap = if recv_buf.is_null() { 0 } else { words.saturating_mul(4) };
+    let cap = if recv_buf.is_null() {
+        0
+    } else {
+        words.saturating_mul(4)
+    };
     let ret = unsafe {
         worker_syscall(
             cranos_runtime::worker::SYS_GETENV,
@@ -206,7 +210,11 @@ pub extern "C" fn sys_argv(out_words: *mut u32, out_nwords: usize, arg_index: us
     if !HEADLESS.load(Ordering::Acquire) {
         return 0;
     }
-    let cap = if out_words.is_null() { 0 } else { out_nwords.saturating_mul(4) };
+    let cap = if out_words.is_null() {
+        0
+    } else {
+        out_nwords.saturating_mul(4)
+    };
     let ret = unsafe {
         worker_syscall(
             cranos_runtime::worker::SYS_ARGV,

@@ -427,11 +427,11 @@ fn embedded_policy_and_boot_budget_writers_compose_valid_json_with_prefix() {
     let cmp = compare_boot_traces(&base_trace, &cand_trace, RegressionThresholds::default());
 
     let mut wrapper = String::from(r#"{"ok":true,"budget":"#);
-    verdict.write_json_into(Some(&ring), Some((true, "saved")), &mut wrapper);
+    verdict.append_json_into(Some(&ring), Some((true, "saved")), &mut wrapper);
     wrapper.push_str(r#","history_standalone":"#);
-    ring.write_json_into(&mut wrapper);
+    ring.append_json_into(&mut wrapper);
     wrapper.push_str(r#","comparison":"#);
-    cmp.write_json_into(&mut wrapper);
+    cmp.append_json_into(&mut wrapper);
     wrapper.push('}');
     assert!(wrapper.starts_with(r#"{"ok":true,"budget":{"profile":"#));
     assert_eq!(
@@ -439,6 +439,19 @@ fn embedded_policy_and_boot_budget_writers_compose_valid_json_with_prefix() {
         Ok(()),
         "invalid wrapper JSON: {wrapper}"
     );
+    // Standalone clearing write_json_into discards stale buffers cleanly.
+    let mut dirty_budget = String::from("STALE_PREFIX");
+    verdict.write_json_into(Some(&ring), Some((true, "saved")), &mut dirty_budget);
+    assert!(dirty_budget.starts_with(r#"{"profile":"#));
+    assert_eq!(validate_json(&dirty_budget), Ok(()));
+    dirty_budget.insert_str(0, "STALE_PREFIX");
+    ring.write_json_into(&mut dirty_budget);
+    assert!(!dirty_budget.starts_with("STALE_PREFIX"));
+    assert_eq!(validate_json(&dirty_budget), Ok(()));
+    dirty_budget.insert_str(0, "STALE_PREFIX");
+    cmp.write_json_into(&mut dirty_budget);
+    assert!(!dirty_budget.starts_with("STALE_PREFIX"));
+    assert_eq!(validate_json(&dirty_budget), Ok(()));
 
     // WarmHandoffLedger & WarmQuiesceSelftestReport embedded inside readiness JSON.
     let ledger = WarmHandoffLedger::new();

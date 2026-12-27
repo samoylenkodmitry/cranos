@@ -4289,6 +4289,30 @@ impl NetStack {
         } else if method == "GET" && path_base == "/drivers/camera/status" {
             let body = crate::driver_host::camera_status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/camera/replay" {
+            match crate::driver_host::camera_replay_attach_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "POST" && path_base == "/drivers/camera/replay/disconnect" {
+            match crate::driver_host::camera_replay_disconnect_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "POST" && path_base == "/drivers/camera/replay/reconnect" {
+            match crate::driver_host::camera_replay_reconnect_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "POST" && path_base == "/drivers/camera/replay/detach" {
+            let body = crate::driver_host::camera_replay_detach_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers/net/status" {
             let body = crate::net_driver_sdk::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

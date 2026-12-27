@@ -25,6 +25,7 @@ const MAX_FILES: usize = 16;
 const MAX_WASTE: usize = 32;
 /// The request to make a new file fails when the name exists.
 pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
 const RENAME_NOREPLACE: u32 = 1;
 
 // The state of the document name in the guest.

@@ -344,6 +344,7 @@ pub mod snapshot_retention_policy;
 pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
+pub mod start_reads;
 pub mod start_record;
 pub mod stbridge_vfs_iommu_hotpath;
 pub mod stick;

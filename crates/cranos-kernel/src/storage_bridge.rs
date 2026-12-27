@@ -2343,6 +2343,20 @@ pub async fn host_vfs_op(action: String, path: String, path2: Option<String>) ->
     }
 }
 
+/// Writes a small file of CranOS in place. No draft stays beside it when the caller stops early. The file can then be
+/// empty or hold a part of the text, so its reader must check it. `file` is a path in the storage service.
+pub async fn write_in_place(vol: &str, file: &str, text: &str) -> Result<(), String> {
+    let mut payload = file.as_bytes().to_vec();
+    let made = execute_vfs2_rpc_async(vol, true, OP_CREATE, 0, 0o644, document::O_TRUNC, 0, payload.clone()).await;
+    checked(OP_CREATE, made)?;
+    payload.extend_from_slice(text.as_bytes());
+    let written = execute_vfs2_rpc_async(vol, true, OP_WRITE, 0, 0, file.len() as u32, 0, payload).await;
+    if checked(OP_WRITE, written)?.arg0 != text.len() as u64 {
+        return Err(String::from("the volume is full"));
+    }
+    Ok(())
+}
+
 /// Writes a whole text file. After a failure or a loss of power the path has its old or its new text. A new path has
 /// its whole text, or it does not exist. On ext4 a loss of power soon after the answer can bring the old state back.
 pub async fn write_text(path: String, text: String) -> Result<String, String> {

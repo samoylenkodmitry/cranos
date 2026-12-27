@@ -1002,8 +1002,20 @@ pub struct AudioStatusView<'a> {
     pub start_ahead: Option<i64>,
     /// Output driver state (`"none"`, `"lost"`, `"idle"`, `"playing"`).
     pub output: &'a str,
+    /// Output hardware disconnect / loss count.
+    pub output_disconnects: u64,
     /// Output hardware restart count.
     pub output_restarts: u64,
+    /// Number of currently open audio sources.
+    pub active_sources: usize,
+    /// Cumulative stereo frames mixed from active sources.
+    pub frames_mixed: u64,
+    /// Cumulative verified silent frames after the last active source closed.
+    pub silence_frames_after_exit: u64,
+    /// Number of deterministic post-exit DMA and headset flushes performed.
+    pub exit_flushes: u64,
+    /// True once the last source closed and output buffers were flushed to silence.
+    pub post_exit_silent: bool,
 }
 
 fn write_audio_causes_json_into(out: &mut String, causes: &Causes) {
@@ -1028,7 +1040,9 @@ pub fn write_audio_status_json_into<'a, G, S>(
     G: IntoIterator<Item = &'a Gap>,
     S: IntoIterator<Item = AudioStreamView<'a>>,
 {
-    out.push_str("{\"active_streams\":[");
+    out.push_str("{\"active_sources\":");
+    push_u64_dec(out, v.active_sources as u64);
+    out.push_str(",\"active_streams\":[");
     for (i, s) in streams.into_iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -1059,6 +1073,10 @@ pub fn write_audio_status_json_into<'a, G, S>(
     push_u64_dec(out, u64::from(v.cfg.effective_headset_volume_pct()));
     out.push_str(",\"effective_speakers_volume_pct\":");
     push_u64_dec(out, u64::from(v.cfg.effective_speakers_volume_pct()));
+    out.push_str(",\"exit_flushes\":");
+    push_u64_dec(out, v.exit_flushes);
+    out.push_str(",\"frames_mixed\":");
+    push_u64_dec(out, v.frames_mixed);
     out.push_str(",\"gaps\":[");
     for (i, gap) in gaps.into_iter().enumerate() {
         if i > 0 {
@@ -1135,11 +1153,17 @@ pub fn write_audio_status_json_into<'a, G, S>(
     push_u64_dec(out, u64::from(v.out_peak_pct));
     out.push_str(",\"output\":\"");
     push_json_escape_strict(out, v.output);
-    out.push_str("\",\"output_restarts\":");
+    out.push_str("\",\"output_disconnects\":");
+    push_u64_dec(out, v.output_disconnects);
+    out.push_str(",\"output_restarts\":");
     push_u64_dec(out, v.output_restarts);
     out.push_str(",\"output_sink\":\"");
     out.push_str(v.cfg.output_sink.as_str());
-    out.push_str("\",\"spare_core\":{\"locked\":");
+    out.push_str("\",\"post_exit_silent\":");
+    push_bool(out, v.post_exit_silent);
+    out.push_str(",\"silence_frames_after_exit\":");
+    push_u64_dec(out, v.silence_frames_after_exit);
+    out.push_str(",\"spare_core\":{\"locked\":");
     push_u64_dec(out, v.spare.locked);
     out.push_str(",\"longest_packet_us\":");
     push_u64_dec(out, v.spare.longest_packet_ns / 1_000);

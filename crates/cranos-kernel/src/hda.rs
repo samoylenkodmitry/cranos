@@ -179,6 +179,8 @@ static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static DEVICE: SpinMutex<Option<HdaController>> = SpinMutex::new(None);
 static LOCATION: AtomicU32 = AtomicU32::new(u32::MAX);
 static LOST: AtomicBool = AtomicBool::new(false);
+static DISCONNECTED: AtomicBool = AtomicBool::new(false);
+static DISCONNECTS: AtomicU64 = AtomicU64::new(0);
 static RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -766,10 +768,19 @@ impl HdaController {
     }
 
     fn stop_stream(&mut self) -> bool {
-        self.stop_dma(false)
+        self.stop_dma_and_zero(false)
     }
 
-    fn stop_dma(&mut self, cancel_headset_clip: bool) -> bool {
+    fn stop_dma_and_zero(&mut self, cancel_headset_clip: bool) -> bool {
+        if !self.stop_dma_only(cancel_headset_clip) {
+            return false;
+        }
+        unsafe { (self.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
+        fence(Ordering::SeqCst);
+        true
+    }
+
+    fn stop_dma_only(&mut self, cancel_headset_clip: bool) -> bool {
         let sd = self.sd_out_base;
         let ctl = mmio_r32(sd, SD_CTL);
         mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
@@ -793,7 +804,7 @@ impl HdaController {
 
     fn reset_and_start_stream(&mut self, total_bytes: usize) -> bool {
         let sd = self.sd_out_base;
-        if !self.stop_dma(false) {
+        if !self.stop_dma_only(false) {
             return false;
         }
 
@@ -857,11 +868,18 @@ impl HdaController {
     }
 
     fn lose(&mut self, reason: &str) {
+        let ctl = mmio_r32(self.sd_out_base, SD_CTL);
+        if ctl != u32::MAX && (ctl & (1 << 1)) != 0 {
+            mmio_w32(self.sd_out_base, SD_CTL, ctl & !(1 << 1));
+        }
         unsafe { (self.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
+        fence(Ordering::SeqCst);
         stream::RUNNING.store(false, Ordering::Release);
+        MIC_RUNNING.store(false, Ordering::Release);
         OWNER.store(0, Ordering::Release);
         ASYNC_STOP_NS.store(0, Ordering::Release);
         if self.retry.lose(cpu::now_nanos()) {
+            DISCONNECTS.fetch_add(1, Ordering::AcqRel);
             kprintln!("[hda] Output lost: {}", reason);
             LOST.store(true, Ordering::Release);
         }
@@ -1381,6 +1399,73 @@ pub fn restarts() -> u64 {
     RESTARTS.load(Ordering::Acquire)
 }
 
+pub fn disconnects() -> u64 {
+    DISCONNECTS.load(Ordering::Acquire)
+}
+
+/// Cleanly disconnects the active Intel HDA audio output mid-stream, quiescing DMA, verb rings,
+/// and PCM memory without disturbing active streaming clients, holding the output in `lost`
+/// state until [`restart_output`] re-initializes hardware.
+pub fn disconnect_output() -> Result<(), &'static str> {
+    if !is_ready() {
+        return Err("no audio output device");
+    }
+    stream::with_player_and_device(|player, c| {
+        player.on_output_lost();
+        c.stop_mic_dma();
+        let _ = c.stop_dma_and_zero(false);
+        if mmio_r16(c.bar0, REG_GCAP) != 0xFFFF {
+            mmio_w32(c.bar0, REG_INTCTL, 0);
+            mmio_w8(c.bar0, REG_CORBCTL, 0);
+            mmio_w8(c.bar0, REG_RIRBCTL, 0);
+        }
+        DISCONNECTED.store(true, Ordering::Release);
+        if !LOST.swap(true, Ordering::AcqRel) {
+            DISCONNECTS.fetch_add(1, Ordering::AcqRel);
+        }
+        kprintln!("[hda] Output disconnected");
+    })
+    .ok_or("no audio output device")
+}
+
+/// Re-initializes the Intel HDA controller, CORB/RIRB rings, codec widget verbs, and DMA stream
+/// after a disconnect or fault so active streams resume cleanly with zero stale ring pointers.
+pub fn restart_output() -> Result<(), &'static str> {
+    if !is_ready() {
+        return Err("no audio output device");
+    }
+    let amp_cfg = crate::audio::amplifier_config();
+    stream::with_player_and_device(|player, c| {
+        player.on_output_lost();
+        c.stop_mic_dma();
+        let _ = c.stop_dma_and_zero(false);
+        let attempt = c.restore();
+        let now = cpu::now_nanos();
+        if attempt != Attempt::Restored {
+            DISCONNECTED.store(false, Ordering::Release);
+            LOST.store(true, Ordering::Release);
+            c.retry.tried(now, attempt);
+            return Err("audio output restart failed");
+        }
+        let (dma_ok, _) = c.verify_dma_silent();
+        c.dma_verified = dma_ok;
+        if !dma_ok {
+            DISCONNECTED.store(false, Ordering::Release);
+            LOST.store(true, Ordering::Release);
+            c.retry.tried(now, Attempt::Failed);
+            return Err("audio output DMA verification failed");
+        }
+        DISCONNECTED.store(false, Ordering::Release);
+        c.retry.tried(now, Attempt::Restored);
+        RESTARTS.fetch_add(1, Ordering::AcqRel);
+        LOST.store(false, Ordering::Release);
+        c.set_volume(amp_cfg);
+        kprintln!("[hda] Output restarted (restarts={})", restarts());
+        Ok(())
+    })
+    .ok_or("no audio output device")?
+}
+
 pub fn is_playing() -> bool {
     is_usable()
         && (stream::RUNNING.load(Ordering::Acquire) || ASYNC_STOP_NS.load(Ordering::Acquire) != 0)
@@ -1437,15 +1522,14 @@ pub fn set_hw_volume(config: cranos_runtime::audio::AudioConfig) {
 /// Stops local Intel HDA DMA playback without clearing CranVR headset audio state.
 pub fn stop_speakers_only() {
     if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
-        let _ = c.stop_dma(false);
-        unsafe { (c.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
+        let _ = c.stop_dma_and_zero(false);
     }
 }
 
 pub fn stop() {
     ASYNC_STOP_NS.store(0, Ordering::Release);
     if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
-        c.stop_dma(true);
+        c.stop_dma_and_zero(true);
     } else {
         crate::vr_runtime::stop_host_pcm();
     }
@@ -1454,7 +1538,7 @@ pub fn stop() {
 fn stop_natural() {
     ASYNC_STOP_NS.store(0, Ordering::Release);
     if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
-        c.stop_dma(false);
+        c.stop_dma_and_zero(false);
     }
 }
 
@@ -1478,6 +1562,7 @@ pub fn suspend_for_s3() {
 }
 
 fn finish_restore(c: &mut HdaController) {
+    DISCONNECTED.store(false, Ordering::Release);
     LOST.store(false, Ordering::Release);
     c.set_volume(crate::audio::amplifier_config());
 }
@@ -1533,6 +1618,7 @@ pub fn shutdown() {
 pub fn poll() {
     let now = cpu::now_nanos();
     if LOST.load(Ordering::Acquire)
+        && !DISCONNECTED.load(Ordering::Acquire)
         && let Some(c) = DEVICE.lock().as_mut()
         && c.retry.is_due(now)
     {
@@ -1667,7 +1753,7 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
             .as_mut()
             .filter(|c| c.dma_verified)
             .ok_or(OutputError::Unavailable)?;
-        if !c.stop_dma(false) {
+        if !c.stop_dma_only(false) {
             return Err(OutputError::Timeout);
         }
         // The device sees only its own DMA allocation. A zero tail keeps the

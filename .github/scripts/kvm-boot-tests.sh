@@ -286,6 +286,7 @@ workers() {
   drain_parallel 2
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"
+  boot audio "${efi[@]}" --disconnect-restart --app dist/stream.elf --capture "$tmp/audio-disconnect"
   boot audio_loss "${efi[@]}" --app dist/stream.elf --capture "$tmp/loss"
 }
 

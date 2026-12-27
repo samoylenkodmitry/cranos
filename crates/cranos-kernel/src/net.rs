@@ -6896,13 +6896,23 @@ impl NetStack {
                 ),
             }
             self.return_api_json_scratch(json_scratch);
-        } else if method == "GET" && path_base == "/audio" {
+        } else if method == "GET" && (path_base == "/audio" || path_base == "/audio/status") {
             let status = crate::audio::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
         } else if method == "POST" && path_base == "/audio" {
             match crate::audio::apply_http_json(body_part) {
                 Ok(json) => self.send_api_json_line(conn_idx, "200 OK", &json),
                 Err(err) => self.send_api_debug_ok_err(conn_idx, "400 Bad Request", &err),
+            }
+        } else if method == "POST" && path_base == "/audio/output/disconnect" {
+            match crate::audio::disconnect_output_http_json() {
+                Ok(json) => self.send_api_json_line(conn_idx, "200 OK", &json),
+                Err(err) => self.send_api_debug_ok_err(conn_idx, "503 Service Unavailable", &err),
+            }
+        } else if method == "POST" && path_base == "/audio/output/restart" {
+            match crate::audio::restart_output_http_json() {
+                Ok(json) => self.send_api_json_line(conn_idx, "200 OK", &json),
+                Err(err) => self.send_api_debug_ok_err(conn_idx, "503 Service Unavailable", &err),
             }
         } else if method == "GET" && path_base == "/audio/router/status" {
             let body = crate::audio_router_status::status_json();

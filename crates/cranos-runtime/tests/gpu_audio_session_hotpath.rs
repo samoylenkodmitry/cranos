@@ -396,12 +396,15 @@ fn legacy_audio_status_json(
         })
         .collect();
     format!(
-        "{{\"active_streams\":[{}],\"causes\":{},\"dropped_frames\":{},\"effective_headset_volume_pct\":{},\"effective_speakers_volume_pct\":{},\"gaps\":[{}],\"hda_ready\":{},\"hda_summary\":\"{}\",\"headset_active\":{},\"headset_connected\":{},\"headset_muted\":{},\"headset_volume_pct\":{},\"mic_buffered_bytes\":{},\"mic_enabled\":{},\"mic_packets\":{},\"mic_peak_pct\":{},\"mic_source\":\"{}\",\"muted\":{},\"now_us\":{},\"ok\":true,\"out_peak_pct\":{},\"output\":\"{}\",\"output_restarts\":{},\"output_sink\":\"{}\",\"spare_core\":{{\"locked\":{},\"longest_packet_us\":{},\"longest_us\":{},\"missed\":{},\"refills\":{},\"turns\":{}}},\"speakers_active\":{},\"speakers_muted\":{},\"speakers_volume_pct\":{},\"start_ahead_frames\":{},\"underruns\":{},\"volume_pct\":{}}}",
+        "{{\"active_sources\":{},\"active_streams\":[{}],\"causes\":{},\"dropped_frames\":{},\"effective_headset_volume_pct\":{},\"effective_speakers_volume_pct\":{},\"exit_flushes\":{},\"frames_mixed\":{},\"gaps\":[{}],\"hda_ready\":{},\"hda_summary\":\"{}\",\"headset_active\":{},\"headset_connected\":{},\"headset_muted\":{},\"headset_volume_pct\":{},\"mic_buffered_bytes\":{},\"mic_enabled\":{},\"mic_packets\":{},\"mic_peak_pct\":{},\"mic_source\":\"{}\",\"muted\":{},\"now_us\":{},\"ok\":true,\"out_peak_pct\":{},\"output\":\"{}\",\"output_disconnects\":{},\"output_restarts\":{},\"output_sink\":\"{}\",\"post_exit_silent\":{},\"silence_frames_after_exit\":{},\"spare_core\":{{\"locked\":{},\"longest_packet_us\":{},\"longest_us\":{},\"missed\":{},\"refills\":{},\"turns\":{}}},\"speakers_active\":{},\"speakers_muted\":{},\"speakers_volume_pct\":{},\"start_ahead_frames\":{},\"underruns\":{},\"volume_pct\":{}}}",
+        v.active_sources,
         stream_rows.join(","),
         legacy_audio_causes(&v.causes),
         v.dropped_frames,
         v.cfg.effective_headset_volume_pct(),
         v.cfg.effective_speakers_volume_pct(),
+        v.exit_flushes,
+        v.frames_mixed,
         gap_rows.join(","),
         v.hda_ready,
         legacy_json_escape_strict(v.hda_summary),
@@ -418,8 +421,11 @@ fn legacy_audio_status_json(
         v.now_us,
         v.out_peak_pct,
         legacy_json_escape_strict(v.output),
+        v.output_disconnects,
         v.output_restarts,
         v.cfg.output_sink.as_str(),
+        v.post_exit_silent,
+        v.silence_frames_after_exit,
         v.spare.locked,
         v.spare.longest_packet_ns / 1_000,
         v.spare.longest_ns / 1_000,
@@ -659,7 +665,13 @@ fn sample_fixtures() -> SampleFixtures {
         dropped_frames: 96,
         start_ahead: Some(-48),
         output: "playing",
+        output_disconnects: 1,
         output_restarts: 1,
+        active_sources: 2,
+        frames_mixed: 144_000,
+        silence_frames_after_exit: 0,
+        exit_flushes: 1,
+        post_exit_silent: false,
     };
     let src0 = Some(GapSource {
         owner: Source::Guest(Binding {

@@ -726,6 +726,13 @@ pub struct OpaqueShaderHandle {
     nonce: u64,
 }
 
+impl OpaqueShaderHandle {
+    /// Returns the non-zero numeric handle ID without exposing the internal anti-forgery nonce.
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+}
+
 impl fmt::Debug for OpaqueShaderHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "OpaqueShaderHandle({})", self.id)
@@ -1305,6 +1312,52 @@ impl<P> ShaderHandleRegistry<P> {
         reclaimed
     }
 
+    fn invalidate_shadowed_handles(
+        &mut self,
+        scope: ShaderPackScope,
+        owner: SurfaceScope,
+        bytes: &[u8],
+        header: CrnpHeader,
+    ) -> Vec<(ShaderHandleAttribution, P)> {
+        let is_shadowed =
+            |attr_scope: ShaderPackScope, attr_owner: SurfaceScope, key: CrnpStageKey| -> bool {
+                let owner_matches = match owner {
+                    SurfaceScope::Global => true,
+                    SurfaceScope::Surface(_) => attr_owner == owner,
+                };
+                if !owner_matches || (attr_scope as u8) > (scope as u8) {
+                    return false;
+                }
+                if header.version == 1 {
+                    return true;
+                }
+                lookup_crnp_key_parsed(bytes, header, key).is_some()
+            };
+        let mut reclaimed = Vec::new();
+        self.take_handle_if(
+            |entry| {
+                is_shadowed(
+                    entry.attr.scope,
+                    entry.attr.owner_surface,
+                    CrnpStageKey {
+                        source_hash: entry.attr.source_hash,
+                        overrides_hash: entry.attr.overrides_hash,
+                        entry_hash: entry.attr.entry_hash,
+                    },
+                )
+            },
+            &mut reclaimed,
+        );
+        let handles = &self.handles;
+        self.stage_cache.retain(|k, cache_owner, h| {
+            let Some(entry) = slot_get_handle(handles, h) else {
+                return false;
+            };
+            !is_shadowed(entry.attr.scope, cache_owner, k.crnp_stage_key())
+        });
+        reclaimed
+    }
+
     /// Replaces the `Base` scope shader pack, populating `expected_compiler_id` from a pinned
     /// `CRNP` v2 pack when not yet pinned, or rejecting mismatched packs fail-closed once pinned.
     pub fn load_base_pack(
@@ -1375,7 +1428,7 @@ impl<P> ShaderHandleRegistry<P> {
             entry_count: header.entry_count,
             bytes: bytes.to_vec(),
         });
-        let reclaimed = self.invalidate_scope_owner_handles(scope, owner);
+        let reclaimed = self.invalidate_shadowed_handles(scope, owner, bytes, header);
         Ok((id, header.entry_count, reclaimed))
     }
 
@@ -1746,6 +1799,26 @@ impl<P> ShaderHandleRegistry<P> {
             .get_handle(handle)
             .ok_or(ShaderRegistryError::InvalidOrRevokedHandle)?;
         self.authorize_entry(entry, requester)
+    }
+
+    /// Resolves a numeric handle ID minted for `requester` in O(1) into its unforgeable
+    /// [`OpaqueShaderHandle`], enforcing surface ownership, active SM, and pinned compiler ID.
+    #[inline]
+    pub fn lookup_owned_handle(
+        &self,
+        handle_id: u64,
+        requester: SurfaceScope,
+    ) -> Result<(OpaqueShaderHandle, &ShaderHandleAttribution, &P), ShaderRegistryError> {
+        if handle_id == 0 {
+            return Err(ShaderRegistryError::InvalidOrRevokedHandle);
+        }
+        let slot_idx = (handle_id & SLOT_INDEX_MASK) as usize;
+        let entry = match self.handles.get(slot_idx) {
+            Some(HandleSlot::Occupied(entry)) if entry.handle.id == handle_id => entry,
+            _ => return Err(ShaderRegistryError::InvalidOrRevokedHandle),
+        };
+        let (attr, payload) = self.authorize_entry(entry, requester)?;
+        Ok((entry.handle, attr, payload))
     }
 
     /// Revokes every session pack, cache mapping, and minted shader handle belonging to

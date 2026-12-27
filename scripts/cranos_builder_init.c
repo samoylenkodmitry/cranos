@@ -462,10 +462,26 @@ static void send_all_writes(void) {
     puts_raw(ALWAYS "FILES_LEFT\n");
 }
 
+static int is_intel_cpu(void) {
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return ebx == 0x756e6547U; /* "Genu" from "GenuineIntel" */
+}
+
+static long hypercall(long nr, long a1, long a2) {
+    register long rax __asm__("rax") = nr;
+    register long rbx __asm__("rbx") = a1;
+    register long rcx __asm__("rcx") = a2;
+    if (is_intel_cpu()) {
+        __asm__ volatile("vmcall" : "+a"(rax) : "b"(rbx), "c"(rcx) : "memory");
+    } else {
+        __asm__ volatile("vmmcall" : "+a"(rax) : "b"(rbx), "c"(rcx) : "memory");
+    }
+    return rax;
+}
+
 static void shutdown_vm(long code) {
-    register long rax __asm__("rax") = (long)HC_SHUTDOWN;
-    register long rbx __asm__("rbx") = code;
-    __asm__ volatile("vmmcall" : "+a"(rax) : "b"(rbx) : "memory");
+    (void)hypercall((long)HC_SHUTDOWN, code, 0L);
     sc1(SYS_exit, code);
     for (;;) __asm__ volatile("hlt");
 }
@@ -483,7 +499,7 @@ static int run(char *argv[], const char *home_env, const char *log_path) {
             }
         }
         char *envp[] = {
-            "PATH=/mnt/rust/bin:/usr/bin:/bin",
+            "PATH=/mnt/rust/bin:/usr/local/bin:/usr/bin:/bin",
             "LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib",
             (char *)home_env,
             "TMPDIR=/tmp",
@@ -523,8 +539,7 @@ void _start(void) {
     puts_raw("CRANOS_BUILDER_INIT\n");
     // Set the application clock before mounting any writable filesystem.
     // Older hosts and non-application workspaces can decline the request.
-    long utc = HC_CLOCK;
-    __asm__ volatile("vmmcall" : "+a"(utc) : "b"(0L), "c"(0L) : "memory");
+    long utc = hypercall((long)HC_CLOCK, 0L, 0L);
     if (utc > 0) {
         long now[2] = {utc, 0};
         sc2(SYS_clock_settime, 0, (long)now);

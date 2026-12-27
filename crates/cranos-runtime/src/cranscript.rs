@@ -69,6 +69,7 @@ pub const COMPOSE_CONTROL_CONSTRUCTORS: &[&str] = &[
     "Switch",
     "Checkbox",
     "Canvas",
+    "ShaderRect",
     "LazyColumn",
 ];
 
@@ -3998,6 +3999,39 @@ impl HostedEffectProvider for HeadlessCranScriptProvider<'_> {
                     None,
                 );
                 self.draws.push(cl);
+                Ok(Val::Null)
+            }
+            "ShaderRect" => {
+                if !self.in_compose {
+                    return EffectDispatch::Handled(Err(String::from(
+                        "ShaderRect is only valid during composition",
+                    )));
+                }
+                let handle_arg = if args.len() >= 2 {
+                    args.get(1)
+                } else {
+                    args.first()
+                };
+                let handle_id = match handle_arg.and_then(|v| v.as_i64().ok()) {
+                    Some(v) if v > 0 => v as u64,
+                    _ => {
+                        return EffectDispatch::Handled(Err(String::from(
+                            "ShaderRect(modifier?, handle_id) requires a positive integer shader handle",
+                        )));
+                    }
+                };
+                self.node_count += 1;
+                let hint = self.mod_hint_in_args(args);
+                let mut label = String::with_capacity(32);
+                write_prefixed_u64_into(&mut label, "ShaderRect#", handle_id);
+                let _ = self.place_semantic(
+                    SemanticRole::Canvas,
+                    label,
+                    (160.0, 120.0),
+                    hint,
+                    false,
+                    None,
+                );
                 Ok(Val::Null)
             }
             "LazyColumn" => {

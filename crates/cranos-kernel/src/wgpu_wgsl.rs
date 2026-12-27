@@ -18,11 +18,17 @@ use naga::{
     Statement, StorageAccess, TypeInner,
 };
 
+#[path = "wgpu_naga_eval.rs"]
+mod naga_eval;
+
+pub(super) use naga_eval::CompiledFragmentShadow;
+
 #[derive(Clone, Debug)]
 pub(super) struct SpirvLowering {
     pub spirv: Vec<u8>,
     pub naga_hash: u64,
     pub uniform_bytes: usize,
+    pub shadow_frag: Option<CompiledFragmentShadow>,
 }
 
 const fn to_naga_stage(stage: ShaderStage) -> NagaStage {
@@ -305,10 +311,16 @@ pub(super) fn compile_wgsl_to_spirv(
     let spirv = cranos_runtime::wgpu_batch::encode_spirv_words_le(&words);
 
     let _ = validate_spirv_binary(&spirv, Some(stage), Some(entry), policy)?;
+    let shadow_frag = if stage == ShaderStage::Fragment {
+        CompiledFragmentShadow::from_module(eff_mod.into_owned(), entry, source)
+    } else {
+        None
+    };
     Ok(SpirvLowering {
         spirv,
         naga_hash,
         uniform_bytes,
+        shadow_frag,
     })
 }
 

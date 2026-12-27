@@ -1282,6 +1282,58 @@ pub fn select_named_output<'a>(files: &'a [File], name: &str) -> Result<&'a [u8]
         .ok_or("declared builder output missing")
 }
 
+fn is_safe_crws_entry_path(path: &str) -> bool {
+    if path.is_empty() || path.len() >= 232 || path.starts_with('/') || path.as_bytes().contains(&0)
+    {
+        return false;
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == ".." || seg == "." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Packs validated `(path, data)` entries into a raw `CRWS0001` workspace buffer without
+/// allocating, returning total bytes written on success.
+pub fn pack_workspace_into(
+    files: &[(&str, &[u8])],
+    disk: &mut [u8],
+) -> Result<usize, &'static str> {
+    if disk.len() < 12 {
+        return Err("workspace disk too small");
+    }
+    if files.len() > 128 {
+        return Err("workspace exceeds 128 input files");
+    }
+    disk[..8].copy_from_slice(b"CRWS0001");
+    disk[8..12].copy_from_slice(&(files.len() as u32).to_le_bytes());
+    let mut pos = 12usize;
+    for &(rel, data) in files {
+        if !is_safe_crws_entry_path(rel) {
+            return Err("unsafe workspace input path");
+        }
+        let pb = rel.as_bytes();
+        let need = 8usize
+            .checked_add(pb.len())
+            .and_then(|n| n.checked_add(data.len()))
+            .ok_or("workspace size overflow")?;
+        let end = pos.checked_add(need).ok_or("workspace size overflow")?;
+        if end > disk.len() {
+            return Err("workspace exceeds disk capacity");
+        }
+        disk[pos..pos + 4].copy_from_slice(&(pb.len() as u32).to_le_bytes());
+        disk[pos + 4..pos + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        pos += 8;
+        disk[pos..pos + pb.len()].copy_from_slice(pb);
+        pos += pb.len();
+        disk[pos..pos + data.len()].copy_from_slice(data);
+        pos += data.len();
+    }
+    Ok(pos)
+}
+
 /// Validates and streams all `(path, data)` files from a `CRWS0001` workspace buffer without
 /// allocating `Vec<File>` or copying entry payloads.
 pub fn scan_workspace_entries<'a, F>(disk: &'a [u8], mut on_file: F) -> Result<(), &'static str>

@@ -19,6 +19,9 @@ pub const CRNV_MAGIC: u32 = 0x564E_5243;
 /// Domain separation prefix mixed into canonical structural Naga IR module hashes.
 pub const NAGA_HASH_DOMAIN: &[u8] = b"CRNP_NAGA_V1\0";
 
+/// Domain separation prefix for repo-pinned Mesa NAK compiler provenance digests.
+pub const NAK_COMPILER_PIN_DOMAIN: &[u8] = b"CRANOS_MESA_NAK_PIN_V1\0";
+
 const FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3;
 const HANDLE_MIX_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -32,6 +35,48 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(FNV1A_PRIME);
     }
     h
+}
+
+/// Extracts the pinned `MESA_VER` string from `scripts/build_nak_compiler.sh` (e.g. `"26.0.1"`).
+pub fn parse_pinned_mesa_version(build_nak_script: &str) -> Option<&str> {
+    for line in build_nak_script.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("MESA_VER=") {
+            let unquoted = rest.trim_matches('"').trim_matches('\'');
+            let ver = if let Some(after_default) = unquoted.split_once(":-") {
+                after_default.1.trim_end_matches('}')
+            } else {
+                unquoted
+            };
+            let ver = ver.trim();
+            if !ver.is_empty() {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
+/// Computes the deterministic non-zero pinned Mesa NAK compiler ID from the repository's
+/// pinned `MESA_VER` and `scripts/cranos_nak_compile.c` source bytes.
+///
+/// Matches `crates/cranos-kernel/build.rs::pinned_compiler_id` and
+/// `scripts/compile_cranpose_shaders.py::resolve_compiler_id` bit-for-bit when no external
+/// `CRANOS_NAK_COMPILE` executable path is supplied.
+pub fn pinned_nak_provenance_compiler_id(mesa_ver: &str, compiler_c_src: &[u8]) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    for chunk in [
+        NAK_COMPILER_PIN_DOMAIN,
+        mesa_ver.trim().as_bytes(),
+        b"\0",
+        compiler_c_src,
+    ] {
+        for &b in chunk {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV1A_PRIME);
+        }
+    }
+    if h == 0 { 1 } else { h }
 }
 
 /// Computes the canonical digest for a WGSL shader source string.

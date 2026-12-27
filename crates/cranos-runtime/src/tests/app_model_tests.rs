@@ -238,6 +238,11 @@ fn only_the_tools_of_cranos_stay_out_of_the_list_of_programs() {
             "Notes + Tasks"
         ]
     );
+    // The other programs keep the numbers that they had without the calculator and Wine.
+    let others: Vec<Entry> = entries.into_iter().filter(|entry| !matches!(entry.program(), "calc" | "wine")).collect();
+    let (_, without) = synthesize_from_linux_entries(&others);
+    let ids = |apps: &[AppRecord]| apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&without), ids(&apps[2..]));
 }
 
 #[test]

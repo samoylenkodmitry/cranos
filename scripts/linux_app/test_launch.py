@@ -2677,7 +2677,7 @@ done"""
 
     def test_ctl_fifo_app_order_and_pid_updates_parity_with_session_sh(self) -> None:
         # Both session.sh and cranos_init must exclude internal scripts, sort remaining apps
-        # lexicographically (1=aapp, 2=mapp, 3=zapp; 0=initial mapp), ignore invalid ctl lines,
+        # lexicographically (1=aapp, 2=mapp, 3=wine; 0=initial mapp), ignore invalid ctl lines,
         # and update cranos-app.pid across every reopen.
         results: dict[str, tuple[list[str], list[str], bool]] = {}
         driver_script = (
@@ -2709,7 +2709,7 @@ done"""
         )
         clients = {
             "mapp": driver_script,
-            "zapp": "printf 'zapp:%s\\n' \"$$\" >> /tmp/launch.log\n",
+            "wine": "printf 'wine:%s\\n' \"$$\" >> /tmp/launch.log\n",
             "aapp": "printf 'aapp:%s\\n' \"$$\" >> /tmp/launch.log\n",
             "shared": "printf 'BAD_SHARED\\n' >> /tmp/launch.log\n",
             "pkgbuilder": "printf 'BAD_PB\\n' >> /tmp/launch.log\n",
@@ -2726,7 +2726,7 @@ done"""
             pid_file_seen = (root / "pids.log").read_text(encoding="utf-8").splitlines()
             x11_pid_ok = (root / "cranos-x11.pid").read_text(encoding="utf-8").strip().isdigit()
             results[runner] = (names, spawned_pids, x11_pid_ok)
-            self.assertEqual(names, ["mapp", "aapp", "mapp", "zapp", "mapp"], (runner, entries))
+            self.assertEqual(names, ["mapp", "aapp", "mapp", "wine", "mapp"], (runner, entries))
             # Every reopened app's PID must have been written to cranos-app.pid.
             for p in spawned_pids[1:]:
                 self.assertIn(p, pid_file_seen, (runner, spawned_pids, pid_file_seen))

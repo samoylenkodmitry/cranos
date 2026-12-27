@@ -1686,35 +1686,64 @@ pub fn decode_ledger_into(
         ));
     }
 
-    out.receipts.clear();
     out.next_receipt_id = next_receipt_id;
     let mut prev_id = 0u64;
+    let mut written = 0usize;
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if out.receipts.len() >= MAX_LEDGER_ENTRIES {
+        if written >= MAX_LEDGER_ENTRIES {
             out.receipts.clear();
             return Err(CapturePipelineError::CorruptLedger(
                 "receipt count exceeds MAX_LEDGER_ENTRIES",
             ));
         }
-        let r = match decode_receipt_line(line, next_receipt_id) {
-            Ok(r) => r,
-            Err(e) => {
-                out.receipts.clear();
-                return Err(e);
+        let r_id = if let Some(slot) = out.receipts.get_mut(written) {
+            match decode_receipt_line_into(line, next_receipt_id, slot) {
+                Ok(()) => slot.id,
+                Err(e) => {
+                    out.receipts.clear();
+                    return Err(e);
+                }
+            }
+        } else {
+            let mut slot = CaptureReceipt {
+                id: 0,
+                kind: CaptureArtifactKind::ScreenshotPng,
+                source_summary: String::new(),
+                canonical_path: String::new(),
+                width: 0,
+                height: 0,
+                duration_ms: 0,
+                bytes: 0,
+                sha256_hex: String::new(),
+                redacted_regions: 0,
+                audio_mix: None,
+                stop_reason: None,
+            };
+            match decode_receipt_line_into(line, next_receipt_id, &mut slot) {
+                Ok(()) => {
+                    let id = slot.id;
+                    out.receipts.push(slot);
+                    id
+                }
+                Err(e) => {
+                    out.receipts.clear();
+                    return Err(e);
+                }
             }
         };
-        if r.id <= prev_id {
+        if r_id <= prev_id {
             out.receipts.clear();
             return Err(CapturePipelineError::CorruptLedger(
                 "receipt ids must be strictly increasing",
             ));
         }
-        prev_id = r.id;
-        out.receipts.push(r);
+        prev_id = r_id;
+        written += 1;
     }
+    out.receipts.truncate(written);
     Ok(())
 }
 
@@ -2174,18 +2203,22 @@ fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipeline
     Ok(out)
 }
 
-fn canonicalize_strict_capture_path_owned(owned: String) -> Result<String, CapturePipelineError> {
-    validate_strict_capture_path_raw(&owned)?;
-    if is_already_canonical_capture_path(&owned) {
-        return Ok(owned);
+fn canonicalize_strict_capture_path_in_place(buf: &mut String) -> Result<(), CapturePipelineError> {
+    validate_strict_capture_path_raw(buf)?;
+    if is_already_canonical_capture_path(buf) {
+        return Ok(());
     }
-    canonicalize_strict_capture_path(&owned)
+    let normalized = canonicalize_strict_capture_path(buf)?;
+    buf.clear();
+    buf.push_str(&normalized);
+    Ok(())
 }
 
-fn decode_receipt_line(
+fn decode_receipt_line_into(
     line: &str,
     next_receipt_id: u64,
-) -> Result<CaptureReceipt, CapturePipelineError> {
+    out: &mut CaptureReceipt,
+) -> Result<(), CapturePipelineError> {
     let mut fields = line.split(' ');
     let mut next_field = || {
         fields.next().ok_or(CapturePipelineError::CorruptLedger(
@@ -2225,13 +2258,6 @@ fn decode_receipt_line(
     }
     let kind = CaptureArtifactKind::parse(f2)
         .ok_or(CapturePipelineError::CorruptLedger("unknown artifact kind"))?;
-    let source_summary = percent_decode(f3)?;
-    let canonical_path = canonicalize_strict_capture_path_owned(percent_decode(f4)?)?;
-    if canonical_path == "/" {
-        return Err(CapturePipelineError::CorruptLedger(
-            "receipt path cannot be '/'",
-        ));
-    }
     let width = f5
         .parse::<u32>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid width"))?;
@@ -2257,7 +2283,6 @@ fn decode_receipt_line(
     if f9.len() != 64 || !f9.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(CapturePipelineError::CorruptLedger("invalid sha256 hex"));
     }
-    let sha256_hex = String::from(f9);
     let redacted_regions = f10
         .parse::<usize>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid redacted_regions"))?;
@@ -2277,20 +2302,27 @@ fn decode_receipt_line(
                 .ok_or(CapturePipelineError::CorruptLedger("unknown stop_reason"))?,
         )
     };
-    Ok(CaptureReceipt {
-        id,
-        kind,
-        source_summary,
-        canonical_path,
-        width,
-        height,
-        duration_ms,
-        bytes,
-        sha256_hex,
-        redacted_regions,
-        audio_mix,
-        stop_reason,
-    })
+
+    percent_decode_into(f3, &mut out.source_summary)?;
+    percent_decode_into(f4, &mut out.canonical_path)?;
+    canonicalize_strict_capture_path_in_place(&mut out.canonical_path)?;
+    if out.canonical_path == "/" {
+        return Err(CapturePipelineError::CorruptLedger(
+            "receipt path cannot be '/'",
+        ));
+    }
+    out.sha256_hex.clear();
+    out.sha256_hex.push_str(f9);
+    out.id = id;
+    out.kind = kind;
+    out.width = width;
+    out.height = height;
+    out.duration_ms = duration_ms;
+    out.bytes = bytes;
+    out.redacted_regions = redacted_regions;
+    out.audio_mix = audio_mix;
+    out.stop_reason = stop_reason;
+    Ok(())
 }
 
 fn sha256_hex_slice(bytes: &[u8]) -> String {
@@ -2322,15 +2354,19 @@ fn write_percent_encoded(out: &mut String, raw: &str) {
     }
 }
 
-fn percent_decode(raw: &str) -> Result<String, CapturePipelineError> {
+fn percent_decode_into(raw: &str, out: &mut String) -> Result<(), CapturePipelineError> {
+    out.clear();
     let bytes = raw.as_bytes();
     if !bytes.contains(&b'%') {
-        return Ok(String::from(raw));
+        out.push_str(raw);
+        return Ok(());
     }
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut stack = [0u8; 256];
+    let mut heap: Vec<u8> = Vec::new();
+    let mut stack_len = 0usize;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
+        let byte = if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
                 return Err(CapturePipelineError::CorruptLedger(
                     "truncated percent escape",
@@ -2338,14 +2374,33 @@ fn percent_decode(raw: &str) -> Result<String, CapturePipelineError> {
             }
             let hi = hex_nibble(bytes[i + 1])?;
             let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
             i += 3;
+            (hi << 4) | lo
         } else {
-            out.push(bytes[i]);
+            let b = bytes[i];
             i += 1;
+            b
+        };
+        if !heap.is_empty() {
+            heap.push(byte);
+        } else if stack_len < stack.len() {
+            stack[stack_len] = byte;
+            stack_len += 1;
+        } else {
+            heap.reserve(bytes.len());
+            heap.extend_from_slice(&stack);
+            heap.push(byte);
         }
     }
-    String::from_utf8(out).map_err(|_| CapturePipelineError::CorruptLedger("invalid UTF-8 escape"))
+    let decoded_slice = if heap.is_empty() {
+        &stack[..stack_len]
+    } else {
+        heap.as_slice()
+    };
+    let s = core::str::from_utf8(decoded_slice)
+        .map_err(|_| CapturePipelineError::CorruptLedger("invalid UTF-8 escape"))?;
+    out.push_str(s);
+    Ok(())
 }
 
 fn hex_nibble(b: u8) -> Result<u8, CapturePipelineError> {

@@ -856,6 +856,39 @@ impl FaultInjectingBootStore {
         self.firmware_reads_dead = false;
     }
 
+    /// Copies this ESP disk state into caller-owned `dst`, reusing `dst`'s existing file buffers
+    /// and skipping the immutable Recovery A payload copy when already identical (`0` steady-state
+    /// heap allocations). Clears volatile fault rules on `dst`.
+    pub fn snapshot_disk_into(&self, dst: &mut Self) {
+        if dst.recovery_image != self.recovery_image
+            || dst.recovery_bytes.len() != self.recovery_bytes.len()
+        {
+            dst.recovery_bytes.clear();
+            dst.recovery_bytes.extend_from_slice(&self.recovery_bytes);
+            dst.recovery_image = self.recovery_image;
+        }
+        for (dst_slot, src_slot) in dst.files.iter_mut().zip(self.files.iter()) {
+            match (dst_slot, src_slot) {
+                (Some(dst_vec), Some(src_vec)) => {
+                    dst_vec.clear();
+                    dst_vec.extend_from_slice(src_vec);
+                }
+                (slot @ None, Some(src_vec)) => {
+                    *slot = Some(src_vec.clone());
+                }
+                (slot, None) => {
+                    *slot = None;
+                }
+            }
+        }
+        dst.esp_mounted = self.esp_mounted;
+        dst.firmware_reads_dead = false;
+        dst.write_fault = None;
+        dst.debit_fault = None;
+        dst.write_count = self.write_count;
+        dst.power_cuts_injected = self.power_cuts_injected;
+    }
+
     /// Clones the full ESP state (clearing volatile faults) for branching power-loss sweeps.
     pub fn snapshot_disk(&self) -> Self {
         let mut copy = self.clone();
@@ -867,9 +900,13 @@ impl FaultInjectingBootStore {
 
     /// Transactional ESP file write reusing existing slot capacity on clean updates.
     pub fn write_file_copy(&mut self, target: EspFile, data: &[u8]) -> Result<(), StoreError> {
-        if self.write_fault.is_none()
-            && let Some(slot) = self.files[target.index()].as_mut()
-        {
+        let fault_matches = self.write_fault.is_some_and(|rule| {
+            rule.target.is_none_or(|t| t == target)
+                && rule
+                    .on_write_index
+                    .is_none_or(|idx| idx == self.write_count)
+        });
+        if !fault_matches && let Some(slot) = self.files[target.index()].as_mut() {
             self.write_count = self.write_count.saturating_add(1);
             slot.clear();
             slot.extend_from_slice(data);
@@ -927,7 +964,9 @@ impl FaultInjectingBootStore {
                     WriteFaultKind::PowerCutTruncate { keep_bytes } => {
                         self.power_cuts_injected = self.power_cuts_injected.saturating_add(1);
                         let keep = keep_bytes.min(data.len());
-                        self.files[target.index()] = Some(data[..keep].to_vec());
+                        let mut torn = data;
+                        torn.truncate(keep);
+                        self.files[target.index()] = Some(torn);
                         return Err(StoreError::PowerLoss);
                     }
                     WriteFaultKind::PowerCutCorruptPrefix {
@@ -1191,6 +1230,17 @@ impl UpdateMachine {
         Ok(Self::from_store(FaultInjectingBootStore::new(
             recovery_elf,
         )?))
+    }
+
+    /// Resets this machine from `src`, reusing all ESP file and `history` `Vec` buffers with zero
+    /// steady-state heap allocations across branching power-loss and rollback simulations.
+    pub fn reset_from_store(&mut self, src: &FaultInjectingBootStore) {
+        src.snapshot_disk_into(&mut self.store);
+        self.watchdog = SimulatedI6300Esb::new();
+        self.explicit_watchdog_secs = 0;
+        self.trial_watchdog_secs = 0;
+        self.running = None;
+        self.history.clear();
     }
 
     /// Clears recorded boot history while preserving existing `history` vector capacity.
@@ -2282,8 +2332,9 @@ fn run_power_loss_matrix(
             free_bytes: MIN_IMAGE - 512,
         },
     ];
+    let mut m = clone_machine(base_gen10_disk);
     for (idx, kind) in elf_cuts.into_iter().enumerate() {
-        let mut m = clone_machine(base_gen10_disk);
+        m.reset_from_store(base_gen10_disk);
         m.store.arm_write_fault(WriteFaultRule {
             target: Some(EspFile::TrialImage),
             on_write_index: None,
@@ -2313,7 +2364,7 @@ fn run_power_loss_matrix(
         0usize, 1, 5, 6, 7, 8, 9, 10, 15, 22, 30, 45, 60, 80, 95, 101,
     ];
     for (idx, keep_bytes) in meta_keep_offsets.into_iter().enumerate() {
-        let mut m = clone_machine(base_gen10_disk);
+        m.reset_from_store(base_gen10_disk);
         m.store.arm_write_fault(WriteFaultRule {
             target: Some(EspFile::TrialMeta),
             on_write_index: None,
@@ -2351,7 +2402,7 @@ fn run_power_loss_matrix(
     .into_iter()
     .enumerate()
     {
-        let mut m = clone_machine(base_gen10_disk);
+        m.reset_from_store(base_gen10_disk);
         m.store.arm_write_fault(WriteFaultRule {
             target: Some(EspFile::TrialMeta),
             on_write_index: None,
@@ -2377,7 +2428,7 @@ fn run_power_loss_matrix(
     }
     // 20th case in Group B: power cut tearing mirrored tries (`1/2`) mid-debit on disk!
     {
-        let mut m = clone_machine(base_gen10_disk);
+        m.reset_from_store(base_gen10_disk);
         let _ = m.stage_and_arm_candidate(&cand11_elf, 2).expect("stage");
         m.store.arm_debit_fault(TrialDebitFault::PowerCutTornMirror);
         let out1 = m.boot();
@@ -2466,7 +2517,7 @@ fn run_power_loss_matrix(
         ),
     ] {
         for (idx, kind) in stable_payload_cuts.into_iter().enumerate() {
-            let mut m = clone_machine(disk);
+            m.reset_from_store(disk);
             let (active_bank, _) = m.newest_valid_stable().expect("active stable");
             let target_bank = 1 - active_bank;
             let _ = m.stage_and_arm_candidate(next_elf, 1).expect("stage");
@@ -2564,7 +2615,7 @@ fn run_power_loss_matrix(
         ),
     ] {
         for (idx, kind) in stable_meta_cuts.into_iter().enumerate() {
-            let mut m = clone_machine(disk);
+            m.reset_from_store(disk);
             let (active_bank, _) = m.newest_valid_stable().expect("active stable");
             let target_bank = 1 - active_bank;
             let _ = m.stage_and_arm_candidate(next_elf, 1).expect("stage");

@@ -2,8 +2,10 @@
 //! `crate::file_ops` changes the disks.
 
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -18,17 +20,21 @@ use cranos_runtime::compose_shell_files_hotpath::{
     write_search_index_title_into, write_suffixed_str_into, write_volume_numbered_name_into,
     write_volume_root_into, write_work_progress_detail_into,
 };
-use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target};
+use cranos_runtime::file_ops::downloads::{
+    self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target,
+};
 use cranos_runtime::file_ops::select::{Pick, Selection};
-use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files};
+use cranos_runtime::file_ops::{
+    Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files,
+};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     SidebarRootsCursor, files_last_name, first_sidebar_volume_root,
     write_block_volume_id_debug_into, write_files_place_tag_into,
 };
 use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
-    FilesRowRefBuf, files_ui_is_double_click, files_ui_item_kind_name,
-    files_ui_parent_crumb_index, files_ui_total_volume_slots,
+    FilesRowRefBuf, files_ui_is_double_click, files_ui_item_kind_name, files_ui_parent_crumb_index,
+    files_ui_total_volume_slots,
 };
 use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     files_ui_can_preview_selection, files_ui_hidden_count, files_ui_normalize_crumbs_in_place,
@@ -40,7 +46,9 @@ use cranos_runtime::ui_frame_hotpath::{
     full_path_cow, normalized_path_starts_with_root, path_matches_entry, write_prefixed_u64_into,
 };
 use cranos_shell::controls::{Action, ButtonKind};
-use cranos_shell::files::{Browser, BrowserView, Hit, Item, Notice, OnRow, Place, Press, Preview, Search, crumbs, footer};
+use cranos_shell::files::{
+    Browser, BrowserView, Hit, Item, Notice, OnRow, Place, Press, Preview, Search, crumbs, footer,
+};
 use cranos_shell::icons::{FileKind, Symbol};
 use cranos_shell::menu::{Command, MenuItem};
 use cranpose::prelude::*;
@@ -57,12 +65,9 @@ use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiHandle, UiShared};
 use crate::ui_kit;
 
-/// Two clicks on one row within this time open it.
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
 const HISTORY: usize = 64;
-/// A shorter change shows no bar.
 const SHOW_WORK_NS: u64 = 400_000_000;
-/// Time between two looks at the facts that change without the window.
 const SETTLE_NS: u64 = 500_000_000;
 const DEFAULT_PATH: &str = "vol0:/";
 
@@ -101,24 +106,18 @@ pub enum FilesSearch {
     NoIndex,
 }
 
-/// Text above the list that waits for the person.
 #[derive(Clone, PartialEq)]
 enum Bar {
-    /// The Trash loses this number of items for good.
     Delete(usize),
-    /// The target folder has some of the names already. The text says which.
-    Taken(Change, String),
+    Taken(Box<Change>, String),
     Said(String),
 }
 
-/// Place of the folder on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Level {
     #[default]
     Folder,
-    /// The items of the Trash.
     Trash,
-    /// A folder that lies in the Trash.
     InTrash,
 }
 
@@ -130,24 +129,17 @@ pub struct FilesUiState {
     /// Row of the last click. The preview shows it when it is the only selected row.
     pub selected_path: String,
     selection: Selection,
-    /// Name of the row that the person renames, and the new text.
     rename: Option<(String, String)>,
     level: Level,
     bar: Option<Bar>,
-    /// Items that wait for Paste. A cut item stays in its folder until then.
     clip: Option<(Way, Vec<Seen>)>,
-    /// The change that runs for some time already.
     work: Option<Running>,
-    /// Change that runs, and the time when the window saw it first.
     work_since: (u64, u64),
-    /// Reason why nobody can change files on this disk.
     closed: Option<String>,
     downloads: Vec<DownloadsRow>,
-    /// `storage-service` made the list.
+    downloads_gen: u64,
     live: bool,
-    /// Last change that this window started.
     waits: Option<u64>,
-    /// Rows that the next list selects. The person names the first one when the flag is set.
     next: Option<(Vec<String>, bool)>,
     pub intent_resolution: Option<IntentResolution>,
     pub preview_path: String,
@@ -162,7 +154,6 @@ pub struct FilesUiState {
     pub status: String,
     back: Vec<String>,
     forward: Vec<String>,
-    /// Row and time of the last click.
     last_click: Option<(String, u64)>,
 }
 
@@ -182,6 +173,7 @@ impl Default for FilesUiState {
             work_since: (0, 0),
             closed: None,
             downloads: Vec::new(),
+            downloads_gen: 0,
             live: false,
             waits: None,
             next: None,
@@ -208,7 +200,6 @@ pub enum Step {
 }
 
 impl FilesUiState {
-    /// The window showed no folder yet.
     fn is_new(&self) -> bool {
         self.entries.is_empty() && self.current_path == DEFAULT_PATH
     }
@@ -254,36 +245,49 @@ impl FilesUiState {
         self.preview_text.clear();
     }
 
-    /// Finds out what the person can do in this folder.
     fn locate(&mut self) {
-        let place = self.place();
-        self.level = place.as_ref().map_or(Level::Folder, |place| {
-            let trash = trash_files(place.vol());
-            match trash.holds(place) {
-                true if trash == *place => Level::Trash,
-                true => Level::InTrash,
-                false => Level::Folder,
+        let parsed = DiskPlace::parse(&full_path(&self.current_path));
+        match parsed {
+            Ok(place) => {
+                let trash = trash_files(place.vol());
+                self.level = if trash.holds(&place) {
+                    if trash == place {
+                        Level::Trash
+                    } else {
+                        Level::InTrash
+                    }
+                } else {
+                    Level::Folder
+                };
+                self.live = crate::storage_bridge::active_service_vol(place.vol()).is_some();
+                self.closed = file_ops::closed(place.vol());
             }
-        });
-        self.live = place.as_ref().is_some_and(|place| crate::storage_bridge::active_service_vol(place.vol()).is_some());
-        self.closed = match DiskPlace::parse(&full_path(&self.current_path)) {
-            Ok(place) => file_ops::closed(place.vol()),
-            Err(why) => Some(why),
-        };
+            Err(why) => {
+                self.level = Level::Folder;
+                self.live = false;
+                self.closed = Some(why);
+            }
+        }
     }
 
-    /// Folder of the window on its disk.
     fn place(&self) -> Option<DiskPlace> {
         DiskPlace::parse(&full_path(&self.current_path)).ok()
     }
 
-    /// Shows a new list of the same folder. The selected rows stay selected.
-    fn refresh(&mut self, entries: Vec<FsDirEntry>) {
+    // Shows a new list of the same folder. The selected rows stay selected.
+    // Returns the visible row of the first newly-selected name and whether to enter inline rename.
+    fn refresh(&mut self, entries: Vec<FsDirEntry>) -> Option<(usize, bool)> {
         self.entries = entries.into();
         self.live = true;
-        if let Some((names, _)) = self.next.as_ref().filter(|(names, _)| !names.is_empty()) {
-            self.selection = Selection::many(names.clone());
-        }
+        let next_focus = self.next.take().and_then(|(names, rename)| {
+            let first_row = names
+                .first()
+                .and_then(|first| self.visible().position(|entry| entry.name == *first));
+            if !names.is_empty() {
+                self.selection = Selection::many(names);
+            }
+            first_row.map(|row| (row, rename))
+        });
         self.change_selection(|selection, rows| selection.keep(rows));
         let there = |name: &str| self.entries.iter().any(|entry| entry.name == name);
         if self.rename.as_ref().is_some_and(|(name, _)| !there(name)) {
@@ -292,6 +296,7 @@ impl FilesUiState {
         if !self.selection.has(last_name(&self.selected_path)) {
             self.forget_preview();
         }
+        next_focus
     }
 
     fn change_selection<T>(&mut self, change: impl FnOnce(&mut Selection, &[&str]) -> T) -> T {
@@ -305,16 +310,17 @@ impl FilesUiState {
         result
     }
 
-    /// Follows a new selection. One row gets a preview. Returns the action that loads it.
     fn follow_selection(&mut self) -> Option<UiAction> {
         let path = self.selection.lead().map(|lead| {
-            let mut out = String::new();
+            let mut out = String::with_capacity(self.current_path.len() + 1 + lead.len());
             write_joined_path_into(&self.current_path, lead, &mut out);
             out
         });
         self.reading = false;
         match path {
-            Some(path) if self.selection.names().len() == 1 => return Some(UiAction::FilesSelect(path)),
+            Some(path) if self.selection.names().len() == 1 => {
+                return Some(UiAction::FilesSelect(path));
+            }
             path => {
                 self.forget_preview();
                 self.selected_path = path.unwrap_or_default();
@@ -323,20 +329,27 @@ impl FilesUiState {
         None
     }
 
-    /// The selected items in the form that a change checks again.
     fn chosen(&self) -> Vec<Seen> {
-        let Some(folder) = self.place() else { return Vec::new() };
-        self.visible()
-            .filter(|entry| self.selection.has(&entry.name))
-            .map(|entry| Seen {
-                place: folder.child(&entry.name),
-                is_dir: Some(entry.is_dir),
-                size: (!entry.is_dir && !self.live).then_some(entry.size),
-            })
-            .collect()
+        let count = self.selection.names().len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(folder) = self.place() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(count);
+        for entry in self.visible() {
+            if self.selection.has(&entry.name) {
+                out.push(Seen {
+                    place: folder.child(&entry.name),
+                    is_dir: Some(entry.is_dir),
+                    size: (!entry.is_dir && !self.live).then_some(entry.size),
+                });
+            }
+        }
+        out
     }
 
-    /// Hands a change to the disk.
     fn begin(&mut self, change: Change) {
         self.status.clear();
         self.bar = None;
@@ -351,14 +364,18 @@ impl FilesUiState {
         self.rename.as_mut().map(|(_, text)| text)
     }
 
-    /// Ends the typing. The row gets its new name.
     fn finish_name(&mut self) {
-        let Some((name, new)) = self.rename.take() else { return };
-        let item = self.place().zip(self.entries.iter().find(|entry| entry.name == name)).map(|(folder, entry)| Seen {
-            place: folder.child(&name),
-            is_dir: Some(entry.is_dir),
-            size: (!entry.is_dir && !self.live).then_some(entry.size),
-        });
+        let Some((name, new)) = self.rename.take() else {
+            return;
+        };
+        let item = self
+            .place()
+            .zip(self.entries.iter().find(|entry| entry.name == name))
+            .map(|(folder, entry)| Seen {
+                place: folder.child(&name),
+                is_dir: Some(entry.is_dir),
+                size: (!entry.is_dir && !self.live).then_some(entry.size),
+            });
         if let Some(item) = item.filter(|_| new != name && !new.trim().is_empty()) {
             self.begin(Change::Rename { item, name: new });
         }
@@ -386,7 +403,7 @@ impl FilesUiState {
     }
 
     fn path_of(&self, entry: &FsDirEntry) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.current_path.len() + 1 + entry.name.len());
         write_joined_path_into(&self.current_path, &entry.name, &mut out);
         out
     }
@@ -394,7 +411,9 @@ impl FilesUiState {
     fn visible(&self) -> impl Iterator<Item = &FsDirEntry> {
         // Empty Trash deletes hidden files too, so the Trash shows them. The rest of a copy takes space.
         let all = self.show_hidden || self.level == Level::Trash;
-        self.entries.iter().filter(move |e| all || !e.name.starts_with('.') || is_unfinished(&e.name))
+        self.entries
+            .iter()
+            .filter(move |e| all || !e.name.starts_with('.') || is_unfinished(&e.name))
     }
 
     /// Action that opens the selected row.
@@ -411,12 +430,10 @@ impl FilesUiState {
         Some(open_action(self.path_of(entry), entry.is_dir))
     }
 
-    /// True when this click is the second one on the row.
     fn second_click(&mut self, path: &str, now: u64) -> bool {
-        let second = self
-            .last_click
-            .as_ref()
-            .is_some_and(|(last, at)| files_ui_is_double_click(last, path, *at, now, DOUBLE_CLICK_NS));
+        let second = self.last_click.as_ref().is_some_and(|(last, at)| {
+            files_ui_is_double_click(last, path, *at, now, DOUBLE_CLICK_NS)
+        });
         if second {
             self.last_click = None;
         } else if let Some((buf, at)) = self.last_click.as_mut() {
@@ -431,29 +448,37 @@ impl FilesUiState {
 }
 
 fn open_action(path: String, is_dir: bool) -> UiAction {
-    if is_dir { UiAction::FilesNavigate(path) } else { UiAction::FilesOpen(path) }
+    if is_dir {
+        UiAction::FilesNavigate(path)
+    } else {
+        UiAction::FilesOpen(path)
+    }
 }
 
 /// The disks of the sidebar.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Disks {
-    /// Number of disks of each kind: Linux, Windows, CranOS storage, boot volume.
     inside: [usize; 4],
-    /// Changes with the rows of [`sticks::rows`].
     sticks: u32,
 }
 
 /// Disks that CranOS has found.
 pub fn disks(s: &UiShared) -> Disks {
-    Disks { inside: [s.ext4_count, s.ntfs_count, crate::fat32::data_count(), s.esp_count.min(1)], sticks: sticks::revision() }
+    Disks {
+        inside: [
+            s.ext4_count,
+            s.ntfs_count,
+            crate::fat32::data_count(),
+            s.esp_count.min(1),
+        ],
+        sticks: sticks::revision(),
+    }
 }
 
-/// Disk in the sidebar.
 struct Volume {
     root: String,
     name: String,
     symbol: Symbol,
-    /// The volume of a stick that a person can eject.
     eject: Option<String>,
 }
 
@@ -462,7 +487,6 @@ pub fn volume_name(root: &str) -> &'static str {
     volume_display_name(root)
 }
 
-/// Disks in the order of the sidebar.
 fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
     let [linux, windows, data, boot] = disks.inside;
     let mut out = Vec::with_capacity(files_ui_total_volume_slots(disks.inside, sticks.len()));
@@ -474,15 +498,20 @@ fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
     ] {
         let base = volume_name(kind);
         for index in 0..count {
-            let mut name = String::new();
+            let mut name = String::with_capacity(base.len() + 8);
             write_volume_numbered_name_into(base, count, index, &mut name);
-            let mut root = String::new();
+            let mut root = String::with_capacity(kind.len() + 8);
             write_volume_root_into(kind, index, &mut root);
-            out.push(Volume { root, name, symbol, eject: None });
+            out.push(Volume {
+                root,
+                name,
+                symbol,
+                eject: None,
+            });
         }
     }
     for row in sticks {
-        let mut root = String::new();
+        let mut root = String::with_capacity(row.vol.len() + 4);
         write_volume_root_into(&row.vol, 0, &mut root);
         out.push(Volume {
             root,
@@ -491,15 +520,20 @@ fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
             eject: (!row.ends).then_some(row.vol),
         });
     }
-    out.push(Volume { root: String::from("/ram"), name: String::from("Memory"), symbol: Symbol::Chip, eject: None });
+    out.push(Volume {
+        root: String::from("/ram"),
+        name: String::from("Memory"),
+        symbol: Symbol::Chip,
+        eject: None,
+    });
     out
 }
 
 /// The name and the folder of the volume `vol`, as the sidebar shows them.
 pub fn disk_of(disks: Disks, vol: &str) -> (String, String) {
     let sticks = sticks::rows();
-    let mut name = String::new();
-    let mut root = String::new();
+    let mut name = String::with_capacity(24);
+    let mut root = String::with_capacity(vol.len() + 4);
     resolve_disk_label_and_root_into(disks.inside, &sticks, vol, &mut name, &mut root);
     (name, root)
 }
@@ -527,12 +561,10 @@ pub fn load_first(s: &mut UiShared) {
     });
 }
 
-/// Full form of the short names `/data` and `/esp`, and one form for the two names of a stick.
 fn full_path(path: &str) -> Cow<'_, str> {
     full_path_cow(path, is_stick)
 }
 
-/// True when the folder above `path` can be read and has no entry with this name.
 fn is_missing(path: &str) -> bool {
     let parent = crate::desktop::parent_dir(path);
     if parent.trim_end_matches('/') == path.trim_end_matches('/') {
@@ -544,24 +576,37 @@ fn is_missing(path: &str) -> bool {
     }
 }
 
-/// Programs that keep their files, for the places with their downloads.
-fn programs() -> Vec<Program> {
-    crate::live_window::catalog()
-        .iter()
-        .filter_map(|entry| {
-            let home = match (&entry.home_dir, &entry.home) {
-                (Some(path), _) => Home::Folder(path.clone()),
-                (None, Some(id)) => {
-                    let mut text = String::with_capacity(72);
-                    write_block_volume_id_debug_into(*id, &mut text);
-                    Home::Volume(text)
-                }
-                (None, None) => return None,
-            };
-            Some(Program { label: entry.label.clone(), home })
-        })
-        .collect()
+fn programs_from_catalog(catalog: &[cranos_runtime::linux_app::Entry]) -> Vec<Program> {
+    let mut out = Vec::with_capacity(catalog.len());
+    for entry in catalog {
+        let home = match (&entry.home_dir, &entry.home) {
+            (Some(path), _) => Home::Folder(path.clone()),
+            (None, Some(id)) => {
+                let mut text = String::with_capacity(72);
+                write_block_volume_id_debug_into(*id, &mut text);
+                Home::Volume(text)
+            }
+            (None, None) => continue,
+        };
+        out.push(Program {
+            label: entry.label.clone(),
+            home,
+        });
+    }
+    out
 }
+
+struct DownloadsCache {
+    catalog: Option<Arc<[cranos_runtime::linux_app::Entry]>>,
+    rows: Vec<DownloadsRow>,
+    generation: u64,
+}
+
+static DOWNLOADS_CACHE: SpinMutex<DownloadsCache> = SpinMutex::new(DownloadsCache {
+    catalog: None,
+    rows: Vec::new(),
+    generation: 0,
+});
 
 fn kind_of(media: MediaType) -> FileKind {
     match media {
@@ -583,14 +628,17 @@ fn kind_of(media: MediaType) -> FileKind {
 }
 
 fn media_of(entry: &FsDirEntry) -> MediaType {
-    if entry.is_dir { MediaType::Directory } else { MediaType::detect(&entry.name, None) }
+    if entry.is_dir {
+        MediaType::Directory
+    } else {
+        MediaType::detect(&entry.name, None)
+    }
 }
 
 fn last_name(path: &str) -> &str {
     files_last_name(path)
 }
 
-/// Callback that changes the state of the window.
 fn edit(shared: &UiHandle, change: impl Fn(&mut UiShared) + 'static) -> Action {
     Action::new(ui_kit::edit(&shared.0, change))
 }
@@ -599,14 +647,17 @@ fn act(shared: &UiHandle, action: UiAction) -> Action {
     Action::new(ui_kit::act(&shared.0, action))
 }
 
-/// Opens a menu at the pointer.
 fn open_menu(shared: &UiHandle, items: impl Fn(&UiHandle) -> Vec<MenuItem> + 'static) -> Action {
     let shared = shared.clone();
     Action::new(move || ui_kit::open_menu(&shared.0, items(&shared)))
 }
 
-/// Menu line that closes the menu first.
-fn command(shared: &UiHandle, tag: &str, label: impl Into<String>, change: impl Fn(&mut UiShared) + 'static) -> Command {
+fn command(
+    shared: &UiHandle,
+    tag: &str,
+    label: impl Into<String>,
+    change: impl Fn(&mut UiShared) + 'static,
+) -> Command {
     let run = edit(shared, move |s| {
         s.desktop.close_popovers();
         change(s);
@@ -614,33 +665,53 @@ fn command(shared: &UiHandle, tag: &str, label: impl Into<String>, change: impl 
     Command::new(label, move || run.run()).tag(tag)
 }
 
-/// Apps that can open the selected file, and the choice of the app that always opens this kind.
-fn open_with(shared: &UiHandle, path: &str, found: &IntentResolution, has_model: bool) -> Vec<MenuItem> {
+fn open_with(
+    shared: &UiHandle,
+    path: &str,
+    found: &IntentResolution,
+    has_model: bool,
+) -> Vec<MenuItem> {
     let mut items = Vec::with_capacity(found.candidates.len() * 2 + 5);
     items.push(MenuItem::Title(String::from("Open With")));
     let mut tag = String::with_capacity(24);
     for (index, app) in found.candidates.iter().enumerate() {
-        let action = UiAction::FilesOpenWith { path: String::from(path), target: app.target.clone() };
+        let action = UiAction::FilesOpenWith {
+            path: String::from(path),
+            target: app.target.clone(),
+        };
         let usable = has_model || app.target != IntentTarget::Native(NativeHandler::AiChat);
         write_prefixed_u64_into(&mut tag, "files:with:", index as u64);
         items.push(
-            command(shared, &tag, app.label.clone(), move |s| s.actions.push(action.clone()))
-                .enabled(usable)
-                .into(),
+            command(shared, &tag, app.label.clone(), move |s| {
+                s.actions.push(action.clone())
+            })
+            .enabled(usable)
+            .into(),
         );
     }
     items.push(MenuItem::Separator);
-    let mut always_title = String::new();
-    write_quoted_field_error_into("Always Open ", found.media.category(), " Files With", &mut always_title);
+    let mut always_title = String::with_capacity(28 + found.media.category().len());
+    write_quoted_field_error_into(
+        "Always Open ",
+        found.media.category(),
+        " Files With",
+        &mut always_title,
+    );
     items.push(MenuItem::Title(always_title));
     let (media, verb) = (found.media, found.verb);
     for (index, app) in found.candidates.iter().enumerate() {
-        let action = UiAction::FilesSetDefault { media, verb, target: app.target.clone() };
+        let action = UiAction::FilesSetDefault {
+            media,
+            verb,
+            target: app.target.clone(),
+        };
         write_prefixed_u64_into(&mut tag, "files:always:", index as u64);
         items.push(
-            command(shared, &tag, app.label.clone(), move |s| s.actions.push(action.clone()))
-                .checked(app.is_default)
-                .into(),
+            command(shared, &tag, app.label.clone(), move |s| {
+                s.actions.push(action.clone())
+            })
+            .checked(app.is_default)
+            .into(),
         );
     }
     if found.is_user_override {
@@ -655,14 +726,12 @@ fn open_with(shared: &UiHandle, path: &str, found: &IntentResolution, has_model:
     items
 }
 
-/// Command with the number of its items, like "Copy 3 Items".
 fn with_count(command: &str, count: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(command.len() + 16);
     write_item_count_command_into(command, count, "", &mut out);
     out
 }
 
-/// Adds the reason to a block of commands that nobody can use.
 fn with_reason(mut items: Vec<MenuItem>, why: Option<String>) -> Vec<MenuItem> {
     if let Some(why) = why {
         items.push(MenuItem::Separator);
@@ -671,73 +740,145 @@ fn with_reason(mut items: Vec<MenuItem>, why: Option<String>) -> Vec<MenuItem> {
     items
 }
 
-/// Commands for the selected rows.
 fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
     let count = state.selection.names().len();
     // A place that is no disk of the service has no items for a change. The window knows the reason.
-    let places: Vec<DiskPlace> = state.chosen().into_iter().map(|item| item.place).collect();
-    let closed = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed(place.vol()));
-    let mut items = Vec::new();
+    let folder = state.place();
+    let mut places = Vec::with_capacity(if folder.is_some() { count } else { 0 });
+    if let Some(ref folder) = folder {
+        for entry in state.visible() {
+            if state.selection.has(&entry.name) {
+                places.push(folder.child(&entry.name));
+            }
+        }
+    }
+    let closed = places.first().map_or_else(
+        || state.closed.clone(),
+        |place| file_ops::closed(place.vol()),
+    );
+    let mut items = Vec::with_capacity(12);
     if let Some(open) = state.open_selected().filter(|_| count == 1) {
-        items.push(command(shared, "files:menu:open", "Open", move |s| s.actions.push(open.clone())).into());
+        items.push(
+            command(shared, "files:menu:open", "Open", move |s| {
+                s.actions.push(open.clone())
+            })
+            .into(),
+        );
         items.push(MenuItem::Separator);
     }
     match state.level {
         Level::Folder => {
-            let closed_here = closed.clone().or_else(|| state.place().and_then(|folder| file_ops::refuses_new(&folder)));
+            let closed_here_none =
+                closed.is_none() && folder.as_ref().and_then(file_ops::refuses_new).is_none();
             let why = closed.or_else(|| file_ops::refusal(&places));
             items.push(
-                command(shared, "files:menu:rename", "Rename", start_rename).hint("F2").enabled(why.is_none() && count == 1).into(),
+                command(shared, "files:menu:rename", "Rename", start_rename)
+                    .hint("F2")
+                    .enabled(why.is_none() && count == 1)
+                    .into(),
             );
-            let source = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed_source(place.vol()));
-            let copy = command(shared, "files:menu:copy", with_count("Copy", count), |s| keep(s, Way::Copy));
+            let source = places.first().map_or_else(
+                || state.closed.clone(),
+                |place| file_ops::closed_source(place.vol()),
+            );
+            let copy = command(shared, "files:menu:copy", with_count("Copy", count), |s| {
+                keep(s, Way::Copy)
+            });
             items.push(copy.hint("Ctrl+C").enabled(source.is_none()).into());
-            let cut = command(shared, "files:menu:cut", with_count("Cut", count), |s| keep(s, Way::Move));
-            items.push(cut.hint("Ctrl+X").enabled(why.is_none() && source.is_none()).into());
-            let double = command(shared, "files:menu:duplicate", with_count("Duplicate", count), duplicate);
-            items.push(double.hint("Ctrl+D").enabled(closed_here.is_none() && source.is_none()).into());
+            let cut = command(shared, "files:menu:cut", with_count("Cut", count), |s| {
+                keep(s, Way::Move)
+            });
+            items.push(
+                cut.hint("Ctrl+X")
+                    .enabled(why.is_none() && source.is_none())
+                    .into(),
+            );
+            let double = command(
+                shared,
+                "files:menu:duplicate",
+                with_count("Duplicate", count),
+                duplicate,
+            );
+            items.push(
+                double
+                    .hint("Ctrl+D")
+                    .enabled(closed_here_none && source.is_none())
+                    .into(),
+            );
             items.push(MenuItem::Separator);
-            let mut label = String::new();
+            let mut label = String::with_capacity(28);
             write_item_count_command_into("Move", count, " to Trash", &mut label);
-            items.push(command(shared, "files:menu:trash", label, move_to_trash).hint("Del").enabled(why.is_none()).into());
+            items.push(
+                command(shared, "files:menu:trash", label, move_to_trash)
+                    .hint("Del")
+                    .enabled(why.is_none())
+                    .into(),
+            );
             with_reason(items, why.or(source))
         }
         Level::Trash => {
             let label = with_count("Put Back", count);
-            items.push(command(shared, "files:menu:back", label, put_back).enabled(closed.is_none()).into());
+            items.push(
+                command(shared, "files:menu:back", label, put_back)
+                    .enabled(closed.is_none())
+                    .into(),
+            );
             items.push(empty_command(shared, closed.is_none()));
             with_reason(items, closed)
         }
-        Level::InTrash => with_reason(items, Some("Put back the whole folder from the Trash to change its files.".into())),
+        Level::InTrash => with_reason(
+            items,
+            Some("Put back the whole folder from the Trash to change its files.".into()),
+        ),
     }
 }
 
 fn empty_command(shared: &UiHandle, enabled: bool) -> MenuItem {
-    command(shared, "files:menu:empty", "Empty Trash...", ask_empty).enabled(enabled).into()
+    command(shared, "files:menu:empty", "Empty Trash...", ask_empty)
+        .enabled(enabled)
+        .into()
 }
 
-/// Commands for the folder, above the settings of the list.
 fn space_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
-    let mut items = match state.level {
+    let mut items = Vec::with_capacity(12);
+    match state.level {
         Level::Folder => {
             let folder = state.place();
             let why = match &folder {
-                Some(folder) => file_ops::closed(folder.vol()).or_else(|| file_ops::refuses_new(folder)),
+                Some(folder) => {
+                    file_ops::closed(folder.vol()).or_else(|| file_ops::refuses_new(folder))
+                }
                 None => state.closed.clone(),
             };
-            let new = command(shared, "files:menu:new", "New Folder", new_folder).hint("Ctrl+Shift+N").enabled(why.is_none());
+            let new = command(shared, "files:menu:new", "New Folder", new_folder)
+                .hint("Ctrl+Shift+N")
+                .enabled(why.is_none());
             let clip = state.clip.as_ref();
             let label = with_count("Paste", clip.map_or(0, |(_, items)| items.len()));
-            let paste = command(shared, "files:menu:paste", label, paste).hint("Ctrl+V").enabled(why.is_none() && clip.is_some());
-            with_reason(vec![new.into(), paste.into()], why)
+            let paste = command(shared, "files:menu:paste", label, paste)
+                .hint("Ctrl+V")
+                .enabled(why.is_none() && clip.is_some());
+            items.push(new.into());
+            items.push(paste.into());
+            items = with_reason(items, why);
         }
-        Level::Trash => with_reason(vec![empty_command(shared, state.closed.is_none() && !state.entries.is_empty())], state.closed.clone()),
-        Level::InTrash => Vec::new(),
-    };
+        Level::Trash => {
+            items.push(empty_command(
+                shared,
+                state.closed.is_none() && !state.entries.is_empty(),
+            ));
+            items = with_reason(items, state.closed.clone());
+        }
+        Level::InTrash => {}
+    }
     if !items.is_empty() {
         items.push(MenuItem::Separator);
     }
-    items.push(command(shared, "files:menu:all", "Select All", select_all).hint("Ctrl+A").into());
+    items.push(
+        command(shared, "files:menu:all", "Select All", select_all)
+            .hint("Ctrl+A")
+            .into(),
+    );
     items.extend(folder_menu(shared, state));
     items
 }
@@ -749,7 +890,6 @@ fn new_folder(s: &mut UiShared) {
     }
 }
 
-/// The selected items. In a folder that no disk of the service holds, the bar says why there are none.
 fn take_chosen(s: &mut UiShared) -> Vec<Seen> {
     let items = s.files.chosen();
     if items.is_empty() && !s.files.selection.names().is_empty() {
@@ -758,11 +898,11 @@ fn take_chosen(s: &mut UiShared) -> Vec<Seen> {
     items
 }
 
-/// Lets the person type a new name in the selected row.
 fn start_rename(s: &mut UiShared) {
     let chosen = take_chosen(s);
     let [item] = chosen.as_slice() else { return };
-    let why = file_ops::closed(item.place.vol()).or_else(|| file_ops::refusal(core::slice::from_ref(&item.place)));
+    let why = file_ops::closed(item.place.vol())
+        .or_else(|| file_ops::refusal(core::slice::from_ref(&item.place)));
     if let Some(why) = why {
         s.files.bar = Some(Bar::Said(why));
         return;
@@ -770,25 +910,32 @@ fn start_rename(s: &mut UiShared) {
     let name = item.place.name();
     s.files.rename = Some((name.into(), name.into()));
     s.desktop.active_input = InputTarget::FilesName;
-    s.field = (InputTarget::FilesName, names::selected(name, item.is_dir == Some(true)));
+    s.field = (
+        InputTarget::FilesName,
+        names::selected(name, item.is_dir == Some(true)),
+    );
     s.caret_visible = true;
 }
 
 fn move_to_trash(s: &mut UiShared) {
     let items = take_chosen(s);
     if !items.is_empty() {
-        s.files.begin(Change::Trash { items, date: file_ops::date() });
+        s.files.begin(Change::Trash {
+            items,
+            date: file_ops::date(),
+        });
     }
 }
 
-/// Keeps the selected items for Paste. The disk does not change yet.
 fn keep(s: &mut UiShared, way: Way) {
     let items = take_chosen(s);
     let Some(first) = items.first() else { return };
     let mut why = file_ops::closed_source(first.place.vol());
     if way == Way::Move {
         let places: Vec<DiskPlace> = items.iter().map(|item| item.place.clone()).collect();
-        why = why.or_else(|| file_ops::closed(first.place.vol())).or_else(|| file_ops::refusal(&places));
+        why = why
+            .or_else(|| file_ops::closed(first.place.vol()))
+            .or_else(|| file_ops::refusal(&places));
     }
     if let Some(why) = why {
         s.files.bar = Some(Bar::Said(why));
@@ -798,23 +945,39 @@ fn keep(s: &mut UiShared, way: Way) {
     s.files.clip = Some((way, items));
 }
 
-/// Puts the copied or cut items into the folder of the window.
 fn paste(s: &mut UiShared) {
-    let (Some((way, items)), Some(to)) = (s.files.clip.clone(), s.files.place()) else { return };
-    s.files.begin(Change::Transfer { items, to, way, clash: None, date: file_ops::date() });
+    let Some(to) = s.files.place() else { return };
+    let Some((way, items)) = s.files.clip.clone() else {
+        return;
+    };
+    s.files.begin(Change::Transfer {
+        items,
+        to,
+        way,
+        clash: None,
+        date: file_ops::date(),
+    });
 }
 
-/// Makes a second item beside each selected one.
 fn duplicate(s: &mut UiShared) {
-    let (items, Some(to)) = (take_chosen(s), s.files.place()) else { return };
+    let (items, Some(to)) = (take_chosen(s), s.files.place()) else {
+        return;
+    };
     if !items.is_empty() {
-        s.files.begin(Change::Transfer { items, to, way: Way::Copy, clash: None, date: file_ops::date() });
+        s.files.begin(Change::Transfer {
+            items,
+            to,
+            way: Way::Copy,
+            clash: None,
+            date: file_ops::date(),
+        });
     }
 }
 
-/// Buttons for a folder that has some of the names already.
 fn answers(change: &Change, shared: &UiHandle) -> Vec<(&'static str, String, ButtonKind, Action)> {
-    let Change::Transfer { items, .. } = change else { return Vec::new() };
+    let Change::Transfer { items, .. } = change else {
+        return Vec::new();
+    };
     let answer = |answer: Clash| {
         let mut change = change.clone();
         if let Change::Transfer { clash, .. } = &mut change {
@@ -822,13 +985,34 @@ fn answers(change: &Change, shared: &UiHandle) -> Vec<(&'static str, String, But
         }
         edit(shared, move |s| s.files.begin(change.clone()))
     };
-    let mut buttons = vec![("files:cancel", "Cancel".into(), ButtonKind::Normal, edit(shared, |s| s.files.bar = None))];
+    let mut buttons = Vec::with_capacity(4);
+    buttons.push((
+        "files:cancel",
+        "Cancel".into(),
+        ButtonKind::Normal,
+        edit(shared, |s| s.files.bar = None),
+    ));
     // Without the only item nothing is left to do. Cancel does the same.
     if items.len() > 1 {
-        buttons.push(("files:skip", "Skip".into(), ButtonKind::Normal, answer(Clash::Skip)));
+        buttons.push((
+            "files:skip",
+            "Skip".into(),
+            ButtonKind::Normal,
+            answer(Clash::Skip),
+        ));
     }
-    buttons.push(("files:replace", "Replace".into(), ButtonKind::Normal, answer(Clash::Replace)));
-    buttons.push(("files:both", "Keep Both".into(), ButtonKind::Primary, answer(Clash::KeepBoth)));
+    buttons.push((
+        "files:replace",
+        "Replace".into(),
+        ButtonKind::Normal,
+        answer(Clash::Replace),
+    ));
+    buttons.push((
+        "files:both",
+        "Keep Both".into(),
+        ButtonKind::Primary,
+        answer(Clash::KeepBoth),
+    ));
     buttons
 }
 
@@ -839,13 +1023,14 @@ fn put_back(s: &mut UiShared) {
     }
 }
 
-/// Asks before the items are gone.
 fn ask_empty(s: &mut UiShared) {
     s.files.bar = Some(Bar::Delete(s.files.entries.len()));
 }
 
 fn select_all(s: &mut UiShared) {
-    s.files.change_selection(|selection, rows| *selection = Selection::many(rows.iter().map(|name| String::from(*name))));
+    s.files.change_selection(|selection, rows| {
+        *selection = Selection::many(rows.iter().map(|name| String::from(*name)))
+    });
     let action = s.files.follow_selection();
     s.actions.extend(action);
 }
@@ -853,7 +1038,7 @@ fn select_all(s: &mut UiShared) {
 fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
     let index = match crate::search_index::stats() {
         Some(stats) => {
-            let mut title = String::new();
+            let mut title = String::with_capacity(32 + stats.root.len());
             write_search_index_title_into(stats.docs, &stats.root, &mut title);
             title
         }
@@ -861,7 +1046,8 @@ fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
     };
     let mode = |tag: &str, label: &str, mode: &'static str| -> MenuItem {
         command(shared, tag, label, move |s| {
-            s.files.search_mode = String::from(mode);
+            s.files.search_mode.clear();
+            s.files.search_mode.push_str(mode);
             if s.files.search.is_some() {
                 s.actions.push(UiAction::FilesQuery);
             }
@@ -870,9 +1056,11 @@ fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
         .into()
     };
     vec![
-        command(shared, "files:hidden", "Show Hidden Files", |s| s.actions.push(UiAction::FilesToggleHidden))
-            .checked(state.show_hidden)
-            .into(),
+        command(shared, "files:hidden", "Show Hidden Files", |s| {
+            s.actions.push(UiAction::FilesToggleHidden)
+        })
+        .checked(state.show_hidden)
+        .into(),
         MenuItem::Separator,
         MenuItem::Title(index),
         command(shared, "files:index", "Index This Folder", |s| {
@@ -896,7 +1084,11 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
         .iter()
         .find(|e| path_matches_entry(&state.current_path, &e.name, path));
     let is_dir = found.media == MediaType::Directory;
-    let category = if is_dir { "Folder" } else { found.media.category() };
+    let category = if is_dir {
+        "Folder"
+    } else {
+        found.media.category()
+    };
     let mut detail = String::with_capacity(category.len() + 24);
     write_preview_detail_into(
         category,
@@ -931,18 +1123,28 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
     })
 }
 
-/// Bar above the list.
 fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
     let dismiss = || edit(shared, |s| s.files.bar = None);
     if let Some(work) = &state.work {
         let progress = &work.progress;
-        let mut detail = String::new();
-        write_work_progress_detail_into(progress.bytes, progress.all, progress.done, &progress.name, &mut detail);
+        let mut detail = String::with_capacity(40 + progress.name.len());
+        write_work_progress_detail_into(
+            progress.bytes,
+            progress.all,
+            progress.done,
+            &progress.name,
+            &mut detail,
+        );
         return Some(Notice {
             text: work.doing.into(),
             detail,
             part: files_ui_progress_fraction(progress.bytes, progress.all),
-            buttons: vec![("files:stop", "Stop".into(), ButtonKind::Normal, Action::new(file_ops::stop))],
+            buttons: vec![(
+                "files:stop",
+                "Stop".into(),
+                ButtonKind::Normal,
+                Action::new(file_ops::stop),
+            )],
         });
     }
     match &state.bar {
@@ -954,7 +1156,7 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
                     s.files.begin(Change::EmptyTrash { vol });
                 }
             });
-            let mut text = String::new();
+            let mut text = String::with_capacity(64);
             write_delete_confirm_into(*count, &mut text);
             Some(Notice {
                 text,
@@ -962,12 +1164,17 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
                 part: None,
                 buttons: vec![
                     ("files:keep", "Cancel".into(), ButtonKind::Normal, dismiss()),
-                    ("files:delete", "Delete".into(), ButtonKind::Destructive, empty),
+                    (
+                        "files:delete",
+                        "Delete".into(),
+                        ButtonKind::Destructive,
+                        empty,
+                    ),
                 ],
             })
         }
         Some(Bar::Taken(change, text)) => {
-            let mut line = String::new();
+            let mut line = String::with_capacity(text.len() + 1);
             write_suffixed_str_into(text, ".", &mut line);
             Some(Notice {
                 text: line,
@@ -982,45 +1189,69 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
             part: None,
             buttons: vec![("files:dismiss", "OK".into(), ButtonKind::Normal, dismiss())],
         }),
-        None if state.level == Level::Trash && !state.entries.is_empty() && state.closed.is_none() => Some(Notice {
-            text: "Items stay here until you empty the Trash.".into(),
-            detail: String::new(),
-            part: None,
-            buttons: vec![("files:empty", "Empty Trash...".into(), ButtonKind::Normal, edit(shared, ask_empty))],
-        }),
+        None if state.level == Level::Trash
+            && !state.entries.is_empty()
+            && state.closed.is_none() =>
+        {
+            Some(Notice {
+                text: "Items stay here until you empty the Trash.".into(),
+                detail: String::new(),
+                part: None,
+                buttons: vec![(
+                    "files:empty",
+                    "Empty Trash...".into(),
+                    ButtonKind::Normal,
+                    edit(shared, ask_empty),
+                )],
+            })
+        }
         None => None,
     }
 }
 
-/// Places with the downloads of the programs.
-fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHandle) -> Vec<Place> {
+fn download_places(
+    state: &FilesUiState,
+    here: Option<&DiskPlace>,
+    shared: &UiHandle,
+) -> Vec<Place> {
     let mut out = Vec::with_capacity(state.downloads.len());
     for (index, row) in state.downloads.iter().enumerate() {
         let (selected, open) = match &row.target {
             Target::Folder(home) => {
                 let folder = home.child(DOWNLOADS);
-                (here.is_some_and(|here| folder.holds(here)), act(shared, UiAction::FilesNavigate(folder.shown())))
+                (
+                    here.is_some_and(|here| folder.holds(here)),
+                    act(shared, UiAction::FilesNavigate(folder.shown())),
+                )
             }
             Target::Hidden(why) => {
                 let why = why.clone();
-                (false, edit(shared, move |s| s.files.bar = Some(Bar::Said(why.clone()))))
+                (
+                    false,
+                    edit(shared, move |s| s.files.bar = Some(Bar::Said(why.clone()))),
+                )
             }
         };
         let mut tag = String::with_capacity(24);
         write_files_download_tag_into(&mut tag, index);
-        out.push(Place { tag, name: row.label.clone(), symbol: Symbol::Download, selected, open, eject: None });
+        out.push(Place {
+            tag,
+            name: row.label.clone(),
+            symbol: Symbol::Download,
+            selected,
+            open,
+            eject: None,
+        });
     }
     out
 }
 
-/// Index of the disk containing `path`.
 fn volume_index_of(volumes: &[Volume], path: &str) -> Option<usize> {
     volumes
         .iter()
         .position(|volume| normalized_path_starts_with_root(path, &volume.root, is_stick))
 }
 
-/// The disk and the folders down to the folder of the window, each with its path.
 fn steps(state: &FilesUiState, volume: Option<&Volume>) -> Vec<(String, String)> {
     let (root, name) = volume.map_or(("/", "Files"), |v| (v.root.as_str(), v.name.as_str()));
     let mut steps = crumbs(&full_path(&state.current_path), root);
@@ -1031,24 +1262,42 @@ fn steps(state: &FilesUiState, volume: Option<&Volume>) -> Vec<(String, String)>
 /// Text in the title bar, like `PHOTOS/pictures`.
 pub fn title(state: &FilesUiState, disks: Disks) -> String {
     let sticks = sticks::rows();
-    let mut root = String::new();
-    let mut name = String::new();
-    match_sidebar_volume_for_path_into(disks.inside, &sticks, &state.current_path, &mut root, &mut name);
-    let mut out = String::new();
-    write_files_title_into(&full_path(&state.current_path), &root, &name, state.level != Level::Folder, &mut out);
+    let mut root = String::with_capacity(16);
+    let mut name = String::with_capacity(24);
+    match_sidebar_volume_for_path_into(
+        disks.inside,
+        &sticks,
+        &state.current_path,
+        &mut root,
+        &mut name,
+    );
+    let mut out = String::with_capacity(name.len() + state.current_path.len() + 8);
+    write_files_title_into(
+        &full_path(&state.current_path),
+        &root,
+        &name,
+        state.level != Level::Folder,
+        &mut out,
+    );
     out
 }
 
-/// The Trash behind the last row of the sidebar: the one of this disk, or else the one of the first
-/// Linux disk. So the row stays in its place when a person looks at a disk without a Trash.
 fn trash_place(state: &FilesUiState, here: Option<&DiskPlace>, disks: Disks) -> Option<DiskPlace> {
     match here {
-        Some(here) if state.closed.is_none() || state.level != Level::Folder => Some(trash_files(here.vol())),
+        Some(here) if state.closed.is_none() || state.level != Level::Folder => {
+            Some(trash_files(here.vol()))
+        }
         _ => (disks.inside[0] > 0).then(|| trash_files("vol0")),
     }
 }
 
-fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
+fn browser(
+    state: &FilesUiState,
+    disks: Disks,
+    cursors: Cursors,
+    has_model: bool,
+    shared: &UiHandle,
+) -> Browser {
     let volumes = volumes(disks, sticks::rows());
     let selected_vol_idx = volume_index_of(&volumes, &state.current_path);
     let path: Vec<(String, Action)> = steps(state, selected_vol_idx.map(|i| &volumes[i]))
@@ -1066,9 +1315,13 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             tag,
             name: v.name,
             symbol: v.symbol,
-            selected: state.level == Level::Folder && !in_downloads && selected_vol_idx == Some(idx),
+            selected: state.level == Level::Folder
+                && !in_downloads
+                && selected_vol_idx == Some(idx),
             open: act(shared, UiAction::FilesNavigate(v.root)),
-            eject: v.eject.map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
+            eject: v
+                .eject
+                .map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
         });
     }
     if let Some(trash) = trash_place(state, place.as_ref(), disks) {
@@ -1092,8 +1345,19 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             kind_name: files_ui_item_kind_name(is_unfinished(&entry.name), media.category()),
             bytes: (!entry.is_dir).then_some(entry.size),
             selected: state.selection.has(&entry.name)
-                || (empty_sel && path_matches_entry(&state.current_path, &entry.name, &state.selected_path)),
-            edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name, ui_kit::type_into(&shared.0, InputTarget::FilesName))),
+                || (empty_sel
+                    && path_matches_entry(&state.current_path, &entry.name, &state.selected_path)),
+            edit: state
+                .rename
+                .as_ref()
+                .filter(|(name, _)| *name == entry.name)
+                .map(|(_, text)| {
+                    (
+                        text.clone(),
+                        cursors.name,
+                        ui_kit::type_into(&shared.0, InputTarget::FilesName),
+                    )
+                }),
         });
     }
     let hidden = files_ui_hidden_count(state.entries.len(), items.len());
@@ -1102,13 +1366,17 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
         Some(FilesSearch::Hits(hits)) => Some(hits.len()),
         _ => None,
     };
-    let status = if state.status.is_empty() { footer(items.len(), hidden, chosen, matches) } else { state.status.clone() };
+    let status = if state.status.is_empty() {
+        footer(items.len(), hidden, chosen, matches)
+    } else {
+        state.status.clone()
+    };
 
     let search = state.search.as_ref().map(|search| match search {
         FilesSearch::Hits(hits) => Search::Hits(
             hits.iter()
                 .map(|hit| {
-                    let mut place = String::new();
+                    let mut place = String::with_capacity(hit.path.len() + 12);
                     write_search_hit_place_into(&hit.path, hit.line, &mut place);
                     Hit {
                         name: String::from(last_name(&hit.path)),
@@ -1127,10 +1395,16 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
     });
 
     let clicked = shared.clone();
-    let step = |step: Step| state.step_target(step).map(|_| act(shared, UiAction::FilesStep(step)));
+    let step = |step: Step| {
+        state
+            .step_target(step)
+            .map(|_| act(shared, UiAction::FilesStep(step)))
+    };
     Browser {
         places: vec![("Locations", places), ("Program Downloads", downloads)],
-        title: path.last().map_or_else(String::new, |(name, _)| name.clone()),
+        title: path
+            .last()
+            .map_or_else(String::new, |(name, _)| name.clone()),
         back: step(Step::Back),
         forward: step(Step::Forward),
         up: files_ui_parent_crumb_index(path.len()).map(|above| path[above].1.clone()),
@@ -1169,7 +1443,6 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
     }
 }
 
-/// Opens a menu for the state of the window at the time of the click.
 fn menu_now(shared: &UiHandle, items: fn(&UiHandle, &FilesUiState) -> Vec<MenuItem>) -> Action {
     open_menu(shared, move |shared| {
         let borrow = shared.0.borrow();
@@ -1179,10 +1452,17 @@ fn menu_now(shared: &UiHandle, items: fn(&UiHandle, &FilesUiState) -> Vec<MenuIt
 
 fn press_row(shared: &UiHandle, name: &str, press: Press) {
     let mut s = shared.0.borrow_mut();
-    let Some((path, is_dir)) = s.files.visible().find(|entry| entry.name == name).map(|entry| (s.files.path_of(entry), entry.is_dir)) else {
+    let Some((path, is_dir)) = s
+        .files
+        .visible()
+        .find(|entry| entry.name == name)
+        .map(|entry| (s.files.path_of(entry), entry.is_dir))
+    else {
         return;
     };
-    if press == Press::Pick(Pick::One) && s.files.rename.as_ref().is_some_and(|(row, _)| row == name) {
+    if press == Press::Pick(Pick::One)
+        && s.files.rename.as_ref().is_some_and(|(row, _)| row == name)
+    {
         return;
     }
     s.files.finish_name();
@@ -1190,8 +1470,13 @@ fn press_row(shared: &UiHandle, name: &str, press: Press) {
     match press {
         Press::Pick(how) => {
             let second = s.files.second_click(&path, crate::cpu::now_nanos());
-            s.files.change_selection(|selection, rows| selection.pick(rows, name, how));
-            let action = if how == Pick::One && second { Some(open_action(path, is_dir)) } else { s.files.follow_selection() };
+            s.files
+                .change_selection(|selection, rows| selection.pick(rows, name, how));
+            let action = if how == Pick::One && second {
+                Some(open_action(path, is_dir))
+            } else {
+                s.files.follow_selection()
+            };
             s.actions.extend(action);
         }
         Press::Menu => {
@@ -1229,31 +1514,41 @@ pub fn FilesView(
 ) {
     let list_scroll = rememberLazyListState();
     shared.0.borrow_mut().files_list_scroll = Some(list_scroll);
-    BrowserView(browser(&state, disks, cursors, has_model, &shared), width, list_scroll, preview_scroll);
+    BrowserView(
+        browser(&state, disks, cursors, has_model, &shared),
+        width,
+        list_scroll,
+        preview_scroll,
+    );
 }
 
-/// What the window waits for.
 enum Found {
-    Folder { path: String, step: Option<Step>, listing: Result<Vec<FsDirEntry>, Bar> },
-    /// The first disk with a readable folder.
+    Folder {
+        path: String,
+        step: Option<Step>,
+        listing: Result<Vec<FsDirEntry>, Bar>,
+    },
     First(Option<(String, Vec<FsDirEntry>)>),
-    File { path: String, preview: Result<FilePreview, String> },
+    File {
+        path: String,
+        preview: Result<FilePreview, String>,
+    },
 }
 
-/// The last request of the person. A new one replaces it.
 struct Request {
     look: Look<Found>,
     since: u64,
-    /// The window says that it waits.
     shown: bool,
 }
 
-static REQUEST: SpinMutex<Request> = SpinMutex::new(Request { look: Look::new(), since: 0, shown: false });
-/// The window says that it waits after this time.
+static REQUEST: SpinMutex<Request> = SpinMutex::new(Request {
+    look: Look::new(),
+    since: 0,
+    shown: false,
+});
 const SHOW_WAIT_NS: u64 = 300_000_000;
 const WAITS: &str = "Reading the disk...";
 
-/// Reads a disk beside the desktop. A fast disk answers at once.
 fn ask(s: &mut UiShared, work: impl Future<Output = Found> + Send + 'static) {
     {
         let mut request = REQUEST.lock();
@@ -1277,7 +1572,8 @@ fn poll_request(s: &mut UiShared) -> bool {
             }
         } else if request.look.is_running() && late && !request.shown {
             request.shown = true;
-            s.files.status = WAITS.into();
+            s.files.status.clear();
+            s.files.status.push_str(WAITS);
             s.notify();
         }
         if found.is_none() {
@@ -1286,18 +1582,30 @@ fn poll_request(s: &mut UiShared) -> bool {
         found
     };
     match found {
-        Some(Found::Folder { path, step: None, listing: Ok(entries) }) => {
+        Some(Found::Folder {
+            path,
+            step: None,
+            listing: Ok(entries),
+        }) => {
             s.files.enter(path, entries);
             s.scroll_app_to_top(AppId::Files);
         }
-        Some(Found::Folder { path, step: Some(step), listing: Ok(entries) }) => {
+        Some(Found::Folder {
+            path,
+            step: Some(step),
+            listing: Ok(entries),
+        }) => {
             if s.files.step_target(step) == Some(&path) {
                 s.files.step(step, entries);
                 s.scroll_app_to_top(AppId::Files);
             }
         }
-        Some(Found::Folder { listing: Err(bar), .. }) => s.files.bar = Some(bar),
-        Some(Found::First(Some((path, entries)))) if s.files.is_new() => s.files.show(path, entries),
+        Some(Found::Folder {
+            listing: Err(bar), ..
+        }) => s.files.bar = Some(bar),
+        Some(Found::First(Some((path, entries)))) if s.files.is_new() => {
+            s.files.show(path, entries)
+        }
         // Another row or no row can have the selection now.
         Some(Found::File { path, preview }) if s.files.selected_path == path => match preview {
             Ok(FilePreview { resolution, text }) => {
@@ -1318,7 +1626,6 @@ fn poll_request(s: &mut UiShared) -> bool {
     false
 }
 
-/// The storage service of a stick starts when somebody looks into the stick.
 async fn open_stick(path: &str) -> Result<(), Bar> {
     match DiskPlace::parse(&full_path(path)) {
         Ok(place) if is_stick(place.vol()) => sticks::open(place.vol()).await.map_err(Bar::Said),
@@ -1332,7 +1639,11 @@ pub fn sticks_changed(shared: &UiHandle) {
     s.notify();
     let rows = sticks::rows();
     let gone = |vol: &str| is_stick(vol) && !rows.iter().any(|row| row.vol == vol);
-    if s.files.clip.as_ref().is_some_and(|(_, items)| items.first().is_some_and(|item| gone(item.place.vol()))) {
+    if s.files
+        .clip
+        .as_ref()
+        .is_some_and(|(_, items)| items.first().is_some_and(|item| gone(item.place.vol())))
+    {
         s.files.clip = None;
     }
     if !DiskPlace::parse(&full_path(&s.files.current_path)).is_ok_and(|place| gone(place.vol())) {
@@ -1343,20 +1654,24 @@ pub fn sticks_changed(shared: &UiHandle) {
     s.files.search = None;
     s.files.reading = false;
     s.files.enter(String::from(first_root), Vec::new());
-    s.files.status = "The USB stick is not there any more.".into();
-    s.actions.push(UiAction::FilesNavigate(String::from(first_root)));
+    s.files.status.clear();
+    s.files
+        .status
+        .push_str("The USB stick is not there any more.");
+    s.actions
+        .push(UiAction::FilesNavigate(String::from(first_root)));
 }
 
-/// Reads a folder. The Trash is empty before its first item, and a program without a download has no
-/// folder for them.
 fn read_folder(path: &str) -> Result<Vec<FsDirEntry>, Bar> {
     crate::desktop::list_any_dir(path).or_else(|error| {
         let place = DiskPlace::parse(&full_path(path)).ok();
         match place {
             Some(place) if trash_files(place.vol()) == place && is_missing(path) => Ok(Vec::new()),
-            Some(place) if place.name() == DOWNLOADS && is_missing(path) => Err(Bar::Said("This program has saved no downloads yet.".into())),
+            Some(place) if place.name() == DOWNLOADS && is_missing(path) => {
+                Err(Bar::Said("This program has saved no downloads yet.".into()))
+            }
             _ => {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(25 + error.len());
                 write_prefixed_str_into("The folder did not open: ", &error, &mut msg);
                 Err(Bar::Said(msg))
             }
@@ -1371,20 +1686,30 @@ pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
             Ok(()) => read_later(|| read_folder(&path)).await,
             Err(why) => Err(why),
         };
-        Found::Folder { path, step: None, listing }
+        Found::Folder {
+            path,
+            step: None,
+            listing,
+        }
     });
 }
 
 /// Runs a step of the history. The folder can be gone, then the window stays where it is.
 pub fn step(shared: &UiHandle, step: Step) {
     let mut s = shared.0.borrow_mut();
-    let Some(path) = s.files.step_target(step).cloned() else { return };
+    let Some(path) = s.files.step_target(step).cloned() else {
+        return;
+    };
     ask(&mut s, async move {
         let listing = match open_stick(&path).await {
             Ok(()) => read_later(|| read_folder(&path)).await,
             Err(why) => Err(why),
         };
-        Found::Folder { path, step: Some(step), listing }
+        Found::Folder {
+            path,
+            step: Some(step),
+            listing,
+        }
     });
 }
 
@@ -1395,9 +1720,13 @@ pub fn select(path: &str, shared: &Rc<RefCell<UiShared>>) {
     let menu = s.desktop.choices.take();
     s.desktop.open_or_focus(AppId::Files);
     s.desktop.choices = menu;
-    let is_dir = s.files.entries.iter().any(|e| e.is_dir && path_matches_entry(&s.files.current_path, &e.name, path));
+    let is_dir = s
+        .files
+        .entries
+        .iter()
+        .any(|e| e.is_dir && path_matches_entry(&s.files.current_path, &e.name, path));
     s.files.forget_preview();
-    s.files.selected_path = String::from(path);
+    s.files.selected_path.push_str(path);
     s.files.reading = false;
     s.files.status.clear();
     if is_dir {
@@ -1413,10 +1742,12 @@ pub fn select(path: &str, shared: &Rc<RefCell<UiShared>>) {
     s.notify();
 }
 
-/// Moves the selection with an arrow key.
 fn arrow(s: &mut UiShared, down: bool, shift: bool) {
     let how = Pick::of(false, shift);
-    if let Some(row) = s.files.change_selection(|selection, rows| selection.step(rows, down, how)) {
+    if let Some(row) = s
+        .files
+        .change_selection(|selection, rows| selection.step(rows, down, how))
+    {
         s.desktop.active_input = InputTarget::None;
         reveal(s, row);
         let action = s.files.follow_selection();
@@ -1424,13 +1755,19 @@ fn arrow(s: &mut UiShared, down: bool, shift: bool) {
     }
 }
 
-/// Scrolls the list until it shows a row.
 fn reveal(s: &UiShared, row: usize) {
-    let Some(list) = s.files_list_scroll else { return };
+    let Some(list) = s.files_list_scroll else {
+        return;
+    };
     let shown = list.with_layout_info(|info| {
         let last = info.visible_items_info.len().saturating_sub(2);
-        info.visible_items_info.first().is_some_and(|first| first.index < row || (first.index == row && first.offset >= 0.0))
-            && info.visible_items_info.get(last).is_some_and(|item| item.index >= row)
+        info.visible_items_info
+            .first()
+            .is_some_and(|first| first.index < row || (first.index == row && first.offset >= 0.0))
+            && info
+                .visible_items_info
+                .get(last)
+                .is_some_and(|item| item.index >= row)
     });
     if shown != Some(true) {
         list.scroll_to_item(row, 0.0);
@@ -1438,7 +1775,13 @@ fn reveal(s: &UiShared, row: usize) {
 }
 
 /// Key for the list or for the name of a row. Returns false when the window does not use it.
-pub fn key(shared: &Rc<RefCell<UiShared>>, key: KeyCode, ctrl: bool, alt: bool, shift: bool) -> bool {
+pub fn key(
+    shared: &Rc<RefCell<UiShared>>,
+    key: KeyCode,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> bool {
     let mut s = shared.borrow_mut();
     if !s.desktop.is_focused(AppId::Files) || s.desktop.has_popover() {
         return false;
@@ -1470,15 +1813,22 @@ pub fn key(shared: &Rc<RefCell<UiShared>>, key: KeyCode, ctrl: bool, alt: bool, 
         KeyCode::Up | KeyCode::Down if !ctrl => arrow(&mut s, key == KeyCode::Down, shift),
         KeyCode::F2 => start_rename(&mut s),
         KeyCode::Delete if s.files.level == Level::Folder => move_to_trash(&mut s),
-        KeyCode::Char('n' | 'N') if ctrl && shift && s.files.level == Level::Folder => new_folder(&mut s),
+        KeyCode::Char('n' | 'N') if ctrl && shift && s.files.level == Level::Folder => {
+            new_folder(&mut s)
+        }
         KeyCode::Char('a' | 'A') if ctrl => select_all(&mut s),
-        KeyCode::Char('c' | 'C') if ctrl && s.files.level == Level::Folder => keep(&mut s, Way::Copy),
-        KeyCode::Char('x' | 'X') if ctrl && s.files.level == Level::Folder => keep(&mut s, Way::Move),
+        KeyCode::Char('c' | 'C') if ctrl && s.files.level == Level::Folder => {
+            keep(&mut s, Way::Copy)
+        }
+        KeyCode::Char('x' | 'X') if ctrl && s.files.level == Level::Folder => {
+            keep(&mut s, Way::Move)
+        }
         KeyCode::Char('v' | 'V') if ctrl && s.files.level == Level::Folder => paste(&mut s),
         KeyCode::Char('d' | 'D') if ctrl && s.files.level == Level::Folder => duplicate(&mut s),
         KeyCode::Escape if s.files.bar.is_some() => s.files.bar = None,
         // No key answers these questions. One answer deletes files for good.
-        KeyCode::Enter | KeyCode::Char(' ') if matches!(s.files.bar, Some(Bar::Delete(_) | Bar::Taken(..))) => {}
+        KeyCode::Enter | KeyCode::Char(' ')
+            if matches!(s.files.bar, Some(Bar::Delete(_) | Bar::Taken(..))) => {}
         _ => return false,
     }
     s.notify();
@@ -1495,39 +1845,68 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         let shown = s.desktop.is_visible(AppId::Files);
         let here = s.files.place();
         // The cut items are at their new place, so nobody can paste them again.
-        if let (Ok(done), Change::Transfer { way: Way::Move, items, .. }) = (&report.result, &report.change)
+        if let (
+            Ok(done),
+            Change::Transfer {
+                way: Way::Move,
+                items,
+                ..
+            },
+        ) = (&report.result, &report.change)
             && done.asks.is_empty()
-            && s.files.clip.as_ref().is_some_and(|(way, clip)| *way == Way::Move && clip == items)
+            && s.files
+                .clip
+                .as_ref()
+                .is_some_and(|(way, clip)| *way == Way::Move && clip == items)
         {
             s.files.clip = None;
         }
+        let touches_here = here
+            .as_ref()
+            .is_some_and(|here| report.change.touches(here.vol()));
         if mine {
             s.files.waits = None;
             if let (Ok(done), Some(here)) = (&report.result, &here) {
-                let names = done.places.iter().filter(|place| place.parent() == *here).map(|place| String::from(place.name())).collect();
-                s.files.next = Some((names, matches!(report.change, Change::NewFolder { name: None, .. })));
+                let names = done
+                    .places
+                    .iter()
+                    .filter(|place| place.parent() == *here)
+                    .map(|place| String::from(place.name()))
+                    .collect();
+                s.files.next = Some((
+                    names,
+                    matches!(report.change, Change::NewFolder { name: None, .. }),
+                ));
             }
         }
-        let text = match report.result {
+        let toast = match report.result {
             Ok(done) => {
-                if mine && !done.asks.is_empty() {
-                    s.files.bar = Some(Bar::Taken(report.change.clone(), done.message.clone()));
-                } else if mine {
-                    s.files.status = done.message.clone();
+                if mine {
+                    let toast = (!shown).then(|| done.message.clone());
+                    if !done.asks.is_empty() {
+                        s.files.bar = Some(Bar::Taken(Box::new(report.change), done.message));
+                    } else {
+                        s.files.status = done.message;
+                    }
+                    toast
+                } else {
+                    None
                 }
-                done.message
             }
             Err(why) => {
                 if mine {
-                    s.files.bar = Some(Bar::Said(why.clone()));
+                    let toast = (!shown).then(|| why.clone());
+                    s.files.bar = Some(Bar::Said(why));
+                    toast
+                } else {
+                    None
                 }
-                why
             }
         };
-        if mine && !shown {
+        if let Some(text) = toast {
             s.desktop.show_toast(text, now);
         }
-        if let Some(here) = here.filter(|here| report.change.touches(here.vol())) {
+        if touches_here && let Some(here) = here {
             file_ops::ask_look(here, true);
         }
         s.notify();
@@ -1542,35 +1921,59 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         s.files.finish_name();
         s.notify();
     }
-    if s.desktop.is_visible(AppId::Files) && now.saturating_sub(SETTLED.load(Ordering::Relaxed)) >= SETTLE_NS {
+    if s.desktop.is_visible(AppId::Files)
+        && now.saturating_sub(SETTLED.load(Ordering::Relaxed)) >= SETTLE_NS
+    {
         SETTLED.store(now, Ordering::Relaxed);
         settle(&mut s);
     }
     step.busy || reads
 }
 
-/// Time of the last call of [`settle`].
 static SETTLED: AtomicU64 = AtomicU64::new(0);
 
-/// Reads the facts that change without the window: the state of the disk and the programs.
 fn settle(s: &mut UiShared) {
     let before_level = s.files.level;
     let before_live = s.files.live;
-    let before_closed = s.files.closed.clone();
+    let before_closed = core::mem::take(&mut s.files.closed);
     let live = s.files.live;
     s.files.locate();
     // The list on the screen does not change here, so its reader stays the same.
     s.files.live = live;
-    let downloads = downloads::rows(&programs());
+    let mut downloads_changed = false;
+    let catalog = crate::live_window::catalog();
+    {
+        let mut cache = DOWNLOADS_CACHE.lock();
+        let same_catalog = cache
+            .catalog
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, &catalog));
+        if !same_catalog {
+            let progs = programs_from_catalog(&catalog);
+            downloads::rows_into(&progs, &mut cache.rows);
+            cache.catalog = Some(catalog);
+            cache.generation = cache.generation.wrapping_add(1).max(1);
+        }
+        if s.files.downloads_gen != cache.generation {
+            s.files.downloads_gen = cache.generation;
+            if s.files.downloads != cache.rows {
+                s.files.downloads.clone_from(&cache.rows);
+                downloads_changed = true;
+            }
+        }
+    }
     if before_level != s.files.level
         || before_live != live
         || before_closed != s.files.closed
-        || downloads != s.files.downloads
+        || downloads_changed
     {
-        s.files.downloads = downloads;
         s.notify();
     }
-    if let Some(here) = s.files.place().filter(|here| file_ops::wants_look(here.vol())) {
+    if let Some(here) = s
+        .files
+        .place()
+        .filter(|here| file_ops::wants_look(here.vol()))
+    {
         // The first list can come from the reader of CranOS. The service knows more.
         file_ops::ask_look(here, !live);
     }
@@ -1583,9 +1986,7 @@ fn take_look(s: &mut UiShared, look: file_ops::Look) {
     s.files.locate();
     match look.entries {
         Some(Ok(entries)) => {
-            s.files.refresh(entries);
-            let (names, rename) = s.files.next.take().unwrap_or_default();
-            if let Some(row) = names.first().and_then(|name| s.files.visible().position(|entry| entry.name == *name)) {
+            if let Some((row, rename)) = s.files.refresh(entries) {
                 reveal(s, row);
                 let front = s.desktop.is_focused(AppId::Files) && !s.desktop.has_popover();
                 if rename && front {
@@ -1603,7 +2004,6 @@ fn take_look(s: &mut UiShared, look: file_ops::Look) {
     s.notify();
 }
 
-/// Shows the state of a change that runs for some time.
 fn show_work(s: &mut UiShared, now: u64) {
     let running = file_ops::running().filter(|running| {
         if s.files.work_since.0 != running.id {
@@ -1621,7 +2021,9 @@ fn show_work(s: &mut UiShared, now: u64) {
 pub fn leave(shared: &Rc<RefCell<UiShared>>) -> bool {
     let mut s = shared.borrow_mut();
     let files = &s.files;
-    if !s.desktop.is_focused(AppId::Files) || !(files.reading || files.search.is_some() || !files.search_query.is_empty()) {
+    if !s.desktop.is_focused(AppId::Files)
+        || !(files.reading || files.search.is_some() || !files.search_query.is_empty())
+    {
         return false;
     }
     if !core::mem::take(&mut s.files.reading) {

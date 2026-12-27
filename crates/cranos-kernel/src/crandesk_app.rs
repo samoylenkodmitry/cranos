@@ -31,8 +31,8 @@ use cranos_runtime::crandesk_wire::{
     decode_host_control, decode_peers_answer_into, decode_probe_ack, encode_bye,
     encode_client_hello_into, encode_discovery_answer_into, encode_discovery_query,
     encode_feedback, encode_input_datagram_into, encode_peers_query, encode_pong_into,
-    encode_probe, encode_reliable_input_into, encode_viewport_size_into,
-    make_preamble, parse_android_shell_launch_output, validate_preamble,
+    encode_probe, encode_reliable_input_into, encode_viewport_size_into, make_preamble,
+    parse_android_shell_launch_output, validate_preamble,
 };
 use cranos_runtime::kernel_60hz_pass4_ui_clone_hotpath::SharedArcStrSlot;
 use cranos_runtime::kernel_apps_bridge_hotpath::{
@@ -109,6 +109,17 @@ enum PendingAction {
 type ConnectFut = Pin<Box<dyn Future<Output = Result<AsyncTcpStream, String>> + Send>>;
 type DiscoveryReply = (Option<IfaceId>, [u8; 4], Option<[u8; 6]>, u16, Vec<u8>);
 
+struct ActiveSession {
+    stream: AsyncTcpStream,
+    tcp_tx: TcpTx,
+    tcp_rx: TcpRx,
+    udp_tx: UdpTx,
+    udp_rx: UdpRx,
+    rx_buf: Vec<u8>,
+    ready: bool,
+    awaiting_approval: bool,
+}
+
 enum SessionPhase {
     Connecting,
     HandshakePreamble {
@@ -122,16 +133,7 @@ enum SessionPhase {
         peer_preamble: [u8; PREAMBLE_LEN],
         rx_buf: Vec<u8>,
     },
-    Active {
-        stream: AsyncTcpStream,
-        tcp_tx: TcpTx,
-        tcp_rx: TcpRx,
-        udp_tx: UdpTx,
-        udp_rx: UdpRx,
-        rx_buf: Vec<u8>,
-        ready: bool,
-        awaiting_approval: bool,
-    },
+    Active(Box<ActiveSession>),
 }
 
 struct ViewerSession {
@@ -241,8 +243,13 @@ fn ensure_identity() -> Identity {
 }
 
 fn self_fingerprint() -> [u8; 8] {
-    let id = ensure_identity();
-    fingerprint(&id.public_key())
+    if let Some(id) = STATE.lock().identity.as_ref() {
+        return fingerprint(&id.public_key());
+    }
+    let id = vr_captures::load_or_create_identity();
+    let fp = fingerprint(&id.public_key());
+    let _ = STATE.lock().identity.get_or_insert(id);
+    fp
 }
 
 fn random_nonce_32() -> [u8; 32] {
@@ -251,13 +258,13 @@ fn random_nonce_32() -> [u8; 32] {
         return out;
     }
     let mut x = cpu::now_nanos() ^ 0x9E37_79B9_7F4A_7C15;
-    for chunk in out.chunks_exact_mut(8) {
+    for chunk in out.as_chunks_mut::<8>().0 {
         x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = x;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes());
+        *chunk = z.to_le_bytes();
     }
     out
 }
@@ -398,18 +405,13 @@ fn tear_down_session(status_msg: Option<Cow<'static, str>>) {
         let mut old_sub = None;
         if let Some(mut sess) = st.session.take() {
             old_sub = sess.media_udp_sub.take();
-            if let SessionPhase::Active {
-                ref mut stream,
-                ref mut tcp_tx,
-                ..
-            } = sess.phase
-            {
+            if let SessionPhase::Active(active) = &mut sess.phase {
                 let pbuf = st.pbuf.get_or_insert_with(PacketBuf::new);
                 let body = pbuf.begin(KIND_CONTROL);
                 body.extend_from_slice(&encode_bye());
-                if let Ok(framed) = tcp_tx.seal(pbuf) {
-                    let _ = stream.try_write_nonblocking(framed);
-                    let _ = stream.poll_tx();
+                if let Ok(framed) = active.tcp_tx.seal(pbuf) {
+                    let _ = active.stream.try_write_nonblocking(framed);
+                    let _ = active.stream.poll_tx();
                 }
             }
         }
@@ -626,16 +628,13 @@ pub fn poll() {
                     ..
                 } = *st;
                 if let Some(sess) = session.as_mut()
-                    && let SessionPhase::Active {
-                        ref mut tcp_tx,
-                        ready: true,
-                        ..
-                    } = sess.phase
+                    && let SessionPhase::Active(active) = &mut sess.phase
+                    && active.ready
                 {
                     let pbuf = pbuf.get_or_insert_with(PacketBuf::new);
                     let body = pbuf.begin(KIND_CONTROL);
                     body.push(7); // ControlMsg::RequestKeyFrame
-                    if let Ok(framed) = tcp_tx.seal(pbuf) {
+                    if let Ok(framed) = active.tcp_tx.seal(pbuf) {
                         pending_tcp_tx.push_back(pkt_pool.take_copy(framed));
                     }
                 }
@@ -801,21 +800,15 @@ fn poll_discovery() {
                         changed = true;
                     }
                 }
-                KIND_DISC_PEERS_ANSWER => {
-                    if decode_peers_answer_into(&pkt.payload, gossip_nonce, disc_hints_scratch) {
-                        for h in disc_hints_scratch.iter() {
-                            if h.ip == local_ip || peers.iter().any(|p| p.ip == h.ip) {
-                                continue;
-                            }
-                            let q = encode_discovery_query(scan_nonce);
-                            replies.push((
-                                None,
-                                h.ip,
-                                None,
-                                h.port,
-                                pkt_pool.take_copy(&q),
-                            ));
+                KIND_DISC_PEERS_ANSWER
+                    if decode_peers_answer_into(&pkt.payload, gossip_nonce, disc_hints_scratch) =>
+                {
+                    for h in disc_hints_scratch.iter() {
+                        if h.ip == local_ip || peers.iter().any(|p| p.ip == h.ip) {
+                            continue;
                         }
+                        let q = encode_discovery_query(scan_nonce);
+                        replies.push((None, h.ip, None, h.port, pkt_pool.take_copy(&q)));
                     }
                 }
                 _ => {}
@@ -912,7 +905,7 @@ fn poll_session() {
             core::mem::take(&mut st.udp_rx_scratch),
             pool,
             core::mem::take(&mut st.wire_scratch),
-            st.pbuf.take().unwrap_or_else(PacketBuf::new),
+            st.pbuf.take().unwrap_or_default(),
             st.window_w,
             st.window_h,
         )
@@ -950,10 +943,7 @@ fn poll_session() {
                         pkt.extend_from_slice(&pub_eph);
                         pending_tcp.push_back(pkt);
                         let leftover = core::mem::take(rx_buf);
-                        let dummy = core::mem::replace(
-                            &mut sess.phase,
-                            SessionPhase::Connecting,
-                        );
+                        let dummy = core::mem::replace(&mut sess.phase, SessionPhase::Connecting);
                         if let SessionPhase::HandshakePreamble { stream, .. } = dummy {
                             sess.phase = SessionPhase::HandshakeHostHello {
                                 stream,
@@ -1039,11 +1029,8 @@ fn poll_session() {
                                         }
                                         Ok(shared) => {
                                             let identity = ensure_identity();
-                                            let mut ch = secure::derive(
-                                                Role::Client,
-                                                &shared,
-                                                &transcript,
-                                            );
+                                            let mut ch =
+                                                secure::derive(Role::Client, &shared, &transcript);
                                             // Flight 3: Sealed ClientAuth.
                                             let sig =
                                                 secure::sign_as_client(&identity, &transcript);
@@ -1060,11 +1047,8 @@ fn poll_session() {
                                                 port: sess.media_udp_port,
                                                 kind: PathKind::Lan,
                                             }];
-                                            let cands: &[CandidateV4] = if local_ip != [0; 4] {
-                                                &cand_arr
-                                            } else {
-                                                &[]
-                                            };
+                                            let cands: &[CandidateV4] =
+                                                if local_ip != [0; 4] { &cand_arr } else { &[] };
                                             let nonce = random_nonce_32();
                                             encode_client_hello_into(
                                                 "CranOS",
@@ -1089,20 +1073,20 @@ fn poll_session() {
                                                 SessionPhase::Connecting,
                                             );
                                             if let SessionPhase::HandshakeHostHello {
-                                                stream,
-                                                ..
+                                                stream, ..
                                             } = dummy
                                             {
-                                                sess.phase = SessionPhase::Active {
-                                                    stream,
-                                                    tcp_tx: ch.tcp_tx,
-                                                    tcp_rx: ch.tcp_rx,
-                                                    udp_tx: ch.udp_tx,
-                                                    udp_rx: ch.udp_rx,
-                                                    rx_buf: leftover,
-                                                    ready: false,
-                                                    awaiting_approval: false,
-                                                };
+                                                sess.phase =
+                                                    SessionPhase::Active(Box::new(ActiveSession {
+                                                        stream,
+                                                        tcp_tx: ch.tcp_tx,
+                                                        tcp_rx: ch.tcp_rx,
+                                                        udp_tx: ch.udp_tx,
+                                                        udp_rx: ch.udp_rx,
+                                                        rx_buf: leftover,
+                                                        ready: false,
+                                                        awaiting_approval: false,
+                                                    }));
                                             }
                                         }
                                     }
@@ -1113,16 +1097,17 @@ fn poll_session() {
                 }
             }
         }
-        SessionPhase::Active {
-            stream,
-            tcp_tx,
-            tcp_rx,
-            udp_tx,
-            udp_rx,
-            rx_buf,
-            ready,
-            awaiting_approval,
-        } => {
+        SessionPhase::Active(active) => {
+            let ActiveSession {
+                stream,
+                tcp_tx,
+                tcp_rx,
+                udp_tx,
+                udp_rx,
+                rx_buf,
+                ready,
+                awaiting_approval,
+            } = &mut **active;
             // Drain incoming TCP control stream.
             let mut tmp = [0u8; 4096];
             for _ in 0..8 {
@@ -1255,7 +1240,13 @@ fn poll_session() {
                                     }
                                 }
                                 HostControlEvent::Ping { seq, t0_ns } => {
-                                    encode_pong_into(seq, t0_ns, now, cpu::now_nanos(), &mut wire_scratch);
+                                    encode_pong_into(
+                                        seq,
+                                        t0_ns,
+                                        now,
+                                        cpu::now_nanos(),
+                                        &mut wire_scratch,
+                                    );
                                     enqueue_sealed_control(
                                         &mut pbuf,
                                         tcp_tx,
@@ -1354,7 +1345,8 @@ fn poll_session() {
                             KIND_PROBE_ACK => {
                                 if let Some(ack) = decode_probe_ack(inner) {
                                     let rtt_ns = now.saturating_sub(ack.t0_ns);
-                                    sess.rtt_us = Some((rtt_ns / 1_000).min(u32::MAX as u64) as u32);
+                                    sess.rtt_us =
+                                        Some((rtt_ns / 1_000).min(u32::MAX as u64) as u32);
                                     ui_dirty = true;
                                 }
                             }
@@ -1396,23 +1388,22 @@ fn poll_session() {
                         && sess.tiles.height > 0
                         && (saw_frame_end
                             || now.saturating_sub(sess.last_bitmap_ns) >= BITMAP_MIN_INTERVAL_NS)
-                    {
-                        if let Ok(bmp) = ImageBitmap::from_rgba8(
+                        && let Ok(bmp) = ImageBitmap::from_rgba8(
                             sess.tiles.width,
                             sess.tiles.height,
                             sess.tiles.rgba.clone(),
-                        ) {
-                            sess.bitmap = Some(bmp);
-                            sess.bitmap_dirty = false;
-                            sess.last_bitmap_ns = now;
-                            sess.frames_in_window = sess.frames_in_window.saturating_add(1);
-                            if now.saturating_sub(sess.fps_window_ns) >= 1_000_000_000 {
-                                sess.fps = sess.frames_in_window;
-                                sess.frames_in_window = 0;
-                                sess.fps_window_ns = now;
-                            }
-                            ui_dirty = true;
+                        )
+                    {
+                        sess.bitmap = Some(bmp);
+                        sess.bitmap_dirty = false;
+                        sess.last_bitmap_ns = now;
+                        sess.frames_in_window = sess.frames_in_window.saturating_add(1);
+                        if now.saturating_sub(sess.fps_window_ns) >= 1_000_000_000 {
+                            sess.fps = sess.frames_in_window;
+                            sess.frames_in_window = 0;
+                            sess.fps_window_ns = now;
                         }
+                        ui_dirty = true;
                     }
                 }
             }
@@ -1665,9 +1656,7 @@ fn mount() {
         };
         let status = if viewer.as_ref().is_none_or(|v| v.bitmap.is_none()) {
             let CranDeskState {
-                status,
-                status_arc,
-                ..
+                status, status_arc, ..
             } = &mut *st;
             status_arc.sync_from(status)
         } else {
@@ -1699,8 +1688,8 @@ fn mount() {
     cranpose::key(0x4352_444b_0000_0001u64, move || {
         let win_state = rememberWindowStateAt(120.0, 72.0, 960.0, 640.0);
         let focus = remember(FocusRequester::new).with(Clone::clone);
-        let cache = remember(|| Rc::new(RefCell::new(CranDeskMountCache::default())))
-            .with(|c| Rc::clone(c));
+        let cache =
+            remember(|| Rc::new(RefCell::new(CranDeskMountCache::default()))).with(Rc::clone);
         let has_viewer = viewer.is_some();
         let detail = {
             let mut c = cache.borrow_mut();
@@ -1752,7 +1741,6 @@ fn mount() {
                 false
             }
         });
-        let status = status.clone();
         AppWindow(
             win,
             key_mod,
@@ -1761,8 +1749,16 @@ fn mount() {
                 if let Some(ref v) = viewer {
                     let (canvas_w, canvas_h) =
                         crandesk_canvas_size(win_w, win_h, HEADER_H, VIEWER_HEADER_H);
-                    let fw = if v.frame_w > 0 { v.frame_w } else { v.display_w };
-                    let fh = if v.frame_h > 0 { v.frame_h } else { v.display_h };
+                    let fw = if v.frame_w > 0 {
+                        v.frame_w
+                    } else {
+                        v.display_w
+                    };
+                    let fh = if v.frame_h > 0 {
+                        v.frame_h
+                    } else {
+                        v.display_h
+                    };
                     let hud_cache = Rc::clone(&cache);
                     {
                         let mut c = hud_cache.borrow_mut();
@@ -1774,14 +1770,7 @@ fn mount() {
                         h.write_u64(u64::from(v.fps));
                         h.write_opt_u64(v.rtt_us.map(u64::from));
                         c.hud_line.get_or_write(h.finish(), |buf| {
-                            write_crandesk_hud_line_into(
-                                buf,
-                                hname,
-                                fw,
-                                fh,
-                                v.fps,
-                                v.rtt_us,
-                            );
+                            write_crandesk_hud_line_into(buf, hname, fw, fh, v.fps, v.rtt_us);
                         });
                     }
                     let bmp_outer = v.bitmap.clone();
@@ -1790,7 +1779,11 @@ fn mount() {
                     let cur_nx = crandesk_normalize_cursor(v.cursor_x, v.display_w);
                     let cur_ny = crandesk_normalize_cursor(v.cursor_y, v.display_h);
                     let focus_outer = focus.clone();
-                    let status_outer = status.clone();
+                    let status_outer = if waiting {
+                        status.as_ref().map(Arc::clone)
+                    } else {
+                        None
+                    };
 
                     Column(
                         Modifier::empty()
@@ -1819,9 +1812,9 @@ fn mount() {
                                     Row(
                                         Modifier::empty(),
                                         RowSpec::new()
-                                            .horizontal_arrangement(
-                                                LinearArrangement::spaced_by(6.0),
-                                            )
+                                            .horizontal_arrangement(LinearArrangement::spaced_by(
+                                                6.0,
+                                            ))
                                             .vertical_alignment(
                                                 VerticalAlignment::CenterVertically,
                                             ),
@@ -1832,12 +1825,9 @@ fn mount() {
                                                     .rounded_corners(5.0)
                                                     .padding_symmetric(8.0, 4.0)
                                                     .clickable(|_| {
-                                                        queue_action(
-                                                            PendingAction::RequestKeyframe,
-                                                        )
+                                                        queue_action(PendingAction::RequestKeyframe)
                                                     }),
-                                                BoxSpec::new()
-                                                    .content_alignment(Alignment::CENTER),
+                                                BoxSpec::new().content_alignment(Alignment::CENTER),
                                                 || {
                                                     Text(
                                                         "Refresh",
@@ -1852,8 +1842,7 @@ fn mount() {
                                                     .rounded_corners(5.0)
                                                     .padding_symmetric(8.0, 4.0)
                                                     .clickable(|_| disconnect()),
-                                                BoxSpec::new()
-                                                    .content_alignment(Alignment::CENTER),
+                                                BoxSpec::new().content_alignment(Alignment::CENTER),
                                                 || {
                                                     Text(
                                                         "Disconnect",
@@ -1869,7 +1858,7 @@ fn mount() {
 
                             let bmp = bmp_outer.clone();
                             let click_focus = focus_outer.clone();
-                            let status_wait = status_outer.clone();
+                            let status_wait = status_outer.as_ref().map(Arc::clone);
                             Box(
                                 Modifier::empty()
                                     .focus_requester(&focus_outer)
@@ -2076,8 +2065,8 @@ fn mount() {
                         .horizontal_alignment(HorizontalAlignment::Start),
                     {
                         let cache_col = Rc::clone(&cache);
-                        let status = status.clone();
-                        let peers = peers.clone();
+                        let status = status.as_ref().map(Arc::clone);
+                        let peers = peers.as_ref().map(Arc::clone);
                         move || {
                             Row(
                                 Modifier::empty().fill_max_width(),
@@ -2090,9 +2079,9 @@ fn mount() {
                                         Column(
                                             Modifier::empty(),
                                             ColumnSpec::new()
-                                                .vertical_arrangement(
-                                                    LinearArrangement::spaced_by(2.0),
-                                                )
+                                                .vertical_arrangement(LinearArrangement::spaced_by(
+                                                    2.0,
+                                                ))
                                                 .horizontal_alignment(HorizontalAlignment::Start),
                                             {
                                                 let cache_lan = Rc::clone(&cache_row);
@@ -2249,10 +2238,7 @@ fn mount() {
                                                             badge.len() + p.name.len() + 32,
                                                         );
                                                         write_crandesk_peer_label_into(
-                                                            &mut label,
-                                                            badge,
-                                                            &p.name,
-                                                            p.ip,
+                                                            &mut label, badge, &p.name, p.ip,
                                                             p.port,
                                                         );
                                                         Text(

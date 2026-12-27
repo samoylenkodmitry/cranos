@@ -14,7 +14,6 @@
 //! - Enforces exact physical frame conservation (`shared + private + free == capacity`) across
 //!   every operation and zero-leak reclamation on container teardown.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -196,8 +195,8 @@ impl SnapshotBaseDescriptor {
         }
         if !is_sorted_unique {
             let n = self.hot_working_set.len();
-            if n <= 64 {
-                let mut stack = [0u64; 64];
+            if n <= 256 {
+                let mut stack = [0u64; 256];
                 for (i, &gfn) in self.hot_working_set.iter().enumerate() {
                     stack[i] = gfn.0;
                 }
@@ -379,7 +378,7 @@ pub trait SnapshotBackingStore {
 /// without holding unmapped snapshot images in RAM.
 #[derive(Clone, Debug, Default)]
 pub struct DeterministicNvmeStore {
-    overrides: BTreeMap<(SnapshotBaseId, Gfn), Vec<u8>>,
+    overrides: Vec<((SnapshotBaseId, Gfn), Vec<u8>)>,
     fail_on: Option<(SnapshotBaseId, Gfn)>,
 }
 
@@ -387,14 +386,40 @@ impl DeterministicNvmeStore {
     /// Creates a deterministic backing store with no explicit page overrides.
     pub const fn new() -> Self {
         Self {
-            overrides: BTreeMap::new(),
+            overrides: Vec::new(),
             fail_on: None,
         }
     }
 
-    /// Inserts an explicit 4 KiB page image override for `(base_id, gfn)`.
+    /// Inserts or overwrites an explicit 4 KiB page image override from a borrowed reference,
+    /// avoiding a 4 KiB by-value stack copy and reusing existing page storage in place.
+    pub fn insert_page_ref(
+        &mut self,
+        base_id: SnapshotBaseId,
+        gfn: Gfn,
+        page: &[u8; PAGE_SIZE_4K],
+    ) {
+        let key = (base_id, gfn);
+        match self.overrides.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => {
+                let buf = &mut self.overrides[idx].1;
+                if buf.len() == PAGE_SIZE_4K {
+                    buf.copy_from_slice(page);
+                } else {
+                    buf.clear();
+                    buf.extend_from_slice(page);
+                }
+            }
+            Err(pos) => {
+                self.overrides.insert(pos, (key, page.to_vec()));
+            }
+        }
+    }
+
+    /// Inserts an explicit 4 KiB page image override for `(base_id, gfn)`, reusing existing page
+    /// storage in place when overwriting the same key.
     pub fn insert_page(&mut self, base_id: SnapshotBaseId, gfn: Gfn, page: [u8; PAGE_SIZE_4K]) {
-        self.overrides.insert((base_id, gfn), page.to_vec());
+        self.insert_page_ref(base_id, gfn, &page);
     }
 
     /// Arms a simulated NVMe I/O failure for one `(base_id, gfn)` demand load.
@@ -437,11 +462,15 @@ impl SnapshotBackingStore for DeterministicNvmeStore {
         if self.fail_on == Some((base_id, gfn)) {
             return Err(cold_backing_err(base_id, gfn));
         }
-        if let Some(custom) = self.overrides.get(&(base_id, gfn))
-            && custom.len() == PAGE_SIZE_4K
+        if let Ok(idx) = self
+            .overrides
+            .binary_search_by_key(&(base_id, gfn), |(k, _)| *k)
         {
-            out.copy_from_slice(custom);
-            return Ok(());
+            let custom = &self.overrides[idx].1;
+            if custom.len() == PAGE_SIZE_4K {
+                out.copy_from_slice(custom);
+                return Ok(());
+            }
         }
         Self::fill_deterministic_page(base_id, gfn, out);
         Ok(())

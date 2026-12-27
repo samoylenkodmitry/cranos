@@ -18,6 +18,8 @@ use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
     WorkerRequestSpans, WorkerSourceSpec, scan_worker_start_json,
 };
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::fill_worker_input_pattern;
+use cranos_runtime::process::BASE;
+use cranos_runtime::service_ipc::{SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME};
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_storage_text_parts_into, write_worker_cancelled_json_into,
     write_worker_cancelled_status_json_into, write_worker_mem_limit_err_into,
@@ -25,20 +27,18 @@ use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_worker_seed_inline_err_into, write_worker_started_json_into,
     write_worker_unknown_id_json_into,
 };
-use cranos_runtime::process::BASE;
-use cranos_runtime::service_ipc::{SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME};
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
-    ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
-    O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV,
-    SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP, SYS_ENVIRON, SYS_EXIT, SYS_FSTAT,
+    ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH,
+    MAX_STDIO_BYTES, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, SPAWN_REPLY_HEADER, SYS_ARGC,
+    SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP, SYS_ENVIRON, SYS_EXIT, SYS_FSTAT,
     SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_OPEN,
     SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR, SYS_SEEK,
     SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
     WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_LEN,
-    WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
-    encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path_into, worker_image,
-    worker_image_min_bytes_with_stack,
+    WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio,
+    decode_spawn_request_ref, encode_spawn_reply, is_valid_rel_path, is_valid_tls_base,
+    resolve_scoped_path_into, worker_image, worker_image_min_bytes_with_stack,
 };
 
 use crate::idt::{self, SliceStop};
@@ -342,7 +342,9 @@ impl HeadlessProcess {
     }
 
     pub fn active_grant_count(&self) -> usize {
-        self.driver_grants.as_ref().map_or(0, GrantTable::active_count)
+        self.driver_grants
+            .as_ref()
+            .map_or(0, GrantTable::active_count)
     }
 
     pub fn granted_ops(&self) -> u64 {
@@ -408,7 +410,12 @@ impl HeadlessProcess {
         self.space.bytes() + self.child.as_ref().map_or(0, |c| c.process.bytes())
     }
 
-    fn finish(mut self, exit_code: i32, fault_vector: Option<u64>, fault_rip: u64) -> WorkerOutcome {
+    fn finish(
+        mut self,
+        exit_code: i32,
+        fault_vector: Option<u64>,
+        fault_rip: u64,
+    ) -> WorkerOutcome {
         let _ = self.revoke_all_grants();
         WorkerOutcome {
             exit_code,
@@ -436,10 +443,8 @@ impl HeadlessProcess {
             .take()
             .map(|mut pci| pci.teardown(abnormal_termination))
             .unwrap_or_default();
-        let (granted_ops, unauthorized_attempts, total_revoked, active_grants_after) = self
-            .driver_grants
-            .as_ref()
-            .map_or((0, 0, 0, 0), |g| {
+        let (granted_ops, unauthorized_attempts, total_revoked, active_grants_after) =
+            self.driver_grants.as_ref().map_or((0, 0, 0, 0), |g| {
                 (
                     g.granted_ops,
                     g.unauthorized_attempts,
@@ -484,7 +489,12 @@ impl HeadlessProcess {
         }
     }
 
-    fn read_scoped_path_into_scratch(&mut self, ptr: u64, len: u64, secondary: bool) -> Result<(), i64> {
+    fn read_scoped_path_into_scratch(
+        &mut self,
+        ptr: u64,
+        len: u64,
+        secondary: bool,
+    ) -> Result<(), i64> {
         self.read_path_into_io_scratch(ptr, len)?;
         let res = match core::str::from_utf8(&self.io_scratch) {
             Ok(raw_str) => {
@@ -536,7 +546,10 @@ impl HeadlessProcess {
                         &mut self.io_scratch,
                     ) {
                         Ok(n) => {
-                            if self.space.write_user(completed.out_ptr, &self.io_scratch[..n]) {
+                            if self
+                                .space
+                                .write_user(completed.out_ptr, &self.io_scratch[..n])
+                            {
                                 n as i64
                             } else {
                                 EFAULT
@@ -708,8 +721,7 @@ impl HeadlessProcess {
             }
             SYS_OPEN => {
                 if self.readonly
-                    && ((a2 & 3) != O_RDONLY
-                        || (a2 & (O_CREAT | O_EXCL | O_TRUNC | O_APPEND)) != 0)
+                    && ((a2 & 3) != O_RDONLY || (a2 & (O_CREAT | O_EXCL | O_TRUNC | O_APPEND)) != 0)
                 {
                     EACCES
                 } else {
@@ -756,7 +768,9 @@ impl HeadlessProcess {
             SYS_LIST => match self.read_scoped_path_into_scratch(a0, a1, false) {
                 Ok(()) => {
                     self.io_scratch.clear();
-                    let res = match workspace.list_matching_into(&self.path_scratch, &mut self.io_scratch) {
+                    let res = match workspace
+                        .list_matching_into(&self.path_scratch, &mut self.io_scratch)
+                    {
                         Ok(()) => write_sized_reply(&mut self.space, &self.io_scratch, a2, a3),
                         Err(e) => e,
                     };
@@ -813,12 +827,8 @@ impl HeadlessProcess {
                 }
             }
             SYS_SPAWN_WAIT => {
-                if let Some(err) = self.start_child(workspace, a0, a1, a2, a3) {
-                    err
-                } else {
-                    // Child is now active; parent `rax` will be populated when child completes.
-                    return None;
-                }
+                // Child is now active on `None`; parent `rax` will be populated when child completes.
+                self.start_child(workspace, a0, a1, a2, a3)?
             }
             SYS_DRV_OP => match self.driver_grants.as_mut() {
                 Some(grants) => crate::driver_host::handle_syscall(
@@ -892,10 +902,12 @@ impl HeadlessProcess {
                         self.read_scoped_path_into_scratch(a0, a1, false),
                         self.read_scoped_path_into_scratch(a2, a3, true),
                     ) {
-                        (Ok(()), Ok(())) => match workspace.rename(&self.path_scratch, &self.rename_scratch) {
-                            Ok(()) => 0,
-                            Err(e) => e,
-                        },
+                        (Ok(()), Ok(())) => {
+                            match workspace.rename(&self.path_scratch, &self.rename_scratch) {
+                                Ok(()) => 0,
+                                Err(e) => e,
+                            }
+                        }
                         (Err(e), _) | (_, Err(e)) => e,
                     }
                 }
@@ -969,7 +981,8 @@ impl HeadlessProcess {
             SYS_READDIR => match self.read_scoped_path_into_scratch(a0, a1, false) {
                 Ok(()) => {
                     self.io_scratch.clear();
-                    let res = match workspace.readdir_into(&self.path_scratch, &mut self.io_scratch) {
+                    let res = match workspace.readdir_into(&self.path_scratch, &mut self.io_scratch)
+                    {
                         Ok(()) => write_sized_reply(&mut self.space, &self.io_scratch, a2, a3),
                         Err(e) => e,
                     };
@@ -984,7 +997,13 @@ impl HeadlessProcess {
         None
     }
 
-    fn handle_service_ipc(&mut self, req_ptr: u64, req_len: u64, out_ptr: u64, out_cap: u64) -> i64 {
+    fn handle_service_ipc(
+        &mut self,
+        req_ptr: u64,
+        req_len: u64,
+        out_ptr: u64,
+        out_cap: u64,
+    ) -> i64 {
         let Ok(req_len) = usize::try_from(req_len) else {
             return EINVAL;
         };
@@ -1003,19 +1022,23 @@ impl HeadlessProcess {
         {
             return EFAULT;
         }
-        if !self.space.read_user_into(req_ptr, req_len, &mut self.io_scratch) {
+        if !self
+            .space
+            .read_user_into(req_ptr, req_len, &mut self.io_scratch)
+        {
             return EFAULT;
         }
-        let reply = match crate::services::dispatch_ring3_ipc(self.service_proc_id, &self.io_scratch) {
-            Ok(reply) => {
-                self.trim_io_scratch();
-                reply
-            }
-            Err(err) => {
-                self.trim_io_scratch();
-                return err.as_errno();
-            }
-        };
+        let reply =
+            match crate::services::dispatch_ring3_ipc(self.service_proc_id, &self.io_scratch) {
+                Ok(reply) => {
+                    self.trim_io_scratch();
+                    reply
+                }
+                Err(err) => {
+                    self.trim_io_scratch();
+                    return err.as_errno();
+                }
+            };
         if reply.len() > out_cap {
             return ENOSPC;
         }
@@ -1069,23 +1092,60 @@ impl HeadlessProcess {
         if out_cap < SPAWN_REPLY_HEADER {
             return Some(ENOSPC);
         }
-        if !self.space.read_user_into(req_ptr, req_len, &mut self.io_scratch) {
+        if !self
+            .space
+            .read_user_into(req_ptr, req_len, &mut self.io_scratch)
+        {
             return Some(EFAULT);
         }
-        let req = match decode_spawn_request(&self.io_scratch) {
-            Ok(req) => {
-                self.trim_io_scratch();
-                req
-            }
-            Err(e) => {
-                self.trim_io_scratch();
-                return Some(e);
-            }
-        };
-        if self.depth + 1 >= MAX_SPAWN_DEPTH {
-            return Some(ELOOP);
+        struct ChildSpawnParams {
+            args: Vec<String>,
+            envs: Vec<(String, String)>,
+            is_macro_worker: bool,
         }
-        let Some(elf_bytes) = workspace.get(&req.elf_path) else {
+        // Validate spawn request, depth, workspace ELF, and remaining budgets zero-copy BEFORE
+        // allocating any owned args/env vectors or strings.
+        let spawn_result: Result<ChildSpawnParams, i64> = (|| {
+            let req = decode_spawn_request_ref(&self.io_scratch)?;
+            if self.depth + 1 >= MAX_SPAWN_DEPTH {
+                return Err(ELOOP);
+            }
+            if workspace.get(req.elf_path).is_none() {
+                return Err(ENOENT);
+            }
+            let ExecutionBudget::BoundedNs(limit_ns) = self.budget else {
+                return Err(EACCES);
+            };
+            if limit_ns.saturating_sub(self.cpu_ns) == 0 {
+                return Err(EACCES);
+            }
+            let is_macro_worker = req.elf_path.starts_with("macros/");
+            let mut args = Vec::with_capacity(req.iter_args().count());
+            for a in req.iter_args() {
+                args.push(String::from(a));
+            }
+            let mut envs = Vec::with_capacity(req.iter_envs().count());
+            for (k, v) in req.iter_envs() {
+                envs.push((String::from(k), String::from(v)));
+            }
+            self.path_scratch.clear();
+            self.path_scratch.push_str(req.elf_path);
+            Ok(ChildSpawnParams {
+                args,
+                envs,
+                is_macro_worker,
+            })
+        })();
+        self.trim_io_scratch();
+        let ChildSpawnParams {
+            args,
+            envs,
+            is_macro_worker,
+        } = match spawn_result {
+            Ok(v) => v,
+            Err(e) => return Some(e),
+        };
+        let Some(elf_bytes) = workspace.get(&self.path_scratch) else {
             return Some(ENOENT);
         };
         let remaining_mem = self.memory_limit.saturating_sub(self.space.bytes());
@@ -1093,13 +1153,9 @@ impl HeadlessProcess {
             return Some(EACCES);
         };
         let remaining_time = limit_ns.saturating_sub(self.cpu_ns);
-        if remaining_time == 0 {
-            return Some(EACCES);
-        }
-        let is_macro_worker = req.elf_path.starts_with("macros/");
         let child_cfg = WorkerConfig {
-            args: req.args,
-            env: req.envs,
+            args,
+            env: envs,
             stdin: Vec::new(),
             memory_limit: if is_macro_worker {
                 remaining_mem.min(MACRO_CHILD_MEMORY_LIMIT)
@@ -1121,8 +1177,12 @@ impl HeadlessProcess {
         let mut child = match HeadlessProcess::load(elf_bytes, child_cfg) {
             Ok(proc) => proc,
             Err(msg) => {
-                crate::kprintln!("[worker] child load '{}' failed: {msg}", req.elf_path);
-                return Some(if msg.contains("memory") { ENOMEM } else { EINVAL });
+                crate::kprintln!("[worker] child load '{}' failed: {msg}", self.path_scratch);
+                return Some(if msg.contains("memory") {
+                    ENOMEM
+                } else {
+                    EINVAL
+                });
             }
         };
         child.readonly = is_macro_worker;
@@ -1236,8 +1296,11 @@ impl WorkerSource {
             WorkerSourceSpec::Artifact { build_id, artifact } => {
                 // Snapshot the exact non-kernel output before queueing. A later build
                 // or unpin must not change which executable this request runs.
-                let (_, bytes) =
-                    crate::build_service::build_output(Some(build_id), Some(artifact.as_ref()), false)?;
+                let (_, bytes) = crate::build_service::build_output(
+                    Some(build_id),
+                    Some(artifact.as_ref()),
+                    false,
+                )?;
                 Ok(Self::Artifact(bytes))
             }
             WorkerSourceSpec::Tool(name) => Ok(Self::Tool(name)),
@@ -1252,6 +1315,11 @@ pub fn start_json(body: &str) -> Result<String, String> {
         .toolchain_raw
         .map(crate::toolchain::Selection::parse_json)
         .transpose()?;
+    let source = WorkerSource::resolve(&parsed, inputs.is_some())?;
+    let mut slot = worker_slot();
+    if slot.busy() {
+        return Err(String::from("worker slot busy"));
+    }
     let mut args = Vec::new();
     parsed.decode_args_into(&mut args);
     let mut env = Vec::new();
@@ -1262,12 +1330,6 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let time_budget_ns = parsed.time_budget_ns;
     let mut inline_files = Vec::new();
     parsed.decode_inline_files_into(&mut inline_files)?;
-
-    let mut slot = worker_slot();
-    if slot.busy() {
-        return Err(String::from("worker slot busy"));
-    }
-    let source = WorkerSource::resolve(&parsed, inputs.is_some())?;
     let id = NEXT_WORKER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let receipt = slot
         .start(|| {
@@ -1286,7 +1348,9 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         None
                     };
                     let elf = match source {
-                        WorkerSource::Tool(_) => volume_elf.ok_or("missing toolchain executable grant")?,
+                        WorkerSource::Tool(_) => {
+                            volume_elf.ok_or("missing toolchain executable grant")?
+                        }
                         WorkerSource::Esp(name) => read_worker_elf(&name).await?,
                         WorkerSource::Artifact(bytes) => bytes,
                     };
@@ -1428,10 +1492,7 @@ pub fn status_json(id: u64) -> String {
             child_preview: report.child_preview.as_deref(),
             allocated_bytes: allocated,
         },
-        report
-            .workspace_files
-            .iter()
-            .map(|(p, n)| (p.as_str(), *n)),
+        report.workspace_files.iter().map(|(p, n)| (p.as_str(), *n)),
     );
     out
 }

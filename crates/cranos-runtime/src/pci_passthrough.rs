@@ -1339,16 +1339,14 @@ impl PciPassthroughBus {
             .msix_table_write(bar_index, bar_offset, width, val)
     }
 
-    /// Populates `out` with all currently active, collision-free MMIO NPT mappings using `claimed_scratch` (0 heap allocations when caller buffers are reused).
-    pub fn active_mmio_mappings_into(
+    fn collect_active_mmio_mappings(
         &self,
         guest_ram_bytes: u64,
         out: &mut Vec<BarMapping>,
-        claimed_scratch: &mut Vec<Range<u64>>,
+        mut claim: impl FnMut(Range<u64>) -> bool,
     ) {
         let ram_layout = crate::guest_memory::GuestRamLayout::new(guest_ram_bytes as usize);
         out.clear();
-        claimed_scratch.clear();
 
         for func in &self.funcs {
             if (func.guest_cmd & PCI_CMD_MEM_SPACE) == 0 {
@@ -1369,7 +1367,6 @@ impl PciPassthroughBus {
                 if ram_layout.overlaps_guest_ram(&span)
                     || ranges_overlap(&span, &RESERVED_VIRTIO_MMIO)
                     || ranges_overlap(&span, &RESERVED_X86_APIC_ROM)
-                    || claimed_scratch.iter().any(|c| ranges_overlap(&span, c))
                 {
                     continue;
                 }
@@ -1379,7 +1376,9 @@ impl PciPassthroughBus {
                     // Never map a BAR if computing its required MSI-X trap range overflows.
                     continue;
                 };
-                claimed_scratch.push(span);
+                if !claim(span) {
+                    continue;
+                }
                 out.push(BarMapping {
                     guest_addr: func.guest_addr,
                     bar_index: Some(bar.spec.index),
@@ -1401,9 +1400,8 @@ impl PciPassthroughBus {
                 if !ram_layout.overlaps_guest_ram(&span)
                     && !ranges_overlap(&span, &RESERVED_VIRTIO_MMIO)
                     && !ranges_overlap(&span, &RESERVED_X86_APIC_ROM)
-                    && !claimed_scratch.iter().any(|c| ranges_overlap(&span, c))
+                    && claim(span)
                 {
-                    claimed_scratch.push(span);
                     out.push(BarMapping {
                         guest_addr: func.guest_addr,
                         bar_index: None,
@@ -1419,6 +1417,65 @@ impl PciPassthroughBus {
         }
     }
 
+    /// Populates `out` with all currently active, collision-free MMIO NPT mappings using `claimed_scratch`
+    /// kept sorted for O(log N) overlap checks (0 heap allocations when caller buffers are reused).
+    pub fn active_mmio_mappings_into(
+        &self,
+        guest_ram_bytes: u64,
+        out: &mut Vec<BarMapping>,
+        claimed_scratch: &mut Vec<Range<u64>>,
+    ) {
+        claimed_scratch.clear();
+        self.collect_active_mmio_mappings(guest_ram_bytes, out, |span| {
+            let pos = claimed_scratch.partition_point(|c| c.start < span.end);
+            if pos > 0 && claimed_scratch[pos - 1].end > span.start {
+                return false;
+            }
+            let ipos = claimed_scratch.partition_point(|c| c.start < span.start);
+            claimed_scratch.insert(ipos, span);
+            true
+        });
+    }
+
+    /// Computes all currently active, collision-free MMIO NPT mappings into `out` using an inline
+    /// stack array for overlap tracking (`0` heap allocations for up to 32 active BARs/ROMs once
+    /// `out` has capacity).
+    pub fn active_mmio_mappings_inline(&self, guest_ram_bytes: u64, out: &mut Vec<BarMapping>) {
+        const STACK_CLAIMED: usize = 32;
+        let mut stack = [(0u64, 0u64); STACK_CLAIMED];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<(u64, u64)> = Vec::new();
+        self.collect_active_mmio_mappings(guest_ram_bytes, out, |span| {
+            let pair = (span.start, span.end);
+            if !overflow.is_empty() {
+                let pos = overflow.partition_point(|&(s, _)| s < pair.1);
+                if pos > 0 && overflow[pos - 1].1 > pair.0 {
+                    return false;
+                }
+                let ipos = overflow.partition_point(|&(s, _)| s < pair.0);
+                overflow.insert(ipos, pair);
+                return true;
+            }
+            let slice = &stack[..stack_len];
+            let pos = slice.partition_point(|&(s, _)| s < pair.1);
+            if pos > 0 && slice[pos - 1].1 > pair.0 {
+                return false;
+            }
+            let ipos = slice.partition_point(|&(s, _)| s < pair.0);
+            if stack_len < STACK_CLAIMED {
+                stack.copy_within(ipos..stack_len, ipos + 1);
+                stack[ipos] = pair;
+                stack_len += 1;
+            } else {
+                overflow.reserve(STACK_CLAIMED * 2);
+                overflow.extend_from_slice(&stack[..ipos]);
+                overflow.push(pair);
+                overflow.extend_from_slice(&stack[ipos..]);
+            }
+            true
+        });
+    }
+
     /// Computes all currently active, collision-free MMIO NPT mappings for memory BARs and ROMs.
     ///
     /// Excludes any BAR while it is being size-probed, while `PCI_COMMAND.MEM_SPACE` is clear,
@@ -1426,8 +1483,7 @@ impl PciPassthroughBus {
     /// another active BAR.
     pub fn active_mmio_mappings(&self, guest_ram_bytes: u64) -> Vec<BarMapping> {
         let mut mappings = Vec::with_capacity(self.funcs.len() * 4);
-        let mut claimed = Vec::with_capacity(self.funcs.len() * 4);
-        self.active_mmio_mappings_into(guest_ram_bytes, &mut mappings, &mut claimed);
+        self.active_mmio_mappings_inline(guest_ram_bytes, &mut mappings);
         mappings
     }
 

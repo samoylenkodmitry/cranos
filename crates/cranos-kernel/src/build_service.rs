@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use cranos_runtime::kernel_driver_build_intents_hotpath::{
     MacroWorkerExecErrView, NativeLinkerOutputErrKind, NativeRustcUnitErrView,
     append_archive_budget_provenance_into, format_errno_err, format_macro_worker_err,
-    format_native_linker_fault_err, format_native_linker_output_err,
-    format_native_rustc_crash_err, format_native_rustc_unit_err, format_native_unavailable_err,
-    format_native_unit_step_err, format_path_errno_err, format_prefixed_display,
+    format_native_linker_fault_err, format_native_linker_output_err, format_native_rustc_crash_err,
+    format_native_rustc_unit_err, format_native_unavailable_err, format_native_unit_step_err,
+    format_path_errno_err, format_prefixed_display,
 };
 use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
     build_is_expected_elf_output, build_plan_native_resources, build_probe_bin_text_stub,
@@ -275,9 +275,13 @@ async fn run_native_workspace(
     }
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
     let exec_after = spec.exec && spec.layout == NativeLayout::Standalone;
-    let (mut ws, plan, mut macro_workers, mut provenance, mut inputs) = if let Some(source) = spec.frozen {
+    let (mut ws, plan, mut macro_workers, mut provenance, mut inputs) = if let Some(source) =
+        spec.frozen
+    {
         if !files.is_empty() || is_sandbox {
-            return Err("frozen build requires standalone or kernel layout and no RAM inputs".into());
+            return Err(
+                "frozen build requires standalone or kernel layout and no RAM inputs".into(),
+            );
         }
         let (loaded, mut inputs) = toolchain::load_frozen(source, pin)
             .await
@@ -288,7 +292,7 @@ async fn run_native_workspace(
             let closure = scoped_inputs
                 .verify_closure(&loaded.plan)
                 .await
-                .map_err(|e| join2("frozen build closure verification failed: ", &e))?;
+                .map_err(|e| join2("frozen build closure verification failed: ", e))?;
             (closure.generated_files, closure.peak_live_macro_bytes)
         } else {
             (0, 0)
@@ -307,9 +311,16 @@ async fn run_native_workspace(
                 peak_live_macro_bytes,
             },
         );
-        (loaded.workspace, loaded.plan, loaded.macro_workers, info, inputs)
+        (
+            loaded.workspace,
+            loaded.plan,
+            Some(loaded.macro_workers),
+            info,
+            inputs,
+        )
     } else {
-        let entry_path = build_select_native_entry_path(spec.layout, files).map_err(String::from)?;
+        let entry_path =
+            build_select_native_entry_path(spec.layout, files).map_err(String::from)?;
 
         let mut ws = Workspace::default();
         for (path, data) in files {
@@ -320,18 +331,20 @@ async fn run_native_workspace(
                     "'",
                 ));
             }
-            ws.insert_input(path, data.to_vec())
-                .map_err(|e| format_path_errno_err("native workspace input '", path, "' failed", e))?;
+            ws.insert_input(path, data.to_vec()).map_err(|e| {
+                format_path_errno_err("native workspace input '", path, "' failed", e)
+            })?;
         }
 
-        (ws, Plan::single(entry_path), alloc::collections::BTreeMap::new(), String::new(), None)
+        (ws, Plan::single(entry_path), None, String::new(), None)
     };
 
     // Step 0: expand any v3 isolated proc-macro workers before loading rustc so
     // macro worker binaries and processes never overlap peak compiler memory.
     for (unit_idx, expansion) in plan.macro_expansions() {
         let worker_elf = macro_workers
-            .get(&expansion.worker)
+            .as_ref()
+            .and_then(|workers| workers.get(&expansion.worker))
             .ok_or_else(|| join3("missing verified macro worker '", &expansion.worker, "'"))?;
         let req_bytes = ws
             .get(&expansion.request)
@@ -352,9 +365,7 @@ async fn run_native_workspace(
         };
         let macro_proc = HeadlessProcess::load(worker_elf, macro_cfg)?;
         let (expanded, _macro_ws) = worker::run_loaded_worker(macro_proc, macro_ws).await?;
-        if expanded.fault_vector.is_some()
-            || expanded.exit_code != 0
-            || !expanded.stderr.is_empty()
+        if expanded.fault_vector.is_some() || expanded.exit_code != 0 || !expanded.stderr.is_empty()
         {
             let err_text = String::from_utf8_lossy(&expanded.stderr);
             let detail = err_text.trim();
@@ -379,7 +390,7 @@ async fn run_native_workspace(
             }));
         }
         let body = decode_macro_reply(&expanded.stdout).map_err(|e| {
-            let reply_err = join2("invalid macro reply: ", &e);
+            let reply_err = join2("invalid macro reply: ", e);
             format_macro_worker_err(&MacroWorkerExecErrView {
                 exit_code: 1,
                 unit_idx,
@@ -399,7 +410,8 @@ async fn run_native_workspace(
     if inputs.is_none() {
         for worker_path in plan.inline_macro_workers() {
             let elf = macro_workers
-                .remove(worker_path)
+                .as_mut()
+                .and_then(|workers| workers.remove(worker_path))
                 .ok_or_else(|| join3("missing verified inline macro worker '", worker_path, "'"))?;
             ws.insert_input(worker_path, elf).map_err(|e| {
                 format_path_errno_err("inline macro worker '", worker_path, "' grant failed", e)
@@ -451,8 +463,11 @@ async fn run_native_workspace(
         provenance.push_str(" runtime=self-hosted");
     }
     if let Some(builtin_json) = target_spec.builtin_json() {
-        ws.insert_input(target_spec.spec_filename(), builtin_json.as_bytes().to_vec())
-            .map_err(|e| format_errno_err("built-in target specification grant failed", e))?;
+        ws.insert_input(
+            target_spec.spec_filename(),
+            builtin_json.as_bytes().to_vec(),
+        )
+        .map_err(|e| format_errno_err("built-in target specification grant failed", e))?;
     }
     let (mut ws, rustc_elf, sysroot) = if let Some(cc_build_id) = spec.compiler_build {
         let (elf, sha) = pinned_native_tool_elf(cc_build_id, NativeToolRole::Compiler)
@@ -460,12 +475,12 @@ async fn run_native_workspace(
         append_tool_provenance(&mut provenance, "compiler", cc_build_id, &sha);
         let (ws, sysroot) = toolchain::load_native_sysroot(pin, &commit, ws, sysroot_grant)
             .await
-            .map_err(|e| join2("native sysroot load failed: ", &e))?;
+            .map_err(|e| join2("native sysroot load failed: ", e))?;
         (ws, elf, sysroot)
     } else {
         toolchain::load_native_step(pin, &commit, "bin/rustc", ws, sysroot_grant)
             .await
-            .map_err(|e| join2("native toolchain load failed: ", &e))?
+            .map_err(|e| join2("native toolchain load failed: ", e))?
     };
     let mut budget = StageBudgetTracker::new(
         inputs.is_some(),
@@ -497,14 +512,13 @@ async fn run_native_workspace(
             depth: 0,
         };
         if let Some(source) = &mut inputs {
-            ws = source
-                .grant(&plan, i, ws)
-                .await
-                .map_err(|err| format_native_unit_step_err("native source grant for unit ", i, " failed: ", &err))?;
+            ws = source.grant(&plan, i, ws).await.map_err(|err| {
+                format_native_unit_step_err("native source grant for unit ", i, " failed: ", err)
+            })?;
         }
-        budget
-            .begin_stage(&ws)
-            .map_err(|err| format_native_unit_step_err("native build stage ", i, " budget failed: ", &err))?;
+        budget.begin_stage(&ws).map_err(|err| {
+            format_native_unit_step_err("native build stage ", i, " budget failed: ", err)
+        })?;
         let unit_start = crate::cpu::now_nanos();
         let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
         let (comp, next) = worker::run_loaded_worker(rustc_proc, ws).await?;
@@ -545,9 +559,9 @@ async fn run_native_workspace(
         ws = next
             .seal_output(&output)
             .map_err(|_| join2("native compiler did not produce ", &output))?;
-        budget
-            .finish_stage(&ws)
-            .map_err(|err| format_native_unit_step_err("native build stage ", i, " seal budget failed: ", &err))?;
+        budget.finish_stage(&ws).map_err(|err| {
+            format_native_unit_step_err("native build stage ", i, " seal budget failed: ", err)
+        })?;
         const MAX_COMPILER_LOG_BYTES: usize = 256 * 1024;
         append_capped_compiler_log_into(&mut compiler_log, &comp.stdout, MAX_COMPILER_LOG_BYTES);
         append_capped_compiler_log_into(&mut compiler_log, &comp.stderr, MAX_COMPILER_LOG_BYTES);
@@ -571,10 +585,11 @@ async fn run_native_workspace(
             toolchain::SysrootGrant::ExecutableOnly,
         )
         .await
-        .map_err(|e| join2("native linker load failed: ", &e))?;
+        .map_err(|e| join2("native linker load failed: ", e))?;
         (ws, ld_elf)
     };
-    let (link_core, link_builtins) = self_hosted_core.unwrap_or((sysroot.core_rlib, sysroot.builtins_rlib));
+    let (link_core, link_builtins) =
+        self_hosted_core.unwrap_or((sysroot.core_rlib, sysroot.builtins_rlib));
     let mut ws = ws;
     let _reclaimed = ws.prune_for_link(&[Plan::output(spec.layout), &link_core, &link_builtins]);
     budget.record_link_prune(&ws);
@@ -659,7 +674,7 @@ async fn run_native_workspace(
                         NativeLinkerOutputErrKind::Rejected,
                         &metrics,
                         expected_name,
-                        &e,
+                        e,
                     )
                 })?;
                 if spec.layout == NativeLayout::Kernel {
@@ -824,7 +839,9 @@ impl cranos_runtime::cargo_pipeline::UnitCompilerBackend for KernelNativeProbeBa
                     .windows(2)
                     .any(|w| w[0] == "--cfg" && w[1] == "cranos_pipe_ring3");
                 if !has_cfg {
-                    return Err(String::from("missing validated build.rs --cfg cranos_pipe_ring3"));
+                    return Err(String::from(
+                        "missing validated build.rs --cfg cranos_pipe_ring3",
+                    ));
                 }
                 let tag = req
                     .extra_env
@@ -871,10 +888,9 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
     use cranos_runtime::elf_link::{LinkConfig, LinkLayout};
 
     let linux_guest_launches = 0u64;
-    let defaults = parse_workspace_defaults(
-        "[workspace.package]\nedition = \"2024\"\nversion = \"0.1.0\"\n",
-    )
-    .map_err(|e| format_prefixed_display("workspace defaults: ", e))?;
+    let defaults =
+        parse_workspace_defaults("[workspace.package]\nedition = \"2024\"\nversion = \"0.1.0\"\n")
+            .map_err(|e| format_prefixed_display("workspace defaults: ", e))?;
     let lock = Lockfile::parse(
         "version = 4\n\n\
          [[package]]\nname = \"banner-lib\"\nversion = \"0.1.0\"\n\n\
@@ -929,8 +945,15 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
     // Run 1: cold compile + native elf_link + elf_loader_policy validation.
     let mut store = MemoryArtifactStore::new();
     let mut backend = KernelNativeProbeBackend;
-    let run1 = CargoPipeline::execute(&graph, &pipe_cfg, &mut store, &mut backend, &[], &NeverCancel)
-        .map_err(|e| format_prefixed_display("pipeline run 1: ", e))?;
+    let run1 = CargoPipeline::execute(
+        &graph,
+        &pipe_cfg,
+        &mut store,
+        &mut backend,
+        &[],
+        &NeverCancel,
+    )
+    .map_err(|e| format_prefixed_display("pipeline run 1: ", e))?;
     let bin1 = run1
         .linked_bins
         .first()
@@ -954,6 +977,7 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         HeadlessProcess::load(&elf_entry.bytes, worker_cfg)
             .map_err(|e| join2("Ring-3 load failed: ", &e))?
     };
+    #[expect(clippy::result_large_err)]
     let (outcome, _ws) = cranos_runtime::drive(
         worker::run_loaded_worker(proc, Workspace::default()),
         || {
@@ -980,15 +1004,21 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
 
     let mut reloaded = MemoryArtifactStore::decode_crnart01(&crnart01_blob)
         .map_err(|e| format_prefixed_display("CRNART01 decode failed: ", e))?;
-    let run2 =
-        CargoPipeline::execute(&graph, &pipe_cfg, &mut reloaded, &mut backend, &[], &NeverCancel)
-            .map_err(|e| format_prefixed_display("pipeline run 2: ", e))?;
+    let run2 = CargoPipeline::execute(
+        &graph,
+        &pipe_cfg,
+        &mut reloaded,
+        &mut backend,
+        &[],
+        &NeverCancel,
+    )
+    .map_err(|e| format_prefixed_display("pipeline run 2: ", e))?;
     let bin2 = run2
         .linked_bins
         .first()
         .ok_or_else(|| String::from("cached run produced no linked binary"))?;
-    let elf_sha256_deterministic = bin1.elf_sha256 == bin2.elf_sha256
-        && run1.reproducible_sha256 == run2.reproducible_sha256;
+    let elf_sha256_deterministic =
+        bin1.elf_sha256 == bin2.elf_sha256 && run1.reproducible_sha256 == run2.reproducible_sha256;
 
     let archive_members_loaded = bin1
         .link_stats

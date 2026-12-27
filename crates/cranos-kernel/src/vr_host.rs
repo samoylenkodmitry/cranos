@@ -79,11 +79,10 @@ use cranvr_proto::fec::ParityController;
 use cranvr_proto::identity::{Identity, KEY_LEN, fingerprint, format_code};
 use cranvr_proto::media::{DEFAULT_SHARD_LEN, FrameMeta};
 use cranvr_proto::message::{
-    AudioFormat, CaptureKind, ClientCaps, ClientCaptureCommand, ClientDatagram,
-    ClientMsg, Cursor, CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo,
-    DisplayList, Focus, HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow,
-    Pong, Recording, RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget,
-    negotiate, window_stream,
+    AudioFormat, CaptureKind, ClientCaps, ClientCaptureCommand, ClientDatagram, ClientMsg, Cursor,
+    CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo, DisplayList, Focus,
+    HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow, Pong, Recording,
+    RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget, negotiate, window_stream,
 };
 use cranvr_proto::session::{HostSessionCore, HostSessionEvent, SessionMediaMode};
 use cranvr_proto::wire::{Codec, Motion, Pose, Rect};
@@ -118,8 +117,6 @@ const DESKTOP_BITRATE_BPS: u64 = 30_000_000;
 const WINDOW_BITRATE_BPS: u64 = 16_000_000;
 const CROP_BITRATE_BPS: u64 = 20_000_000;
 
-/// Outbound IPv4 network actions buffered while holding `VR_HOST` and flushed after unlocking
-/// so `VR_HOST` and `NET_STATE` never nest in opposing lock orders.
 enum Ipv4Outbound {
     TcpSend {
         conn_id: u32,
@@ -166,7 +163,8 @@ impl Ipv4Outbox {
             return;
         }
         let buf = self.pkt_pool.take_copy(data);
-        self.items.push(Ipv4Outbound::TcpSend { conn_id, data: buf });
+        self.items
+            .push(Ipv4Outbound::TcpSend { conn_id, data: buf });
     }
 
     fn push_tcp_close(&mut self, conn_id: u32) {
@@ -386,9 +384,9 @@ impl ChannelPhase {
 
     fn config(&self) -> Option<ChannelConfig> {
         match self {
-            Self::InitPending { cfg }
-            | Self::AllocSlot { cfg, .. }
-            | Self::Ready { cfg, .. } => Some(*cfg),
+            Self::InitPending { cfg } | Self::AllocSlot { cfg, .. } | Self::Ready { cfg, .. } => {
+                Some(*cfg)
+            }
             Self::Idle | Self::Closing { .. } => None,
         }
     }
@@ -536,7 +534,11 @@ impl ActiveSession {
     }
 
     fn video(&self, game_runs: bool) -> &VideoMeter {
-        if game_runs { &self.eyes } else { &self.displays }
+        if game_runs {
+            &self.eyes
+        } else {
+            &self.displays
+        }
     }
 
     fn frames_sent(&self) -> u64 {
@@ -552,6 +554,16 @@ impl ActiveSession {
         }
     }
 
+    fn set_recording_note_str(&mut self, running: bool, note: &str) {
+        self.recording_state.running = running;
+        self.recording_state.blocked = None;
+        assign_str_reusing_capacity(
+            self.recording_state.note.get_or_insert_with(String::new),
+            note,
+        );
+        self.recording_state.note_id = self.recording_state.note_id.wrapping_add(1).max(1);
+    }
+
     fn set_screenshot_note(&mut self, capturing: bool, note: Option<String>) {
         self.screenshot_state.capturing = capturing;
         self.screenshot_state.blocked = None;
@@ -559,6 +571,16 @@ impl ActiveSession {
             self.screenshot_state.note = Some(text);
             self.screenshot_state.note_id = self.screenshot_state.note_id.wrapping_add(1).max(1);
         }
+    }
+
+    fn set_screenshot_note_str(&mut self, capturing: bool, note: &str) {
+        self.screenshot_state.capturing = capturing;
+        self.screenshot_state.blocked = None;
+        assign_str_reusing_capacity(
+            self.screenshot_state.note.get_or_insert_with(String::new),
+            note,
+        );
+        self.screenshot_state.note_id = self.screenshot_state.note_id.wrapping_add(1).max(1);
     }
 
     fn preferred_video_codec(&self) -> Codec {
@@ -722,7 +744,13 @@ impl VrHostState {
     }
 
     fn fingerprint(&self) -> [u8; 8] {
-        fingerprint(&self.identity.as_ref().expect("vr_host initialized").public_key())
+        fingerprint(
+            &self
+                .identity
+                .as_ref()
+                .expect("vr_host initialized")
+                .public_key(),
+        )
     }
 
     fn any_channel_active(&self) -> bool {
@@ -742,9 +770,6 @@ impl VrHostState {
         self.last_game_running = running;
     }
 
-    /// Returns `true` only when NVENC setup, teardown, an in-flight encode slot, or a
-    /// pending framebuffer change requires immediate BSP polling. An idle connected Quest 3
-    /// desktop session returns `false` so Core 0 enters hardware CC6 between 4 ms ticks.
     fn has_active_nvenc_work(&self) -> bool {
         if self.lease_acquiring.is_some() || self.recommend_bench.is_some() {
             return true;
@@ -860,7 +885,14 @@ impl VrHostState {
     ) {
         let count = payloads.len();
         let rejected = self.usb_stack.as_mut().map_or(count, |stack| {
-            stack.send_udp_batch(ip, Some(mac), src_port, dst_port, payloads, net::usb::flush_tx)
+            stack.send_udp_batch(
+                ip,
+                Some(mac),
+                src_port,
+                dst_port,
+                payloads,
+                net::usb::flush_tx,
+            )
         });
         self.usb_udp_attempted = self.usb_udp_attempted.saturating_add(count as u64);
         self.usb_udp_rejected = self.usb_udp_rejected.saturating_add(rejected as u64);
@@ -923,7 +955,9 @@ impl VrHostState {
                             summary.duration_ms
                         );
                     }
-                    Err(err) => kprintln!("[vr] discarded incomplete recording on disconnect: {err}"),
+                    Err(err) => {
+                        kprintln!("[vr] discarded incomplete recording on disconnect: {err}")
+                    }
                 }
             }
             sess.client_capture_rx.clear();
@@ -1010,26 +1044,16 @@ impl VrHostState {
         payload: &[u8],
         outbox: &mut Ipv4Outbox,
     ) {
-        let Some(reply) = Answer::reply_to(
-            payload,
-            DEFAULT_PORT,
-            self.fingerprint(),
-            HOST_DISPLAY_NAME,
-        ) else {
+        let Some(reply) =
+            Answer::reply_to(payload, DEFAULT_PORT, self.fingerprint(), HOST_DISPLAY_NAME)
+        else {
             return;
         };
         self.discovery_replies = self.discovery_replies.wrapping_add(1);
         if let Some(sess) = self.session.as_mut() {
             sess.discovery_replies_session = sess.discovery_replies_session.wrapping_add(1);
         }
-        outbox.push_udp_owned(
-            iface,
-            src_ip,
-            Some(src_mac),
-            CRANVR_PORT,
-            src_port,
-            reply,
-        );
+        outbox.push_udp_owned(iface, src_ip, Some(src_mac), CRANVR_PORT, src_port, reply);
     }
 
     fn handle_discovery_udp_usb(
@@ -1039,12 +1063,9 @@ impl VrHostState {
         src_port: u16,
         payload: &[u8],
     ) {
-        let Some(reply) = Answer::reply_to(
-            payload,
-            DEFAULT_PORT,
-            self.fingerprint(),
-            HOST_DISPLAY_NAME,
-        ) else {
+        let Some(reply) =
+            Answer::reply_to(payload, DEFAULT_PORT, self.fingerprint(), HOST_DISPLAY_NAME)
+        else {
             return;
         };
         self.discovery_replies = self.discovery_replies.wrapping_add(1);
@@ -1098,11 +1119,7 @@ impl VrHostState {
             (tr, res)
         };
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
         match events_res {
             Ok(events) => {
                 for ev in events {
@@ -1120,21 +1137,20 @@ impl VrHostState {
         }
     }
 
-    fn feed_session_udp_ipv4(
-        &mut self,
-        iface: IfaceId,
-        src_ip: [u8; 4],
-        src_mac: [u8; 6],
-        src_port: u16,
-        mut payload: Vec<u8>,
-        now_ns: u64,
-        outbox: &mut Ipv4Outbox,
-    ) {
+    fn feed_session_udp_ipv4(&mut self, dgram: UdpDatagram, now_ns: u64, outbox: &mut Ipv4Outbox) {
+        let UdpDatagram {
+            iface,
+            src_ip,
+            src_mac,
+            src_port,
+            mut payload,
+            ..
+        } = dgram;
         let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
         out_tcp.clear();
         let ev = {
             let Some(sess) = self.session.as_mut() else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             let PeerTransport::Ipv4 {
@@ -1143,17 +1159,17 @@ impl VrHostState {
                 ..
             } = sess.transport
             else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             if sess_iface != iface || peer_ip != src_ip {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             }
             let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
                 Ok(ev) => ev,
                 Err(_) => {
-                    self.tcp_scratch = out_tcp;
+                    self.reclaim_tcp_scratch(out_tcp);
                     return;
                 }
             };
@@ -1170,11 +1186,7 @@ impl VrHostState {
         };
         let (transport, ev) = ev;
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
         if let Some(event) = ev {
             self.handle_session_event(event, now_ns, outbox);
         }
@@ -1193,21 +1205,21 @@ impl VrHostState {
         out_tcp.clear();
         let ev = {
             let Some(sess) = self.session.as_mut() else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             let PeerTransport::UsbIpv6 { peer_ip, .. } = sess.transport else {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             };
             if peer_ip != src_ip {
-                self.tcp_scratch = out_tcp;
+                self.reclaim_tcp_scratch(out_tcp);
                 return;
             }
             let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
                 Ok(ev) => ev,
                 Err(_) => {
-                    self.tcp_scratch = out_tcp;
+                    self.reclaim_tcp_scratch(out_tcp);
                     return;
                 }
             };
@@ -1224,11 +1236,7 @@ impl VrHostState {
         };
         let (transport, ev) = ev;
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
         if let Some(event) = ev {
             self.handle_session_event(event, now_ns, outbox);
         }
@@ -1276,7 +1284,9 @@ impl VrHostState {
                 DEFAULT_SHARD_LEN,
             )
         };
-        let media_ready_now = match sess.core.accept(stream.clone(), mode, shard_len, &mut out_tcp)
+        let media_ready_now = match sess
+            .core
+            .accept(stream.clone(), mode, shard_len, &mut out_tcp)
         {
             Ok(ready) => ready,
             Err(err) => {
@@ -1288,12 +1298,6 @@ impl VrHostState {
                 return;
             }
         };
-        sess.caps = Some(caps.clone());
-        sess.stream = Some(stream);
-        sess.pending_approval = None;
-        sess.displays.restart(now_ns);
-        sess.eyes.restart(now_ns);
-        self.sessions_accepted = self.sessions_accepted.wrapping_add(1);
         kprintln!(
             "[vr] accepted '{}' over {} (mode={:?}, shard={}B)",
             caps.name,
@@ -1301,6 +1305,12 @@ impl VrHostState {
             mode,
             shard_len
         );
+        sess.caps = Some(caps);
+        sess.stream = Some(stream);
+        sess.pending_approval = None;
+        sess.displays.restart(now_ns);
+        sess.eyes.restart(now_ns);
+        self.sessions_accepted = self.sessions_accepted.wrapping_add(1);
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         self.reclaim_tcp_scratch(out_tcp);
         if media_ready_now {
@@ -1310,6 +1320,7 @@ impl VrHostState {
 
     fn on_media_ready(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let active_prefs = self.effective_stream_prefs();
+        vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut self.vr_settings);
         let Some(sess) = self.session.as_mut() else {
             return;
         };
@@ -1318,9 +1329,9 @@ impl VrHostState {
             sess.desktop_grant_id = Some(desktop_bridge::grant_host_desktop());
         }
         let mut reconciled_stream_update: Option<StreamParams> = None;
-        if let Some(caps) = sess.caps.clone() {
+        if let Some(caps) = sess.caps.as_ref() {
             let is_cable = transport.is_cable() || caps.cable;
-            if let Ok(desired) = negotiate_stream(active_prefs, &caps, is_cable)
+            if let Ok(desired) = negotiate_stream(active_prefs, caps, is_cable)
                 && sess.stream.as_ref() != Some(&desired)
             {
                 sess.stream = Some(desired.clone());
@@ -1335,7 +1346,7 @@ impl VrHostState {
                     stream.refresh_hz,
                 ));
                 sess.ltr.reset();
-                vr_runtime::on_session_connected(caps, stream);
+                vr_runtime::on_session_connected(caps.clone(), stream);
             }
         }
         let (disp_w, disp_h) = fb::screen_dims();
@@ -1374,14 +1385,17 @@ impl VrHostState {
         let _ = sess
             .core
             .send_control(&HostMsg::Microphone(mic_wanted), &mut out_tcp);
-        let _ = sess
-            .core
-            .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
+        let _ = sess.core.send_control(
+            &HostMsg::Recording(sess.recording_state.clone()),
+            &mut out_tcp,
+        );
         let _ = sess.core.send_control(
             &HostMsg::Screenshot(sess.screenshot_state.clone()),
             &mut out_tcp,
         );
-        let _ = sess.core.send_control(&HostMsg::Windows(Vec::new()), &mut out_tcp);
+        let _ = sess
+            .core
+            .send_control(&HostMsg::Windows(Vec::new()), &mut out_tcp);
 
         let status_json = build_menu_status_json(sess);
         let _ = sess
@@ -1413,7 +1427,10 @@ impl VrHostState {
         }
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         self.reclaim_tcp_scratch(out_tcp);
-        kprintln!("[vr] MediaReady on {} (zero Linux active until desktop shown)", transport.label());
+        kprintln!(
+            "[vr] MediaReady on {} (zero Linux active until desktop shown)",
+            transport.label()
+        );
     }
 
     fn handle_session_event(
@@ -1450,11 +1467,6 @@ impl VrHostState {
             }
             HostSessionEvent::ApprovalCode { client_key, code } => {
                 let formatted = format_code(code);
-                let client_name = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.caps.as_ref().map(|c| c.name.clone()))
-                    .unwrap_or_else(|| String::from("Headset"));
                 if let Some(sess) = self.session.as_mut() {
                     let caps = sess.caps.clone().expect("caps present before approval");
                     sess.pending_approval = Some(PendingApproval {
@@ -1464,8 +1476,13 @@ impl VrHostState {
                         requested_ns: now_ns,
                     });
                 }
+                let client_name = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.caps.as_ref().map(|c| c.name.as_str()))
+                    .unwrap_or("Headset");
                 let mut toast = StackOrSpillWriter::<192>::new();
-                write_vr_pair_toast_into(&mut toast, &client_name, &formatted);
+                write_vr_pair_toast_into(&mut toast, client_name, &formatted);
                 let toast_str = toast.as_str();
                 kprintln!("[vr] {toast_str}");
                 desktop_bridge::show_host_toast(toast_str);
@@ -1482,12 +1499,7 @@ impl VrHostState {
         }
     }
 
-    fn handle_control_msg(
-        &mut self,
-        msg: ClientMsg,
-        now_ns: u64,
-        outbox: &mut Ipv4Outbox,
-    ) {
+    fn handle_control_msg(&mut self, msg: ClientMsg, now_ns: u64, outbox: &mut Ipv4Outbox) {
         match msg {
             ClientMsg::Bye => {
                 self.teardown_session("client Bye", now_ns, outbox);
@@ -1543,12 +1555,12 @@ impl VrHostState {
             ClientMsg::Display(req) => {
                 // Bare-metal CranOS exposes its physical GOP framebuffer as a single primary panel.
                 let notice = match req {
-                    cranvr_proto::message::DisplayRequest::Add => {
-                        Some(String::from("CranOS exposes its primary bare-metal display."))
-                    }
-                    cranvr_proto::message::DisplayRequest::Remove { .. } => {
-                        Some(String::from("The primary CranOS display cannot be removed."))
-                    }
+                    cranvr_proto::message::DisplayRequest::Add => Some(String::from(
+                        "CranOS exposes its primary bare-metal display.",
+                    )),
+                    cranvr_proto::message::DisplayRequest::Remove { .. } => Some(String::from(
+                        "The primary CranOS display cannot be removed.",
+                    )),
                 };
                 if self.session.is_some() {
                     let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
@@ -1566,7 +1578,9 @@ impl VrHostState {
                             can_add: false,
                             notice,
                         };
-                        let _ = sess.core.send_control(&HostMsg::Displays(list), &mut out_tcp);
+                        let _ = sess
+                            .core
+                            .send_control(&HostMsg::Displays(list), &mut out_tcp);
                         sess.transport
                     };
                     self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
@@ -1606,12 +1620,7 @@ impl VrHostState {
         }
     }
 
-    fn handle_datagram(
-        &mut self,
-        dg: ClientDatagram,
-        now_ns: u64,
-        outbox: &mut Ipv4Outbox,
-    ) {
+    fn handle_datagram(&mut self, dg: ClientDatagram, now_ns: u64, outbox: &mut Ipv4Outbox) {
         match dg {
             ClientDatagram::Ping(ping) => {
                 let pong = HostDatagram::Pong(Pong {
@@ -1668,8 +1677,7 @@ impl VrHostState {
                             synthesized = true;
                         }
                         if synthesized {
-                            sess.hand_fallback_frames =
-                                sess.hand_fallback_frames.saturating_add(1);
+                            sess.hand_fallback_frames = sess.hand_fallback_frames.saturating_add(1);
                         }
                     }
                     sess.game_horizon
@@ -1793,7 +1801,8 @@ impl VrHostState {
                             }
                             None => (false, 0.0, 0.0),
                         };
-                        if hit && mouse.buttons != 0 && !crate::live_window::has_grabbing_v2_popup() {
+                        if hit && mouse.buttons != 0 && !crate::live_window::has_grabbing_v2_popup()
+                        {
                             let _ = desktop_bridge::focus_window(grant, lifted.window_id);
                         }
                         let _ = desktop_bridge::inject_mouse(
@@ -1820,12 +1829,7 @@ impl VrHostState {
         }
     }
 
-    fn send_host_datagram(
-        &mut self,
-        dg: &HostDatagram,
-        now_ns: u64,
-        outbox: &mut Ipv4Outbox,
-    ) {
+    fn send_host_datagram(&mut self, dg: &HostDatagram, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
         out_tcp.clear();
         let mut udp_arena = core::mem::take(&mut self.udp_arena);
@@ -1851,11 +1855,7 @@ impl VrHostState {
         self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
         udp_arena.clear_bounded(256 * 1024, 512);
         self.udp_arena = udp_arena;
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
     }
 
     fn handle_display_wish(
@@ -1934,12 +1934,7 @@ impl VrHostState {
         }
     }
 
-    fn handle_window_request(
-        &mut self,
-        req: WindowRequest,
-        now_ns: u64,
-        outbox: &mut Ipv4Outbox,
-    ) {
+    fn handle_window_request(&mut self, req: WindowRequest, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
             return;
         };
@@ -2023,7 +2018,9 @@ impl VrHostState {
         out_tcp.clear();
         let Some(sess) = self.session.as_mut() else {
             self.reclaim_tcp_scratch(out_tcp);
-            return Err(String::from("Connect a Quest headset to lift windows into VR."));
+            return Err(String::from(
+                "Connect a Quest headset to lift windows into VR.",
+            ));
         };
         if let Some(existing) = sess.lifted.iter_mut().find(|l| l.window_id == win.id) {
             assign_str_reusing_capacity(&mut existing.title, &win.title);
@@ -2083,7 +2080,9 @@ impl VrHostState {
         outbox: &mut Ipv4Outbox,
     ) -> Result<String, String> {
         let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
-            return Err(String::from("Connect a Quest headset to lift windows into VR."));
+            return Err(String::from(
+                "Connect a Quest headset to lift windows into VR.",
+            ));
         };
         let Ok(state) = desktop_bridge::state_snapshot(grant) else {
             return Err(String::from("Desktop window state unavailable."));
@@ -2092,7 +2091,9 @@ impl VrHostState {
         let mut infos = core::mem::take(&mut self.window_infos_scratch);
         populate_window_infos_into(&state.windows, &mut infos);
         let disps = [disp];
-        let res = if let Some((win, _, clipped)) = locate_window(&infos, window_id, &disps, DESKTOP_STREAM) {
+        let res = if let Some((win, _, clipped)) =
+            locate_window(&infos, window_id, &disps, DESKTOP_STREAM)
+        {
             let (is_host_window, isolated_surface) = tracked_window_flags(&state.windows, win.id);
             self.lift_window_clipped(
                 win,
@@ -2273,11 +2274,13 @@ impl VrHostState {
                                 self.paired_keys.push(pending.client_key);
                                 vr_captures::save_paired_keys(&self.paired_keys);
                             }
-                            let name = pending.caps.name.clone();
                             let code_str = format_code(pending.code);
+                            let approved_msg =
+                                format_vr_approved_notice(&pending.caps.name, &code_str);
+                            let log_msg = join2("Approved headset ", &pending.caps.name);
                             self.accept_authenticated_session(pending.caps, now_ns, outbox);
-                            notice = Some(format_vr_approved_notice(&name, &code_str));
-                            self.push_menu_log(join2("Approved headset ", &name));
+                            notice = Some(approved_msg);
+                            self.push_menu_log(log_msg);
                         }
                     } else if let Some(sess) = self.session.as_mut()
                         && sess.pending_approval.take().is_some()
@@ -2305,14 +2308,18 @@ impl VrHostState {
                 }
                 "vr.rescan_games" => {
                     crate::disk_look::start();
-                    notice = Some(String::from("CranOS looks for VR games. The list shows them in a moment."));
+                    notice = Some(String::from(
+                        "CranOS looks for VR games. The list shows them in a moment.",
+                    ));
                     return self.finish_menu_request(notice, out_tcp, now_ns, outbox);
                 }
                 "cranos.open" | "cranos.open_temp" | "cranos.close" | "cranos.focus" => {
                     if id == "cranos.open" || id == "cranos.open_temp" {
                         crate::vr_games::clear_staged_launch();
                     }
-                    let res = if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                    let res = if let Some(grant) =
+                        self.session.as_ref().and_then(|s| s.desktop_grant_id)
+                    {
                         desktop_bridge::run_catalog_action(grant, id, subject.as_deref())
                     } else {
                         desktop_bridge::run_local_catalog_action(id, subject.as_deref())
@@ -2407,7 +2414,7 @@ impl VrHostState {
         for effect in outcome.effects {
             match effect {
                 Effect::Play(entry) => {
-                    let program_key = entry.program.clone().unwrap_or_else(|| entry.app_id.clone());
+                    let program_key = entry.program.unwrap_or_else(|| entry.app_id.clone());
                     let opts = self
                         .vr_settings
                         .launch
@@ -2473,7 +2480,9 @@ impl VrHostState {
                 }
                 Effect::TestRecommendedSettings => {
                     if self.recommend_bench.is_some() {
-                        notice = Some(String::from("Recommended settings test is already running."));
+                        notice = Some(String::from(
+                            "Recommended settings test is already running.",
+                        ));
                     } else if self
                         .session
                         .as_ref()
@@ -2488,7 +2497,8 @@ impl VrHostState {
                         self.recommend = RecommendState::Running;
                         self.begin_channel_close(BENCH_CHANNEL);
                         self.recommend_bench = Some(RecommendBench::start(gpu_name, link));
-                        let msg = String::from("Testing RTX NVENC profiles for recommended settings...");
+                        let msg =
+                            String::from("Testing RTX NVENC profiles for recommended settings...");
                         self.push_menu_log(msg.clone());
                         notice = Some(msg);
                     }
@@ -2502,7 +2512,11 @@ impl VrHostState {
                             .and_then(|s| s.recording_state.note.clone())
                             .or_else(|| {
                                 Some(String::from(
-                                    if self.session.as_ref().is_some_and(|s| s.recording_state.running) {
+                                    if self
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|s| s.recording_state.running)
+                                    {
                                         "Recording started."
                                     } else {
                                         "Recording stopped."
@@ -2510,9 +2524,7 @@ impl VrHostState {
                                 ))
                             });
                     } else {
-                        notice = Some(String::from(
-                            "Connect a Quest headset to record VR video.",
-                        ));
+                        notice = Some(String::from("Connect a Quest headset to record VR video."));
                     }
                 }
                 Effect::StartCropRecording { stream, bounds_uv } => {
@@ -2528,10 +2540,13 @@ impl VrHostState {
                             .or_else(|| Some(String::from("Screenshot requested.")));
                     } else {
                         let then = Then::Toast("Saved");
-                        notice = Some(match vr_captures::capture_desktop_screenshot("cranvr-screenshot", then) {
-                            Ok(_) => String::from(SAVES_SCREENSHOT),
-                            Err(err) => err,
-                        });
+                        notice = Some(
+                            match vr_captures::capture_desktop_screenshot("cranvr-screenshot", then)
+                            {
+                                Ok(_) => String::from(SAVES_SCREENSHOT),
+                                Err(err) => err,
+                            },
+                        );
                     }
                 }
                 Effect::SetCaptureConfig(src, sync) => {
@@ -2556,7 +2571,9 @@ impl VrHostState {
                     notice = Some(String::from("Dropped window from VR."));
                 }
                 Effect::FocusWindow(win_id) => {
-                    let res = if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                    let res = if let Some(grant) =
+                        self.session.as_ref().and_then(|s| s.desktop_grant_id)
+                    {
                         desktop_bridge::focus_window(grant, win_id)
                     } else {
                         desktop_bridge::focus_local_window(win_id)
@@ -2566,7 +2583,9 @@ impl VrHostState {
                     }
                 }
                 Effect::ToggleDesktopLayout => {
-                    let res = if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                    let res = if let Some(grant) =
+                        self.session.as_ref().and_then(|s| s.desktop_grant_id)
+                    {
                         desktop_bridge::run_catalog_action(grant, "cranos.layout", None)
                     } else {
                         desktop_bridge::run_local_catalog_action("cranos.layout", None)
@@ -2578,7 +2597,9 @@ impl VrHostState {
                 Effect::SwitchWorkspace(ws) => {
                     let mut ws_buf = [0u8; 4];
                     let subj = u8_dec_stack(ws, &mut ws_buf);
-                    let res = if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                    let res = if let Some(grant) =
+                        self.session.as_ref().and_then(|s| s.desktop_grant_id)
+                    {
                         desktop_bridge::run_catalog_action(grant, "cranos.workspace", Some(subj))
                     } else {
                         desktop_bridge::run_local_catalog_action("cranos.workspace", Some(subj))
@@ -2588,12 +2609,15 @@ impl VrHostState {
                     }
                 }
                 Effect::SetFloorHeightCm(cm) => {
-                    let offset_mm = cm.map_or(0i16, |c| (c - 175).saturating_mul(10).clamp(-1000, 1000));
+                    let offset_mm =
+                        cm.map_or(0i16, |c| (c - 175).saturating_mul(10).clamp(-1000, 1000));
                     match crate::system_config::apply_change(
                         crate::system_config::ConfigChange::VrFloorOffsetMm(offset_mm),
                     ) {
                         Ok(_) => {
-                            if let Some(raw_y) = self.session.as_ref().and_then(|s| s.last_raw_floor_y) {
+                            if let Some(raw_y) =
+                                self.session.as_ref().and_then(|s| s.last_raw_floor_y)
+                            {
                                 let vr_cfg = crate::system_config::snapshot().vr;
                                 vr_runtime::push_floor(vr_cfg.apply_floor_offset(raw_y));
                             }
@@ -2603,7 +2627,9 @@ impl VrHostState {
                                     append_vr_floor_height_cm_notice_into(&mut s, c);
                                     s
                                 }
-                                None => String::from("Floor height set to headset stage floor (Auto)."),
+                                None => {
+                                    String::from("Floor height set to headset stage floor (Auto).")
+                                }
                             });
                         }
                         Err(err) => notice = Some(err),
@@ -2656,8 +2682,7 @@ impl VrHostState {
                 }
                 Effect::ForgetPairing(key_hex) => {
                     let before = self.paired_keys.len();
-                    self.paired_keys
-                        .retain(|k| !hex_matches_bytes(k, &key_hex));
+                    self.paired_keys.retain(|k| !hex_matches_bytes(k, &key_hex));
                     if self.paired_keys.len() < before {
                         vr_captures::save_paired_keys(&self.paired_keys);
                         notice = Some(String::from("Removed paired headset."));
@@ -2676,7 +2701,10 @@ impl VrHostState {
                 Effect::ResetBrokenSettings => {
                     self.vr_settings = AppSettings::default();
                     self.active_game_prefs = None;
-                    vr_menu::sync_settings_to_stream_prefs(&self.vr_settings, &mut self.stream_prefs);
+                    vr_menu::sync_settings_to_stream_prefs(
+                        &self.vr_settings,
+                        &mut self.stream_prefs,
+                    );
                     let _ = vr_menu::save_vr_settings(&self.vr_settings);
                     let _ = crate::system_config::save_vr_stream(self.stream_prefs);
                     crate::audio::on_vr_audio_output_choice(self.vr_settings.audio_output);
@@ -2684,7 +2712,10 @@ impl VrHostState {
                     notice = Some(String::from("Reset CranVR settings to defaults."));
                 }
                 Effect::TellGameScale(_) => {
-                    vr_menu::sync_settings_to_stream_prefs(&self.vr_settings, &mut self.stream_prefs);
+                    vr_menu::sync_settings_to_stream_prefs(
+                        &self.vr_settings,
+                        &mut self.stream_prefs,
+                    );
                     let _ = self.apply_stream_prefs();
                 }
                 Effect::TellAudioOutput(output) => {
@@ -2725,6 +2756,10 @@ impl VrHostState {
                 assign_str_reusing_capacity(sess.menu_notice.get_or_insert_with(String::new), text);
             }
             if sess.core.is_running() {
+                vr_menu::sync_audio_config_to_settings(
+                    &crate::audio::config(),
+                    &mut self.vr_settings,
+                );
                 let menu = build_unified_menu_json(
                     Some(sess),
                     &self.vr_settings,
@@ -2774,10 +2809,7 @@ impl VrHostState {
         let decode_ms = sess.timing.mean_decode_ms();
         let sent_mbps = Some(f64::from(sess.video(vr_runtime::is_game_running()).mbps));
         let mbps_active = sess.bitrate_ctrl.as_ref().map(|c| c.target() / 1_000_000);
-        let mbps_set = sess
-            .stream
-            .as_ref()
-            .map(|s| u64::from(s.bitrate_bps) / 1_000_000);
+        let mbps_set = sess.stream.as_ref().map(|s| s.bitrate_bps / 1_000_000);
         let link_kbps = is_cable.then_some(5_000_000u32);
         vr_menu::build_link_snapshot(
             true,
@@ -2804,12 +2836,7 @@ impl VrHostState {
         self.apply_bench_outcome(outcome, now_ns, outbox);
     }
 
-    fn apply_bench_outcome(
-        &mut self,
-        outcome: BenchOutcome,
-        now_ns: u64,
-        outbox: &mut Ipv4Outbox,
-    ) {
+    fn apply_bench_outcome(&mut self, outcome: BenchOutcome, now_ns: u64, outbox: &mut Ipv4Outbox) {
         match outcome {
             BenchOutcome::Running => {}
             BenchOutcome::Done(rec, report) => {
@@ -2818,13 +2845,17 @@ impl VrHostState {
                 self.recommend = RecommendState::Ready(rec);
                 self.last_bench_report = Some(report);
                 self.recommend_bench = None;
-                let _ = self.finish_menu_request(Some(msg), Vec::new(), now_ns, outbox);
+                let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+                out_tcp.clear();
+                let _ = self.finish_menu_request(Some(msg), out_tcp, now_ns, outbox);
             }
             BenchOutcome::Failed(err) => {
                 self.push_menu_log(join2("Recommended settings test failed: ", &err));
                 self.recommend = RecommendState::Failed(err.clone());
                 self.recommend_bench = None;
-                let _ = self.finish_menu_request(Some(err), Vec::new(), now_ns, outbox);
+                let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+                out_tcp.clear();
+                let _ = self.finish_menu_request(Some(err), out_tcp, now_ns, outbox);
             }
         }
     }
@@ -2841,19 +2872,19 @@ impl VrHostState {
                 "Stream settings saved (apply once headset session is running).",
             ));
         }
-        let Some(caps) = sess.caps.clone() else {
+        let Some(caps) = sess.caps.as_ref() else {
             return Ok(String::from("Stream settings saved."));
         };
         let is_cable = sess.transport.is_cable() || caps.cable;
-        let new_stream = negotiate_stream(active_prefs, &caps, is_cable)
+        let new_stream = negotiate_stream(active_prefs, caps, is_cable)
             .map_err(|r| format_debug_wrapped("Stream settings rejected: ", &r, ""))?;
         let prev_refresh = sess.stream.as_ref().map(|s| s.refresh_hz);
         let prev_eye = sess.stream.as_ref().map(|s| s.eye_size);
         if prev_refresh.is_some_and(|r| (r - new_stream.refresh_hz).abs() > 0.5) {
             sess.game_horizon.reset_samples();
-            let period_ns =
-                (1_000_000_000.0 / f64::from(new_stream.refresh_hz.max(30.0))) as u64;
-            sess.game_pacer.set_period_at_ns(period_ns, cpu::now_nanos());
+            let period_ns = (1_000_000_000.0 / f64::from(new_stream.refresh_hz.max(30.0))) as u64;
+            sess.game_pacer
+                .set_period_at_ns(period_ns, cpu::now_nanos());
         }
         sess.bitrate_ctrl = Some(bitrate::Control::new(
             new_stream.bitrate_bps,
@@ -2863,26 +2894,29 @@ impl VrHostState {
         if !active_prefs.predict_poses {
             sess.game_predictor.reset();
         }
-        let game_runs = vr_runtime::update_base_stream(new_stream.clone());
-        if !game_runs {
-            sess.stream = Some(new_stream.clone());
-        } else if let Some(active) = sess.stream.as_mut() {
-            active.bitrate_bps = new_stream.bitrate_bps;
-        }
         let mbps = new_stream.bitrate_bps / 1_000_000;
         let codec = match new_stream.codec {
             Codec::Hevc => "HEVC",
             Codec::H264 => "H264",
             _ => "HEVC",
         };
-        let deferred = game_runs && prev_eye.is_some_and(|e| e != new_stream.eye_size);
+        let eye_size = new_stream.eye_size;
+        let refresh_hz = new_stream.refresh_hz as u32;
+        let bitrate_bps = new_stream.bitrate_bps;
+        let game_runs = vr_runtime::update_base_stream(new_stream.clone());
+        if !game_runs {
+            sess.stream = Some(new_stream);
+        } else if let Some(active) = sess.stream.as_mut() {
+            active.bitrate_bps = bitrate_bps;
+        }
+        let deferred = game_runs && prev_eye.is_some_and(|e| e != eye_size);
         let mut out = String::with_capacity(96);
         write_vr_stream_notice_into(
             &mut out,
             deferred,
-            new_stream.eye_size[0],
-            new_stream.eye_size[1],
-            new_stream.refresh_hz as u32,
+            eye_size[0],
+            eye_size[1],
+            refresh_hz,
             mbps,
             codec,
         );
@@ -2911,7 +2945,7 @@ impl VrHostState {
                         summary.video_frames,
                         summary.duration_ms
                     );
-                    sess.set_recording_note(false, Some(String::from(SAVES_RECORDING)));
+                    sess.set_recording_note_str(false, SAVES_RECORDING);
                 }
                 Err(err) => {
                     sess.set_recording_note(false, Some(err));
@@ -3014,10 +3048,7 @@ impl VrHostState {
     fn start_crop_recording(&mut self, stream: u8, bounds_uv: [f32; 4], out_tcp: &mut Vec<u8>) {
         if stream != DESKTOP_STREAM {
             if let Some(sess) = self.session.as_mut() {
-                sess.set_recording_note(
-                    false,
-                    Some(String::from("Crop recording requires the CranOS display.")),
-                );
+                sess.set_recording_note_str(false, "Crop recording requires the CranOS display.");
                 let _ = sess
                     .core
                     .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
@@ -3027,7 +3058,7 @@ impl VrHostState {
         let (disp_w, disp_h) = fb::screen_dims();
         let Some(crop_px) = crop_rect_for_capture(bounds_uv, [disp_w, disp_h]) else {
             if let Some(sess) = self.session.as_mut() {
-                sess.set_recording_note(false, Some(String::from("Crop region is too small.")));
+                sess.set_recording_note_str(false, "Crop region is too small.");
                 let _ = sess
                     .core
                     .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
@@ -3080,18 +3111,16 @@ impl VrHostState {
                 }),
                 out_tcp,
             );
-            let _ = sess.core.send_control(
-                &HostMsg::Screenshot(sess.screenshot_state.clone()),
-                out_tcp,
-            );
+            let _ = sess
+                .core
+                .send_control(&HostMsg::Screenshot(sess.screenshot_state.clone()), out_tcp);
             return;
         }
         let Some(grant) = sess.desktop_grant_id else {
-            sess.set_screenshot_note(false, Some(String::from("Desktop capture unavailable.")));
-            let _ = sess.core.send_control(
-                &HostMsg::Screenshot(sess.screenshot_state.clone()),
-                out_tcp,
-            );
+            sess.set_screenshot_note_str(false, "Desktop capture unavailable.");
+            let _ = sess
+                .core
+                .send_control(&HostMsg::Screenshot(sess.screenshot_state.clone()), out_tcp);
             return;
         };
         let saves = match self.snapshot_display_into_scratch(grant, 0) {
@@ -3104,7 +3133,14 @@ impl VrHostState {
             )
             .and_then(|png| {
                 let then = Then::Headset(CaptureKind::Screenshot, "Saved");
-                save_capture("cranvr-screenshot", "png", "image/png", "screenshot", png, then)
+                save_capture(
+                    "cranvr-screenshot",
+                    "png",
+                    "image/png",
+                    "screenshot",
+                    png,
+                    then,
+                )
             }),
             Err(status) => Err(format_debug_wrapped("Screenshot failed (", &status, ").")),
         };
@@ -3114,10 +3150,9 @@ impl VrHostState {
                 .err()
                 .unwrap_or_else(|| String::from(SAVES_SCREENSHOT));
             sess.set_screenshot_note(ok, Some(text));
-            let _ = sess.core.send_control(
-                &HostMsg::Screenshot(sess.screenshot_state.clone()),
-                out_tcp,
-            );
+            let _ = sess
+                .core
+                .send_control(&HostMsg::Screenshot(sess.screenshot_state.clone()), out_tcp);
         }
     }
 
@@ -3148,9 +3183,10 @@ impl VrHostState {
                 sess.recording_state.running =
                     sess.screen_share_recording || sess.active_recording.is_some();
                 sess.screenshot_state.capturing = capturing;
-                let _ = sess
-                    .core
-                    .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
+                let _ = sess.core.send_control(
+                    &HostMsg::Recording(sess.recording_state.clone()),
+                    &mut out_tcp,
+                );
                 let _ = sess.core.send_control(
                     &HostMsg::Screenshot(sess.screenshot_state.clone()),
                     &mut out_tcp,
@@ -3188,17 +3224,19 @@ impl VrHostState {
             },
             ClientCaptureNotice::Received(CaptureKind::Screenshot) => {
                 sess.screen_share_capturing = false;
-                sess.set_screenshot_note(true, Some(String::from(SAVES_SCREENSHOT)));
-                let _ = sess
-                    .core
-                    .send_control(&HostMsg::Screenshot(sess.screenshot_state.clone()), &mut out_tcp);
+                sess.set_screenshot_note_str(true, SAVES_SCREENSHOT);
+                let _ = sess.core.send_control(
+                    &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                    &mut out_tcp,
+                );
             }
             ClientCaptureNotice::Received(CaptureKind::Video) => {
                 sess.screen_share_recording = false;
-                sess.set_recording_note(sess.active_recording.is_some(), Some(String::from(SAVES_RECORDING)));
-                let _ = sess
-                    .core
-                    .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
+                sess.set_recording_note_str(sess.active_recording.is_some(), SAVES_RECORDING);
+                let _ = sess.core.send_control(
+                    &HostMsg::Recording(sess.recording_state.clone()),
+                    &mut out_tcp,
+                );
             }
         }
         let transport = sess.transport;
@@ -3206,13 +3244,14 @@ impl VrHostState {
         self.reclaim_tcp_scratch(out_tcp);
     }
 
-    /// Tells the headset that a capture is on the disk, or why not.
     fn send_capture_notes(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
         while let Some((kind, note)) = vr_captures::take_headset_note() {
-            self.local_notice = Some(note.clone());
-            let Some(sess) = self.session.as_mut() else { continue };
-            sess.menu_notice = Some(note.clone());
+            assign_str_reusing_capacity(self.local_notice.get_or_insert_with(String::new), &note);
+            let Some(sess) = self.session.as_mut() else {
+                continue;
+            };
+            assign_str_reusing_capacity(sess.menu_notice.get_or_insert_with(String::new), &note);
             let state = match kind {
                 CaptureKind::Screenshot => {
                     sess.set_screenshot_note(sess.screen_share_capturing, Some(note));
@@ -3309,8 +3348,12 @@ impl VrHostState {
                         }
                         Err(err) => {
                             kprintln!("[vr] GPU-service NVENC lease failed: {err}");
-                            self.lease_error = Some(err.clone());
-                            self.lease_retry_after_ns = now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
+                            assign_str_reusing_capacity(
+                                self.lease_error.get_or_insert_with(String::new),
+                                &err,
+                            );
+                            self.lease_retry_after_ns =
+                                now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
                             if let Some(sess) = self.session.as_mut() {
                                 sess.menu_notice = Some(err);
                             }
@@ -3369,8 +3412,8 @@ impl VrHostState {
             match ev {
                 HostNvencEvent::ServiceLost => {
                     kprintln!("[vr] GPU-service NVENC lost; resetting host channels");
-                    for ch in 0..HOST_NVENC_CHANNELS {
-                        self.channels[ch] = ChannelPhase::Idle;
+                    for phase in &mut self.channels {
+                        *phase = ChannelPhase::Idle;
                     }
                     self.lease = None;
                     self.lease_acquiring = None;
@@ -3424,12 +3467,8 @@ impl VrHostState {
                             {
                                 pitches[slot_id as usize] = desc.pitch_bytes;
                                 if slot_id == 0 {
-                                    if gpu_bridge::host_nvenc_alloc_slot(
-                                        channel,
-                                        1,
-                                        cfg.width * 4,
-                                    )
-                                    .is_ok()
+                                    if gpu_bridge::host_nvenc_alloc_slot(channel, 1, cfg.width * 4)
+                                        .is_ok()
                                     {
                                         self.channels[channel] = ChannelPhase::AllocSlot {
                                             cfg,
@@ -3726,11 +3765,7 @@ impl VrHostState {
         self.emit_udp_arena_to_peer(transport, &udp_arena, outbox);
         udp_arena.clear_bounded(256 * 1024, 512);
         self.udp_arena = udp_arena;
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
     }
 
     fn desired_channel_config(&self, ch: usize) -> Option<ChannelConfig> {
@@ -3740,9 +3775,8 @@ impl VrHostState {
             return None;
         }
         let codec = sess.preferred_video_codec();
-        let (disp_w, disp_h, disp_fmt) = fb::live_fb_info().map_or(
-            (0, 0, DesktopPixelFormat::Bgrx8),
-            |i| {
+        let (disp_w, disp_h, disp_fmt) =
+            fb::live_fb_info().map_or((0, 0, DesktopPixelFormat::Bgrx8), |i| {
                 (
                     i.width,
                     i.height,
@@ -3752,8 +3786,7 @@ impl VrHostState {
                         DesktopPixelFormat::Rgbx8
                     },
                 )
-            },
-        );
+            });
         if disp_w < 64 || disp_h < 64 {
             return None;
         }
@@ -3914,7 +3947,13 @@ impl VrHostState {
                         || now_ns.saturating_sub(*last_submit_ns) >= interval_ns;
                     let slot = *next_slot as usize;
                     if due && !in_flight[slot] {
-                        Some((*cfg, *next_slot, *frame_index, *last_content_seq, *force_idr))
+                        Some((
+                            *cfg,
+                            *next_slot,
+                            *frame_index,
+                            *last_content_seq,
+                            *force_idr,
+                        ))
                     } else {
                         None
                     }
@@ -3949,7 +3988,11 @@ impl VrHostState {
                     .saturating_mul(src_stride)
                     .saturating_add((cx as usize).saturating_mul(4));
                 let need_end = start
-                    .saturating_add((ch_px as usize).saturating_sub(1).saturating_mul(src_stride))
+                    .saturating_add(
+                        (ch_px as usize)
+                            .saturating_sub(1)
+                            .saturating_mul(src_stride),
+                    )
                     .saturating_add(row_bytes);
                 if need_end <= meta.byte_len && cw == cfg.width && ch_px == cfg.height {
                     gpu_bridge::host_nvenc_write_slot_rows(
@@ -4149,12 +4192,7 @@ impl VrHostState {
                 if let Some(rec) = sess.active_recording.as_mut()
                     && rec.target == RecordingTarget::Stream(0)
                 {
-                    rec.push_video(
-                        now_ns,
-                        eye.meta.key,
-                        &sess.eye_config_bytes,
-                        &eye.bitstream,
-                    );
+                    rec.push_video(now_ns, eye.meta.key, &sess.eye_config_bytes, &eye.bitstream);
                 }
                 let result = sess.core.send_unit(
                     &eye.meta,
@@ -4292,6 +4330,10 @@ impl VrHostState {
                     .core
                     .send_control(&HostMsg::MenuStatus(status), &mut out_tcp);
                 if sess.desktop_grant_id.is_some() {
+                    vr_menu::sync_audio_config_to_settings(
+                        &crate::audio::config(),
+                        &mut self.vr_settings,
+                    );
                     let menu = build_unified_menu_json(
                         Some(sess),
                         &self.vr_settings,
@@ -4319,11 +4361,7 @@ impl VrHostState {
         self.outbound_scratch = outbound;
         udp_arena.clear_bounded(256 * 1024, 512);
         self.udp_arena = udp_arena;
-        out_tcp.clear();
-        if out_tcp.capacity() > 64 * 1024 {
-            out_tcp.shrink_to(64 * 1024);
-        }
-        self.tcp_scratch = out_tcp;
+        self.reclaim_tcp_scratch(out_tcp);
     }
 
     fn poll_usb_transport(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
@@ -4335,7 +4373,16 @@ impl VrHostState {
             let ip = stack.host_ip();
             kprintln!(
                 "[vr] bare-metal USB 3.0 IPv6 link up ({:02x}{:02x}::{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x})",
-                ip[0], ip[1], ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]
+                ip[0],
+                ip[1],
+                ip[8],
+                ip[9],
+                ip[10],
+                ip[11],
+                ip[12],
+                ip[13],
+                ip[14],
+                ip[15]
             );
             self.usb_stack = Some(stack);
         } else if !attached && self.usb_stack.is_some() {
@@ -4378,7 +4425,9 @@ impl VrHostState {
                     if dst_port == CRANVR_PORT {
                         self.handle_discovery_udp_usb(src_ip, src_mac, src_port, &payload);
                     } else if dst_port == CRANVR_MEDIA_PORT {
-                        self.feed_session_udp_usb(src_ip, src_mac, src_port, payload, now_ns, outbox);
+                        self.feed_session_udp_usb(
+                            src_ip, src_mac, src_port, payload, now_ns, outbox,
+                        );
                     }
                 }
                 UsbIpv6Event::TcpAccepted {
@@ -4560,15 +4609,7 @@ pub fn poll() {
             );
         }
         for dgram in scratch.ipv4_media_udp.drain(..) {
-            st.feed_session_udp_ipv4(
-                dgram.iface,
-                dgram.src_ip,
-                dgram.src_mac,
-                dgram.src_port,
-                dgram.payload,
-                now_ns,
-                outbox,
-            );
+            st.feed_session_udp_ipv4(dgram, now_ns, outbox);
         }
         for ev in scratch.ipv4_events.drain(..) {
             match ev {
@@ -4593,12 +4634,7 @@ pub fn poll() {
                     );
                 }
                 VrNetEvent::TcpData { conn_id, data } => {
-                    st.feed_session_tcp(
-                        |tr| tr.matches_ipv4_conn(conn_id),
-                        &data,
-                        now_ns,
-                        outbox,
-                    );
+                    st.feed_session_tcp(|tr| tr.matches_ipv4_conn(conn_id), &data, now_ns, outbox);
                 }
                 VrNetEvent::TcpClosed { conn_id } => {
                     if let Some(label) = st
@@ -4628,7 +4664,9 @@ pub fn poll() {
         st.flush_usb_tx();
     });
 
-    flush_ipv4_outbox(&mut scratch.outbox);
+    if !scratch.outbox.items.is_empty() {
+        flush_ipv4_outbox(&mut scratch.outbox);
+    }
     scratch.clear_bounded();
     {
         let mut guard = POLL_IO_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -4673,11 +4711,11 @@ pub fn approve_pending_pairing(expected_code: Option<u32>) -> Result<String, Str
             st.paired_keys.push(pending.client_key);
             vr_captures::save_paired_keys(&st.paired_keys);
         }
-        let name = pending.caps.name.clone();
         let code_str = format_code(pending.code);
+        let msg = format_vr_approved_notice(&pending.caps.name, &code_str);
         st.accept_authenticated_session(pending.caps, now_ns, &mut outbox);
         st.flush_usb_tx();
-        Ok(format_vr_approved_notice(&name, &code_str))
+        Ok(msg)
     });
     // NOTE: when invoked from HTTP inside `NET_STATE`, the outbox flush must happen outside
     // `NET_STATE`, so `approve_pending_pairing` is invoked from `PendingHttpAction` on BSP!
@@ -4790,7 +4828,9 @@ pub fn status_json() -> String {
             );
             buf
         });
-        let mut out = String::with_capacity(1536 + recommend_json.len());
+        let mut out = String::with_capacity(
+            1536 + recommend_json.len() + benchmark_report_json.as_deref().map_or(0, str::len),
+        );
         write_vr_status_json_into(
             &mut out,
             &VrHostStatusView {
@@ -4875,7 +4915,7 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
     let mut outbox = Ipv4Outbox::new();
     let res = with_host(|st| {
         let mut next = st.stream_prefs;
-        let mut scratch = String::new();
+        let mut scratch = String::with_capacity(64);
         apply_vr_stream_config_json(payload, &mut scratch, &mut next)?;
         let now_ns = cpu::now_nanos();
         let prev = st.stream_prefs;
@@ -4892,7 +4932,13 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
                 if let Some(ref warn) = out.warning {
                     kprintln!("[vr] Stream config applied for session only ({warn})");
                 }
-                (out, cranos_runtime::system_config::stream_save_outcome(&msg, Err("the boot disk did not take the change")))
+                (
+                    out,
+                    cranos_runtime::system_config::stream_save_outcome(
+                        &msg,
+                        Err("the boot disk did not take the change"),
+                    ),
+                )
             }
             Err(err) => {
                 st.stream_prefs = prev;
@@ -4906,7 +4952,11 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
         if let Some(sess) = st.session.as_mut()
             && sess.core.is_running()
         {
-            sess.menu_notice = Some(outcome.message.clone());
+            assign_str_reusing_capacity(
+                sess.menu_notice.get_or_insert_with(String::new),
+                &outcome.message,
+            );
+            vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut st.vr_settings);
             let menu = build_unified_menu_json(
                 Some(sess),
                 &st.vr_settings,
@@ -4983,8 +5033,8 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
     let Some(sess) = st.session.as_ref().filter(|s| s.core.is_running()) else {
         return Vec::new();
     };
-    let transport = String::from(sess.transport.label());
-    let mut out = Vec::new();
+    let transport = sess.transport.label();
+    let mut out = Vec::with_capacity(1 + sess.lifted.len());
     let (dw, dh) = fb::screen_dims();
     if sess.desktop_wish.enabled || !st.channels.iter().all(ChannelPhase::is_idle) {
         let (w, h) = target_desktop_dims(dw, dh, sess.desktop_wish.max_width);
@@ -4998,11 +5048,13 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
             label,
             width: w,
             height: h,
-            transport: transport.clone(),
+            transport: String::from(transport),
             fps: sess
                 .stream
                 .as_ref()
-                .map_or(u32::from(sess.desktop_wish.max_fps), |s| s.refresh_hz as u32),
+                .map_or(u32::from(sess.desktop_wish.max_fps), |s| {
+                    s.refresh_hz as u32
+                }),
         });
     }
     for lifted in &sess.lifted {
@@ -5018,7 +5070,7 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
             label,
             width: lifted.size_px[0],
             height: lifted.size_px[1],
-            transport: transport.clone(),
+            transport: String::from(transport),
             fps: lifted.wish.map_or(60, |w| u32::from(w.max_fps)),
         });
     }
@@ -5037,13 +5089,7 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
         vr_menu::sync_audio_config_to_settings(&sys_audio, &mut settings);
         let empty_log = VecDeque::new();
         let view = session_menu_view(None);
-        let model = vr_menu::build_app_model(
-            &view,
-            &[],
-            &RecommendState::Idle,
-            &empty_log,
-            false,
-        );
+        let model = vr_menu::build_app_model(&view, &[], &RecommendState::Idle, &empty_log, false);
         let pages = vr_menu::build_pages(&settings, &model, None);
         let ui_state = cranvr_menu_ui::UiState {
             settings,
@@ -5108,7 +5154,8 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
             Codec::Eac => cranvr_common::codec::StreamCodec::Eac,
             Codec::H264 | Codec::Av1 => cranvr_common::codec::StreamCodec::Auto,
         });
-        let foveation = stream.and_then(|p| p.foveation.as_ref().map(|_| st.vr_settings.foveation_level));
+        let foveation =
+            stream.and_then(|p| p.foveation.as_ref().map(|_| st.vr_settings.foveation_level));
         let path = Some(cranvr_host_core::recommend::StreamPath::of(
             s.transport.is_cable(),
         ));
@@ -5304,6 +5351,7 @@ pub fn apply_local_controls(change: cranvr_menu_ui::ControlsChange) {
 /// for `GET /vr/menu`. Safe to call while holding `NET_STATE` (acquires only `VR_HOST`).
 pub fn menu_json() -> String {
     with_host(|st| {
+        vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut st.vr_settings);
         build_unified_menu_json(
             st.session.as_ref(),
             &st.vr_settings,
@@ -5393,6 +5441,10 @@ pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
                 if let Some(msg) = notice {
                     sess.menu_notice = Some(msg);
                 }
+                vr_menu::sync_audio_config_to_settings(
+                    &crate::audio::config(),
+                    &mut st.vr_settings,
+                );
                 let menu = build_unified_menu_json(
                     Some(sess),
                     &st.vr_settings,
@@ -5480,7 +5532,7 @@ fn primary_display_rect(state: &DesktopStateView) -> DisplayRect {
 
 fn recommend_preset_view(p: &cranvr_host_core::recommend::Preset) -> VrRecommendPresetView<'_> {
     VrRecommendPresetView {
-        title: &p.title,
+        title: p.title,
         summary: &p.summary,
         fps: p.settings.fps,
         stream_codec: p.settings.stream_codec.name(),
@@ -5567,7 +5619,11 @@ fn build_menu_status_json(sess: &ActiveSession) -> String {
         &MenuStatusFields {
             refresh,
             fps: video.fps,
-            game_fps: if rt.game_runs { sess.eyes.input_fps } else { 0.0 },
+            game_fps: if rt.game_runs {
+                sess.eyes.input_fps
+            } else {
+                0.0
+            },
             latency_ms: if rt.game_runs {
                 sess.timing.mean_pose_to_display_ms()
             } else {
@@ -5583,9 +5639,14 @@ fn build_menu_status_json(sess: &ActiveSession) -> String {
 
 fn detected_gpu_name() -> String {
     for dev in crate::pci::devices() {
-        if dev.class == 0x03 && (dev.subclass == 0x00 || dev.subclass == 0x02) && dev.vendor == 0x10de {
+        if dev.class == 0x03
+            && (dev.subclass == 0x00 || dev.subclass == 0x02)
+            && dev.vendor == 0x10de
+        {
             return match dev.device {
-                0x1f14 | 0x1f10 | 0x1f11 | 0x1f15 => String::from("NVIDIA GeForce RTX 2070 (NVENC)"),
+                0x1f14 | 0x1f10 | 0x1f11 | 0x1f15 => {
+                    String::from("NVIDIA GeForce RTX 2070 (NVENC)")
+                }
                 0x1f02 | 0x1f07 => String::from("NVIDIA GeForce RTX 2070 Desktop (NVENC)"),
                 0x1e82 | 0x1e87 | 0x1e90 => String::from("NVIDIA GeForce RTX 2080 (NVENC)"),
                 id => {
@@ -5668,14 +5729,10 @@ fn build_unified_menu_json(
     log_watching: bool,
     local_notice: Option<&str>,
 ) -> String {
-    let mut synced = vr_settings.clone();
-    vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut synced);
     let view = session_menu_view(sess);
     let model = vr_menu::build_app_model(&view, paired_keys, recommend, menu_log, log_watching);
-    let notice = sess
-        .and_then(|s| s.menu_notice.as_deref())
-        .or(local_notice);
-    vr_menu::build_menu_json(&synced, &model, view.pending_approval.as_ref(), notice)
+    let notice = sess.and_then(|s| s.menu_notice.as_deref()).or(local_notice);
+    vr_menu::build_menu_json(vr_settings, &model, view.pending_approval.as_ref(), notice)
 }
 
 fn negotiate_stream(
@@ -5711,7 +5768,7 @@ fn stream_params_view(p: &StreamParams) -> VrStreamParamsView<'static> {
     VrStreamParamsView {
         eye_size: p.eye_size,
         refresh_hz: p.refresh_hz,
-        bitrate_mbps: u64::from(p.bitrate_bps) / 1_000_000,
+        bitrate_mbps: p.bitrate_bps / 1_000_000,
         codec: wire_codec_name(p.codec),
         flip_y: p.flip_y,
     }

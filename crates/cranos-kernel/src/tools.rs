@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use cranos_llm::LoopCdMode;
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_debug_err;
+use cranos_runtime::kernel_pass3_drv_script_tools_cfg_hotpath::append_raw_json_array_into;
 use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
     IndexFilesSummaryView, ToolResultSliceView, append_space_surface_id_into,
     parse_driver_top_fields_into, parse_write_file_payload_into, validate_json_object_action_into,
@@ -42,7 +43,6 @@ use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     write_tool_arg_display_into, write_tool_arg_err_display_into, write_tool_display_into,
     write_usb_disk_line_into, write_vm_exec_report_into, write_zim_read_outcome_into,
 };
-use cranos_runtime::kernel_pass3_drv_script_tools_cfg_hotpath::append_raw_json_array_into;
 use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::sticks::{self, End};
 use cranos_runtime::tool_completion::{
@@ -82,7 +82,6 @@ use crate::smp;
 use crate::svm::{OpenHandoff, StorageGuest};
 use crate::xhci;
 
-/// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Route native apps and monitors by handle. Use list to discover handles, run IDs and surfaces. Open attaches a view. Start runs in the background. Close needs the current run and surface. Stop needs the current run. Metrics reports process scheduling for a handle and current run. Invoke requires the current run, surface and a listed control. Supply input for text. Refresh the surface after input.","name":"application","parameters":{"properties":{"action":{"enum":["list","open","start","close","stop","invoke","metrics"],"type":"string"},"handle":{"type":"integer"},"run":{"type":"integer"},"surface":{"type":"integer"},"control":{"type":"string"},"input":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build native Rust controls. For an editable text field start the source with @field 2 then a newline. Each button returns &str from state or input. Example: @field 2\nApply: input\nRevert: state. Pass input for a programmatic press. For a stopwatch, timer or counter use the following format. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nReset: running=false; ms=0; count=0; The Reset button must clear all three fields. Only set counter when adding a counter button. It labels count, e.g. Laps. Optional backend for build/append: auto (default), linux_guest, or native_process. Use save(name) to persist the source, executable, undo and data in the launcher across boots. Use list to find the name. Unpin keeps a temporary copy. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","save","unpin","remove"],"type":"string"},"backend":{"enum":["auto","linux_guest","native_process"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"input":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
@@ -156,8 +155,8 @@ fn tool_category(name: &str) -> &'static str {
         "net_diag" => "net",
         "web_fetch" | "web_search" => "web",
         "zim_list" | "zim_read" | "zim_search" => "zim",
-        "calc" | "dev" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
-        | "run_script" | "sandbox_elf" | "sys_info" | "tool_result" => "system",
+        "calc" | "dev" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune"
+        | "register_tool" | "run_script" | "sandbox_elf" | "sys_info" | "tool_result" => "system",
         "application" | "compose_app" | "rust_app" | "task" | "open_demo" => "ui",
         "run_linux_vm" | "vm_exec" => "vm",
         "audio_play" => "audio",
@@ -185,7 +184,8 @@ fn all_tool_entries() -> Vec<(Cow<'static, str>, &'static str, Cow<'static, str>
 }
 
 fn join_tool_json_refs<'a>(items: impl ExactSizeIterator<Item = &'a str> + Clone) -> String {
-    let mut out = String::new();
+    let cap: usize = items.clone().map(|s| s.len() + 1).sum::<usize>() + 2;
+    let mut out = String::with_capacity(cap);
     append_raw_json_array_into(&mut out, items);
     out
 }
@@ -271,7 +271,6 @@ static GUESTS: std::sync::Mutex<GuestJobs> = std::sync::Mutex::new(GuestJobs {
 // GPU-service micro-VM during its poll slice without deadlocking `GUESTS`.
 static GPU_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
     std::sync::Mutex::new(crate::build_job::Slot::new());
-/// The service with the disks of the computer. After it, one service for each open USB stick.
 static STORAGE_SERVICE_SLOTS: [std::sync::Mutex<crate::build_job::Slot<()>>; 1 + sticks::OPEN] =
     [const { std::sync::Mutex::new(crate::build_job::Slot::new()) }; 1 + sticks::OPEN];
 
@@ -279,14 +278,16 @@ fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Returns a place for a new guest. No guest starts while the computer restarts or shuts down.
 fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
     crate::session_end::may_start()?;
     empty_slot(jobs)
 }
 
 fn empty_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
-    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or(cranos_runtime::guest_room::TOO_MANY)
+    jobs.apps
+        .iter_mut()
+        .find(|s| !s.busy())
+        .ok_or(cranos_runtime::guest_room::TOO_MANY)
 }
 
 /// So many programs can start now.
@@ -308,10 +309,21 @@ pub fn stop_build() {
 
 /// Ends the guests that prepare an image in the background. They hold nothing for the person.
 pub fn stop_background_guests() {
-    let shown: Vec<u64> = crate::live_window::running().iter().map(|g| g.id.instance).collect();
+    let mut shown = [0u64; APP_SLOTS];
+    let mut shown_len = 0usize;
+    for g in crate::live_window::running() {
+        if shown_len < shown.len() {
+            shown[shown_len] = g.id.instance;
+            shown_len += 1;
+        }
+    }
+    let shown = &shown[..shown_len];
     for slot in &mut guests().apps {
         // [`crate::prepare`] ends its guest in order.
-        if let Some(id) = slot.running_id().filter(|id| !shown.contains(id) && !crate::live_window::is_hidden_instance(*id)) {
+        if let Some(id) = slot
+            .running_id()
+            .filter(|id| !shown.contains(id) && !crate::live_window::is_hidden_instance(*id))
+        {
             slot.cancel(id, || ());
         }
     }
@@ -321,8 +333,12 @@ fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<(
     GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn storage_service_slot(index: usize) -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
-    STORAGE_SERVICE_SLOTS[index].lock().unwrap_or_else(|e| e.into_inner())
+fn storage_service_slot(
+    index: usize,
+) -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
+    STORAGE_SERVICE_SLOTS[index]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Returns `true` while the isolated `storage-service` VM job slot is active.
@@ -346,16 +362,22 @@ pub fn start_storage_service_vm() -> Result<(), String> {
 /// the end of the service.
 pub fn start_stick_service(place: usize, number: usize) -> Result<(), String> {
     start_storage_guest(1 + place, async move {
-        let result = crate::svm::run_storage_service_vm(StorageGuest::Stick { place, number }).await;
+        let result =
+            crate::svm::run_storage_service_vm(StorageGuest::Stick { place, number }).await;
         if let Err(why) = &result {
             crate::kprintln!("[storage-service] no service for usb disk {number}: {why}");
         }
-        let not_started = |why: String| End::NotStarted(cranos_runtime::user_message::stick_not_opened(&why).into());
+        let not_started = |why: String| {
+            End::NotStarted(cranos_runtime::user_message::stick_not_opened(&why).into())
+        };
         crate::sticks::ended(place, result.map_or_else(not_started, |()| End::Ran));
     })
 }
 
-fn start_storage_guest(index: usize, work: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
+fn start_storage_guest(
+    index: usize,
+    work: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
     crate::session_end::may_use_disks()?;
     let mut slot = storage_service_slot(index);
     let id = cranos_runtime::lifecycle::allocate_id();
@@ -364,8 +386,7 @@ fn start_storage_guest(index: usize, work: impl Future<Output = ()> + Send + 'st
 
 /// Advances the GPU-service micro-VM by one scheduler step when a host RPC waits on BSP.
 pub fn tick_gpu_service_once() {
-    if !crate::gpu_bridge::is_service_dedicated_ap()
-        || crate::svm::gpu_service_ap_needs_bsp_tick()
+    if !crate::gpu_bridge::is_service_dedicated_ap() || crate::svm::gpu_service_ap_needs_bsp_tick()
     {
         let mut gpu = gpu_service_slot();
         if gpu.busy() {
@@ -502,7 +523,9 @@ pub fn cancel_build(id: u64) {
 pub fn close_guest(id: u64, application: bool) {
     if application {
         for slot in &mut guests().apps {
-            if slot.cancel(id, || ()) { break; }
+            if slot.cancel(id, || ()) {
+                break;
+            }
         }
     } else {
         cancel_build(id);
@@ -517,7 +540,9 @@ static TOOL_COMPLETION_HUB: std::sync::Mutex<ToolCompletionHub> =
     std::sync::Mutex::new(ToolCompletionHub::new());
 
 fn completion_hub() -> std::sync::MutexGuard<'static, ToolCompletionHub> {
-    TOOL_COMPLETION_HUB.lock().unwrap_or_else(|e| e.into_inner())
+    TOOL_COMPLETION_HUB
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reserves an invocation ticket before executing a tool so its completion effects cannot be
@@ -600,9 +625,16 @@ pub fn take_completed_build(mut receipt: BuildReceipt) -> Option<(PendingInvocat
     Some((inv, outcome))
 }
 
-fn completed_build(tool: &'static str, inner: &crate::build_job::Receipt<(String, String)>) -> Option<ToolOutcome> {
+fn completed_build(
+    tool: &'static str,
+    inner: &crate::build_job::Receipt<(String, String)>,
+) -> Option<ToolOutcome> {
     let (display, body) = inner.result()?;
-    Some(ToolOutcome::plain(tool.into(), display.clone(), body.clone()))
+    Some(ToolOutcome::plain(
+        tool.into(),
+        display.clone(),
+        body.clone(),
+    ))
 }
 
 pub struct ToolOutcome {
@@ -656,7 +688,9 @@ fn extract_optional_str_field(json: &str, key: &str) -> Result<Option<String>, &
 pub(crate) fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), String> {
     let id = extract_json_u64(payload, "build_id");
     let name = extract_json_str_cow(payload, "artifact");
-    if (payload.contains("\"build_id\"") && id.is_none()) || (payload.contains("\"artifact\"") && name.is_none()) {
+    if (payload.contains("\"build_id\"") && id.is_none())
+        || (payload.contains("\"artifact\"") && name.is_none())
+    {
         return Err(String::from("invalid build_id or artifact"));
     }
     crate::build_service::build_output(id, name.as_deref(), kernel)
@@ -671,7 +705,6 @@ fn parse_build_backend(json: &str) -> Result<cranos_runtime::builder::BuildBacke
     )
 }
 
-/// Extracts a string or primitive value for `"key"` from a JSON object (handles escapes).
 pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
     extract_json_str_cow(json, key).map(Cow::into_owned)
 }
@@ -688,13 +721,73 @@ pub(crate) fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     rt_extract_json_bool(json, key)
 }
 
+fn outcome_with_display(
+    resolved: String,
+    body: String,
+    cap: usize,
+    fill_display: impl FnOnce(&mut String),
+) -> ToolOutcome {
+    let mut display = String::with_capacity(cap);
+    fill_display(&mut display);
+    ToolOutcome::plain(resolved, display, body)
+}
+
+fn outcome_pair(
+    resolved: String,
+    display_cap: usize,
+    body_cap: usize,
+    fill: impl FnOnce(&mut String, &mut String),
+) -> ToolOutcome {
+    let mut display = String::with_capacity(display_cap);
+    let mut body = String::with_capacity(body_cap);
+    fill(&mut display, &mut body);
+    ToolOutcome::plain(resolved, display, body)
+}
+
+fn outcome_bracket_err(resolved: String, tool: &str, err: &str) -> ToolOutcome {
+    outcome_pair(
+        resolved,
+        tool.len() + err.len() + 16,
+        err.len() + 8,
+        |display, body| write_tool_bracket_err_into(display, body, tool, err),
+    )
+}
+
+fn outcome_arg_bracket_err(resolved: String, tool: &str, arg: &str, err: &str) -> ToolOutcome {
+    outcome_pair(
+        resolved,
+        tool.len() + arg.len() + err.len() + 20,
+        err.len() + 8,
+        |display, body| write_tool_arg_bracket_err_into(display, body, tool, arg, err),
+    )
+}
+
+fn outcome_arg_status_err(resolved: String, tool: &str, arg: &str, err: &str) -> ToolOutcome {
+    outcome_pair(
+        resolved,
+        tool.len() + arg.len() + 24,
+        err.len() + 8,
+        |display, body| write_tool_arg_status_err_into(display, body, tool, arg, err),
+    )
+}
+
+fn outcome_arg_ok(resolved: String, tool: &str, arg: &str, body: String) -> ToolOutcome {
+    outcome_with_display(resolved, body, tool.len() + arg.len() + 20, |display| {
+        write_tool_arg_display_into(display, tool, arg, "ok");
+    })
+}
+
 fn parse_accent_color(s: &str) -> Option<(u8, u8, u8)> {
     let t = s.trim();
-    if let Some(hex) = t.strip_prefix('#').or_else(|| t.strip_prefix("0x")) {
-        if hex.len() == 6 {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            return Some((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8));
-        }
+    if let Some(hex) = t.strip_prefix('#').or_else(|| t.strip_prefix("0x"))
+        && hex.len() == 6
+    {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        return Some((
+            ((v >> 16) & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            (v & 0xFF) as u8,
+        ));
     }
     if t.eq_ignore_ascii_case("cyan") || t.eq_ignore_ascii_case("blue") {
         Some((56, 189, 248))
@@ -995,10 +1088,7 @@ fn format_script_result(
             out
         }
         Err(e) => {
-            let mut display = String::new();
-            let mut body = String::new();
-            write_tool_bracket_err_into(&mut display, &mut body, label, &e.message);
-            let mut out = ToolOutcome::plain(String::from(label), display, body);
+            let mut out = outcome_bracket_err(String::from(label), label, &e.message);
             out.canvas_dirty = e.drew_canvas;
             out.interactive_canvas = e.interactive_canvas || e.drew_canvas;
             out
@@ -1016,18 +1106,14 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
     match resolved.as_str() {
         "triage" => {
             let report = forensics::triage_report();
-            let mut display = String::new();
-            write_tool_u64_suffix_into(
-                &mut display,
-                "triage",
-                "full bare-metal sweep (",
-                report.len() as u64,
-                "B)",
-            );
-            ToolOutcome::plain(resolved, display, report)
+            let len = report.len() as u64;
+            outcome_with_display(resolved, report, 56, |display| {
+                write_tool_u64_suffix_into(display, "triage", "full bare-metal sweep (", len, "B)");
+            })
         }
         "esp_rescue" => {
-            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
+            let action =
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
             let path = extract_json_str_cow(json_payload, "path").unwrap_or(Cow::Borrowed("/"));
             let res: Result<String, &'static str> = match parse_esp_rescue_action(&action) {
                 Some(EspRescueAction::BootEntries) => Ok(forensics::uefi_boot_entries_report()),
@@ -1053,17 +1139,23 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     if crate::wifi::is_restricted_secret_path(&path) {
                         Err("access denied: reserved credential file")
                     } else {
-                        fat32::read_file(&path, 65536)
-                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        fat32::read_file(&path, 65536).map(|b| {
+                            String::from_utf8(b).unwrap_or_else(|e| {
+                                String::from_utf8_lossy(e.as_bytes()).into_owned()
+                            })
+                        })
                     }
                 }
                 Some(EspRescueAction::Write) => {
                     if crate::wifi::is_restricted_secret_write_path(&path) {
                         Err("access denied: reserved credential file")
                     } else if !ring0::is_write_unlocked() {
-                        Err("ESP write locked (press F8 to unlock Ring-0 writes, or use POST /esp/write with confirm:true)")
+                        Err(
+                            "ESP write locked (press F8 to unlock Ring-0 writes, or use POST /esp/write with confirm:true)",
+                        )
                     } else {
-                        let content = extract_json_str_cow(json_payload, "content").unwrap_or(Cow::Borrowed(""));
+                        let content = extract_json_str_cow(json_payload, "content")
+                            .unwrap_or(Cow::Borrowed(""));
                         fat32::write_file_safe(&path, content.as_bytes())
                     }
                 }
@@ -1071,17 +1163,20 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             match res {
                 Ok(out) => {
-                    let mut display = String::new();
-                    write_tool_arg_ok_len_into(&mut display, "esp_rescue", &action, out.len());
-                    ToolOutcome::plain(resolved, display, out)
+                    let len = out.len();
+                    outcome_with_display(resolved, out, 36 + action.len(), |display| {
+                        write_tool_arg_ok_len_into(display, "esp_rescue", &action, len);
+                    })
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    write_tool_arg_err_display_into(&mut display, "esp_rescue", &action, e);
-                    let mut body = String::new();
-                    write_error_prefixed_into(&mut body, e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_pair(
+                    resolved,
+                    36 + action.len() + e.len(),
+                    8 + e.len(),
+                    |display, body| {
+                        write_tool_arg_err_display_into(display, "esp_rescue", &action, e);
+                        write_error_prefixed_into(body, e);
+                    },
+                ),
             }
         }
         "dev" => exec_dev_tool(json_payload),
@@ -1095,7 +1190,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     crate::wifi::request_scan().map(|()| crate::wifi::status_json())
                 }
                 Some(WifiToolAction::Connect) => {
-                    let ssid = extract_json_str_cow(json_payload, "ssid").unwrap_or(Cow::Borrowed(""));
+                    let ssid =
+                        extract_json_str_cow(json_payload, "ssid").unwrap_or(Cow::Borrowed(""));
                     let saved = extract_json_bool(json_payload, "saved").unwrap_or(false);
                     let open = extract_json_bool(json_payload, "open").unwrap_or(false);
                     let save = extract_json_bool(json_payload, "save").unwrap_or(false);
@@ -1120,7 +1216,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     crate::wifi::disconnect().map(|()| crate::wifi::status_json())
                 }
                 Some(WifiToolAction::Forget) => {
-                    let ssid = extract_json_str_cow(json_payload, "ssid").unwrap_or(Cow::Borrowed(""));
+                    let ssid =
+                        extract_json_str_cow(json_payload, "ssid").unwrap_or(Cow::Borrowed(""));
                     crate::wifi::forget_profile(&ssid).map(|removed| {
                         let status = crate::wifi::status_json();
                         let mut out = String::with_capacity(28 + status.len());
@@ -1137,91 +1234,71 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 )),
             };
             match res {
-                Ok(out) => {
-                    let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "wifi", &action, "ok");
-                    ToolOutcome::plain(resolved, display, out)
-                }
-                Err(e) => {
-                    let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "wifi", &action, "error");
-                    let mut body = String::new();
-                    write_error_prefixed_into(&mut body, &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok(out) => outcome_arg_ok(resolved, "wifi", &action, out),
+                Err(e) => outcome_arg_status_err(resolved, "wifi", &action, &e),
             }
         }
         "nvme_smart" => {
-            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("smart"));
+            let action =
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("smart"));
             let ctrl = extract_json_usize(json_payload, "ctrl");
             match parse_nvme_smart_action(&action) {
                 NvmeSmartAction::ErrorLog => {
                     let report = nvme::error_log_report(ctrl);
-                    let mut display = String::new();
-                    write_tool_arg_u64_suffix_into(
-                        &mut display,
-                        "nvme_smart",
-                        "error_log",
-                        report.len() as u64,
-                        "B",
-                    );
-                    ToolOutcome::plain(resolved, display, report)
+                    let len = report.len() as u64;
+                    outcome_with_display(resolved, report, 48, |display| {
+                        write_tool_arg_u64_suffix_into(
+                            display,
+                            "nvme_smart",
+                            "error_log",
+                            len,
+                            "B",
+                        );
+                    })
                 }
                 NvmeSmartAction::SelfTestShort => {
                     let c = ctrl.unwrap_or(0);
                     match nvme::run_device_self_test(c, false) {
-                        Ok(msg) => {
-                            let mut display = String::new();
-                            write_nvme_selftest_display_into(&mut display, false, c);
-                            ToolOutcome::plain(resolved, display, msg)
-                        }
-                        Err(e) => {
-                            let mut display = String::new();
-                            let mut body = String::new();
-                            write_tool_bracket_err_into(&mut display, &mut body, "nvme_smart", e);
-                            ToolOutcome::plain(resolved, display, body)
-                        }
+                        Ok(msg) => outcome_with_display(resolved, msg, 48, |display| {
+                            write_nvme_selftest_display_into(display, false, c);
+                        }),
+                        Err(e) => outcome_bracket_err(resolved, "nvme_smart", e),
                     }
                 }
                 NvmeSmartAction::SelfTestExt => {
                     let c = ctrl.unwrap_or(0);
                     match nvme::run_device_self_test(c, true) {
-                        Ok(msg) => {
-                            let mut display = String::new();
-                            write_nvme_selftest_display_into(&mut display, true, c);
-                            ToolOutcome::plain(resolved, display, msg)
-                        }
-                        Err(e) => {
-                            let mut display = String::new();
-                            let mut body = String::new();
-                            write_tool_bracket_err_into(&mut display, &mut body, "nvme_smart", e);
-                            ToolOutcome::plain(resolved, display, body)
-                        }
+                        Ok(msg) => outcome_with_display(resolved, msg, 48, |display| {
+                            write_nvme_selftest_display_into(display, true, c);
+                        }),
+                        Err(e) => outcome_bracket_err(resolved, "nvme_smart", e),
                     }
                 }
                 NvmeSmartAction::SelfTestLog => {
                     let report = nvme::self_test_log_report(ctrl);
-                    let mut display = String::new();
-                    write_tool_arg_u64_suffix_into(
-                        &mut display,
-                        "nvme_smart",
-                        "self_test_log",
-                        report.len() as u64,
-                        "B",
-                    );
-                    ToolOutcome::plain(resolved, display, report)
+                    let len = report.len() as u64;
+                    outcome_with_display(resolved, report, 52, |display| {
+                        write_tool_arg_u64_suffix_into(
+                            display,
+                            "nvme_smart",
+                            "self_test_log",
+                            len,
+                            "B",
+                        );
+                    })
                 }
                 NvmeSmartAction::Smart => {
                     let report = nvme::smart_and_gpt_report();
-                    let mut display = String::new();
-                    write_tool_u64_suffix_into(
-                        &mut display,
-                        "nvme_smart",
-                        "",
-                        nvme::disk_count() as u64,
-                        " NVMe disk(s) audited",
-                    );
-                    ToolOutcome::plain(resolved, display, report)
+                    let disks = nvme::disk_count() as u64;
+                    outcome_with_display(resolved, report, 48, |display| {
+                        write_tool_u64_suffix_into(
+                            display,
+                            "nvme_smart",
+                            "",
+                            disks,
+                            " NVMe disk(s) audited",
+                        );
+                    })
                 }
             }
         }
@@ -1277,43 +1354,47 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             if mode.eq_ignore_ascii_case("files") || mode.eq_ignore_ascii_case("name") {
                 match ext4::search_files(norm, &pattern, 40) {
                     Ok(hits) => {
+                        let hit_count = hits.len();
                         let out = if hits.is_empty() {
-                            let mut s = String::new();
+                            let mut s = String::with_capacity(32 + pattern.len() + norm.len());
                             write_grep_no_matches_into(&mut s, &pattern, norm);
                             s
                         } else {
                             hits.join("\n")
                         };
-                        let mut display = String::new();
-                        write_grep_hits_display_into(&mut display, true, &pattern, norm, hits.len());
-                        ToolOutcome::plain(resolved, display, out)
+                        outcome_with_display(
+                            resolved,
+                            out,
+                            48 + pattern.len() + norm.len(),
+                            |display| {
+                                write_grep_hits_display_into(
+                                    display, true, &pattern, norm, hit_count,
+                                );
+                            },
+                        )
                     }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_bracket_err_into(&mut display, &mut body, "grep_files", e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Err(e) => outcome_bracket_err(resolved, "grep_files", e),
                 }
             } else {
                 match ext4::grep_dir(norm, &pattern, 32) {
                     Ok(out) => {
                         let lines = out.lines().count().saturating_sub(1);
-                        let mut display = String::new();
-                        write_grep_hits_display_into(&mut display, false, &pattern, norm, lines);
-                        ToolOutcome::plain(resolved, display, out)
+                        outcome_with_display(
+                            resolved,
+                            out,
+                            48 + pattern.len() + norm.len(),
+                            |display| {
+                                write_grep_hits_display_into(display, false, &pattern, norm, lines);
+                            },
+                        )
                     }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_bracket_err_into(&mut display, &mut body, "grep_files", e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Err(e) => outcome_bracket_err(resolved, "grep_files", e),
                 }
             }
         }
         "net_diag" => {
-            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("info"));
+            let action =
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("info"));
             let target = extract_json_str_cow(json_payload, "target")
                 .or_else(|| extract_json_str_cow(json_payload, "host"))
                 .or_else(|| extract_json_str_cow(json_payload, "url"))
@@ -1322,12 +1403,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 Some(NetDiagAction::Info) => Ok(net::info_report()),
                 Some(NetDiagAction::Dhcp) => net::run_dhcp_refresh(),
                 Some(NetDiagAction::Ping) => {
-                    let t = if target.is_empty() { "1.1.1.1" } else { target.as_ref() };
+                    let t = if target.is_empty() {
+                        "1.1.1.1"
+                    } else {
+                        target.as_ref()
+                    };
                     net::ping(t, 4)
                 }
                 Some(NetDiagAction::ArpScan) => net::arp_scan_lan(),
                 Some(NetDiagAction::PortScan) => {
-                    let ports_s = extract_json_str_cow(json_payload, "ports").unwrap_or(Cow::Borrowed(""));
+                    let ports_s =
+                        extract_json_str_cow(json_payload, "ports").unwrap_or(Cow::Borrowed(""));
                     let mut stack = [0u16; 64];
                     let mut overflow = Vec::new();
                     let count = parse_port_scan_list(&ports_s, &mut stack, &mut overflow);
@@ -1349,7 +1435,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 Some(NetDiagAction::Pcap) => {
                     let ms = extract_json_u64(json_payload, "ms").unwrap_or(1500);
                     net::capture_pcap(ms).map(|(bytes, count)| {
-                        let mut out = String::new();
+                        let mut out = String::with_capacity(64);
                         write_net_pcap_summary_into(&mut out, count, bytes.len(), ms);
                         out
                     })
@@ -1372,20 +1458,18 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         net::http_get(&target)
                     }
                 }
-                None => Err("unknown net_diag action (use info|dhcp|dhcp_audit|ping|arp_scan|port_scan|sniff|pcap|wol|http_get)"),
+                None => Err(
+                    "unknown net_diag action (use info|dhcp|dhcp_audit|ping|arp_scan|port_scan|sniff|pcap|wol|http_get)",
+                ),
             };
             match res {
                 Ok(out) => {
-                    let mut display = String::new();
-                    write_tool_arg_ok_len_into(&mut display, "net_diag", &action, out.len());
-                    ToolOutcome::plain(resolved, display, out)
+                    let len = out.len();
+                    outcome_with_display(resolved, out, 36 + action.len(), |display| {
+                        write_tool_arg_ok_len_into(display, "net_diag", &action, len);
+                    })
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_bracket_err_into(&mut display, &mut body, "net_diag", &action, e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_arg_bracket_err(resolved, "net_diag", &action, e),
             }
         }
         "web_search" => {
@@ -1397,34 +1481,31 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             match crate::web::web_search(&query, limit, engine.as_deref()) {
                 Ok((results, note)) => {
                     let txt = crate::web::format_results_text(&query, &note, &results);
-                    let mut display = String::new();
-                    write_web_search_display_into(&mut display, &query, results.len(), &note);
-                    ToolOutcome::plain(resolved, display, txt)
+                    outcome_with_display(resolved, txt, 48 + query.len() + note.len(), |display| {
+                        write_web_search_display_into(display, &query, results.len(), &note)
+                    })
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_web_search_err_into(&mut display, &mut body, &query, &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_pair(
+                    resolved,
+                    36 + query.len() + e.len(),
+                    16 + e.len(),
+                    |display, body| write_web_search_err_into(display, body, &query, &e),
+                ),
             }
         }
         "web_fetch" => {
             let url = extract_json_str_cow(json_payload, "url").unwrap_or(Cow::Borrowed(""));
             let max_chars = extract_json_u64(json_payload, "max_chars").unwrap_or(6000) as usize;
             match crate::web::web_fetch_markdown(&url, max_chars) {
-                Ok((status, final_url, body)) => {
-                    let mut display = String::new();
-                    let mut out_body = String::new();
-                    write_web_fetch_outcome_into(&mut display, &mut out_body, status, &final_url, &body);
-                    ToolOutcome::plain(resolved, display, out_body)
-                }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_bracket_err_into(&mut display, &mut body, "web_fetch", &url, &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok((status, final_url, body)) => outcome_pair(
+                    resolved,
+                    48 + final_url.len(),
+                    32 + final_url.len() + body.len(),
+                    |display, out_body| {
+                        write_web_fetch_outcome_into(display, out_body, status, &final_url, &body);
+                    },
+                ),
+                Err(e) => outcome_arg_bracket_err(resolved, "web_fetch", &url, &e),
             }
         }
         "index_files" => {
@@ -1432,30 +1513,27 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let max_files = extract_json_u64(json_payload, "max_files").unwrap_or(8000) as usize;
             let max_mb = extract_json_u64(json_payload, "max_mb").unwrap_or(128) as usize;
             match crate::search_index::build_index(&path, max_files, max_mb) {
-                Ok(st) => {
-                    let mut display = String::new();
-                    let mut summary = String::new();
-                    write_index_files_outcome_into(
-                        &mut display,
-                        &mut summary,
-                        &IndexFilesSummaryView {
-                            docs: st.docs,
-                            bytes: st.bytes as u64,
-                            trigrams: st.trigrams,
-                            terms: st.terms,
-                            skipped: st.skipped,
-                            root: &st.root,
-                            elapsed_ms: st.elapsed_ms as u64,
-                        },
-                    );
-                    ToolOutcome::plain(resolved, display, summary)
-                }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_bracket_err_into(&mut display, &mut body, "index_files", &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok(st) => outcome_pair(
+                    resolved,
+                    64 + st.root.len(),
+                    128 + st.root.len(),
+                    |display, summary| {
+                        write_index_files_outcome_into(
+                            display,
+                            summary,
+                            &IndexFilesSummaryView {
+                                docs: st.docs,
+                                bytes: st.bytes as u64,
+                                trigrams: st.trigrams,
+                                terms: st.terms,
+                                skipped: st.skipped,
+                                root: &st.root,
+                                elapsed_ms: st.elapsed_ms,
+                            },
+                        );
+                    },
+                ),
+                Err(e) => outcome_bracket_err(resolved, "index_files", &e),
             }
         }
         "search_index" => {
@@ -1467,32 +1545,28 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             match crate::search_index::query(&query, &mode, limit) {
                 Ok((hits, us)) => {
                     let txt = crate::search_index::format_hits_text(&query, &mode, us, &hits);
-                    let mut display = String::new();
-                    write_search_hits_display_into(
-                        &mut display,
-                        "search_index",
-                        &query,
-                        &mode,
-                        hits.len(),
-                        us,
-                    );
-                    ToolOutcome::plain(resolved, display, txt)
+                    outcome_with_display(resolved, txt, 56 + query.len() + mode.len(), |display| {
+                        write_search_hits_display_into(
+                            display,
+                            "search_index",
+                            &query,
+                            &mode,
+                            hits.len(),
+                            us,
+                        );
+                    })
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_bracket_err_into(&mut display, &mut body, "search_index", &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_bracket_err(resolved, "search_index", &e),
             }
         }
         "zim_list" => {
             let rescan = extract_json_bool(json_payload, "rescan").unwrap_or(false);
             let list = crate::zim::discover(rescan);
+            let count = list.len() as u64;
             let txt = crate::zim::format_catalog_text(&list);
-            let mut display = String::new();
-            write_tool_u64_suffix_into(&mut display, "zim_list", "", list.len() as u64, " archive(s)");
-            ToolOutcome::plain(resolved, display, txt)
+            outcome_with_display(resolved, txt, 40, |display| {
+                write_tool_u64_suffix_into(display, "zim_list", "", count, " archive(s)");
+            })
         }
         "zim_search" => {
             let query = extract_json_str_cow(json_payload, "query")
@@ -1504,67 +1578,72 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             match crate::zim::search(&query, archive.as_deref(), mode.as_deref(), limit) {
                 Ok((hits, arch_used, us)) => {
                     let txt = crate::zim::format_hits_text(&query, &arch_used, us, &hits);
-                    let mut display = String::new();
-                    write_search_hits_display_into(
-                        &mut display,
-                        "zim_search",
-                        &query,
-                        &arch_used,
-                        hits.len(),
-                        us,
-                    );
-                    ToolOutcome::plain(resolved, display, txt)
+                    outcome_with_display(
+                        resolved,
+                        txt,
+                        56 + query.len() + arch_used.len(),
+                        |display| {
+                            write_search_hits_display_into(
+                                display,
+                                "zim_search",
+                                &query,
+                                &arch_used,
+                                hits.len(),
+                                us,
+                            );
+                        },
+                    )
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_bracket_err_into(&mut display, &mut body, "zim_search", &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_bracket_err(resolved, "zim_search", &e),
             }
         }
         "zim_read" => {
-            let archive = extract_json_str_cow(json_payload, "archive").unwrap_or(Cow::Borrowed(""));
+            let archive =
+                extract_json_str_cow(json_payload, "archive").unwrap_or(Cow::Borrowed(""));
             let path = extract_json_str_cow(json_payload, "path").unwrap_or(Cow::Borrowed(""));
             let max_chars = extract_json_u64(json_payload, "max_chars").unwrap_or(4500) as usize;
             let offset = extract_json_u64(json_payload, "offset").unwrap_or(0) as usize;
             match crate::zim::read_article(&archive, &path, max_chars, offset, false) {
-                Ok((art, us)) => {
-                    let mut display = String::new();
-                    let mut txt = String::new();
-                    write_zim_read_outcome_into(
-                        &mut display,
-                        &mut txt,
-                        &ZimArticleJsonView {
-                            archive: &art.archive,
-                            path: &art.path,
-                            title: &art.title,
-                            mime: &art.mime,
-                            total_chars: art.total_chars,
-                            offset: art.offset,
-                            content: &art.content,
-                        },
-                        us,
-                    );
-                    ToolOutcome::plain(resolved, display, txt)
-                }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_bracket_err_into(&mut display, &mut body, "zim_read", &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok((art, us)) => outcome_pair(
+                    resolved,
+                    64 + art.archive.len() + art.path.len(),
+                    128 + art.title.len() + art.content.len(),
+                    |display, txt| {
+                        write_zim_read_outcome_into(
+                            display,
+                            txt,
+                            &ZimArticleJsonView {
+                                archive: &art.archive,
+                                path: &art.path,
+                                title: &art.title,
+                                mime: &art.mime,
+                                total_chars: art.total_chars,
+                                offset: art.offset,
+                                content: &art.content,
+                            },
+                            us,
+                        );
+                    },
+                ),
+                Err(e) => outcome_bracket_err(resolved, "zim_read", &e),
             }
         }
         "find_tools" => {
             let entries = all_tool_entries();
-            let names_raw = extract_json_str_cow(json_payload, "names").unwrap_or(Cow::Borrowed(""));
-            let query_raw = extract_json_str_cow(json_payload, "query").unwrap_or(Cow::Borrowed(""));
-            let cat_raw = extract_json_str_cow(json_payload, "category").unwrap_or(Cow::Borrowed(""));
+            let names_raw =
+                extract_json_str_cow(json_payload, "names").unwrap_or(Cow::Borrowed(""));
+            let query_raw =
+                extract_json_str_cow(json_payload, "query").unwrap_or(Cow::Borrowed(""));
+            let cat_raw =
+                extract_json_str_cow(json_payload, "category").unwrap_or(Cow::Borrowed(""));
             let mut want_stack = [""; 16];
             let mut want_overflow: Vec<&str> = Vec::new();
             let mut want_count = 0usize;
-            for part in names_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for part in names_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if want_count < want_stack.len() {
                     want_stack[want_count] = part;
                 } else {
@@ -1719,7 +1798,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 push_u64_dec(&mut out, total as u64);
                 out.push_str(" total; ");
                 push_u64_dec(&mut out, CORE_TOOL_NAMES.len() as u64);
-                out.push_str(" core loaded). Pass query, category, or names='a,b' for full JSON schemas:\n");
+                out.push_str(
+                    " core loaded). Pass query, category, or names='a,b' for full JSON schemas:\n",
+                );
                 for &cat in CATS {
                     let mut any = false;
                     for (n, c, _) in &entries {
@@ -1740,31 +1821,26 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         out.push('\n');
                     }
                 }
-                let mut display = String::new();
-                write_tool_u64_suffix_into(&mut display, "find_tools", "", total as u64, " listed");
-                ToolOutcome::plain(resolved, display, out)
+                outcome_with_display(resolved, out, 40, |display| {
+                    write_tool_u64_suffix_into(display, "find_tools", "", total as u64, " listed");
+                })
             }
         }
         "audio_play" => {
-            let wave_s = extract_json_str_cow(json_payload, "wave").unwrap_or(Cow::Borrowed("sine"));
+            let wave_s =
+                extract_json_str_cow(json_payload, "wave").unwrap_or(Cow::Borrowed("sine"));
             let wave = hda::WaveKind::parse(&wave_s);
-            if let Some(melody) = extract_json_str_cow(json_payload, "melody")
-                .filter(|m| !m.trim().is_empty())
+            if let Some(melody) =
+                extract_json_str_cow(json_payload, "melody").filter(|m| !m.trim().is_empty())
             {
                 match hda::play_melody(&melody, wave) {
                     Ok((n, ms)) => {
                         let sum = hda::summary_line();
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_audio_melody_outcome_into(&mut display, &mut body, n, ms, &sum);
-                        ToolOutcome::plain(resolved, display, body)
+                        outcome_pair(resolved, 56, 64 + sum.len(), |display, body| {
+                            write_audio_melody_outcome_into(display, body, n, ms, &sum);
+                        })
                     }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_bracket_err_into(&mut display, &mut body, "audio_play", e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Err(e) => outcome_bracket_err(resolved, "audio_play", e),
                 }
             } else {
                 let freq = extract_json_str_cow(json_payload, "freq")
@@ -1772,18 +1848,16 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     .unwrap_or(440.0);
                 let ms = extract_json_usize(json_payload, "ms").unwrap_or(280) as u32;
                 match hda::play_tone_blocking(freq, ms, wave) {
-                    Ok(dur) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_audio_tone_outcome_into(&mut display, &mut body, freq as u32, dur as u32, &wave);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_bracket_err_into(&mut display, &mut body, "audio_play", e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Ok(dur) => outcome_pair(resolved, 56, 56, |display, body| {
+                        write_audio_tone_outcome_into(
+                            display,
+                            body,
+                            freq as u32,
+                            dur as u32,
+                            &wave,
+                        );
+                    }),
+                    Err(e) => outcome_bracket_err(resolved, "audio_play", e),
                 }
             }
         }
@@ -1796,74 +1870,74 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let hda_sum = hda::summary_line();
             let net_sum = net::summary_line();
             let sbox_sum = sandbox::summary_line();
-            let mut display = String::new();
-            let mut result = String::new();
-            write_sys_info_into(
-                &mut display,
-                &mut result,
-                &SysInfoView {
-                    physical_cores: smp::physical_cores(),
-                    online_cores: smp::online_cores(),
-                    prefill_cores: ctx.prefill_cores,
-                    decode_cores: ctx.decode_cores,
-                    profile_label: pwr.profile.label(),
-                    target_temp_c: pwr.target_temp_c,
-                    cpu_temp_c: pwr.temp_c.map(i16::from),
-                    gpu_temp_c: pwr.gpu_temp_c.map(i16::from),
-                    has_pstate: pwr.has_pstate,
-                    pstate: pwr.pstate,
-                    pstate_mhz: pwr.pstate_mhz,
-                    boost_enabled: pwr.boost_enabled,
-                    fan_duty: pwr.fan_duty,
-                    gpu_fan_duty: pwr.gpu_fan_duty,
-                    total_mib: (mst.total_bytes / (1024 * 1024)) as u64,
-                    allocated_mib: (mst.allocated_bytes / (1024 * 1024)) as u64,
-                    arena_used_mib: (mst.model_arena_used / (1024 * 1024)) as u64,
-                    arena_cap_mib: (mst.model_arena_cap / (1024 * 1024)) as u64,
-                    nvme_disks: nvme::disk_count(),
-                    ext4_volumes: ext4::volume_count(),
-                    ntfs_volumes: ntfs::volume_count(),
-                    sata_summary: &sata,
-                    zims: crate::zim::archive_count(),
-                    esp_summary: &esp,
-                    ntfs_summary: &ntfs_sum,
-                    usb_hid: xhci::hid_device_count(),
-                    hda_summary: &hda_sum,
-                    net_summary: &net_sum,
-                    sandbox_summary: &sbox_sum,
-                    ring0_unlocked: ring0::is_write_unlocked(),
-                    jit_arena_phys: ring0::jit_arena_phys(),
-                    model_name: ctx.model_name,
-                    model_size_mib: ctx.model_size_mib,
-                    loopcd_label: ctx.loopcd_label,
-                    kv_pos: ctx.kv_pos,
-                    max_seq_len: ctx.max_seq_len,
-                    uptime_s: cpu::now_nanos() / 1_000_000_000,
-                },
-            );
-            ToolOutcome::plain(resolved, display, result)
+            outcome_pair(resolved, 72, 1024, |display, result| {
+                write_sys_info_into(
+                    display,
+                    result,
+                    &SysInfoView {
+                        physical_cores: smp::physical_cores(),
+                        online_cores: smp::online_cores(),
+                        prefill_cores: ctx.prefill_cores,
+                        decode_cores: ctx.decode_cores,
+                        profile_label: pwr.profile.label(),
+                        target_temp_c: pwr.target_temp_c,
+                        cpu_temp_c: pwr.temp_c.map(i16::from),
+                        gpu_temp_c: pwr.gpu_temp_c.map(i16::from),
+                        has_pstate: pwr.has_pstate,
+                        pstate: pwr.pstate,
+                        pstate_mhz: pwr.pstate_mhz,
+                        boost_enabled: pwr.boost_enabled,
+                        fan_duty: pwr.fan_duty,
+                        gpu_fan_duty: pwr.gpu_fan_duty,
+                        total_mib: (mst.total_bytes / (1024 * 1024)) as u64,
+                        allocated_mib: (mst.allocated_bytes / (1024 * 1024)) as u64,
+                        arena_used_mib: (mst.model_arena_used / (1024 * 1024)) as u64,
+                        arena_cap_mib: (mst.model_arena_cap / (1024 * 1024)) as u64,
+                        nvme_disks: nvme::disk_count(),
+                        ext4_volumes: ext4::volume_count(),
+                        ntfs_volumes: ntfs::volume_count(),
+                        sata_summary: &sata,
+                        zims: crate::zim::archive_count(),
+                        esp_summary: &esp,
+                        ntfs_summary: &ntfs_sum,
+                        usb_hid: xhci::hid_device_count(),
+                        hda_summary: &hda_sum,
+                        net_summary: &net_sum,
+                        sandbox_summary: &sbox_sum,
+                        ring0_unlocked: ring0::is_write_unlocked(),
+                        jit_arena_phys: ring0::jit_arena_phys(),
+                        model_name: ctx.model_name,
+                        model_size_mib: ctx.model_size_mib,
+                        loopcd_label: ctx.loopcd_label,
+                        kv_pos: ctx.kv_pos,
+                        max_seq_len: ctx.max_seq_len,
+                        uptime_s: cpu::now_nanos() / 1_000_000_000,
+                    },
+                );
+            })
         }
         "gpu_info" => {
             let report = ring0::gpu_report();
-            let count = ring0::gpu_devices().len();
-            let mut display = String::new();
-            write_tool_u64_suffix_into(&mut display, "gpu_info", "", count as u64, " GPU(s) probed");
-            ToolOutcome::plain(resolved, display, report)
+            let count = ring0::gpu_devices().len() as u64;
+            outcome_with_display(resolved, report, 44, |display| {
+                write_tool_u64_suffix_into(display, "gpu_info", "", count, " GPU(s) probed");
+            })
         }
         "pci_list" => {
-            if let Some(bdf) = extract_json_str_cow(json_payload, "bdf").filter(|s| !s.trim().is_empty()) {
+            if let Some(bdf) =
+                extract_json_str_cow(json_payload, "bdf").filter(|s| !s.trim().is_empty())
+            {
                 return match crate::hwids::inspect_pci_bdf(&bdf) {
                     Ok(report) => {
-                        let mut display = String::new();
-                        write_pci_bdf_display_into(&mut display, bdf.trim(), true);
-                        ToolOutcome::plain(resolved, display, report)
+                        outcome_with_display(resolved, report, 32 + bdf.len(), |display| {
+                            write_pci_bdf_display_into(display, bdf.trim(), true);
+                        })
                     }
                     Err(err) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_pci_bdf_display_into(&mut display, bdf.trim(), false);
-                        write_error_prefixed_into(&mut body, &err);
-                        ToolOutcome::plain(resolved, display, body)
+                        outcome_pair(resolved, 32 + bdf.len(), 8 + err.len(), |display, body| {
+                            write_pci_bdf_display_into(display, bdf.trim(), false);
+                            write_error_prefixed_into(body, &err);
+                        })
                     }
                 };
             }
@@ -1881,7 +1955,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             out.push_str(&db_src);
             out.push_str("):\n");
             for d in devs.iter().filter(|d| show_all || d.class != 0x06).take(48) {
-                let hdr = ((crate::ring0::pci_read32(d.bus, d.dev, d.func, 0x0C) >> 16) & 0x7F) as u8;
+                let hdr =
+                    ((crate::ring0::pci_read32(d.bus, d.dev, d.func, 0x0C) >> 16) & 0x7F) as u8;
                 let subsys = if hdr == 0 {
                     let s = crate::ring0::pci_read32(d.bus, d.dev, d.func, 0x2C);
                     Some(((s & 0xFFFF) as u16, (s >> 16) as u16))
@@ -1903,9 +1978,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     d.bar0,
                 );
             }
-            let mut display = String::new();
-            write_pci_list_display_into(&mut display, filtered_len.min(48), devs.len());
-            ToolOutcome::plain(resolved, display, out)
+            outcome_with_display(resolved, out, 44, |display| {
+                write_pci_list_display_into(display, filtered_len.min(48), devs.len());
+            })
         }
         "usb_list" => {
             let devs = crate::xhci::list_devices();
@@ -1987,9 +2062,10 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     }
                 }
             }
-            let mut display = String::new();
-            write_tool_u64_suffix_into(&mut display, "usb_list", "", devs.len() as u64, " USB device(s)");
-            ToolOutcome::plain(resolved, display, out)
+            let count = devs.len() as u64;
+            outcome_with_display(resolved, out, 44, |display| {
+                write_tool_u64_suffix_into(display, "usb_list", "", count, " USB device(s)");
+            })
         }
         "adb_status" => {
             let status = crate::adb::status_json();
@@ -1999,12 +2075,12 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let timeout_ms = extract_json_u64(json_payload, "timeout_ms")
                 .unwrap_or(15_000)
                 .clamp(500, 120_000);
-            let res = if let Some(args) = extract_json_str_cow(json_payload, "args")
-                .filter(|s| !s.trim().is_empty())
+            let res = if let Some(args) =
+                extract_json_str_cow(json_payload, "args").filter(|s| !s.trim().is_empty())
             {
                 crate::adb::exec_cli(args.trim())
-            } else if let Some(cmd) = extract_json_str_cow(json_payload, "cmd")
-                .filter(|s| !s.trim().is_empty())
+            } else if let Some(cmd) =
+                extract_json_str_cow(json_payload, "cmd").filter(|s| !s.trim().is_empty())
             {
                 crate::adb::shell(cmd.trim(), timeout_ms)
             } else {
@@ -2012,19 +2088,22 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             match res {
                 Ok(out) => {
-                    let mut display = String::new();
-                    write_tool_u64_suffix_into(&mut display, "adb_shell", "", out.len() as u64, " bytes");
-                    ToolOutcome::plain(resolved, display, out)
+                    let len = out.len() as u64;
+                    outcome_with_display(resolved, out, 44, |display| {
+                        write_tool_u64_suffix_into(display, "adb_shell", "", len, " bytes");
+                    })
                 }
                 Err(err) => {
-                    let mut body = String::new();
+                    let mut body = String::with_capacity(11 + err.len());
                     write_prefixed_str_into(&mut body, "ADB error: ", &err);
                     ToolOutcome::plain(resolved, String::from("[tool adb_shell -> error]"), body)
                 }
             }
         }
         "acpi_tables" => {
-            if let Some(sig) = extract_json_str_cow(json_payload, "sig").filter(|s| s.trim().len() == 4) {
+            if let Some(sig) =
+                extract_json_str_cow(json_payload, "sig").filter(|s| s.trim().len() == 4)
+            {
                 let s = sig.trim().as_bytes();
                 let tag = [s[0], s[1], s[2], s[3]];
                 let index = extract_json_usize(json_payload, "index").unwrap_or(0);
@@ -2048,16 +2127,13 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         push_u64_dec(&mut out, end as u64);
                         out.push_str("):\n");
                         write_hex_dump_rows_into(&mut out, &bytes[start..end], start);
-                        let mut display = String::new();
-                        write_acpi_found_display_into(&mut display, sig.trim(), index, bytes.len());
-                        ToolOutcome::plain(resolved, display, out)
+                        outcome_with_display(resolved, out, 56, |display| {
+                            write_acpi_found_display_into(display, sig.trim(), index, bytes.len());
+                        })
                     }
-                    None => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_acpi_missing_into(&mut display, &mut body, sig.trim());
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    None => outcome_pair(resolved, 44, 44, |display, body| {
+                        write_acpi_missing_into(display, body, sig.trim());
+                    }),
                 };
             }
             let report = crate::acpi::audit_tables_report();
@@ -2076,15 +2152,14 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 .and_then(parse_subsys_hex);
             let query = extract_json_str_cow(json_payload, "query");
             let limit = extract_json_usize(json_payload, "limit").unwrap_or(15);
-            let text = crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
-            let mut display = String::new();
-            write_tool_arg_display_into(&mut display, "hw_lookup", &bus, "ok");
-            ToolOutcome::plain(resolved, display, text)
+            let text =
+                crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
+            outcome_arg_ok(resolved, "hw_lookup", &bus, text)
         }
         "application" => match crate::applications::tool(json_payload) {
             Ok(value) => ToolOutcome::plain(resolved, String::from("[application ok]"), value),
             Err(e) => {
-                let mut body = String::new();
+                let mut body = String::with_capacity(8 + e.len());
                 write_error_prefixed_into(&mut body, &e);
                 ToolOutcome::plain(resolved, String::from("[application error]"), body)
             }
@@ -2092,7 +2167,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         "rust_app" => rust_app(json_payload),
         "vm_exec" => submit_build(json_payload),
         "sandbox_elf" => {
-            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
+            let action =
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
             let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
             let a1 = extract_json_u64(json_payload, "a1").unwrap_or(0);
             let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
@@ -2102,7 +2178,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 "run_last" => match selected_output(json_payload, false) {
                     Ok((name, bytes)) => crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
                         .map(|r| {
-                            let mut out = String::new();
+                            let mut out = String::with_capacity(96 + name.len());
                             write_sandbox_elf_run_json_into(
                                 &mut out,
                                 &name,
@@ -2116,7 +2192,10 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         .map_err(|e| format_debug_err("", &e)),
                     Err(err) => Err(err),
                 },
-                "install_last" => match (extract_json_str_cow(json_payload, "name"), selected_output(json_payload, false)) {
+                "install_last" => match (
+                    extract_json_str_cow(json_payload, "name"),
+                    selected_output(json_payload, false),
+                ) {
                     (Some(name), Ok((_, bytes))) => {
                         let expect = extract_json_u64(json_payload, "expect_rax");
                         crate::elf_store::install_verified(&name, &bytes, a0, a1, expect)
@@ -2133,27 +2212,19 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     None => Err(String::from("missing 'name'")),
                 },
                 other => {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(20 + other.len());
                     write_unknown_action_err_into(&mut msg, other);
                     Err(msg)
                 }
             };
             match res {
-                Ok(body) => {
-                    let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "sandbox_elf", &action, "ok");
-                    ToolOutcome::plain(resolved, display, body)
-                }
-                Err(err) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_status_err_into(&mut display, &mut body, "sandbox_elf", &action, &err);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok(body) => outcome_arg_ok(resolved, "sandbox_elf", &action, body),
+                Err(err) => outcome_arg_status_err(resolved, "sandbox_elf", &action, &err),
             }
         }
         "boot_slots" => {
-            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("status"));
+            let action =
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("status"));
             let policy_res = if matches!(ctx.caller, cranos_runtime::dev_loop::DevCaller::Llm) {
                 crate::dev_loop::authorize_llm_boot_slot_action(&action)
             } else {
@@ -2167,31 +2238,24 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     "arm_last" => {
                         let tries = extract_json_usize(json_payload, "tries").unwrap_or(1) as u32;
                         match selected_output(json_payload, true) {
-                            Ok((_, bytes)) => crate::boot_slots::stage_and_arm_slot_b(&bytes, tries),
+                            Ok((_, bytes)) => {
+                                crate::boot_slots::stage_and_arm_slot_b(&bytes, tries)
+                            }
                             Err(err) => Err(err),
                         }
                     }
                     "promote" => crate::boot_slots::promote_slot_b(),
                     "clear" => crate::boot_slots::clear_slot_b(),
                     other => {
-                        let mut msg = String::new();
+                        let mut msg = String::with_capacity(20 + other.len());
                         write_unknown_action_err_into(&mut msg, other);
                         Err(msg)
                     }
                 },
             };
             match res {
-                Ok(body) => {
-                    let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "boot_slots", &action, "ok");
-                    ToolOutcome::plain(resolved, display, body)
-                }
-                Err(err) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_status_err_into(&mut display, &mut body, "boot_slots", &action, &err);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok(body) => outcome_arg_ok(resolved, "boot_slots", &action, body),
+                Err(err) => outcome_arg_status_err(resolved, "boot_slots", &action, &err),
             }
         }
         "task" => {
@@ -2199,22 +2263,25 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let id = extract_json_str_cow(json_payload, "id").unwrap_or(Cow::Borrowed(""));
             let source = extract_json_str_cow(json_payload, "source").unwrap_or(Cow::Borrowed(""));
             match crate::tasks::handle(&action, &id, &source) {
-                Ok(report) => {
-                    let mut display = String::new();
-                    write_task_ok_display_into(&mut display, &action, &id);
-                    ToolOutcome::plain(resolved, display, report)
-                }
+                Ok(report) => outcome_with_display(
+                    resolved,
+                    report,
+                    32 + action.len() + id.len(),
+                    |display| {
+                        write_task_ok_display_into(display, &action, &id);
+                    },
+                ),
                 Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_task_err_display_into(&mut display, &action);
-                    write_error_prefixed_into(&mut body, &e);
-                    ToolOutcome::plain(resolved, display, body)
+                    outcome_pair(resolved, 28 + action.len(), 8 + e.len(), |display, body| {
+                        write_task_err_display_into(display, &action);
+                        write_error_prefixed_into(body, e);
+                    })
                 }
             }
         }
         "compose_app" => {
-            let action = extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
+            let action =
+                extract_json_str_cow(json_payload, "action").unwrap_or(Cow::Borrowed("list"));
             let name = extract_json_str_cow(json_payload, "name");
             let code = extract_json_str_cow(json_payload, "code");
             let title = extract_json_str_cow(json_payload, "title");
@@ -2236,18 +2303,11 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             });
             match result {
                 Ok(body) => {
-                    let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "compose_app", &action, "ok");
-                    let mut out = ToolOutcome::plain(resolved, display, body);
+                    let mut out = outcome_arg_ok(resolved, "compose_app", &action, body);
                     out.open_compose_app = open_win;
                     out
                 }
-                Err(err) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_status_err_into(&mut display, &mut body, "compose_app", &action, &err);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(err) => outcome_arg_status_err(resolved, "compose_app", &action, &err),
             }
         }
         "get_time" => {
@@ -2270,13 +2330,15 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let expr = extract_json_str_cow(json_payload, "expr")
                 .or_else(|| extract_json_str_cow(json_payload, "expression"))
                 .unwrap_or(Cow::Borrowed(""));
-            let mut result = String::new();
-            let mut display = String::new();
-            match eval_arithmetic(&expr) {
-                Ok(v) => write_calc_ok_outcome_into(&mut result, &mut display, &expr, v),
-                Err(e) => write_tool_arg_bracket_err_into(&mut display, &mut result, "calc", &expr, e),
-            }
-            ToolOutcome::plain(resolved, display, result)
+            outcome_pair(
+                resolved,
+                32 + expr.len(),
+                32 + expr.len(),
+                |display, result| match eval_arithmetic(&expr) {
+                    Ok(v) => write_calc_ok_outcome_into(result, display, &expr, v),
+                    Err(e) => write_tool_arg_bracket_err_into(display, result, "calc", &expr, e),
+                },
+            )
         }
         "list_files" => {
             let raw_path = extract_json_str_cow(json_payload, "path")
@@ -2286,22 +2348,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let trimmed = raw_path.trim();
             if trimmed == "/ram" || trimmed == "/ram/" || trimmed == "ram" {
                 let files = cranscript::ram_list();
+                let count = files.len() as u64;
                 let mut out = String::with_capacity(28 + files.len() * 36);
                 out.push_str("dir /ram (");
-                push_u64_dec(&mut out, files.len() as u64);
+                push_u64_dec(&mut out, count);
                 out.push_str(" files):\n");
                 for (p, sz) in &files {
                     write_ram_entry_line_into(&mut out, p, *sz);
                 }
-                let mut display = String::new();
-                write_tool_arg_u64_suffix_into(
-                    &mut display,
-                    "list_files",
-                    "/ram",
-                    files.len() as u64,
-                    " files",
-                );
-                return ToolOutcome::plain(resolved, display, out);
+                return outcome_with_display(resolved, out, 44, |display| {
+                    write_tool_arg_u64_suffix_into(display, "list_files", "/ram", count, " files");
+                });
             }
             if trimmed.starts_with("/exfat")
                 || trimmed.starts_with("exfat")
@@ -2326,14 +2383,20 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     if total > 60 {
                         write_omitted_footer_into(&mut out, total - 60);
                     }
-                    let mut display = String::new();
+                    let mut display = String::with_capacity(44 + trimmed.len());
                     write_list_files_display_into(&mut display, trimmed, total, Some(label));
                     (display, out)
                 };
                 let fmt_err = |e: &'static str| {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_bracket_err_into(&mut display, &mut body, "list_files", trimmed, e);
+                    let mut display = String::with_capacity(32 + trimmed.len() + e.len());
+                    let mut body = String::with_capacity(8 + e.len());
+                    write_tool_arg_bracket_err_into(
+                        &mut display,
+                        &mut body,
+                        "list_files",
+                        trimmed,
+                        e,
+                    );
                     (display, body)
                 };
                 let (display, body) = if is_iso {
@@ -2359,7 +2422,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 return match ntfs::list_dir(trimmed) {
                     Ok(entries) => {
                         let total = entries.len();
-                        let mut out = String::with_capacity(40 + trimmed.len() + total.min(50) * 36);
+                        let mut out =
+                            String::with_capacity(40 + trimmed.len() + total.min(50) * 36);
                         out.push_str("NTFS dir ");
                         out.push_str(trimmed);
                         out.push_str(" (");
@@ -2371,16 +2435,11 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         if total > 50 {
                             write_omitted_footer_into(&mut out, total - 50);
                         }
-                        let mut display = String::new();
-                        write_list_files_display_into(&mut display, trimmed, total, Some("NTFS"));
-                        ToolOutcome::plain(resolved, display, out)
+                        outcome_with_display(resolved, out, 48 + trimmed.len(), |display| {
+                            write_list_files_display_into(display, trimmed, total, Some("NTFS"));
+                        })
                     }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_arg_bracket_err_into(&mut display, &mut body, "list_files", trimmed, e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Err(e) => outcome_arg_bracket_err(resolved, "list_files", trimmed, e),
                 };
             }
             let mut norm_buf = String::new();
@@ -2407,17 +2466,19 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     if total > 40 {
                         write_omitted_footer_into(&mut out, total - 40);
                     }
-                    let mut display = String::new();
-                    write_list_files_display_into(&mut display, norm, total, None);
-                    ToolOutcome::plain(resolved, display, out)
+                    outcome_with_display(resolved, out, 44 + norm.len(), |display| {
+                        write_list_files_display_into(display, norm, total, None);
+                    })
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_err_display_into(&mut display, "list_files", norm, e);
-                    write_list_files_raw_err_into(&mut body, e, norm, json_payload);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_pair(
+                    resolved,
+                    36 + norm.len() + e.len(),
+                    48 + norm.len() + e.len() + json_payload.len().min(128),
+                    |display, body| {
+                        write_tool_arg_err_display_into(display, "list_files", norm, e);
+                        write_list_files_raw_err_into(body, e, norm, json_payload);
+                    },
+                ),
             }
         }
         "read_file" => {
@@ -2428,22 +2489,31 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             if trimmed.starts_with("/ram/") || trimmed.starts_with("ram/") {
                 return match cranscript::ram_read(trimmed) {
                     Some(body) => {
-                        let mut display = String::new();
-                        write_tool_arg_u64_suffix_into(
-                            &mut display,
-                            "read_file",
-                            trimmed,
-                            body.len() as u64,
-                            " B",
-                        );
-                        ToolOutcome::plain(resolved, display, body)
+                        let len = body.len() as u64;
+                        outcome_with_display(resolved, body, 36 + trimmed.len(), |display| {
+                            write_tool_arg_u64_suffix_into(
+                                display,
+                                "read_file",
+                                trimmed,
+                                len,
+                                " B",
+                            );
+                        })
                     }
-                    None => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_ram_not_found_outcome_into(&mut display, &mut body, "read_file", trimmed, "");
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    None => outcome_pair(
+                        resolved,
+                        40 + trimmed.len(),
+                        36 + trimmed.len(),
+                        |display, body| {
+                            write_ram_not_found_outcome_into(
+                                display,
+                                body,
+                                "read_file",
+                                trimmed,
+                                "",
+                            );
+                        },
+                    ),
                 };
             }
             if trimmed.starts_with("/exfat")
@@ -2462,22 +2532,18 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 };
                 return match res {
                     Ok(text) => {
-                        let mut display = String::new();
-                        write_read_file_lines_display_into(
-                            &mut display,
-                            trimmed,
-                            start_line,
-                            text.lines().count(),
-                            Some(label),
-                        );
-                        ToolOutcome::plain(resolved, display, text)
+                        let lines = text.lines().count();
+                        outcome_with_display(resolved, text, 52 + trimmed.len(), |display| {
+                            write_read_file_lines_display_into(
+                                display,
+                                trimmed,
+                                start_line,
+                                lines,
+                                Some(label),
+                            );
+                        })
                     }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_arg_bracket_err_into(&mut display, &mut body, "read_file", trimmed, e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Err(e) => outcome_arg_bracket_err(resolved, "read_file", trimmed, e),
                 };
             }
             if trimmed.starts_with("/ntfs") || trimmed.starts_with("ntfs") {
@@ -2486,22 +2552,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 return match ntfs::read_text_file(trimmed, start_line, max_lines, 2400) {
                     Ok(text) => {
                         let lines = text.lines().count();
-                        let mut display = String::new();
-                        write_read_file_lines_display_into(
-                            &mut display,
-                            trimmed,
-                            start_line,
-                            lines,
-                            Some("NTFS"),
-                        );
-                        ToolOutcome::plain(resolved, display, text)
+                        outcome_with_display(resolved, text, 52 + trimmed.len(), |display| {
+                            write_read_file_lines_display_into(
+                                display,
+                                trimmed,
+                                start_line,
+                                lines,
+                                Some("NTFS"),
+                            );
+                        })
                     }
-                    Err(e) => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_tool_arg_bracket_err_into(&mut display, &mut body, "read_file", trimmed, e);
-                        ToolOutcome::plain(resolved, display, body)
-                    }
+                    Err(e) => outcome_arg_bracket_err(resolved, "read_file", trimmed, e),
                 };
             }
             let mut norm_buf = String::new();
@@ -2516,39 +2577,38 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             match ext4::read_text_file(norm, start_line, max_lines, 2400) {
                 Ok(text) => {
                     let lines = text.lines().count();
-                    let mut display = String::new();
-                    write_read_file_lines_display_into(&mut display, norm, start_line, lines, None);
-                    ToolOutcome::plain(resolved, display, text)
+                    outcome_with_display(resolved, text, 48 + norm.len(), |display| {
+                        write_read_file_lines_display_into(display, norm, start_line, lines, None);
+                    })
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_bracket_err_into(&mut display, &mut body, "read_file", norm, e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_arg_bracket_err(resolved, "read_file", norm, e),
             }
         }
         "write_file" => exec_write_file_tool(json_payload),
         "run_script" => {
             let arg = extract_json_str_cow(json_payload, "arg");
-            let code = if let Some(c) = extract_json_str_cow(json_payload, "code")
-                .filter(|c| !c.trim().is_empty())
+            let code = if let Some(c) =
+                extract_json_str_cow(json_payload, "code").filter(|c| !c.trim().is_empty())
             {
                 c
             } else if let Some(p) = extract_json_str_cow(json_payload, "path") {
                 match cranscript::ram_read(&p) {
                     Some(c) => Cow::Owned(c),
                     None => {
-                        let mut display = String::new();
-                        let mut body = String::new();
-                        write_ram_not_found_outcome_into(
-                            &mut display,
-                            &mut body,
-                            "run_script",
-                            &p,
-                            "script ",
+                        return outcome_pair(
+                            resolved,
+                            44 + p.len(),
+                            44 + p.len(),
+                            |display, body| {
+                                write_ram_not_found_outcome_into(
+                                    display,
+                                    body,
+                                    "run_script",
+                                    &p,
+                                    "script ",
+                                );
+                            },
                         );
-                        return ToolOutcome::plain(resolved, display, body);
                     }
                 }
             } else if arg.as_deref().map(str::trim) == Some("hw_docs") {
@@ -2578,26 +2638,26 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 extract_json_u64(json_payload, "timeout_ms").unwrap_or(sandbox::DEFAULT_TIMEOUT_MS);
             let res = sandbox::exec_x86_ring3(&code, a0, a1, a2, a3, timeout_ms);
             let json = sandbox::format_result_json(&res);
-            let mut display = String::new();
-            match res {
-                Ok(r) => write_exec_sandbox_ok_display_into(&mut display, r.rax, r.elapsed_ns, r.code_bytes),
+            outcome_with_display(resolved, json, 80, |display| match res {
+                Ok(r) => {
+                    write_exec_sandbox_ok_display_into(display, r.rax, r.elapsed_ns, r.code_bytes)
+                }
                 Err(sandbox::SandboxError::Fault(f)) => write_exec_sandbox_trap_display_into(
-                    &mut display,
+                    display,
                     f.fault.vector_name(),
                     f.code_offset,
                     f.fault.cr2,
                 ),
                 Err(sandbox::SandboxError::Assemble(e)) => {
-                    write_tool_display_into(&mut display, "exec_sandbox", "asm error: ");
+                    write_tool_display_into(display, "exec_sandbox", "asm error: ");
                     display.pop();
                     display.push_str(&e);
                     display.push(']');
                 }
                 Err(sandbox::SandboxError::NotReady(e)) => {
-                    write_tool_display_into(&mut display, "exec_sandbox", e);
+                    write_tool_display_into(display, "exec_sandbox", e);
                 }
-            }
-            ToolOutcome::plain(resolved, display, json)
+            })
         }
         "exec_x86" => {
             let code = extract_json_str_cow(json_payload, "code")
@@ -2608,19 +2668,13 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
             let a3 = extract_json_u64(json_payload, "a3").unwrap_or(0);
             match ring0::exec_x86(&code, a0, a1, a2, a3) {
-                Ok((rax, ns, len)) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_exec_x86_ok_outcome_into(&mut display, &mut body, rax, ns, len);
-                    ToolOutcome::plain(resolved, display, body)
-                }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_display_into(&mut display, "exec_x86", &e);
-                    write_error_prefixed_into(&mut body, &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok((rax, ns, len)) => outcome_pair(resolved, 72, 96, |display, body| {
+                    write_exec_x86_ok_outcome_into(display, body, rax, ns, len);
+                }),
+                Err(e) => outcome_pair(resolved, 24 + e.len(), 8 + e.len(), |display, body| {
+                    write_tool_display_into(display, "exec_x86", &e);
+                    write_error_prefixed_into(body, &e);
+                }),
             }
         }
         "register_tool" => {
@@ -2629,62 +2683,68 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 .map(|s| s.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             if remove {
-                let mut display = String::new();
-                let mut body = String::new();
-                if cranscript::remove_custom_tool(&name) {
-                    let persist_res = crate::persist::save_ram_state();
-                    write_register_tool_outcome_into(
-                        &mut display,
-                        &mut body,
-                        &name,
-                        true,
-                        persist_res.as_ref().map(|s| s.bytes),
-                        cranscript::custom_tools().len(),
-                    );
-                } else {
-                    write_register_tool_not_found_into(&mut display, &mut body, &name);
-                }
-                return ToolOutcome::plain(resolved, display, body);
+                return outcome_pair(
+                    resolved,
+                    48 + name.len(),
+                    96 + name.len(),
+                    |display, body| {
+                        if cranscript::remove_custom_tool(&name) {
+                            let persist_res = crate::persist::save_ram_state();
+                            write_register_tool_outcome_into(
+                                display,
+                                body,
+                                &name,
+                                true,
+                                persist_res.as_ref().map(|s| s.bytes),
+                                cranscript::custom_tools().len(),
+                            );
+                        } else {
+                            write_register_tool_not_found_into(display, body, &name);
+                        }
+                    },
+                );
             }
-            let desc = extract_json_str_cow(json_payload, "description").unwrap_or(Cow::Borrowed(""));
+            let desc =
+                extract_json_str_cow(json_payload, "description").unwrap_or(Cow::Borrowed(""));
             let script = extract_json_str_cow(json_payload, "script")
                 .or_else(|| extract_json_str_cow(json_payload, "code"))
                 .unwrap_or(Cow::Borrowed(""));
             match cranscript::register_custom_tool(&name, &desc, &script) {
                 Ok(()) => {
                     let persist_res = crate::persist::save_ram_state();
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_register_tool_outcome_into(
-                        &mut display,
-                        &mut body,
-                        &name,
-                        false,
-                        persist_res.as_ref().map(|s| s.bytes),
-                        cranscript::custom_tools().len(),
-                    );
-                    ToolOutcome::plain(resolved, display, body)
+                    outcome_pair(
+                        resolved,
+                        48 + name.len(),
+                        96 + name.len(),
+                        |display, body| {
+                            write_register_tool_outcome_into(
+                                display,
+                                body,
+                                &name,
+                                false,
+                                persist_res.as_ref().map(|s| s.bytes),
+                                cranscript::custom_tools().len(),
+                            );
+                        },
+                    )
                 }
-                Err(e) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_bracket_err_into(&mut display, &mut body, "register_tool", &e);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(e) => outcome_bracket_err(resolved, "register_tool", &e),
             }
         }
         "os_tune" => {
             const RESULT_PREFIX: &str = "applied live OS changes: ";
-            let mut out = ToolOutcome::plain(resolved, String::new(), String::from(RESULT_PREFIX));
+            let mut result_text = String::with_capacity(96);
+            result_text.push_str(RESULT_PREFIX);
+            let mut out = ToolOutcome::plain(resolved, String::new(), result_text);
             let base_len = RESULT_PREFIX.len();
-            if let Some(m) = extract_json_str_cow(json_payload, "power_mode") {
-                if let Some(prof) = PowerProfile::from_str_name(&m) {
-                    power::set_profile(prof);
-                    out.power_changed = true;
-                    push_os_tune_sep(&mut out.result_text, base_len);
-                    out.result_text.push_str("power_mode=");
-                    out.result_text.push_str(prof.label());
-                }
+            if let Some(m) = extract_json_str_cow(json_payload, "power_mode")
+                && let Some(prof) = PowerProfile::from_str_name(&m)
+            {
+                power::set_profile(prof);
+                out.power_changed = true;
+                push_os_tune_sep(&mut out.result_text, base_len);
+                out.result_text.push_str("power_mode=");
+                out.result_text.push_str(prof.label());
             }
             if let Some(t) = extract_json_usize(json_payload, "temp_target") {
                 let applied = power::set_temp_target(t.min(255) as u8);
@@ -2755,7 +2815,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             if out.result_text.len() == base_len {
                 out.display_line = String::from("[tool os_tune -> no recognized parameters]");
                 out.result_text.clear();
-                out.result_text.push_str("error: no valid os_tune parameters supplied");
+                out.result_text
+                    .push_str("error: no valid os_tune parameters supplied");
             } else {
                 write_tool_display_into(
                     &mut out.display_line,
@@ -2772,7 +2833,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             {
                 let label = tab.as_deref().unwrap_or("counter");
                 let gpu_free = crate::nvgpu_exec::is_compute_ready()
-                    && crate::vram_arbiter::mode() == crate::vram_arbiter::VramPoolMode::DesktopOnly;
+                    && crate::vram_arbiter::mode()
+                        == crate::vram_arbiter::VramPoolMode::DesktopOnly;
                 let use_gpu = want_gpu && gpu_free;
                 let note = if want_gpu && !gpu_free && crate::nvgpu_exec::is_compute_ready() {
                     " (CPU renderer because active LLM holds VRAM; unload model for RTX GPU shaders)"
@@ -2781,15 +2843,19 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 } else {
                     " (CPU PixelsRenderer)"
                 };
-                let mut display = String::new();
-                let mut body = String::new();
-                cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::write_open_demo_outcome_into(
-                    &mut display,
-                    &mut body,
-                    label,
-                    note,
+                let mut out = outcome_pair(
+                    resolved,
+                    48 + label.len() + note.len(),
+                    48 + label.len() + note.len(),
+                    |display, body| {
+                        cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::write_open_demo_outcome_into(
+                            display,
+                            body,
+                            label,
+                            note,
+                        );
+                    },
                 );
-                let mut out = ToolOutcome::plain(resolved, display, body);
                 out.open_demo = Some((tab.map(Cow::into_owned), use_gpu));
                 out
             }
@@ -2814,37 +2880,36 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let offset = extract_json_usize(json_payload, "offset").unwrap_or(0);
             let limit = extract_json_usize(json_payload, "limit").unwrap_or(1_200);
             match completion_hub().results().read_slice(id, offset, limit) {
-                Ok(slice) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_result_outcome_into(
-                        &mut display,
-                        &mut body,
-                        &ToolResultSliceView {
-                            id: slice.id,
-                            tool_name: &slice.tool_name,
-                            offset: slice.offset,
-                            returned_chars: slice.returned_chars,
-                            total_chars: slice.total_chars,
-                            original_chars: slice.original_chars,
-                            truncated: slice.truncated,
-                            has_more: slice.has_more,
-                            text: &slice.text,
-                        },
-                    );
-                    ToolOutcome::plain(resolved, display, body)
-                }
-                Err(err) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_result_err_into(&mut display, &mut body, id, &err);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Ok(slice) => outcome_pair(
+                    resolved,
+                    64 + slice.tool_name.len(),
+                    96 + slice.tool_name.len() + slice.text.len(),
+                    |display, body| {
+                        write_tool_result_outcome_into(
+                            display,
+                            body,
+                            &ToolResultSliceView {
+                                id: slice.id,
+                                tool_name: &slice.tool_name,
+                                offset: slice.offset,
+                                returned_chars: slice.returned_chars,
+                                total_chars: slice.total_chars,
+                                original_chars: slice.original_chars,
+                                truncated: slice.truncated,
+                                has_more: slice.has_more,
+                                text: &slice.text,
+                            },
+                        );
+                    },
+                ),
+                Err(err) => outcome_pair(resolved, 56, 48, |display, body| {
+                    write_tool_result_err_into(display, body, id, &err);
+                }),
             }
         }
         "run_linux_vm" => {
-            let preset = extract_json_str_cow(json_payload, "preset")
-                .unwrap_or(Cow::Borrowed("wayland"));
+            let preset =
+                extract_json_str_cow(json_payload, "preset").unwrap_or(Cow::Borrowed("wayland"));
             let gpu_pt = extract_json_bool(json_payload, "gpu_passthrough").unwrap_or(false);
             if gpu_pt && crate::nvgpu_llm::is_active() {
                 return ToolOutcome::plain(
@@ -2874,15 +2939,16 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let kernel = extract_json_str_cow(json_payload, "kernel")
                 .unwrap_or(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_KERNEL));
-            let initrd = extract_json_str_cow(json_payload, "initrd")
-                .or(def_initrd.map(Cow::Borrowed));
+            let initrd =
+                extract_json_str_cow(json_payload, "initrd").or(def_initrd.map(Cow::Borrowed));
             let blk = extract_json_str_cow(json_payload, "blk").or(def_blk.map(Cow::Borrowed));
-            let cmdline = extract_json_str_cow(json_payload, "cmdline")
-                .or(def_cmd.map(Cow::Borrowed));
+            let cmdline =
+                extract_json_str_cow(json_payload, "cmdline").or(def_cmd.map(Cow::Borrowed));
             let mem_mib = extract_json_usize(json_payload, "mem_mib")
                 .unwrap_or(def_mem)
                 .clamp(64, 2048);
-            let max_exits = (extract_json_usize(json_payload, "max_exits").unwrap_or(def_exits as usize) as u32)
+            let max_exits = (extract_json_usize(json_payload, "max_exits")
+                .unwrap_or(def_exits as usize) as u32)
                 .clamp(1_000, 4_000_000);
             match crate::svm::boot_linux_bzimage_from_ext4(
                 &kernel,
@@ -2891,50 +2957,49 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                if gpu_pt {
+                    crate::svm::TestCard::Given
+                } else {
+                    crate::svm::TestCard::None
+                },
                 None,
             ) {
                 Ok(mut json_res) => {
                     truncate_chars_in_place(&mut json_res, 1800);
-                    let mut display = String::new();
-                    write_tool_arg_display_into(&mut display, "run_linux_vm", &preset, "ok");
-                    ToolOutcome::plain(resolved, display, json_res)
+                    outcome_arg_ok(resolved, "run_linux_vm", &preset, json_res)
                 }
-                Err(err) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
-                    write_tool_arg_status_err_into(&mut display, &mut body, "run_linux_vm", &preset, &err);
-                    ToolOutcome::plain(resolved, display, body)
-                }
+                Err(err) => outcome_arg_status_err(resolved, "run_linux_vm", &preset, &err),
             }
         }
         other => {
             if let Some(ct) = cranscript::find_custom_tool(other) {
                 let arg = extract_json_str_cow(json_payload, "arg")
                     .unwrap_or(Cow::Borrowed(json_payload));
-                return format_script_result(&ct.name, cranscript::run_script(&ct.script, Some(&arg)));
+                return format_script_result(
+                    &ct.name,
+                    cranscript::run_script(&ct.script, Some(&arg)),
+                );
             }
-            let mut display = String::new();
-            let mut body = String::new();
+            let name_len = resolved.len();
+            let mut display = String::with_capacity(28 + name_len);
+            let mut body = String::with_capacity(32 + name_len);
             write_unknown_tool_outcome_into(&mut display, &mut body, &resolved);
             ToolOutcome::plain(resolved, display, body)
         }
     }
 }
 
-
 fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
     let resolved = String::from("write_file");
-    let mut path = String::new();
+    let mut path = String::with_capacity(64);
     let mut content = String::new();
     let append = match parse_write_file_payload_into(json_payload, &mut path, &mut content) {
         Ok(v) => v,
         Err(e) => {
-            let mut body = String::new();
-            write_error_prefixed_into(&mut body, e);
-            let mut display = String::new();
-            write_tool_display_into(&mut display, "write_file", &body);
-            return ToolOutcome::plain(resolved, display, body);
+            return outcome_pair(resolved, 28 + e.len(), 8 + e.len(), |display, body| {
+                write_error_prefixed_into(body, e);
+                write_tool_display_into(display, "write_file", body);
+            });
         }
     };
     let op = if append {
@@ -2943,18 +3008,15 @@ fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
         cranscript::ram_write(&path, &content)
     };
     match op {
-        Ok(n) => {
-            let mut display = String::new();
-            let mut body = String::new();
-            write_write_file_ok_outcome_into(&mut display, &mut body, &path, n, append);
-            ToolOutcome::plain(resolved, display, body)
-        }
-        Err(e) => {
-            let mut display = String::new();
-            let mut body = String::new();
-            write_tool_arg_bracket_err_into(&mut display, &mut body, "write_file", &path, e);
-            ToolOutcome::plain(resolved, display, body)
-        }
+        Ok(n) => outcome_pair(
+            resolved,
+            44 + path.len(),
+            44 + path.len(),
+            |display, body| {
+                write_write_file_ok_outcome_into(display, body, &path, n, append);
+            },
+        ),
+        Err(e) => outcome_arg_bracket_err(resolved, "write_file", &path, e),
     }
 }
 
@@ -2962,16 +3024,11 @@ fn exec_dev_tool(json_payload: &str) -> ToolOutcome {
     let resolved = String::from("dev");
     let op = extract_json_str_cow(json_payload, "op").unwrap_or(Cow::Borrowed("unknown"));
     match crate::dev_loop::exec_op_json(cranos_runtime::dev_loop::DevCaller::Llm, json_payload) {
-        Ok(body) => {
-            let mut display = String::new();
-            write_tool_arg_display_into(&mut display, "dev", &op, "ok");
-            ToolOutcome::plain(resolved, display, body)
-        }
+        Ok(body) => outcome_arg_ok(resolved, "dev", &op, body),
         Err((code, err)) => {
-            let mut display = String::new();
-            let mut body = String::new();
-            write_dev_exec_err_outcome_into(&mut display, &mut body, &op, code, &err);
-            ToolOutcome::plain(resolved, display, body)
+            outcome_pair(resolved, 36 + op.len(), 40 + err.len(), |display, body| {
+                write_dev_exec_err_outcome_into(display, body, &op, code, &err);
+            })
         }
     }
 }
@@ -2981,16 +3038,17 @@ fn exec_driver_tool(
     caller: cranos_runtime::dev_loop::DevCaller,
 ) -> ToolOutcome {
     let resolved = String::from("driver");
-    let mut action = String::new();
+    let mut action = String::with_capacity(24);
     let mut top_name_buf = String::new();
-    let (has_name, top_id) = match parse_driver_top_fields_into(json_payload, &mut action, &mut top_name_buf) {
-        Ok(v) => v,
-        Err(err) => {
-            let mut body = String::new();
-            write_error_prefixed_into(&mut body, err);
-            return ToolOutcome::plain(resolved, String::from("[tool driver -> error]"), body);
-        }
-    };
+    let (has_name, top_id) =
+        match parse_driver_top_fields_into(json_payload, &mut action, &mut top_name_buf) {
+            Ok(v) => v,
+            Err(err) => {
+                let mut body = String::with_capacity(8 + err.len());
+                write_error_prefixed_into(&mut body, err);
+                return ToolOutcome::plain(resolved, String::from("[tool driver -> error]"), body);
+            }
+        };
     let top_name = if has_name {
         Some(top_name_buf.as_str())
     } else {
@@ -2999,7 +3057,10 @@ fn exec_driver_tool(
     let mut norm_buf = [0u8; 32];
     let trimmed_action = action.trim();
     let action_norm: &str = if trimmed_action.len() <= norm_buf.len() {
-        for (dst, &b) in norm_buf[..trimmed_action.len()].iter_mut().zip(trimmed_action.as_bytes()) {
+        for (dst, &b) in norm_buf[..trimmed_action.len()]
+            .iter_mut()
+            .zip(trimmed_action.as_bytes())
+        {
             *dst = b.to_ascii_lowercase();
         }
         core::str::from_utf8(&norm_buf[..trimmed_action.len()]).unwrap_or("")
@@ -3037,17 +3098,8 @@ fn exec_driver_tool(
         },
     };
     match res {
-        Ok(out) => {
-            let mut display = String::new();
-            write_tool_arg_display_into(&mut display, "driver", &action, "ok");
-            ToolOutcome::plain(resolved, display, out)
-        }
-        Err(e) => {
-            let mut display = String::new();
-            let mut body = String::new();
-            write_tool_arg_status_err_into(&mut display, &mut body, "driver", &action, &e);
-            ToolOutcome::plain(resolved, display, body)
-        }
+        Ok(out) => outcome_arg_ok(resolved, "driver", &action, out),
+        Err(e) => outcome_arg_status_err(resolved, "driver", &action, &e),
     }
 }
 
@@ -3070,14 +3122,16 @@ pub(crate) fn terminal_command(
     let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let args = args.trim();
     match name {
-        "toolchain" => return Some(match crate::toolchain::terminal(args) {
-            Ok(body) => (2, body),
-            Err(e) => {
-                let mut msg = String::new();
-                write_error_prefixed_into(&mut msg, &e);
-                (3, msg)
-            }
-        }),
+        "toolchain" => {
+            return Some(match crate::toolchain::terminal(args) {
+                Ok(body) => (2, body),
+                Err(e) => {
+                    let mut msg = String::with_capacity(8 + e.len());
+                    write_error_prefixed_into(&mut msg, e);
+                    (3, msg)
+                }
+            });
+        }
         "write_file" => {
             let Ok(inv) = try_begin_invocation() else {
                 return Some((3, "tool queue full".into()));
@@ -3127,7 +3181,7 @@ fn rust_app(json: &str) -> ToolOutcome {
     let finish = |result: Result<String, String>| match result {
         Ok(report) => ToolOutcome::plain("rust_app".into(), "[rust_app ok]".into(), report),
         Err(msg) => {
-            let mut body = String::new();
+            let mut body = String::with_capacity(8 + msg.len());
             write_error_prefixed_into(&mut body, &msg);
             ToolOutcome::plain("rust_app".into(), "[rust_app error]".into(), body)
         }
@@ -3135,7 +3189,12 @@ fn rust_app(json: &str) -> ToolOutcome {
     if !matches!(action.as_ref(), "build" | "append") {
         let button = extract_json_str_cow(json, "button").unwrap_or(Cow::Borrowed(""));
         let input = extract_json_str_cow(json, "input");
-        return finish(crate::interactive::action_with_input(&action, &name, &button, input.as_deref()));
+        return finish(crate::interactive::action_with_input(
+            &action,
+            &name,
+            &button,
+            input.as_deref(),
+        ));
     }
     let backend = match parse_build_backend(json) {
         Ok(backend) => backend,
@@ -3143,7 +3202,12 @@ fn rust_app(json: &str) -> ToolOutcome {
     };
     let source = extract_json_str_cow(json, "source").unwrap_or(Cow::Borrowed(""));
     let counter = extract_json_str_cow(json, "counter");
-    let candidate = match crate::interactive::prepare(&name, action.as_ref() == "append", &source, counter.as_deref()) {
+    let candidate = match crate::interactive::prepare(
+        &name,
+        action.as_ref() == "append",
+        &source,
+        counter.as_deref(),
+    ) {
         Ok(candidate) => candidate,
         Err(e) => return finish(Err(e)),
     };
@@ -3154,7 +3218,7 @@ fn rust_app(json: &str) -> ToolOutcome {
         (id, async move {
             match crate::interactive::install(id, backend, candidate).await {
                 Ok(report) => {
-                    let mut tag = String::new();
+                    let mut tag = String::with_capacity(32);
                     write_rust_app_tag_into(&mut tag, id, "opened");
                     (tag, report)
                 }
@@ -3166,7 +3230,7 @@ fn rust_app(json: &str) -> ToolOutcome {
                     push_u64_dec(&mut body, id);
                     body.push(' ');
                     body.push_str(&e);
-                    let mut tag = String::new();
+                    let mut tag = String::with_capacity(32);
                     write_rust_app_tag_into(&mut tag, id, "rejected");
                     (tag, body)
                 }
@@ -3176,8 +3240,12 @@ fn rust_app(json: &str) -> ToolOutcome {
         Ok(receipt) => receipt,
         Err(e) => return finish(Err(e.into())),
     };
-    crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", backend.as_str(), receipt.id);
-    let mut display = String::new();
+    crate::kprintln!(
+        "[tool] rust_app({}) -> queued build_id={}",
+        backend.as_str(),
+        receipt.id
+    );
+    let mut display = String::with_capacity(36);
     write_rust_app_tag_into(&mut display, receipt.id, "compiling");
     let mut out = ToolOutcome::plain("rust_app".into(), display, String::new());
     out.wait_for_build = Some(BuildReceipt {
@@ -3191,8 +3259,11 @@ fn rust_app(json: &str) -> ToolOutcome {
 /// The text for the person when `answer` of [`start_guest`] is an error.
 pub fn start_error(entry: Option<usize>, answer: &str) -> Option<String> {
     let reason = answer.strip_prefix("error:")?;
-    let label = entry.and_then(|index| Some(crate::live_window::catalog().get(index)?.label.clone()));
-    let text = cranos_runtime::user_message::did_not_start(&label.unwrap_or_default(), reason);
+    let cat = entry.map(|_| crate::live_window::catalog());
+    let label = entry
+        .and_then(|index| cat.as_deref()?.get(index))
+        .map_or("", |e| e.label.as_str());
+    let text = cranos_runtime::user_message::did_not_start(label, reason);
     crate::kprintln!("[guest-app] {text}");
     Some(text)
 }
@@ -3206,7 +3277,13 @@ pub fn start_guest_with_grant(
     temporary: bool,
     grant: crate::vfs_ro::PendingGrant,
 ) -> String {
-    start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant(grant)), Vec::new(), None)
+    start_guest_inner(
+        entry,
+        temporary,
+        Some(OpenHandoff::LiveGrant(grant)),
+        Vec::new(),
+        None,
+    )
 }
 
 /// Starts a closed program that must end now, also before a restart. See [`crate::kept_cards`].
@@ -3216,7 +3293,13 @@ pub fn wake_guest(entry: usize) -> String {
 
 /// Starts a program that opens this address first.
 pub fn start_guest_with_link(entry: usize, temporary: bool, address: String) -> String {
-    start_guest_inner(Some(entry), temporary, Some(OpenHandoff::Link(address)), Vec::new(), None)
+    start_guest_inner(
+        Some(entry),
+        temporary,
+        Some(OpenHandoff::Link(address)),
+        Vec::new(),
+        None,
+    )
 }
 
 fn copied(open_file: Option<(String, Vec<u8>)>) -> Option<OpenHandoff> {
@@ -3269,17 +3352,16 @@ pub fn start_custom_guest_entry_for_profile(
     start_entry(target, temporary, copied(open_file), profile_id, None)
 }
 
-/// An image with this file has a supervisor that uses the saved home of its container and waits for
-/// its applications at the end.
 const GROUP_HOME_MARKER: &str = "cran-group-home-v1";
 
 async fn has_group_home(target: &cranos_runtime::linux_app::Entry) -> bool {
     let disk = target.disk();
-    crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await
+    crate::read_later::read_later(|| {
+        crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)
+    })
+    .await
 }
 
-/// Starts an application that shares its saved home with others. All of them run in one guest: the
-/// first launch starts it and the last exit ends it. No failure starts a second guest.
 fn start_with_shared_home(
     target: cranos_runtime::linux_app::Entry,
     index: Option<usize>,
@@ -3287,7 +3369,7 @@ fn start_with_shared_home(
     profile_id: Option<String>,
 ) -> Result<String, String> {
     if matches!(handoff, Some(OpenHandoff::CopiedFile(..))) {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64 + target.label.len());
         write_shared_home_copied_err_into(&mut msg, &target.label);
         return Err(msg);
     }
@@ -3299,7 +3381,7 @@ fn start_with_shared_home(
         if running && handoff.is_none() {
             let launches = crate::zygote_bridge::launches_of(host, target.program());
             let _ = crate::live_window::show_program(host, &launches);
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(32);
             write_focused_surface_into(&mut msg, host.surface);
             return Ok(msg);
         }
@@ -3319,7 +3401,7 @@ fn start_with_shared_home(
         // A program that runs already can open the file in a window behind another program.
         let launches = crate::zygote_bridge::launches_of(host, target.program());
         let _ = crate::live_window::show_program(host, &launches);
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(48);
         write_app_surface_into(&mut msg, u64::from(app_id), host.surface);
         return Ok(msg);
     }
@@ -3351,21 +3433,27 @@ fn start_with_shared_home(
     )?;
     slot.start(|| {
         (id, async move {
-            let mut programs: Option<Vec<(String, Option<cranos_runtime::linux_app::Entry>)>> = None;
+            let mut programs: Option<Vec<(String, Option<cranos_runtime::linux_app::Entry>)>> =
+                None;
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
                 if has_group_home(&target).await {
                     // The command for the application holds the link. The supervisor must not
                     // give it to the next applications.
-                    let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
-                    let result = crate::svm::run_installed_with_handoff(&host, binding, first).await;
+                    let first = handoff
+                        .as_ref()
+                        .filter(|h| !matches!(h, OpenHandoff::Link(_)));
+                    let result =
+                        crate::svm::run_installed_with_handoff(&host, binding, first).await;
                     let catalog = crate::live_window::catalog();
                     if crate::live_window::has_shown(binding, None) {
                         // A program that ended before the guest has its own panel.
                         programs = Some(
                             crate::zygote_bridge::programs_of(&catalog, binding)
                                 .into_iter()
-                                .map(|(_, name, app)| (name, app.and_then(|app| catalog.get(app).cloned())))
+                                .map(|(_, name, app)| {
+                                    (name, app.and_then(|app| catalog.get(app).cloned()))
+                                })
                                 .collect(),
                         );
                     }
@@ -3376,7 +3464,11 @@ fn start_with_shared_home(
                 // next one.
                 group.give_to(app_id, &target.label);
                 lease.set_application(index, &target, profile_id);
-                crate::clipboard::register_container(binding, target.label.clone(), target.clipboard_policy);
+                crate::clipboard::register_container(
+                    binding,
+                    target.label.clone(),
+                    target.clipboard_policy,
+                );
                 crate::svm::run_installed_with_handoff(&target, binding, handoff.as_ref()).await
             }
             .await;
@@ -3390,12 +3482,11 @@ fn start_with_shared_home(
             }
         })
     })?;
-    let mut msg = String::new();
+    let mut msg = String::with_capacity(56);
     write_session_queued_into(&mut msg, id, Some(u64::from(app_id)), binding.surface);
     Ok(msg)
 }
 
-/// Returns the name in a running guest for the file or the link that a program opens.
 fn add_to_running(
     host: cranos_runtime::surface::Binding,
     handoff: Option<&OpenHandoff>,
@@ -3423,11 +3514,13 @@ fn start_entry(
         crate::prepare::note_opened(&target);
     }
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, None, handoff, profile_id).unwrap_or_else(|reason| {
-            let mut msg = String::new();
-            write_error_prefixed_into(&mut msg, &reason);
-            msg
-        });
+        return start_with_shared_home(target, None, handoff, profile_id).unwrap_or_else(
+            |reason| {
+                let mut msg = String::with_capacity(8 + reason.len());
+                write_error_prefixed_into(&mut msg, &reason);
+                msg
+            },
+        );
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
@@ -3436,15 +3529,11 @@ fn start_entry(
             &target,
             handoff.is_some(),
         )
-        && let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
-            host_binding,
-            None,
-            &target,
-            None,
-        )
+        && let Ok((binding, app_id)) =
+            crate::zygote_bridge::enqueue_spawn_entry_on_binding(host_binding, None, &target, None)
     {
         let _ = crate::live_window::focus_surface(binding.surface);
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(56 + group.len());
         write_zygote_queued_into(&mut msg, group, u64::from(app_id), binding.surface);
         return msg;
     }
@@ -3452,7 +3541,7 @@ fn start_entry(
     let slot = match free_slot(&mut jobs) {
         Ok(slot) => slot,
         Err(reason) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(8 + reason.len());
             write_error_prefixed_into(&mut msg, reason);
             return msg;
         }
@@ -3466,13 +3555,17 @@ fn start_entry(
             String::from(target.program()),
             target.has_persistent_home(),
         ),
-        None => crate::live_window::Lease::shared_group(id, target.label.clone(), target.has_persistent_home()),
+        None => crate::live_window::Lease::shared_group(
+            id,
+            target.label.clone(),
+            target.has_persistent_home(),
+        ),
     };
     let mut lease = match lease {
         Ok(lease) => lease,
         Err(reason) => {
-            let mut msg = String::new();
-            write_error_prefixed_into(&mut msg, &reason);
+            let mut msg = String::with_capacity(8 + reason.len());
+            write_error_prefixed_into(&mut msg, reason);
             return msg;
         }
     };
@@ -3492,7 +3585,10 @@ fn start_entry(
             if let Err(reason) = run.await {
                 crate::ended_programs::log_error(lease.0, &target.label, &reason);
                 if builder.is_some() {
-                    lease.failed(&cranos_runtime::user_message::app_launch_failure(&target.label, &reason));
+                    lease.failed(&cranos_runtime::user_message::app_launch_failure(
+                        &target.label,
+                        &reason,
+                    ));
                 } else {
                     let label = target.label.clone();
                     lease.ended(alloc::vec![(label, Some(target))], &reason);
@@ -3505,12 +3601,12 @@ fn start_entry(
     });
     match result {
         Ok(_) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48);
             write_session_queued_into(&mut msg, id, None, surface);
             msg
         }
         Err(reason) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(8 + reason.len());
             write_error_prefixed_into(&mut msg, reason);
             msg
         }
@@ -3520,7 +3616,9 @@ fn start_entry(
 /// Older clients pass the image name. The common system has no app disk.
 pub fn warm_base_container(_image: &str) -> Result<String, String> {
     if !crate::svm::is_supported() || crate::svm::GUEST_TOOLS.is_empty() || template_size().1 < 2 {
-        return Err(String::from("Linux checkpoints require SVM, two guest processors and guest tools"));
+        return Err(String::from(
+            "Linux checkpoints require SVM, two guest processors and guest tools",
+        ));
     }
     if prepare_linux_base(true) {
         let mut msg = String::with_capacity(24 + cranos_runtime::linux_base::KEY.len());
@@ -3533,14 +3631,14 @@ pub fn warm_base_container(_image: &str) -> Result<String, String> {
     }
 }
 
-/// The memory and the processors of a template.
 pub(crate) fn template_size() -> (usize, u8) {
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::smp::guest_aps();
     // The checkpoint must cover explicit game profiles even when the default app
     // would use fewer processors. Each clone sets its own initial affinity.
     let max = cranos_runtime::mp_table::MAX_VM_VCPUS as u8;
-    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, max);
+    let sized =
+        cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, max);
     (sized.virtual_ram_mib, sized.vcpus)
 }
 
@@ -3554,19 +3652,26 @@ pub fn prepare_linux_base(asked: bool) -> bool {
         return false;
     }
     let mut jobs = guests();
-    let Ok(slot) = free_slot(&mut jobs) else { return false };
-    let Some(preparation) = crate::svm::linux_base::Preparation::begin() else { return true };
+    let Ok(slot) = free_slot(&mut jobs) else {
+        return false;
+    };
+    let Some(preparation) = crate::svm::linux_base::Preparation::begin() else {
+        return true;
+    };
     let id = cranos_runtime::lifecycle::allocate_id();
-    slot.start(|| (id, async move {
-        if let Err(reason) = preparation.run(mem_mib, vcpus).await {
-            crate::kprintln!("[linux-base] preparation skipped: {reason}");
-            if asked {
-                let mut msg = String::new();
-                write_prefixed_str_into(&mut msg, "CranOS could not prepare Linux. ", &reason);
-                crate::cranpose_services_host::show_toast(msg);
+    slot.start(|| {
+        (id, async move {
+            if let Err(reason) = preparation.run(mem_mib, vcpus).await {
+                crate::kprintln!("[linux-base] preparation skipped: {reason}");
+                if asked {
+                    let mut msg = String::with_capacity(36 + reason.len());
+                    write_prefixed_str_into(&mut msg, "CranOS could not prepare Linux. ", &reason);
+                    crate::cranpose_services_host::show_toast(msg);
+                }
             }
-        }
-    })).is_ok()
+        })
+    })
+    .is_ok()
 }
 
 /// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.
@@ -3585,10 +3690,10 @@ pub fn start_zygote_group_vm(
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut shared_title = String::new();
+    let mut shared_title = String::with_capacity(8 + group.len());
     write_prefixed_str_into(&mut shared_title, "Shared: ", group);
-    let mut lease = crate::live_window::Lease::shared_group(id, shared_title, false)
-        .map_err(String::from)?;
+    let mut lease =
+        crate::live_window::Lease::shared_group(id, shared_title, false).map_err(String::from)?;
     let surface = lease.0.surface;
     let group_s = String::from(group);
     let image_s = String::from(image);
@@ -3611,12 +3716,15 @@ pub fn prepare_guest(
     index: usize,
     target: cranos_runtime::linux_app::Entry,
 ) -> Result<(u64, u64), String> {
-    let host = target.group_host().filter(|_| crate::app_registry::shares_home(&target));
+    let host = target
+        .group_host()
+        .filter(|_| crate::app_registry::shares_home(&target));
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
     let title = host.as_ref().map(|host| host.label.clone());
-    let mut lease = crate::live_window::Lease::hidden(id, index, target.has_persistent_home(), title)?;
+    let mut lease =
+        crate::live_window::Lease::hidden(id, index, target.has_persistent_home(), title)?;
     let (binding, surface) = (lease.0, lease.0.surface);
     let group = match &host {
         Some(host) => {
@@ -3628,27 +3736,39 @@ pub fn prepare_guest(
                 true,
                 true,
             )?;
-            crate::zygote_bridge::enqueue_spawn_entry_on_binding(binding, Some(index), &target, None)?;
+            crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+                binding,
+                Some(index),
+                &target,
+                None,
+            )?;
             Some(group)
         }
         None => None,
     };
-    slot.start(|| (id, async move {
-        let _group = group;
-        let result = async {
-            if host.is_some() && !has_group_home(&target).await {
-                return Err("The container image is too old for two applications.".into());
+    slot.start(|| {
+        (id, async move {
+            let _group = group;
+            let result = async {
+                if host.is_some() && !has_group_home(&target).await {
+                    return Err("The container image is too old for two applications.".into());
+                }
+                crate::svm::run_installed_with_handoff(
+                    host.as_ref().unwrap_or(&target),
+                    binding,
+                    None,
+                )
+                .await
+            };
+            if let Err(reason) = result.await {
+                crate::ended_programs::log_error(binding, &target.label, &reason);
+                if !crate::live_window::is_hidden(surface) {
+                    let label = target.label.clone();
+                    lease.ended(alloc::vec![(label, Some(target))], &reason);
+                }
             }
-            crate::svm::run_installed_with_handoff(host.as_ref().unwrap_or(&target), binding, None).await
-        };
-        if let Err(reason) = result.await {
-            crate::ended_programs::log_error(binding, &target.label, &reason);
-            if !crate::live_window::is_hidden(surface) {
-                let label = target.label.clone();
-                lease.ended(alloc::vec![(label, Some(target))], &reason);
-            }
-        }
-    }))?;
+        })
+    })?;
     Ok((id, surface))
 }
 
@@ -3662,7 +3782,6 @@ fn start_guest_inner(
     start_guest_as(entry, temporary, handoff, extra_mounts, profile_id, false)
 }
 
-/// `wakes`: see [`wake_guest`].
 fn start_guest_as(
     entry: Option<usize>,
     temporary: bool,
@@ -3701,17 +3820,19 @@ fn start_guest_as(
         && catalog_target
         && let Some(surface) = crate::prepare::click(index, &target)
     {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(24);
         write_surface_id_only_into(&mut msg, surface);
         return msg;
     }
     crate::prepare::note_opened(&target);
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, Some(index), handoff, profile_id).unwrap_or_else(|reason| {
-            let mut msg = String::new();
-            write_error_prefixed_into(&mut msg, &reason);
-            msg
-        });
+        return start_with_shared_home(target, Some(index), handoff, profile_id).unwrap_or_else(
+            |reason| {
+                let mut msg = String::with_capacity(8 + reason.len());
+                write_error_prefixed_into(&mut msg, &reason);
+                msg
+            },
+        );
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
@@ -3731,7 +3852,7 @@ fn start_guest_as(
                 ) {
                     let launches = crate::zygote_bridge::launches_of(binding, target.program());
                     let _ = crate::live_window::show_program(binding, &launches);
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(56 + group.len());
                     write_zygote_queued_into(&mut msg, group, u64::from(app_id), binding.surface);
                     return msg;
                 }
@@ -3741,7 +3862,7 @@ fn start_guest_as(
                 // requested document); only fall back to cold launch when the warm host exited
                 // mid-flight and no longer holds a VFS lease.
                 if !reason.contains("no active VFS lease") {
-                    let mut msg = String::new();
+                    let mut msg = String::with_capacity(8 + reason.len());
                     write_error_prefixed_into(&mut msg, &reason);
                     return msg;
                 }
@@ -3749,11 +3870,15 @@ fn start_guest_as(
         }
     }
     let mut jobs = guests();
-    let slot = if wakes { empty_slot(&mut jobs) } else { free_slot(&mut jobs) };
+    let slot = if wakes {
+        empty_slot(&mut jobs)
+    } else {
+        free_slot(&mut jobs)
+    };
     let slot = match slot {
         Ok(slot) => slot,
         Err(reason) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(8 + reason.len());
             write_error_prefixed_into(&mut msg, reason);
             return msg;
         }
@@ -3767,33 +3892,35 @@ fn start_guest_as(
     ) {
         Ok(lease) => lease,
         Err(reason) => {
-            let mut msg = String::new();
-            write_error_prefixed_into(&mut msg, &reason);
+            let mut msg = String::with_capacity(8 + reason.len());
+            write_error_prefixed_into(&mut msg, reason);
             return msg;
         }
     };
     let surface = lease.0.surface;
-    let result = slot.start(|| (id, async move {
-        let run = crate::svm::run_installed_with_handoff_mode(
-            &target,
-            lease.0,
-            handoff.as_ref(),
-            ephemeral,
-        );
-        if let Err(reason) = run.await {
-            crate::ended_programs::log_error(lease.0, &target.label, &reason);
-            let label = target.label.clone();
-            lease.ended(alloc::vec![(label, Some(target))], &reason);
-        }
-    }));
+    let result = slot.start(|| {
+        (id, async move {
+            let run = crate::svm::run_installed_with_handoff_mode(
+                &target,
+                lease.0,
+                handoff.as_ref(),
+                ephemeral,
+            );
+            if let Err(reason) = run.await {
+                crate::ended_programs::log_error(lease.0, &target.label, &reason);
+                let label = target.label.clone();
+                lease.ended(alloc::vec![(label, Some(target))], &reason);
+            }
+        })
+    });
     match result {
         Ok(_) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48);
             write_session_queued_into(&mut msg, id, None, surface);
             msg
         }
         Err(reason) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(8 + reason.len());
             write_error_prefixed_into(&mut msg, reason);
             msg
         }
@@ -3803,7 +3930,7 @@ fn start_guest_as(
 fn submit_build(json: &str) -> ToolOutcome {
     let action = extract_json_str_cow(json, "action").unwrap_or(Cow::Borrowed("run"));
     let error = |msg: &str| {
-        let mut body = String::new();
+        let mut body = String::with_capacity(8 + msg.len());
         write_error_prefixed_into(&mut body, msg);
         ToolOutcome::plain("vm_exec".into(), "[vm_exec error]".into(), body)
     };
@@ -3826,8 +3953,8 @@ fn submit_build(json: &str) -> ToolOutcome {
             };
             match crate::build_service::pin_build(id) {
                 Ok(count) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
+                    let mut display = String::with_capacity(32);
+                    let mut body = String::with_capacity(48);
                     write_vm_exec_tag_into(&mut display, id, "pinned");
                     write_vm_exec_pinned_body_into(&mut body, id, count);
                     ToolOutcome::plain("vm_exec".into(), display, body)
@@ -3841,8 +3968,8 @@ fn submit_build(json: &str) -> ToolOutcome {
             };
             match crate::build_service::unpin_build(id) {
                 Ok(()) => {
-                    let mut display = String::new();
-                    let mut body = String::new();
+                    let mut display = String::with_capacity(32);
+                    let mut body = String::with_capacity(40);
                     write_vm_exec_tag_into(&mut display, id, "unpinned");
                     write_vm_exec_unpinned_body_into(&mut body, id);
                     ToolOutcome::plain("vm_exec".into(), display, body)
@@ -3861,16 +3988,20 @@ fn submit_build(json: &str) -> ToolOutcome {
                 return error("unknown or expired build_id");
             };
             completed_build("vm_exec", ticket).unwrap_or_else(|| {
-                let mut display = String::new();
-                let mut body = String::new();
+                let mut display = String::with_capacity(32);
+                let mut body = String::with_capacity(64);
                 write_vm_exec_tag_into(&mut display, id, "running");
                 write_vm_exec_running_body_into(&mut body, id, slot.polls, slot.longest_ns / 1000);
                 ToolOutcome::plain("vm_exec".into(), display, body)
             })
         }
         "run" | "start" | "window" => {
-            if slot.busy() { return error("builder busy"); }
-            if let Err(reason) = crate::session_end::may_start() { return error(reason); }
+            if slot.busy() {
+                return error("builder busy");
+            }
+            if let Err(reason) = crate::session_end::may_start() {
+                return error(reason);
+            }
             let interactive = action.as_ref() == "window";
             let backend = match parse_build_backend(json) {
                 Ok(backend) => backend,
@@ -3895,12 +4026,16 @@ fn submit_build(json: &str) -> ToolOutcome {
                     Ok(lease) => Some(lease),
                     Err(reason) => return error(reason),
                 }
-            } else { None };
+            } else {
+                None
+            };
             let receipt = match slot.start(|| {
                 let payload = String::from(json);
                 let files = if interactive && declared_inputs.is_none() {
                     Vec::new()
-                } else { crate::cranscript::ram_snapshot() };
+                } else {
+                    crate::cranscript::ram_snapshot()
+                };
                 (id, async move {
                     let binding = lease.as_ref().map(|producer| producer.0);
                     let result = run_build(id, backend, &payload, files, binding).await;
@@ -3920,8 +4055,8 @@ fn submit_build(json: &str) -> ToolOutcome {
                 backend.as_str(),
                 receipt.id
             );
-            let mut display = String::new();
-            let mut body = String::new();
+            let mut display = String::with_capacity(32);
+            let mut body = String::with_capacity(64);
             write_vm_exec_tag_into(&mut display, receipt.id, "queued");
             write_vm_exec_queued_body_into(&mut body, receipt.id);
             if interactive {
@@ -3941,6 +4076,17 @@ fn submit_build(json: &str) -> ToolOutcome {
     }
 }
 
+fn build_arena_err_outcome(
+    resolved: String,
+    build_id: u64,
+    err: &str,
+    arena_bytes: usize,
+) -> ToolOutcome {
+    let mut msg = String::with_capacity(64 + err.len());
+    write_build_arena_err_into(&mut msg, build_id, err, arena_bytes);
+    ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg)
+}
+
 async fn run_build(
     build_id: u64,
     backend: cranos_runtime::builder::BuildBackend,
@@ -3952,46 +4098,32 @@ async fn run_build(
     let kernel_output = match extract_optional_str_field(json_payload, "kernel_output") {
         Ok(v) => v,
         Err(_) => {
-            let mut msg = String::new();
-            write_build_arena_err_into(
-                &mut msg,
+            return build_arena_err_outcome(
+                resolved,
                 build_id,
                 "invalid 'kernel_output' parameter: expected string",
                 mem::vm_arena_used_bytes(),
-            );
-            return ToolOutcome::plain(
-                resolved,
-                String::from("[tool vm_exec -> error]"),
-                msg,
             );
         }
     };
     let inputs = match extract_optional_str_field(json_payload, "inputs") {
         Ok(v) => v,
         Err(_) => {
-            let mut msg = String::new();
-            write_build_arena_err_into(
-                &mut msg,
+            return build_arena_err_outcome(
+                resolved,
                 build_id,
                 "invalid 'inputs' parameter: expected string",
                 mem::vm_arena_used_bytes(),
-            );
-            return ToolOutcome::plain(
-                resolved,
-                String::from("[tool vm_exec -> error]"),
-                msg,
             );
         }
     };
     let command = extract_json_str_cow(json_payload, "cmd");
     let sketch = surface.is_some() && command.is_none();
-    let command = command.or_else(|| {
-        sketch.then(|| Cow::Borrowed(
-            "rustc --edition 2024 --sysroot /mnt/rust -C panic=abort -C opt-level=2 \
-             -C relocation-model=static -C linker=ld -C link-arg=-static \
-             linux_sketch.rs -o sketch && ./sketch",
-        ))
-    });
+    let command = command.or(sketch.then_some(Cow::Borrowed(
+        "rustc --edition 2024 --sysroot /mnt/rust -C panic=abort -C opt-level=2 \
+         -C relocation-model=static -C linker=ld -C link-arg=-static \
+         linux_sketch.rs -o sketch && ./sketch",
+    )));
     let Some(cmd) = command.filter(|s| !s.trim().is_empty()) else {
         return ToolOutcome::plain(
             resolved,
@@ -4003,26 +4135,22 @@ async fn run_build(
         if crate::build_service::backend_status(backend)
             != cranos_runtime::builder::BackendStatus::Available
         {
-            let mut msg = String::new();
-            write_build_arena_err_into(
-                &mut msg,
+            return build_arena_err_outcome(
+                resolved,
                 build_id,
                 backend.unavailable_error(),
                 mem::vm_arena_used_bytes(),
             );
-            return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg);
         }
         match cranos_runtime::builder::NativeBuildSpec::parse_command(&cmd) {
             Ok(spec) => spec,
             Err(msg) => {
-                let mut err_msg = String::new();
-                write_build_arena_err_into(
-                    &mut err_msg,
+                return build_arena_err_outcome(
+                    resolved,
                     build_id,
                     &msg,
                     mem::vm_arena_used_bytes(),
                 );
-                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), err_msg);
             }
         }
     } else {
@@ -4032,14 +4160,12 @@ async fn run_build(
         match native_spec.resolve_kernel_output(kernel_output) {
             Ok(v) => v,
             Err(msg) => {
-                let mut err_msg = String::new();
-                write_build_arena_err_into(
-                    &mut err_msg,
+                return build_arena_err_outcome(
+                    resolved,
                     build_id,
                     &msg,
                     mem::vm_arena_used_bytes(),
                 );
-                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), err_msg);
             }
         }
     } else {
@@ -4056,7 +4182,8 @@ async fn run_build(
     let disk_mib = extract_json_usize(json_payload, "disk_mib")
         .unwrap_or(crate::build_service::DEFAULT_LINUX_DISK_MIB);
     let max_exits = extract_json_usize(json_payload, "max_exits")
-        .unwrap_or(crate::build_service::DEFAULT_LINUX_MAX_EXITS as usize) as u32;
+        .unwrap_or(crate::build_service::DEFAULT_LINUX_MAX_EXITS as usize)
+        as u32;
     let reserved: &[&str] = if backend == cranos_runtime::builder::BuildBackend::NativeProcess {
         cranos_runtime::builder::NativeBuildSpec::RESERVED_INPUT_PATHS
     } else if sketch {
@@ -4078,9 +4205,7 @@ async fn run_build(
     ) {
         Ok(entries) => entries,
         Err(msg) => {
-            let mut err_msg = String::new();
-            write_build_arena_err_into(&mut err_msg, build_id, &msg, mem::vm_arena_used_bytes());
-            return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), err_msg);
+            return build_arena_err_outcome(resolved, build_id, &msg, mem::vm_arena_used_bytes());
         }
     };
     let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(scoped.len() + 2);
@@ -4091,7 +4216,10 @@ async fn run_build(
         script_bytes.push(b'\n');
         owned_entries.push((String::from(".cmd.sh"), script_bytes));
         if sketch {
-            owned_entries.push(("linux_sketch.rs".into(), include_bytes!("../../../scripts/linux_sketch.rs").to_vec()));
+            owned_entries.push((
+                "linux_sketch.rs".into(),
+                include_bytes!("../../../scripts/linux_sketch.rs").to_vec(),
+            ));
         }
     }
     owned_entries.extend(scoped);
@@ -4120,7 +4248,7 @@ async fn run_build(
                 kernel_output.as_deref(),
             );
             if let Err(err) = crate::cranscript::ram_preflight_batch(&prepared.pending_ram_writes) {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(80 + err.len());
                 write_build_ram_arena_err_into(
                     &mut msg,
                     build_id,
@@ -4136,13 +4264,11 @@ async fn run_build(
                 exec.out_files,
                 kernel_output,
             ) {
-                let mut msg = String::new();
-                write_build_arena_err_into(&mut msg, build_id, &err, exec.arena_bytes_after);
-                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg);
+                return build_arena_err_outcome(resolved, build_id, err, exec.arena_bytes_after);
             }
             if let Err(err) = crate::cranscript::ram_commit_batch(&prepared.pending_ram_writes) {
                 let _ = crate::build_service::begin_build();
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(80 + err.len());
                 write_build_ram_arena_err_into(
                     &mut msg,
                     build_id,
@@ -4157,21 +4283,25 @@ async fn run_build(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(exec.fallback_log);
             let status_str = prepared.exit_status.as_str();
-            let mut display = String::new();
-            let mut report = String::new();
-            write_vm_exec_report_into(
-                &mut display,
-                &mut report,
-                build_id,
-                status_str,
-                &exec.metrics,
-                &prepared.artifact_lines,
-                &out_text,
-            );
-            ToolOutcome::plain(resolved, display, report)
+            outcome_pair(
+                resolved,
+                48,
+                160 + prepared.artifact_lines.len() * 48 + out_text.len(),
+                |display, report| {
+                    write_vm_exec_report_into(
+                        display,
+                        report,
+                        build_id,
+                        status_str,
+                        &exec.metrics,
+                        &prepared.artifact_lines,
+                        &out_text,
+                    );
+                },
+            )
         }
         Err(err) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48 + err.len());
             write_build_simple_err_into(&mut msg, build_id, &err);
             ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), msg)
         }

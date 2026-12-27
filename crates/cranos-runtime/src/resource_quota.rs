@@ -344,6 +344,41 @@ impl RebalanceReport {
         self.allocations.iter().find(|a| a.id == id)
     }
 
+    /// Copies all report fields and workload allocations into caller-owned `out`, reusing existing
+    /// `Vec` and workload `name` `String` capacities (`0` steady-state heap allocations).
+    pub fn copy_into(&self, out: &mut Self) {
+        out.capacity = self.capacity;
+        out.pressure = self.pressure;
+        out.effective_host_reserve_mib = self.effective_host_reserve_mib;
+        out.effective_service_reserve_mib = self.effective_service_reserve_mib;
+        out.available_guest_mib = self.available_guest_mib;
+        out.total_non_protected_target_mib = self.total_non_protected_target_mib;
+        out.total_non_protected_resident_mib = self.total_non_protected_resident_mib;
+        out.total_balloon_reclaim_mib = self.total_balloon_reclaim_mib;
+        let n = self.allocations.len();
+        out.allocations.truncate(n);
+        for (idx, src) in self.allocations.iter().enumerate() {
+            if let Some(dst) = out.allocations.get_mut(idx) {
+                dst.id = src.id;
+                if dst.name != src.name {
+                    dst.name.clear();
+                    dst.name.push_str(&src.name);
+                }
+                dst.class = src.class;
+                dst.resident_mib = src.resident_mib;
+                dst.min_floor_mib = src.min_floor_mib;
+                dst.target_ram_mib = src.target_ram_mib;
+                dst.balloon_target_mib = src.balloon_target_mib;
+                dst.balloon_action = src.balloon_action;
+                dst.over_quota_mib = src.over_quota_mib;
+                dst.vcpu_cap = src.vcpu_cap;
+                dst.cpu_share_permille = src.cpu_share_permille;
+            } else {
+                out.allocations.push(src.clone());
+            }
+        }
+    }
+
     /// Appends the host capacity, pressure state, and per-workload allocations as JSON into `out`
     /// without clearing existing content (0 heap allocations when `out` has sufficient spare capacity).
     pub fn append_json_into(&self, out: &mut String) {
@@ -913,6 +948,13 @@ impl ResourceArbiter {
         self.last_report.total_non_protected_resident_mib = non_prot_resident_sum;
         self.last_report.total_balloon_reclaim_mib = total_balloon_reclaim_mib;
         &self.last_report
+    }
+
+    /// Recomputes proportional memory budgets and copies the result into caller-owned `out`,
+    /// reusing existing `Vec` and `String` capacities (`0` steady-state heap allocations).
+    pub fn rebalance_into(&mut self, out: &mut RebalanceReport) {
+        let report = self.rebalance_in_place();
+        report.copy_into(out);
     }
 
     /// Recomputes proportional memory budgets, VirtIO balloon targets, pressure level, and

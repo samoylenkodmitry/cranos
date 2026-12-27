@@ -44,7 +44,7 @@ pub fn policy_json() -> String {
     let mut guard = VR_STREAM_POLICY_STATE.lock();
     let st = guard.get_or_insert_with(VrStreamPolicyKernelState::new);
     let adaptive = st.controller.snapshot();
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     write_vr_stream_policy_json(
         &mut out,
         &VrStreamPolicyView {
@@ -70,7 +70,7 @@ pub fn policy_json() -> String {
 /// calibration guard, and `CRNVRS01` persistence verification (`POST /vr/stream/selftest`).
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_vr_stream_selftest_json(&mut out, &report);
     let mut guard = VR_STREAM_POLICY_STATE.lock();
     let st = guard.get_or_insert_with(VrStreamPolicyKernelState::new);

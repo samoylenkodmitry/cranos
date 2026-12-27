@@ -91,12 +91,9 @@ pub const DRIVER_CLASSES: [(&str, u8, u8); 4] = [
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareExit {
-    /// A loader without this field leaves other bytes here.
     mark: u64,
     calls: u64,
-    /// The first calls of `ExitBootServices`. The firmware refuses a call after a change of the memory map.
     ticks: [u64; 4],
-    /// The number of controllers and the time to stop their drivers, for each of [`DRIVER_CLASSES`].
     stopped: [[u64; 2]; DRIVER_CLASSES.len()],
 }
 
@@ -152,7 +149,6 @@ impl FirmwareExit {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FirmwareRandom {
-    /// A loader without this field leaves other bytes here.
     mark: u64,
     bytes: [u8; 64],
 }
@@ -180,7 +176,6 @@ impl FirmwareRandom {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HibernateLocation {
-    /// A loader without this field leaves other bytes here.
     mark: u64,
     exists: u32,
     len: u32,
@@ -202,8 +197,8 @@ impl HibernateLocation {
             exists: 1,
             ..Self::NONE
         };
-        for (byte, unit) in location.text.iter_mut().zip(utf16.chunks_exact(2)) {
-            match u16::from_le_bytes([unit[0], unit[1]]) {
+        for (byte, &unit) in location.text.iter_mut().zip(utf16.as_chunks::<2>().0) {
+            match u16::from_le_bytes(unit) {
                 0 => break,
                 unit => *byte = u8::try_from(unit).ok().filter(u8::is_ascii).unwrap_or(b'?'),
             }

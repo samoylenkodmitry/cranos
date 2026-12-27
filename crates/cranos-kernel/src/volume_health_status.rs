@@ -61,7 +61,7 @@ pub fn health_json() -> String {
         });
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024 + raw_rows.len() * 128);
     {
         let mut st = VOLUME_HEALTH_STATE.lock();
         st.queries = st.queries.saturating_add(1);
@@ -92,7 +92,7 @@ pub fn health_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let mut body = String::new();
+    let mut body = String::with_capacity(384);
     write_volume_health_selftest_json(&mut body, &report);
     {
         let mut st = VOLUME_HEALTH_STATE.lock();

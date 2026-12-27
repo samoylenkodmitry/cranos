@@ -2,6 +2,7 @@
 //! driver and one scoped VR guest (`usb0` TAP interface).
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::{
     kernel_tail_apps_pol_hotpath::write_usb_net_status_json,
     surface::Binding,
@@ -11,6 +12,7 @@ use cranos_runtime::{
 use std::sync::{Mutex, MutexGuard};
 
 static BRIDGE: Mutex<UsbNetBridge> = Mutex::new(UsbNetBridge::new());
+static ATTACHED: AtomicBool = AtomicBool::new(false);
 
 fn bridge() -> MutexGuard<'static, UsbNetBridge> {
     BRIDGE.lock().unwrap_or_else(|e| e.into_inner())
@@ -35,15 +37,19 @@ impl Drop for Lease {
 }
 
 pub fn is_attached() -> bool {
-    bridge().is_attached()
+    ATTACHED.load(Ordering::Acquire)
 }
 
 pub fn attach_device(vendor: u16, product: u16, mac: [u8; 6]) {
-    bridge().attach_device(vendor, product, mac);
+    let mut b = bridge();
+    b.attach_device(vendor, product, mac);
+    ATTACHED.store(true, Ordering::Release);
 }
 
 pub fn detach_device() {
-    bridge().detach_device();
+    let mut b = bridge();
+    b.detach_device();
+    ATTACHED.store(false, Ordering::Release);
 }
 
 pub fn push_from_usb(frame: &[u8]) {
@@ -98,7 +104,7 @@ pub fn flush_tx(stack: &mut UsbIpv6Stack) {
 
 pub fn status_json() -> String {
     let s = bridge().stats();
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_usb_net_status_json(&mut out, &s);
     out
 }

@@ -12,9 +12,9 @@ use crate::{desktop, forensics, net};
 
 static LOOK: SpinMutex<Look<String>> = SpinMutex::new(Look::new());
 static BUNDLE_LOOK: SpinMutex<Look<String>> = SpinMutex::new(Look::new());
-/// A finished triage look updates the Diagnostics window.
+static LOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BUNDLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static UPDATE_UI: AtomicBool = AtomicBool::new(false);
-/// The user asked the AI model to diagnose the hardware before the first report finished.
 static ASK_LLM: AtomicBool = AtomicBool::new(false);
 static HTTP_TRIAGE: SpinMutex<Vec<usize>> = SpinMutex::new(Vec::new());
 static HTTP_BUNDLE: SpinMutex<Vec<usize>> = SpinMutex::new(Vec::new());
@@ -22,7 +22,9 @@ static HTTP_BUNDLE: SpinMutex<Vec<usize>> = SpinMutex::new(Vec::new());
 /// Starts a fresh hardware triage sweep for the Diagnostics view.
 pub fn start() {
     UPDATE_UI.store(true, Ordering::Relaxed);
-    LOOK.lock().start(forensics::triage_report_later());
+    let mut look = LOOK.lock();
+    look.start(forensics::triage_report_later());
+    LOOK_ACTIVE.store(true, Ordering::Release);
 }
 
 /// Starts a hardware triage sweep for the Diagnostics view if none is already running.
@@ -31,6 +33,7 @@ pub fn start_if_idle() {
     let mut look = LOOK.lock();
     if !look.is_running() {
         look.start(forensics::triage_report_later());
+        LOOK_ACTIVE.store(true, Ordering::Release);
     }
 }
 
@@ -46,6 +49,7 @@ pub fn start_http_triage(conn_idx: usize) {
     let mut look = LOOK.lock();
     if !look.is_running() {
         look.start(forensics::triage_report_later());
+        LOOK_ACTIVE.store(true, Ordering::Release);
     }
 }
 
@@ -55,50 +59,81 @@ pub fn start_http_bundle(conn_idx: usize) {
     let mut look = BUNDLE_LOOK.lock();
     if !look.is_running() {
         look.start(forensics::bundle_json_later());
+        BUNDLE_ACTIVE.store(true, Ordering::Release);
     }
 }
 
 pub fn is_running() -> bool {
-    LOOK.lock().is_running()
+    LOOK_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Advances in-flight triage and bundle looks. Returns `(busy, llm_report)`.
 pub fn poll(shared: &Rc<RefCell<UiShared>>) -> (bool, Option<String>) {
+    let mut look_busy = false;
+    let mut bundle_busy = false;
     let mut llm_report = None;
-    let finished = LOOK.lock().poll();
-    if let Some(report) = finished {
-        if UPDATE_UI.swap(false, Ordering::Relaxed) {
-            let mut s = shared.borrow_mut();
-            s.triage_report = report.clone();
-            s.scroll_app_to_top(desktop::AppId::Triage);
-            s.notify();
-        }
-        if ASK_LLM.swap(false, Ordering::Relaxed) {
-            llm_report = Some(report.clone());
-        }
-        let waiters = core::mem::take(&mut *HTTP_TRIAGE.lock());
-        for conn_idx in waiters {
-            net::finish_http_response(
-                conn_idx,
-                "200 OK",
-                "text/plain; charset=utf-8",
-                report.as_bytes(),
-            );
+    if LOOK_ACTIVE.load(Ordering::Acquire) {
+        let finished = {
+            let mut look = LOOK.lock();
+            let done = look.poll();
+            look_busy = look.is_running();
+            if !look_busy {
+                LOOK_ACTIVE.store(false, Ordering::Release);
+            }
+            done
+        };
+        if let Some(report) = finished {
+            let waiters = core::mem::take(&mut *HTTP_TRIAGE.lock());
+            for conn_idx in waiters {
+                net::finish_http_response(
+                    conn_idx,
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    report.as_bytes(),
+                );
+            }
+            let update_ui = UPDATE_UI.swap(false, Ordering::Relaxed);
+            let ask_llm = ASK_LLM.swap(false, Ordering::Relaxed);
+            if update_ui && ask_llm {
+                {
+                    let mut s = shared.borrow_mut();
+                    s.triage_report = report.clone();
+                    s.scroll_app_to_top(desktop::AppId::Triage);
+                    s.notify();
+                }
+                llm_report = Some(report);
+            } else if update_ui {
+                let mut s = shared.borrow_mut();
+                s.triage_report = report;
+                s.scroll_app_to_top(desktop::AppId::Triage);
+                s.notify();
+            } else if ask_llm {
+                llm_report = Some(report);
+            }
         }
     }
-    let finished_bundle = BUNDLE_LOOK.lock().poll();
-    if let Some(bundle) = finished_bundle {
-        let waiters = core::mem::take(&mut *HTTP_BUNDLE.lock());
-        for conn_idx in waiters {
-            net::finish_http_response_extra(
-                conn_idx,
-                "200 OK",
-                "application/json",
-                "Content-Disposition: attachment; filename=\"cranos-bundle.json\"\r\n",
-                bundle.as_bytes(),
-            );
+    if BUNDLE_ACTIVE.load(Ordering::Acquire) {
+        let finished_bundle = {
+            let mut look = BUNDLE_LOOK.lock();
+            let done = look.poll();
+            bundle_busy = look.is_running();
+            if !bundle_busy {
+                BUNDLE_ACTIVE.store(false, Ordering::Release);
+            }
+            done
+        };
+        if let Some(bundle) = finished_bundle {
+            let waiters = core::mem::take(&mut *HTTP_BUNDLE.lock());
+            for conn_idx in waiters {
+                net::finish_http_response_extra(
+                    conn_idx,
+                    "200 OK",
+                    "application/json",
+                    "Content-Disposition: attachment; filename=\"cranos-bundle.json\"\r\n",
+                    bundle.as_bytes(),
+                );
+            }
         }
     }
-    let busy = LOOK.lock().is_running() || BUNDLE_LOOK.lock().is_running();
-    (busy, llm_report)
+    (look_busy || bundle_busy, llm_report)
 }

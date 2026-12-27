@@ -6,10 +6,10 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process;
 
+use naga::ShaderStage;
 use naga::back::spv;
 use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use naga::ShaderStage;
 
 fn stage_tag(stage: ShaderStage) -> &'static str {
     match stage {
@@ -61,7 +61,7 @@ fn main() {
                     eprintln!("error: bad --override value '{spec}': {e}");
                     process::exit(2);
                 });
-                overrides.insert(k.to_string(), parsed);
+                overrides.insert(String::from(k), parsed);
             }
             "--out-dir" => {
                 let Some(dir) = args.next() else {
@@ -120,7 +120,7 @@ fn main() {
 
     let mut spv_bytes: Vec<u8> = Vec::new();
     let mut spv_path = PathBuf::new();
-    let mut file_name = String::new();
+    let mut file_name = String::with_capacity(48);
     for ep in &module.entry_points {
         let (eff_mod, eff_info) = naga::back::pipeline_constants::process_overrides(
             &module,
@@ -153,13 +153,10 @@ fn main() {
         spv_path.clone_from(&out_dir);
         spv_path.push(&file_name);
 
-        spv_bytes.clear();
         let need = words.len() * 4;
-        if spv_bytes.capacity() < need {
-            spv_bytes.reserve(need - spv_bytes.len());
-        }
-        for w in words {
-            spv_bytes.extend_from_slice(&w.to_le_bytes());
+        spv_bytes.resize(need, 0);
+        for (dst, w) in spv_bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = w.to_le_bytes();
         }
         fs::write(&spv_path, &spv_bytes).expect("write spv");
         println!("{st}\t{}\t{}", ep.name, spv_path.display());

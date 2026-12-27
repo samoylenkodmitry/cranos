@@ -70,7 +70,7 @@ pub fn status_json() -> String {
         open_copies_sealing: summary.open_copies.is_some_and(|c| c > 0),
     };
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     {
         let mut st = SNAPSHOT_RETENTION_STATE.lock();
         st.queries = st.queries.saturating_add(1);
@@ -106,7 +106,7 @@ pub fn status_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let mut body = String::new();
+    let mut body = String::with_capacity(384);
     write_snapshot_retention_selftest_json(&mut body, &report);
     {
         let mut st = SNAPSHOT_RETENTION_STATE.lock();

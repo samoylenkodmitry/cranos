@@ -49,7 +49,7 @@ pub fn status_json() -> String {
     let mut guard = PACER_STATE.lock();
     let st = guard.get_or_insert_with(FramePacerKernelState::new);
     let stats = st.telemetry.snapshot(&st.coalescer, &st.lod);
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     write_frame_pacer_status_json(
         &mut out,
         &FramePacerKernelView {
@@ -68,7 +68,7 @@ pub fn status_json() -> String {
 /// and `p99 < 50 ms` self-test (`POST /desktop/pacer/selftest`).
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_frame_pacer_selftest_json(&mut out, &report);
     let mut guard = PACER_STATE.lock();
     let st = guard.get_or_insert_with(FramePacerKernelState::new);

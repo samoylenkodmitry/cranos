@@ -60,11 +60,11 @@ pub fn policy_json() -> String {
     let bright = brightness::percent();
     let now_ms = cpu::now_nanos() / 1_000_000;
 
-    let ac_plugged = supply.map_or(true, |s| s.plugged);
+    let ac_plugged = supply.is_none_or(|s| s.plugged);
     let bat_pct = supply.and_then(|s| s.battery).map(|b| b.percent);
     let source = PowerSource::from_plugged(ac_plugged);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     {
         let mut guard = BATTERY_POLICY_STATE.lock();
         let st = guard.get_or_insert_with(KernelBatteryPolicyState::new);
@@ -103,7 +103,7 @@ pub fn policy_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let mut body = String::new();
+    let mut body = String::with_capacity(384);
     write_battery_policy_selftest_json(&mut body, &report);
     {
         let mut guard = BATTERY_POLICY_STATE.lock();

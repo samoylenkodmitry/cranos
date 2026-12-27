@@ -7,7 +7,7 @@ const TCP_RTO_NS: u64 = 150_000_000;
 
 impl NetStack {
     pub(super) fn send_queued(&mut self, idx: usize, now: u64) {
-        let iface = {
+        let (iface, timeout, window, mss) = {
             let c = &mut self.api_conns[idx];
             if c.tx_acked >= c.tx_buf.len() {
                 return;
@@ -18,11 +18,13 @@ impl NetStack {
                 c.tx_sent = c.tx_acked;
                 c.recovery = Recovery::Counting(0);
             }
-            c.tuple.iface
+            (
+                c.tuple.iface,
+                timeout,
+                (c.peer_wnd as usize).min(TCP_MAX_INFLIGHT),
+                c.peer_mss.clamp(536, TCP_MSS),
+            )
         };
-        let timeout = now.saturating_sub(self.api_conns[idx].last_tx_ns) >= TCP_RTO_NS;
-        let window = (self.api_conns[idx].peer_wnd as usize).min(TCP_MAX_INFLIGHT);
-        let mss = self.api_conns[idx].peer_mss.clamp(536, TCP_MSS);
         let mut sent_any = false;
         for _ in 0..TCP_MAX_SEGMENTS_PER_PASS {
             let c = &self.api_conns[idx];

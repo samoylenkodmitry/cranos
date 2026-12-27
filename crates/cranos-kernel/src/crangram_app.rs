@@ -7,9 +7,9 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_shell::controls::Action;
 use cranpose::{prelude::*, rememberWindowStateAt};
 use cranpose_ui::Size;
-use cranos_shell::controls::Action;
 
 use crate::app_window::{AppWindow, Limits, first_place};
 use crate::embedded_apps::{self, EmbeddedAppRegistration};
@@ -76,8 +76,13 @@ fn mount() {
             inset: 48.0,
         };
 
-        AppWindow(win, Modifier::empty(), || {}, || {
-            crangram_ui::CrangramApp();
-        });
+        AppWindow(
+            win,
+            Modifier::empty(),
+            || {},
+            || {
+                crangram_ui::CrangramApp();
+            },
+        );
     });
 }

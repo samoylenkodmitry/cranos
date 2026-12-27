@@ -50,31 +50,29 @@ pub fn policy_json() -> String {
     let lock_screen_active = lock_screen::is_locked();
     let vr_streaming_active = vr_host::is_busy();
 
-    let (queries, cfg, last_selftest, detail_len) = {
+    let mut out = String::with_capacity(1024);
+    {
         let mut st = SCREEN_SHARE_STATE.lock();
         st.queries = st.queries.saturating_add(1);
-        let dl = st.last_selftest.as_ref().map_or(0, |r| r.detail.len());
-        (st.queries, st.policy, st.last_selftest.clone(), dl)
-    };
-
-    let view = ScreenSharePolicyJsonView {
-        queries,
-        generation: cfg.generation,
-        share_policy_version: SHARE_POLICY_VERSION,
-        portal_enabled: cfg.portal_enabled,
-        allow_container_monitor_share: cfg.allow_container_monitor_share,
-        redact_sensitive_windows: cfg.redact_sensitive_windows,
-        blackout_on_lock_screen: cfg.blackout_on_lock_screen,
-        max_share_fps: cfg.max_share_fps,
-        max_session_ttl_secs: cfg.max_session_ttl_secs,
-        max_grants_per_requester: cfg.max_grants_per_requester,
-        grant_table_capacity: MAX_SHARE_GRANTS,
-        lock_screen_active,
-        vr_streaming_active,
-        last_selftest: last_selftest.as_ref(),
-    };
-    let mut out = String::with_capacity(960 + detail_len);
-    write_screen_share_policy_json_line_into(&view, &mut out);
+        let cfg = st.policy;
+        let view = ScreenSharePolicyJsonView {
+            queries: st.queries,
+            generation: cfg.generation,
+            share_policy_version: SHARE_POLICY_VERSION,
+            portal_enabled: cfg.portal_enabled,
+            allow_container_monitor_share: cfg.allow_container_monitor_share,
+            redact_sensitive_windows: cfg.redact_sensitive_windows,
+            blackout_on_lock_screen: cfg.blackout_on_lock_screen,
+            max_share_fps: cfg.max_share_fps,
+            max_session_ttl_secs: cfg.max_session_ttl_secs,
+            max_grants_per_requester: cfg.max_grants_per_requester,
+            grant_table_capacity: MAX_SHARE_GRANTS,
+            lock_screen_active,
+            vr_streaming_active,
+            last_selftest: st.last_selftest.as_ref(),
+        };
+        write_screen_share_policy_json_line_into(&view, &mut out);
+    }
     out
 }
 

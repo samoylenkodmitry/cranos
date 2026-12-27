@@ -14,9 +14,7 @@ use crate::smp;
 use crate::sync::SpinMutex;
 use crate::{core_tls, nvme};
 
-/// The desktop core gives this time to the first look at a read of the guest. Most reads end in it.
 const READ_NS: u64 = 1_000_000;
-/// The desktop goes on for this time before its next look at a slow read.
 const BETWEEN_LOOKS_NS: u64 = 100_000;
 
 fn sleep(ns: u64) {
@@ -28,7 +26,6 @@ fn sleep(ns: u64) {
     }
 }
 
-/// Work of another core for the desktop core. Both pointers stay valid until `done` is true.
 struct Call {
     work: *mut (dyn FnMut() + 'static),
     done: *const AtomicBool,
@@ -38,6 +35,7 @@ struct Call {
 unsafe impl Send for Call {}
 
 static CALLS: SpinMutex<Vec<Call>> = SpinMutex::new(Vec::new());
+static HAS_CALLS: AtomicBool = AtomicBool::new(false);
 
 /// Runs the work on the desktop core and waits for its end. The caller holds no lock that the desktop uses.
 pub fn on_desktop<T: Send>(work: impl FnOnce() -> T + Send) -> T {
@@ -49,8 +47,14 @@ pub fn on_desktop<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     let done = AtomicBool::new(false);
     let call: *mut (dyn FnMut() + '_) = &mut call;
     // SAFETY: only the lifetime changes. This function leaves after the last use of both pointers.
-    let work = unsafe { core::mem::transmute::<*mut (dyn FnMut() + '_), *mut (dyn FnMut() + 'static)>(call) };
-    CALLS.lock().push(Call { work, done: &done });
+    let work = unsafe {
+        core::mem::transmute::<*mut (dyn FnMut() + '_), *mut (dyn FnMut() + 'static)>(call)
+    };
+    {
+        let mut calls = CALLS.lock();
+        calls.push(Call { work, done: &done });
+        HAS_CALLS.store(true, Ordering::Release);
+    }
     smp::wake_bsp();
     while !done.load(Ordering::Acquire) {
         core::hint::spin_loop();
@@ -78,8 +82,12 @@ pub fn read_on_desktop<T: Send>(mut reader: impl FnMut() -> T + Send) -> T {
 
 /// The desktop core does the work that other cores wait for.
 pub fn serve_calls() {
-    loop {
-        let calls = core::mem::take(&mut *CALLS.lock());
+    while HAS_CALLS.load(Ordering::Acquire) {
+        let calls = {
+            let mut guard = CALLS.lock();
+            HAS_CALLS.store(false, Ordering::Release);
+            core::mem::take(&mut *guard)
+        };
         if calls.is_empty() {
             return;
         }

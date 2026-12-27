@@ -12,8 +12,12 @@ use core::sync::atomic::{Ordering, compiler_fence};
 
 pub const NAME: &str = "CranosBoardKey";
 /// The vendor number of the variables of CranOS, in the order of the fields of an EFI GUID.
-pub const VENDOR: (u32, u16, u16, [u8; 8]) =
-    (0x9d1f_7c52, 0x3b0e, 0x4a86, [0xb4, 0x6d, 0x51, 0x8e, 0x0a, 0xf3, 0xc7, 0x29]);
+pub const VENDOR: (u32, u16, u16, [u8; 8]) = (
+    0x9d1f_7c52,
+    0x3b0e,
+    0x4a86,
+    [0xb4, 0x6d, 0x51, 0x8e, 0x0a, 0xf3, 0xc7, 0x29],
+);
 /// The variable stays without power, and only a loader can read it.
 pub const ATTRIBUTES: u32 = 0b11;
 /// A person erased the saved memory. The file names the key that must go.
@@ -41,7 +45,6 @@ pub fn wipe(bytes: &mut [u8]) {
 /// The key on its way from the loader to the kernel. It has no `Debug` and no copy.
 #[repr(C)]
 pub struct BoardKey {
-    /// A loader without this field leaves other bytes here.
     mark: u64,
     id: Id,
     key: Secret,
@@ -49,7 +52,11 @@ pub struct BoardKey {
 
 impl BoardKey {
     const MARK: u64 = u64::from_le_bytes(*b"CRANBRDK");
-    pub const NONE: Self = Self { mark: 0, id: [0; 16], key: [0; 32] };
+    pub const NONE: Self = Self {
+        mark: 0,
+        id: [0; 16],
+        key: [0; 32],
+    };
 
     /// Moves the key and overwrites its old place. `None`: the computer has no key.
     pub fn take(&mut self) -> Option<(Id, Secret)> {
@@ -128,21 +135,28 @@ pub fn obtain(
 ) -> BoardKey {
     let mut data = [0; BUFFER];
     let mut out = BoardKey::NONE;
-    let is_ours = |found, data: &[u8; BUFFER]| found == Found::Variable(LEN, ATTRIBUTES) && is_good(data);
+    let is_ours =
+        |found, data: &[u8; BUFFER]| found == Found::Variable(LEN, ATTRIBUTES) && is_good(data);
     let mut ready = match variable.read(&mut data) {
         Found::Nothing => false,
         found if !is_ours(found, &data) => return out,
         // The loader reads this file in each start. The new key has another number, so it stays.
-        _ => retired.iter().all(|file| file[..8] != *RETIRE_MAGIC || file[8..] != data[8..24]),
+        _ => retired
+            .iter()
+            .all(|file| file[..8] != *RETIRE_MAGIC || file[8..] != data[8..24]),
     };
     if !ready {
         wipe(&mut data);
-        let Some((number, mut key)) = random() else { return out };
+        let Some((number, mut key)) = random() else {
+            return out;
+        };
         let id = core::array::from_fn(|index| number[index]);
         let mut wanted = encode(&id, &key);
         wipe(&mut key);
         // Only the variable itself shows that the firmware keeps it.
-        ready = variable.write(&wanted) && is_ours(variable.read(&mut data), &data) && data[..LEN] == wanted;
+        ready = variable.write(&wanted)
+            && is_ours(variable.read(&mut data), &data)
+            && data[..LEN] == wanted;
         wipe(&mut wanted);
     }
     if ready {
@@ -154,15 +168,21 @@ pub fn obtain(
     out
 }
 
-/// Two equal numbers of 64 bits come by chance once in many billion years.
 fn all_differ(words: &[u64]) -> bool {
-    words.iter().enumerate().all(|(at, word)| *word != 0 && *word != u64::MAX && !words[..at].contains(word))
+    words
+        .iter()
+        .enumerate()
+        .all(|(at, word)| *word != 0 && *word != u64::MAX && !words[..at].contains(word))
 }
 
 /// Mixes the random numbers of the processor and of the firmware with the times of waits. Some processors
 /// give the same number again and again after a sleep. So one of the two sources must be good, and the times
 /// must differ.
-pub fn mix(processor: Option<[u64; 8]>, firmware: Option<&[u8; 64]>, times: &[u64; 32]) -> Option<([u8; 32], [u8; 32])> {
+pub fn mix(
+    processor: Option<[u64; 8]>,
+    firmware: Option<&[u8; 64]>,
+    times: &[u64; 32],
+) -> Option<([u8; 32], [u8; 32])> {
     let firmware = firmware.map(|bytes| {
         let words = bytes.as_chunks::<8>().0;
         core::array::from_fn::<u64, 8, _>(|at| u64::from_le_bytes(words[at]))
@@ -184,8 +204,16 @@ pub fn mix(processor: Option<[u64; 8]>, firmware: Option<&[u8; 64]>, times: &[u6
         return None;
     }
     let mut all = [0u8; 8 * (1 + 8 + 8 + 32)];
-    let words = sources.iter().map(|words| words.unwrap_or_default()).flat_map(|words| words.into_iter());
-    for (place, word) in all[8..].as_chunks_mut::<8>().0.iter_mut().zip(words.chain(times.iter().copied())) {
+    let words = sources
+        .iter()
+        .map(|words| words.unwrap_or_default())
+        .flat_map(|words| words.into_iter());
+    for (place, word) in all[8..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(words.chain(times.iter().copied()))
+    {
         *place = word.to_le_bytes();
     }
     all[0] = 1;

@@ -22,8 +22,6 @@ static NET_SDK_REPORT: SpinMutex<NetSdkKernelReport> = SpinMutex::new(NetSdkKern
     last_summary: None,
 });
 
-/// Returns read-only JSON telemetry describing PCI NIC candidates, live IOMMU readiness, SDK bounds,
-/// and the latest recorded `POST /drivers/net/selftest` summary.
 pub(crate) fn status_json() -> String {
     let report = *NET_SDK_REPORT.lock();
     let view = NetDriverSdkStatusView {
@@ -51,8 +49,6 @@ pub(crate) fn status_json() -> String {
     out
 }
 
-/// Executes [`cranos_runtime::net_driver_sdk::run_kernel_selftest`] inside kernel space, stores the
-/// verified zero-leak telemetry, and returns structured JSON for `POST /drivers/net/selftest`.
 pub(crate) fn selftest_json() -> Result<String, String> {
     let summary = cranos_runtime::net_driver_sdk::run_kernel_selftest()?;
     let runs = {

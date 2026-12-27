@@ -2,6 +2,7 @@
 //! `POST /net/discovery/selftest`.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::lan_discovery_policy::{
     DiscoveryPolicy, LanDiscoveryConfig, LanDiscoveryEngine, run_selftest,
 };
@@ -37,9 +38,10 @@ impl LanDiscoveryKernelState {
 }
 
 static STATE: SpinMutex<LanDiscoveryKernelState> = SpinMutex::new(LanDiscoveryKernelState::new());
+static RESTORED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_initialized() {
-    if STATE.lock().restored {
+    if RESTORED.load(Ordering::Acquire) {
         return;
     }
 
@@ -66,6 +68,7 @@ fn ensure_initialized() {
                 }
             }
             st.restored = true;
+            RESTORED.store(true, Ordering::Release);
         }
     }
 

@@ -2,6 +2,7 @@
 //! and `POST /time/sync/selftest`.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::time_sync_policy::{
     GuestClockMode, RtcHoldover, TimeSyncArbiter, TimeSyncConfig, TimeSyncPolicy, run_selftest,
     status_json,
@@ -46,9 +47,10 @@ impl TimeSyncKernelState {
 }
 
 static STATE: SpinMutex<TimeSyncKernelState> = SpinMutex::new(TimeSyncKernelState::new());
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_initialized() {
-    if STATE.lock().restored {
+    if INITIALIZED.load(Ordering::Acquire) {
         return;
     }
 
@@ -74,6 +76,7 @@ fn ensure_initialized() {
                 st.default_guest_mode = cfg.default_guest_mode;
             }
             st.restored = true;
+            INITIALIZED.store(true, Ordering::Release);
         }
     }
 

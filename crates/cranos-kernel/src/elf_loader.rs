@@ -58,7 +58,7 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
             &bounds,
         )
         .map_err(|err| {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(80);
             write_ring3_elf_bounds_err_into(&mut msg, &err);
             msg
         })?;
@@ -77,7 +77,7 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
         return Err(String::from("ELF64 has no executable PT_LOAD segment"));
     }
     let entry_va = entry_va.ok_or_else(|| {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_elf_entry_err_into(&mut msg, raw_entry);
         msg
     })?;
@@ -90,6 +90,7 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
 }
 
 /// Validates and executes a static ELF64 `x86_64` image inside the Ring-3 `W^X+NX` sandbox.
+#[allow(clippy::result_large_err)]
 pub fn exec_elf64(
     elf: &[u8],
     a0: u64,
@@ -104,11 +105,11 @@ pub fn exec_elf64(
 
 /// Decodes a hex string (ignoring whitespace) into raw bytes for `POST /elf/exec`.
 pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(hex.len() / 2);
     decode_hex_into(hex, &mut out).map_err(|err| match err {
         DecodeHexError::OddLength => String::from("odd hex length"),
         DecodeHexError::InvalidByte(c) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(40);
             write_invalid_hex_byte_err_into(&mut msg, c);
             msg
         }

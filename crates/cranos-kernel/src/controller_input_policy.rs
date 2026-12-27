@@ -50,7 +50,7 @@ pub fn policy_json() -> String {
     let mut profiles: [Option<AppControlProfile>; MAX_APP_PROFILES] = [None; MAX_APP_PROFILES];
     let profile_count = eng.copy_app_profiles(&mut profiles);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     write_controller_policy_json(
         &mut out,
         &ControllerPolicyView {
@@ -74,7 +74,7 @@ pub fn policy_json() -> String {
 /// haptics governor, and `CRNCTL01` verification (`POST /input/controllers/selftest`).
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_controller_selftest_json(&mut out, &report);
     let mut guard = CONTROLLER_POLICY_STATE.lock();
     guard.selftest_runs = guard.selftest_runs.saturating_add(1);

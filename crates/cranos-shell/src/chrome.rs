@@ -235,10 +235,13 @@ fn TitleBarWith<B: 'static>(
     let text_cache = remember(|| RefCell::new((CachedText::new(), CachedText::new())));
     let (title_text, detail_text) = text_cache.with(|cell| {
         let mut slot = cell.borrow_mut();
-        (
-            slot.0.update_str(&bar.title),
-            slot.1.update_str(&bar.detail),
-        )
+        let title = slot.0.update_str(&bar.title);
+        let detail = if bar.detail.is_empty() {
+            None
+        } else {
+            Some(slot.1.update_str(&bar.detail))
+        };
+        (title, detail)
     });
     Box(
         Modifier::empty()
@@ -266,7 +269,7 @@ fn TitleBarWith<B: 'static>(
                         strong(ink, size::BODY),
                         Modifier::empty(),
                     );
-                    if !detail_text.text().is_empty() {
+                    if let Some(detail_text) = detail_text.as_ref() {
                         LabelAnnotated(
                             detail_text.clone(),
                             text(

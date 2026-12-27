@@ -21,9 +21,7 @@ impl Work {
 }
 
 static QUEUE: SpinMutex<VecDeque<Work>> = SpinMutex::new(VecDeque::new());
-/// The pieces in the queue. A processor looks here before it sleeps.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
-/// The works without an end yet.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 pub fn give(works: Vec<Work>) {

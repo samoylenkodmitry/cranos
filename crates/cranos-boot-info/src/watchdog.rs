@@ -114,7 +114,11 @@ impl WatchdogPolicy {
 
     /// Returns the shortest currently active watchdog timeout in seconds, or `0` when disabled.
     pub const fn effective_secs(&self) -> u32 {
-        let trial = if self.trial_active { self.trial_secs } else { 0 };
+        let trial = if self.trial_active {
+            self.trial_secs
+        } else {
+            0
+        };
         match (self.explicit_secs, trial) {
             (0, t) => t,
             (e, 0) => e,
@@ -366,9 +370,7 @@ pub fn arm_i6300esb<I: I6300EsbIo>(
         return Err(WatchdogError::UnreadableConfig);
     }
     let locked = (lock & I6300ESB_LOCK_NOWAYOUT) != 0;
-    if locked
-        && ((lock & I6300ESB_LOCK_ENABLE) == 0 || (lock & I6300ESB_LOCK_FUNC_FREERUN) != 0)
-    {
+    if locked && ((lock & I6300ESB_LOCK_ENABLE) == 0 || (lock & I6300ESB_LOCK_FUNC_FREERUN) != 0) {
         return Err(WatchdogError::LockedDisabled);
     }
     ensure_mem_space(io)?;

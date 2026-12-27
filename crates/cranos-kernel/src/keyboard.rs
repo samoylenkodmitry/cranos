@@ -48,7 +48,10 @@ pub fn find_layouts() {
         })
         .find(|layouts| !layouts.is_empty());
     if let Some(layouts) = found {
-        kprintln!("[keyboard] a Linux system on the disk uses the layouts {}", ids(&layouts));
+        kprintln!(
+            "[keyboard] a Linux system on the disk uses the layouts {}",
+            ids(&layouts)
+        );
         system_config::guess(|config| config.keyboard_layouts = layouts);
         start();
     } else {
@@ -64,7 +67,11 @@ pub fn start() {
 /// Layouts of the settings, or the US layout.
 pub fn layouts() -> Vec<Layout> {
     let chosen = system_config::keyboard_layouts();
-    if chosen.is_empty() { vec![Layout::us()] } else { chosen }
+    if chosen.is_empty() {
+        vec![Layout::us()]
+    } else {
+        chosen
+    }
 }
 
 // The lock screen always offers the US layout. A person can have set the password with it.

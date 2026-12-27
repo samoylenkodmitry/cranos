@@ -546,3 +546,93 @@ pub fn build_s3_trampoline(base_phys: u32) -> Option<[u8; S3_TRAMPOLINE_LEN]> {
     out[0xC2..0xC6].copy_from_slice(&(base_phys + GDT_OFF).to_le_bytes());
     Some(out)
 }
+
+/// PCI Command bit 0: I/O Space response enable.
+pub const PCI_CMD_IO_SPACE: u16 = 1 << 0;
+/// PCI Command bit 1: Memory Space response enable.
+pub const PCI_CMD_MEMORY_SPACE: u16 = 1 << 1;
+/// PCI Command bit 2: Bus Master DMA enable.
+pub const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
+/// PCI Capability ID for Power Management (`PMCAP`).
+pub const PCI_CAP_ID_PM: u8 = 0x01;
+/// PCI Header Type 0 (standard endpoint).
+pub const PCI_HEADER_ENDPOINT: u8 = 0x00;
+/// PCI Header Type 1 (PCI-to-PCI / PCIe bridge).
+pub const PCI_HEADER_BRIDGE: u8 = 0x01;
+
+/// Saved PCI/PCIe standard configuration header state for restoring BARs, bridge windows,
+/// interrupt routing, and power state across ACPI S3 deep sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciS3DeviceState {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub header_type: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub vendor_device: u32,
+    pub command: u16,
+    pub cache_latency: u16,
+    /// Config dwords `0x10..=0x30` (indices `0..6` = `BAR0..=BAR5` on endpoints; all `0..9` =
+    /// `BAR0..=BAR1`, bus numbers, I/O/memory/prefetchable windows on bridges).
+    pub regs_10_to_30: [u32; 9],
+    /// Config dword `0x3C` (low byte = interrupt line; upper 16 bits = bridge control on Type 1).
+    pub intr_line_bridge_ctrl: u32,
+    /// PCI Power Management capability offset (`cap_id == 0x01`), if advertised.
+    pub pm_cap_offset: Option<u8>,
+}
+
+impl PciS3DeviceState {
+    /// Returns `true` when a PCI function's config space should be saved and restored across S3.
+    ///
+    /// Host bridges (`06:00`), ISA/LPC bridges (`06:01`), unpopulated slots, and non-standard
+    /// header types (`> 1`) are excluded so firmware-owned chipset/SMRAM/ACPI state is untouched.
+    #[inline]
+    pub const fn should_save(vendor_device: u32, header_type: u8, class: u8, subclass: u8) -> bool {
+        if vendor_device == 0 || vendor_device == u32::MAX {
+            return false;
+        }
+        let kind = header_type & 0x7F;
+        if kind != PCI_HEADER_ENDPOINT && kind != PCI_HEADER_BRIDGE {
+            return false;
+        }
+        !(class == 0x06 && (subclass == 0x00 || subclass == 0x01))
+    }
+
+    /// Returns `true` when this saved function is a PCI-to-PCI / PCIe bridge (Header Type 1).
+    #[inline]
+    pub const fn is_bridge(&self) -> bool {
+        (self.header_type & 0x7F) == PCI_HEADER_BRIDGE
+    }
+
+    /// Masks I/O, Memory, and Bus Master decoding bits off `cur_cmd` before reprogramming BARs
+    /// or bridge windows so no transient address overlap occurs.
+    #[inline]
+    pub const fn disable_decode_command(cur_cmd: u16) -> u16 {
+        cur_cmd & !(PCI_CMD_IO_SPACE | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER)
+    }
+
+    /// Computes the PCI Command value to write after restoring BARs/windows on S3 resume.
+    ///
+    /// Bridges restore their full pre-sleep command (routing downstream buses), while endpoints
+    /// keep `BUS_MASTER` cleared so no device can issue DMA before its driver re-arms its rings.
+    #[inline]
+    pub const fn restore_command(&self) -> u16 {
+        if self.is_bridge() {
+            self.command
+        } else {
+            self.command & !PCI_CMD_BUS_MASTER
+        }
+    }
+
+    /// Returns the updated `PMCSR` value forcing power state `D0` when the device woke in
+    /// `D1`/`D2`/`D3hot`, or `None` when already in `D0`.
+    #[inline]
+    pub const fn pmcsr_wake_d0(pmcsr: u16) -> Option<u16> {
+        if (pmcsr & 0x0003) != 0 {
+            Some(pmcsr & !0x0003)
+        } else {
+            None
+        }
+    }
+}

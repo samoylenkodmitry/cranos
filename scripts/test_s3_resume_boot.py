@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Boot CranOS under QEMU Q35 + OVMF (KVM when available) and verify ACPI S3 deep sleep
-and fast hardware resume across two consecutive suspend/resume cycles.
+and fast hardware resume across desktop menu, Control Center, and HTTP triggers.
 
 Verifies:
 1. Pre-flight S3 capability probe (`GET /power/sleep/status`) discovers PM1a_CNT, FACS,
    `_S3_` sleep types, and a `< 1 MiB` waking trampoline page.
 2. Dry-run pre-flight (`POST /power/sleep` with `{"dry_run": true}`) succeeds without sleeping.
-3. Live S3 suspend (`POST /power/sleep`) transitions QEMU into QMP `status == "suspended"`.
+3. Live S3 suspend via real desktop pointer clicks (`bar:system` -> `menu:sleep`,
+   `bar:control` -> `control:sleep`) and HTTP (`POST /power/sleep`) transitions QEMU into
+   QMP `status == "suspended"`.
 4. QMP `system_wakeup` wakes OVMF through `FACS.firmware_waking_vector` -> CranOS's
-   16->32->64-bit real-mode waking trampoline and restores BSP, LAPIC/TSC, SMP, NVMe,
-   framebuffer, and e1000 networking cleanly.
-5. Post-resume `GET /health`, `GET /power/sleep/status`, and `GET /esp/list` confirm
-   monotonic time, `woke_via_trampoline == true`, incremented `sleep_count`, and live NVMe I/O
-   across back-to-back S3 cycles.
+   16->32->64-bit real-mode waking trampoline and restores BSP, LAPIC/TSC, SMP, PCI BARs,
+   NVMe, framebuffer, VGA display output, and e1000 networking cleanly.
+5. Post-resume checks confirm monotonic time, `woke_via_trampoline == true`, incremented
+   `sleep_count`, closed popovers, live NVMe I/O, password-protected wake-lock (`lock:sleep`),
+   and fail-closed desktop toast refusal when ACPI `_S3_` is disabled (`disable_s3=1`).
 """
 import argparse
 import json
@@ -147,6 +149,62 @@ def wait_qmp_status(qmp: QmpClient, expected: str, *, timeout: float = 20.0) -> 
     raise AssertionError(f"Timed out waiting for QMP status={expected!r}, last={last}")
 
 
+def click_control(
+    client: CranosClient,
+    tag: str,
+    *,
+    allow_sleep_drop: bool = False,
+    timeout: float = 20.0,
+) -> None:
+    controls = wait_controls(
+        client,
+        lambda cs: any(
+            c.get("tag") == tag and c.get("reachable") and c.get("enabled") for c in cs
+        ),
+        f"clickable control {tag!r}",
+        timeout=timeout,
+    )
+    matches = [
+        c for c in controls if c.get("tag") == tag and c.get("reachable") and c.get("enabled")
+    ]
+    assert len(matches) == 1, (tag, matches)
+    target = matches[0]
+    x = round(target["x"] + target["w"] / 2)
+    y = round(target["y"] + target["h"] / 2)
+    payload = {"type": "mouse", "action": "click", "x": x, "y": y}
+    if allow_sleep_drop:
+        try:
+            status, body = client.post_json("/input", payload, timeout=5.0)
+            assert status == 200, (tag, status, body)
+        except Exception:
+            pass
+        finally:
+            client.close()
+    else:
+        status, body = client.post_json("/input", payload, timeout=10.0)
+        assert status == 200, (tag, status, body)
+        time.sleep(0.15)
+
+
+def trigger_sleep_cycle(client: CranosClient, cycle: int) -> str:
+    if cycle == 1:
+        click_control(client, "bar:system")
+        click_control(client, "menu:sleep", allow_sleep_drop=True)
+        return "menu:sleep"
+    if cycle == 2:
+        click_control(client, "bar:control")
+        click_control(client, "control:sleep", allow_sleep_drop=True)
+        return "control:sleep"
+    code_sleep, raw_sleep = client.post_json("/power/sleep", {"delay_ms": 200})
+    sleep_reply = json.loads(raw_sleep)
+    assert code_sleep == 200 and sleep_reply["ok"] and sleep_reply["entering_s3"], (
+        code_sleep,
+        sleep_reply,
+    )
+    client.close()
+    return "POST /power/sleep"
+
+
 def run_test(efi: Path, cycles: int, cpus: int, memory_mib: int, force_tcg: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="cranos-s3-resume-") as raw_dir:
         tmp = Path(raw_dir)
@@ -209,16 +267,13 @@ def run_test(efi: Path, cycles: int, cpus: int, memory_mib: int, force_tcg: bool
 
             prev_now_ns = int(health0["clock"]["now_ns"])
             for cycle in range(1, cycles + 1):
-                code_sleep, raw_sleep = client.post_json("/power/sleep", {"delay_ms": 200})
-                sleep_reply = json.loads(raw_sleep)
-                assert code_sleep == 200 and sleep_reply["ok"] and sleep_reply["entering_s3"], (
-                    code_sleep,
-                    sleep_reply,
-                )
-                client.close()
+                trigger = trigger_sleep_cycle(client, cycle)
 
                 wait_qmp_status(qmp, "suspended", timeout=20.0)
-                print(f"Cycle {cycle}: QEMU entered ACPI S3 suspended state", flush=True)
+                print(
+                    f"Cycle {cycle} ({trigger}): QEMU entered ACPI S3 suspended state",
+                    flush=True,
+                )
                 time.sleep(0.25)
 
                 t_wake = time.monotonic()
@@ -264,18 +319,22 @@ def run_test(efi: Path, cycles: int, cpus: int, memory_mib: int, force_tcg: bool
                 esp_raw, _ = client.get("/esp/list")
                 assert b"EFI" in esp_raw, esp_raw[:200]
 
-                # Confirm desktop compositor and real VGA display output remain alive.
+                # Confirm desktop compositor and real VGA display output remain alive,
+                # and that the menu/control popover closed cleanly across S3.
                 controls = wait_controls(
                     client,
                     lambda cs: any(c.get("tag") == "dock:launcher" for c in cs),
                     f"cycle {cycle} desktop controls",
                 )
                 assert controls, controls
+                assert not any(
+                    c.get("tag") in ("menu:sleep", "control:sleep") for c in controls
+                ), f"sleep popover stayed open after S3 cycle {cycle}: {controls}"
                 _ = fetch_bmp_pixels(client)
                 _ = qmp_screendump_pixels(qmp, tmp / f"vga-cycle-{cycle}.ppm")
 
                 print(
-                    f"PASS S3 cycle {cycle}/{cycles}: wall_resume={wall_resume_ms}ms "
+                    f"PASS S3 cycle {cycle}/{cycles} ({trigger}): wall_resume={wall_resume_ms}ms "
                     f"kernel_resume={status_after['last_resume_ms']}ms "
                     f"quiesce={status_after['last_quiesce_ms']}ms "
                     f"cores={warm_st['online_cores']} "
@@ -436,6 +495,9 @@ def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capt
                 lambda cs: any(c.get("tag") == "lock:password" for c in cs),
                 "post-wake lock screen controls",
             )
+            assert any(
+                c.get("tag") == "lock:sleep" and c.get("clickable") for c in wake_controls
+            ), f"missing clickable lock:sleep on S3-capable lock screen: {wake_controls}"
             assert all(c.get("tag", "").startswith("lock:") or not c.get("clickable") for c in wake_controls), wake_controls
             assert not any(c.get("tag") == "dock:launcher" for c in wake_controls), wake_controls
             verify_pci_bars_mapped(qmp)
@@ -486,6 +548,104 @@ def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capt
                     proc.kill()
 
 
+def run_refusal_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool) -> None:
+    """Verify clicking Sleep in the system menu refuses fail-closed with a user-visible
+    desktop toast when ACPI `_S3_` is disabled (`ICH9-LPC.disable_s3=1`)."""
+    with tempfile.TemporaryDirectory(prefix="cranos-s3-refuse-") as raw_dir:
+        tmp = Path(raw_dir)
+        image = tmp / "esp-nos3.img"
+        build_image(str(efi), str(image), None)
+        code, template = ovmf_paths()
+        variables = tmp / "vars.fd"
+        shutil.copyfile(template, variables)
+        log = tmp / "serial.log"
+        log.write_text("")
+        qmp_path = tmp / "qmp.sock"
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            http_port = sock.getsockname()[1]
+
+        use_kvm = (not force_tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
+        accel = ["-enable-kvm", "-cpu", "host"] if use_kvm else ["-cpu", "max"]
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine", "q35",
+            "-global", "ICH9-LPC.disable_s3=1",
+            *accel,
+            "-m", str(memory_mib),
+            "-smp", str(cpus),
+            "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+            "-drive", f"if=pflash,format=raw,file={variables}",
+            "-drive", f"id=esp,if=none,format=raw,file={image}",
+            "-device", "nvme,drive=esp,serial=S3NOS3",
+            "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{http_port}-:8080",
+            "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0",
+            "-vga", "std",
+            "-display", "none",
+            "-serial", f"file:{log}",
+            "-monitor", "none",
+            "-qmp", f"unix:{qmp_path},server=on,wait=off",
+        ]
+
+        proc = subprocess.Popen(cmd)
+        client = CranosClient("127.0.0.1", http_port)
+        qmp: QmpClient | None = None
+        try:
+            qmp = QmpClient(qmp_path, timeout=20.0)
+            health = wait_http_json(client, "/health", timeout=45.0)
+            assert health.get("status") == "ok", health
+
+            st0 = wait_http_json(client, "/power/sleep/status", timeout=10.0)
+            assert st0["supported"] is False and st0["ready"] is False, st0
+            assert st0["sleep_count"] == 0 and st0["reason"], st0
+
+            click_control(client, "bar:system")
+            click_control(client, "menu:sleep")
+
+            qmp_st = qmp.command("query-status")
+            assert qmp_st.get("return", {}).get("status") == "running", qmp_st
+
+            toast_controls = wait_controls(
+                client,
+                lambda cs: any(
+                    c.get("window") == "__toast" and "Cannot sleep:" in c.get("label", "")
+                    for c in cs
+                ),
+                "S3 refusal desktop toast",
+                timeout=10.0,
+            )
+            assert not any(c.get("tag") == "menu:sleep" for c in toast_controls), toast_controls
+            assert any(
+                c.get("tag") == "dock:launcher" and c.get("reachable") for c in toast_controls
+            ), toast_controls
+
+            st1 = wait_http_json(client, "/power/sleep/status", timeout=10.0)
+            assert st1["sleep_count"] == 0, st1
+            assert str(st1["last_result"]).startswith("refused:"), st1
+            print(
+                f"PASS S3 refusal UI path verified (disable_s3=1): last_result={st1['last_result']!r}",
+                flush=True,
+            )
+        except Exception:
+            tail = log.read_text(errors="replace")[-3000:]
+            print("=== CranOS S3 refusal serial log tail ===\n" + tail, flush=True)
+            raise
+        finally:
+            client.close()
+            if qmp is not None:
+                try:
+                    qmp.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
@@ -495,10 +655,13 @@ def main() -> int:
     parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")
     parser.add_argument("--capture", type=Path, help="Optional directory for post-wake lock screenshot BMP")
     parser.add_argument("--skip-locked", action="store_true", help="Skip the password-protected S3 wake-lock test")
+    parser.add_argument("--skip-refusal", action="store_true", help="Skip the ACPI disable_s3=1 UI refusal toast test")
     args = parser.parse_args()
     run_test(args.efi, args.cycles, args.cpus, args.memory_mib, args.force_tcg)
     if not args.skip_locked:
         run_locked_test(args.efi, args.cpus, args.memory_mib, args.force_tcg, args.capture)
+    if not args.skip_refusal:
+        run_refusal_test(args.efi, args.cpus, args.memory_mib, args.force_tcg)
     print(f"PASS ACPI S3 deep sleep and fast hardware resume verified across {args.cycles} cycles", flush=True)
     return 0
 

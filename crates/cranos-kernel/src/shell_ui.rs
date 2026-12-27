@@ -834,6 +834,9 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         workspace_command(shared, d, 0).into(),
         workspace_command(shared, d, 1).into(),
         MenuItem::Separator,
+        Command::new("Sleep", act(shared, UiAction::Sleep))
+            .tag("menu:sleep")
+            .into(),
         Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART)))
             .tag("menu:restart")
             .into(),
@@ -1157,6 +1160,7 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         Command::new("Show Desktop", act(shared, UiAction::WinMinimizeAll)).into(),
         Command::new(switch_label, act(shared, UiAction::SwitchWorkspace(other))).into(),
         MenuItem::Separator,
+        Command::new("Sleep", act(shared, UiAction::Sleep)).into(),
         Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).into(),
         Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff))).into(),
     ]
@@ -1279,7 +1283,7 @@ struct ControlCenterText {
     facts: String,
 }
 
-const CONTROL_CENTER_W: f32 = 328.0;
+const CONTROL_CENTER_W: f32 = 356.0;
 const CONTROL_CENTER_H: f32 = 382.0;
 const BATTERY_GROUP_H: f32 = 66.0;
 const BRIGHTNESS_GROUP_H: f32 = 66.0;
@@ -1485,6 +1489,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     );
                 });
                 let facts_text = Rc::clone(&cc_text);
+                let sleep = Rc::new(act(&shared, UiAction::Sleep));
                 let restart = Rc::new(act(&shared, UiAction::AskEnd(RESTART)));
                 let shut_down = Rc::new(act(&shared, UiAction::AskEnd(Goal::PowerOff)));
                 Row(
@@ -1497,6 +1502,14 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                             facts_text.facts.clone(),
                             text(p.label_secondary, size::SMALL),
                             Modifier::empty().weight(1.0),
+                        );
+                        let run = Rc::clone(&sleep);
+                        PushButton(
+                            "control:sleep".into(),
+                            "Sleep".into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || run(),
                         );
                         let run = Rc::clone(&restart);
                         PushButton(

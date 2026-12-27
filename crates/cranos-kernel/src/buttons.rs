@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::acpi_events::{Event, Events};
-use cranos_runtime::acpi_sleep::{POWER_BUTTON_STATUS, PowerPorts, WAKE_STATUS};
+use cranos_runtime::acpi_sleep::{
+    POWER_BUTTON_STATUS, PowerPorts, SLEEP_BUTTON_STATUS, WAKE_STATUS,
+};
 
 use crate::pci::{inw, outw};
 use crate::sync::SpinMutex;
@@ -19,6 +21,17 @@ struct Buttons {
 
 static BUTTONS: SpinMutex<Option<Buttons>> = SpinMutex::new(None);
 static NEXT_POLL_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn fixed_button_mask(ports: &PowerPorts) -> u16 {
+    let mut mask = 0u16;
+    if ports.fixed_button {
+        mask |= POWER_BUTTON_STATUS;
+    }
+    if ports.fixed_sleep_button {
+        mask |= SLEEP_BUTTON_STATUS;
+    }
+    mask
+}
 
 /// Takes the power button and the events of the controller from the firmware. The firmware turns the
 /// computer off at once when it keeps the button.
@@ -36,16 +49,20 @@ pub fn init() {
         slices.push(table.as_slice());
     }
     let events = Events::find(&slices);
-    if let Some(status) = ports.status_a.filter(|_| ports.fixed_button) {
-        // The register behind the status chooses the events. No interrupt handler uses them.
-        unsafe {
-            outw(status, POWER_BUTTON_STATUS);
-            outw(status + 2, inw(status + 2) | POWER_BUTTON_STATUS);
+    if let Some(status) = ports.status_a {
+        let mask = fixed_button_mask(&ports);
+        if mask != 0 {
+            // The register behind the status chooses the events. No interrupt handler uses them.
+            unsafe {
+                outw(status, mask);
+                outw(status + 2, inw(status + 2) | mask);
+            }
         }
     }
     crate::kprintln!(
-        "[buttons] fixed power button: {}, controller: {events:?}",
-        ports.fixed_button
+        "[buttons] fixed power button: {}, fixed sleep button: {}, controller: {events:?}",
+        ports.fixed_button,
+        ports.fixed_sleep_button
     );
     let mut guard = BUTTONS.lock();
     *guard = Some(Buttons {
@@ -66,14 +83,19 @@ pub fn poll(now_ns: u64) -> Option<Event> {
     let next = now_ns.saturating_add(EVERY_NS);
     buttons.next_ns = next;
     NEXT_POLL_NS.store(next, Ordering::Release);
-    if let Some(status) = buttons
-        .ports
-        .status_a
-        .filter(|_| buttons.ports.fixed_button)
-        && unsafe { inw(status) } & POWER_BUTTON_STATUS != 0
-    {
-        unsafe { outw(status, POWER_BUTTON_STATUS) };
-        return Some(Event::PowerButton);
+    if let Some(status) = buttons.ports.status_a {
+        let cur = unsafe { inw(status) };
+        let fired = if buttons.ports.fixed_button && (cur & POWER_BUTTON_STATUS) != 0 {
+            Some((POWER_BUTTON_STATUS, Event::PowerButton))
+        } else if buttons.ports.fixed_sleep_button && (cur & SLEEP_BUTTON_STATUS) != 0 {
+            Some((SLEEP_BUTTON_STATUS, Event::SleepButton))
+        } else {
+            None
+        };
+        if let Some((bit, event)) = fired {
+            unsafe { outw(status, bit) };
+            return Some(event);
+        }
     }
     if buttons.events.is_empty() {
         return None;
@@ -93,15 +115,19 @@ pub fn resume_after_s3() {
         .into_iter()
         .flatten()
     {
-        unsafe { outw(status, WAKE_STATUS | POWER_BUTTON_STATUS) };
-    }
-    if let Some(status) = buttons
-        .ports
-        .status_a
-        .filter(|_| buttons.ports.fixed_button)
-    {
         unsafe {
-            outw(status + 2, inw(status + 2) | POWER_BUTTON_STATUS);
+            outw(
+                status,
+                WAKE_STATUS | POWER_BUTTON_STATUS | SLEEP_BUTTON_STATUS,
+            )
+        };
+    }
+    if let Some(status) = buttons.ports.status_a {
+        let mask = fixed_button_mask(&buttons.ports);
+        if mask != 0 {
+            unsafe {
+                outw(status + 2, inw(status + 2) | mask);
+            }
         }
     }
 }

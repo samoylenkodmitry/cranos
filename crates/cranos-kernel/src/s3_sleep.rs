@@ -40,6 +40,7 @@ use crate::{
 
 static PML4_PHYS: AtomicU64 = AtomicU64::new(0);
 static RSDP_PHYS: AtomicU64 = AtomicU64::new(0);
+static S3_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static SLEEP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static NEEDS_RESUME_REPAINT: AtomicBool = AtomicBool::new(false);
 
@@ -194,6 +195,7 @@ pub fn init(pml4_phys: u64, rsdp_phys: u64) {
     PML4_PHYS.store(pml4_phys, Ordering::Release);
     RSDP_PHYS.store(rsdp_phys, Ordering::Release);
     let p = probe();
+    S3_SUPPORTED.store(p.supported, Ordering::Release);
     if p.supported {
         let ports = p.ports.unwrap();
         let st = p.sleep.unwrap();
@@ -213,6 +215,12 @@ pub fn init(pml4_phys: u64, rsdp_phys: u64) {
             p.reason.as_deref().unwrap_or("unsupported")
         );
     }
+}
+
+/// Returns `true` when boot-time ACPI probing confirmed S3 hardware support (lock-free).
+#[inline]
+pub fn is_supported() -> bool {
+    S3_SUPPORTED.load(Ordering::Acquire)
 }
 
 /// Returns `true` once after an S3 resume so the desktop main loop triggers a full repaint.
@@ -685,6 +693,7 @@ fn resume_hardware(
 
     let _ = acpi::enter_acpi_mode(ports);
     buttons::resume_after_s3();
+    crate::battery_power_policy::reset_lid_after_wake();
     let t_smp = cpu::now_nanos();
     let cores_online = smp::resume_after_s3(pml4_phys);
     let smp_us = cpu::now_nanos().saturating_sub(t_smp) / 1_000;

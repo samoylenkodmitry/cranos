@@ -217,6 +217,7 @@ enum Click {
     Enter,
     Cancel,
     NextLayout,
+    Sleep,
     End(Goal),
     KeepRunning,
 }
@@ -325,6 +326,11 @@ impl Cover {
                     Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
                     Click::Cancel => with(Screen::cancel),
                     Click::NextLayout => input::next_layout(),
+                    Click::Sleep => {
+                        if let Err(why) = crate::s3_sleep::enter_s3() {
+                            kprintln!("[lock] S3 sleep refused: {}", why);
+                        }
+                    }
                     // The panel of the desktop names the programs. This screen shows only their number, so a
                     // person who comes by learns no name and ends no program by force.
                     Click::End(goal) => {
@@ -631,6 +637,15 @@ fn Ends(shown: &Rc<Picture>, state: &Rc<State>) {
                 }
             }
             None => {
+                if crate::s3_sleep::is_supported() {
+                    PushButton(
+                        "lock:sleep".into(),
+                        "Sleep".into(),
+                        ButtonKind::Normal,
+                        true,
+                        click(&state, Click::Sleep),
+                    );
+                }
                 let restart = Goal::Restart { entry: None };
                 for (tag, goal) in [("lock:restart", restart), ("lock:shutdown", Goal::PowerOff)] {
                     PushButton(

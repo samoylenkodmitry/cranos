@@ -278,6 +278,8 @@ pub enum UiAction {
     HotkeyCancelRecord,
     HotkeyToggleGuest(String),
     HotkeyAddApp(String),
+    /// Enters ACPI S3 deep sleep when supported and unblocked, or shows a refusal notice.
+    Sleep,
     /// Asks the person before the end of the session.
     AskEnd(Goal),
     EndSession(Goal),

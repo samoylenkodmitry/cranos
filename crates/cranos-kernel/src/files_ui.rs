@@ -26,6 +26,10 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     SidebarRootsCursor, files_last_name, first_sidebar_volume_root,
     write_block_volume_id_debug_into, write_files_place_tag_into,
 };
+use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
+    FilesRowRefBuf, files_ui_is_double_click, files_ui_item_kind_name,
+    files_ui_parent_crumb_index, files_ui_total_volume_slots,
+};
 use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     files_ui_can_preview_selection, files_ui_hidden_count, files_ui_normalize_crumbs_in_place,
     files_ui_progress_fraction, write_files_download_tag_into,
@@ -292,21 +296,11 @@ impl FilesUiState {
 
     fn change_selection<T>(&mut self, change: impl FnOnce(&mut Selection, &[&str]) -> T) -> T {
         let mut selection = core::mem::take(&mut self.selection);
-        let result = if self.entries.len() <= 64 {
-            let mut rows = [""; 64];
-            let mut n = 0usize;
-            for entry in self.visible() {
-                rows[n] = entry.name.as_str();
-                n += 1;
-            }
-            change(&mut selection, &rows[..n])
-        } else {
-            let mut rows: Vec<&str> = Vec::with_capacity(self.entries.len());
-            for entry in self.visible() {
-                rows.push(entry.name.as_str());
-            }
-            change(&mut selection, &rows)
-        };
+        let mut rows = FilesRowRefBuf::new();
+        for entry in self.visible() {
+            rows.push(entry.name.as_str());
+        }
+        let result = change(&mut selection, rows.as_slice());
         self.selection = selection;
         result
     }
@@ -419,7 +413,10 @@ impl FilesUiState {
 
     /// True when this click is the second one on the row.
     fn second_click(&mut self, path: &str, now: u64) -> bool {
-        let second = self.last_click.as_ref().is_some_and(|(last, at)| last == path && now.saturating_sub(*at) < DOUBLE_CLICK_NS);
+        let second = self
+            .last_click
+            .as_ref()
+            .is_some_and(|(last, at)| files_ui_is_double_click(last, path, *at, now, DOUBLE_CLICK_NS));
         if second {
             self.last_click = None;
         } else if let Some((buf, at)) = self.last_click.as_mut() {
@@ -468,7 +465,7 @@ pub fn volume_name(root: &str) -> &'static str {
 /// Disks in the order of the sidebar.
 fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
     let [linux, windows, data, boot] = disks.inside;
-    let mut out = Vec::with_capacity(linux + windows + data + boot + sticks.len() + 1);
+    let mut out = Vec::with_capacity(files_ui_total_volume_slots(disks.inside, sticks.len()));
     for (count, kind, symbol) in [
         (linux, "vol", Symbol::Drive),
         (windows, "ntfs", Symbol::Windows),
@@ -1069,7 +1066,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
         items.push(Item {
             name: entry.name.clone(),
             kind: kind_of(media),
-            kind_name: if is_unfinished(&entry.name) { "Unfinished copy" } else { media.category() },
+            kind_name: files_ui_item_kind_name(is_unfinished(&entry.name), media.category()),
             bytes: (!entry.is_dir).then_some(entry.size),
             selected: state.selection.has(&entry.name)
                 || (empty_sel && path_matches_entry(&state.current_path, &entry.name, &state.selected_path)),
@@ -1113,7 +1110,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
         title: path.last().map_or_else(String::new, |(name, _)| name.clone()),
         back: step(Step::Back),
         forward: step(Step::Forward),
-        up: path.len().checked_sub(2).map(|above| path[above].1.clone()),
+        up: files_ui_parent_crumb_index(path.len()).map(|above| path[above].1.clone()),
         query: state.search_query.clone(),
         cursor: cursors.search,
         edit_query: ui_kit::type_into(&shared.0, InputTarget::FilesSearch),

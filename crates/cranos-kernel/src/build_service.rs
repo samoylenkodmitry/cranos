@@ -13,6 +13,10 @@ use cranos_runtime::kernel_driver_build_intents_hotpath::{
     format_native_rustc_crash_err, format_native_rustc_unit_err, format_native_unavailable_err,
     format_native_unit_step_err, format_path_errno_err, format_prefixed_display,
 };
+use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
+    build_is_expected_elf_output, build_plan_native_resources, build_probe_bin_text_stub,
+    build_probe_lib_text_stub, build_select_native_entry_path, build_validate_out_rel_path,
+};
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
     append_capped_compiler_log_into, build_probe_elf64_rel_into, write_linux_vm_metrics_into,
@@ -302,36 +306,7 @@ async fn run_native_workspace(
         );
         (loaded.workspace, loaded.plan, loaded.macro_workers, info, inputs)
     } else {
-        let entry_path = match spec.layout {
-            NativeLayout::Sandbox => files
-                .iter()
-                .find(|(p, _)| *p == "app.rs")
-                .map(|(p, _)| *p)
-                .ok_or_else(|| String::from("native sandbox build requires app.rs in workspace"))?,
-            NativeLayout::Kernel => [
-                "src/main.rs",
-                "src/kernel.rs",
-                "main.rs",
-                "kernel.rs",
-                "src/app.rs",
-                "app.rs",
-            ]
-            .into_iter()
-            .find(|cand| files.iter().any(|(p, _)| p == cand))
-            .ok_or_else(|| {
-                String::from(
-                    "native kernel build requires src/main.rs, src/kernel.rs, main.rs, kernel.rs, src/app.rs, or app.rs in workspace",
-                )
-            })?,
-            NativeLayout::Standalone => ["src/main.rs", "src/app.rs", "main.rs", "app.rs"]
-                .into_iter()
-                .find(|cand| files.iter().any(|(p, _)| p == cand))
-                .ok_or_else(|| {
-                    String::from(
-                        "native build requires src/main.rs, src/app.rs, main.rs, or app.rs in workspace",
-                    )
-                })?,
-        };
+        let entry_path = build_select_native_entry_path(spec.layout, files).map_err(String::from)?;
 
         let mut ws = Workspace::default();
         for (path, data) in files {
@@ -442,14 +417,16 @@ async fn run_native_workspace(
     }
     let unit_count = plan.invocations(spec.layout).len();
     let large_build = self_hosted_core.is_some() || unit_count > 16;
-    let free_heap = mem::heap_free_bytes();
-    if large_build {
+    let res_plan = build_plan_native_resources(
+        large_build,
+        mem::heap_free_bytes(),
+        cranos_runtime::worker::WORKER_STACK_LEN,
+        cranos_runtime::worker::WORKER_STACK_MAX_LEN,
+    );
+    if res_plan.ws_limit_bytes > 0 {
         // Multi-crate and self-hosted sysroot builds stage intermediate `.rlib` archives and
         // `lib.rmeta` inside `/tmp` before link-time pruning reclaims them.
-        let ws_limit = free_heap
-            .saturating_div(3)
-            .clamp(384 << 20, 3072 << 20);
-        ws.raise_limits(2048, ws_limit);
+        ws.raise_limits(2048, res_plan.ws_limit_bytes);
     }
     let sysroot_grant = if self_hosted_core.is_some() {
         provenance.push_str(" sysroot=self-hosted");
@@ -500,23 +477,9 @@ async fn run_native_workspace(
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::with_capacity(if large_build { 65536 } else { 4096 });
-    let rustc_memory_limit = if large_build {
-        free_heap
-            .saturating_sub(512 << 20)
-            .clamp(768 << 20, 6144 << 20)
-    } else {
-        768 << 20
-    };
-    let rustc_stack_len = if large_build {
-        cranos_runtime::worker::WORKER_STACK_MAX_LEN
-    } else {
-        cranos_runtime::worker::WORKER_STACK_LEN
-    };
-    let rustc_time_budget_ns = if large_build {
-        1_800_000_000_000
-    } else {
-        120_000_000_000
-    };
+    let rustc_memory_limit = res_plan.rustc_memory_limit;
+    let rustc_stack_len = res_plan.rustc_stack_len;
+    let rustc_time_budget_ns = res_plan.rustc_time_budget_ns;
     for (i, step) in plan.invocations(spec.layout).enumerate() {
         let output = step.output;
         let mut env = step.env;
@@ -620,13 +583,12 @@ async fn run_native_workspace(
             s.reclaimed_archive_bytes,
         );
     }
-    let mut ld_args = alloc::vec![
-        String::from("cranos-ld"),
-        String::from("--layout"),
-        String::from(spec.layout.as_str()),
-        String::from("--entry"),
-        String::from("_start"),
-    ];
+    let mut ld_args = Vec::with_capacity(if exec_after { 11 } else { 10 });
+    ld_args.push(String::from("cranos-ld"));
+    ld_args.push(String::from("--layout"));
+    ld_args.push(String::from(spec.layout.as_str()));
+    ld_args.push(String::from("--entry"));
+    ld_args.push(String::from("_start"));
     if exec_after {
         ld_args.push(String::from("--exec"));
     }
@@ -636,26 +598,19 @@ async fn run_native_workspace(
     ld_args.push(link_core);
     ld_args.push(link_builtins);
 
-    let ld_memory_limit = if large_build {
-        let ld_free = mem::heap_free_bytes();
-        ld_free
-            .saturating_sub(512 << 20)
-            .clamp(512 << 20, 4096 << 20)
-    } else {
-        512 << 20
-    };
-    let ld_time_budget_ns = if large_build {
-        300_000_000_000
-    } else {
-        60_000_000_000
-    };
+    let ld_plan = build_plan_native_resources(
+        large_build,
+        mem::heap_free_bytes(),
+        cranos_runtime::worker::WORKER_STACK_LEN,
+        cranos_runtime::worker::WORKER_STACK_MAX_LEN,
+    );
     let ld_cfg = WorkerConfig {
         args: ld_args,
         env: Vec::new(),
         stdin: Vec::new(),
-        memory_limit: ld_memory_limit,
+        memory_limit: ld_plan.ld_memory_limit,
         stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
-        time_budget_ns: ld_time_budget_ns,
+        time_budget_ns: ld_plan.ld_time_budget_ns,
         depth: 0,
     };
     let ld_proc = HeadlessProcess::load(&ld_elf, ld_cfg)?;
@@ -699,11 +654,8 @@ async fn run_native_workspace(
     let mut out_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(4);
     let mut produced_valid_elf = false;
     for (path, data) in ws.into_files() {
-        if let Some(rel) = path.strip_prefix("out/")
-            && !rel.is_empty()
-            && !rel.contains('/')
-        {
-            if rel == expected_name && data.starts_with(b"\x7fELF") {
+        if let Some(rel) = build_validate_out_rel_path(&path) {
+            if build_is_expected_elf_output(rel, expected_name, &data) {
                 budget.check_link_output(data.len()).map_err(|e| {
                     format_native_linker_output_err(
                         NativeLinkerOutputErrKind::Rejected,
@@ -831,14 +783,7 @@ impl cranos_runtime::cargo_pipeline::UnitCompilerBackend for KernelNativeProbeBa
             }
             UnitKind::Lib => {
                 let msg = b"CRANOS_CARGO_PIPE_RING3_OK";
-                let len_le = (msg.len() as u32).to_le_bytes();
-                let mut text = Vec::with_capacity(25);
-                text.extend_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, SYS_WRITE (2)
-                text.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, FD_STDOUT (1)
-                text.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00]); // lea rsi, [rip + disp32]
-                text.push(0xBA);
-                text.extend_from_slice(&len_le); // mov edx, msg.len()
-                text.extend_from_slice(&[0xCD, 0x81, 0xC3]); // int 0x81; ret
+                let text = build_probe_lib_text_stub(msg.len() as u32);
 
                 let obj = build_probe_elf64_rel(
                     &text,
@@ -885,21 +830,7 @@ impl cranos_runtime::cargo_pipeline::UnitCompilerBackend for KernelNativeProbeBa
                     .map(|(_, v)| v.as_str())
                     .ok_or_else(|| String::from("missing validated build.rs BUILD_TAG env"))?;
                 let suffix = join3(" tag=", tag, "\n");
-                let slen_le = (suffix.len() as u32).to_le_bytes();
-
-                let mut text = Vec::with_capacity(48);
-                text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
-                text.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]); // call cranos_pipe_emit
-                text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
-                text.extend_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, SYS_WRITE (2)
-                text.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, FD_STDOUT (1)
-                text.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00]); // lea rsi, [rip + disp32]
-                text.push(0xBA);
-                text.extend_from_slice(&slen_le); // mov edx, suffix.len()
-                text.extend_from_slice(&[0xCD, 0x81]); // int 0x81
-                text.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, SYS_EXIT (1)
-                text.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
-                text.extend_from_slice(&[0xCD, 0x81, 0x0F, 0x0B]); // int 0x81; ud2
+                let text = build_probe_bin_text_stub(suffix.len() as u32);
 
                 let obj = build_probe_elf64_rel(
                     &text,
@@ -1031,15 +962,18 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
     let ring3_stdout = String::from_utf8_lossy(&outcome.stdout);
     let allocated_after = process::allocated();
 
-    // Persist cache to CRNART01, prove 1-bit tamper rejection, reload, and prove 100% cache hit.
-    let crnart01_blob = store
+    // Persist cache to CRNART01, prove 1-bit tamper rejection in place (0 blob clone), reload,
+    // and prove 100% cache hit.
+    let mut crnart01_blob = store
         .encode_crnart01()
         .map_err(|e| format_prefixed_display("CRNART01 encode failed: ", e))?;
-    let mut tampered = crnart01_blob.clone();
-    if let Some(last) = tampered.last_mut() {
+    if let Some(last) = crnart01_blob.last_mut() {
         *last ^= 0x01;
     }
-    let crnart01_tamper_rejected = MemoryArtifactStore::decode_crnart01(&tampered).is_err();
+    let crnart01_tamper_rejected = MemoryArtifactStore::decode_crnart01(&crnart01_blob).is_err();
+    if let Some(last) = crnart01_blob.last_mut() {
+        *last ^= 0x01;
+    }
 
     let mut reloaded = MemoryArtifactStore::decode_crnart01(&crnart01_blob)
         .map_err(|e| format_prefixed_display("CRNART01 decode failed: ", e))?;

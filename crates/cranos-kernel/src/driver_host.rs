@@ -49,6 +49,11 @@ use cranos_runtime::kernel_driver_build_intents_hotpath::{
     format_usb_iface_claimed_err, parse_driver_trial_request,
     write_driver_trial_queued_json_from_sha_into,
 };
+use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
+    DriverIoScratchBuf, driver_boot_probe_passed, driver_camera_matches_usb_interface,
+    driver_status_json_capacity, driver_usb_clamp_timeout_ms, driver_usb_validate_bulk_in_req,
+    driver_usb_validate_bulk_out_req, driver_usb_validate_control_req,
+};
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
     format_fault_recovery_pass_detail, format_sanitized_log_line, hex_encode_lower,
@@ -1250,14 +1255,13 @@ pub fn handle_syscall(
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-            let Ok(req_len) = usize::try_from(arg1) else {
+            let Some(req_len) = driver_usb_validate_control_req(
+                arg1,
+                USB_CONTROL_HDR_LEN,
+                USB_MAX_CONTROL_LEN,
+            ) else {
                 return EINVAL;
             };
-            if !(USB_CONTROL_HDR_LEN..=USB_CONTROL_HDR_LEN + USB_MAX_CONTROL_LEN)
-                .contains(&req_len)
-            {
-                return EINVAL;
-            }
             let Some(hdr_raw) = space.read_user(arg0, USB_CONTROL_HDR_LEN) else {
                 grants.record_unauthorized();
                 return EFAULT;
@@ -1294,11 +1298,11 @@ pub fn handle_syscall(
             let Some(instance_id) = instance_id else {
                 return ENOENT;
             };
-            let timeout_ms = if hdr.timeout_ms == 0 {
-                USB_MAX_SYSCALL_TIMEOUT_MS
-            } else {
-                hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS)
-            } as u64;
+            let timeout_ms = driver_usb_clamp_timeout_ms(
+                hdr.timeout_ms,
+                USB_MAX_SYSCALL_TIMEOUT_MS,
+                USB_MAX_SYSCALL_TIMEOUT_MS,
+            );
             match xhci::generic_usb_control(
                 instance_id,
                 iface,
@@ -1328,12 +1332,11 @@ pub fn handle_syscall(
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-            let Ok(req_len) = usize::try_from(arg1) else {
+            let Some(payload_len) =
+                driver_usb_validate_bulk_out_req(arg1, USB_BULK_HDR_LEN, USB_MAX_BULK_LEN)
+            else {
                 return EINVAL;
             };
-            if !(USB_BULK_HDR_LEN..=USB_BULK_HDR_LEN + USB_MAX_BULK_LEN).contains(&req_len) {
-                return EINVAL;
-            }
             let Some(hdr_raw) = space.read_user(arg0, USB_BULK_HDR_LEN) else {
                 grants.record_unauthorized();
                 return EFAULT;
@@ -1341,7 +1344,6 @@ pub fn handle_syscall(
             let Some(hdr) = UsbBulkReqHeader::decode(&hdr_raw) else {
                 return EINVAL;
             };
-            let payload_len = req_len - USB_BULK_HDR_LEN;
             let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
                 grants.record_unauthorized();
                 return EFAULT;
@@ -1358,11 +1360,8 @@ pub fn handle_syscall(
             let Some(instance_id) = instance_id else {
                 return ENOENT;
             };
-            let timeout_ms = if hdr.timeout_ms == 0 {
-                20
-            } else {
-                hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS)
-            } as u64;
+            let timeout_ms =
+                driver_usb_clamp_timeout_ms(hdr.timeout_ms, 20, USB_MAX_SYSCALL_TIMEOUT_MS);
             match xhci::generic_usb_bulk_out(instance_id, iface, hdr.ep_addr, &payload, timeout_ms)
             {
                 Ok(n) => {
@@ -1382,12 +1381,11 @@ pub fn handle_syscall(
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-            let Ok(req_len) = usize::try_from(arg1) else {
+            let Some(payload_len) =
+                driver_usb_validate_bulk_in_req(arg1, USB_BULK_HDR_LEN, USB_MAX_BULK_LEN)
+            else {
                 return EINVAL;
             };
-            if req_len <= USB_BULK_HDR_LEN || req_len > USB_BULK_HDR_LEN + USB_MAX_BULK_LEN {
-                return EINVAL;
-            }
             let Some(hdr_raw) = space.read_user(arg0, USB_BULK_HDR_LEN) else {
                 grants.record_unauthorized();
                 return EFAULT;
@@ -1395,7 +1393,6 @@ pub fn handle_syscall(
             let Some(hdr) = UsbBulkReqHeader::decode(&hdr_raw) else {
                 return EINVAL;
             };
-            let payload_len = req_len - USB_BULK_HDR_LEN;
             let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
                 grants.record_unauthorized();
                 return EFAULT;
@@ -1407,15 +1404,10 @@ pub fn handle_syscall(
             let Some(instance_id) = instance_id else {
                 return ENOENT;
             };
-            let timeout_ms = hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS) as u64;
-            let mut stack_buf = [0u8; 512];
-            let mut heap_buf = Vec::new();
-            let dst: &mut [u8] = if payload_len <= stack_buf.len() {
-                &mut stack_buf[..payload_len]
-            } else {
-                heap_buf.resize(payload_len, 0);
-                &mut heap_buf
-            };
+            let timeout_ms =
+                driver_usb_clamp_timeout_ms(hdr.timeout_ms, 0, USB_MAX_SYSCALL_TIMEOUT_MS);
+            let mut scratch = DriverIoScratchBuf::new();
+            let dst = scratch.as_mut_slice(payload_len);
             match xhci::generic_usb_bulk_in(instance_id, iface, hdr.ep_addr, dst, timeout_ms) {
                 Ok(n) => {
                     if n > 0 && !space.write_user(data_va, &dst[..n]) {
@@ -1893,13 +1885,16 @@ fn poll_trial_slot() -> bool {
 
             match run_res {
                 Ok(out) => {
-                    let ok = out.worker.exit_code == 0
-                        && out.worker.fault_vector.is_none()
-                        && out.active_grants_after == 0
-                        && out.leaked_bytes == 0
-                        && out.pci_teardown.evt_count == 0
-                        && !out.pci_teardown.quarantined
-                        && (!out.pci_teardown.had_iommu || out.pci_teardown.ram_reusable);
+                    let ok = driver_boot_probe_passed(
+                        out.worker.exit_code,
+                        out.worker.fault_vector.is_some(),
+                        out.active_grants_after,
+                        out.leaked_bytes,
+                        out.pci_teardown.evt_count,
+                        out.pci_teardown.quarantined,
+                        out.pci_teardown.had_iommu,
+                        out.pci_teardown.ram_reusable,
+                    );
                     let stdout_raw: String =
                         String::from_utf8_lossy(&out.worker.stdout).trim().into();
                     let stdout_brief =
@@ -2684,7 +2679,14 @@ pub fn status_json() -> String {
     let store_generation = host.registry.generation();
     let active_bank = host.active_bank;
 
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(driver_status_json_capacity(
+        services_json.len(),
+        host.sim_devices.len(),
+        usb_hids.len(),
+        usb_interfaces.len(),
+        host.registry.iter_installed().count(),
+        host.boot_restored.len(),
+    ));
     write_driver_status_header_into(
         &mut out,
         &DriverStatusHeaderView {
@@ -2823,9 +2825,15 @@ pub fn camera_status_json() -> String {
             continue;
         };
         let matched = cameras_raw.iter().any(|c| {
-            c.vendor_id == vendor_id
-                && c.product_id == product_id
-                && (c.uvc.vs_interface == interface || c.uvc.vc_interface == interface)
+            driver_camera_matches_usb_interface(
+                c.vendor_id,
+                c.product_id,
+                c.uvc.vs_interface,
+                c.uvc.vc_interface,
+                vendor_id,
+                product_id,
+                interface,
+            )
         });
         if !matched {
             continue;

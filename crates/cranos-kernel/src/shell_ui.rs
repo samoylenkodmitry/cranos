@@ -28,6 +28,10 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_numbered_program_name_into, write_shell_ram_programs_warning_into,
     write_shell_unsaved_files_warning_into, write_shortcut_modifiers_into,
 };
+use cranos_runtime::kernel_gpubridge_shell_files_drv_bld_hotpath::{
+    ShellDupBitset, ShellMenuPathBuf, shell_control_center_height, shell_power_profile_index,
+    shell_wallpaper_step_rows,
+};
 use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     ShellBarSlotBuf, ShellBarSlotEntry, ShellBarSlotKind, shell_bar_slot_static_tag,
     shell_bar_title_cow, shell_calendar_x, shell_menu_popover_top, write_shell_bar_slot_tag_into,
@@ -669,7 +673,8 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
         if !tray.spec.tooltip.is_empty() {
             items.push(MenuItem::Title(tray.spec.tooltip.clone()));
         }
-        host_entries(&shared, &tray.spec.menu, &mut Vec::new(), HostMenu::Tray(owner), &mut items);
+        let mut path = ShellMenuPathBuf::new();
+        host_entries(&shared, &tray.spec.menu, &mut path, HostMenu::Tray(owner), &mut items);
         MenuPopover("__tray_menu", screen.width, TOP_BAR_H + 2.0, screen, items);
     }
     if let Some((x, y)) = d.context_menu {
@@ -889,30 +894,33 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
         ]);
     }
     items.push(tile_command(shared, d));
-    let mut windows = Vec::new();
+    let mut has_window_sep = false;
+    let mut push_window = |item: MenuItem| {
+        if !has_window_sep {
+            items.push(MenuItem::Separator);
+            has_window_sep = true;
+        }
+        items.push(item);
+    };
     let is_front = |id| matches!(front, Front::Builtin(f) if *f == id);
     for id in crate::dock_ui::open_apps(d) {
         let command = Command::new(id.name(), act(shared, UiAction::open(id)));
-        windows.push(command.checked(is_front(id)).into());
+        push_window(command.checked(is_front(id)).into());
     }
     for guest in crate::live_window::common_guests() {
         let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         let command = Command::new(guest.label, act(shared, show));
-        windows.push(command.checked(guest.shown && is_front(AppId::Guest)).into());
+        push_window(command.checked(guest.shown && is_front(AppId::Guest)).into());
     }
     for task in crate::live_window::v2_dock_tasks(48) {
         let command = Command::new(guest_name(&task), act(shared, UiAction::FocusV2Window(task.host_id)))
             .checked(task.focused);
-        windows.push(command.into());
+        push_window(command.into());
     }
     for (entry, name) in running_programs() {
         let run = act(shared, UiAction::OpenApplication(entry.status.handle));
         let checked = matches!(front, Front::Native(f) if *f == entry.name);
-        windows.push(Command::new(name, run).checked(checked).into());
-    }
-    if !windows.is_empty() {
-        items.push(MenuItem::Separator);
-        items.append(&mut windows);
+        push_window(Command::new(name, run).checked(checked).into());
     }
     items
 }
@@ -1032,7 +1040,8 @@ fn host_menu(shared: &Shared, d: &DesktopState, owner: u64, index: usize) -> Vec
     };
     let target = HostMenu::Bar { owner, index, focus: d.focus_gen, revision };
     let mut items = Vec::new();
-    host_entries(shared, &menu.entries, &mut Vec::new(), target, &mut items);
+    let mut path = ShellMenuPathBuf::new();
+    host_entries(shared, &menu.entries, &mut path, target, &mut items);
     items
 }
 
@@ -1040,30 +1049,32 @@ fn host_menu(shared: &Shared, d: &DesktopState, owner: u64, index: usize) -> Vec
 fn host_entries(
     shared: &Shared,
     entries: &[cranpose::menu_host::MenuEntry],
-    path: &mut Vec<usize>,
+    path: &mut ShellMenuPathBuf,
     target: HostMenu,
     items: &mut Vec<MenuItem>,
 ) {
     use cranpose::menu_host::MenuEntry;
+    let make_run = |shared: &Shared, path: &ShellMenuPathBuf| {
+        let (shared, owned_path) = (Rc::clone(shared), path.to_vec_snapshot());
+        move || {
+            target.invoke(&shared, &owned_path);
+            let mut s = shared.borrow_mut();
+            s.desktop.close_popovers();
+            s.notify();
+        }
+    };
     for (index, entry) in entries.iter().enumerate() {
         path.push(index);
-        let run = {
-            let (shared, path) = (Rc::clone(shared), path.clone());
-            move || {
-                target.invoke(&shared, &path);
-                let mut s = shared.borrow_mut();
-                s.desktop.close_popovers();
-                s.notify();
-            }
-        };
         match entry {
             MenuEntry::Separator => items.push(MenuItem::Separator),
             MenuEntry::Item(item) => {
+                let run = make_run(shared, path);
                 let hint = item.shortcut.map(shortcut_hint).unwrap_or_default();
                 let command = Command::new(item.label.clone(), run).hint(hint).enabled(item.enabled);
                 items.push(command.into());
             }
             MenuEntry::Check(item) => {
+                let run = make_run(shared, path);
                 let command = Command::new(item.label.clone(), run)
                     .checked(item.checked)
                     .enabled(item.enabled);
@@ -1105,14 +1116,20 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
     let d = &s.desktop;
     let supply = crate::battery::supply();
     let brightness = crate::brightness::percent();
-    let height = CONTROL_CENTER_H
-        + if supply.is_some() { BATTERY_GROUP_H } else { 0.0 }
-        + if brightness.is_some() { BRIGHTNESS_GROUP_H } else { 0.0 };
     let place = Rect {
         x: d.screen_w - CONTROL_CENTER_W - GAP,
         y: TOP_BAR_H + GAP,
         width: CONTROL_CENTER_W,
-        height: height.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
+        height: shell_control_center_height(
+            CONTROL_CENTER_H,
+            supply.is_some(),
+            BATTERY_GROUP_H,
+            brightness.is_some(),
+            BRIGHTNESS_GROUP_H,
+            d.screen_h,
+            TOP_BAR_H,
+            GAP,
+        ),
     };
     let link = s.sys.link.as_ref().filter(|_| !s.airgap_mode);
     let network = match link {
@@ -1144,10 +1161,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
     let tiled = d.layout == LayoutMode::Tiled;
     let ws = d.active_ws;
     let audio = crate::audio::config();
-    let profile = ["Auto", "Quiet", "Turbo"]
-        .iter()
-        .position(|name| s.power_label.eq_ignore_ascii_case(name))
-        .unwrap_or(usize::MAX);
+    let profile = shell_power_profile_index(&s.power_label);
     let mut facts = String::new();
     write_perf_facts_into(
         s.perf.last_tok_per_sec_x10,
@@ -1931,27 +1945,17 @@ pub fn guest_name(task: &V2DockTask) -> String {
 /// Programs with a unique name for each one.
 pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
     let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
-    let mut inline_dups = [false; 32];
-    let mut spill_dups = if programs.len() > inline_dups.len() {
-        alloc::vec![false; programs.len()]
-    } else {
-        Vec::new()
-    };
-    let dup_slice: &mut [bool] = if spill_dups.is_empty() {
-        &mut inline_dups[..programs.len()]
-    } else {
-        &mut spill_dups
-    };
+    let mut dups = ShellDupBitset::new(programs.len());
     mark_duplicate_names_in(
         &programs,
         |item| item.name.as_str(),
         |idx, dup| {
-            dup_slice[idx] = dup;
+            dups.set(idx, dup);
         },
     );
     let mut out = Vec::with_capacity(programs.len());
     for (idx, item) in programs.into_iter().enumerate() {
-        let label = if dup_slice[idx] {
+        let label = if dups.is_set(idx) {
             let mut s = String::with_capacity(item.name.len() + 24);
             write_numbered_program_name_into(
                 &mut s,
@@ -2046,7 +2050,7 @@ impl Drawing {
 
     async fn finish_in_steps(mut self) -> Option<ImageBitmap> {
         while self.done < self.size.1 as usize {
-            self.draw((Self::STEP / self.size.0.max(1) as usize).max(1));
+            self.draw(shell_wallpaper_step_rows(Self::STEP, self.size.0));
             delay(Duration::from_millis(1)).await;
         }
         self.finish()

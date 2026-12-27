@@ -4318,6 +4318,42 @@ impl AppEvaluator for HostedCranScriptEvaluator {
         Ok(ret.to_state_value().unwrap_or(StateValue::Null))
     }
 
+    fn invoke_leaf_function(
+        &mut self,
+        code: &str,
+        function_name: &str,
+        args: &[i64],
+    ) -> Result<i64, PreviewDiagnostic> {
+        let prog = self.resolve_program(code)?;
+        let mut empty_state = AppStateSnapshot::new(0);
+        let mut services = PreviewServices::new(
+            AppRights::default(),
+            crate::generated_app::FakeClock::new(0),
+            crate::generated_app::RecordedTelemetry::default(),
+        );
+        let event_budget = Rc::new(ResourceBudget::new(self.event_limits));
+        let mut provider = HeadlessCranScriptProvider::new(
+            &mut empty_state,
+            &mut services,
+            Rc::clone(&event_budget),
+            false,
+        );
+        let mut call_args = Vec::with_capacity(args.len());
+        for &a in args {
+            call_args.push(Val::Int(a));
+        }
+        let ret =
+            exec_function_hosted(&prog, function_name, call_args, event_budget, &mut provider)
+                .map_err(|e| format_interaction_diagnostic(function_name, e))?;
+        services.teardown();
+        ret.as_i64().map_err(|_| {
+            PreviewDiagnostic::interaction(
+                Some(String::from(function_name)),
+                "pure leaf function must return an integer value",
+            )
+        })
+    }
+
     fn query_output(
         &mut self,
         _code: &str,

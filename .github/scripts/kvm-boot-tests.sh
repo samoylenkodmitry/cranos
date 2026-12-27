@@ -248,6 +248,7 @@ toolchain() {
   rm -rf "$ten_gen_dir"
 
   if (( setup_ok )); then
+    queue_boot leaf_parity "${efi[@]}"
     queue_boot native_driver "${efi[@]}" --volume "$volume" --pin "$pin" --scan-only
     queue_boot autonomous_drivers "${efi[@]}" --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
     queue_boot toolchain "${efi[@]}" --volume "$volume" --pin "$pin" --worker "$worker"

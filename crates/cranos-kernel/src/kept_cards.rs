@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::kept_close::{Guest, KeptClose, Step};
+use cranos_runtime::kept_close::{Guest, KeptClose, Refusals, Step};
 use cranos_runtime::kernel_tail_apps_pol_hotpath::{
     parse_wake_surface_id, write_kept_cards_text_into,
 };
@@ -26,6 +26,7 @@ const PREPARED: usize = 3;
 
 static CLOSES: SpinMutex<Vec<(String, KeptClose)>> = SpinMutex::new(Vec::new());
 static WOKEN: SpinMutex<Vec<(String, Option<u64>)>> = SpinMutex::new(Vec::new());
+static REFUSALS: SpinMutex<Refusals> = SpinMutex::new(Refusals::new());
 
 fn is_prepared(card: &ParkedCard) -> bool {
     crate::vm_snapshot_host::is_prepared(&card.program)
@@ -95,10 +96,14 @@ pub fn close(program: &str) {
     let mut closes = CLOSES.lock();
     if closes.iter().all(|(own, _)| own != program) {
         closes.push((program.into(), KeptClose::new(now_nanos())));
+        REFUSALS.lock().forget(program);
     }
 }
 
 fn wake(program: &str) -> Option<u64> {
+    if !REFUSALS.lock().may_try(now_nanos(), program) {
+        return None;
+    }
     let Some(app) = live_window::catalog()
         .iter()
         .position(|entry| memory_name(entry) == program)
@@ -109,7 +114,18 @@ fn wake(program: &str) -> Option<u64> {
     };
     let answer = crate::tools::wake_guest(app);
     let surface = parse_wake_surface_id(&answer);
-    crate::kprintln!("[kept-card] wake '{program}': {answer}");
+    let is_new = {
+        let mut refusals = REFUSALS.lock();
+        if surface.is_some() {
+            refusals.forget(program);
+            true
+        } else {
+            refusals.refused(now_nanos(), program, &answer)
+        }
+    };
+    if is_new {
+        crate::kprintln!("[kept-card] wake '{program}': {answer}");
+    }
     surface
 }
 
@@ -193,11 +209,10 @@ pub fn wake_all() {
         {
             continue;
         }
-        // Without a surface all places have a guest. One of them ends soon.
-        let Some(surface) = wake(&card.program) else {
-            break;
-        };
-        WOKEN.lock().push((card.program, Some(surface)));
+        // A program without a guest tries again later. The others wake now.
+        if let Some(surface) = wake(&card.program) {
+            WOKEN.lock().push((card.program, Some(surface)));
+        }
     }
     for (_, surface) in WOKEN.lock().iter_mut() {
         surface.take_if(|surface| state_of(*surface) != Guest::Starting);
@@ -207,6 +222,7 @@ pub fn wake_all() {
 /// The session goes on, or a new end begins.
 pub fn forget_woken() {
     WOKEN.lock().clear();
+    REFUSALS.lock().clear();
 }
 
 /// The waiting programs without a guest: the number of the close and the name for a person.

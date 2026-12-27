@@ -1,12 +1,17 @@
 //! Ends a closed program that waits with its graphics card. Such a program can have unsaved work. So it
 //! wakes first, and then it gets the request to close. The rules of [`crate::session_end`] follow.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 const SECOND: u64 = 1_000_000_000;
 /// A woken program shows its windows in this time.
 pub const WAKE_NS: u64 = 30 * SECOND;
 /// A program that is open for this time after its request shows a question. It stays, and the person
 /// answers it.
 pub const ASK_NS: u64 = 5 * SECOND;
+/// A program without a place for its guest tries again after this time.
+pub const TRY_NS: u64 = SECOND / 4;
 
 /// What the desktop knows about the guest of the woken program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,5 +81,53 @@ impl KeptClose {
             Phase::Asked(surface) if passed < ASK_NS && guest(surface) != Guest::Gone => Step::Wait,
             Phase::Asked(_) => Step::Done,
         }
+    }
+}
+
+/// The programs that got no guest at their last wake. Each program has its own entry, so a refusal never
+/// holds the wake of another program.
+#[derive(Debug, Default)]
+pub struct Refusals(Vec<Refusal>);
+
+#[derive(Debug)]
+struct Refusal {
+    program: String,
+    reason: String,
+    at_ns: u64,
+}
+
+impl Refusals {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Returns false for a short time after a refusal.
+    pub fn may_try(&self, now_ns: u64, program: &str) -> bool {
+        self.0
+            .iter()
+            .find(|refusal| refusal.program == program)
+            .is_none_or(|refusal| now_ns.saturating_sub(refusal.at_ns) >= TRY_NS)
+    }
+
+    /// Returns true for a reason that the log does not have yet.
+    pub fn refused(&mut self, now_ns: u64, program: &str, reason: &str) -> bool {
+        let Some(last) = self.0.iter_mut().find(|refusal| refusal.program == program) else {
+            self.0.push(Refusal { program: program.into(), reason: reason.into(), at_ns: now_ns });
+            return true;
+        };
+        last.at_ns = now_ns;
+        if last.reason == reason {
+            return false;
+        }
+        last.reason = reason.into();
+        true
+    }
+
+    pub fn forget(&mut self, program: &str) {
+        self.0.retain(|refusal| refusal.program != program);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 }

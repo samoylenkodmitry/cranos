@@ -3,8 +3,7 @@
 use crate::{
     app_window::{AppWindow, HEADER_H, Limits, first_place},
     applications::Entry,
-    cpu,
-    fat32,
+    cpu, fat32,
     process::Process,
 };
 use core::cell::Cell;
@@ -21,7 +20,10 @@ use cranos_runtime::{
     surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
     xapian_hwid_hotpath::{NativeMetricsJson, write_native_metrics_json},
 };
-use cranos_shell::{controls::{Action, IconButton}, icons::Symbol};
+use cranos_shell::{
+    controls::{Action, IconButton},
+    icons::Symbol,
+};
 use cranpose::{prelude::*, rememberWindowStateAt};
 use cranpose_ui::{FocusRequester, ImageBitmap, KeyEvent};
 use std::rc::Rc;
@@ -34,7 +36,6 @@ static CURSOR: Mutex<cranos_runtime::scheduler::Cursor> =
     Mutex::new(cranos_runtime::scheduler::Cursor::new());
 static REV: AtomicU64 = AtomicU64::new(0);
 static DRAWN: AtomicU64 = AtomicU64::new(0);
-/// A view drew a frame that does not count as presented yet.
 static SAMPLED: AtomicBool = AtomicBool::new(false);
 fn apps() -> MutexGuard<'static, Vec<App>> {
     APPS.lock().unwrap_or_else(|e| e.into_inner())
@@ -282,7 +283,12 @@ pub fn restore() {
 }
 
 pub fn entries() -> Vec<Entry> {
-    apps().iter().map(App::entry).collect()
+    let list = apps();
+    let mut out = Vec::with_capacity(list.len());
+    for app in list.iter() {
+        out.push(app.entry());
+    }
+    out
 }
 pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     let list = apps();
@@ -620,9 +626,16 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                             move || documents::open(id),
                         );
                     }
-                    IconButton("app:stop".into(), "Stop".into(), Symbol::Power, false, true, move || {
-                        let _ = dispatch(handle, Command::Stop { run: id.instance });
-                    });
+                    IconButton(
+                        "app:stop".into(),
+                        "Stop".into(),
+                        Symbol::Power,
+                        false,
+                        true,
+                        move || {
+                            let _ = dispatch(handle, Command::Stop { run: id.instance });
+                        },
+                    );
                 },
                 move || {
                     let pixels = image.clone();

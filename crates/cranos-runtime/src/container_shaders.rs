@@ -49,7 +49,8 @@ impl ShaderSets {
 
     /// Takes the set after the end of a container. Returns true for another set than before.
     pub fn put(&mut self, container: &str, set: Vec<u8>) -> bool {
-        if set.is_empty() || set.len() > MOST_IN_SET {
+        // A container without a name is gone.
+        if container.is_empty() || set.is_empty() || set.len() > MOST_IN_SET {
             return false;
         }
         let old = self.place(container).map(|at| self.0.remove(at));

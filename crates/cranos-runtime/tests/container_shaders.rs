@@ -18,7 +18,7 @@ fn a_record_keeps_the_sets_and_their_order() {
     assert!(sets.put("a", vec![1; 10]) && sets.put("b", vec![2; 20]));
     assert!(!sets.put("a", vec![1; 10]), "the same set needs no save");
     assert!(sets.put("a", vec![3; 11]));
-    assert!(!sets.put("a", Vec::new()) && !sets.put("a", vec![0; MOST_IN_SET + 1]));
+    assert!(!sets.put("a", Vec::new()) && !sets.put("a", vec![0; MOST_IN_SET + 1]) && !sets.put("", vec![1]));
     let mut bytes = sets.to_bytes();
     bytes.resize(4096, 0);
     let mut back = ShaderSets::from_bytes(&bytes).unwrap();

@@ -1111,7 +1111,8 @@ fn has_all_clients() -> bool {
 /// graphics service, so the service never sees a name and no name can stand for another container. A container that
 /// is gone leaves an empty name, and a new one with this name gets another number.
 static CONTAINERS: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
-static HAS_SHADERS: AtomicBool = AtomicBool::new(false);
+/// The sets that arrived. The service can end before CranOS stores them.
+static READY_SHADERS: SpinMutex<Vec<(NonZeroU64, Vec<u8>)>> = SpinMutex::new(Vec::new());
 
 fn container_number(name: &str) -> Option<NonZeroU64> {
     let mut names = CONTAINERS.lock();
@@ -1129,28 +1130,19 @@ pub fn retain_containers(keeps: impl Fn(&str) -> bool) {
 
 /// The compiled shaders that a container left in the service.
 pub fn take_ready_shaders() -> Option<(String, Vec<u8>)> {
-    if !HAS_SHADERS.load(Ordering::Acquire) {
-        return None;
-    }
-    let ready = match &mut *lock_state() {
-        ServiceState::Active(svc) => svc.bridge.as_mut().and_then(VenusBridge::take_ready_shaders),
-        ServiceState::Idle => None,
-    };
-    let Some((number, set)) = ready else {
-        HAS_SHADERS.store(false, Ordering::Release);
-        return None;
-    };
+    let (number, set) = READY_SHADERS.lock().pop()?;
     let names = CONTAINERS.lock();
     let name = usize::try_from(number.get() - 1).ok().and_then(|place| names.get(place));
-    // The next call looks for the set of another container.
+    // A container that is gone has an empty name.
     Some((name.cloned().unwrap_or_default(), set))
 }
 
 /// A container runs or its compiled shaders are on their way. A service that ends sends them first.
 pub fn waits_for_shaders() -> bool {
-    matches!(&*lock_state_ro(), ServiceState::Active(svc)
+    let comes = matches!(&*lock_state_ro(), ServiceState::Active(svc)
         if svc.service_vm_alive && svc.failed.is_none()
-            && svc.bridge.as_ref().is_some_and(VenusBridge::waits_for_shaders))
+            && svc.bridge.as_ref().is_some_and(VenusBridge::waits_for_shaders));
+    comes || !READY_SHADERS.lock().is_empty()
 }
 
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
@@ -2402,8 +2394,8 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
             }
             let is_hello = frame.header.opcode == Opcode::Hello;
             let is_drain = frame.header.opcode == Opcode::RendererDrain;
-            if frame.header.opcode == Opcode::ShadersTake {
-                HAS_SHADERS.store(true, Ordering::Release);
+            let is_shaders = frame.header.opcode == Opcode::ShadersTake;
+            if is_shaders {
                 // The service waits for the request for the next part.
                 wake_service_after_rx = true;
             }
@@ -2417,6 +2409,9 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
                     && first_err.is_none()
                 {
                     first_err = Some(err);
+                }
+                if is_shaders && let Some(set) = bridge.take_ready_shaders() {
+                    READY_SHADERS.lock().push(set);
                 }
                 if had_display_query
                     && !bridge.has_pending_display_query()

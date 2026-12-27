@@ -16,9 +16,8 @@
 #![forbid(unsafe_code)]
 
 use crate::elf_archive::{ARCHIVE_MAGIC, Archive, ArchiveError, MemberKind, THIN_ARCHIVE_MAGIC};
-use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use core::cmp::Ordering;
-use core::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -190,21 +189,22 @@ impl LinkOutput {
         self.stats.output_sha256
     }
 
+    /// Appends the lowercase 64-character hexadecimal SHA-256 digest into `out` without clearing
+    /// `out`.
+    pub fn append_sha256_hex_into(&self, out: &mut String) {
+        let arr = crate::dev_loop::hex_encode_32_to_array(&self.stats.output_sha256);
+        out.push_str(core::str::from_utf8(&arr).unwrap_or(""));
+    }
+
     /// Appends the lowercase 64-character hexadecimal SHA-256 digest into `out`.
     pub fn write_sha256_hex_into(&self, out: &mut String) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut buf = [0u8; 64];
-        for (i, &byte) in self.stats.output_sha256.iter().enumerate() {
-            buf[i * 2] = HEX[(byte >> 4) as usize];
-            buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
-        }
-        out.push_str(core::str::from_utf8(&buf).unwrap_or(""));
+        self.append_sha256_hex_into(out);
     }
 
     /// Lowercase 64-character hexadecimal SHA-256 digest of the emitted ELF64 image.
     pub fn sha256_hex(&self) -> String {
         let mut out = String::with_capacity(64);
-        self.write_sha256_hex_into(&mut out);
+        self.append_sha256_hex_into(&mut out);
         out
     }
 }
@@ -779,12 +779,6 @@ impl ObjectMeta {
         }
     }
 
-    fn display_name(&self, inputs: &[LinkInput<'_>]) -> String {
-        let mut s = String::new();
-        self.write_display_name(inputs, &mut s);
-        s
-    }
-
     #[inline]
     fn sym_display_name<'a>(&self, inputs: &[LinkInput<'a>], sym: &InputSym) -> &'a str {
         if sym.bind == STB_LOCAL {
@@ -1040,11 +1034,207 @@ fn classify_section(name: &str, sh_type: u32, flags: u64) -> Option<SecKind> {
     None
 }
 
-fn fmt_obj_name(archive_name: Option<&str>, member_name: &str) -> String {
+fn push_obj_name(out: &mut String, archive_name: Option<&str>, member_name: &str) {
     match archive_name {
-        Some(ar) => format!("{ar}({member_name})"),
-        None => String::from(member_name),
+        Some(ar) => {
+            out.push_str(ar);
+            out.push('(');
+            out.push_str(member_name);
+            out.push(')');
+        }
+        None => out.push_str(member_name),
     }
+}
+
+#[inline]
+fn obj_name_len(archive_name: Option<&str>, member_name: &str) -> usize {
+    match archive_name {
+        Some(ar) => ar.len() + member_name.len() + 2,
+        None => member_name.len(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_obj_msg(archive_name: Option<&str>, member_name: &str, suffix: &str) -> String {
+    let mut s = String::with_capacity(obj_name_len(archive_name, member_name) + suffix.len());
+    push_obj_name(&mut s, archive_name, member_name);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_obj_u64(archive_name: Option<&str>, member_name: &str, mid: &str, val: u64) -> String {
+    let mut s = String::with_capacity(obj_name_len(archive_name, member_name) + mid.len() + 20);
+    push_obj_name(&mut s, archive_name, member_name);
+    s.push_str(mid);
+    crate::notices::push_u64_dec(&mut s, val);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_obj_quoted(
+    archive_name: Option<&str>,
+    member_name: &str,
+    mid: &str,
+    quoted: &str,
+) -> String {
+    let mut s = String::with_capacity(
+        obj_name_len(archive_name, member_name) + mid.len() + quoted.len() + 1,
+    );
+    push_obj_name(&mut s, archive_name, member_name);
+    s.push_str(mid);
+    s.push_str(quoted);
+    s.push('\'');
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_dup_symbol(sym_name: &str, archive_name: Option<&str>, member_name: &str) -> String {
+    let mut s =
+        String::with_capacity(24 + sym_name.len() + obj_name_len(archive_name, member_name));
+    s.push_str("duplicate symbol '");
+    s.push_str(sym_name);
+    s.push_str("' (in ");
+    push_obj_name(&mut s, archive_name, member_name);
+    s.push(')');
+    s
+}
+
+fn push_hex_u128_prefixed(out: &mut String, mut val: u128) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("0x");
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 32];
+    let mut pos = 32usize;
+    while val > 0 {
+        pos -= 1;
+        buf[pos] = HEX[(val & 0xF) as usize];
+        val >>= 4;
+    }
+    out.push_str(core::str::from_utf8(&buf[pos..]).unwrap_or("0"));
+}
+
+#[inline]
+fn push_hex_u64_prefixed(out: &mut String, val: u64) {
+    push_hex_u128_prefixed(out, u128::from(val));
+}
+
+#[cold]
+#[inline(never)]
+fn err_sym_quoted(prefix: &str, sym: &str, suffix: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + sym.len() + suffix.len());
+    s.push_str(prefix);
+    s.push_str(sym);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_reloc_overflow_hex(prefix: &str, sym: &str, label: &str, val: i128) -> String {
+    let mut s = String::with_capacity(prefix.len() + sym.len() + label.len() + 36);
+    s.push_str(prefix);
+    s.push_str(sym);
+    s.push_str(label);
+    push_hex_u128_prefixed(&mut s, val as u128);
+    s.push(')');
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_seg_limit(label: &str, kind: &str, end: u64, limit: u64) -> String {
+    let mut s = String::with_capacity(label.len() + kind.len() + 64);
+    s.push_str(label);
+    s.push_str(kind);
+    push_hex_u64_prefixed(&mut s, end);
+    s.push_str(" exceeds image limit ");
+    push_hex_u64_prefixed(&mut s, limit);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_sandbox_limit(seg: &str, bytes: u64) -> String {
+    let mut s = String::with_capacity(seg.len() + 48);
+    s.push_str(seg);
+    crate::notices::push_u64_dec(&mut s, bytes);
+    s.push_str(" bytes) exceeds 64 KiB limit");
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_sym_idx(sym_idx: usize) -> String {
+    let mut s = String::with_capacity(36);
+    s.push_str("invalid symbol index ");
+    crate::notices::push_u64_dec(&mut s, sym_idx as u64);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_reloc_sym_idx_in_obj(meta: &ObjectMeta, inputs: &[LinkInput<'_>], sym_idx: usize) -> String {
+    let mut s = String::with_capacity(64);
+    meta.write_display_name(inputs, &mut s);
+    s.push_str(": relocation references invalid symbol index ");
+    crate::notices::push_u64_dec(&mut s, sym_idx as u64);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_undef_sym_in_obj(sym: &str, meta: &ObjectMeta, inputs: &[LinkInput<'_>]) -> String {
+    let mut s = String::with_capacity(48 + sym.len());
+    s.push_str("undefined symbol '");
+    s.push_str(sym);
+    s.push_str("' referenced from ");
+    meta.write_display_name(inputs, &mut s);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_local_sym_unplaced(
+    meta: &ObjectMeta,
+    inputs: &[LinkInput<'_>],
+    sym: &InputSym,
+    shndx: u32,
+) -> String {
+    let sym_name = meta.sym_display_name(inputs, sym);
+    let mut s = String::with_capacity(64 + sym_name.len());
+    meta.write_display_name(inputs, &mut s);
+    s.push_str(": local symbol '");
+    s.push_str(sym_name);
+    s.push_str("' in unplaced section ");
+    crate::notices::push_u64_dec(&mut s, u64::from(shndx));
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_unsupported_reloc(
+    other: u32,
+    meta: &ObjectMeta,
+    inputs: &[LinkInput<'_>],
+    sym: &InputSym,
+) -> String {
+    let sym_name = meta.sym_display_name(inputs, sym);
+    let mut s = String::with_capacity(80 + sym_name.len());
+    s.push_str("unsupported x86_64 relocation type ");
+    crate::notices::push_u64_dec(&mut s, u64::from(other));
+    s.push_str(" for '");
+    s.push_str(sym_name);
+    s.push_str("' in ");
+    meta.write_display_name(inputs, &mut s);
+    s
 }
 
 struct ObjectSource<'a> {
@@ -1074,25 +1264,36 @@ fn parse_and_register_object(
     } else {
         member_span.bytes(inputs)
     };
-    let err_name = || fmt_obj_name(archive_name, member_name);
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
-        return Err(format!("{}: invalid ELF64 header", err_name()));
+        return Err(err_obj_msg(
+            archive_name,
+            member_name,
+            ": invalid ELF64 header",
+        ));
     }
     if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
-        return Err(format!("{}: expected 64-bit little-endian ELF", err_name()));
+        return Err(err_obj_msg(
+            archive_name,
+            member_name,
+            ": expected 64-bit little-endian ELF",
+        ));
     }
     let e_type = rd_u16(bytes, 16).ok_or("truncated e_type")?;
     if e_type != ET_REL {
-        return Err(format!(
-            "{}: expected ET_REL object, got e_type={e_type}",
-            err_name()
+        return Err(err_obj_u64(
+            archive_name,
+            member_name,
+            ": expected ET_REL object, got e_type=",
+            u64::from(e_type),
         ));
     }
     let e_machine = rd_u16(bytes, 18).ok_or("truncated e_machine")?;
     if e_machine != EM_X86_64 {
-        return Err(format!(
-            "{}: expected EM_X86_64, got {e_machine}",
-            err_name()
+        return Err(err_obj_u64(
+            archive_name,
+            member_name,
+            ": expected EM_X86_64, got ",
+            u64::from(e_machine),
         ));
     }
     let e_shoff = rd_u64(bytes, 40).ok_or("truncated e_shoff")? as usize;
@@ -1100,7 +1301,11 @@ fn parse_and_register_object(
     let raw_shnum = rd_u16(bytes, 60).ok_or("truncated e_shnum")? as usize;
     let raw_shstrndx = rd_u16(bytes, 62).ok_or("truncated e_shstrndx")? as usize;
     if e_shentsize < 64 || e_shoff == 0 {
-        return Err(format!("{}: missing section headers", err_name()));
+        return Err(err_obj_msg(
+            archive_name,
+            member_name,
+            ": missing section headers",
+        ));
     }
     let shnum = if raw_shnum == 0 {
         rd_u64(bytes, e_shoff + 32).ok_or("truncated shdr[0].sh_size")? as usize
@@ -1120,7 +1325,11 @@ fn parse_and_register_object(
         )
         .ok_or("section table overflow")?;
     if sh_table_end > bytes.len() || shstrndx >= shnum {
-        return Err(format!("{}: truncated section header table", err_name()));
+        return Err(err_obj_msg(
+            archive_name,
+            member_name,
+            ": truncated section header table",
+        ));
     }
 
     let sh_base = |i: usize| e_shoff + i * e_shentsize;
@@ -1129,7 +1338,7 @@ fn parse_and_register_object(
     let shstr_size = rd_u64(bytes, sh_str_base + 32).ok_or("sh_size")? as usize;
     let shstr = bytes
         .get(shstr_off..shstr_off.saturating_add(shstr_size))
-        .ok_or_else(|| format!("{}: truncated .shstrtab", err_name()))?;
+        .ok_or_else(|| err_obj_msg(archive_name, member_name, ": truncated .shstrtab"))?;
 
     // Single pass locating symtab, first SHT_SYMTAB_SHNDX, groups, relas, and alloc count.
     let mut symtab_idx: Option<usize> = None;
@@ -1190,20 +1399,24 @@ fn parse_and_register_object(
         let strtab_idx = rd_u32(bytes, st_base + 40).ok_or("sh_link")? as usize;
         let ent = (rd_u64(bytes, st_base + 56).ok_or("sh_entsize")? as usize).max(24);
         if strtab_idx >= shnum {
-            return Err(format!("{}: invalid symtab strtab link", err_name()));
+            return Err(err_obj_msg(
+                archive_name,
+                member_name,
+                ": invalid symtab strtab link",
+            ));
         }
         let str_base = sh_base(strtab_idx);
         let str_off = rd_u64(bytes, str_base + 24).ok_or("sh_offset")? as usize;
         let str_size = rd_u64(bytes, str_base + 32).ok_or("sh_size")? as usize;
         strtab = bytes
             .get(str_off..str_off.saturating_add(str_size))
-            .ok_or_else(|| format!("{}: truncated .strtab", err_name()))?;
+            .ok_or_else(|| err_obj_msg(archive_name, member_name, ": truncated .strtab"))?;
         str_abs_base = obj_base_off as usize + str_off;
         strtab_span = ByteSpan::from_bounds(input_idx, str_abs_base, str_size)
             .ok_or("strtab span overflow")?;
         let sym_bytes = bytes
             .get(st_off..st_off.saturating_add(st_size))
-            .ok_or_else(|| format!("{}: truncated .symtab", err_name()))?;
+            .ok_or_else(|| err_obj_msg(archive_name, member_name, ": truncated .symtab"))?;
         let count = st_size / ent;
         scratch.symbols.reserve(count);
         let mut push_sym = |i: usize,
@@ -1216,7 +1429,14 @@ fn parse_and_register_object(
             let shndx = if raw_shndx == SHN_XINDEX {
                 symtab_shndx_data
                     .and_then(|d| rd_u32(d, i * 4))
-                    .ok_or_else(|| format!("{}: missing SHT_SYMTAB_SHNDX entry {i}", err_name()))?
+                    .ok_or_else(|| {
+                        err_obj_u64(
+                            archive_name,
+                            member_name,
+                            ": missing SHT_SYMTAB_SHNDX entry ",
+                            i as u64,
+                        )
+                    })?
             } else {
                 raw_shndx
             };
@@ -1302,12 +1522,22 @@ fn parse_and_register_object(
         let align = rd_u64(bytes, base + 48).ok_or("sh_addralign")?.max(1);
         let data_span = if sh_type == SHT_NOBITS || size == 0 {
             if sh_type != SHT_NOBITS && off.checked_add(size).is_none_or(|e| e > bytes.len()) {
-                return Err(format!("{}: truncated section '{sec_name}'", err_name()));
+                return Err(err_obj_quoted(
+                    archive_name,
+                    member_name,
+                    ": truncated section '",
+                    sec_name,
+                ));
             }
             ByteSpan::EMPTY
         } else {
             if off.checked_add(size).is_none_or(|e| e > bytes.len()) {
-                return Err(format!("{}: truncated section '{sec_name}'", err_name()));
+                return Err(err_obj_quoted(
+                    archive_name,
+                    member_name,
+                    ": truncated section '",
+                    sec_name,
+                ));
             }
             ByteSpan::from_bounds(input_idx, obj_base_off as usize + off, size)
                 .ok_or("section span overflow")?
@@ -1349,7 +1579,11 @@ fn parse_and_register_object(
                 let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
                 let ent = (rd_u64(bytes, base + 56).ok_or("sh_entsize")? as usize).max(24);
                 if off.checked_add(size).is_none_or(|e| e > bytes.len()) {
-                    return Err(format!("{}: truncated SHT_RELA", err_name()));
+                    return Err(err_obj_msg(
+                        archive_name,
+                        member_name,
+                        ": truncated SHT_RELA",
+                    ));
                 }
                 let rela_span = ByteSpan::from_bounds(input_idx, obj_base_off as usize + off, size)
                     .ok_or("rela span overflow")?;
@@ -1366,7 +1600,11 @@ fn parse_and_register_object(
                 let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
                 let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
                 if bytes.get(off..off.saturating_add(size)).is_none() {
-                    return Err(format!("{}: truncated SHT_GROUP", err_name()));
+                    return Err(err_obj_msg(
+                        archive_name,
+                        member_name,
+                        ": truncated SHT_GROUP",
+                    ));
                 }
             }
         }
@@ -1478,10 +1716,10 @@ fn parse_and_register_object(
                 | (GlobalDef::Abs { weak: false, .. }, GlobalDef::Abs { weak: false, .. })
                 | (GlobalDef::Defined { weak: false, .. }, GlobalDef::Abs { weak: false, .. })
                 | (GlobalDef::Abs { weak: false, .. }, GlobalDef::Defined { weak: false, .. }) => {
-                    return Err(format!(
-                        "duplicate symbol '{}' (in {})",
+                    return Err(err_dup_symbol(
                         sym.name.as_str(inputs),
-                        err_name()
+                        archive_name,
+                        member_name,
                     ));
                 }
                 (GlobalDef::Defined { weak: false, .. }, _)
@@ -1543,13 +1781,99 @@ fn parse_and_register_object(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn format_archive_error(archive_name: &str, err: ArchiveError) -> String {
+    let mut s = String::with_capacity(archive_name.len() + 64);
+    s.push_str(archive_name);
+    s.push_str(": ");
     match err {
-        ArchiveError::BadHeaderTrailer { offset } => {
-            format!("{archive_name}: malformed ar member header at {offset}")
+        ArchiveError::TooShort => s.push_str("archive shorter than 8-byte magic"),
+        ArchiveError::BadMagic => s.push_str("invalid archive magic (expected !<arch>\\n)"),
+        ArchiveError::UnsupportedThinArchive => {
+            s.push_str("thin archives (!<thin>\\n) are unsupported");
         }
-        other => format!("{archive_name}: {other}"),
+        ArchiveError::TruncatedHeader { offset } => {
+            s.push_str("truncated 60-byte member header at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+        }
+        ArchiveError::BadHeaderTrailer { offset } => {
+            s.push_str("malformed ar member header at ");
+            crate::notices::push_u64_dec(&mut s, offset);
+        }
+        ArchiveError::InvalidHeaderField { offset, field } => {
+            s.push_str("invalid header field '");
+            s.push_str(field);
+            s.push_str("' at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+        }
+        ArchiveError::MemberOutOfBounds { offset, size } => {
+            s.push_str("member at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+            s.push_str(" with size ");
+            crate::notices::push_u64_dec(&mut s, size);
+            s.push_str(" exceeds archive bounds");
+        }
+        ArchiveError::ArithmeticOverflow => {
+            s.push_str("archive offset or size arithmetic overflow");
+        }
+        ArchiveError::MissingLongNameTable { offset } => {
+            s.push_str("member at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+            s.push_str(" references GNU // table before it appeared");
+        }
+        ArchiveError::InvalidLongNameOffset {
+            offset,
+            name_offset,
+        } => {
+            s.push_str("invalid GNU long name offset ");
+            crate::notices::push_u64_dec(&mut s, name_offset as u64);
+            s.push_str(" in member at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+        }
+        ArchiveError::InvalidBsdExtendedName { offset } => {
+            s.push_str("invalid BSD #1/<len> extended name at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+        }
+        ArchiveError::InvalidUtf8Name { offset } => {
+            s.push_str("non-UTF-8 name at offset ");
+            crate::notices::push_u64_dec(&mut s, offset);
+        }
+        ArchiveError::DuplicateSymbolTable => {
+            s.push_str("archive contains multiple symbol tables");
+        }
+        ArchiveError::DuplicateLongNameTable => {
+            s.push_str("archive contains multiple GNU // long filename tables");
+        }
+        ArchiveError::MalformedSymbolTable(msg) => {
+            s.push_str("malformed archive symbol table: ");
+            s.push_str(msg);
+        }
+        ArchiveError::DanglingSymbolOffset {
+            symbol_index,
+            target_offset,
+        } => {
+            s.push_str("symbol #");
+            crate::notices::push_u64_dec(&mut s, symbol_index as u64);
+            s.push_str(" points to invalid member offset ");
+            crate::notices::push_u64_dec(&mut s, target_offset);
+        }
+        ArchiveError::SymbolCountTooLarge(n) => {
+            s.push_str("symbol count ");
+            crate::notices::push_u64_dec(&mut s, n);
+            s.push_str(" exceeds safety ceiling");
+        }
+        ArchiveError::MemberCountTooLarge(n) => {
+            s.push_str("member count ");
+            crate::notices::push_u64_dec(&mut s, n as u64);
+            s.push_str(" exceeds safety ceiling");
+        }
+        ArchiveError::InvalidWriterInput(msg) => {
+            s.push_str("invalid archive writer input: ");
+            s.push_str(msg);
+        }
     }
+    s
 }
 
 fn insert_archive_symbol(
@@ -1648,8 +1972,9 @@ fn parse_archive_into(
             continue;
         }
         let m_idx = scratch.archives.len() as u32;
-        let obj_span = ByteSpan::from_subslice(input_idx, bytes, member.data)
-            .ok_or_else(|| format!("{archive_name}: archive member span out of bounds"))?;
+        let obj_span = ByteSpan::from_subslice(input_idx, bytes, member.data).ok_or_else(|| {
+            err_sym_quoted("", archive_name, ": archive member span out of bounds")
+        })?;
         let member_name = ByteSpan::from_subslice(input_idx, bytes, member.name.as_bytes())
             .unwrap_or(ByteSpan::EMPTY);
         if !use_embedded_symtab {
@@ -1925,7 +2250,7 @@ fn verify_emitted_elf_noalloc(
                     .vaddr
                     .checked_add(seg.memsz)
                     .ok_or("worker address overflow")?;
-                if seg.vaddr % (crate::worker::WORKER_PAGE as u64) != 0
+                if !seg.vaddr.is_multiple_of(crate::worker::WORKER_PAGE as u64)
                     || seg.vaddr < next
                     || end > crate::worker::WORKER_IMAGE_END
                 {
@@ -2129,7 +2454,7 @@ pub fn link_into<'a>(
     let entry_def = *scratch
         .globals
         .get_with_hash(inputs, entry_bytes, entry_hash)
-        .ok_or_else(|| format!("entry symbol '{}' not defined", config.entry))?;
+        .ok_or_else(|| err_sym_quoted("entry symbol '", &config.entry, "' not defined"))?;
 
     let mut sections_kept = 0usize;
     let mut kind_counts = [0usize; 8];
@@ -2193,11 +2518,7 @@ pub fn link_into<'a>(
             let rbytes = rela_span.bytes(inputs);
             for_each_rela_in_slice(rbytes, entsize, |_off, sym_idx, _r_type, _addend| {
                 if sym_idx >= obj_meta.sym_len as usize {
-                    return Err(format!(
-                        "{}: relocation references invalid symbol index {}",
-                        obj_meta.display_name(inputs),
-                        sym_idx
-                    ));
+                    return Err(err_reloc_sym_idx_in_obj(&obj_meta, inputs, sym_idx));
                 }
                 let sym = scratch.symbols[obj_meta.sym_start as usize + sym_idx];
                 if sym.bind == STB_LOCAL {
@@ -2248,10 +2569,10 @@ pub fn link_into<'a>(
                     Some(GlobalDef::Abs { .. }) => {}
                     None if sym.bind == STB_WEAK => {}
                     None => {
-                        return Err(format!(
-                            "undefined symbol '{}' referenced from {}",
+                        return Err(err_undef_sym_in_obj(
                             sym.name.as_str(inputs),
-                            obj_meta.display_name(inputs)
+                            &obj_meta,
+                            inputs,
                         ));
                     }
                 }
@@ -2452,9 +2773,9 @@ pub fn link_into<'a>(
             )?;
             rodata_bytes = (rx_end - text_end) as usize;
             if rx_end > SANDBOX_CODE_LIMIT {
-                return Err(format!(
-                    "sandbox code segment ({} bytes) exceeds 64 KiB limit",
-                    rx_end - SANDBOX_CODE_VA
+                return Err(err_sandbox_limit(
+                    "sandbox code segment (",
+                    rx_end - SANDBOX_CODE_VA,
                 ));
             }
             let rx_len = (rx_end - SANDBOX_CODE_VA) as usize;
@@ -2549,9 +2870,9 @@ pub fn link_into<'a>(
                     }
                 }
                 if bss_cur > SANDBOX_DATA_LIMIT {
-                    return Err(format!(
-                        "sandbox data segment ({} bytes) exceeds 64 KiB limit",
-                        bss_cur - SANDBOX_DATA_VA
+                    return Err(err_sandbox_limit(
+                        "sandbox data segment (",
+                        bss_cur - SANDBOX_DATA_VA,
                     ));
                 }
                 bss_bytes = (bss_cur - edata_va) as usize;
@@ -2599,8 +2920,11 @@ pub fn link_into<'a>(
                 return Err(String::from("linked executable has no executable code"));
             }
             if rx_end > image_limit {
-                return Err(format!(
-                    "{label} code segment end {rx_end:#x} exceeds image limit {image_limit:#x}"
+                return Err(err_seg_limit(
+                    label,
+                    " code segment end ",
+                    rx_end,
+                    image_limit,
                 ));
             }
             segs[phnum] = SegSpec {
@@ -2625,8 +2949,11 @@ pub fn link_into<'a>(
                 )?;
                 rodata_bytes = (ro_end - next_va) as usize;
                 if ro_end > image_limit {
-                    return Err(format!(
-                        "{label} rodata segment end {ro_end:#x} exceeds image limit {image_limit:#x}"
+                    return Err(err_seg_limit(
+                        label,
+                        " rodata segment end ",
+                        ro_end,
+                        image_limit,
                     ));
                 }
                 segs[phnum] = SegSpec {
@@ -2721,9 +3048,7 @@ pub fn link_into<'a>(
                     }
                 }
                 if bss_cur > image_limit {
-                    return Err(format!(
-                        "{label} image end {bss_cur:#x} exceeds image limit {image_limit:#x}"
-                    ));
+                    return Err(err_seg_limit(label, " image end ", bss_cur, image_limit));
                 }
                 bss_bytes = (bss_cur - edata_va) as usize;
                 end_va = bss_cur;
@@ -2770,9 +3095,13 @@ pub fn link_into<'a>(
     };
     let effective_limit = max_output_bytes.min(layout_limit);
     if total_file_len > effective_limit {
-        return Err(format!(
-            "linked ELF ({total_file_len} bytes) exceeds output budget ({effective_limit} bytes)"
-        ));
+        let mut s = String::with_capacity(80);
+        s.push_str("linked ELF (");
+        crate::notices::push_u64_dec(&mut s, total_file_len as u64);
+        s.push_str(" bytes) exceeds output budget (");
+        crate::notices::push_u64_dec(&mut s, effective_limit as u64);
+        s.push_str(" bytes)");
+        return Err(s);
     }
 
     out_elf.clear();
@@ -2824,9 +3153,10 @@ pub fn link_into<'a>(
                 let meta = scratch.objects[*obj as usize];
                 let sec = &scratch.sections[meta.sec_start as usize + *dense_sec as usize];
                 if !sec.placed {
-                    return Err(format!(
-                        "symbol '{}' lives in unplaced section",
-                        core::str::from_utf8(name_bytes).unwrap_or("")
+                    return Err(err_sym_quoted(
+                        "symbol '",
+                        core::str::from_utf8(name_bytes).unwrap_or(""),
+                        "' lives in unplaced section",
                     ));
                 }
                 Ok(sec.va.wrapping_add(*offset))
@@ -2834,17 +3164,19 @@ pub fn link_into<'a>(
             Some(GlobalDef::Abs { value, .. }) => Ok(*value),
             Some(GlobalDef::Common { used, va, .. }) => {
                 if !*used {
-                    return Err(format!(
-                        "common symbol '{}' was not placed",
-                        core::str::from_utf8(name_bytes).unwrap_or("")
+                    return Err(err_sym_quoted(
+                        "common symbol '",
+                        core::str::from_utf8(name_bytes).unwrap_or(""),
+                        "' was not placed",
                     ));
                 }
                 Ok(*va)
             }
             None if allow_undef_weak => Ok(0),
-            None => Err(format!(
-                "undefined symbol '{}'",
-                core::str::from_utf8(name_bytes).unwrap_or("")
+            None => Err(err_sym_quoted(
+                "undefined symbol '",
+                core::str::from_utf8(name_bytes).unwrap_or(""),
+                "'",
             )),
         }
     };
@@ -2853,7 +3185,7 @@ pub fn link_into<'a>(
         |o_idx: usize, sym_idx: usize, scratch: &LinkScratch| -> Result<u64, String> {
             let meta = scratch.objects[o_idx];
             if sym_idx >= meta.sym_len as usize {
-                return Err(format!("invalid symbol index {sym_idx}"));
+                return Err(err_invalid_sym_idx(sym_idx));
             }
             let sym = scratch.symbols[meta.sym_start as usize + sym_idx];
             if sym.bind == STB_LOCAL {
@@ -2865,14 +3197,7 @@ pub fn link_into<'a>(
                             .dense_sec(&scratch.shndx_to_dense, shndx as usize)
                             .map(|d| &scratch.sections[meta.sec_start as usize + d])
                             .filter(|s| s.placed)
-                            .ok_or_else(|| {
-                                format!(
-                                    "{}: local symbol '{}' in unplaced section {}",
-                                    meta.display_name(inputs),
-                                    meta.sym_display_name(inputs, &sym),
-                                    shndx
-                                )
-                            })?;
+                            .ok_or_else(|| err_local_sym_unplaced(&meta, inputs, &sym, shndx))?;
                         Ok(sec.va.wrapping_add(sym.value))
                     }
                 }
@@ -2934,7 +3259,7 @@ pub fn link_into<'a>(
                         .checked_add(r_offset)
                         .ok_or("reloc offset overflow")?;
                     if sym_idx >= obj_meta.sym_len as usize {
-                        return Err(format!("invalid symbol index {sym_idx}"));
+                        return Err(err_invalid_sym_idx(sym_idx));
                     }
                     let abs_sym = obj_meta.sym_start as usize + sym_idx;
                     let mut sym = scratch.symbols[abs_sym];
@@ -2962,9 +3287,11 @@ pub fn link_into<'a>(
                             out[off..off + data.len()].copy_from_slice(data);
                             Ok(())
                         } else {
-                            Err(format!(
-                                "relocation target {p_va:#x} outside file-backed segments"
-                            ))
+                            let mut err = String::with_capacity(64);
+                            err.push_str("relocation target ");
+                            push_hex_u64_prefixed(&mut err, p_va);
+                            err.push_str(" outside file-backed segments");
+                            Err(err)
                         }
                     };
 
@@ -2997,9 +3324,10 @@ pub fn link_into<'a>(
                                 .got_map
                                 .get_with_hash(inputs, key, h)
                                 .ok_or_else(|| {
-                                    format!(
-                                        "missing GOT slot for '{}'",
-                                        obj_meta.sym_display_name(inputs, &sym)
+                                    err_sym_quoted(
+                                        "missing GOT slot for '",
+                                        obj_meta.sym_display_name(inputs, &sym),
+                                        "'",
                                     )
                                 })?;
                         scratch.symbols[abs_sym].resolved_got_va = g_va;
@@ -3015,9 +3343,11 @@ pub fn link_into<'a>(
                         R_X86_64_PC32 | R_X86_64_PLT32 => {
                             let d = s + a - p;
                             let v = i32::try_from(d).map_err(|_| {
-                                format!(
-                                    "PC32/PLT32 relocation overflow for '{}' (delta={d:#x})",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_reloc_overflow_hex(
+                                    "PC32/PLT32 relocation overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "' (delta=",
+                                    d,
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
@@ -3026,9 +3356,11 @@ pub fn link_into<'a>(
                             let g = got_lookup()?;
                             let d = g + a - p;
                             let v = i32::try_from(d).map_err(|_| {
-                                format!(
-                                    "GOTPCREL relocation overflow for '{}' (delta={d:#x})",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_reloc_overflow_hex(
+                                    "GOTPCREL relocation overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "' (delta=",
+                                    d,
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
@@ -3036,19 +3368,21 @@ pub fn link_into<'a>(
                         R_X86_64_GOT32 => {
                             let g = got_lookup()? - got_base_va as i128 + a;
                             let v = i32::try_from(g).map_err(|_| {
-                                format!(
-                                    "GOT32 relocation overflow for '{}'",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_sym_quoted(
+                                    "GOT32 relocation overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "'",
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_32 => {
                             let v = u32::try_from(s + a).map_err(|_| {
-                                format!(
-                                    "R_X86_64_32 overflow for '{}' (val={:#x})",
+                                err_reloc_overflow_hex(
+                                    "R_X86_64_32 overflow for '",
                                     obj_meta.sym_display_name(inputs, &sym),
-                                    s + a
+                                    "' (val=",
+                                    s + a,
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
@@ -3056,45 +3390,51 @@ pub fn link_into<'a>(
                         R_X86_64_32S => {
                             let val = (s_va as i64 as i128) + a;
                             let v = i32::try_from(val).map_err(|_| {
-                                format!(
-                                    "R_X86_64_32S overflow for '{}' (val={val:#x})",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_reloc_overflow_hex(
+                                    "R_X86_64_32S overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "' (val=",
+                                    val,
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_16 => {
                             let v = u16::try_from(s + a).map_err(|_| {
-                                format!(
-                                    "R_X86_64_16 overflow for '{}'",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_sym_quoted(
+                                    "R_X86_64_16 overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "'",
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_PC16 => {
                             let v = i16::try_from(s + a - p).map_err(|_| {
-                                format!(
-                                    "R_X86_64_PC16 overflow for '{}'",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_sym_quoted(
+                                    "R_X86_64_PC16 overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "'",
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_8 => {
                             let v = u8::try_from(s + a).map_err(|_| {
-                                format!(
-                                    "R_X86_64_8 overflow for '{}'",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_sym_quoted(
+                                    "R_X86_64_8 overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "'",
                                 )
                             })?;
                             patch_in_place(out_elf, &[v])?;
                         }
                         R_X86_64_PC8 => {
                             let v = i8::try_from(s + a - p).map_err(|_| {
-                                format!(
-                                    "R_X86_64_PC8 overflow for '{}'",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_sym_quoted(
+                                    "R_X86_64_PC8 overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "'",
                                 )
                             })?;
                             patch_in_place(out_elf, &[v as u8])?;
@@ -3130,22 +3470,16 @@ pub fn link_into<'a>(
                         R_X86_64_TPOFF32 => {
                             let tpoff = (s - tls_base_va as i128) - tls_total_size as i128 + a;
                             let v = i32::try_from(tpoff).map_err(|_| {
-                                format!(
-                                    "TPOFF32 overflow for '{}'",
-                                    obj_meta.sym_display_name(inputs, &sym)
+                                err_sym_quoted(
+                                    "TPOFF32 overflow for '",
+                                    obj_meta.sym_display_name(inputs, &sym),
+                                    "'",
                                 )
                             })?;
                             patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         other => {
-                            let mut err = String::with_capacity(96);
-                            let _ = write!(
-                                err,
-                                "unsupported x86_64 relocation type {other} for '{}' in ",
-                                obj_meta.sym_display_name(inputs, &sym)
-                            );
-                            obj_meta.write_display_name(inputs, &mut err);
-                            return Err(err);
+                            return Err(err_unsupported_reloc(other, &obj_meta, inputs, &sym));
                         }
                     }
                     Ok(())

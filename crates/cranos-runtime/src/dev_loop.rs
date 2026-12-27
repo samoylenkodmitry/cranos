@@ -8,7 +8,6 @@
 //! gates.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -494,15 +493,25 @@ impl SourceSnapshotStore {
         let mut patch_count = 0usize;
         for (path, content) in patches.clone() {
             patch_count += 1;
-            validate_snapshot_path(path).map_err(|e| format!("{path}: {e}"))?;
+            validate_snapshot_path(path).map_err(|e| {
+                let mut s = String::with_capacity(path.len() + 2 + e.len());
+                s.push_str(path);
+                s.push_str(": ");
+                s.push_str(e);
+                s
+            })?;
             if let Some(bytes) = content
                 && bytes.len() > MAX_SNAPSHOT_FILE_BYTES
             {
-                return Err(format!(
-                    "file '{path}' ({} B) exceeds {} B limit",
-                    bytes.len(),
-                    MAX_SNAPSHOT_FILE_BYTES
-                ));
+                let mut s = String::with_capacity(path.len() + 48);
+                s.push_str("file '");
+                s.push_str(path);
+                s.push_str("' (");
+                crate::notices::push_u64_dec(&mut s, bytes.len() as u64);
+                s.push_str(" B) exceeds ");
+                crate::notices::push_u64_dec(&mut s, MAX_SNAPSHOT_FILE_BYTES as u64);
+                s.push_str(" B limit");
+                return Err(s);
             }
         }
         if patch_count == 0 {
@@ -513,7 +522,12 @@ impl SourceSnapshotStore {
         let mut files = match parent_id {
             Some(pid) => self
                 .get(pid)
-                .ok_or_else(|| format!("unknown parent source snapshot id={pid}"))?
+                .ok_or_else(|| {
+                    let mut s = String::with_capacity(48);
+                    s.push_str("unknown parent source snapshot id=");
+                    crate::notices::push_u64_dec(&mut s, pid);
+                    s
+                })?
                 .files
                 .clone(),
             None => BTreeMap::new(),
@@ -537,16 +551,22 @@ impl SourceSnapshotStore {
             return Err(String::from("resulting source snapshot cannot be empty"));
         }
         if files.len() > MAX_SNAPSHOT_FILES {
-            return Err(format!(
-                "source snapshot file count {} exceeds limit {MAX_SNAPSHOT_FILES}",
-                files.len()
-            ));
+            let mut s = String::with_capacity(64);
+            s.push_str("source snapshot file count ");
+            crate::notices::push_u64_dec(&mut s, files.len() as u64);
+            s.push_str(" exceeds limit ");
+            crate::notices::push_u64_dec(&mut s, MAX_SNAPSHOT_FILES as u64);
+            return Err(s);
         }
         let total: usize = files.values().map(Vec::len).sum();
         if total > MAX_SNAPSHOT_TOTAL_BYTES {
-            return Err(format!(
-                "source snapshot total size {total} B exceeds limit {MAX_SNAPSHOT_TOTAL_BYTES} B"
-            ));
+            let mut s = String::with_capacity(72);
+            s.push_str("source snapshot total size ");
+            crate::notices::push_u64_dec(&mut s, total as u64);
+            s.push_str(" B exceeds limit ");
+            crate::notices::push_u64_dec(&mut s, MAX_SNAPSHOT_TOTAL_BYTES as u64);
+            s.push_str(" B");
+            return Err(s);
         }
         // Validate the final tree for file/directory ancestor collisions after all upserts and
         // deletions (permits atomic file-to-directory replacement and catches non-adjacent keys
@@ -555,9 +575,13 @@ impl SourceSnapshotStore {
             let mut prefix = path.as_str();
             while let Some((dir, _)) = prefix.rsplit_once('/') {
                 if files.contains_key(dir) {
-                    return Err(format!(
-                        "snapshot path collision: '{path}' conflicts with file '{dir}'"
-                    ));
+                    let mut s = String::with_capacity(48 + path.len() + dir.len());
+                    s.push_str("snapshot path collision: '");
+                    s.push_str(path);
+                    s.push_str("' conflicts with file '");
+                    s.push_str(dir);
+                    s.push('\'');
+                    return Err(s);
                 }
                 prefix = dir;
             }
@@ -577,8 +601,8 @@ impl SourceSnapshotStore {
         Ok(self.snapshots.len() - 1)
     }
 
-    /// Appends deterministic JSON summary of stored snapshots into `out`.
-    pub fn write_status_json_into(&self, out: &mut String) {
+    /// Appends deterministic JSON summary of stored snapshots into `out` without clearing `out`.
+    pub fn append_status_json_into(&self, out: &mut String) {
         out.push_str("{\"count\":");
         crate::notices::push_u64_dec(out, self.snapshots.len() as u64);
         out.push_str(",\"capacity\":");
@@ -599,6 +623,11 @@ impl SourceSnapshotStore {
             }
         }
         out.push('}');
+    }
+
+    /// Appends deterministic JSON summary of stored snapshots into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        self.append_status_json_into(out);
     }
 
     /// Formats deterministic JSON summary of stored snapshots.
@@ -1136,17 +1165,14 @@ impl DevLedger {
             .ok_or_else(|| String::from("dev ledger chain_anchor_id overflow"))?;
         for r in &self.receipts {
             if r.id != expected_id {
-                return Err(format!(
-                    "dev receipt id={} violates strict consecutive chain (expected {expected_id})",
-                    r.id
-                ));
+                return Err(err_receipt_id_gap(r.id, expected_id));
             }
             if r.prev_hash != expected_prev {
-                return Err(format!("dev receipt id={} prev_hash chain break", r.id));
+                return Err(err_receipt_id_tag(r.id, " prev_hash chain break"));
             }
             let computed = compute_receipt_hash(r);
             if r.entry_hash != computed {
-                return Err(format!("dev receipt id={} entry_hash mismatch", r.id));
+                return Err(err_receipt_id_tag(r.id, " entry_hash mismatch"));
             }
             expected_prev = r.entry_hash;
             expected_id =
@@ -1154,9 +1180,9 @@ impl DevLedger {
                     .ok_or_else(|| String::from("dev receipt id overflow"))?;
         }
         if expected_id != self.next_receipt_id {
-            return Err(format!(
-                "dev ledger next_receipt_id={} does not match chain end {}",
-                self.next_receipt_id, expected_id
+            return Err(err_next_receipt_id_mismatch(
+                self.next_receipt_id,
+                expected_id,
             ));
         }
         Ok(())
@@ -1233,9 +1259,7 @@ impl DevLedger {
         self.verify_chain()?;
         let exact_len = self.encoded_byte_len();
         if exact_len > MAX_DEV_STORE_BYTES {
-            return Err(format!(
-                "encoded dev ledger ({exact_len} B) exceeds {MAX_DEV_STORE_BYTES} B limit"
-            ));
+            return Err(err_encoded_len_exceeded(exact_len));
         }
         out.clear();
         out.reserve(exact_len);
@@ -1308,7 +1332,7 @@ impl DevLedger {
         }
         let version = cur.u32()?;
         if version != DEV_STORE_VERSION {
-            return Err(format!("unsupported dev ledger version {version}"));
+            return Err(err_unsupported_version(version));
         }
         let generation = cur.u64()?;
         let next_receipt_id = cur.u64()?;
@@ -1324,9 +1348,7 @@ impl DevLedger {
             .ok_or_else(|| String::from("invalid reserved autonomy policy flag bit"))?;
         let count = cur.u32()? as usize;
         if count > MAX_DEV_RECEIPTS {
-            return Err(format!(
-                "dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"
-            ));
+            return Err(err_receipt_count_exceeded(count));
         }
         self.generation = generation;
         self.next_receipt_id = next_receipt_id;
@@ -1424,7 +1446,7 @@ impl DevLedger {
         }
         let version = cur.u32()?;
         if version != DEV_STORE_VERSION {
-            return Err(format!("unsupported dev ledger version {version}"));
+            return Err(err_unsupported_version(version));
         }
         let generation = cur.u64()?;
         let next_receipt_id = cur.u64()?;
@@ -1440,9 +1462,7 @@ impl DevLedger {
             .ok_or_else(|| String::from("invalid reserved autonomy policy flag bit"))?;
         let count = cur.u32()? as usize;
         if count > MAX_DEV_RECEIPTS {
-            return Err(format!(
-                "dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"
-            ));
+            return Err(err_receipt_count_exceeded(count));
         }
         if next_receipt_id == 0 {
             return Err(String::from("dev ledger next_receipt_id cannot be zero"));
@@ -1477,12 +1497,10 @@ impl DevLedger {
             let prev_hash = cur.hash32()?;
             let entry_hash = cur.hash32()?;
             if id != expected_id {
-                return Err(format!(
-                    "dev receipt id={id} violates strict consecutive chain (expected {expected_id})"
-                ));
+                return Err(err_receipt_id_gap(id, expected_id));
             }
             if prev_hash != expected_prev {
-                return Err(format!("dev receipt id={id} prev_hash chain break"));
+                return Err(err_receipt_id_tag(id, " prev_hash chain break"));
             }
             let computed = compute_receipt_hash_fields(&ReceiptHashFields {
                 id,
@@ -1499,7 +1517,7 @@ impl DevLedger {
                 detail: detail_slice.as_bytes(),
             });
             if entry_hash != computed {
-                return Err(format!("dev receipt id={id} entry_hash mismatch"));
+                return Err(err_receipt_id_tag(id, " entry_hash mismatch"));
             }
             expected_prev = entry_hash;
             expected_id = id
@@ -1510,9 +1528,7 @@ impl DevLedger {
             return Err(String::from("trailing bytes in dev ledger envelope"));
         }
         if expected_id != next_receipt_id {
-            return Err(format!(
-                "dev ledger next_receipt_id={next_receipt_id} does not match chain end {expected_id}"
-            ));
+            return Err(err_next_receipt_id_mismatch(next_receipt_id, expected_id));
         }
         Ok((generation, count))
     }
@@ -1524,8 +1540,9 @@ impl DevLedger {
         Ok(ledger)
     }
 
-    /// Appends deterministic compact status JSON for this ledger directly into `out`.
-    pub fn write_status_json_into(&self, out: &mut String) {
+    /// Appends deterministic compact status JSON for this ledger directly into `out` without
+    /// clearing `out`.
+    pub fn append_status_json_into(&self, out: &mut String) {
         let head_hash = self.chain_head_hash();
         out.push_str("{\"generation\":");
         crate::notices::push_u64_dec(out, self.generation);
@@ -1551,6 +1568,11 @@ impl DevLedger {
         out.push('}');
     }
 
+    /// Appends deterministic compact status JSON for this ledger directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        self.append_status_json_into(out);
+    }
+
     /// Formats deterministic compact status JSON for this ledger.
     pub fn to_status_json(&self) -> String {
         let mut out = String::with_capacity(512);
@@ -1560,9 +1582,15 @@ impl DevLedger {
 }
 
 impl DevReceipt {
+    /// Appends compact JSON representation of this receipt directly into `out` without clearing
+    /// `out`.
+    pub fn append_json_into(&self, out: &mut String) {
+        crate::tool_json_hotpath::write_dev_receipt_json_into(out, self);
+    }
+
     /// Appends compact JSON representation of this receipt directly into `out`.
     pub fn write_json_into(&self, out: &mut String) {
-        crate::tool_json_hotpath::write_dev_receipt_json_into(out, self);
+        self.append_json_into(out);
     }
 
     /// Formats this receipt as compact JSON.
@@ -1652,7 +1680,12 @@ impl<'a> Cursor<'a> {
     fn str_slice(&mut self, max_len: usize) -> Result<&'a str, String> {
         let len = usize::from(self.u16()?);
         if len > max_len {
-            return Err(format!("dev ledger string len {len} > {max_len}"));
+            let mut s = String::with_capacity(48);
+            s.push_str("dev ledger string len ");
+            crate::notices::push_u64_dec(&mut s, len as u64);
+            s.push_str(" > ");
+            crate::notices::push_u64_dec(&mut s, max_len as u64);
+            return Err(s);
         }
         let bytes = self.take(len)?;
         core::str::from_utf8(bytes).map_err(|_| String::from("non-UTF-8 string in dev ledger"))
@@ -1730,13 +1763,13 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
                 }
                 Err(err) => {
                     corrupt_banks += 1;
-                    warnings.push(format!("bank {bank} ({name}) invalid: {err}"));
+                    warnings.push(err_bank_warning(bank, name, ") invalid: ", &err));
                 }
             },
             Ok(None) => {}
             Err(err) => {
                 unreadable_banks += 1;
-                warnings.push(format!("bank {bank} ({name}) read failed: {err}"));
+                warnings.push(err_bank_warning(bank, name, ") read failed: ", &err));
             }
         }
     }
@@ -1791,10 +1824,15 @@ fn reconcile_after_write<IO: DevStoreIo>(
                 return Ok((target_bank, expected_next_gen));
             }
             if parsed.generation > expected_prev_gen {
-                return Err(DevPersistError::Ambiguous(format!(
-                    "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {}",
-                    parsed.generation, expected_next_gen
-                )));
+                let mut s = String::with_capacity(cause.len() + 80);
+                s.push_str(&cause);
+                s.push_str("; reconciliation found unexpected bank ");
+                crate::notices::push_u64_dec(&mut s, target_bank as u64);
+                s.push_str(" generation ");
+                crate::notices::push_u64_dec(&mut s, parsed.generation);
+                s.push_str(" != ");
+                crate::notices::push_u64_dec(&mut s, expected_next_gen);
+                return Err(DevPersistError::Ambiguous(s));
             }
         }
     }
@@ -1808,9 +1846,11 @@ fn reconcile_after_write<IO: DevStoreIo>(
         Err(_) => false,
     };
     if !target_cleanly_not_committed {
-        return Err(DevPersistError::Ambiguous(format!(
-            "{cause}; reconciliation could not verify target bank {target_bank}"
-        )));
+        let mut s = String::with_capacity(cause.len() + 64);
+        s.push_str(&cause);
+        s.push_str("; reconciliation could not verify target bank ");
+        crate::notices::push_u64_dec(&mut s, target_bank as u64);
+        return Err(DevPersistError::Ambiguous(s));
     }
     // Verify the prior committed bank (if any) is still intact at expected_prev_gen.
     match active_bank {
@@ -1821,18 +1861,38 @@ fn reconcile_after_write<IO: DevStoreIo>(
                     Ok((bank_gen, _)) if bank_gen == expected_prev_gen => {
                         Err(DevPersistError::AbortedClean(cause))
                     }
-                    Ok((bank_gen, _)) => Err(DevPersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} generation {bank_gen} != expected {expected_prev_gen}"
-                    ))),
-                    Err(e) => Err(DevPersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} no longer valid: {e}"
+                    Ok((bank_gen, _)) => {
+                        let mut s = String::with_capacity(cause.len() + 80);
+                        s.push_str(&cause);
+                        s.push_str("; prior bank ");
+                        crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                        s.push_str(" generation ");
+                        crate::notices::push_u64_dec(&mut s, bank_gen);
+                        s.push_str(" != expected ");
+                        crate::notices::push_u64_dec(&mut s, expected_prev_gen);
+                        Err(DevPersistError::Ambiguous(s))
+                    }
+                    Err(e) => Err(DevPersistError::Ambiguous(err_reconcile_bank(
+                        &cause,
+                        "; prior bank ",
+                        prev_bank,
+                        " no longer valid: ",
+                        &e,
                     ))),
                 },
-                Ok(None) => Err(DevPersistError::Ambiguous(format!(
-                    "{cause}; prior bank {prev_bank} missing during reconciliation"
+                Ok(None) => Err(DevPersistError::Ambiguous(err_reconcile_bank(
+                    &cause,
+                    "; prior bank ",
+                    prev_bank,
+                    " missing during reconciliation",
+                    "",
                 ))),
-                Err(e) => Err(DevPersistError::Ambiguous(format!(
-                    "{cause}; prior bank {prev_bank} unreadable during reconciliation: {e}"
+                Err(e) => Err(DevPersistError::Ambiguous(err_reconcile_bank(
+                    &cause,
+                    "; prior bank ",
+                    prev_bank,
+                    " unreadable during reconciliation: ",
+                    &e,
                 ))),
             }
         }
@@ -1846,12 +1906,22 @@ fn reconcile_after_write<IO: DevStoreIo>(
                     Ok((bank_gen, _)) if bank_gen <= expected_prev_gen => {
                         Err(DevPersistError::AbortedClean(cause))
                     }
-                    Ok((bank_gen, _)) => Err(DevPersistError::Ambiguous(format!(
-                        "{cause}; sibling bank {other_bank} holds unexpected generation {bank_gen}"
-                    ))),
+                    Ok((bank_gen, _)) => {
+                        let mut s = String::with_capacity(cause.len() + 72);
+                        s.push_str(&cause);
+                        s.push_str("; sibling bank ");
+                        crate::notices::push_u64_dec(&mut s, other_bank as u64);
+                        s.push_str(" holds unexpected generation ");
+                        crate::notices::push_u64_dec(&mut s, bank_gen);
+                        Err(DevPersistError::Ambiguous(s))
+                    }
                 },
-                Err(e) => Err(DevPersistError::Ambiguous(format!(
-                    "{cause}; sibling bank {other_bank} unreadable during reconciliation: {e}"
+                Err(e) => Err(DevPersistError::Ambiguous(err_reconcile_bank(
+                    &cause,
+                    "; sibling bank ",
+                    other_bank,
+                    " unreadable during reconciliation: ",
+                    &e,
                 ))),
             }
         }
@@ -1866,7 +1936,7 @@ pub fn commit_ledger_to<IO: DevStoreIo>(
     expected_prev_gen: u64,
     active_bank: Option<usize>,
 ) -> Result<(usize, u64), DevPersistError> {
-    let mut scratch = Vec::new();
+    let mut scratch = Vec::with_capacity(staged.encoded_byte_len());
     commit_ledger_into(io, staged, expected_prev_gen, active_bank, &mut scratch)
 }
 
@@ -1890,16 +1960,24 @@ pub fn commit_ledger_into<IO: DevStoreIo>(
             if let Ok((existing_gen, _)) = DevLedger::verify_encoded_bytes(&existing)
                 && existing_gen > expected_prev_gen
             {
-                return Err(DevPersistError::AbortedClean(format!(
-                    "destination bank {target_bank} holds newer generation {existing_gen} > {expected_prev_gen}"
-                )));
+                let mut s = String::with_capacity(80);
+                s.push_str("destination bank ");
+                crate::notices::push_u64_dec(&mut s, target_bank as u64);
+                s.push_str(" holds newer generation ");
+                crate::notices::push_u64_dec(&mut s, existing_gen);
+                s.push_str(" > ");
+                crate::notices::push_u64_dec(&mut s, expected_prev_gen);
+                return Err(DevPersistError::AbortedClean(s));
             }
         }
         Ok(None) => {}
         Err(err) => {
-            return Err(DevPersistError::AbortedClean(format!(
-                "destination bank {target_bank} preflight read failed: {err}"
-            )));
+            let mut s = String::with_capacity(56 + err.len());
+            s.push_str("destination bank ");
+            crate::notices::push_u64_dec(&mut s, target_bank as u64);
+            s.push_str(" preflight read failed: ");
+            s.push_str(&err);
+            return Err(DevPersistError::AbortedClean(s));
         }
     }
 
@@ -1920,30 +1998,38 @@ pub fn commit_ledger_into<IO: DevStoreIo>(
     };
 
     if let Err(write_err) = io.write_bank(target_name, encoded_buf) {
-        return reconcile_after_write(
-            io,
-            &ctx,
-            format!("write to {target_name} failed: {write_err}"),
-        );
+        let mut cause = String::with_capacity(24 + target_name.len() + write_err.len());
+        cause.push_str("write to ");
+        cause.push_str(target_name);
+        cause.push_str(" failed: ");
+        cause.push_str(&write_err);
+        return reconcile_after_write(io, &ctx, cause);
     }
 
     match io.read_bank(target_name) {
         Ok(Some(read_back)) if read_back == *encoded_buf => Ok((target_bank, next_gen)),
-        Ok(Some(_)) => reconcile_after_write(
-            io,
-            &ctx,
-            format!("destination bank {target_name} readback mismatch"),
-        ),
-        Ok(None) => reconcile_after_write(
-            io,
-            &ctx,
-            format!("destination bank {target_name} missing on readback"),
-        ),
-        Err(read_err) => reconcile_after_write(
-            io,
-            &ctx,
-            format!("destination bank {target_name} readback failed: {read_err}"),
-        ),
+        Ok(Some(_)) => {
+            let mut cause = String::with_capacity(40 + target_name.len());
+            cause.push_str("destination bank ");
+            cause.push_str(target_name);
+            cause.push_str(" readback mismatch");
+            reconcile_after_write(io, &ctx, cause)
+        }
+        Ok(None) => {
+            let mut cause = String::with_capacity(44 + target_name.len());
+            cause.push_str("destination bank ");
+            cause.push_str(target_name);
+            cause.push_str(" missing on readback");
+            reconcile_after_write(io, &ctx, cause)
+        }
+        Err(read_err) => {
+            let mut cause = String::with_capacity(40 + target_name.len() + read_err.len());
+            cause.push_str("destination bank ");
+            cause.push_str(target_name);
+            cause.push_str(" readback failed: ");
+            cause.push_str(&read_err);
+            reconcile_after_write(io, &ctx, cause)
+        }
     }
 }
 
@@ -1990,11 +2076,113 @@ pub const fn hex_encode_32_to_array(bytes: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-/// Formats a 32-byte digest into `out` reusing its existing allocation.
-pub fn hex_encode_32_into(bytes: &[u8; 32], out: &mut String) {
+/// Appends a 32-byte digest as 64 lowercase ASCII hex characters into `out` without clearing `out`.
+pub fn append_hex_32_into(bytes: &[u8; 32], out: &mut String) {
     let arr = hex_encode_32_to_array(bytes);
-    out.clear();
     out.push_str(core::str::from_utf8(&arr).unwrap());
+}
+
+/// Clears `out` and formats a 32-byte digest into `out`, reusing its existing allocation.
+pub fn hex_encode_32_into(bytes: &[u8; 32], out: &mut String) {
+    out.clear();
+    append_hex_32_into(bytes, out);
+}
+
+#[cold]
+#[inline(never)]
+fn err_receipt_id_gap(id: u64, expected_id: u64) -> String {
+    let mut s = String::with_capacity(80);
+    s.push_str("dev receipt id=");
+    crate::notices::push_u64_dec(&mut s, id);
+    s.push_str(" violates strict consecutive chain (expected ");
+    crate::notices::push_u64_dec(&mut s, expected_id);
+    s.push(')');
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_receipt_id_tag(id: u64, suffix: &str) -> String {
+    let mut s = String::with_capacity(32 + suffix.len());
+    s.push_str("dev receipt id=");
+    crate::notices::push_u64_dec(&mut s, id);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_next_receipt_id_mismatch(next_receipt_id: u64, expected_id: u64) -> String {
+    let mut s = String::with_capacity(80);
+    s.push_str("dev ledger next_receipt_id=");
+    crate::notices::push_u64_dec(&mut s, next_receipt_id);
+    s.push_str(" does not match chain end ");
+    crate::notices::push_u64_dec(&mut s, expected_id);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_encoded_len_exceeded(exact_len: usize) -> String {
+    let mut s = String::with_capacity(64);
+    s.push_str("encoded dev ledger (");
+    crate::notices::push_u64_dec(&mut s, exact_len as u64);
+    s.push_str(" B) exceeds ");
+    crate::notices::push_u64_dec(&mut s, MAX_DEV_STORE_BYTES as u64);
+    s.push_str(" B limit");
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_unsupported_version(version: u32) -> String {
+    let mut s = String::with_capacity(48);
+    s.push_str("unsupported dev ledger version ");
+    crate::notices::push_u64_dec(&mut s, u64::from(version));
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_receipt_count_exceeded(count: usize) -> String {
+    let mut s = String::with_capacity(56);
+    s.push_str("dev receipt count ");
+    crate::notices::push_u64_dec(&mut s, count as u64);
+    s.push_str(" exceeds ");
+    crate::notices::push_u64_dec(&mut s, MAX_DEV_RECEIPTS as u64);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_bank_warning(bank: usize, name: &str, mid: &str, err: &str) -> String {
+    let mut s = String::with_capacity(16 + name.len() + mid.len() + err.len());
+    s.push_str("bank ");
+    crate::notices::push_u64_dec(&mut s, bank as u64);
+    s.push_str(" (");
+    s.push_str(name);
+    s.push_str(mid);
+    s.push_str(err);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_reconcile_bank(
+    cause: &str,
+    bank_label: &str,
+    bank: usize,
+    suffix: &str,
+    err: &str,
+) -> String {
+    let mut s =
+        String::with_capacity(cause.len() + bank_label.len() + 16 + suffix.len() + err.len());
+    s.push_str(cause);
+    s.push_str(bank_label);
+    crate::notices::push_u64_dec(&mut s, bank as u64);
+    s.push_str(suffix);
+    s.push_str(err);
+    s
 }
 
 /// Formats a 32-byte digest as lowercase hex.

@@ -7,7 +7,7 @@
 //! zero Linux guests, zero network calls), two-bank `DriverRegistry` (`CRNDRV03`), and mediated
 //! peripheral SDKs (`driver_sdk`, `usb_uvc`, `net_driver_sdk`).
 
-use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 use core::cell::RefCell;
 use core::fmt::{self, Write as _};
 
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::builder::{BuildBackend, Builds};
 use crate::dev_loop::{
     AutonomyPolicyPatch, DEV_STORE_BANKS, DevCaller, DevLedger, DevOp, DevStoreIo, NewReceipt,
-    SourceSearchBuffer, SourceSnapshotStore, commit_ledger_into, hex_encode_32_into,
+    SourceSearchBuffer, SourceSnapshotStore, append_hex_32_into, commit_ledger_into,
     restore_ledger_from, select_published_artifact,
 };
 use crate::driver_sdk::{
@@ -153,19 +153,33 @@ impl AcceptanceSuiteReport {
             && self.leaked_grants == 0
     }
 
-    /// Streams the structured Track F Stage 5 acceptance report as compact JSON into `out` with
-    /// zero intermediate allocations.
+    /// Appends the structured Track F Stage 5 acceptance report as compact JSON into `out` without
+    /// clearing `out`.
+    pub fn append_json_into(&self, out: &mut String) {
+        self.append_json_inner(None, out);
+    }
+
+    /// Appends the structured acceptance report with `"runs":<runs>` directly into `out` without
+    /// clearing `out`.
+    pub fn append_report_with_runs_json_into(&self, runs: u64, out: &mut String) {
+        self.append_json_inner(Some(runs), out);
+    }
+
+    /// Clears `out` and streams the structured Track F Stage 5 acceptance report as compact JSON
+    /// into `out` with zero intermediate allocations.
     pub fn write_json_into(&self, out: &mut String) {
-        self.write_json_inner(None, out);
-    }
-
-    /// Streams the structured acceptance report with `"runs":<runs>` directly into `out`.
-    pub fn write_report_with_runs_json_into(&self, runs: u64, out: &mut String) {
-        self.write_json_inner(Some(runs), out);
-    }
-
-    fn write_json_inner(&self, runs: Option<u64>, out: &mut String) {
         out.clear();
+        self.append_json_inner(None, out);
+    }
+
+    /// Clears `out` and streams the structured acceptance report with `"runs":<runs>` directly
+    /// into `out`.
+    pub fn write_report_with_runs_json_into(&self, runs: u64, out: &mut String) {
+        out.clear();
+        self.append_json_inner(Some(runs), out);
+    }
+
+    fn append_json_inner(&self, runs: Option<u64>, out: &mut String) {
         out.push_str("{\"ok\":");
         out.push_str(if self.all_passed() { "true" } else { "false" });
         out.push_str(",\"passed\":");
@@ -221,18 +235,21 @@ impl AcceptanceSuiteReport {
     /// Formats the structured Track F Stage 5 acceptance report as compact JSON.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(2048);
-        self.write_json_into(&mut out);
+        self.append_json_into(&mut out);
         out
     }
 }
 
-/// Writes the Track F Stage 5 kernel status JSON (`GET /dev/acceptance/status`) into `out` with
-/// zero heap allocations when `out` has capacity.
-pub fn write_status_json_into(report: Option<&AcceptanceSuiteReport>, runs: u64, out: &mut String) {
+/// Appends the Track F Stage 5 kernel status JSON (`GET /dev/acceptance/status`) into `out`
+/// without clearing `out`.
+pub fn append_status_json_into(
+    report: Option<&AcceptanceSuiteReport>,
+    runs: u64,
+    out: &mut String,
+) {
     match report {
-        Some(rep) => rep.write_report_with_runs_json_into(runs, out),
+        Some(rep) => rep.append_report_with_runs_json_into(runs, out),
         None => {
-            out.clear();
             out.push_str("{\"ok\":true,\"acceptance_task_count\":");
             crate::notices::push_u64_dec(out, ACCEPTANCE_TASK_COUNT as u64);
             out.push_str(",\"offline_only\":true,\"runs\":");
@@ -240,6 +257,13 @@ pub fn write_status_json_into(report: Option<&AcceptanceSuiteReport>, runs: u64,
             out.push_str(",\"last\":null}\n");
         }
     }
+}
+
+/// Clears `out` and writes the Track F Stage 5 kernel status JSON (`GET /dev/acceptance/status`)
+/// into `out` with zero heap allocations when `out` has capacity.
+pub fn write_status_json_into(report: Option<&AcceptanceSuiteReport>, runs: u64, out: &mut String) {
+    out.clear();
+    append_status_json_into(report, runs, out);
 }
 
 /// Runs the deterministic 10-task Track F Stage 5 offline driver-development acceptance suite and
@@ -300,23 +324,57 @@ impl<const N: usize> StackBuf<N> {
         }
     }
 
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let copy_len = bytes.len().min(avail);
+        self.buf[self.len..self.len + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.len += copy_len;
+    }
+
+    #[inline]
+    fn push_u64_dec(&mut self, mut val: u64) {
+        let mut tmp = [0u8; 20];
+        let mut pos = 20usize;
+        if val == 0 {
+            pos = 19;
+            tmp[19] = b'0';
+        } else {
+            while val > 0 {
+                pos -= 1;
+                tmp[pos] = b'0' + (val % 10) as u8;
+                val /= 10;
+            }
+        }
+        let bytes = &tmp[pos..];
+        let avail = N.saturating_sub(self.len);
+        let copy_len = bytes.len().min(avail);
+        self.buf[self.len..self.len + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.len += copy_len;
+    }
+
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
 
-impl<const N: usize> fmt::Write for StackBuf<N> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = N.saturating_sub(self.len);
-        let copy_len = bytes.len().min(avail);
-        if copy_len < bytes.len() {
-            return Err(fmt::Error);
-        }
-        self.buf[self.len..self.len + copy_len].copy_from_slice(&bytes[..copy_len]);
-        self.len += copy_len;
-        Ok(())
-    }
+#[cold]
+#[inline(never)]
+fn err_dbg(prefix: &str, err: &dyn fmt::Debug) -> String {
+    let mut s = String::with_capacity(prefix.len() + 48);
+    s.push_str(prefix);
+    let _ = write!(s, "{err:?}");
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_disp(prefix: &str, err: &dyn fmt::Display) -> String {
+    let mut s = String::with_capacity(prefix.len() + 48);
+    s.push_str(prefix);
+    let _ = write!(s, "{err}");
+    s
 }
 
 // Flat 4-slot ESP store matching the two ledger banks and two driver-registry banks in `MemEspStore`
@@ -609,7 +667,8 @@ impl AcceptanceEnv {
             .snapshots
             .create_snapshot_borrowed_id(input.parent_snapshot_id, input.patches)?;
         let mut snap_subj = StackBuf::<40>::new();
-        let _ = write!(snap_subj, "snap:{snap_id}");
+        snap_subj.push_str("snap:");
+        snap_subj.push_u64_dec(snap_id);
         let r_patch_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::SourcePatch,
             caller: DevCaller::Llm,
@@ -629,10 +688,12 @@ impl AcceptanceEnv {
         self.snapshots
             .search_buffered(input.search_query, Some(snap_id), 8, &mut self.search_buf);
         if self.search_buf.is_empty() {
-            return Err(format!(
-                "source.search query '{}' returned zero hits in snap:{}",
-                input.search_query, snap_id
-            ));
+            let mut s = String::with_capacity(56 + input.search_query.len());
+            s.push_str("source.search query '");
+            s.push_str(input.search_query);
+            s.push_str("' returned zero hits in snap:");
+            crate::notices::push_u64_dec(&mut s, snap_id);
+            return Err(s);
         }
         let r_search_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::SourceSearch,
@@ -672,7 +733,8 @@ impl AcceptanceEnv {
         let (_, elf_sha256) =
             select_published_artifact(&self.builds, build_id, None).map_err(String::from)?;
         let mut build_subj = StackBuf::<40>::new();
-        let _ = write!(build_subj, "build:{build_id}");
+        build_subj.push_str("build:");
+        build_subj.push_u64_dec(build_id);
         let r_build_submit_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::BuildSubmit,
             caller: DevCaller::Llm,
@@ -752,10 +814,11 @@ impl AcceptanceEnv {
                 parent_receipt_id: Some(parent_test_id),
                 detail: "trial rejected: no passing test.run receipt for ELF",
             })?;
-            return Err(format!(
-                "driver '{}' trial rejected: missing passing test.run receipt",
-                manifest.name
-            ));
+            let mut s = String::with_capacity(64 + manifest.name.len());
+            s.push_str("driver '");
+            s.push_str(&manifest.name);
+            s.push_str("' trial rejected: missing passing test.run receipt");
+            return Err(s);
         }
 
         let probe_res = probe(&mut self.leaked_grants);
@@ -767,7 +830,7 @@ impl AcceptanceEnv {
         if passed {
             self.registry
                 .record_trial(manifest, iommu_available, true, None, String::from(detail))
-                .map_err(|e| format!("registry record_trial failed: {e:?}"))?;
+                .map_err(|e| err_dbg("registry record_trial failed: ", &e))?;
         } else {
             self.registry.clear_trial(&manifest.name);
         }
@@ -847,7 +910,7 @@ impl AcceptanceEnv {
         };
 
         let mut name_buf = StackBuf::<64>::new();
-        let _ = name_buf.write_str(&manifest.name);
+        name_buf.push_str(&manifest.name);
         let src = manifest.source_sha256;
         let elf = manifest.elf_sha256;
         let rev = manifest.revision;
@@ -872,11 +935,11 @@ impl AcceptanceEnv {
         )?;
         self.active_registry_bank = Some(bank);
         let mut detail_buf = StackBuf::<160>::new();
-        let _ = write!(
-            detail_buf,
-            "installed {} rev {rev} with CRNDEV01 + CRNDRV03 persistence",
-            name_buf.as_str()
-        );
+        detail_buf.push_str("installed ");
+        detail_buf.push_str(name_buf.as_str());
+        detail_buf.push_str(" rev ");
+        detail_buf.push_u64_dec(u64::from(rev));
+        detail_buf.push_str(" with CRNDEV01 + CRNDRV03 persistence");
         self.commit_receipt(ReceiptSpec {
             op: DevOp::DriverInstall,
             caller,
@@ -934,10 +997,11 @@ impl AcceptanceEnv {
         )?;
         self.install_driver(DevCaller::Llm, manifest, false)?;
         self.sim_snap_rev1 = Some(pipe.snapshot_id);
-        Ok(format!(
-            "sim-sensor rev 1 built offline, trialed, and installed (snap={})",
-            pipe.snapshot_id
-        ))
+        let mut msg = String::with_capacity(80);
+        msg.push_str("sim-sensor rev 1 built offline, trialed, and installed (snap=");
+        crate::notices::push_u64_dec(&mut msg, pipe.snapshot_id);
+        msg.push(')');
+        Ok(msg)
     }
 
     fn task_2_usb_hid(&mut self) -> Result<String, String> {
@@ -994,7 +1058,7 @@ impl AcceptanceEnv {
 
     fn task_3_usb_uvc(&mut self) -> Result<String, String> {
         let cfg = sample_uvc_config();
-        let parsed = parse_uvc_config(&cfg).map_err(|e| format!("parse_uvc_config: {e:?}"))?;
+        let parsed = parse_uvc_config(&cfg).map_err(|e| err_dbg("parse_uvc_config: ", &e))?;
         if parsed.vs_interface != 1 {
             return Err(String::from("unexpected UVC VideoStreaming interface"));
         }
@@ -1035,7 +1099,7 @@ impl AcceptanceEnv {
         verify_uvc_probe(cfg_slice, 1, &mut self.leaked_grants)?;
         self.registry
             .record_trial(&manifest, false, true, None, String::from(detail))
-            .map_err(|e| format!("registry record_trial failed: {e:?}"))?;
+            .map_err(|e| err_dbg("registry record_trial failed: ", &e))?;
         self.commit_receipt(ReceiptSpec {
             op: DevOp::DriverTrial,
             caller: DevCaller::Llm,
@@ -1173,7 +1237,11 @@ impl AcceptanceEnv {
         }
         let rev = self.registry.installed("sim-sensor").map(|m| m.revision);
         if rev != Some(2) {
-            return Err(format!("prior sim-sensor rev 2 clobbered (now {rev:?})"));
+            let mut s = String::with_capacity(56);
+            s.push_str("prior sim-sensor rev 2 clobbered (now ");
+            let _ = write!(s, "{rev:?}");
+            s.push(')');
+            return Err(s);
         }
         Ok(String::from(
             "defective driver failed test.run -> install blocked, rev 2 preserved",
@@ -1269,10 +1337,10 @@ impl AcceptanceEnv {
         ];
         for (op, is_pci, subject) in denied_cases {
             let Err(msg) = self.ledger.policy().authorize(DevCaller::Llm, op, is_pci) else {
-                return Err(format!(
-                    "policy unexpectedly allowed LLM op {}",
-                    op.as_str()
-                ));
+                let mut s = String::with_capacity(48);
+                s.push_str("policy unexpectedly allowed LLM op ");
+                s.push_str(op.as_str());
+                return Err(s);
             };
             self.commit_receipt(ReceiptSpec {
                 op,
@@ -1319,7 +1387,7 @@ impl AcceptanceEnv {
         verify_uvc_probe(&self.uvc_config_desc, 2, &mut self.leaked_grants)?;
         self.registry
             .record_trial(&manifest_v2, false, true, None, String::from(detail))
-            .map_err(|e| format!("registry record_trial failed: {e:?}"))?;
+            .map_err(|e| err_dbg("registry record_trial failed: ", &e))?;
         self.commit_receipt(ReceiptSpec {
             op: DevOp::DriverTrial,
             caller: DevCaller::Llm,
@@ -1339,18 +1407,18 @@ impl AcceptanceEnv {
             200,
             core::mem::take(&mut self.uvc_config_desc),
         )
-        .map_err(|e| format!("uvc replay init failed: {e:?}"))?;
+        .map_err(|e| err_dbg("uvc replay init failed: ", &e))?;
         let mut cam_drv = UvcCameraDriver::new(9, handle);
         cam_drv
             .start(&mut uvc_dev, UvcPixelFormat::Yuy2, 64, 32)
-            .map_err(|e| format!("uvc stream start failed: {e:?}"))?;
+            .map_err(|e| err_dbg("uvc stream start failed: ", &e))?;
         let frame = make_yuy2_frame(64, 32, 0x33);
         uvc_dev.enqueue_packets(packetize_uvc_frame(&frame, 512, false, Some(50_000), None));
         let mut pool = FrameLeasePool::new(UVC_DEFAULT_LEASE_SLOTS, UVC_MAX_FRAME_BYTES)
-            .map_err(|e| format!("lease pool init failed: {e:?}"))?;
+            .map_err(|e| err_dbg("lease pool init failed: ", &e))?;
         let active_lease = cam_drv
             .poll_frame(&mut uvc_dev, &mut pool, 77, 32)
-            .map_err(|e| format!("poll_frame failed: {e:?}"))?
+            .map_err(|e| err_dbg("poll_frame failed: ", &e))?
             .ok_or_else(|| String::from("expected active frame lease before fault"))?;
         if pool.active_leases() != 1 || pool.read(active_lease.id).is_err() {
             return Err(String::from(
@@ -1377,7 +1445,7 @@ impl AcceptanceEnv {
                 ..
             } if revoked_grants >= 1 && revoked_leases == 1 => {}
             other => {
-                return Err(format!("unexpected supervisor recovery outcome: {other:?}"));
+                return Err(err_dbg("unexpected supervisor recovery outcome: ", &other));
             }
         }
         self.leaked_grants += uvc_dev.grants.active_count() + pool.active_leases();
@@ -1394,7 +1462,10 @@ impl AcceptanceEnv {
             .map_err(String::from)?;
         let restored_rev = self.registry.rollback("uvc-camera")?;
         if restored_rev != 1 {
-            return Err(format!("expected rollback to rev 1, got {restored_rev}"));
+            let mut s = String::with_capacity(48);
+            s.push_str("expected rollback to rev 1, got ");
+            crate::notices::push_u64_dec(&mut s, u64::from(restored_rev));
+            return Err(s);
         }
         let reg_bank = persist_registry_to(
             &mut self.store,
@@ -1455,12 +1526,14 @@ impl AcceptanceEnv {
             || restored_ledger.corrupt_banks != 1
             || restored_ledger.unreadable_banks != 0
         {
-            return Err(format!(
-                "unexpected reboot ledger recovery state: active={:?} corrupt={} unreadable={}",
-                restored_ledger.active_bank,
-                restored_ledger.corrupt_banks,
-                restored_ledger.unreadable_banks
-            ));
+            let mut s = String::with_capacity(96);
+            s.push_str("unexpected reboot ledger recovery state: active=");
+            let _ = write!(s, "{:?}", restored_ledger.active_bank);
+            s.push_str(" corrupt=");
+            crate::notices::push_u64_dec(&mut s, restored_ledger.corrupt_banks as u64);
+            s.push_str(" unreadable=");
+            crate::notices::push_u64_dec(&mut s, restored_ledger.unreadable_banks as u64);
+            return Err(s);
         }
         restored_ledger.ledger.verify_chain()?;
         if restored_ledger.ledger.generation() != expected_ledger_gen
@@ -1489,15 +1562,23 @@ impl AcceptanceEnv {
             ("pci-nic", 1u32),
         ];
         for (name, exp_rev) in expected_revs {
-            let manifest = restored_reg
-                .registry
-                .installed(name)
-                .ok_or_else(|| format!("missing '{name}' after model-free reboot"))?;
+            let manifest = restored_reg.registry.installed(name).ok_or_else(|| {
+                let mut s = String::with_capacity(40 + name.len());
+                s.push_str("missing '");
+                s.push_str(name);
+                s.push_str("' after model-free reboot");
+                s
+            })?;
             if manifest.revision != exp_rev {
-                return Err(format!(
-                    "driver '{name}' rebooted at rev {} (expected {exp_rev})",
-                    manifest.revision
-                ));
+                let mut s = String::with_capacity(56 + name.len());
+                s.push_str("driver '");
+                s.push_str(name);
+                s.push_str("' rebooted at rev ");
+                crate::notices::push_u64_dec(&mut s, u64::from(manifest.revision));
+                s.push_str(" (expected ");
+                crate::notices::push_u64_dec(&mut s, u64::from(exp_rev));
+                s.push(')');
+                return Err(s);
             }
             match manifest.device {
                 DeviceMatch::Sim { .. } => verify_sim_probe(manifest, &mut self.leaked_grants)?,
@@ -1515,11 +1596,13 @@ impl AcceptanceEnv {
         self.store = cold_ledger_store;
         self.ledger = restored_ledger.ledger;
         self.registry = restored_reg.registry;
-        Ok(format!(
-            "cold model-free reboot recovered CRNDEV01 gen {} & {} drivers across torn banks",
-            self.ledger.generation(),
-            self.restored_drivers
-        ))
+        let mut msg = String::with_capacity(96);
+        msg.push_str("cold model-free reboot recovered CRNDEV01 gen ");
+        crate::notices::push_u64_dec(&mut msg, self.ledger.generation());
+        msg.push_str(" & ");
+        crate::notices::push_u64_dec(&mut msg, self.restored_drivers as u64);
+        msg.push_str(" drivers across torn banks");
+        Ok(msg)
     }
 }
 
@@ -1595,36 +1678,36 @@ fn build_uvc_manifest(
 
 fn verify_sim_probe(manifest: &DriverManifest, leaked_grants: &mut usize) -> Result<(), String> {
     let mut grants =
-        GrantTable::from_manifest(manifest, false).map_err(|e| format!("grant error: {e:?}"))?;
+        GrantTable::from_manifest(manifest, false).map_err(|e| err_dbg("grant error: ", &e))?;
     let sim_handle = GrantHandle::new(0, 1);
     let irq_handle = GrantHandle::new(1, 2);
     let mut dev = SimDevice::new(SIM_DEV_ID);
 
     grants
         .authorize_sim_read(sim_handle, SIM_REG_VENDOR)
-        .map_err(|e| format!("sim read vendor denied: {e}"))?;
+        .map_err(|e| err_disp("sim read vendor denied: ", &e))?;
     if dev.read_reg(SIM_REG_VENDOR).unwrap_or(0) != SIM_VENDOR_ID {
         return Err(String::from("unexpected SimDevice vendor register"));
     }
     grants
         .authorize_sim_write(sim_handle, SIM_REG_CTRL)
-        .map_err(|e| format!("sim ctrl write denied: {e}"))?;
+        .map_err(|e| err_disp("sim ctrl write denied: ", &e))?;
     dev.write_reg(SIM_REG_CTRL, SIM_CTRL_ARM_IRQ)
-        .map_err(|e| format!("sim ctrl write failed: {e}"))?;
+        .map_err(|e| err_disp("sim ctrl write failed: ", &e))?;
     grants
         .authorize_sim_write(sim_handle, SIM_REG_CMD)
-        .map_err(|e| format!("sim cmd write denied: {e}"))?;
+        .map_err(|e| err_disp("sim cmd write denied: ", &e))?;
     dev.write_reg(SIM_REG_CMD, 0x1234_5678)
-        .map_err(|e| format!("sim cmd write failed: {e}"))?;
+        .map_err(|e| err_disp("sim cmd write failed: ", &e))?;
     grants
         .authorize_sim_read(sim_handle, SIM_REG_DATA0)
-        .map_err(|e| format!("sim data read denied: {e}"))?;
+        .map_err(|e| err_disp("sim data read denied: ", &e))?;
     if dev.read_reg(SIM_REG_DATA0).unwrap_or(0) != (0x1234_5678 ^ SIM_CMD_XOR_MASK) {
         return Err(String::from("SimDevice XOR computation mismatch"));
     }
     grants
         .authorize_irq_poll(irq_handle)
-        .map_err(|e| format!("sim irq poll denied: {e}"))?;
+        .map_err(|e| err_disp("sim irq poll denied: ", &e))?;
     if !dev.poll_irq() {
         return Err(String::from("SimDevice IRQ did not fire"));
     }
@@ -1643,11 +1726,11 @@ fn verify_sim_probe(manifest: &DriverManifest, leaked_grants: &mut usize) -> Res
 
 fn verify_hid_probe(manifest: &DriverManifest, leaked_grants: &mut usize) -> Result<(), String> {
     let mut grants =
-        GrantTable::from_manifest(manifest, false).map_err(|e| format!("grant error: {e:?}"))?;
+        GrantTable::from_manifest(manifest, false).map_err(|e| err_dbg("grant error: ", &e))?;
     let hid_handle = GrantHandle::new(0, 1);
     let (vid, pid, iface) = grants
         .authorize_hid_poll(hid_handle)
-        .map_err(|e| format!("HID poll authorization denied: {e}"))?;
+        .map_err(|e| err_disp("HID poll authorization denied: ", &e))?;
     if (vid, pid, iface) != (HID_VID, HID_PID, 0) {
         return Err(String::from("HID grant identity mismatch"));
     }
@@ -1678,11 +1761,11 @@ fn verify_hid_probe(manifest: &DriverManifest, leaked_grants: &mut usize) -> Res
 fn verify_uvc_probe(cfg: &[u8], driver_id: u64, leaked_grants: &mut usize) -> Result<(), String> {
     let (mut dev, handle, _) =
         UvcReplayDevice::new(UVC_VID, UVC_PID, 100 + driver_id, cfg.to_vec())
-            .map_err(|e| format!("UvcReplayDevice error: {e:?}"))?;
+            .map_err(|e| err_dbg("UvcReplayDevice error: ", &e))?;
     let mut drv = UvcCameraDriver::new(driver_id, handle);
     let stream = drv
         .start(&mut dev, UvcPixelFormat::Yuy2, 64, 32)
-        .map_err(|e| format!("UVC start failed: {e:?}"))?;
+        .map_err(|e| err_dbg("UVC start failed: ", &e))?;
     if stream.version != UvcVersion::V1_1 || stream.max_frame_bytes != 64 * 32 * 2 {
         return Err(String::from("unexpected UVC negotiated stream parameters"));
     }
@@ -1697,19 +1780,19 @@ fn verify_uvc_probe(cfg: &[u8], driver_id: u64, leaked_grants: &mut usize) -> Re
     let frame = make_yuy2_frame(64, 32, (driver_id as u8).wrapping_mul(17));
     dev.enqueue_packets(packetize_uvc_frame(&frame, 512, false, Some(100_000), None));
     let mut pool = FrameLeasePool::new(UVC_DEFAULT_LEASE_SLOTS, UVC_MAX_FRAME_BYTES)
-        .map_err(|e| format!("FrameLeasePool error: {e:?}"))?;
+        .map_err(|e| err_dbg("FrameLeasePool error: ", &e))?;
     let lease = drv
         .poll_frame(&mut dev, &mut pool, 42, 32)
-        .map_err(|e| format!("UVC poll_frame failed: {e:?}"))?
+        .map_err(|e| err_dbg("UVC poll_frame failed: ", &e))?
         .ok_or_else(|| String::from("UVC poll_frame returned no completed frame"))?;
     let (_, got_bytes) = pool
         .read(lease.id)
-        .map_err(|e| format!("lease read failed: {e:?}"))?;
+        .map_err(|e| err_dbg("lease read failed: ", &e))?;
     if got_bytes != frame.as_slice() {
         return Err(String::from("UVC reassembled frame payload mismatch"));
     }
     pool.release(lease.id)
-        .map_err(|e| format!("lease release failed: {e:?}"))?;
+        .map_err(|e| err_dbg("lease release failed: ", &e))?;
     let _ = dev.quiesce_and_revoke();
     let _ = pool.revoke_all();
     *leaked_grants += dev.grants.active_count() + pool.active_leases();
@@ -1737,7 +1820,7 @@ fn verify_pci_nic_probe(
         NIC_TARGET.device_id,
         NIC_MAC,
     )
-    .map_err(|e| format!("MediatedNicHost init failed: {e:?}"))?;
+    .map_err(|e| err_dbg("MediatedNicHost init failed: ", &e))?;
 
     let inactive = IommuDomainToken::inactive(
         DRIVER_PCI_DOMID,
@@ -1762,14 +1845,14 @@ fn verify_pci_nic_probe(
         DRIVER_DMA_IOVA_BASE,
         NIC_DMA_BUDGET,
     )
-    .map_err(|e| format!("bind_active failed: {e:?}"))?;
+    .map_err(|e| err_dbg("bind_active failed: ", &e))?;
     let mut now = 2_000_000u64;
     let bundle = host
         .attach_driver(1, manifest, iommu, now)
-        .map_err(|e| format!("NIC attach failed: {e:?}"))?;
+        .map_err(|e| err_dbg("NIC attach failed: ", &e))?;
     let (rx_lease, tx_lease) = host
         .allocate_ring_leases(1, bundle.dma_handle, 16, DEFAULT_MTU)
-        .map_err(|e| format!("NIC ring allocation failed: {e:?}"))?;
+        .map_err(|e| err_dbg("NIC ring allocation failed: ", &e))?;
     host.configure_link(
         1,
         bundle.mmio_handle,
@@ -1778,7 +1861,7 @@ fn verify_pci_nic_probe(
         TX_OFFLOAD_IPV4_CSUM,
         true,
     )
-    .map_err(|e| format!("NIC configure_link failed: {e:?}"))?;
+    .map_err(|e| err_dbg("NIC configure_link failed: ", &e))?;
 
     if host
         .poll_napi(
@@ -1797,7 +1880,7 @@ fn verify_pci_nic_probe(
     }
 
     let mut frame = build_test_ethernet_frame(NIC_MAC, NIC_MAC, 0x0800, &[0u8; 46])
-        .map_err(|e| format!("frame build failed: {e:?}"))?;
+        .map_err(|e| err_dbg("frame build failed: ", &e))?;
     for i in 0..16usize {
         let rx_iova = rx_lease
             .slot_iova(i % rx_lease.info().desc_count)
@@ -1816,7 +1899,7 @@ fn verify_pci_nic_probe(
                 status_flags: 0,
             },
         )
-        .map_err(|e| format!("post_rx failed: {e:?}"))?;
+        .map_err(|e| err_dbg("post_rx failed: ", &e))?;
         frame[ETH_HEADER_LEN..].fill(i as u8);
         host.submit_tx_descriptor(
             1,
@@ -1831,7 +1914,7 @@ fn verify_pci_nic_probe(
             &frame,
             now,
         )
-        .map_err(|e| format!("submit_tx failed: {e:?}"))?;
+        .map_err(|e| err_dbg("submit_tx failed: ", &e))?;
         now += 1_000;
         let poll = host
             .poll_napi(
@@ -1842,7 +1925,7 @@ fn verify_pci_nic_probe(
                 MAX_NAPI_POLL_BUDGET,
                 now,
             )
-            .map_err(|e| format!("poll_napi failed: {e:?}"))?;
+            .map_err(|e| err_dbg("poll_napi failed: ", &e))?;
         if poll.tx_completed != 1 || poll.rx_packets.len() != 1 || poll.rx_packets[0].bytes != frame
         {
             return Err(String::from("PCI NIC loopback parity mismatch"));
@@ -1895,10 +1978,10 @@ fn sample_uvc_config() -> Vec<u8> {
 
 fn make_yuy2_frame(width: u16, height: u16, seed: u8) -> Vec<u8> {
     let len = usize::from(width) * usize::from(height) * 2;
-    let mut out = vec![0u8; len];
+    let mut out = Vec::with_capacity(len);
     let mut r = 0u8;
-    for slot in &mut out {
-        *slot = seed.wrapping_add(r);
+    for _ in 0..len {
+        out.push(seed.wrapping_add(r));
         r += 1;
         if r == 251 {
             r = 0;
@@ -1907,15 +1990,22 @@ fn make_yuy2_frame(width: u16, height: u16, seed: u8) -> Vec<u8> {
     out
 }
 
-/// Writes `ACCEPTANCE_TASK_COUNT` digest tag directly into `out` with zero intermediate heap allocs.
-pub fn acceptance_suite_tag_into(out: &mut String) {
+/// Appends `ACCEPTANCE_TASK_COUNT` digest tag directly into `out` without clearing `out`.
+pub fn append_acceptance_suite_tag_into(out: &mut String) {
     let digest: [u8; 32] = Sha256::digest(b"CRANOS_TRACK_F_STAGE_5_ACCEPTANCE_V1").into();
-    hex_encode_32_into(&digest, out);
+    append_hex_32_into(&digest, out);
+}
+
+/// Clears `out` and writes `ACCEPTANCE_TASK_COUNT` digest tag directly into `out` with zero
+/// intermediate heap allocs.
+pub fn acceptance_suite_tag_into(out: &mut String) {
+    out.clear();
+    append_acceptance_suite_tag_into(out);
 }
 
 /// Formats `ACCEPTANCE_TASK_COUNT` and a deterministic digest tag (used by external verification).
 pub fn acceptance_suite_tag() -> String {
     let mut out = String::with_capacity(64);
-    acceptance_suite_tag_into(&mut out);
+    append_acceptance_suite_tag_into(&mut out);
     out
 }

@@ -17,12 +17,13 @@
 
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    format,
     string::String,
     vec,
     vec::Vec,
 };
+use core::borrow::Borrow;
 use core::cmp::Ordering;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
@@ -399,11 +400,13 @@ impl SandboxBuildDirectives {
         self.envs.clear();
 
         if raw.len() > limits.max_directive_bytes {
-            return Err(BuildGraphError::SandboxPolicyViolation(format!(
-                "build.rs directive stream ({} B) exceeds limit ({} B)",
-                raw.len(),
-                limits.max_directive_bytes
-            )));
+            let mut s = String::with_capacity(64);
+            s.push_str("build.rs directive stream (");
+            crate::notices::push_u64_dec(&mut s, raw.len() as u64);
+            s.push_str(" B) exceeds limit (");
+            crate::notices::push_u64_dec(&mut s, limits.max_directive_bytes as u64);
+            s.push_str(" B)");
+            return Err(BuildGraphError::SandboxPolicyViolation(s));
         }
 
         for line in raw.lines() {
@@ -441,10 +444,10 @@ impl SandboxBuildDirectives {
                     }
                     Err(idx) => {
                         if self.envs.len() >= limits.max_envs {
-                            return Err(BuildGraphError::SandboxPolicyViolation(format!(
-                                "cargo:rustc-env count exceeds limit {}",
-                                limits.max_envs
-                            )));
+                            let mut s = String::with_capacity(48);
+                            s.push_str("cargo:rustc-env count exceeds limit ");
+                            crate::notices::push_u64_dec(&mut s, limits.max_envs as u64);
+                            return Err(BuildGraphError::SandboxPolicyViolation(s));
                         }
                         let (mut ks, mut vs) = if env_pool_len > 0 {
                             env_pool_len -= 1;
@@ -485,9 +488,11 @@ impl SandboxBuildDirectives {
                     )));
                 }
             } else {
-                return Err(BuildGraphError::SandboxPolicyViolation(format!(
-                    "unsupported or unsafe build.rs directive 'cargo:{rest}'"
-                )));
+                let mut s = String::with_capacity(48 + rest.len());
+                s.push_str("unsupported or unsafe build.rs directive 'cargo:");
+                s.push_str(rest);
+                s.push('\'');
+                return Err(BuildGraphError::SandboxPolicyViolation(s));
             }
         }
 
@@ -530,6 +535,23 @@ impl ArtifactFingerprint {
         buf
     }
 
+    /// Appends the 64-char lowercase hex fingerprint directly into `out` without clearing `out`
+    /// or invoking `core::fmt`.
+    #[inline]
+    pub fn append_hex_into(self, out: &mut String) {
+        let buf = self.to_hex_array();
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            out.push_str(s);
+        }
+    }
+
+    /// Clears `out` and writes the 64-char lowercase hex fingerprint directly into `out`.
+    #[inline]
+    pub fn write_hex_into(self, out: &mut String) {
+        out.clear();
+        self.append_hex_into(out);
+    }
+
     /// Writes the 64-char lowercase hex fingerprint directly into `out` without allocating.
     pub fn write_hex(self, out: &mut impl core::fmt::Write) {
         let buf = self.to_hex_array();
@@ -541,8 +563,68 @@ impl ArtifactFingerprint {
     /// Formats the 256-bit fingerprint as lowercase hex.
     pub fn to_hex(self) -> String {
         let mut out = String::with_capacity(64);
-        self.write_hex(&mut out);
+        self.append_hex_into(&mut out);
         out
+    }
+}
+
+trait UnitKeyLookup {
+    fn key_parts(&self) -> (&str, &str, BuildPlane, bool);
+}
+
+impl UnitKeyLookup for BuildUnitKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, &str, BuildPlane, bool) {
+        (
+            self.package.name.as_str(),
+            self.package.version.as_str(),
+            self.plane,
+            self.is_build_script,
+        )
+    }
+}
+
+struct BorrowedUnitKey<'a>(&'a PackageId, BuildPlane, bool);
+
+impl UnitKeyLookup for BorrowedUnitKey<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, &str, BuildPlane, bool) {
+        (
+            self.0.name.as_str(),
+            self.0.version.as_str(),
+            self.1,
+            self.2,
+        )
+    }
+}
+
+impl PartialEq for dyn UnitKeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn UnitKeyLookup + '_ {}
+
+impl PartialOrd for dyn UnitKeyLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn UnitKeyLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key_parts().cmp(&other.key_parts())
+    }
+}
+
+impl<'a> Borrow<dyn UnitKeyLookup + 'a> for BuildUnitKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn UnitKeyLookup + 'a) {
+        self
     }
 }
 
@@ -564,18 +646,15 @@ pub struct ResolvedBuildGraph {
 }
 
 impl ResolvedBuildGraph {
-    /// Looks up a resolved compilation unit by `(package, plane)`.
+    /// Looks up a resolved compilation unit by `(package, plane)` with zero heap allocations.
     pub fn unit(
         &self,
         pkg: &PackageId,
         plane: BuildPlane,
         is_build_script: bool,
     ) -> Option<&ResolvedUnit> {
-        self.units.get(&BuildUnitKey {
-            package: pkg.clone(),
-            plane,
-            is_build_script,
-        })
+        let key = BorrowedUnitKey(pkg, plane, is_build_script);
+        self.units.get(&key as &dyn UnitKeyLookup)
     }
 }
 
@@ -606,16 +685,19 @@ impl WorkspaceGraph {
             )));
         }
         if self.packages.contains_key(&spec.id) {
-            return Err(BuildGraphError::DuplicatePackage(format!(
-                "{}@{}",
-                spec.id.name, spec.id.version
+            return Err(BuildGraphError::DuplicatePackage(fmt_at_pair(
+                &spec.id.name,
+                &spec.id.version,
             )));
         }
         if spec.has_build_script && spec.build_script_sha256.is_none() {
-            return Err(BuildGraphError::SandboxPolicyViolation(format!(
-                "package {}@{} declares build script without SHA-256 pin",
-                spec.id.name, spec.id.version
-            )));
+            let mut s = String::with_capacity(56 + spec.id.name.len() + spec.id.version.len());
+            s.push_str("package ");
+            s.push_str(&spec.id.name);
+            s.push('@');
+            s.push_str(&spec.id.version);
+            s.push_str(" declares build script without SHA-256 pin");
+            return Err(BuildGraphError::SandboxPolicyViolation(s));
         }
         self.packages.insert(spec.id.clone(), spec);
         Ok(())
@@ -628,9 +710,9 @@ impl WorkspaceGraph {
         new_sha256: [u8; 32],
     ) -> Result<(), BuildGraphError> {
         let Some(spec) = self.packages.get_mut(pkg) else {
-            return Err(BuildGraphError::MissingPackage(format!(
-                "{}@{}",
-                pkg.name, pkg.version
+            return Err(BuildGraphError::MissingPackage(fmt_at_pair(
+                &pkg.name,
+                &pkg.version,
             )));
         };
         spec.source_tree_sha256 = new_sha256;
@@ -664,20 +746,22 @@ impl WorkspaceGraph {
         scratch.reset(specs);
 
         let Some(root_idx) = scratch.find_pkg_idx(specs, &request.root) else {
-            return Err(BuildGraphError::MissingPackage(format!(
-                "{}@{}",
-                request.root.name, request.root.version
+            return Err(BuildGraphError::MissingPackage(fmt_at_pair(
+                &request.root.name,
+                &request.root.version,
             )));
         };
         let root_spec = specs[root_idx as usize].expect("bounded package index");
         self.validate_all_packages(specs, scratch)?;
 
         if request.root_plane.is_target() && root_spec.proc_macro {
-            return Err(BuildGraphError::HostTargetLeak(format!(
-                "proc-macro crate {} cannot be resolved on target plane {}",
-                root_spec.id.name,
-                request.root_plane.as_str()
-            )));
+            let plane_s = request.root_plane.as_str();
+            let mut s = String::with_capacity(48 + root_spec.id.name.len() + plane_s.len());
+            s.push_str("proc-macro crate ");
+            s.push_str(&root_spec.id.name);
+            s.push_str(" cannot be resolved on target plane ");
+            s.push_str(plane_s);
+            return Err(BuildGraphError::HostTargetLeak(s));
         }
 
         let root_unit = scratch.ensure_unit(root_idx, request.root_plane, false);
@@ -1541,23 +1625,21 @@ impl ResolveScratch {
                 let mut cycle = Vec::with_capacity(self.dfs_stack.len() + 1);
                 for &idx in &self.dfs_stack {
                     let n = &self.nodes[idx as usize];
-                    cycle.push(format!(
-                        "{}@{}",
-                        specs[n.pkg_idx as usize]
+                    cycle.push(fmt_at_pair(
+                        &specs[n.pkg_idx as usize]
                             .expect("bounded package index")
                             .id
                             .name,
-                        n.plane.as_str()
+                        n.plane.as_str(),
                     ));
                 }
                 let cyc_n = &self.nodes[cycle_node as usize];
-                cycle.push(format!(
-                    "{}@{}",
-                    specs[cyc_n.pkg_idx as usize]
+                cycle.push(fmt_at_pair(
+                    &specs[cyc_n.pkg_idx as usize]
                         .expect("bounded package index")
                         .id
                         .name,
-                    cyc_n.plane.as_str()
+                    cyc_n.plane.as_str(),
                 ));
                 return Err(BuildGraphError::DependencyCycle(cycle));
             }
@@ -2116,6 +2198,7 @@ pub fn plan_execution_waves(
     let mut fingerprints = vec![ArtifactFingerprint([0; 32]); n];
     let mut waves = Vec::with_capacity(wave_count);
     let mut build_order = Vec::with_capacity(n);
+    let mut dep_order: Vec<(usize, usize)> = Vec::new();
     let mut cache_hits = 0usize;
     let mut rebuilds = 0usize;
 
@@ -2147,9 +2230,29 @@ pub fn plan_execution_waves(
             };
 
             let dep_idxs = &dep_indices[dep_starts[idx]..dep_starts[idx + 1]];
+            dep_order.clear();
+            for (local_i, &dep_idx) in dep_idxs.iter().enumerate() {
+                dep_order.push((local_i, dep_idx));
+            }
+            if dep_order.len() > 1 {
+                dep_order.sort_unstable_by(|&(la, da), &(lb, db)| {
+                    let (alias_a, key_a) = &unit.deps[la];
+                    let (alias_b, key_b) = &unit.deps[lb];
+                    cmp_dep_label_parts(
+                        alias_a,
+                        &key_a.package.name,
+                        key_a.plane.as_str(),
+                        alias_b,
+                        &key_b.package.name,
+                        key_b.plane.as_str(),
+                    )
+                    .then_with(|| fingerprints[da].cmp(&fingerprints[db]))
+                });
+            }
             let mut dep_fps: Vec<(String, ArtifactFingerprint)> =
-                Vec::with_capacity(unit.deps.len());
-            for ((alias, dep_key), &dep_idx) in unit.deps.iter().zip(dep_idxs) {
+                Vec::with_capacity(dep_order.len());
+            for &(local_i, dep_idx) in &dep_order {
+                let (alias, dep_key) = &unit.deps[local_i];
                 let dfp = fingerprints[dep_idx];
                 let plane_s = dep_key.plane.as_str();
                 let mut label = String::with_capacity(
@@ -2162,7 +2265,6 @@ pub fn plan_execution_waves(
                 label.push_str(plane_s);
                 dep_fps.push((label, dfp));
             }
-            dep_fps.sort();
 
             let fp = compute_unit_fingerprint(unit, triple, rustflags, env, &dep_fps, bs_sha);
             fingerprints[idx] = fp;
@@ -2300,9 +2402,9 @@ impl IncrementalArtifactCache {
     ) -> Result<(), BuildGraphError> {
         let actual: [u8; 32] = Sha256::digest(&payload).into();
         if actual != expected_sha256 {
-            return Err(BuildGraphError::CorruptCacheEntry(format!(
-                "artifact digest mismatch on insert for {}",
-                fp.to_hex()
+            return Err(BuildGraphError::CorruptCacheEntry(err_cache_fp(
+                "artifact digest mismatch on insert for ",
+                fp,
             )));
         }
         if payload.len() > self.max_total_bytes {
@@ -2372,9 +2474,9 @@ impl IncrementalArtifactCache {
         };
         let actual: [u8; 32] = Sha256::digest(&slot.artifact.payload).into();
         if actual != slot.artifact.artifact_sha256 {
-            return Err(BuildGraphError::CorruptCacheEntry(format!(
-                "corrupt payload detected in cache for {}",
-                fp.to_hex()
+            return Err(BuildGraphError::CorruptCacheEntry(err_cache_fp(
+                "corrupt payload detected in cache for ",
+                fp,
             )));
         }
         Ok(Some(&slot.artifact))
@@ -2436,8 +2538,8 @@ pub struct BuildGraphSelftestReport {
 }
 
 impl BuildGraphSelftestReport {
-    /// Writes the selftest report as JSON directly into `out`.
-    pub fn write_json_into(&self, out: &mut String) {
+    /// Appends the selftest report as JSON directly into `out` without clearing `out`.
+    pub fn append_json_into(&self, out: &mut String) {
         out.push_str("{\"ok\":");
         out.push_str(if self.ok { "true" } else { "false" });
         out.push_str(",\"total_checks\":");
@@ -2459,10 +2561,15 @@ impl BuildGraphSelftestReport {
         out.push_str("\"}\n");
     }
 
+    /// Writes the selftest report as JSON directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        self.append_json_into(out);
+    }
+
     /// Formats the selftest report cleanly as JSON.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(224 + self.detail.len());
-        self.write_json_into(&mut out);
+        self.append_json_into(&mut out);
         out
     }
 }
@@ -2499,14 +2606,14 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
             .with_feature("std", &[])
             .with_feature("no_std", &[]),
     )
-    .map_err(|e| format!("add shared failed: {e:?}"))?;
+    .map_err(|e| err_dbg("add shared failed: ", &e))?;
 
     ws.add_package(
         PackageSpec::new(macro_id.clone(), [0x22; 32])
             .as_proc_macro(true)
             .with_dep(DependencySpec::required(shared_id.clone(), DepKind::Normal)),
     )
-    .map_err(|e| format!("add macro failed: {e:?}"))?;
+    .map_err(|e| err_dbg("add macro failed: ", &e))?;
 
     ws.add_package(
         PackageSpec::new(rt_id.clone(), [0x33; 32])
@@ -2517,7 +2624,7 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
                     .with_features(&["no_std"]),
             ),
     )
-    .map_err(|e| format!("add rt failed: {e:?}"))?;
+    .map_err(|e| err_dbg("add rt failed: ", &e))?;
 
     ws.add_package(
         PackageSpec::new(kernel_id.clone(), [0x55; 32])
@@ -2527,7 +2634,7 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
                 DepKind::ProcMacro,
             )),
     )
-    .map_err(|e| format!("add kernel failed: {e:?}"))?;
+    .map_err(|e| err_dbg("add kernel failed: ", &e))?;
 
     let req = BuildRequest {
         root: kernel_id,
@@ -2538,7 +2645,7 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
     let mut scratch = ResolveScratch::new();
     let graph = ws
         .resolve_with_scratch(&req, &mut scratch)
-        .map_err(|e| format!("resolve failed: {e:?}"))?;
+        .map_err(|e| err_dbg("resolve failed: ", &e))?;
 
     // Check 1: host/target plane isolation on `shared-geom`.
     let shared_host = graph
@@ -2556,12 +2663,12 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
     // Check 2: sandbox directive parse & network/escape rejection.
     ProcMacroPolicyEnvelope::default()
         .validate()
-        .map_err(|e| format!("policy validate: {e:?}"))?;
+        .map_err(|e| err_dbg("policy validate: ", &e))?;
     let bs_dir = SandboxBuildDirectives::parse_stdout(
         "cargo:rustc-cfg=feature_x\ncargo:rustc-env=CRANOS_GEN=1\ncargo:rerun-if-changed=src/gen.rs\n",
         &SandboxPolicyLimits::default(),
     )
-    .map_err(|e| format!("valid sandbox parse failed: {e:?}"))?;
+    .map_err(|e| err_dbg("valid sandbox parse failed: ", &e))?;
     let mut bs_map = BTreeMap::new();
     bs_map.insert(rt_id.clone(), bs_dir);
 
@@ -2574,28 +2681,30 @@ fn run_selftest_inner() -> Result<BuildGraphSelftestReport, String> {
     // Check 3: populate cache, then edit target leaf `cranos-rt` and verify host proc-macro hits cache!
     let env = BuildEnvironment::default();
     let plan1 = plan_execution_waves(&graph, &env, None, &bs_map)
-        .map_err(|e| format!("plan1 failed: {e:?}"))?;
+        .map_err(|e| err_dbg("plan1 failed: ", &e))?;
     let mut cache = IncrementalArtifactCache::new(64, 4 * 1024 * 1024);
     for u in &plan1.build_order {
         let hex_arr = u.fingerprint.to_hex_array();
         let sha: [u8; 32] = Sha256::digest(hex_arr).into();
         cache
             .insert(u.fingerprint, sha, hex_arr.to_vec())
-            .map_err(|e| format!("cache insert: {e:?}"))?;
+            .map_err(|e| err_dbg("cache insert: ", &e))?;
     }
 
     ws.update_source_sha256(&rt_id, [0x99; 32])
-        .map_err(|e| format!("source update: {e:?}"))?;
+        .map_err(|e| err_dbg("source update: ", &e))?;
     let graph2 = ws
         .resolve_with_scratch(&req, &mut scratch)
-        .map_err(|e| format!("resolve2: {e:?}"))?;
+        .map_err(|e| err_dbg("resolve2: ", &e))?;
     let plan2 = plan_execution_waves(&graph2, &env, Some(&cache), &bs_map)
-        .map_err(|e| format!("plan2: {e:?}"))?;
+        .map_err(|e| err_dbg("plan2: ", &e))?;
     if plan2.cache_hits == 0 || plan2.rebuilds != 2 {
-        return Err(format!(
-            "unexpected incremental counts hits={} rebuilds={}",
-            plan2.cache_hits, plan2.rebuilds
-        ));
+        let mut s = String::with_capacity(64);
+        s.push_str("unexpected incremental counts hits=");
+        crate::notices::push_u64_dec(&mut s, plan2.cache_hits as u64);
+        s.push_str(" rebuilds=");
+        crate::notices::push_u64_dec(&mut s, plan2.rebuilds as u64);
+        return Err(s);
     }
 
     // Check 4: dependency cycle detection.
@@ -2661,9 +2770,11 @@ fn insert_sorted_unique_str_pooled(
 ) -> Result<(), BuildGraphError> {
     if let Err(idx) = list.binary_search_by(|s| s.as_str().cmp(val)) {
         if list.len() >= limit {
-            return Err(BuildGraphError::SandboxPolicyViolation(format!(
-                "{kind} count exceeds limit {limit}"
-            )));
+            let mut s = String::with_capacity(kind.len() + 32);
+            s.push_str(kind);
+            s.push_str(" count exceeds limit ");
+            crate::notices::push_u64_dec(&mut s, limit as u64);
+            return Err(BuildGraphError::SandboxPolicyViolation(s));
         }
         let mut s = if *pool_len > 0 {
             *pool_len -= 1;
@@ -2783,8 +2894,10 @@ fn validate_cfg_expr(cfg: &str) -> Result<(), BuildGraphError> {
         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'"' | b'(' | b')' | b',')
     });
     if !ok || cfg.contains("--") || cfg.contains(';') {
-        return Err(BuildGraphError::SandboxPolicyViolation(format!(
-            "unsafe cargo:rustc-cfg expression '{cfg}'"
+        return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+            "unsafe cargo:rustc-cfg expression '",
+            cfg,
+            "'",
         )));
     }
     Ok(())
@@ -2795,8 +2908,10 @@ fn validate_env_pair(key: &str, val: &str) -> Result<(), BuildGraphError> {
         || key.len() > 96
         || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(BuildGraphError::SandboxPolicyViolation(format!(
-            "invalid cargo:rustc-env key '{key}'"
+        return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+            "invalid cargo:rustc-env key '",
+            key,
+            "'",
         )));
     }
     const FORBIDDEN_ENVS: [&str; 8] = [
@@ -2813,13 +2928,17 @@ fn validate_env_pair(key: &str, val: &str) -> Result<(), BuildGraphError> {
         .iter()
         .any(|bad| key.eq_ignore_ascii_case(bad))
     {
-        return Err(BuildGraphError::SandboxPolicyViolation(format!(
-            "forbidden sandbox environment override '{key}'"
+        return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+            "forbidden sandbox environment override '",
+            key,
+            "'",
         )));
     }
     if val.len() > 4096 || val.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
-        return Err(BuildGraphError::SandboxPolicyViolation(format!(
-            "unsafe cargo:rustc-env value for '{key}'"
+        return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+            "unsafe cargo:rustc-env value for '",
+            key,
+            "'",
         )));
     }
     Ok(())
@@ -2838,14 +2957,18 @@ fn validate_in_store_path<'a>(
         || p.contains(':')
         || p.contains('\0')
     {
-        return Err(BuildGraphError::SandboxPolicyViolation(format!(
-            "path escapes sandbox store: '{raw}'"
+        return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+            "path escapes sandbox store: '",
+            raw,
+            "'",
         )));
     }
     for seg in p.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(BuildGraphError::SandboxPolicyViolation(format!(
-                "path traversal or empty segment rejected: '{raw}'"
+            return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+                "path traversal or empty segment rejected: '",
+                raw,
+                "'",
             )));
         }
     }
@@ -2854,11 +2977,51 @@ fn validate_in_store_path<'a>(
             .iter()
             .any(|pref| p.starts_with(pref.as_str()))
     {
-        return Err(BuildGraphError::SandboxPolicyViolation(format!(
-            "path '{p}' outside allowed store prefixes"
+        return Err(BuildGraphError::SandboxPolicyViolation(err_quoted(
+            "path '",
+            p,
+            "' outside allowed store prefixes",
         )));
     }
     Ok(p)
+}
+
+#[cold]
+#[inline(never)]
+fn fmt_at_pair(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + 1 + b.len());
+    s.push_str(a);
+    s.push('@');
+    s.push_str(b);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_quoted(prefix: &str, middle: &str, suffix: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + middle.len() + suffix.len());
+    s.push_str(prefix);
+    s.push_str(middle);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_cache_fp(prefix: &str, fp: ArtifactFingerprint) -> String {
+    let mut s = String::with_capacity(prefix.len() + 64);
+    s.push_str(prefix);
+    fp.append_hex_into(&mut s);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_dbg(prefix: &str, err: &dyn fmt::Debug) -> String {
+    let mut s = String::with_capacity(prefix.len() + 48);
+    s.push_str(prefix);
+    let _ = write!(s, "{err:?}");
+    s
 }
 
 const fn plane_sort_rank(plane: BuildPlane) -> u8 {

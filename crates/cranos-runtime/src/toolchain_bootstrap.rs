@@ -3,10 +3,9 @@
 //! and 3-generation transactional toolchain rollback (`Recovery` / `Stable` / `Candidate`)
 //! persisted via a CRC32-authenticated two-bank ledger (`CRNBST01`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use sha2::{Digest, Sha256};
 
@@ -243,6 +242,165 @@ impl BootstrapError {
             Self::MissingVerificationReceipt { .. } => "missing_verification_receipt",
             Self::GenerationOverflow => "generation_overflow",
             Self::CorruptLedger(_) => "corrupt_ledger",
+        }
+    }
+
+    /// Appends the human-readable diagnostic message into `out` without clearing `out` or invoking
+    /// `core::fmt` formatting machinery.
+    pub fn append_display_into(&self, out: &mut String) {
+        self.append_with_sink(out, usize::MAX, false);
+    }
+
+    fn append_with_sink(&self, out: &mut String, max_len: usize, sanitize_ascii: bool) {
+        let push_s = |out: &mut String, s: &str| {
+            if sanitize_ascii {
+                push_trunc_ascii_str(out, max_len, s);
+            } else {
+                out.push_str(s);
+            }
+        };
+        let push_hex = |out: &mut String, h: &[u8; 32]| {
+            let arr = crate::dev_loop::hex_encode_32_to_array(h);
+            let s = core::str::from_utf8(&arr).unwrap_or("");
+            if sanitize_ascii {
+                push_trunc_ascii_str(out, max_len, s);
+            } else {
+                out.push_str(s);
+            }
+        };
+        let push_opt_hex = |out: &mut String, opt: Option<[u8; 32]>| match opt {
+            Some(h) => push_hex(out, &h),
+            None => push_s(out, "none"),
+        };
+        let push_i32 = |out: &mut String, v: i32| {
+            if sanitize_ascii {
+                push_trunc_ascii_i32(out, max_len, v);
+            } else {
+                push_i32_dec(out, v);
+            }
+        };
+        match self {
+            Self::InvalidField { field, reason } => {
+                push_s(out, "invalid field '");
+                push_s(out, field);
+                push_s(out, "': ");
+                push_s(out, reason);
+            }
+            Self::StageOrderMismatch { expected, actual } => {
+                push_s(out, "stage order mismatch: expected ");
+                push_s(out, expected.as_str());
+                push_s(out, ", got ");
+                push_s(out, actual.as_str());
+            }
+            Self::BrokenParentLinkage {
+                stage,
+                expected,
+                actual,
+            } => {
+                push_s(out, stage.as_str());
+                push_s(out, " parent compiler mismatch: expected ");
+                push_hex(out, expected);
+                push_s(out, ", got ");
+                push_opt_hex(out, *actual);
+            }
+            Self::InputClosureMismatch { field } => {
+                push_s(out, "bootstrap input closure mismatch on '");
+                push_s(out, field);
+                push_s(out, "'");
+            }
+            Self::CompilerEquivalenceMismatch { stage_b, stage_c } => {
+                push_s(out, "A->B->C compiler equivalence failed: StageB ");
+                push_hex(out, stage_b);
+                push_s(out, " != StageC ");
+                push_hex(out, stage_c);
+            }
+            Self::ArtifactEquivalenceMismatch { stage_b, stage_c } => {
+                push_s(out, "A->B->C built artifact equivalence failed: StageB ");
+                push_hex(out, stage_b);
+                push_s(out, " != StageC ");
+                push_hex(out, stage_c);
+            }
+            Self::KernelEquivalenceMismatch { stage_b, stage_c } => {
+                push_s(out, "A->B->C built kernel equivalence failed: StageB ");
+                push_opt_hex(out, *stage_b);
+                push_s(out, " != StageC ");
+                push_opt_hex(out, *stage_c);
+            }
+            Self::InvalidDifferentialCorpus { reason } => {
+                push_s(out, "invalid differential corpus: ");
+                push_s(out, reason);
+            }
+            Self::DuplicateDifferentialCase { name } => {
+                push_s(out, "duplicate differential test case '");
+                push_s(out, name);
+                push_s(out, "'");
+            }
+            Self::ReferenceCompilerMismatch {
+                case,
+                expected,
+                actual,
+            } => {
+                push_s(out, "differential case '");
+                push_s(out, case);
+                push_s(out, "' reference rustc ");
+                push_hex(out, actual);
+                push_s(out, " != pinned ");
+                push_hex(out, expected);
+            }
+            Self::DifferentialMismatch {
+                case,
+                reference_output,
+                candidate_output,
+                reference_exit_code,
+                candidate_exit_code,
+            } => {
+                push_s(out, "differential mismatch on '");
+                push_s(out, case);
+                push_s(out, "': ref=(");
+                push_hex(out, reference_output);
+                push_s(out, ", exit=");
+                push_i32(out, *reference_exit_code);
+                push_s(out, ") != cand=(");
+                push_hex(out, candidate_output);
+                push_s(out, ", exit=");
+                push_i32(out, *candidate_exit_code);
+                push_s(out, ")");
+            }
+            Self::RecoveryNotInitialized => {
+                push_s(out, "immutable recovery toolchain seed is not initialized");
+            }
+            Self::RecoveryImmutable => {
+                push_s(
+                    out,
+                    "factory recovery toolchain seed is immutable once initialized",
+                );
+            }
+            Self::NoCandidateStaged => {
+                push_s(out, "no verified candidate toolchain is staged");
+            }
+            Self::CandidateNotVerified => {
+                push_s(
+                    out,
+                    "staged candidate lacks passing A->B->C and differential verification",
+                );
+            }
+            Self::PromotionHashMismatch { expected, actual } => {
+                push_s(out, "promotion provenance hash mismatch: requested ");
+                push_hex(out, expected);
+                push_s(out, ", staged ");
+                push_hex(out, actual);
+            }
+            Self::MissingVerificationReceipt { provenance_hash } => {
+                push_s(out, "no passing verification receipt bound to provenance ");
+                push_hex(out, provenance_hash);
+            }
+            Self::GenerationOverflow => {
+                push_s(out, "bootstrap ledger generation overflow");
+            }
+            Self::CorruptLedger(msg) => {
+                push_s(out, "corrupt bootstrap ledger: ");
+                push_s(out, msg);
+            }
         }
     }
 }
@@ -508,12 +666,12 @@ impl DifferentialCorpus {
             });
         }
         if self.cases.len() > MAX_DIFF_CASES {
-            return Err(BootstrapError::InvalidDifferentialCorpus {
-                reason: format!(
-                    "differential corpus count {} exceeds limit {MAX_DIFF_CASES}",
-                    self.cases.len()
-                ),
-            });
+            let mut reason = String::with_capacity(64);
+            reason.push_str("differential corpus count ");
+            crate::notices::push_u64_dec(&mut reason, self.cases.len() as u64);
+            reason.push_str(" exceeds limit ");
+            crate::notices::push_u64_dec(&mut reason, MAX_DIFF_CASES as u64);
+            return Err(BootstrapError::InvalidDifferentialCorpus { reason });
         }
         let mut seen = [""; MAX_DIFF_CASES];
         let mut h = Sha256::new();
@@ -1079,21 +1237,31 @@ impl ToolchainBootstrapStore {
         recovery.generation = 0;
         let prov = recovery.provenance_hash;
         let compiler = recovery.compiler_sha256;
-        let mut detail = String::with_capacity(MAX_TEXT_LEN.min(64));
-        let _ = write!(
-            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
-            "initialized recovery seed ({})",
-            recovery.target_triple
-        );
         self.recovery = Some(recovery);
         self.active_slot = ToolchainSlot::Recovery;
-        Ok(self.push_receipt_owned(
-            timestamp_ns,
-            BootstrapAction::InitializeRecovery,
-            true,
-            Some(prov),
-            Some(compiler),
-            detail,
+        let target_triple = self
+            .recovery
+            .as_ref()
+            .map_or("", |r| r.target_triple.as_str());
+        // Copy short target triple onto stack so `push_receipt_with` can mutably borrow `self`.
+        let mut triple_buf = [0u8; MAX_TARGET_LEN];
+        let triple_len = target_triple.len().min(MAX_TARGET_LEN);
+        triple_buf[..triple_len].copy_from_slice(&target_triple.as_bytes()[..triple_len]);
+        let triple_str = core::str::from_utf8(&triple_buf[..triple_len]).unwrap_or("");
+        Ok(self.push_receipt_with(
+            ReceiptDraft {
+                timestamp_ns,
+                action: BootstrapAction::InitializeRecovery,
+                ok: true,
+                provenance_hash: Some(prov),
+                compiler_sha256: Some(compiler),
+                detail_cap: MAX_TEXT_LEN.min(64),
+            },
+            |detail| {
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, "initialized recovery seed (");
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, triple_str);
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, ")");
+            },
         ))
     }
 
@@ -1113,20 +1281,23 @@ impl ToolchainBootstrapStore {
             .checked_add(1)
             .ok_or(BootstrapError::GenerationOverflow)?;
         let record = ToolchainRecord::from_verdict(candidate_gen, &verdict);
-        let mut detail = String::with_capacity(64);
-        let _ = write!(
-            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
-            "verified A->B->C gen={candidate_gen} diff_cases={}",
-            verdict.differential_case_count
-        );
+        let diff_cases = verdict.differential_case_count;
         self.candidate = Some(record);
-        let receipt = self.push_receipt_owned(
-            timestamp_ns,
-            BootstrapAction::StageCandidate,
-            true,
-            Some(verdict.candidate_provenance_hash),
-            Some(verdict.compiler_sha256),
-            detail,
+        let receipt = self.push_receipt_with(
+            ReceiptDraft {
+                timestamp_ns,
+                action: BootstrapAction::StageCandidate,
+                ok: true,
+                provenance_hash: Some(verdict.candidate_provenance_hash),
+                compiler_sha256: Some(verdict.compiler_sha256),
+                detail_cap: 64,
+            },
+            |detail| {
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, "verified A->B->C gen=");
+                push_trunc_ascii_u64(detail, MAX_TEXT_LEN, candidate_gen);
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, " diff_cases=");
+                push_trunc_ascii_u64(detail, MAX_TEXT_LEN, u64::from(diff_cases));
+            },
         );
         Ok((verdict, receipt))
     }
@@ -1140,19 +1311,20 @@ impl ToolchainBootstrapStore {
         error: &BootstrapError,
         timestamp_ns: u64,
     ) -> &BootstrapReceipt {
-        let mut detail = String::with_capacity(MAX_TEXT_LEN.min(128));
-        let _ = write!(
-            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
-            "{}: {error}",
-            error.code()
-        );
-        self.push_receipt_owned(
-            timestamp_ns,
-            BootstrapAction::VerifyCandidateFailed,
-            false,
-            provenance_hash,
-            compiler_sha256,
-            detail,
+        self.push_receipt_with(
+            ReceiptDraft {
+                timestamp_ns,
+                action: BootstrapAction::VerifyCandidateFailed,
+                ok: false,
+                provenance_hash,
+                compiler_sha256,
+                detail_cap: MAX_TEXT_LEN.min(128),
+            },
+            |detail| {
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, error.code());
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, ": ");
+                error.append_with_sink(detail, MAX_TEXT_LEN, true);
+            },
         )
     }
 
@@ -1207,18 +1379,19 @@ impl ToolchainBootstrapStore {
         self.toolchain_generation = next_gen;
         self.active_slot = ToolchainSlot::Stable;
 
-        let mut detail = String::with_capacity(48);
-        let _ = write!(
-            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
-            "promoted candidate to stable gen={next_gen}"
-        );
-        self.push_receipt_owned(
-            timestamp_ns,
-            BootstrapAction::PromoteCandidate,
-            true,
-            Some(prov),
-            Some(compiler),
-            detail,
+        self.push_receipt_with(
+            ReceiptDraft {
+                timestamp_ns,
+                action: BootstrapAction::PromoteCandidate,
+                ok: true,
+                provenance_hash: Some(prov),
+                compiler_sha256: Some(compiler),
+                detail_cap: 48,
+            },
+            |detail| {
+                push_trunc_ascii_str(detail, MAX_TEXT_LEN, "promoted candidate to stable gen=");
+                push_trunc_ascii_u64(detail, MAX_TEXT_LEN, next_gen);
+            },
         );
         let stable_ref = self.stable.as_ref().unwrap();
         let receipt_ref = self.receipts.last().unwrap();
@@ -1258,11 +1431,20 @@ impl ToolchainBootstrapStore {
             let prov = active.map(|r| r.provenance_hash);
             let compiler = active.map(|r| r.compiler_sha256);
             let cap = (prefix.len() + reason_trimmed.len().min(MAX_TEXT_LEN / 2)).min(MAX_TEXT_LEN);
-            let mut detail = String::with_capacity(cap);
-            detail.push_str(prefix);
-            write_sanitized_reason(&mut detail, reason_trimmed, MAX_TEXT_LEN / 2);
-            let receipt =
-                self.push_receipt_owned(timestamp_ns, action, true, prov, compiler, detail);
+            let receipt = self.push_receipt_with(
+                ReceiptDraft {
+                    timestamp_ns,
+                    action,
+                    ok: true,
+                    provenance_hash: prov,
+                    compiler_sha256: compiler,
+                    detail_cap: cap,
+                },
+                |detail| {
+                    detail.push_str(prefix);
+                    write_sanitized_reason(detail, reason_trimmed, MAX_TEXT_LEN / 2);
+                },
+            );
             return Ok((slot, receipt));
         }
 
@@ -1273,16 +1455,19 @@ impl ToolchainBootstrapStore {
             let active = self.recovery.as_ref();
             let prov = active.map(|r| r.provenance_hash);
             let compiler = active.map(|r| r.compiler_sha256);
-            let mut detail = String::with_capacity(MAX_TEXT_LEN.min(64));
-            detail.push_str("already on immutable recovery: ");
-            write_sanitized_reason(&mut detail, reason_trimmed, MAX_TEXT_LEN / 2);
-            let receipt = self.push_receipt_owned(
-                timestamp_ns,
-                BootstrapAction::RollbackToRecovery,
-                true,
-                prov,
-                compiler,
-                detail,
+            let receipt = self.push_receipt_with(
+                ReceiptDraft {
+                    timestamp_ns,
+                    action: BootstrapAction::RollbackToRecovery,
+                    ok: true,
+                    provenance_hash: prov,
+                    compiler_sha256: compiler,
+                    detail_cap: MAX_TEXT_LEN.min(64),
+                },
+                |detail| {
+                    detail.push_str("already on immutable recovery: ");
+                    write_sanitized_reason(detail, reason_trimmed, MAX_TEXT_LEN / 2);
+                },
             );
             Ok((ToolchainSlot::Recovery, receipt))
         }
@@ -1305,16 +1490,19 @@ impl ToolchainBootstrapStore {
         let rec = self.recovery.as_ref().unwrap();
         let prov = Some(rec.provenance_hash);
         let compiler = Some(rec.compiler_sha256);
-        let mut detail = String::with_capacity(MAX_TEXT_LEN.min(64));
-        detail.push_str("invalidated stable -> recovery: ");
-        write_sanitized_reason(&mut detail, reason_trimmed, MAX_TEXT_LEN / 2);
-        let receipt = self.push_receipt_owned(
-            timestamp_ns,
-            BootstrapAction::InvalidateStable,
-            true,
-            prov,
-            compiler,
-            detail,
+        let receipt = self.push_receipt_with(
+            ReceiptDraft {
+                timestamp_ns,
+                action: BootstrapAction::InvalidateStable,
+                ok: true,
+                provenance_hash: prov,
+                compiler_sha256: compiler,
+                detail_cap: MAX_TEXT_LEN.min(64),
+            },
+            |detail| {
+                detail.push_str("invalidated stable -> recovery: ");
+                write_sanitized_reason(detail, reason_trimmed, MAX_TEXT_LEN / 2);
+            },
         );
         Ok((ToolchainSlot::Recovery, receipt))
     }
@@ -1359,22 +1547,22 @@ impl ToolchainBootstrapStore {
             .ok_or(BootstrapError::GenerationOverflow)?;
         for r in &self.receipts {
             if r.id != expected_id {
-                return Err(BootstrapError::CorruptLedger(format!(
-                    "receipt id gap: expected {expected_id}, got {}",
-                    r.id
+                return Err(BootstrapError::CorruptLedger(err_receipt_id_gap(
+                    expected_id,
+                    r.id,
                 )));
             }
             if !hashes_equal(&r.prev_hash, &expected_prev) {
-                return Err(BootstrapError::CorruptLedger(format!(
-                    "receipt {} prev_hash mismatch",
-                    r.id
+                return Err(BootstrapError::CorruptLedger(err_receipt_tag(
+                    r.id,
+                    " prev_hash mismatch",
                 )));
             }
             let computed = r.compute_entry_hash();
             if !hashes_equal(&r.entry_hash, &computed) {
-                return Err(BootstrapError::CorruptLedger(format!(
-                    "receipt {} entry_hash tampered",
-                    r.id
+                return Err(BootstrapError::CorruptLedger(err_receipt_tag(
+                    r.id,
+                    " entry_hash tampered",
                 )));
             }
             expected_prev = r.entry_hash;
@@ -1383,9 +1571,9 @@ impl ToolchainBootstrapStore {
                 .ok_or(BootstrapError::GenerationOverflow)?;
         }
         if self.next_receipt_id != expected_id {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "next_receipt_id {} != expected {expected_id}",
-                self.next_receipt_id
+            return Err(BootstrapError::CorruptLedger(err_next_receipt_mismatch(
+                self.next_receipt_id,
+                expected_id,
             )));
         }
         Ok(())
@@ -1420,8 +1608,8 @@ impl ToolchainBootstrapStore {
         self.verify_integrity()?;
         let exact_len = self.encoded_byte_len();
         if exact_len > MAX_BOOTSTRAP_STORE_BYTES {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "encoded bootstrap ledger ({exact_len} B) exceeds {MAX_BOOTSTRAP_STORE_BYTES} B limit"
+            return Err(BootstrapError::CorruptLedger(err_encoded_len_exceeded(
+                exact_len,
             )));
         }
         out.clear();
@@ -1529,8 +1717,8 @@ impl ToolchainBootstrapStore {
         }
         let version = cur.u32()?;
         if version != BOOTSTRAP_STORE_VERSION {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "unsupported bootstrap ledger version {version}"
+            return Err(BootstrapError::CorruptLedger(err_unsupported_version(
+                version,
             )));
         }
         let ledger_generation = cur.u64()?;
@@ -1552,8 +1740,8 @@ impl ToolchainBootstrapStore {
         read_opt_record_into(&mut cur, &mut self.candidate)?;
         let receipt_count = cur.u32()? as usize;
         if receipt_count > MAX_RECEIPTS {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "receipt count {receipt_count} exceeds {MAX_RECEIPTS}"
+            return Err(BootstrapError::CorruptLedger(err_receipt_count_exceeded(
+                receipt_count,
             )));
         }
         self.ledger_generation = ledger_generation;
@@ -1643,14 +1831,10 @@ impl ToolchainBootstrapStore {
         Ok(store)
     }
 
-    fn push_receipt_owned(
+    fn push_receipt_with(
         &mut self,
-        timestamp_ns: u64,
-        action: BootstrapAction,
-        ok: bool,
-        provenance_hash: Option<[u8; 32]>,
-        compiler_sha256: Option<[u8; 32]>,
-        detail: String,
+        draft: ReceiptDraft,
+        fill_detail: impl FnOnce(&mut String),
     ) -> &BootstrapReceipt {
         let prev_hash = self
             .receipts
@@ -1663,25 +1847,28 @@ impl ToolchainBootstrapStore {
             self.chain_anchor_id = reused.id;
             self.chain_anchor_hash = reused.entry_hash;
             reused.id = id;
-            reused.timestamp_ns = timestamp_ns;
-            reused.action = action;
+            reused.timestamp_ns = draft.timestamp_ns;
+            reused.action = draft.action;
             reused.resulting_slot = self.active_slot;
-            reused.ok = ok;
-            reused.provenance_hash = provenance_hash;
-            reused.compiler_sha256 = compiler_sha256;
-            reused.detail = detail;
+            reused.ok = draft.ok;
+            reused.provenance_hash = draft.provenance_hash;
+            reused.compiler_sha256 = draft.compiler_sha256;
+            reused.detail.clear();
+            fill_detail(&mut reused.detail);
             reused.prev_hash = prev_hash;
             reused.entry_hash = reused.compute_entry_hash();
             self.receipts.push(reused);
         } else {
+            let mut detail = String::with_capacity(draft.detail_cap);
+            fill_detail(&mut detail);
             let mut receipt = BootstrapReceipt {
                 id,
-                timestamp_ns,
-                action,
+                timestamp_ns: draft.timestamp_ns,
+                action: draft.action,
                 resulting_slot: self.active_slot,
-                ok,
-                provenance_hash,
-                compiler_sha256,
+                ok: draft.ok,
+                provenance_hash: draft.provenance_hash,
+                compiler_sha256: draft.compiler_sha256,
                 detail,
                 prev_hash,
                 entry_hash: ZERO_HASH,
@@ -1691,6 +1878,15 @@ impl ToolchainBootstrapStore {
         }
         self.receipts.last().unwrap()
     }
+}
+
+struct ReceiptDraft {
+    timestamp_ns: u64,
+    action: BootstrapAction,
+    ok: bool,
+    provenance_hash: Option<[u8; 32]>,
+    compiler_sha256: Option<[u8; 32]>,
+    detail_cap: usize,
 }
 
 /// Abstract two-bank persistent I/O backend for [`ToolchainBootstrapStore`].
@@ -1763,13 +1959,27 @@ pub fn restore_store_from<IO: BootstrapStoreIo>(io: &IO) -> RestoredBootstrapSto
                 }
                 Err(err) => {
                     corrupt_banks += 1;
-                    warnings.push(format!("bank {bank} ({path}) invalid: {err}"));
+                    let mut w = String::with_capacity(64 + path.len());
+                    w.push_str("bank ");
+                    crate::notices::push_u64_dec(&mut w, bank as u64);
+                    w.push_str(" (");
+                    w.push_str(path);
+                    w.push_str(") invalid: ");
+                    err.append_display_into(&mut w);
+                    warnings.push(w);
                 }
             },
             Ok(None) => {}
             Err(err) => {
                 unreadable_banks += 1;
-                warnings.push(format!("bank {bank} ({path}) read failed: {err}"));
+                let mut w = String::with_capacity(32 + path.len() + err.len());
+                w.push_str("bank ");
+                crate::notices::push_u64_dec(&mut w, bank as u64);
+                w.push_str(" (");
+                w.push_str(path);
+                w.push_str(") read failed: ");
+                w.push_str(&err);
+                warnings.push(w);
             }
         }
     }
@@ -1812,10 +2022,14 @@ pub fn commit_store_to_with_buf<IO: BootstrapStoreIo>(
             Ok(Some(bytes)) => match verify_encoded_meta(&bytes) {
                 Ok(prev_meta) => {
                     if prev_meta.ledger_generation != expected_prev_gen {
-                        return Err(BootstrapPersistError::AbortedClean(format!(
-                            "active bank {prev_bank} generation {} != expected {expected_prev_gen}",
-                            prev_meta.ledger_generation
-                        )));
+                        let mut s = String::with_capacity(72);
+                        s.push_str("active bank ");
+                        crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                        s.push_str(" generation ");
+                        crate::notices::push_u64_dec(&mut s, prev_meta.ledger_generation);
+                        s.push_str(" != expected ");
+                        crate::notices::push_u64_dec(&mut s, expected_prev_gen);
+                        return Err(BootstrapPersistError::AbortedClean(s));
                     }
                     if !recovery_bytes_compatible(
                         prev_meta.recovery_bytes,
@@ -1827,20 +2041,28 @@ pub fn commit_store_to_with_buf<IO: BootstrapStoreIo>(
                     }
                 }
                 Err(err) => {
-                    return Err(BootstrapPersistError::AbortedClean(format!(
-                        "active bank {prev_bank} preflight decode failed: {err}"
-                    )));
+                    let mut s = String::with_capacity(80);
+                    s.push_str("active bank ");
+                    crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                    s.push_str(" preflight decode failed: ");
+                    err.append_display_into(&mut s);
+                    return Err(BootstrapPersistError::AbortedClean(s));
                 }
             },
             Ok(None) => {
-                return Err(BootstrapPersistError::AbortedClean(format!(
-                    "active bank {prev_bank} missing during preflight"
-                )));
+                let mut s = String::with_capacity(48);
+                s.push_str("active bank ");
+                crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                s.push_str(" missing during preflight");
+                return Err(BootstrapPersistError::AbortedClean(s));
             }
             Err(err) => {
-                return Err(BootstrapPersistError::AbortedClean(format!(
-                    "active bank {prev_bank} preflight read failed: {err}"
-                )));
+                let mut s = String::with_capacity(48 + err.len());
+                s.push_str("active bank ");
+                crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                s.push_str(" preflight read failed: ");
+                s.push_str(&err);
+                return Err(BootstrapPersistError::AbortedClean(s));
             }
         }
     }
@@ -1851,17 +2073,24 @@ pub fn commit_store_to_with_buf<IO: BootstrapStoreIo>(
             if let Ok(parsed) = verify_encoded_meta(&existing)
                 && parsed.ledger_generation > expected_prev_gen
             {
-                return Err(BootstrapPersistError::AbortedClean(format!(
-                    "destination bank {target_bank} holds newer generation {} > {}",
-                    parsed.ledger_generation, expected_prev_gen
-                )));
+                let mut s = String::with_capacity(80);
+                s.push_str("destination bank ");
+                crate::notices::push_u64_dec(&mut s, target_bank as u64);
+                s.push_str(" holds newer generation ");
+                crate::notices::push_u64_dec(&mut s, parsed.ledger_generation);
+                s.push_str(" > ");
+                crate::notices::push_u64_dec(&mut s, expected_prev_gen);
+                return Err(BootstrapPersistError::AbortedClean(s));
             }
         }
         Ok(None) => {}
         Err(err) => {
-            return Err(BootstrapPersistError::AbortedClean(format!(
-                "destination bank {target_bank} preflight read failed: {err}"
-            )));
+            let mut s = String::with_capacity(56 + err.len());
+            s.push_str("destination bank ");
+            crate::notices::push_u64_dec(&mut s, target_bank as u64);
+            s.push_str(" preflight read failed: ");
+            s.push_str(&err);
+            return Err(BootstrapPersistError::AbortedClean(s));
         }
     }
 
@@ -1870,7 +2099,11 @@ pub fn commit_store_to_with_buf<IO: BootstrapStoreIo>(
     })?;
     staged
         .encode_with_generation_into(next_gen, encode_buf)
-        .map_err(|e| BootstrapPersistError::AbortedClean(format!("{e}")))?;
+        .map_err(|e| {
+            let mut s = String::with_capacity(64);
+            e.append_display_into(&mut s);
+            BootstrapPersistError::AbortedClean(s)
+        })?;
 
     let ctx = ReconcileCtx {
         target_bank,
@@ -1882,30 +2115,38 @@ pub fn commit_store_to_with_buf<IO: BootstrapStoreIo>(
     };
 
     if let Err(write_err) = io.write_bank(target_path, encode_buf) {
-        return reconcile_after_write(
-            io,
-            &ctx,
-            format!("write to {target_path} failed: {write_err}"),
-        );
+        let mut cause = String::with_capacity(24 + target_path.len() + write_err.len());
+        cause.push_str("write to ");
+        cause.push_str(target_path);
+        cause.push_str(" failed: ");
+        cause.push_str(&write_err);
+        return reconcile_after_write(io, &ctx, cause);
     }
 
     match io.read_bank(target_path) {
         Ok(Some(read_back)) if read_back == *encode_buf => Ok((target_bank, next_gen)),
-        Ok(Some(_)) => reconcile_after_write(
-            io,
-            &ctx,
-            format!("destination bank {target_path} readback mismatch"),
-        ),
-        Ok(None) => reconcile_after_write(
-            io,
-            &ctx,
-            format!("destination bank {target_path} missing on readback"),
-        ),
-        Err(read_err) => reconcile_after_write(
-            io,
-            &ctx,
-            format!("destination bank {target_path} readback failed: {read_err}"),
-        ),
+        Ok(Some(_)) => {
+            let mut cause = String::with_capacity(40 + target_path.len());
+            cause.push_str("destination bank ");
+            cause.push_str(target_path);
+            cause.push_str(" readback mismatch");
+            reconcile_after_write(io, &ctx, cause)
+        }
+        Ok(None) => {
+            let mut cause = String::with_capacity(44 + target_path.len());
+            cause.push_str("destination bank ");
+            cause.push_str(target_path);
+            cause.push_str(" missing on readback");
+            reconcile_after_write(io, &ctx, cause)
+        }
+        Err(read_err) => {
+            let mut cause = String::with_capacity(40 + target_path.len() + read_err.len());
+            cause.push_str("destination bank ");
+            cause.push_str(target_path);
+            cause.push_str(" readback failed: ");
+            cause.push_str(&read_err);
+            reconcile_after_write(io, &ctx, cause)
+        }
     }
 }
 
@@ -1951,10 +2192,15 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
                 return Ok((target_bank, next_gen));
             }
             if parsed.ledger_generation > expected_prev_gen {
-                return Err(BootstrapPersistError::Ambiguous(format!(
-                    "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {next_gen}",
-                    parsed.ledger_generation
-                )));
+                let mut s = String::with_capacity(cause.len() + 80);
+                s.push_str(&cause);
+                s.push_str("; reconciliation found unexpected bank ");
+                crate::notices::push_u64_dec(&mut s, target_bank as u64);
+                s.push_str(" generation ");
+                crate::notices::push_u64_dec(&mut s, parsed.ledger_generation);
+                s.push_str(" != ");
+                crate::notices::push_u64_dec(&mut s, next_gen);
+                return Err(BootstrapPersistError::Ambiguous(s));
             }
         }
     }
@@ -1968,9 +2214,11 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
         Err(_) => false,
     };
     if !target_cleanly_not_committed {
-        return Err(BootstrapPersistError::Ambiguous(format!(
-            "{cause}; reconciliation could not verify target bank {target_bank}"
-        )));
+        let mut s = String::with_capacity(cause.len() + 64);
+        s.push_str(&cause);
+        s.push_str("; reconciliation could not verify target bank ");
+        crate::notices::push_u64_dec(&mut s, target_bank as u64);
+        return Err(BootstrapPersistError::Ambiguous(s));
     }
 
     match active_bank {
@@ -1981,20 +2229,44 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
                     Ok(parsed) if parsed.ledger_generation == expected_prev_gen => {
                         Err(BootstrapPersistError::AbortedClean(cause))
                     }
-                    Ok(parsed) => Err(BootstrapPersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} generation {} != expected {expected_prev_gen}",
-                        parsed.ledger_generation
-                    ))),
-                    Err(err) => Err(BootstrapPersistError::Ambiguous(format!(
-                        "{cause}; prior bank {prev_bank} invalid during reconciliation: {err}"
-                    ))),
+                    Ok(parsed) => {
+                        let mut s = String::with_capacity(cause.len() + 80);
+                        s.push_str(&cause);
+                        s.push_str("; prior bank ");
+                        crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                        s.push_str(" generation ");
+                        crate::notices::push_u64_dec(&mut s, parsed.ledger_generation);
+                        s.push_str(" != expected ");
+                        crate::notices::push_u64_dec(&mut s, expected_prev_gen);
+                        Err(BootstrapPersistError::Ambiguous(s))
+                    }
+                    Err(err) => {
+                        let mut s = String::with_capacity(cause.len() + 96);
+                        s.push_str(&cause);
+                        s.push_str("; prior bank ");
+                        crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                        s.push_str(" invalid during reconciliation: ");
+                        err.append_display_into(&mut s);
+                        Err(BootstrapPersistError::Ambiguous(s))
+                    }
                 },
-                Ok(None) => Err(BootstrapPersistError::Ambiguous(format!(
-                    "{cause}; prior bank {prev_bank} missing during reconciliation"
-                ))),
-                Err(err) => Err(BootstrapPersistError::Ambiguous(format!(
-                    "{cause}; prior bank {prev_bank} unreadable during reconciliation: {err}"
-                ))),
+                Ok(None) => {
+                    let mut s = String::with_capacity(cause.len() + 56);
+                    s.push_str(&cause);
+                    s.push_str("; prior bank ");
+                    crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                    s.push_str(" missing during reconciliation");
+                    Err(BootstrapPersistError::Ambiguous(s))
+                }
+                Err(err) => {
+                    let mut s = String::with_capacity(cause.len() + 64 + err.len());
+                    s.push_str(&cause);
+                    s.push_str("; prior bank ");
+                    crate::notices::push_u64_dec(&mut s, prev_bank as u64);
+                    s.push_str(" unreadable during reconciliation: ");
+                    s.push_str(&err);
+                    Err(BootstrapPersistError::Ambiguous(s))
+                }
             }
         }
         None => {
@@ -2006,14 +2278,25 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
                     Ok(parsed) if parsed.ledger_generation <= expected_prev_gen => {
                         Err(BootstrapPersistError::AbortedClean(cause))
                     }
-                    Ok(parsed) => Err(BootstrapPersistError::Ambiguous(format!(
-                        "{cause}; sibling bank {other_bank} holds unexpected generation {}",
-                        parsed.ledger_generation
-                    ))),
+                    Ok(parsed) => {
+                        let mut s = String::with_capacity(cause.len() + 72);
+                        s.push_str(&cause);
+                        s.push_str("; sibling bank ");
+                        crate::notices::push_u64_dec(&mut s, other_bank as u64);
+                        s.push_str(" holds unexpected generation ");
+                        crate::notices::push_u64_dec(&mut s, parsed.ledger_generation);
+                        Err(BootstrapPersistError::Ambiguous(s))
+                    }
                 },
-                Err(err) => Err(BootstrapPersistError::Ambiguous(format!(
-                    "{cause}; sibling bank {other_bank} unreadable during reconciliation: {err}"
-                ))),
+                Err(err) => {
+                    let mut s = String::with_capacity(cause.len() + 64 + err.len());
+                    s.push_str(&cause);
+                    s.push_str("; sibling bank ");
+                    crate::notices::push_u64_dec(&mut s, other_bank as u64);
+                    s.push_str(" unreadable during reconciliation: ");
+                    s.push_str(&err);
+                    Err(BootstrapPersistError::Ambiguous(s))
+                }
             }
         }
     }
@@ -2211,8 +2494,8 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
     }
     let version = cur.u32()?;
     if version != BOOTSTRAP_STORE_VERSION {
-        return Err(BootstrapError::CorruptLedger(format!(
-            "unsupported bootstrap ledger version {version}"
+        return Err(BootstrapError::CorruptLedger(err_unsupported_version(
+            version,
         )));
     }
     let ledger_generation = cur.u64()?;
@@ -2243,8 +2526,8 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
 
     let receipt_count = cur.u32()? as usize;
     if receipt_count > MAX_RECEIPTS {
-        return Err(BootstrapError::CorruptLedger(format!(
-            "receipt count {receipt_count} exceeds {MAX_RECEIPTS}"
+        return Err(BootstrapError::CorruptLedger(err_receipt_count_exceeded(
+            receipt_count,
         )));
     }
     if chain_anchor_id == 0 && !hashes_equal(&chain_anchor_hash, &ZERO_HASH) {
@@ -2278,13 +2561,15 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
         let entry_hash = cur.hash32()?;
 
         if id != expected_id {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "receipt id gap: expected {expected_id}, got {id}"
+            return Err(BootstrapError::CorruptLedger(err_receipt_id_gap(
+                expected_id,
+                id,
             )));
         }
         if !hashes_equal(&prev_hash, &expected_prev) {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "receipt {id} prev_hash mismatch"
+            return Err(BootstrapError::CorruptLedger(err_receipt_tag(
+                id,
+                " prev_hash mismatch",
             )));
         }
         let computed = compute_receipt_entry_hash(&ReceiptHashFields {
@@ -2299,8 +2584,9 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
             prev_hash,
         });
         if !hashes_equal(&entry_hash, &computed) {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "receipt {id} entry_hash tampered"
+            return Err(BootstrapError::CorruptLedger(err_receipt_tag(
+                id,
+                " entry_hash tampered",
             )));
         }
         expected_prev = entry_hash;
@@ -2314,8 +2600,9 @@ fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
         )));
     }
     if next_receipt_id != expected_id {
-        return Err(BootstrapError::CorruptLedger(format!(
-            "next_receipt_id {next_receipt_id} != expected {expected_id}"
+        return Err(BootstrapError::CorruptLedger(err_next_receipt_mismatch(
+            next_receipt_id,
+            expected_id,
         )));
     }
 
@@ -2359,10 +2646,12 @@ fn validate_ascii_field(
         });
     }
     if value.len() > max_len {
-        return Err(BootstrapError::InvalidField {
-            field,
-            reason: format!("length {} exceeds limit {max_len}", value.len()),
-        });
+        let mut reason = String::with_capacity(48);
+        reason.push_str("length ");
+        crate::notices::push_u64_dec(&mut reason, value.len() as u64);
+        reason.push_str(" exceeds limit ");
+        crate::notices::push_u64_dec(&mut reason, max_len as u64);
+        return Err(BootstrapError::InvalidField { field, reason });
     }
     if !value.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         return Err(BootstrapError::InvalidField {
@@ -2373,23 +2662,124 @@ fn validate_ascii_field(
     Ok(())
 }
 
-struct TruncatedAsciiWriter<'a>(&'a mut String, usize);
-
-impl fmt::Write for TruncatedAsciiWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for &b in s.as_bytes() {
-            if self.0.len() >= self.1 {
-                break;
-            }
-            let ch = if (0x20..=0x7E).contains(&b) {
-                b as char
-            } else {
-                '?'
-            };
-            self.0.push(ch);
-        }
-        Ok(())
+fn push_trunc_ascii_str(out: &mut String, max_len: usize, s: &str) {
+    let rem = max_len.saturating_sub(out.len());
+    if rem == 0 {
+        return;
     }
+    let bytes = s.as_bytes();
+    let take = bytes.len().min(rem);
+    let slice = &bytes[..take];
+    if slice.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        // Every byte is printable ASCII (valid UTF-8).
+        out.push_str(core::str::from_utf8(slice).unwrap_or(""));
+        return;
+    }
+    for &b in slice {
+        let ch = if (0x20..=0x7E).contains(&b) {
+            b as char
+        } else {
+            '?'
+        };
+        out.push(ch);
+    }
+}
+
+fn push_u64_stack(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    if v == 0 {
+        buf[19] = b'0';
+        return core::str::from_utf8(&buf[19..]).unwrap_or("0");
+    }
+    let mut pos = 20usize;
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+fn push_trunc_ascii_u64(out: &mut String, max_len: usize, val: u64) {
+    let mut buf = [0u8; 20];
+    push_trunc_ascii_str(out, max_len, push_u64_stack(val, &mut buf));
+}
+
+fn push_i32_dec(out: &mut String, val: i32) {
+    if val < 0 {
+        out.push('-');
+    }
+    crate::notices::push_u64_dec(out, u64::from(val.unsigned_abs()));
+}
+
+fn push_trunc_ascii_i32(out: &mut String, max_len: usize, val: i32) {
+    if val < 0 {
+        push_trunc_ascii_str(out, max_len, "-");
+    }
+    push_trunc_ascii_u64(out, max_len, u64::from(val.unsigned_abs()));
+}
+
+#[cold]
+#[inline(never)]
+fn err_receipt_id_gap(expected_id: u64, got_id: u64) -> String {
+    let mut s = String::with_capacity(64);
+    s.push_str("receipt id gap: expected ");
+    crate::notices::push_u64_dec(&mut s, expected_id);
+    s.push_str(", got ");
+    crate::notices::push_u64_dec(&mut s, got_id);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_receipt_tag(id: u64, suffix: &str) -> String {
+    let mut s = String::with_capacity(32 + suffix.len());
+    s.push_str("receipt ");
+    crate::notices::push_u64_dec(&mut s, id);
+    s.push_str(suffix);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_next_receipt_mismatch(next_id: u64, expected_id: u64) -> String {
+    let mut s = String::with_capacity(64);
+    s.push_str("next_receipt_id ");
+    crate::notices::push_u64_dec(&mut s, next_id);
+    s.push_str(" != expected ");
+    crate::notices::push_u64_dec(&mut s, expected_id);
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_encoded_len_exceeded(exact_len: usize) -> String {
+    let mut s = String::with_capacity(72);
+    s.push_str("encoded bootstrap ledger (");
+    crate::notices::push_u64_dec(&mut s, exact_len as u64);
+    s.push_str(" B) exceeds ");
+    crate::notices::push_u64_dec(&mut s, MAX_BOOTSTRAP_STORE_BYTES as u64);
+    s.push_str(" B limit");
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_unsupported_version(version: u32) -> String {
+    let mut s = String::with_capacity(56);
+    s.push_str("unsupported bootstrap ledger version ");
+    crate::notices::push_u64_dec(&mut s, u64::from(version));
+    s
+}
+
+#[cold]
+#[inline(never)]
+fn err_receipt_count_exceeded(receipt_count: usize) -> String {
+    let mut s = String::with_capacity(48);
+    s.push_str("receipt count ");
+    crate::notices::push_u64_dec(&mut s, receipt_count as u64);
+    s.push_str(" exceeds ");
+    crate::notices::push_u64_dec(&mut s, MAX_RECEIPTS as u64);
+    s
 }
 
 fn clean_detail_slice(raw: &str) -> &str {
@@ -2626,9 +3016,12 @@ impl<'a> Cursor<'a> {
     fn str_slice(&mut self, max_len: usize) -> Result<&'a str, BootstrapError> {
         let len = usize::from(self.u16()?);
         if len > max_len {
-            return Err(BootstrapError::CorruptLedger(format!(
-                "bootstrap ledger string len {len} > {max_len}"
-            )));
+            let mut s = String::with_capacity(56);
+            s.push_str("bootstrap ledger string len ");
+            crate::notices::push_u64_dec(&mut s, len as u64);
+            s.push_str(" > ");
+            crate::notices::push_u64_dec(&mut s, max_len as u64);
+            return Err(BootstrapError::CorruptLedger(s));
         }
         let bytes = self.take(len)?;
         core::str::from_utf8(bytes).map_err(|_| {

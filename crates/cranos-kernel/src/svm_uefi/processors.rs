@@ -389,6 +389,8 @@ pub(super) struct PooledRun<'a> {
     run: SpinMutex<Run<'a>>,
     all: Processors,
     host_xsave: Option<HostXsaveCaps>,
+    tsc_hz: u64,
+    start: Arc<StartRecord>,
     stop: AtomicBool,
     pub(super) ended: AtomicBool,
 }
@@ -397,12 +399,14 @@ pub(super) struct PooledRun<'a> {
 unsafe impl Sync for PooledRun<'_> {}
 
 impl<'a> PooledRun<'a> {
-    pub(super) fn new(run: Run<'a>, all: Processors) -> Self {
+    pub(super) fn new(run: Run<'a>, all: Processors, start: Arc<StartRecord>) -> Self {
         for count in [&LOCK_WAITS, &LOCK_WAIT_TICKS, &LONGEST_LOCK_WAIT_TICKS] {
             count.store(0, Ordering::Relaxed);
         }
         Self {
             host_xsave: run.guest.host_xsave,
+            tsc_hz: run.guest.tsc_hz,
+            start,
             run: SpinMutex::new(run),
             all,
             stop: AtomicBool::new(false),
@@ -431,11 +435,38 @@ impl<'a> PooledRun<'a> {
         LOCK_WAITS.fetch_add(1, Ordering::Relaxed);
         LOCK_WAIT_TICKS.fetch_add(ticks, Ordering::Relaxed);
         LONGEST_LOCK_WAIT_TICKS.fetch_max(ticks, Ordering::Relaxed);
+        self.start.part(Part::Lock, || self.ns(ticks));
         run
     }
 
+    fn ns(&self, ticks: u64) -> u64 {
+        ticks.saturating_mul(1000) / (self.tsc_hz / 1_000_000).max(1)
+    }
+
+    fn ns_since(&self, began: u64) -> u64 {
+        // SAFETY: the instruction only reads the clock of this processor.
+        self.ns(unsafe { _rdtsc() }.saturating_sub(began))
+    }
+
     pub(super) fn step(&self, id: usize, core: &mut Turn) -> Slice {
+        // SAFETY: see above.
+        let began = unsafe { _rdtsc() };
+        let slice = self.work(id, core);
+        self.start.ran(self.ns_since(began));
+        if matches!(slice, Slice::Rest { .. }) {
+            self.start.sleeps(id as u8, cpu::now_nanos);
+        }
+        slice
+    }
+
+    fn work(&self, id: usize, core: &mut Turn) -> Slice {
         let mut came = CameFrom::Outside;
+        let mut stopped: Option<(Stop, u64)> = None;
+        let answered = |stopped: &mut Option<(Stop, u64)>| {
+            if let Some((stop, left)) = stopped.take() {
+                self.start.answered(stop, self.ns_since(left));
+            }
+        };
         loop {
             let mut run = self.lock();
             let slice = run.go_on(&self.all, id, core, came);
@@ -459,17 +490,30 @@ impl<'a> PooledRun<'a> {
                 svm_smp::wake_processor(UEFI_SLOT, other);
             }
             if let Some(mut fetch) = fetch {
+                answered(&mut stopped);
                 fetch.read();
+                self.start.mark(Step::Read, cpu::now_nanos);
+                self.start
+                    .read(fetch.piece.bytes.len() as u64, fetch.took_ns);
                 self.lock().guest.disk.bring(fetch);
                 came = CameFrom::Disk;
                 continue;
             }
+            answered(&mut stopped);
             if let Some(slice) = slice {
                 return slice;
             }
             // SAFETY: this core runs the processor, and `before` made it ready.
-            unsafe {
+            let (p, entered) = unsafe {
                 let p = self.all.at(id);
+                let event = || {
+                    Some(rd_u64(p.vmcb, VMCB_EVENTINJ))
+                        .filter(|event| event & (1 << 31) != 0)
+                        .map(|event| event as u8)
+                };
+                self.start.mark(Step::Runs, cpu::now_nanos);
+                self.start.works(id as u8, event, cpu::now_nanos);
+                let entered = _rdtsc();
                 run_vmrun_with_state(
                     p.vmcb,
                     core.host_vmcb_pa,
@@ -480,8 +524,22 @@ impl<'a> PooledRun<'a> {
                     p.xcr0,
                 );
                 wr_u8(p.vmcb, VMCB_TLB_CONTROL, 0);
-            }
+                (p, entered)
+            };
             self.all.left(id);
+            if !self.start.is_over() {
+                // SAFETY: the memory of the processor stays until the end of the guest.
+                let (left, code, address) = unsafe {
+                    (
+                        _rdtsc(),
+                        rd_u64(p.vmcb, VMCB_EXITCODE),
+                        rd_u64(p.vmcb, VMCB_EXITINFO2),
+                    )
+                };
+                self.start
+                    .part(Part::Inside, || self.ns(left.saturating_sub(entered)));
+                stopped = Some((Stop::of(code, address, p.regs.rcx as u32), left));
+            }
         }
     }
 }

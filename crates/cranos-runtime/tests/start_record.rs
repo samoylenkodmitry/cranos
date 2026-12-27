@@ -129,3 +129,29 @@ fn a_guest_without_a_person_who_waits_has_no_record() {
     start.mark(Step::Picture, || 5 * MS);
     assert_eq!((start.line(), start.stops()), (None, None));
 }
+
+#[test]
+fn a_start_in_another_system_names_only_what_happened() {
+    let start = StartRecord::of_other_system(500 * MS);
+    assert!(start.mark(Step::Runs, || 540 * MS));
+    start.works(0, || None, || 540 * MS);
+    assert!(start.mark(Step::Told, || 560 * MS));
+    start.part(Part::Inside, || MS);
+    start.part(Part::Lock, || 3 * MS);
+    start.part(Part::Lock, || 4 * MS);
+    start.sleeps(0, || 600 * MS);
+    // Linux would call them the timer and a device.
+    start.works(0, || Some(0xEC), || 640 * MS);
+    start.sleeps(0, || 700 * MS);
+    start.works(0, || Some(0x35), || 720 * MS);
+    assert!(start.mark(Step::Opened, || 730 * MS));
+    assert_eq!(start.lines().count(), 0, "the start has no picture yet");
+    assert!(start.mark(Step::Picture, || 900 * MS));
+    let lines: Vec<_> = start.lines().collect();
+    assert_eq!(lines, [
+        "first picture after 400 ms: guest runs 40, first read -, told the system 60, program opened 230, window -, \
+         0 reads with 0 KiB took 0 ms, processors worked 0 ms, 1 runs of the guest 1 ms, 2 waits for another processor 7 ms",
+        "work of CranOS for the stops of the guest",
+        "no processor worked for 60 ms: 40 ms from 100 until interrupt 0xec, 20 ms from 200 until interrupt 0x35",
+    ]);
+}

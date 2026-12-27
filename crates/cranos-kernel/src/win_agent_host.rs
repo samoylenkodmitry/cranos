@@ -12,6 +12,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use cranos_runtime::guest_eth::GuestEthBridge;
@@ -24,6 +25,7 @@ use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
     encode_launch_app_into, encode_look_frame, encode_win_event_frame, encode_win_mapped_frame,
     write_launch_error_into,
 };
+use cranos_runtime::start_record::{StartRecord, Step};
 use cranos_runtime::surface::{Binding, KEY, RESIZE};
 use cranos_runtime::win_agent_proto::{
     AGENT_PROTO_VERSION, AgentFrame, AgentStreamDecoder, CAP_FRAME_REQUEST, FIRST_PROOF_HOST_CAPS,
@@ -50,6 +52,8 @@ struct WinAgentCommandQueue {
     recovery_desktop_req: Option<bool>,
     recovery_ui_rev: u64,
     launches: WindowsLaunchInbox,
+    // The time of the first request in `launches`.
+    asked_ns: u64,
     // The running guest opens the programs of `launches`. Without such a guest they wait for the next one.
     serves: bool,
     // The programs of the person that did not open, with the reason.
@@ -62,6 +66,7 @@ static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQu
     recovery_desktop_req: None,
     recovery_ui_rev: 0,
     launches: WindowsLaunchInbox::new(),
+    asked_ns: 0,
     serves: false,
     not_opened: None,
 });
@@ -117,10 +122,14 @@ pub fn enqueue_app_launch(
     } else {
         label
     };
-    let run_id = QUEUE
-        .lock()
-        .launches
-        .enqueue(display_label, exe_path, args, working_dir);
+    let run_id = {
+        let mut q = QUEUE.lock();
+        if q.launches.pending().next().is_none() {
+            q.asked_ns = crate::cpu::now_nanos();
+        }
+        q.launches
+            .enqueue(display_label, exe_path, args, working_dir)
+    };
     crate::smp::wake_bsp();
     crate::svm_uefi::wake();
     Ok(run_id.0)
@@ -138,6 +147,12 @@ pub fn pending_launches() -> Vec<(RunId, String)> {
         out.push((run, String::from(label)));
     }
     out
+}
+
+/// The time of the click on the first program that did not start yet.
+pub fn asked_ns() -> Option<u64> {
+    let q = QUEUE.lock();
+    q.launches.pending().next().map(|_| q.asked_ns)
 }
 
 /// A person opened a program that did not start yet.
@@ -313,6 +328,7 @@ pub struct WinAgentHost {
     look: u64,
     frames_decoded: u64,
     first_picture_ns: Option<u64>,
+    start: Arc<StartRecord>,
     events_sent: u64,
     launches_sent: u64,
     launches_succeeded: u64,
@@ -322,7 +338,13 @@ pub struct WinAgentHost {
 }
 
 impl WinAgentHost {
-    pub fn new(session_id: u64, binding: Option<Binding>, enabled: bool, serves: bool) -> Self {
+    pub fn new(
+        session_id: u64,
+        binding: Option<Binding>,
+        enabled: bool,
+        serves: bool,
+        start: Arc<StartRecord>,
+    ) -> Self {
         let mut q = QUEUE.lock();
         q.serves = serves;
         let was_recovery = q.recovery_desktop_active;
@@ -360,6 +382,7 @@ impl WinAgentHost {
             look: 0,
             frames_decoded: 0,
             first_picture_ns: None,
+            start,
             events_sent: 0,
             launches_sent: 0,
             launches_succeeded: 0,
@@ -690,6 +713,7 @@ impl WinAgentHost {
                     break;
                 }
                 self.launches_sent = self.launches_sent.saturating_add(1);
+                self.start.mark(Step::Told, || now_ns);
             }
 
             if let Some(b) = binding {
@@ -986,6 +1010,7 @@ impl WinAgentHost {
                         host_id,
                         host_token,
                     } => {
+                        self.start.mark(Step::Window, crate::cpu::now_nanos);
                         live_window::set_v2_window_numbered_resizes(
                             b,
                             host_id,
@@ -1088,7 +1113,14 @@ impl WinAgentHost {
                 };
                 if live_window::present_v2(b, &desc, rgba) == 0 {
                     self.frames_decoded = self.frames_decoded.saturating_add(1);
-                    self.first_picture_ns.get_or_insert_with(crate::cpu::now_nanos);
+                    let at = *self
+                        .first_picture_ns
+                        .get_or_insert_with(crate::cpu::now_nanos);
+                    if self.start.mark(Step::Picture, || at) {
+                        for line in self.start.lines() {
+                            kprintln!("[start] {line}");
+                        }
+                    }
                 }
             }
             AgentFrame::LaunchResult {
@@ -1107,6 +1139,7 @@ impl WinAgentHost {
                 }
                 match outcome {
                     LaunchOutcome::Started { pid } => {
+                        self.start.mark(Step::Opened, crate::cpu::now_nanos);
                         self.launches_succeeded = self.launches_succeeded.saturating_add(1);
                         kprintln!("[win-agent] launch req={req_id} run={run_id} started pid={pid}");
                     }

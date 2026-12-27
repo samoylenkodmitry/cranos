@@ -14,6 +14,10 @@ pub enum Step {
     Runs,
     /// The first data from the image of the program reached the guest.
     Read,
+    /// CranOS told a system that ran before to open the program.
+    Told,
+    /// That system made the process of the program.
+    Opened,
     /// The program described its first window. A picture of the whole X11 display comes without this step.
     Window,
     /// CranOS has the first picture. The record is complete.
@@ -35,14 +39,18 @@ pub enum Part {
     Wait,
     /// A read of the image waited until the desktop core took it. This time is a part of the time of the read.
     Taken,
+    /// A processor waited until another one gave the devices and the memory of the guest free. This time is a part
+    /// of the answer to an exit.
+    Lock,
 }
 
-const PARTS: [(Part, &str); 5] = [
+const PARTS: [(Part, &str); 6] = [
     (Part::Inside, "runs of the guest"),
     (Part::Copy, "copies of 2 MiB"),
     (Part::Empty, "empty 2 MiB"),
     (Part::Wait, "short waits"),
     (Part::Taken, "reads waited for the desktop core"),
+    (Part::Lock, "waits for another processor"),
 ];
 
 /// A reason for which the guest leaves its processor. CranOS then works on an answer.
@@ -150,7 +158,7 @@ impl Wait {
         )
     }
 
-    fn write_into(self, out: &mut String) {
+    fn write_into(self, out: &mut String, numbers: Numbers) {
         let (ms, from) = ((self.0 >> 40) / 1000, (self.0 >> 14 & 0x3FF_FFFF) / 1000);
         push_u64_dec(out, ms);
         out.push_str(" ms");
@@ -170,8 +178,8 @@ impl Wait {
             NO_VECTOR => out.push_str("a step without an interrupt"),
             PICTURE => out.push_str("the picture"),
             // Linux gives its own timer this number, and the old interrupt controller the numbers from 0x30.
-            0xEC => out.push_str("the timer"),
-            line @ 0x30..=0x3F => {
+            0xEC if numbers == Numbers::Linux => out.push_str("the timer"),
+            line @ 0x30..=0x3F if numbers == Numbers::Linux => {
                 out.push_str("device ");
                 push_u64_dec(out, u64::from(line - 0x30));
             }
@@ -183,10 +191,20 @@ impl Wait {
     }
 }
 
+/// What the numbers of the interrupts mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Numbers {
+    #[default]
+    Linux,
+    /// Another system chooses them at its own start.
+    Unknown,
+}
+
 /// All processors of the guest and the desktop core write into it at the same time.
 #[derive(Default)]
 pub struct StartRecord {
     asked: u64,
+    numbers: Numbers,
     steps: [AtomicU64; STEPS],
     reads: AtomicU64,
     read_bytes: AtomicU64,
@@ -216,6 +234,19 @@ impl StartRecord {
             asked: asked_ns,
             ..Self::default()
         }
+    }
+
+    /// The guest is no Linux. Its record names only the parts that happened.
+    pub fn of_other_system(asked_ns: u64) -> Self {
+        Self {
+            numbers: Numbers::Unknown,
+            ..Self::new(asked_ns)
+        }
+    }
+
+    /// The whole description of a start that reached its first picture.
+    pub fn lines(&self) -> impl Iterator<Item = String> {
+        [self.line(), self.stops(), self.waits()].into_iter().flatten()
     }
 
     /// Costs one load after the first time. Returns true at the first time.
@@ -307,7 +338,7 @@ impl StartRecord {
         line.push_str(" ms");
         for (nr, &wait) in waits[..WAITS].iter().filter(|&&wait| wait != 0).enumerate() {
             line.push_str(if nr == 0 { ": " } else { ", " });
-            Wait(wait).write_into(&mut line);
+            Wait(wait).write_into(&mut line, self.numbers);
         }
         Some(line)
     }
@@ -400,8 +431,13 @@ impl StartRecord {
         for (step, name) in [
             (Step::Runs, "guest runs"),
             (Step::Read, "first read"),
+            (Step::Told, "told the system"),
+            (Step::Opened, "program opened"),
             (Step::Window, "window"),
         ] {
+            if matches!(step, Step::Told | Step::Opened) && self.at(step).is_none() {
+                continue;
+            }
             line.push(' ');
             line.push_str(name);
             line.push(' ');
@@ -422,8 +458,12 @@ impl StartRecord {
         line.push_str(" ms");
         for (part, name) in PARTS {
             let (count, time) = &self.parts[part as usize];
+            let count = count.load(Relaxed);
+            if count == 0 && (part == Part::Lock || self.numbers == Numbers::Unknown) {
+                continue;
+            }
             line.push_str(", ");
-            push_u64_dec(&mut line, count.load(Relaxed));
+            push_u64_dec(&mut line, count);
             line.push(' ');
             line.push_str(name);
             line.push(' ');

@@ -1066,13 +1066,8 @@ impl<'a> SmpShared<'a> {
         // Nobody waits for a program that CranOS prepares.
         if self.start.mark(Step::Picture, crate::cpu::now_nanos)
             && !crate::live_window::is_hidden(surface)
-            && let Some(line) = self.start.line()
         {
-            crate::kprintln!("[start] {line}");
-            for line in [self.start.stops(), self.start.waits()]
-                .into_iter()
-                .flatten()
-            {
+            for line in self.start.lines() {
                 crate::kprintln!("[start] {line}");
             }
         }

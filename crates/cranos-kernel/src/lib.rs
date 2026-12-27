@@ -3136,8 +3136,11 @@ fn kernel_main(
                 shared.borrow_mut().notify();
             }
         }
+        if deferred.is_none() {
+            // Without the volumes the store seems to have no file until the power-off.
+            compiled_shaders::step();
+        }
         // The copies of closed programs go to the disk in short steps.
-        compiled_shaders::step();
         let saving = vm_snapshot_host::step();
         if vm_snapshot_store::create::take_ui_changed()
             && shared.borrow().desktop.is_visible(desktop::AppId::Triage)

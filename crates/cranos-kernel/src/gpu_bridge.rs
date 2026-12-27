@@ -1249,7 +1249,7 @@ pub async fn acquire_venus_client(
                 if let (Some(name), Some(number), Some(set)) = (container, number, &shaders)
                     && !bridge.knows_container(number)
                 {
-                    crate::kprintln!("[shaders] '{name}' gets {} KiB from the last power-on", set.len() >> 10);
+                    crate::kprintln!("[shaders] '{name}' gets back {} KiB of compiled shaders", set.len() >> 10);
                 }
                 let grant = bridge.register_container(
                     shm,

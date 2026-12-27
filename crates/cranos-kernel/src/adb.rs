@@ -156,7 +156,7 @@ fn ensure_key_loaded(st: &mut AdbState) {
         if let Ok(pem) = crate::fat32::read_file(esp_path, MAX_KEY_BYTES) {
             write_storage_text_parts_into(esp_path, ".pub", "", &mut pub_buf);
             let pub_bytes = crate::fat32::read_file(&pub_buf, MAX_KEY_BYTES).ok();
-            let mut src = String::new();
+            let mut src = String::with_capacity(4 + esp_path.len());
             write_storage_text_parts_into("esp:", esp_path, "", &mut src);
             if let Ok(mat) = parse_key_pair(&pem, pub_bytes.as_deref(), src) {
                 push_unique_key(&mut st.keys, mat);
@@ -210,15 +210,22 @@ fn ensure_key_loaded(st: &mut AdbState) {
 
 /// Installs an RSA private key (PEM) as the highest-priority key in memory for ADB authentication.
 pub fn set_key_pem(priv_pem: &[u8], pub_bytes: Option<&[u8]>) -> Result<String, String> {
-    let mat = parse_key_pair(priv_pem, pub_bytes, String::from("api:memory"))?;
-    let src = mat.source.clone();
+    const API_MEMORY_SOURCE: &str = "api:memory";
+    let mat = parse_key_pair(priv_pem, pub_bytes, String::from(API_MEMORY_SOURCE))?;
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     st.keys.retain(|k| k.pubkey_wire != mat.pubkey_wire);
     st.keys.insert(0, mat);
     st.active_key_idx = 0;
     st.key_searched = true;
     st.connected_to = None;
-    Ok(src)
+    Ok(String::from(API_MEMORY_SOURCE))
+}
+
+#[inline]
+fn record_last_error<T>(st: &mut AdbState, msg: String) -> Result<T, String> {
+    st.last_error.clear();
+    st.last_error.push_str(&msg);
+    Err(msg)
 }
 
 fn read_exact_into(dst: &mut [u8], timeout_ms: u64) -> Result<(), String> {
@@ -329,19 +336,18 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
     let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
     loop {
         let Some(rem_ms) = remaining_timeout_ms(deadline, crate::cpu::now_nanos(), 1) else {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(72);
             if sent_pub {
                 msg.push_str("awaiting USB debugging authorization tap on device");
             } else {
                 write_adb_cnxn_timeout_err_into(tokens_seen, sig_idx, &mut msg);
             }
-            st.last_error = msg.clone();
-            return Err(msg);
+            return record_last_error(st, msg);
         };
         let hdr = match recv_pkt_into(&mut st.rx_scratch, ADB_MAX_DATA, rem_ms) {
             Ok(v) => v,
             Err(err) => {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(96 + err.len());
                 if sent_pub && err.contains("timed out") {
                     let src = st.keys.first().map_or("", |k| k.source.as_str());
                     write_adb_auth_wait_err_into(src, sig_idx, &mut msg);
@@ -349,8 +355,7 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
                     write_adb_cnxn_recv_err_into(&err, tokens_seen, sig_idx, sent_pub, &mut msg);
                 }
                 crate::kprintln!("[adb] CNXN failed: {}", msg);
-                st.last_error = msg.clone();
-                return Err(msg);
+                return record_last_error(st, msg);
             }
         };
         match hdr.command {
@@ -379,8 +384,7 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
                     let msg = String::from(
                         "no ADB RSA key found (/EFI/cranos/adbkey or host ~/.android/adbkey)",
                     );
-                    st.last_error = msg.clone();
-                    return Err(msg);
+                    return record_last_error(st, msg);
                 }
                 if sig_idx < st.keys.len() {
                     let key = &st.keys[sig_idx];
@@ -423,17 +427,15 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
                     sent_pub = true;
                 } else {
                     let msg = String::from("ADB device rejected RSA authentication");
-                    st.last_error = msg.clone();
-                    return Err(msg);
+                    return record_last_error(st, msg);
                 }
             }
             // Drain stray packets from a prior session before CNXN completes.
             A_CLSE | A_OKAY | A_WRTE => {}
             other => {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(52);
                 write_adb_unexpected_cmd_err_into(other, &mut msg);
-                st.last_error = msg.clone();
-                return Err(msg);
+                return record_last_error(st, msg);
             }
         }
     }

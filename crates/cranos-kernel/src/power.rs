@@ -12,8 +12,8 @@
 //!     display-driving RTX 2070 stays quiet at idle and never reaches its 98 C shutoff.
 //!   - Guaranteed rollback to EC auto duty (`0x69`) on reboot, panic, or CPU exception.
 
-use alloc::format;
 use alloc::string::String;
+use cranos_runtime::kernel_tail_13mod_hotpath::format_power_header_pill;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -1119,12 +1119,5 @@ pub fn format_header_pill() -> String {
     let smooth_gpu = SMOOTH_GPU_C.load(Ordering::Acquire);
     let display_cpu = if smooth_cpu > 0 { Some(smooth_cpu) } else { s.temp_c };
     let display_gpu = if smooth_gpu >= 25 { Some(smooth_gpu) } else { s.gpu_temp_c };
-    let mut parts: Vec<String> = Vec::new();
-    parts.extend(display_cpu.map(|t| format!("{t} °C")));
-    parts.extend(display_gpu.map(|t| format!("graphics {t} °C")));
-    if s.pstate_mhz > 0 {
-        parts.push(format!("{}.{} GHz", s.pstate_mhz / 1000, s.pstate_mhz / 100 % 10));
-    }
-    parts.extend(s.fan_duty.map(|duty| format!("fan {} %", u32::from(duty) * 100 / 255)));
-    parts.join(", ")
+    format_power_header_pill(display_cpu, display_gpu, s.pstate_mhz, s.fan_duty)
 }

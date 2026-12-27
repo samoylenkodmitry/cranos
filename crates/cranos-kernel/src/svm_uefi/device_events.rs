@@ -6,12 +6,10 @@ use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     NvmeMmioTraceView, push_capped_trace_line, write_nvme_intx_trace_into,
     write_nvme_mmio_write_trace_into, write_nvme_msi_trace_into, write_nvme_pci_write_trace_into,
 };
+use cranos_runtime::kernel_tail_13mod_hotpath::push_capped_trace_owned;
 
 pub(super) fn push_trace(log: &mut Vec<String>, line: String) {
-    if log.len() >= 32 {
-        log.remove(0);
-    }
-    log.push(line);
+    push_capped_trace_owned(log, 32, line);
 }
 #[inline]
 fn push_nvme_trace_with(log: &mut Vec<String>, write_fn: impl FnOnce(&mut String)) {

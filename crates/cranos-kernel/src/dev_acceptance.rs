@@ -3,8 +3,9 @@
 
 use alloc::string::String;
 
-use cranos_runtime::dev_acceptance::{
-    AcceptanceSuiteReport, run_acceptance_suite, write_status_json_into,
+use cranos_runtime::dev_acceptance::{AcceptanceSuiteReport, run_acceptance_suite};
+use cranos_runtime::kernel_tail_13mod_hotpath::{
+    append_acceptance_report_json_into, append_acceptance_status_json_into,
 };
 
 use crate::sync::SpinMutex;
@@ -23,9 +24,13 @@ static DEV_ACCEPTANCE_STATE: SpinMutex<DevAcceptanceState> = SpinMutex::new(DevA
 /// Returns read-only JSON status for `GET /dev/acceptance/status`, including the latest recorded
 /// `POST /dev/acceptance/run` report when available.
 pub(crate) fn status_json() -> String {
-    let mut out = String::with_capacity(4096);
     let guard = DEV_ACCEPTANCE_STATE.lock();
-    write_status_json_into(guard.last_report.as_ref(), guard.runs, &mut out);
+    let mut out = String::with_capacity(if guard.last_report.is_some() {
+        4096
+    } else {
+        128
+    });
+    append_acceptance_status_json_into(guard.last_report.as_ref(), guard.runs, &mut out);
     out
 }
 
@@ -35,17 +40,15 @@ pub(crate) fn run_json() -> Result<String, String> {
     let report = run_acceptance_suite();
     let passed = report.all_passed();
     let mut out = String::with_capacity(4096);
+    if !passed {
+        out.push_str("acceptance suite failed: ");
+    }
     {
         let mut guard = DEV_ACCEPTANCE_STATE.lock();
         guard.runs = guard.runs.saturating_add(1);
         let runs = guard.runs;
-        report.write_report_with_runs_json_into(runs, &mut out);
+        append_acceptance_report_json_into(&report, Some(runs), &mut out);
         guard.last_report = Some(report);
     }
-    if passed {
-        Ok(out)
-    } else {
-        out.insert_str(0, "acceptance suite failed: ");
-        Err(out)
-    }
+    if passed { Ok(out) } else { Err(out) }
 }

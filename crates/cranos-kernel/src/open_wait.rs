@@ -24,16 +24,25 @@ use crate::{live_window, storage_bridge};
 const LIMIT_NS: u64 = 25_000_000_000;
 
 pub enum Open {
-    File { path: String, verb: Option<IntentVerb>, target: IntentTarget },
+    File {
+        path: String,
+        verb: Option<IntentVerb>,
+        target: IntentTarget,
+    },
     Link(Question),
 }
 
 impl Open {
     fn is_same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::File { path, target, .. }, Self::File { path: other, target: with, .. }) => {
-                path == other && target == with
-            }
+            (
+                Self::File { path, target, .. },
+                Self::File {
+                    path: other,
+                    target: with,
+                    ..
+                },
+            ) => path == other && target == with,
             _ => false,
         }
     }
@@ -45,6 +54,7 @@ struct Waiting {
 }
 
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
+static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 static WAS_READY: AtomicBool = AtomicBool::new(false);
 
 /// What the desktop knows about the image of a program before an open.
@@ -62,7 +72,10 @@ pub enum Image {
 pub fn image(index: usize, entry: &Entry, waited: bool) -> Image {
     if live_window::is_in_use(index) || GuestDiskFile::look(&entry.disk()).is_ok() {
         Image::Readable
-    } else if !waited && !storage_bridge::is_service_ready() && GuestDiskFile::needs_service(&entry.disk()) {
+    } else if !waited
+        && !storage_bridge::is_service_ready()
+        && GuestDiskFile::needs_service(&entry.disk())
+    {
         Image::Later
     } else {
         Image::Unreadable
@@ -76,7 +89,11 @@ pub fn hold(entry: &Entry, open: Open, what: &str) -> Result<String, String> {
     let mut waiting = WAITING.lock();
     // A person who opens the same file again while it waits wants it one time.
     waiting.retain(|w| !w.open.is_same(&open));
-    waiting.push(Waiting { open, until_ns: now_nanos().saturating_add(LIMIT_NS) });
+    waiting.push(Waiting {
+        open,
+        until_ns: now_nanos().saturating_add(LIMIT_NS),
+    });
+    HAS_WAITING.store(true, Ordering::Release);
     let mut msg = String::with_capacity(what.len() + entry.label.len() + 48);
     write_open_wait_hold_msg_into(what, &entry.label, &mut msg);
     Ok(msg)
@@ -90,17 +107,24 @@ pub fn poll(shared: &Shared) -> bool {
         crate::disk_look::start();
         crate::program_icons::retry();
     }
-    if WAITING.lock().is_empty() {
+    if !HAS_WAITING.load(Ordering::Acquire) {
         return false;
     }
     let now = now_nanos();
     // The look tells if a program takes links.
-    let ended = if ready { !crate::disk_look::is_running() } else { !crate::tools::is_storage_service_running() };
+    let ended = if ready {
+        !crate::disk_look::is_running()
+    } else {
+        !crate::tools::is_storage_service_running()
+    };
     let mut ready_buf = OpenWaitReadyBuf::<Waiting, 8>::new();
     {
         let mut waiting = WAITING.lock();
         for item in waiting.extract_if(.., |w| ended || now >= w.until_ns) {
             ready_buf.push(item);
+        }
+        if waiting.is_empty() {
+            HAS_WAITING.store(false, Ordering::Release);
         }
     }
     let changed = !ready_buf.is_empty();

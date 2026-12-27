@@ -44,11 +44,14 @@ fn decode_tag_into(tag: &[u8], compressed: bool, out: &mut Vec<u8>) -> bool {
     true
 }
 
+/// Block reader callback for reading byte ranges from a Xapian Glass index blob.
+pub type XapianBlockReader<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>;
+
 impl GlassIndex {
     pub fn open(
         blob_offset: u64,
         blob_len: u64,
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
     ) -> Result<Self, String> {
         if blob_len < 512 {
             return Err(String::from("Xapian blob too small"));
@@ -70,7 +73,7 @@ impl GlassIndex {
         &'a mut self,
         blk_num: u32,
         bs: usize,
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
     ) -> Result<&'a [u8], String> {
         if let Some(pos) = self.block_cache.iter().position(|(b, _)| *b == blk_num) {
             if pos + 1 < self.block_cache.len() {
@@ -105,7 +108,7 @@ impl GlassIndex {
         &mut self,
         tbl: GlassTableRoot,
         key: &[u8],
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
     ) -> Result<u32, String> {
         let mut blk = tbl.root;
         for _ in 0..tbl.level {
@@ -119,7 +122,7 @@ impl GlassIndex {
         &mut self,
         tbl: GlassTableRoot,
         key: &[u8],
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
         out: &mut Vec<u8>,
     ) -> Result<bool, String> {
         let leaf = self.descend_to_leaf(tbl, key, read_fn)?;
@@ -130,14 +133,12 @@ impl GlassIndex {
         Ok(false)
     }
 
-    /// Finds the first key `>= seek_key` whose prefix is `prefix`, writing `(key, decoded_tag)`
-    /// into caller-owned scratch buffers with zero allocations on uncompressed hits.
     fn lookup_ge_prefix_into(
         &mut self,
         tbl: GlassTableRoot,
         seek_key: &[u8],
         prefix: &[u8],
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
         key_out: &mut Vec<u8>,
         tag_out: &mut Vec<u8>,
     ) -> Result<bool, String> {
@@ -154,10 +155,13 @@ impl GlassIndex {
     fn peek_term_freq_into(
         &mut self,
         term: &[u8],
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
         tag_out: &mut Vec<u8>,
     ) -> Option<u64> {
-        if !self.lookup_exact_into(self.postlist, term, read_fn, tag_out).ok()? {
+        if !self
+            .lookup_exact_into(self.postlist, term, read_fn, tag_out)
+            .ok()?
+        {
             return None;
         }
         let mut p = 0usize;
@@ -170,7 +174,7 @@ impl GlassIndex {
         term: &[u8],
         first_tag: &[u8],
         cap: usize,
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
         posts: &mut Vec<(u32, u16)>,
         seek: &mut Vec<u8>,
         ckey: &mut Vec<u8>,
@@ -231,7 +235,7 @@ impl GlassIndex {
         &mut self,
         query: &str,
         limit: usize,
-        read_fn: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+        read_fn: XapianBlockReader<'_>,
     ) -> Vec<(String, f32)> {
         if limit == 0 {
             return Vec::new();

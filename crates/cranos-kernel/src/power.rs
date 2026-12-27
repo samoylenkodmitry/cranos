@@ -13,9 +13,9 @@
 //!   - Guaranteed rollback to EC auto duty (`0x69`) on reboot, panic, or CPU exception.
 
 use alloc::string::String;
-use cranos_runtime::kernel_tail_13mod_hotpath::format_power_header_pill;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use cranos_runtime::kernel_tail_13mod_hotpath::format_power_header_pill;
 
 use crate::cpu;
 use crate::kprintln;
@@ -24,16 +24,16 @@ use crate::serial::{inb, outb};
 use crate::smp;
 use crate::sync::SpinMutex;
 use cranos_runtime::energy::EnergyMeter;
+pub use cranos_runtime::power_policy::PowerProfile;
 use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, START_HOLD_NS, SUSTAINED_CPU_HITS,
-    SUSTAINED_GPU_HITS,
-    advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    card_temperature, evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
-    is_light_work, is_too_warm_for_extra_work, select_fan_curves, select_fan_duty_step, select_pstate,
-    should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
+    SUSTAINED_GPU_HITS, advance_thermal_tier_for_workload, card_temperature,
+    clevo_restore_auto_fans_with, clevo_write_fan_duties_with, evaluate_cpu_temp_sample,
+    evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_light_work,
+    is_too_warm_for_extra_work, is_within_hold, select_fan_curves, select_fan_duty_step,
+    select_pstate, should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
 };
-pub use cranos_runtime::power_policy::PowerProfile;
 
 // AMD Zen hardware P-state & boost MSRs
 const MSR_AMD_HWCR: u32 = 0xC001_0015;
@@ -107,9 +107,7 @@ static HAS_INTEL_DTS_TEMP: AtomicBool = AtomicBool::new(false);
 static INTEL_USE_PKG_DTS: AtomicBool = AtomicBool::new(false);
 static INTEL_TJMAX_C: AtomicU8 = AtomicU8::new(100);
 static INTEL_CUR_MHZ: AtomicU32 = AtomicU32::new(0);
-/// The meter and the register with the energy.
 static ENERGY: SpinMutex<Option<(EnergyMeter, u32)>> = SpinMutex::new(None);
-/// `u32::MAX`: no number yet.
 static CPU_W: AtomicU32 = AtomicU32::new(u32::MAX);
 static LIGHT_WORK: AtomicBool = AtomicBool::new(false);
 static HAS_CLEVO_EC: AtomicBool = AtomicBool::new(false);
@@ -129,7 +127,6 @@ static TARGET_BOOST: AtomicBool = AtomicBool::new(false);
 static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
-/// The share of the time for the model in percent, and the time of its rests on a warm card in ms.
 static MODEL_PACE: (AtomicU8, AtomicU64) = (AtomicU8::new(100), AtomicU64::new(0));
 static GPU_COOLING: AtomicBool = AtomicBool::new(false);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
@@ -141,7 +138,6 @@ static MANUAL_GPU_FAN: AtomicU8 = AtomicU8::new(0);
 static CPU_EMERG_STREAK: AtomicU8 = AtomicU8::new(0);
 static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
-/// The begin of the start that a person waits for, 0 without one.
 static START_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_POLL_NS: AtomicU64 = AtomicU64::new(0);
@@ -262,8 +258,6 @@ pub fn controller_event() -> Option<u8> {
     Some(unsafe { inb(EC_DATA_PORT) }).filter(|event| *event != 0)
 }
 
-/// Reads live GPU1 temperature from Clevo NH5xAx EC via ACPI `0x64` (`Fan2Info`) sequence:
-/// `FDAT = 0x00; FCMD = 0xC0 -> read (FDAT, FBUF, FBF1); FCMD = 0x00`.
 fn read_clevo_ec_gpu_temp_c() -> Option<u8> {
     if !HAS_CLEVO_EC.load(Ordering::Acquire) {
         return None;
@@ -359,7 +353,11 @@ fn read_intel_dts_temp_c() -> Option<u8> {
     let delta = ((raw >> 16) & 0x7F) as u8;
     let tj = INTEL_TJMAX_C.load(Ordering::Acquire);
     let c = tj.saturating_sub(delta);
-    if (1..=120).contains(&c) { Some(c) } else { None }
+    if (1..=120).contains(&c) {
+        Some(c)
+    } else {
+        None
+    }
 }
 
 fn read_intel_cur_mhz() -> u32 {
@@ -516,11 +514,16 @@ pub fn init() {
         return;
     }
 
-    let has_amd_energy = is_amd && __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 14) != 0;
+    let has_amd_energy = is_amd
+        && __cpuid(0x8000_0000).eax >= 0x8000_0007
+        && __cpuid(0x8000_0007).edx & (1 << 14) != 0;
     if has_amd_energy || is_intel {
         let [units, energy] = if is_amd { AMD_ENERGY } else { INTEL_ENERGY };
         let read = |register| crate::ring0::safe_rdmsr(register).ok();
-        *ENERGY.lock() = read(energy).and_then(|_| read(units)).and_then(EnergyMeter::new).map(|meter| (meter, energy));
+        *ENERGY.lock() = read(energy)
+            .and_then(|_| read(units))
+            .and_then(EnergyMeter::new)
+            .map(|meter| (meter, energy));
     }
 
     if is_amd && matches!(family, 0x17 | 0x19 | 0x1A) {
@@ -532,7 +535,7 @@ pub fn init() {
             if (def & (1u64 << 63)) != 0 {
                 let fid = (def & 0xFF) as u32;
                 let did = ((def >> 8) & 0x3F) as u32;
-                let mhz = if did > 0 { (fid * 200) / did } else { 0 };
+                let mhz = (fid * 200).checked_div(did).unwrap_or(0);
                 PSTATE_MHZ[p as usize].store(mhz, Ordering::Relaxed);
                 valid_max = p;
             }
@@ -564,7 +567,9 @@ pub fn init() {
             } else {
                 // Keep HAS_AMD_SMN_TEMP true so subsequent ticks retry SMN and fail closed
                 // to firmware automatic fan control while no valid CPU temperature is present.
-                kprintln!("[power] AMD SMN Tctl pending initial sample; keeping firmware fan fallback");
+                kprintln!(
+                    "[power] AMD SMN Tctl pending initial sample; keeping firmware fan fallback"
+                );
             }
         }
     } else if is_intel && leaf0.eax >= 6 {
@@ -663,16 +668,19 @@ pub fn is_too_warm() -> bool {
 }
 
 pub(crate) fn set_model_pace(share: f32, rests_ns: u64) {
-    MODEL_PACE.0.store((share * 100.0 + 0.5) as u8, Ordering::Relaxed);
+    MODEL_PACE
+        .0
+        .store((share * 100.0 + 0.5) as u8, Ordering::Relaxed);
     MODEL_PACE.1.store(rests_ns / 1_000_000, Ordering::Relaxed);
 }
 
-/// The share of the time for the model in percent, and the time of its rests in ms.
 pub(crate) fn model_pace() -> (u8, u64) {
-    (MODEL_PACE.0.load(Ordering::Relaxed), MODEL_PACE.1.load(Ordering::Relaxed))
+    (
+        MODEL_PACE.0.load(Ordering::Relaxed),
+        MODEL_PACE.1.load(Ordering::Relaxed),
+    )
 }
 
-/// The last temperature of the card, see [`card_temperature`].
 pub(crate) fn card_c() -> Option<f32> {
     let controller = Some(LAST_GPU_TEMP_C.load(Ordering::Acquire)).filter(|&c| c > 0);
     card_temperature(controller, crate::nvgpu::sensor_c())
@@ -684,11 +692,12 @@ pub fn is_gpu_cooling() -> bool {
 
 /// Emergency yield for active work at CPU >= 97 C or GPU >= 91 C.
 pub fn thermal_cooldown_ms() -> u64 {
-    let cpu_t = if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
-        LAST_TEMP_C.load(Ordering::Acquire)
-    } else {
-        0
-    };
+    let cpu_t =
+        if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
+            LAST_TEMP_C.load(Ordering::Acquire)
+        } else {
+            0
+        };
     let gpu_t = if HAS_CLEVO_EC.load(Ordering::Acquire) {
         LAST_GPU_TEMP_C.load(Ordering::Acquire)
     } else {
@@ -718,8 +727,16 @@ fn pre_spin_fans(include_gpu: bool) {
             let gpu_floor: u8 = if include_gpu { 210 } else { 45 };
             let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
             let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
-            let next_cpu = if m_cpu > 0 { m_cpu } else { cur_cpu.max(cpu_floor) };
-            let next_gpu = if m_gpu > 0 { m_gpu } else { cur_gpu.max(gpu_floor) };
+            let next_cpu = if m_cpu > 0 {
+                m_cpu
+            } else {
+                cur_cpu.max(cpu_floor)
+            };
+            let next_gpu = if m_gpu > 0 {
+                m_gpu
+            } else {
+                cur_gpu.max(gpu_floor)
+            };
             if next_cpu != cur_cpu || next_gpu != cur_gpu {
                 LAST_CPU_DUTY.store(next_cpu, Ordering::Release);
                 LAST_GPU_DUTY.store(next_gpu, Ordering::Release);
@@ -762,7 +779,11 @@ pub fn note_start(waits: bool) {
     };
     START_NS.store(since, Ordering::Relaxed);
     if is_within_hold(now, since, START_HOLD_NS)
-        && !is_within_hold(now, LAST_BUSY_NS.swap(now, Ordering::Relaxed), ACTIVE_HOLD_NS)
+        && !is_within_hold(
+            now,
+            LAST_BUSY_NS.swap(now, Ordering::Relaxed),
+            ACTIVE_HOLD_NS,
+        )
     {
         FORCE_TICK.store(true, Ordering::Release);
     }
@@ -780,9 +801,13 @@ pub fn note_guest_activity(gpu_active: bool) {
         ACTIVITY_GPU_HITS.store(u32::from(gpu_active), Ordering::Relaxed);
         return;
     }
-    let cpu_hits = ACTIVITY_CPU_HITS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let cpu_hits = ACTIVITY_CPU_HITS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
     let gpu_hits = if gpu_active {
-        ACTIVITY_GPU_HITS.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        ACTIVITY_GPU_HITS
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
     } else {
         0
     };
@@ -833,9 +858,16 @@ pub fn tick(busy: bool) -> bool {
         (now.saturating_sub(last) / 1_000_000).clamp(100, 2000)
     };
     LAST_TICK_NS.store(now, Ordering::Relaxed);
-    if let Some((meter, register)) = ENERGY.lock().as_mut().filter(|(meter, _)| meter.is_due(now)) {
+    if let Some((meter, register)) = ENERGY
+        .lock()
+        .as_mut()
+        .filter(|(meter, _)| meter.is_due(now))
+    {
         let power = meter.read(unsafe { cpu::rdmsr(*register) } as u32, now);
-        CPU_W.store(power.map_or(u32::MAX, |milliwatts| (milliwatts + 500) / 1000), Ordering::Relaxed);
+        CPU_W.store(
+            power.map_or(u32::MAX, |milliwatts| (milliwatts + 500) / 1000),
+            Ordering::Relaxed,
+        );
     }
 
     let prev_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
@@ -872,7 +904,13 @@ pub fn tick(busy: bool) -> bool {
         }
     }
     let smooth_cpu_t = if cpu_t > 0 {
-        record_smoothed(&CPU_HIST, &CPU_HIST_IDX, &CPU_HIST_LEN, &SMOOTH_CPU_C, cpu_t)
+        record_smoothed(
+            &CPU_HIST,
+            &CPU_HIST_IDX,
+            &CPU_HIST_LEN,
+            &SMOOTH_CPU_C,
+            cpu_t,
+        )
     } else {
         0
     };
@@ -912,16 +950,18 @@ pub fn tick(busy: bool) -> bool {
     let shift_down = 95u8.saturating_sub(target_c);
 
     // Load-aware P-state thresholds use smoothed CPU temp (raw safety clamps stay instant below).
-    let eff_cpu = smooth_cpu_t.max(cpu_t.saturating_sub(4)).saturating_add(shift_down);
-    let tier = advance_thermal_tier_for_workload(
-        THERMAL_TIER.load(Ordering::Relaxed),
-        eff_cpu,
-        vr_active,
-    );
+    let eff_cpu = smooth_cpu_t
+        .max(cpu_t.saturating_sub(4))
+        .saturating_add(shift_down);
+    let tier =
+        advance_thermal_tier_for_workload(THERMAL_TIER.load(Ordering::Relaxed), eff_cpu, vr_active);
     THERMAL_TIER.store(tier, Ordering::Relaxed);
     let too_warm = is_too_warm_for_extra_work(is_too_warm(), eff_cpu);
     if TOO_WARM.swap(too_warm, Ordering::Relaxed) != too_warm {
-        kprintln!("[power] {cpu_t} C, extra work {}", if too_warm { "waits" } else { "goes on" });
+        kprintln!(
+            "[power] {cpu_t} C, extra work {}",
+            if too_warm { "waits" } else { "goes on" }
+        );
     }
 
     let prof = profile();
@@ -930,7 +970,8 @@ pub fn tick(busy: bool) -> bool {
     if HAS_AMD_PSTATES.load(Ordering::Acquire) {
         let light = is_light_work(LIGHT_WORK.load(Ordering::Relaxed), cpu_w());
         LIGHT_WORK.store(light, Ordering::Relaxed);
-        let (want_p, want_boost) = select_pstate(prof, workload, speed_tier(tier, eff_cpu, light), max_p);
+        let (want_p, want_boost) =
+            select_pstate(prof, workload, speed_tier(tier, eff_cpu, light), max_p);
         let force = !PSTATE_RECONCILED.swap(true, Ordering::AcqRel);
         apply_policy_all_cores(want_p, want_boost, force);
     }
@@ -1002,8 +1043,7 @@ pub fn tick(busy: bool) -> bool {
 
         // On the first post-boot EC write (or first recovery after firmware fallback), cap
         // initial curve lookup at 93 C against transient POST spikes while bypassing slew-from-0.
-        let init_cpu =
-            interpolate_curve_shifted(cpu_t.max(45).min(93), cpu_ts, cpu_ds, shift_down);
+        let init_cpu = interpolate_curve_shifted(cpu_t.clamp(45, 93), cpu_ts, cpu_ds, shift_down);
         let mut next_cpu =
             select_fan_duty_step(w_cpu, init_cpu, slew(cur_cpu, target_cpu, cpu_t), m_cpu);
         let mut next_gpu =
@@ -1021,7 +1061,9 @@ pub fn tick(busy: bool) -> bool {
 
         // Two-sample CPU emergency (>= 98 C) and immediate GPU emergency (>= 90 C)
         if cpu_t >= cpu_emerg_t {
-            let streak = CPU_EMERG_STREAK.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            let streak = CPU_EMERG_STREAK
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
             if streak >= 2 || cpu_t >= 99 {
                 next_cpu = 255;
             }
@@ -1092,7 +1134,8 @@ pub fn snapshot() -> PowerSnapshot {
     let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);
     let fan = LAST_CPU_DUTY.load(Ordering::Acquire);
     let gfan = LAST_GPU_DUTY.load(Ordering::Acquire);
-    let has_cpu_temp = HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire);
+    let has_cpu_temp =
+        HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire);
     PowerSnapshot {
         profile: profile(),
         temp_c: if has_cpu_temp && temp > 0 {
@@ -1130,7 +1173,15 @@ pub fn format_header_pill() -> String {
     let s = snapshot();
     let smooth_cpu = SMOOTH_CPU_C.load(Ordering::Acquire);
     let smooth_gpu = SMOOTH_GPU_C.load(Ordering::Acquire);
-    let display_cpu = if smooth_cpu > 0 { Some(smooth_cpu) } else { s.temp_c };
-    let display_gpu = if smooth_gpu >= 25 { Some(smooth_gpu) } else { s.gpu_temp_c };
+    let display_cpu = if smooth_cpu > 0 {
+        Some(smooth_cpu)
+    } else {
+        s.temp_c
+    };
+    let display_gpu = if smooth_gpu >= 25 {
+        Some(smooth_gpu)
+    } else {
+        s.gpu_temp_c
+    };
     format_power_header_pill(display_cpu, display_gpu, s.pstate_mhz, s.fan_duty)
 }

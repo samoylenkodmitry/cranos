@@ -122,7 +122,9 @@ impl HostConfigBackend for BareMetalPciBackend {
         let result = crate::iommu::pcie_flr(addr.bus, addr.dev, addr.func);
         // A card that lives has its number, its command bits and its address again.
         let now = [0x00, 0x04, 0x10].map(|at| pci_read32(addr.bus, addr.dev, addr.func, at));
-        crate::kprintln!("[pci-passthrough] the guest resets {addr:?}: {result:?}, id, command, BAR0: {now:x?}");
+        crate::kprintln!(
+            "[pci-passthrough] the guest resets {addr:?}: {result:?}, id, command, BAR0: {now:x?}"
+        );
         result.is_ok()
     }
 }
@@ -147,7 +149,9 @@ impl BackendKind {
 /// leaves `BUS_MASTER = 0` and `INTX_DISABLE = 1` until AMD-Vi isolation is active.
 pub fn discover_gpu_slot_specs(funcs: &[PciFuncInfo]) -> Result<Vec<PassthroughFuncSpec>, String> {
     if funcs.is_empty() {
-        return Err(String::from("no host GPU PCI functions available for passthrough"));
+        return Err(String::from(
+            "no host GPU PCI functions available for passthrough",
+        ));
     }
     let mut specs = Vec::with_capacity(funcs.len());
     for f in funcs {
@@ -203,13 +207,8 @@ pub fn discover_gpu_slot_specs(funcs: &[PciFuncInfo]) -> Result<Vec<PassthroughF
     Ok(specs)
 }
 
-fn probe_bars_and_rom_quiesced(
-    bus: u8,
-    dev: u8,
-    func: u8,
-) -> (Vec<BarSpec>, Option<(u64, u64)>) {
+fn probe_bars_and_rom_quiesced(bus: u8, dev: u8, func: u8) -> (Vec<BarSpec>, Option<(u64, u64)>) {
     let mut bars = Vec::with_capacity(6);
-    let rom;
 
     let saved_rflags: u64;
     unsafe {
@@ -295,12 +294,12 @@ fn probe_bars_and_rom_quiesced(
     pci_write32(bus, dev, func, 0x30, orig_rom);
     let rom_mask = mask_rom & 0xFFFF_F800;
     let rom_base = (orig_rom & 0xFFFF_F800) as u64;
-    if rom_mask != 0 && rom_mask != 0xFFFF_F800 && rom_base != 0 {
+    let rom = if rom_mask != 0 && rom_mask != 0xFFFF_F800 && rom_base != 0 {
         let rom_size = (!rom_mask).wrapping_add(1) as u64;
-        rom = (rom_size >= PAGE_4K && rom_size.is_power_of_two()).then_some((rom_base, rom_size));
+        (rom_size >= PAGE_4K && rom_size.is_power_of_two()).then_some((rom_base, rom_size))
     } else {
-        rom = None;
-    }
+        None
+    };
 
     // Restore Memory/IO decode while keeping Bus Master silenced until IOMMU attach activates it.
     pci_write16(
@@ -318,7 +317,6 @@ fn probe_bars_and_rom_quiesced(
     (bars, rom)
 }
 
-/// RAII claim on `ACTIVE_GPU_INSTANCE` acquired BEFORE any physical PCI BAR probing.
 struct ActiveGpuClaim(u64);
 
 impl ActiveGpuClaim {
@@ -328,7 +326,9 @@ impl ActiveGpuClaim {
             .compare_exchange(0, instance_id, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(String::from("bare-metal GPU passthrough runtime already active"));
+            return Err(String::from(
+                "bare-metal GPU passthrough runtime already active",
+            ));
         }
         Ok(Self(instance_id))
     }
@@ -342,12 +342,8 @@ impl ActiveGpuClaim {
 
 impl Drop for ActiveGpuClaim {
     fn drop(&mut self) {
-        let _ = ACTIVE_GPU_INSTANCE.compare_exchange(
-            self.0,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ =
+            ACTIVE_GPU_INSTANCE.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -419,10 +415,8 @@ impl GpuPassthroughRuntime {
         // from a prior cancelled service instance.
         rt.disable_all_physical_interrupts();
         idt::clear_gpu_msi_pending();
-        if let Err(err) = rt.sync_npt(npt, flush_tlb) {
-            // Drop silences hardware and releases ACTIVE_GPU_INSTANCE.
-            return Err(err);
-        }
+        // Drop silences hardware and releases ACTIVE_GPU_INSTANCE on error.
+        rt.sync_npt(npt, flush_tlb)?;
         Ok(rt)
     }
 
@@ -447,59 +441,57 @@ impl GpuPassthroughRuntime {
         guest_ram_bytes: u64,
     ) -> Result<Self, String> {
         let bare_metal = backend.as_bare_metal();
-        let funcs: Vec<HostFuncMeta> = specs
-            .iter()
-            .map(|s| {
-                let mut bars = [None; 6];
-                for b in &s.bars {
-                    if let Some(slot) = bars.get_mut(b.index as usize) {
-                        *slot = Some(*b);
-                    }
+        let mut funcs = Vec::with_capacity(specs.len());
+        for s in &specs {
+            let mut bars = [None; 6];
+            for b in &s.bars {
+                if let Some(slot) = bars.get_mut(b.index as usize) {
+                    *slot = Some(*b);
                 }
-                let ecam_phys = if bare_metal {
-                    ring0::map_ecam_func_uc(s.host_addr.bus, s.host_addr.dev, s.host_addr.func)
-                } else {
-                    None
-                };
-                let msix_table_mapped = if !bare_metal {
-                    true
-                } else if let Some(msix) = s.msix
-                    && let Some(bar) = bars
-                        .get(msix.table_bar as usize)
-                        .and_then(|slot| *slot)
-                        .filter(|b| b.kind != BarKind::Io)
+            }
+            let ecam_phys = if bare_metal {
+                ring0::map_ecam_func_uc(s.host_addr.bus, s.host_addr.dev, s.host_addr.func)
+            } else {
+                None
+            };
+            let msix_table_mapped = if !bare_metal {
+                true
+            } else if let Some(msix) = s.msix
+                && let Some(bar) = bars
+                    .get(msix.table_bar as usize)
+                    .and_then(|slot| *slot)
+                    .filter(|b| b.kind != BarKind::Io)
+            {
+                let table_pa = bar.host_base.saturating_add(msix.table_offset as u64);
+                let table_bytes = (msix.table_size as u64) * 16;
+                if table_pa != 0
+                    && (msix.table_offset as u64).saturating_add(table_bytes) <= bar.size
                 {
-                    let table_pa = bar.host_base.saturating_add(msix.table_offset as u64);
-                    let table_bytes = (msix.table_size as u64) * 16;
-                    if table_pa != 0
-                        && (msix.table_offset as u64).saturating_add(table_bytes) <= bar.size
-                    {
-                        ring0::map_mmio_uc(
-                            table_pa & !0xFFF,
-                            ((table_pa & 0xFFF) + table_bytes + 0xFFF) & !0xFFF,
-                        )
-                        .is_ok()
-                    } else {
-                        false
-                    }
+                    ring0::map_mmio_uc(
+                        table_pa & !0xFFF,
+                        ((table_pa & 0xFFF) + table_bytes + 0xFFF) & !0xFFF,
+                    )
+                    .is_ok()
                 } else {
                     false
-                };
-                HostFuncMeta {
-                    guest_addr: PciAddress {
-                        bus: 0,
-                        dev: s.guest_dev,
-                        func: s.guest_func,
-                    },
-                    host_addr: s.host_addr,
-                    bars,
-                    msi: s.msi,
-                    msix: s.msix,
-                    ecam_phys,
-                    msix_table_mapped,
                 }
-            })
-            .collect();
+            } else {
+                false
+            };
+            funcs.push(HostFuncMeta {
+                guest_addr: PciAddress {
+                    bus: 0,
+                    dev: s.guest_dev,
+                    func: s.guest_func,
+                },
+                host_addr: s.host_addr,
+                bars,
+                msi: s.msi,
+                msix: s.msix,
+                ecam_phys,
+                msix_table_mapped,
+            });
+        }
         let bus = PciPassthroughBus::new(specs, iommu_isolated)?;
         let mut rt = Self {
             instance_id,
@@ -607,7 +599,9 @@ impl GpuPassthroughRuntime {
                 let reg_aligned = (self.bus.read_cf8() & 0xFC) as u8;
                 let effect = match &mut self.backend {
                     BackendKind::BareMetal(b) => self.bus.write_cfc(off, width, val, b),
-                    BackendKind::Synthetic => self.bus.write_cfc(off, width, val, &mut NoopPciBackend),
+                    BackendKind::Synthetic => {
+                        self.bus.write_cfc(off, width, val, &mut NoopPciBackend)
+                    }
                 };
                 self.apply_config_effect(reg_aligned, effect, npt, flush_tlb)?;
                 Ok(true)
@@ -643,9 +637,9 @@ impl GpuPassthroughRuntime {
         if let Some(trap) = self.find_trap(gpa).copied() {
             self.msix_trap_exits = self.msix_trap_exits.saturating_add(1);
             let bar_off = gpa - trap.guest_base;
-            if let Some(v) = self
-                .bus
-                .msix_table_read(trap.guest_addr, trap.bar_index, bar_off, width)
+            if let Some(v) =
+                self.bus
+                    .msix_table_read(trap.guest_addr, trap.bar_index, bar_off, width)
             {
                 return v;
             }
@@ -683,7 +677,8 @@ impl GpuPassthroughRuntime {
                 let effect = match &mut self.backend {
                     BackendKind::BareMetal(b) => self.bus.config_write(addr, reg8, width, val, b),
                     BackendKind::Synthetic => {
-                        self.bus.config_write(addr, reg8, width, val, &mut NoopPciBackend)
+                        self.bus
+                            .config_write(addr, reg8, width, val, &mut NoopPciBackend)
                     }
                 };
                 self.apply_config_effect(reg8 & 0xFC, effect, npt, flush_tlb)?;
@@ -694,9 +689,9 @@ impl GpuPassthroughRuntime {
         if let Some(trap) = self.find_trap(gpa).copied() {
             self.msix_trap_exits = self.msix_trap_exits.saturating_add(1);
             let bar_off = gpa - trap.guest_base;
-            if let Some(changed) = self
-                .bus
-                .msix_table_write(trap.guest_addr, trap.bar_index, bar_off, width, val)
+            if let Some(changed) =
+                self.bus
+                    .msix_table_write(trap.guest_addr, trap.bar_index, bar_off, width, val)
             {
                 if changed {
                     self.sync_physical_interrupts();
@@ -1014,7 +1009,7 @@ impl GpuPassthroughRuntime {
         }
 
         // 5. Program physical MSI / MSI-X hardware to each route's stable host vector slot.
-        let target_apic = (self.msi_target_apic_id & 0xFF) as u32;
+        let target_apic = self.msi_target_apic_id & 0xFF;
         let host_msi_addr = 0xFEE0_0000u32 | (target_apic << 12);
 
         for f in &self.funcs {
@@ -1220,7 +1215,7 @@ pub fn read_func0_bar1_base_and_max_size(func0: PciFuncInfo) -> Option<(u64, u64
     if bar1 == 0 {
         return None;
     }
-    let max_size = bar1 & bar1.wrapping_neg();
+    let max_size = bar1.isolate_lowest_one();
     Some((bar1, max_size))
 }
 

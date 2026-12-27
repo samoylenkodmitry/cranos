@@ -84,9 +84,15 @@ fn fetch_config_descriptor_via_xhci(
     }
     let len_le = (total_len as u16).to_le_bytes();
     let full_setup = [0x80, 6, 0, SERIAL_DESC_CONFIG, 0, 0, len_le[0], len_le[1]];
-    let got =
-        xhci::generic_usb_control(instance_id, iface, full_setup, &[], &mut cfg_buf[..total_len], 5)
-            .ok()?;
+    let got = xhci::generic_usb_control(
+        instance_id,
+        iface,
+        full_setup,
+        &[],
+        &mut cfg_buf[..total_len],
+        5,
+    )
+    .ok()?;
     (got == total_len).then_some(total_len)
 }
 

@@ -93,9 +93,9 @@ use cranos_runtime::vtx_ept::{
     CR0_PE, CR0_PG, CR4_VMXE, DEFAULT_GUEST_PAT, EFER_LMA, EFER_LME, ENTRY_IA32E_MODE_GUEST,
     EPT_ACCESSED_BIT, EPT_ADDR_MASK_2M, EPT_ADDR_MASK_4K, EPT_DIRTY_BIT, EPT_PRESENT_MASK,
     EPT_PS_2M_BIT, EPTP_ENABLE_AD_BITS, EptDirtySummary, EptMemoryType, EptPageSize,
-    EptPermissions, EptPlan, EptRangeRequest, EptSpan, EptViolationInfo, GuestMode, IoAccessSize,
-    IoDirection, IoExitInfo, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR, MSR_IA32_EFER,
-    MSR_IA32_FEATURE_CONTROL, MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE,
+    EptPermissions, EptPlan, EptRangeRequest, EptSpan, EptViolationInfo, GuestMode,
+    HardwareVirtBackend, IoAccessSize, IoDirection, IoExitInfo, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR,
+    MSR_IA32_EFER, MSR_IA32_FEATURE_CONTROL, MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE,
     MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR, MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_STAR,
     MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_EIP, MSR_IA32_SYSENTER_ESP, MSR_IA32_TSC,
     MSR_IA32_VMX_BASIC, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1, MSR_IA32_VMX_CR4_FIXED0,
@@ -104,15 +104,17 @@ use cranos_runtime::vtx_ept::{
     MSR_IA32_VMX_PROCBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS2, MSR_IA32_VMX_TRUE_ENTRY_CTLS,
     MSR_IA32_VMX_TRUE_EXIT_CTLS, MSR_IA32_VMX_TRUE_PINBASED_CTLS, MSR_IA32_VMX_TRUE_PROCBASED_CTLS,
     MsrAccessKind, MsrExitInfo, PIN_VMX_PREEMPTION_TIMER, PROC_ACTIVATE_SECONDARY_CONTROLS,
-    PROC_PAUSE_EXITING, PROC2_ENABLE_EPT, PROC2_ENABLE_VPID, VTX_LINUX_MAX_RAM_BYTES,
-    VTX_LINUX_MIN_RAM_BYTES, VTX_PROBE_CODE_GPA, VTX_PROBE_EXPECTED_IO, VTX_PROBE_GDT_GPA,
-    VTX_PROBE_PML4_GPA, VTX_PROBE_RAM_BYTES, VTX_PROBE_SERIAL_PORT, VTX_PROBE_STACK_TOP_GPA,
-    VTX_PROBE_TSS_GPA, VTX_PROBE_VMCALL_ARG, VTX_PROBE_VMCALL_NR, VmcallArgs, VmcsField,
-    VmcsGuestSegment, VmcsGuestState, VmcsHostState, VmcsPlanParams, VmcsRunConfig,
-    VmxCapabilities, VmxControlMask, VmxExitReason, VmxMsrSnapshot, VpidAllocator,
-    VtxLinuxBootPlan, VtxSupportError, adjust_vmx_fixed_cr, advance_guest_rip, build_eptp,
-    encode_ept_table_entry, ept_entry_is_accessed, ept_entry_is_dirty, ept_entry_make_read_only,
-    populate_vtx_probe_guest_ram, split_ept_2m_leaf_into_4k,
+    PROC_PAUSE_EXITING, PROC2_ENABLE_EPT, PROC2_ENABLE_VPID, VTX_FAULT_PROBE_EXPECTED_IO,
+    VTX_FAULT_PROBE_UNMAPPED_GPA, VTX_LINUX_MAX_RAM_BYTES, VTX_LINUX_MIN_RAM_BYTES,
+    VTX_PROBE_CODE_GPA, VTX_PROBE_EXPECTED_IO, VTX_PROBE_GDT_GPA, VTX_PROBE_PML4_GPA,
+    VTX_PROBE_RAM_BYTES, VTX_PROBE_SERIAL_PORT, VTX_PROBE_STACK_TOP_GPA, VTX_PROBE_TSS_GPA,
+    VTX_PROBE_VMCALL_ARG, VTX_PROBE_VMCALL_NR, VmcallArgs, VmcsField, VmcsGuestSegment,
+    VmcsGuestState, VmcsHostState, VmcsPlanParams, VmcsRunConfig, VmxCapabilities, VmxControlMask,
+    VmxExitReason, VmxMsrSnapshot, VpidAllocator, VtxLinuxBootPlan, VtxSupportError,
+    adjust_vmx_fixed_cr, advance_guest_rip, build_eptp, encode_ept_table_entry,
+    ept_entry_is_accessed, ept_entry_is_dirty, ept_entry_make_read_only,
+    populate_vtx_ept_fault_probe_ram, populate_vtx_probe_guest_ram, select_ondemand_virt_backend,
+    split_ept_2m_leaf_into_4k,
 };
 use cranos_runtime::vtx_halted_sleep_start_pages_gate::{
     CRNVTX40_RECEIPT_BYTES, CrnVtx40ReceiptSealer, CrnVtx40Telemetry, DoorbellTrialSample,
@@ -2226,8 +2228,19 @@ impl VtxVcpu {
     /// Allocates and initializes a Ring-0 Intel VT-x vCPU preloaded with the verified 64-bit
     /// guest probe image (`CPUID`, `"VTX_OK"` to COM1 `0x3F8`, `VMCALL(1, 42)`, `HLT`).
     pub fn new_probe(caps: VmxCapabilities) -> Result<Self, String> {
+        Self::new_probe_with_loader(caps, populate_vtx_probe_guest_ram)
+    }
+
+    fn new_ept_fault_probe(caps: VmxCapabilities) -> Result<Self, String> {
+        Self::new_probe_with_loader(caps, populate_vtx_ept_fault_probe_ram)
+    }
+
+    fn new_probe_with_loader(
+        caps: VmxCapabilities,
+        loader: fn(&mut [u8]) -> Result<(), cranos_runtime::vtx_ept::EptError>,
+    ) -> Result<Self, String> {
         let mut guest_ram = GuestRam2M::new()?;
-        populate_vtx_probe_guest_ram(guest_ram.as_mut_slice())
+        loader(guest_ram.as_mut_slice())
             .map_err(|err| format!("failed to populate VT-x guest probe RAM: {err:?}"))?;
 
         let plan = EptPlan::from_ranges(
@@ -3703,6 +3716,153 @@ pub fn run_vtx_probe() -> (&'static str, String) {
         "500 Internal Server Error"
     };
     (status, format_probe_report_json(&report))
+}
+
+/// Runs two consecutive on-demand 64-bit Intel VT-x/EPT guests followed by an intentional
+/// unmapped-GPA hardware EPT violation fault-containment guest, proving repeatable launch,
+/// hardware fault isolation, and 0-byte arena/EPT/VMCS leakage (`POST /vm/vtx_ondemand_guest`).
+pub fn run_vtx_ondemand_guest_cycle() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let mut out = serde_json::json!({
+            "supported": false,
+            "ok": false,
+            "error": format!("Intel VT-x unavailable: {reason}"),
+            "arena_bytes_after": mem::vm_arena_used_bytes(),
+        })
+        .to_string();
+        out.push('\n');
+        return ("501 Not Implemented", out);
+    }
+    let Some(caps) = probe_info.caps else {
+        let mut out = serde_json::json!({
+            "supported": false,
+            "ok": false,
+            "error": "Intel VT-x unavailable: capability snapshot missing",
+            "arena_bytes_after": mem::vm_arena_used_bytes(),
+        })
+        .to_string();
+        out.push('\n');
+        return ("501 Not Implemented", out);
+    };
+
+    let arena_before = mem::vm_arena_used_bytes();
+    let (run1, vpid1) = match VtxVcpu::new_probe(caps) {
+        Ok(mut vcpu) => {
+            let vpid = vcpu.vpid();
+            let rep = vcpu.run_probe_loop(VTX_PROBE_MAX_EXITS);
+            drop(vcpu);
+            (rep, vpid)
+        }
+        Err(err) => {
+            let mut out = serde_json::json!({
+                "supported": true,
+                "ok": false,
+                "error": format!("run1 setup failed: {err}"),
+                "arena_bytes_after": mem::vm_arena_used_bytes(),
+            })
+            .to_string();
+            out.push('\n');
+            return ("500 Internal Server Error", out);
+        }
+    };
+    let arena_after_run1 = mem::vm_arena_used_bytes();
+
+    let (run2, vpid2) = match VtxVcpu::new_probe(caps) {
+        Ok(mut vcpu) => {
+            let vpid = vcpu.vpid();
+            let rep = vcpu.run_probe_loop(VTX_PROBE_MAX_EXITS);
+            drop(vcpu);
+            (rep, vpid)
+        }
+        Err(err) => {
+            let mut out = serde_json::json!({
+                "supported": true,
+                "ok": false,
+                "error": format!("run2 setup failed: {err}"),
+                "arena_bytes_after": mem::vm_arena_used_bytes(),
+            })
+            .to_string();
+            out.push('\n');
+            return ("500 Internal Server Error", out);
+        }
+    };
+    let arena_after_run2 = mem::vm_arena_used_bytes();
+
+    let (fault_rep, vpid_fault) = match VtxVcpu::new_ept_fault_probe(caps) {
+        Ok(mut vcpu) => {
+            let vpid = vcpu.vpid();
+            let rep = vcpu.run_probe_loop(VTX_PROBE_MAX_EXITS);
+            drop(vcpu);
+            (rep, vpid)
+        }
+        Err(err) => {
+            let mut out = serde_json::json!({
+                "supported": true,
+                "ok": false,
+                "error": format!("fault probe setup failed: {err}"),
+                "arena_bytes_after": mem::vm_arena_used_bytes(),
+            })
+            .to_string();
+            out.push('\n');
+            return ("500 Internal Server Error", out);
+        }
+    };
+    let arena_after_fault = mem::vm_arena_used_bytes();
+
+    let fault_err = fault_rep.error.as_deref().unwrap_or("");
+    let expected_gpa_tag = format!("GPA {:#x}", VTX_FAULT_PROBE_UNMAPPED_GPA);
+    let fault_trapped = !fault_rep.ok
+        && fault_err.contains("EPT violation")
+        && fault_err.contains(&expected_gpa_tag)
+        && fault_err.contains("w=true")
+        && fault_err.contains("not_present=true")
+        && fault_rep.io_out == VTX_FAULT_PROBE_EXPECTED_IO;
+    let leaked_bytes = arena_after_fault.saturating_sub(arena_before);
+    let ok = run1.ok
+        && run2.ok
+        && fault_trapped
+        && arena_after_run1 == arena_before
+        && arena_after_run2 == arena_before
+        && leaked_bytes == 0;
+
+    let mut out = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "backend": HardwareVirtBackend::IntelVtxEpt.as_str(),
+        "run1_ok": run1.ok,
+        "run1_exits": run1.exits,
+        "run1_io_out": run1.io_out,
+        "run1_vmcall_arg": run1.vmcall_arg,
+        "run1_vpid": vpid1,
+        "run2_ok": run2.ok,
+        "run2_exits": run2.exits,
+        "run2_io_out": run2.io_out,
+        "run2_vmcall_arg": run2.vmcall_arg,
+        "run2_vpid": vpid2,
+        "fault_trapped": fault_trapped,
+        "fault_gpa": VTX_FAULT_PROBE_UNMAPPED_GPA,
+        "fault_io_out": fault_rep.io_out,
+        "fault_vpid": vpid_fault,
+        "fault_detail": fault_rep.error,
+        "arena_bytes_before": arena_before,
+        "arena_bytes_after_run1": arena_after_run1,
+        "arena_bytes_after_run2": arena_after_run2,
+        "arena_bytes_after_fault": arena_after_fault,
+        "leaked_bytes": leaked_bytes,
+    })
+    .to_string();
+    out.push('\n');
+    let status = if ok {
+        "200 OK"
+    } else {
+        "500 Internal Server Error"
+    };
+    (status, out)
 }
 
 fn format_probe_report_json(report: &VtxProbeReport) -> String {
@@ -44328,13 +44488,7 @@ pub fn virt_status_json() -> String {
     let vtx_probe = probe();
     let vtx_ready = vtx_probe.is_ready();
 
-    let active_backend = if svm_ready {
-        "svm"
-    } else if vtx_ready {
-        "vtx"
-    } else {
-        "none"
-    };
+    let active_backend = select_ondemand_virt_backend(svm_ready, vtx_ready).as_str();
 
     let c = vtx_probe.caps;
     let payload = serde_json::json!({

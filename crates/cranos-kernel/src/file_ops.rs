@@ -152,7 +152,16 @@ impl Storage for Live {
     }
 
     fn volumes(&self) -> Vec<Volume> {
-        volumes(true)
+        volumes()
+    }
+
+    fn hiberfile(&self, vol: &str) -> impl Future<Output = Hiberfile> + Send {
+        let part = bridge::partitions().into_iter().find(|part| part.vol == vol).map(|part| (part.disk, part.part));
+        async move {
+            let Some((disk, part)) = part else { return Hiberfile::Unknown };
+            // The disk can still write for another program. The desktop goes on during this read.
+            crate::read_later::read_later(|| crate::ntfs::hiberfile(disk, part)).await
+        }
     }
 
     fn claims(&self) -> Vec<Claim> {
@@ -202,21 +211,17 @@ pub fn closed_source(vol: &str) -> Option<String> {
     rules::closed_source(facts(part, ready), mounted).map(String::from)
 }
 
-/// The partitions that the storage service can open. `sleep` reads the hibernation files of the NTFS
-/// volumes that the service does not hold.
-fn volumes(sleep: bool) -> Vec<Volume> {
+/// The partitions that the storage service can open.
+fn volumes() -> Vec<Volume> {
     bridge::partitions()
         .into_iter()
         .map(|part| {
             let ready = bridge::is_ready_for(&part.vol);
-            let fs = rules::kind_of(&part.fs);
-            let mounted = ready && bridge::active_service_vol(&part.vol).is_some();
             Volume {
                 access: rules::access(facts(&part, ready)),
-                mounted,
-                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { crate::ntfs::hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
+                mounted: ready && bridge::active_service_vol(&part.vol).is_some(),
+                fs: rules::kind_of(&part.fs),
                 name: part.vol,
-                fs,
             }
         })
         .collect()

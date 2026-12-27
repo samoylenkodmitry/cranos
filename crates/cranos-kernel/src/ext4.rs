@@ -2167,6 +2167,11 @@ type ImageMark = (String, Box<[u8; SUPERBLOCK]>);
 
 static LOOKED: SpinMutex<Kept<ImageMark, Option<DiscoveredContainerImage>>> = SpinMutex::new(Kept::new());
 
+/// The next look reads each image again.
+pub fn forget_images() {
+    LOOKED.lock().clear();
+}
+
 /// Reads an image once for each content of it.
 fn look_into_image(image: &str, path: String, size: u64) -> Option<DiscoveredContainerImage> {
     let file = OpenFile::open(&path).ok()?;

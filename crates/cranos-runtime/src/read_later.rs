@@ -362,6 +362,10 @@ impl<M: PartialEq, T> Kept<M, T> {
         }
         self.found.push((String::from(path), mark, found));
     }
+
+    pub fn clear(&mut self) {
+        self.found.clear();
+    }
 }
 
 impl<M: PartialEq, T> Default for Kept<M, T> {

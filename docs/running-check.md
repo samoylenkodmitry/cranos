@@ -43,7 +43,7 @@ The script compares with the last run of another version. `--against` names a ve
 
 A time is worse when each new value lies outside of the old ones and the middle value moved by more than the limit in `LIMITS`. This needs three values on both sides. The table marks a number with fewer values, but it changes no exit code.
 
-The time of a start holds the requests of the script. `one request during a start` is the middle time of one of them. A slow network raises this number together with the time of the start, but not the time by the log of CranOS. Repeat such a run from a computer with a cable.
+The time of a start holds the requests of the script. `longest request during a start` is the slowest of them, and a note names what it asked for. A slow answer or a slow network raises this number together with the time of the start, but not the time by the log of CranOS.
 
 The exit code is 0 without a finding, 1 after a failed step and 2 when only a time got worse.
 

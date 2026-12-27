@@ -384,21 +384,19 @@ def sources():
     return "a preparation beside a start"
 
 
-def slow_network():
-    """A request can wait on the network. The numbers must show it, because CranOS starts as fast as before."""
+def slow_answer():
+    """One answer gets slow, and CranOS starts as fast as before. The table must show it."""
     with tempfile.TemporaryDirectory() as name:
-        times = []
-        for wait in (0, 0.08):
-            fake = Fake()
-            answer = fake.get
-            fake.get = lambda path, wait=wait: (WAIT(wait), answer(path))[1]
-            code, out = run(Path(name), fake, "--linux", LINUX, "--need", "linux")
-            assert code == 0 and re.search(r"\d+ requests took \d+ ms of the \d+ ms", out), out
-            last = json.loads(max(Path(name).glob("*/run.json")).read_text())
-            times.append(last["numbers"]["one request during a start"])
-        fast, slow = (min(number["values"]) for number in times)
-        assert fast < 40 and slow >= 80 and times[1]["unit"] == "ms", times
-    return "a slow network"
+        folder, words = Path(name), ("--linux", LINUX, "--need", "linux", "--starts", "3")
+        code, out = run(folder, Fake(version="a1"), *words)
+        assert code == 0, out
+        fake = Fake(version="b2")
+        answer = fake.get
+        fake.get = lambda path: (path == "/config" and WAIT(0.4), answer(path))[1]
+        code, out = run(folder, fake, *words)
+        assert code == 2 and "longest request during a start" in out.rpartition("WORSE ")[2], out
+        assert "the longest one asked for /config\n" in out, out
+    return "a slow answer"
 
 
 def versions():
@@ -498,7 +496,7 @@ def finds(fault, words, step, state, reason):
 
 def main():
     with ProcessPoolExecutor(4, initializer=hurry) as pool:
-        jobs = [pool.submit(job) for job in (compares, refuses, sources, slow_network, versions)]
+        jobs = [pool.submit(job) for job in (compares, refuses, sources, slow_answer, versions)]
         jobs += [pool.submit(finds, *fault) for fault in FAULTS]
         for job in jobs:
             print("PASS", job.result(), flush=True)

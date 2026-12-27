@@ -275,6 +275,8 @@ fn a_changed_file_is_read_again() {
     kept.put("a.img", (2, [0; 4]), "new");
     assert_eq!(kept.get("a.img", &(1, [0; 4])), None, "the old content is gone");
     assert_eq!(kept.get("a.img", &(2, [0; 4])), Some(&"new"));
+    kept.clear();
+    assert_eq!(kept.get("a.img", &(2, [0; 4])), None);
 }
 
 #[test]

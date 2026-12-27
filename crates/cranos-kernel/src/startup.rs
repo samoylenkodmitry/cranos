@@ -175,8 +175,11 @@ impl Startup {
                 }
             }
             Probe::Models => {
+                let t0 = cpu::now_nanos();
                 self.models = ext4::discover_models();
                 self.models_scanned = true;
+                net::record_boot_gguf_scan_us(cpu::now_nanos().saturating_sub(t0) / 1_000);
+                crate::model_loader::note_models_scanned_at_boot();
                 trace.mark("discovery");
                 let _ = self.step_wifi_background(info, true);
                 Probe::Wifi

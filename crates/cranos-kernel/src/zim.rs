@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
     borrow_or_decode_utf8_lossy, write_zim_ext4_dir_into, write_zim_ext4_file_into,
@@ -1236,13 +1236,48 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
     catalog_clone_vec()
 }
 
+static ZIM_SCANNING: AtomicBool = AtomicBool::new(false);
+static ZIM_OFF_UI_SCANS: AtomicU64 = AtomicU64::new(0);
+
+struct ZimScanGuard;
+
+impl ZimScanGuard {
+    fn enter() -> Self {
+        ZIM_SCANNING.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for ZimScanGuard {
+    fn drop(&mut self) {
+        ZIM_SCANNING.store(false, Ordering::Release);
+    }
+}
+
+/// Returns `true` once Kiwix ZIM archive discovery has populated the catalog.
+pub fn is_scanned() -> bool {
+    ZIM_SCANNED.load(Ordering::Acquire)
+}
+
+/// Returns `true` while an off-UI-thread Kiwix ZIM discovery scan is running.
+pub fn is_scanning() -> bool {
+    ZIM_SCANNING.load(Ordering::Acquire)
+}
+
+/// Returns the total number of completed off-UI-thread Kiwix ZIM discovery scans.
+pub fn off_ui_scan_count() -> u64 {
+    ZIM_OFF_UI_SCANS.load(Ordering::Acquire)
+}
+
 async fn ensure_catalog_later() {
     if ZIM_SCANNED.load(Ordering::Acquire) {
         return;
     }
+    let _guard = ZimScanGuard::enter();
     let t0 = cpu::now_nanos();
     let found = crate::read_later::read_later(scan_catalog).await;
     store_catalog(found, false, t0);
+    ZIM_OFF_UI_SCANS.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Cooperative variant of [`discover`] that keeps the desktop responsive on slow NVMe disks.
@@ -1251,9 +1286,11 @@ pub async fn discover_later(force: bool) -> Vec<ZimArchiveInfo> {
         ensure_catalog_later().await;
         return catalog_clone_vec();
     }
+    let _guard = ZimScanGuard::enter();
     let t0 = cpu::now_nanos();
     let found = crate::read_later::read_later(scan_catalog).await;
     store_catalog(found, true, t0);
+    ZIM_OFF_UI_SCANS.fetch_add(1, Ordering::AcqRel);
     catalog_clone_vec()
 }
 

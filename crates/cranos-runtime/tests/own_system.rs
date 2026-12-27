@@ -50,6 +50,7 @@ fn places(line: &str) -> Vec<String> {
         "/boot/trace",
         "/boot/budget/compare",
         "/boot/budget",
+        "/boot/zero_block",
         "/boot/warm-handoff/quiesce/selftest",
         "/boot/warm-handoff/quiesce",
         "/boot/warm-handoff/status",

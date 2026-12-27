@@ -1525,6 +1525,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         rescan: bool,
     },
+    ListModels {
+        conn_idx: usize,
+        rescan: bool,
+    },
     ZimSearch {
         conn_idx: usize,
         query: String,
@@ -3014,37 +3018,14 @@ impl NetStack {
                 }
             }
         } else if method == "GET" && path_base == "/models" {
-            let models = crate::ext4::discover_models();
-            let mut body = core::mem::take(&mut self.api_body_scratch);
-            body.clear();
-            body.reserve(256 + models.len() * 192);
-            body.push_str("{\"active\":\"");
-            let _ = write_json_escaped(&mut body, &self.active_model_name);
-            body.push_str("\",\"inference\":");
-            write_inference_json_into(&mut body, self.inference);
-            body.push_str(",\"models\":[");
-            for (i, m) in models.iter().enumerate() {
-                let dpath = m.display_path();
-                write_model_row_json_into(
-                    &mut body,
-                    i,
-                    &m.title,
-                    &m.filename,
-                    &dpath,
-                    &m.arch,
-                    m.size_bytes / (1024 * 1024),
-                );
-            }
-            let vb = crate::vram_arbiter::current_ui_vram_budget();
-            let _ = write!(
-                body,
-                "],\"vram_budget\":{{\"ui_reserve_mib\":{},\"model_budget_mib\":{},\"kv_budget_mib\":{},\"chunk_deadline_us\":{}}}}}\n",
-                vb.ui_reserve_mib(),
-                vb.model_budget_mib(),
-                vb.kv_budget_mib(),
-                crate::vram_arbiter::chunk_deadline_us(),
-            );
-            self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
+            let rescan = query_param(path, "rescan")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::ListModels { conn_idx, rescan });
+        } else if method == "GET" && path_base == "/boot/zero_block" {
+            let body = zero_block_boot_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/models/load" {
             let selector = query_param(path, "index")
                 .or_else(|| query_param(path, "name"))
@@ -8014,6 +7995,107 @@ pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String
     let mut out = String::with_capacity(96);
     write_inference_json_into(&mut out, info);
     out
+}
+
+static ZERO_BLOCK_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static ZERO_BLOCK_DRAIN: AtomicBool = AtomicBool::new(false);
+static ZERO_BLOCK_MODELS_BOOT: AtomicBool = AtomicBool::new(false);
+static ZERO_BLOCK_ZIMS_BOOT: AtomicBool = AtomicBool::new(false);
+static ZERO_BLOCK_GSP_EAGER: AtomicBool = AtomicBool::new(false);
+static BOOT_GGUF_SCAN_US: AtomicU64 = AtomicU64::new(0);
+static BOOT_ZIM_SCAN_US: AtomicU64 = AtomicU64::new(0);
+static BOOT_GSP_INIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Records the resolved zero-block boot plan for `GET /boot/zero_block` telemetry.
+pub fn record_zero_block_boot_plan(plan: cranos_runtime::boot_profile::ZeroBlockBootPlan) {
+    ZERO_BLOCK_MODE.store(plan.mode.to_u8(), Ordering::Release);
+    ZERO_BLOCK_DRAIN.store(plan.drain_startup_before_desktop, Ordering::Release);
+    ZERO_BLOCK_MODELS_BOOT.store(plan.scan_models_at_boot, Ordering::Release);
+    ZERO_BLOCK_ZIMS_BOOT.store(plan.scan_zims_at_boot, Ordering::Release);
+    ZERO_BLOCK_GSP_EAGER.store(plan.eager_gsp_init, Ordering::Release);
+}
+
+/// Records BSP microseconds spent scanning GGUF models at boot.
+pub fn record_boot_gguf_scan_us(us: u64) {
+    BOOT_GGUF_SCAN_US.store(us, Ordering::Release);
+}
+
+/// Records BSP microseconds spent scanning Kiwix ZIM archives at boot.
+pub fn record_boot_zim_scan_us(us: u64) {
+    BOOT_ZIM_SCAN_US.store(us, Ordering::Release);
+}
+
+/// Records BSP microseconds spent initializing GPU GSP eagerly at boot.
+pub fn record_boot_gsp_init_us(us: u64) {
+    BOOT_GSP_INIT_US.store(us, Ordering::Release);
+}
+
+fn zero_block_boot_json() -> String {
+    use cranos_runtime::boot_profile::{
+        BootModeKind, LazyDiscoveryPhase, ZeroBlockBootTelemetry, write_zero_block_boot_json_into,
+    };
+    let models_scanned = crate::model_loader::is_models_scanned();
+    let models_scanning = crate::model_loader::is_models_scanning();
+    let zim_scanned = crate::zim::is_scanned();
+    let zim_scanning = crate::zim::is_scanning();
+    let telemetry = ZeroBlockBootTelemetry {
+        mode: BootModeKind::from_u8(ZERO_BLOCK_MODE.load(Ordering::Acquire)),
+        drain_startup_before_desktop: ZERO_BLOCK_DRAIN.load(Ordering::Acquire),
+        models_scanned_at_boot: ZERO_BLOCK_MODELS_BOOT.load(Ordering::Acquire),
+        zims_scanned_at_boot: ZERO_BLOCK_ZIMS_BOOT.load(Ordering::Acquire),
+        gsp_eager_init: ZERO_BLOCK_GSP_EAGER.load(Ordering::Acquire),
+        boot_gguf_scan_us: BOOT_GGUF_SCAN_US.load(Ordering::Acquire),
+        boot_zim_scan_us: BOOT_ZIM_SCAN_US.load(Ordering::Acquire),
+        boot_gsp_init_us: BOOT_GSP_INIT_US.load(Ordering::Acquire),
+        models_scanned,
+        zim_scanned,
+        models_discovery_phase: LazyDiscoveryPhase::from_flags(models_scanning, models_scanned),
+        zim_discovery_phase: LazyDiscoveryPhase::from_flags(zim_scanning, zim_scanned),
+        models_off_ui_scans: crate::model_loader::models_off_ui_scan_count(),
+        zim_off_ui_scans: crate::zim::off_ui_scan_count(),
+    };
+    let mut out = String::with_capacity(384);
+    write_zero_block_boot_json_into(&mut out, &telemetry);
+    out
+}
+
+/// Formats the `GET /models` JSON payload from an already-discovered model list (used by
+/// off-UI-thread `PendingHttpAction::ListModels` without blocking Core 0).
+pub fn format_models_list_json(models: &[crate::ext4::DiscoveredModel]) -> String {
+    let (active_name, inference) = {
+        let guard = NET_STATE.lock();
+        guard.as_ref().map_or((String::new(), None), |st| {
+            (st.active_model_name.clone(), st.inference)
+        })
+    };
+    let mut body = String::with_capacity(256 + models.len() * 192);
+    body.push_str("{\"active\":\"");
+    let _ = write_json_escaped(&mut body, &active_name);
+    body.push_str("\",\"inference\":");
+    write_inference_json_into(&mut body, inference);
+    body.push_str(",\"models\":[");
+    for (i, m) in models.iter().enumerate() {
+        let dpath = m.display_path();
+        write_model_row_json_into(
+            &mut body,
+            i,
+            &m.title,
+            &m.filename,
+            &dpath,
+            &m.arch,
+            m.size_bytes / (1024 * 1024),
+        );
+    }
+    let vb = crate::vram_arbiter::current_ui_vram_budget();
+    let _ = write!(
+        body,
+        "],\"vram_budget\":{{\"ui_reserve_mib\":{},\"model_budget_mib\":{},\"kv_budget_mib\":{},\"chunk_deadline_us\":{}}}}}\n",
+        vb.ui_reserve_mib(),
+        vb.model_budget_mib(),
+        vb.kv_budget_mib(),
+        crate::vram_arbiter::chunk_deadline_us(),
+    );
+    body
 }
 
 pub fn set_active_model(session: Option<&crate::llm_session::LlmSession>) {

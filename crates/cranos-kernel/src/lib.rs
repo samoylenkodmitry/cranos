@@ -2580,14 +2580,26 @@ fn kernel_main(
     // configured boot, an external app or diagnostics need other devices
     // before the first desktop pass. Apply a requested air gap immediately.
     let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
-    let scan_models_at_boot = diagnostics || model_cfg.is_some();
-    let mut startup = startup::Startup::new(scan_models_at_boot);
-    if diagnostics
-        || external_app.is_some()
-        || boot_info.model_size != 0
-        || model_cfg.is_some()
-        || boot_info.airgap_mode != 0
-    {
+    let configured_backend = model_cfg
+        .as_deref()
+        .and_then(|bytes| cranos_runtime::boot_profile::parse_model_cfg_ref(bytes).ok())
+        .map(|(_, profile)| profile.backend);
+    let zero_block_plan = cranos_runtime::boot_profile::resolve_zero_block_boot_plan(
+        cranos_runtime::boot_profile::ZeroBlockBootInputs {
+            diagnostics,
+            has_external_app: external_app.is_some(),
+            has_preloaded_model: boot_info.model_phys_addr != 0 && boot_info.model_size != 0,
+            has_model_cfg: model_cfg.is_some(),
+            configured_backend,
+            airgap_mode: boot_info.airgap_mode != 0,
+            has_supported_gpu: nvgpu::has_supported_gpu(),
+            is_hypervisor: power::snapshot().is_hypervisor,
+            gpu_already_ready: nvgpu::is_ready(),
+        },
+    );
+    net::record_zero_block_boot_plan(zero_block_plan);
+    let mut startup = startup::Startup::new(zero_block_plan.scan_models_at_boot);
+    if zero_block_plan.drain_startup_before_desktop {
         startup.drain(boot_info, &mut trace);
     }
     let xhci_ctrls = xhci::controller_count();
@@ -2602,11 +2614,14 @@ fn kernel_main(
     );
     // Only diagnostic boots scan ZIM archives eagerly; ordinary and configured
     // boots spend 0 ms scanning archives until Kiwix or `/zim/*` is used.
-    let mut defer_zims = !diagnostics;
+    let mut defer_zims = !zero_block_plan.scan_zims_at_boot;
     let discovered_zims = if defer_zims || startup.pending() {
         Vec::new()
     } else {
-        zim::discover(false)
+        let t_zim = cpu::now_nanos();
+        let list = zim::discover(false);
+        net::record_boot_zim_scan_us(cpu::now_nanos().saturating_sub(t_zim) / 1_000);
+        list
     };
     if diagnostics && ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
@@ -2854,10 +2869,7 @@ fn kernel_main(
     // Configured boot models respect the capability-based GPU startup policy: prewarm the shared
     // GPU service asynchronously on >= 16 GiB hosts with `gpu-service` assets, or initialize
     // bare-metal native GSP when low-RAM / Linux-free / explicit native-only mode selects it.
-    let mut start_gpu = !power::snapshot().is_hypervisor
-        && nvgpu::has_supported_gpu()
-        && !nvgpu::is_ready()
-        && model_cfg.is_some();
+    let mut start_gpu = zero_block_plan.eager_gsp_init;
     if !start_gpu {
         let mut s = shared.borrow_mut();
         set_str_in_place(
@@ -2866,7 +2878,9 @@ fn kernel_main(
         );
     }
     if !startup.pending() && start_gpu {
+        let t_gsp = cpu::now_nanos();
         start_boot_gpu_by_policy(&shared, &mut ui, &mut hw_fb, cursor_moved);
+        net::record_boot_gsp_init_us(cpu::now_nanos().saturating_sub(t_gsp) / 1_000);
         trace.mark("gpu");
         start_gpu = false;
     }
@@ -3086,6 +3100,13 @@ fn kernel_main(
         {
             defer_zims = false;
             tools_look::kiwix_discover(&shared, false);
+        }
+        if deferred.is_none()
+            && !shared.borrow().models_scanned
+            && shared.borrow().desktop.is_visible(desktop::AppId::Models)
+            && !active_model_load.is_scanning_models()
+        {
+            active_model_load.start_rescan();
         }
 
         // Reap completions before every client gets its turn. In particular,
@@ -3594,6 +3615,9 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     tools_look::http_zim_list(conn_idx, rescan);
+                }
+                net::PendingHttpAction::ListModels { conn_idx, rescan } => {
+                    active_model_load.start_http_list(conn_idx, rescan, &shared);
                 }
                 net::PendingHttpAction::ZimSearch {
                     conn_idx,

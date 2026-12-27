@@ -13,7 +13,6 @@
 //! - Two-bank CRC32-authenticated crash-survival store (`CRNFLT01`) with strict PII/secret
 //!   scrubbing so mid-write power loss never destroys the previous valid post-mortem record.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,6 +21,7 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Flight recorder schema and telemetry version.
 pub const FLIGHT_RECORDER_VERSION: u32 = 1;
@@ -762,9 +762,10 @@ impl FlightSnapshot {
         }
         let version = cur.u32()?;
         if version != FLIGHT_STORE_VERSION {
-            return Err(FlightError::CorruptStore(format!(
-                "unsupported flight store version {version}"
-            )));
+            let mut msg = String::with_capacity(48);
+            msg.push_str("unsupported flight store version ");
+            push_u64_dec(&mut msg, u64::from(version));
+            return Err(FlightError::CorruptStore(msg));
         }
         let generation = cur.u64()?;
         let unclean_streak_threshold = cur.u8()?;
@@ -947,6 +948,51 @@ pub struct SanitizedPostMortem {
     pub gpu_fault_event_count: u32,
 }
 
+impl SanitizedPostMortem {
+    /// Appends this scrubbed post-mortem summary as a compact JSON object onto `out` WITHOUT
+    /// clearing `out`, safe for embedding inside a larger JSON payload.
+    pub fn append_json_object_into(&self, out: &mut String) {
+        out.reserve(256);
+        out.push_str("{\"generation\":");
+        push_u64_dec(out, self.generation);
+        out.push_str(",\"last_boot_id\":");
+        push_u64_dec(out, self.last_boot_id);
+        out.push_str(",\"unclean_streak\":");
+        push_u64_dec(out, u64::from(self.unclean_streak));
+        out.push_str(",\"last_completed_outcome\":");
+        match self.last_completed_outcome {
+            Some(o) => {
+                out.push('"');
+                out.push_str(o.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_completed_tag\":\"");
+        let (buf, len) = sanitize_tag_bytes(&self.last_completed_tag);
+        if len > 0 {
+            out.push_str(core::str::from_utf8(&buf[..len]).unwrap_or("redacted"));
+        }
+        out.push_str("\",\"retained_event_count\":");
+        push_u64_dec(out, u64::from(self.retained_event_count));
+        out.push_str(",\"dropped_events_before_wrap\":");
+        push_u64_dec(out, self.dropped_events_before_wrap);
+        out.push_str(",\"panic_event_count\":");
+        push_u64_dec(out, u64::from(self.panic_event_count));
+        out.push_str(",\"watchdog_event_count\":");
+        push_u64_dec(out, u64::from(self.watchdog_event_count));
+        out.push_str(",\"gpu_fault_event_count\":");
+        push_u64_dec(out, u64::from(self.gpu_fault_event_count));
+        out.push('}');
+    }
+
+    /// Clears `out` and writes this scrubbed post-mortem summary as a compact JSON object.
+    pub fn write_json_object(&self, out: &mut String) {
+        out.clear();
+        self.append_json_object_into(out);
+    }
+}
+
 /// Abstract two-bank ESP storage backend for crash-safe flight snapshot persistence.
 pub trait FlightStoreIo {
     /// Reads one bank blob (`Ok(None)` when absent on fresh media).
@@ -1041,19 +1087,37 @@ pub fn commit_two_bank_into<IO: FlightStoreIo>(
         .ok_or_else(|| FlightError::PersistFailed(String::from("generation overflow")))?;
     snapshot.encode_with_generation_into(next_gen, encode_scratch)?;
     let path = FLIGHT_STORE_BANKS[target_bank];
-    io.write_bank(path, encode_scratch)
-        .map_err(|e| FlightError::PersistFailed(format!("write {path}: {e}")))?;
+    io.write_bank(path, encode_scratch).map_err(|e| {
+        let mut msg = String::with_capacity(8 + path.len() + e.len());
+        msg.push_str("write ");
+        msg.push_str(path);
+        msg.push_str(": ");
+        msg.push_str(&e);
+        FlightError::PersistFailed(msg)
+    })?;
     match io.read_bank(path) {
         Ok(Some(readback)) if readback == *encode_scratch => Ok((target_bank, next_gen)),
-        Ok(Some(_)) => Err(FlightError::PersistFailed(format!(
-            "readback mismatch on {path}"
-        ))),
-        Ok(None) => Err(FlightError::PersistFailed(format!(
-            "bank {path} missing after write"
-        ))),
-        Err(e) => Err(FlightError::PersistFailed(format!(
-            "readback failed on {path}: {e}"
-        ))),
+        Ok(Some(_)) => {
+            let mut msg = String::with_capacity(22 + path.len());
+            msg.push_str("readback mismatch on ");
+            msg.push_str(path);
+            Err(FlightError::PersistFailed(msg))
+        }
+        Ok(None) => {
+            let mut msg = String::with_capacity(26 + path.len());
+            msg.push_str("bank ");
+            msg.push_str(path);
+            msg.push_str(" missing after write");
+            Err(FlightError::PersistFailed(msg))
+        }
+        Err(e) => {
+            let mut msg = String::with_capacity(22 + path.len() + e.len());
+            msg.push_str("readback failed on ");
+            msg.push_str(path);
+            msg.push_str(": ");
+            msg.push_str(&e);
+            Err(FlightError::PersistFailed(msg))
+        }
     }
 }
 
@@ -1166,9 +1230,11 @@ pub fn sanitize_diagnostic_tag_into(raw: &str, out: &mut String) {
 /// Strictly scrubs diagnostic tag text to bounded safe ASCII (`[A-Za-z0-9_.-]`, max 32 bytes),
 /// redacting any input containing path separators, secrets, tokens, or credentials.
 pub fn sanitize_diagnostic_tag(raw: &str) -> String {
-    let mut out = String::new();
-    sanitize_diagnostic_tag_into(raw, &mut out);
-    out
+    let (buf, len) = sanitize_tag_bytes(raw);
+    if len == 0 {
+        return String::new();
+    }
+    String::from(core::str::from_utf8(&buf[..len]).unwrap_or("redacted"))
 }
 
 /// Summary produced by [`run_selftest`].

@@ -3,7 +3,6 @@
 //! verification, Wheeler's Diverse Double-Compilation (DDC) verifier, end-to-end seed-to-production
 //! provenance auditing, and a CRC32-authenticated `CRNDDC01` certificate ledger.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -451,46 +450,54 @@ pub fn compute_seed_transcript_hash(
     hasher.finalize().into()
 }
 
-/// Builds a minimal valid static x86-64 `ET_EXEC` ELF64 binary with one RX `PT_LOAD` segment and
-/// zero dynamic imports (useful for deterministic Stage-0 seed selftests and integration tests).
-pub fn build_minimal_static_seed_elf(code: &[u8], entry_vaddr: u64) -> Vec<u8> {
+/// Writes a minimal valid static x86-64 `ET_EXEC` ELF64 binary with one RX `PT_LOAD` segment and
+/// zero dynamic imports directly into `out`, reusing existing capacity with zero allocations.
+pub fn build_minimal_static_seed_elf_into(code: &[u8], entry_vaddr: u64, out: &mut Vec<u8>) {
     const HDR_SIZE: usize = 64;
     const PHDR_SIZE: usize = 56;
     const CODE_OFF: usize = HDR_SIZE + PHDR_SIZE;
     let code_len = code.len().max(1);
     let total = CODE_OFF + code_len;
-    let mut buf = vec![0u8; total];
+    out.clear();
+    out.resize(total, 0);
 
     // ELF64 header (ET_EXEC, EM_X86_64, 1 program header).
-    buf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-    buf[4] = 2; // ELFCLASS64
-    buf[5] = 1; // ELFDATA2LSB
-    buf[6] = 1; // EV_CURRENT
-    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    buf[24..32].copy_from_slice(&entry_vaddr.to_le_bytes());
-    buf[32..40].copy_from_slice(&(HDR_SIZE as u64).to_le_bytes()); // e_phoff
-    buf[52..54].copy_from_slice(&(HDR_SIZE as u16).to_le_bytes()); // e_ehsize
-    buf[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes()); // e_phentsize
-    buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    out[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    out[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    out[24..32].copy_from_slice(&entry_vaddr.to_le_bytes());
+    out[32..40].copy_from_slice(&(HDR_SIZE as u64).to_le_bytes()); // e_phoff
+    out[52..54].copy_from_slice(&(HDR_SIZE as u16).to_le_bytes()); // e_ehsize
+    out[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes()); // e_phentsize
+    out[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
 
     // Single PT_LOAD RX segment mapped at entry_vaddr.
     let ph = HDR_SIZE;
-    buf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-    buf[ph + 4..ph + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
-    buf[ph + 8..ph + 16].copy_from_slice(&(CODE_OFF as u64).to_le_bytes());
-    buf[ph + 16..ph + 24].copy_from_slice(&entry_vaddr.to_le_bytes());
-    buf[ph + 24..ph + 32].copy_from_slice(&entry_vaddr.to_le_bytes());
-    buf[ph + 32..ph + 40].copy_from_slice(&(code_len as u64).to_le_bytes());
-    buf[ph + 40..ph + 48].copy_from_slice(&(code_len as u64).to_le_bytes());
-    buf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    out[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    out[ph + 4..ph + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    out[ph + 8..ph + 16].copy_from_slice(&(CODE_OFF as u64).to_le_bytes());
+    out[ph + 16..ph + 24].copy_from_slice(&entry_vaddr.to_le_bytes());
+    out[ph + 24..ph + 32].copy_from_slice(&entry_vaddr.to_le_bytes());
+    out[ph + 32..ph + 40].copy_from_slice(&(code_len as u64).to_le_bytes());
+    out[ph + 40..ph + 48].copy_from_slice(&(code_len as u64).to_le_bytes());
+    out[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
 
     if code.is_empty() {
-        buf[CODE_OFF] = 0xC3; // ret
+        out[CODE_OFF] = 0xC3; // ret
     } else {
-        buf[CODE_OFF..CODE_OFF + code.len()].copy_from_slice(code);
+        out[CODE_OFF..CODE_OFF + code.len()].copy_from_slice(code);
     }
+}
+
+/// Builds a minimal valid static x86-64 `ET_EXEC` ELF64 binary with one RX `PT_LOAD` segment and
+/// zero dynamic imports (useful for deterministic Stage-0 seed selftests and integration tests).
+pub fn build_minimal_static_seed_elf(code: &[u8], entry_vaddr: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(120 + code.len().max(1));
+    build_minimal_static_seed_elf_into(code, entry_vaddr, &mut buf);
     buf
 }
 
@@ -1167,7 +1174,8 @@ impl DdcCertificateLedger {
 }
 
 impl DdcSelftestReport {
-    /// Appends this selftest report as a compact JSON object (without trailing newline) into `out`.
+    /// Appends this selftest report as a compact JSON object (without trailing newline) onto `out`
+    /// WITHOUT clearing `out`.
     pub fn write_json_object(&self, out: &mut String) {
         out.push_str("{\"ok\":");
         push_bool(out, self.ok);
@@ -1203,6 +1211,12 @@ impl DdcSelftestReport {
         self.write_json_object(&mut out);
         out
     }
+}
+
+fn ddc_err_string(e: DdcError) -> String {
+    let mut s = String::with_capacity(64);
+    let _ = fmt::write(&mut s, format_args!("{e}"));
+    s
 }
 
 /// Runs a complete, deterministic in-memory self-test of minimal Stage-0 seed auditing, clean
@@ -1247,8 +1261,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
         transcript_sha256: stage0_tx_sha,
         binary_bytes: stage0_elf,
     };
-    let seed_audit =
-        audit_minimal_seed(&seed_spec, stage0_transcript).map_err(|e| format!("{e}"))?;
+    let seed_audit = audit_minimal_seed(&seed_spec, stage0_transcript).map_err(ddc_err_string)?;
 
     // 2. Clean Wheeler DDC: distinct Stage-1 outputs (c_T != c_U), bit-exact Stage-2 convergence.
     let s_a = sha256_bytes(b"cranos-rustc-source-closure-s_A");
@@ -1312,7 +1325,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
             corpus_cases: corpus,
         },
     };
-    let clean_verdict = verify_ddc_proof(&clean_run).map_err(|e| format!("{e}"))?;
+    let clean_verdict = verify_ddc_proof(&clean_run).map_err(ddc_err_string)?;
     let clean_ddc_verified = matches!(
         clean_verdict,
         DdcVerdict::VerifiedClean {
@@ -1329,7 +1342,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
     let trojan_bytes = b"CRANOS-RUSTC-STAGE2-BACKDOOR!-ELF";
     trojan_run.stage2_untrusted.compiler_sha256 = sha256_bytes(trojan_bytes);
     trojan_run.stage2_untrusted.binary_sample = trojan_bytes.to_vec();
-    let trojan_verdict = verify_ddc_proof(&trojan_run).map_err(|e| format!("{e}"))?;
+    let trojan_verdict = verify_ddc_proof(&trojan_run).map_err(ddc_err_string)?;
     let trojan_detected = matches!(
         trojan_verdict,
         DdcVerdict::TrojanSuspectedDivergence(ref info)
@@ -1371,15 +1384,15 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
             output_compiler_sha256: prod_sha,
         },
     ];
-    let chain_audit = audit_bootstrap_chain(&seed_audit, &clean_verdict, &chain_links)
-        .map_err(|e| format!("{e}"))?;
+    let chain_audit =
+        audit_bootstrap_chain(&seed_audit, &clean_verdict, &chain_links).map_err(ddc_err_string)?;
 
     // 5. CRNDDC01 certificate ledger encode, CRC tamper detection, and two-bank recovery.
     let mut ledger = DdcCertificateLedger::new();
     let _cert = ledger
         .record_verified_ref(1_000_000, &clean_run, &clean_verdict, &chain_audit)
-        .map_err(|e| format!("{e}"))?;
-    let bank0 = ledger.encode().map_err(|e| format!("{e}"))?;
+        .map_err(ddc_err_string)?;
+    let bank0 = ledger.encode().map_err(ddc_err_string)?;
     let mut corrupt_bank1 = bank0.clone();
     corrupt_bank1[16] ^= 0x55;
     if DdcCertificateLedger::decode(&corrupt_bank1).is_ok() {
@@ -1387,7 +1400,7 @@ fn run_selftest_inner() -> Result<DdcSelftestReport, String> {
     }
     let (restored, chosen) =
         DdcCertificateLedger::restore_two_bank(Some(&bank0), Some(&corrupt_bank1))
-            .map_err(|e| format!("{e}"))?;
+            .map_err(ddc_err_string)?;
     let ledger_crc_verified = chosen == Some(0) && restored == ledger;
     if !ledger_crc_verified {
         return Err(String::from("CRNDDC01 two-bank recovery failed"));

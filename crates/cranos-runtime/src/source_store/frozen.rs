@@ -3,6 +3,7 @@
 use super::{File, GrantScratch, Index, Objects, Result};
 use crate::{
     builder::NativeLayout,
+    openai_sse::push_u64_dec,
     toolchain::{CHUNK, Id, PAGE, Source, digest, read_index},
     worker::{Workspace, is_valid_rel_path},
 };
@@ -12,7 +13,6 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::fmt::Write as _;
 
 const MAX_UNITS: usize = 32;
 const MAX_BYTES: usize = 16 << 20;
@@ -1599,7 +1599,7 @@ impl Plan {
         out.push_str("tmp/lib");
         out.push_str(&self.units[i].name);
         out.push('-');
-        let _ = write!(out, "{i}");
+        push_u64_dec(out, i as u64);
         out.push_str(".rlib");
     }
 
@@ -1770,8 +1770,32 @@ impl Plan {
         }
     }
 
-    /// Populates `out` with the exact `rustc` invocation for unit `i`, reusing `out` buffers cleanly.
+    /// Populates `out` with the exact `rustc` invocation for unit `i`, reusing `out`'s existing
+    /// `String` element buffers in place to eliminate per-unit argument and environment churn.
     pub fn invocation_into(&self, i: usize, layout: NativeLayout, out: &mut Invocation) {
+        self.build_invocation_into(i, layout, out, None);
+    }
+
+    /// Populates `out` with the exact `rustc` invocation for unit `i`, recycling overflow
+    /// argument and environment `String`s through `scratch` for zero steady-state allocations
+    /// across units of varying sizes.
+    pub fn invocation_into_with_scratch(
+        &self,
+        i: usize,
+        layout: NativeLayout,
+        out: &mut Invocation,
+        scratch: &mut InvocationScratch,
+    ) {
+        self.build_invocation_into(i, layout, out, Some(scratch));
+    }
+
+    fn build_invocation_into(
+        &self,
+        i: usize,
+        layout: NativeLayout,
+        out: &mut Invocation,
+        mut scratch: Option<&mut InvocationScratch>,
+    ) {
         let root = i + 1 == self.units.len();
         let unit = &self.units[i];
         out.output.clear();
@@ -1786,74 +1810,161 @@ impl Plan {
             + unit.features.len()
             + unit.settings.flags.len()
             + 18;
-        out.args.clear();
         if out.args.capacity() < extra_args {
             out.args.reserve(extra_args - out.args.len());
         }
 
-        let push_arg = |args: &mut Vec<String>, s: &str| args.push(String::from(s));
-        let push_prefixed = |args: &mut Vec<String>, a: &str, b: &str| {
-            let mut s = String::with_capacity(a.len() + b.len());
-            s.push_str(a);
-            s.push_str(b);
-            args.push(s);
+        let mut arg_idx = 0usize;
+        let next_arg = |args: &mut Vec<String>,
+                        idx: &mut usize,
+                        scratch: &mut Option<&mut InvocationScratch>|
+         -> usize {
+            let pos = *idx;
+            *idx += 1;
+            if pos < args.len() {
+                args[pos].clear();
+            } else {
+                let s = scratch
+                    .as_deref_mut()
+                    .and_then(|sc| sc.arg_pool.pop())
+                    .unwrap_or_default();
+                args.push(s);
+            }
+            pos
+        };
+        let push_arg = |args: &mut Vec<String>,
+                        idx: &mut usize,
+                        scratch: &mut Option<&mut InvocationScratch>,
+                        s: &str| {
+            let pos = next_arg(args, idx, scratch);
+            args[pos].push_str(s);
+        };
+        let push_prefixed = |args: &mut Vec<String>,
+                             idx: &mut usize,
+                             scratch: &mut Option<&mut InvocationScratch>,
+                             a: &str,
+                             b: &str| {
+            let pos = next_arg(args, idx, scratch);
+            let slot = &mut args[pos];
+            slot.reserve(a.len() + b.len());
+            slot.push_str(a);
+            slot.push_str(b);
         };
 
-        push_arg(&mut out.args, "/bin/rustc");
-        push_prefixed(&mut out.args, "--edition=", &unit.edition);
+        push_arg(&mut out.args, &mut arg_idx, &mut scratch, "/bin/rustc");
+        push_prefixed(
+            &mut out.args,
+            &mut arg_idx,
+            &mut scratch,
+            "--edition=",
+            &unit.edition,
+        );
         push_arg(
             &mut out.args,
+            &mut arg_idx,
+            &mut scratch,
             if root && layout != NativeLayout::Sandbox {
                 "--crate-type=staticlib"
             } else {
                 "--crate-type=rlib"
             },
         );
-        push_prefixed(&mut out.args, "--crate-name=", &unit.name);
         push_prefixed(
             &mut out.args,
+            &mut arg_idx,
+            &mut scratch,
+            "--crate-name=",
+            &unit.name,
+        );
+        push_prefixed(
+            &mut out.args,
+            &mut arg_idx,
+            &mut scratch,
             "--target=/",
             self.target_spec.spec_filename(),
         );
-        push_arg(&mut out.args, "-Zunstable-options");
-        push_arg(&mut out.args, "-Cpanic=abort");
-        push_arg(&mut out.args, "-Copt-level=2");
-        push_arg(&mut out.args, "--sysroot=/");
+        push_arg(
+            &mut out.args,
+            &mut arg_idx,
+            &mut scratch,
+            "-Zunstable-options",
+        );
+        push_arg(&mut out.args, &mut arg_idx, &mut scratch, "-Cpanic=abort");
+        push_arg(&mut out.args, &mut arg_idx, &mut scratch, "-Copt-level=2");
+        push_arg(&mut out.args, &mut arg_idx, &mut scratch, "--sysroot=/");
         if layout == NativeLayout::Kernel {
-            push_arg(&mut out.args, "-Cno-redzone=yes");
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "-Cno-redzone=yes",
+            );
         }
         let has_self_hosted_core = self.self_hosted_core_archives().is_some();
         let std_sysroot_unit = has_self_hosted_core && is_std_sysroot_unit(unit);
         if !has_self_hosted_core {
             push_arg(
                 &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
                 "-Lall=/lib/rustlib/x86_64-unknown-cranos/lib",
             );
         } else if std_sysroot_unit {
-            push_arg(&mut out.args, "-Zforce-unstable-if-unmarked");
-            push_arg(&mut out.args, "--cap-lints=allow");
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "-Zforce-unstable-if-unmarked",
+            );
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "--cap-lints=allow",
+            );
         }
         if unit.path.starts_with("vendor/") && !std_sysroot_unit {
-            push_arg(&mut out.args, "--cap-lints=allow");
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "--cap-lints=allow",
+            );
         }
         if !root {
-            let mut s = String::with_capacity(16);
+            let pos = next_arg(&mut out.args, &mut arg_idx, &mut scratch);
+            let s = &mut out.args[pos];
+            s.reserve(16);
             s.push_str("-Cmetadata=unit");
-            let _ = write!(s, "{i}");
-            out.args.push(s);
+            push_u64_dec(s, i as u64);
         }
         if root
             && layout == NativeLayout::Standalone
             && !has_self_hosted_core
             && !self.has_self_hosted_runtime()
         {
-            push_arg(&mut out.args, "--extern=cranos_hosted");
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "--extern=cranos_hosted",
+            );
         }
         if !unit.deps.is_empty() {
-            push_arg(&mut out.args, "-Ldependency=/tmp");
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "-Ldependency=/tmp",
+            );
         }
         if self.unit_has_inline_workers(i) {
-            push_arg(&mut out.args, "-Ldependency=/macros");
+            push_arg(
+                &mut out.args,
+                &mut arg_idx,
+                &mut scratch,
+                "-Ldependency=/macros",
+            );
         }
         for (kind, alias, dep) in &unit.deps {
             let prefix = match kind {
@@ -1861,60 +1972,140 @@ impl Plan {
                 DepKind::Private => "priv:",
                 DepKind::NoPrelude => "noprelude:",
             };
-            let mut s = String::with_capacity(
-                10 + prefix.len() + alias.len() + self.units[*dep].name.len() + 16,
-            );
+            let pos = next_arg(&mut out.args, &mut arg_idx, &mut scratch);
+            let s = &mut out.args[pos];
+            s.reserve(10 + prefix.len() + alias.len() + self.units[*dep].name.len() + 16);
             s.push_str("--extern=");
             s.push_str(prefix);
             s.push_str(alias);
             s.push_str("=/");
-            self.write_archive_name(*dep, &mut s);
-            out.args.push(s);
+            self.write_archive_name(*dep, s);
         }
         for (_, alias, worker) in &unit.proc_macros {
-            let mut s = String::with_capacity(11 + alias.len() + worker.len());
+            let pos = next_arg(&mut out.args, &mut arg_idx, &mut scratch);
+            let s = &mut out.args[pos];
+            s.reserve(11 + alias.len() + worker.len());
             s.push_str("--extern=");
             s.push_str(alias);
             s.push_str("=/");
             s.push_str(worker);
-            out.args.push(s);
         }
         for feature in &unit.features {
-            let mut s = String::with_capacity(16 + feature.len());
+            let pos = next_arg(&mut out.args, &mut arg_idx, &mut scratch);
+            let s = &mut out.args[pos];
+            s.reserve(16 + feature.len());
             s.push_str("--cfg=feature=\"");
             s.push_str(feature);
             s.push('"');
-            out.args.push(s);
         }
-        out.args.extend(unit.settings.flags.iter().cloned());
-        push_arg(&mut out.args, "-o");
-        push_prefixed(&mut out.args, "/", &out.output);
-        push_prefixed(&mut out.args, "/", &unit.path);
+        for flag in &unit.settings.flags {
+            push_arg(&mut out.args, &mut arg_idx, &mut scratch, flag);
+        }
+        push_arg(&mut out.args, &mut arg_idx, &mut scratch, "-o");
+        push_prefixed(&mut out.args, &mut arg_idx, &mut scratch, "/", &out.output);
+        push_prefixed(&mut out.args, &mut arg_idx, &mut scratch, "/", &unit.path);
 
-        out.env.clear();
+        while out.args.len() > arg_idx {
+            if let Some(mut extra) = out.args.pop()
+                && let Some(sc) = scratch.as_deref_mut()
+            {
+                extra.clear();
+                sc.arg_pool.push(extra);
+            }
+        }
+
         let needed_env = unit.settings.env.len() + 3;
         if out.env.capacity() < needed_env {
             out.env.reserve(needed_env - out.env.len());
         }
-        out.env.push((
-            String::from("CARGO_MANIFEST_DIR"),
-            unit.manifest_dir.clone(),
-        ));
-        out.env
-            .push((String::from("CARGO_PKG_NAME"), unit.name.clone()));
+        let mut env_idx = 0usize;
+        let push_env = |env: &mut Vec<(String, String)>,
+                        idx: &mut usize,
+                        scratch: &mut Option<&mut InvocationScratch>,
+                        k: &str,
+                        v: &str| {
+            let pos = *idx;
+            *idx += 1;
+            if pos < env.len() {
+                env[pos].0.clear();
+                env[pos].0.push_str(k);
+                env[pos].1.clear();
+                env[pos].1.push_str(v);
+            } else {
+                let (mut ks, mut vs) = scratch
+                    .as_deref_mut()
+                    .and_then(|sc| sc.env_pool.pop())
+                    .unwrap_or_default();
+                ks.clear();
+                ks.push_str(k);
+                vs.clear();
+                vs.push_str(v);
+                env.push((ks, vs));
+            }
+        };
+        push_env(
+            &mut out.env,
+            &mut env_idx,
+            &mut scratch,
+            "CARGO_MANIFEST_DIR",
+            &unit.manifest_dir,
+        );
+        push_env(
+            &mut out.env,
+            &mut env_idx,
+            &mut scratch,
+            "CARGO_PKG_NAME",
+            &unit.name,
+        );
         if let Some(out_dir) = &unit.out_dir {
-            out.env.push((String::from("OUT_DIR"), out_dir.clone()));
+            push_env(&mut out.env, &mut env_idx, &mut scratch, "OUT_DIR", out_dir);
         }
-        out.env.extend(unit.settings.env.iter().cloned());
+        for (k, v) in &unit.settings.env {
+            push_env(&mut out.env, &mut env_idx, &mut scratch, k, v);
+        }
+        while out.env.len() > env_idx {
+            if let Some((mut k, mut v)) = out.env.pop()
+                && let Some(sc) = scratch.as_deref_mut()
+            {
+                k.clear();
+                v.clear();
+                sc.env_pool.push((k, v));
+            }
+        }
     }
 
     fn invocation(&self, i: usize, layout: NativeLayout) -> Invocation {
+        let unit = &self.units[i];
         let mut inv = Invocation {
-            args: Vec::new(),
-            env: Vec::new(),
-            output: String::new(),
+            args: Vec::with_capacity(
+                unit.deps.len()
+                    + unit.proc_macros.len()
+                    + unit.features.len()
+                    + unit.settings.flags.len()
+                    + 18,
+            ),
+            env: Vec::with_capacity(unit.settings.env.len() + 3),
+            output: String::with_capacity(unit.name.len() + 16),
         };
         self.invocation_into(i, layout, &mut inv);
         inv
+    }
+}
+
+/// Reusable `String` pool for zero-allocation [`Plan::invocation_into_with_scratch`] sweeps across
+/// compilation units with varying argument and environment counts.
+#[derive(Debug, Default)]
+pub struct InvocationScratch {
+    arg_pool: Vec<String>,
+    env_pool: Vec<(String, String)>,
+}
+
+impl InvocationScratch {
+    /// Creates an empty scratch pool with zero initial heap allocations.
+    pub const fn new() -> Self {
+        Self {
+            arg_pool: Vec::new(),
+            env_pool: Vec::new(),
+        }
     }
 }

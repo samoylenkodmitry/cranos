@@ -115,7 +115,7 @@ pub fn restore() {
             let bytes = image.elf.to_vec();
             let plan =
                 elf_loader::parse_and_validate(&bytes).map_err(|_| "invalid app executable")?;
-            let labels = Arc::<[String]>::from(program.labels().to_vec().into_boxed_slice());
+            let labels = Arc::<[String]>::from(program.labels());
             Ok(Revision {
                 build,
                 program,
@@ -433,7 +433,7 @@ pub fn prepare(
     if old.is_none() && list.len() >= SLOTS {
         return Err("four apps already installed".into());
     }
-    let mut text = if append {
+    let text: alloc::borrow::Cow<'_, str> = if append {
         let app = old.ok_or("unknown app, use list")?;
         if source.trim().is_empty() {
             return Err("missing additional button".into());
@@ -441,11 +441,11 @@ pub fn prepare(
         let mut buf = String::with_capacity(app.current.program.source.len() + 1 + source.len());
         buf.push_str(&app.current.program.source);
         buf.push('\n');
-        buf
+        buf.push_str(source);
+        alloc::borrow::Cow::Owned(buf)
     } else {
-        String::with_capacity(source.len())
+        alloc::borrow::Cow::Borrowed(source)
     };
-    text.push_str(source);
     let label = counter
         .or_else(|| old.map(|a| a.current.program.metadata()))
         .unwrap_or("");
@@ -484,7 +484,7 @@ pub async fn install(
         return Err("app ELF exceeds 128 KiB".into());
     }
     let plan = elf_loader::parse_and_validate(&bytes)?;
-    let labels = Arc::<[String]>::from(candidate.program.labels().to_vec().into_boxed_slice());
+    let labels = Arc::<[String]>::from(candidate.program.labels());
     let mut next = Revision {
         build: id,
         program: candidate.program,
@@ -816,9 +816,9 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                             state
                         })
                         .with(|v| v.clone());
-                        (Some(field), Rc::new(String::new()))
+                        (Some(field), None)
                     }
-                    Content::Display(text) => (None, Rc::new(text)),
+                    Content::Display(text) => (None, Some(Rc::new(text))),
                 };
                 let mut id = String::with_capacity(7 + name.len());
                 write_rust_app_window_id_into(&mut id, &name);
@@ -849,7 +849,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                         });
                     },
                     move || {
-                        let (editor, display) = (editor.clone(), Rc::clone(&display));
+                        let (editor, display) = (editor.clone(), display.clone());
                         let (count, labels) = (Rc::clone(&count), Arc::clone(&labels));
                         Column(
                             Modifier::empty().fill_max_size().padding(space::L),
@@ -874,8 +874,8 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                             .padding(10.0),
                                         text(p.label, 18.0),
                                     );
-                                } else {
-                                    Text((*display).clone(), Modifier::empty(), text(p.label, 44.0));
+                                } else if let Some(display) = &display {
+                                    Text((**display).clone(), Modifier::empty(), text(p.label, 44.0));
                                 }
                                 let count = Rc::clone(&count);
                                 Row(

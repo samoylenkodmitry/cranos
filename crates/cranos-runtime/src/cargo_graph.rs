@@ -702,8 +702,9 @@ impl<'a> Lockfile<'a> {
         let mut iter = parse_lock_packages_iter(src)?;
         let version = iter.format_version();
         let est_pkgs = (src.len() / 160).clamp(8, MAX_LOCK_PACKAGES);
-        let mut packages = Vec::with_capacity(est_pkgs);
+        let mut packages: Vec<LockPackage<'a>> = Vec::with_capacity(est_pkgs);
 
+        let mut sorted = true;
         for pkg_res in &mut iter {
             let view = pkg_res?;
             let mut deps = Vec::new();
@@ -725,6 +726,23 @@ impl<'a> Lockfile<'a> {
                 }
                 deps.push(dep_res?);
             }
+            if sorted && let Some(prev) = packages.last() {
+                match prev
+                    .name
+                    .cmp(view.name)
+                    .then_with(|| prev.version.cmp(view.version))
+                    .then_with(|| prev.source.cmp(&view.source))
+                {
+                    core::cmp::Ordering::Less => {}
+                    core::cmp::Ordering::Equal => {
+                        return Err(CargoGraphError::DuplicatePackage {
+                            name: String::from(view.name),
+                            version: String::from(view.version),
+                        });
+                    }
+                    core::cmp::Ordering::Greater => sorted = false,
+                }
+            }
             packages.push(LockPackage {
                 name: view.name,
                 version: view.version,
@@ -734,22 +752,24 @@ impl<'a> Lockfile<'a> {
             });
         }
 
-        packages.sort_unstable_by(|a, b| {
-            a.name
-                .cmp(b.name)
-                .then_with(|| a.version.cmp(b.version))
-                .then_with(|| a.source.cmp(&b.source))
-        });
+        if !sorted {
+            packages.sort_unstable_by(|a, b| {
+                a.name
+                    .cmp(b.name)
+                    .then_with(|| a.version.cmp(b.version))
+                    .then_with(|| a.source.cmp(&b.source))
+            });
 
-        for pair in packages.windows(2) {
-            if pair[0].name == pair[1].name
-                && pair[0].version == pair[1].version
-                && pair[0].source == pair[1].source
-            {
-                return Err(CargoGraphError::DuplicatePackage {
-                    name: String::from(pair[0].name),
-                    version: String::from(pair[0].version),
-                });
+            for pair in packages.windows(2) {
+                if pair[0].name == pair[1].name
+                    && pair[0].version == pair[1].version
+                    && pair[0].source == pair[1].source
+                {
+                    return Err(CargoGraphError::DuplicatePackage {
+                        name: String::from(pair[0].name),
+                        version: String::from(pair[0].version),
+                    });
+                }
             }
         }
 
@@ -2980,19 +3000,25 @@ impl BuildGraph {
         Self::plan_with_scratch(lockfile, packages, config, &mut scratch)
     }
 
-    /// Plans a complete [`BuildGraph`] reusing planner buffers in `scratch`.
-    pub fn plan_with_scratch(
+    /// Plans a complete [`BuildGraph`] directly into `self`, reusing all unit, string, reverse-dep,
+    /// wave, and key-index capacities for zero steady-state allocations across incremental re-plans.
+    pub fn plan_into(
+        &mut self,
         lockfile: &Lockfile<'_>,
         packages: &[PackageSourceInput],
         config: &BuildPlanConfig,
         scratch: &mut CargoPlanScratch,
-    ) -> Result<Self, CargoGraphError> {
+    ) -> Result<(), CargoGraphError> {
         scratch.plan_core(lockfile, packages, config)?;
 
         let n = scratch.node_count;
         let lock_pkgs = lockfile.packages();
-        let mut units = Vec::with_capacity(n);
-        let mut rdeps = Vec::with_capacity(n);
+        if self.units.capacity() < n {
+            self.units.reserve(n - self.units.len());
+        }
+        if self.rdeps.capacity() < n {
+            self.rdeps.reserve(n - self.rdeps.len());
+        }
 
         for (i, &work_idx_u32) in scratch.ordered_nodes.iter().enumerate() {
             let uid = UnitId(i as u32);
@@ -3005,62 +3031,157 @@ impl BuildGraph {
             scratch
                 .feat_sort
                 .sort_unstable_by(|&a, &b| scratch.arena.get(a).cmp(scratch.arena.get(b)));
-            let mut features = Vec::with_capacity(scratch.feat_sort.len());
-            for &fsym in &scratch.feat_sort {
-                features.push(String::from(scratch.arena.get(fsym)));
-            }
 
             let dst_st = scratch.dep_starts[i];
             let dst_en = dst_st + scratch.dep_lens[i];
-            let mut deps = Vec::with_capacity(dst_en - dst_st);
-            for &(is_bs, al_sym, dep_uid) in &scratch.dep_items[dst_st..dst_en] {
-                deps.push(UnitDep {
-                    extern_name: if al_sym == u32::MAX {
-                        String::new()
+            let dep_slice = &scratch.dep_items[dst_st..dst_en];
+
+            let triple_str = match node.target {
+                CompileTarget::Host => config.host_triple.as_str(),
+                CompileTarget::Target => config.target_triple.as_str(),
+            };
+            let crate_name_str = scratch.arena.get(node.crate_name_sym);
+            let source_path_str = scratch.arena.get(node.source_path_sym);
+
+            if let Some(unit) = self.units.get_mut(i) {
+                unit.id = uid;
+                unit.package.name.clear();
+                unit.package.name.push_str(lock_pkg.name);
+                unit.package.version.clear();
+                unit.package.version.push_str(lock_pkg.version);
+                unit.crate_name.clear();
+                unit.crate_name.push_str(crate_name_str);
+                unit.source_path.clear();
+                unit.source_path.push_str(source_path_str);
+                unit.edition.clear();
+                unit.edition.push_str(&manifest.edition);
+                unit.target = node.target;
+                unit.target_triple.clear();
+                unit.target_triple.push_str(triple_str);
+                unit.kind = node.kind;
+                for (fi, &fsym) in scratch.feat_sort.iter().enumerate() {
+                    let fstr = scratch.arena.get(fsym);
+                    if let Some(dst_f) = unit.features.get_mut(fi) {
+                        dst_f.clear();
+                        dst_f.push_str(fstr);
                     } else {
-                        String::from(scratch.arena.get(al_sym))
-                    },
-                    unit_id: dep_uid,
-                    is_build_script: is_bs,
+                        unit.features.push(String::from(fstr));
+                    }
+                }
+                unit.features.truncate(scratch.feat_sort.len());
+                for (di, &(is_bs, al_sym, dep_uid)) in dep_slice.iter().enumerate() {
+                    let alias_str = if al_sym == u32::MAX {
+                        ""
+                    } else {
+                        scratch.arena.get(al_sym)
+                    };
+                    if let Some(dst_d) = unit.deps.get_mut(di) {
+                        dst_d.extern_name.clear();
+                        dst_d.extern_name.push_str(alias_str);
+                        dst_d.unit_id = dep_uid;
+                        dst_d.is_build_script = is_bs;
+                    } else {
+                        unit.deps.push(UnitDep {
+                            extern_name: if alias_str.is_empty() {
+                                String::new()
+                            } else {
+                                String::from(alias_str)
+                            },
+                            unit_id: dep_uid,
+                            is_build_script: is_bs,
+                        });
+                    }
+                }
+                unit.deps.truncate(dep_slice.len());
+                unit.cache_key = scratch.unit_keys[i];
+                unit.wave = scratch.unit_waves[i];
+            } else {
+                let mut features = Vec::with_capacity(scratch.feat_sort.len());
+                for &fsym in &scratch.feat_sort {
+                    features.push(String::from(scratch.arena.get(fsym)));
+                }
+                let mut deps = Vec::with_capacity(dep_slice.len());
+                for &(is_bs, al_sym, dep_uid) in dep_slice {
+                    deps.push(UnitDep {
+                        extern_name: if al_sym == u32::MAX {
+                            String::new()
+                        } else {
+                            String::from(scratch.arena.get(al_sym))
+                        },
+                        unit_id: dep_uid,
+                        is_build_script: is_bs,
+                    });
+                }
+                self.units.push(BuildUnit {
+                    id: uid,
+                    package: PackageId::new(lock_pkg.name, lock_pkg.version),
+                    crate_name: String::from(crate_name_str),
+                    source_path: String::from(source_path_str),
+                    edition: manifest.edition.clone(),
+                    target: node.target,
+                    target_triple: String::from(triple_str),
+                    kind: node.kind,
+                    features,
+                    deps,
+                    cache_key: scratch.unit_keys[i],
+                    wave: scratch.unit_waves[i],
                 });
             }
 
-            let target_triple = match node.target {
-                CompileTarget::Host => config.host_triple.clone(),
-                CompileTarget::Target => config.target_triple.clone(),
-            };
-
-            units.push(BuildUnit {
-                id: uid,
-                package: PackageId::new(lock_pkg.name, lock_pkg.version),
-                crate_name: String::from(scratch.arena.get(node.crate_name_sym)),
-                source_path: String::from(scratch.arena.get(node.source_path_sym)),
-                edition: manifest.edition.clone(),
-                target: node.target,
-                target_triple,
-                kind: node.kind,
-                features,
-                deps,
-                cache_key: scratch.unit_keys[i],
-                wave: scratch.unit_waves[i],
-            });
-
             let rst = scratch.rdep_starts[i];
             let rlen = scratch.rdep_counts[i];
-            rdeps.push(scratch.rdep_targets[rst..rst + rlen].to_vec());
+            let rslice = &scratch.rdep_targets[rst..rst + rlen];
+            if let Some(dst_r) = self.rdeps.get_mut(i) {
+                dst_r.clear();
+                dst_r.extend_from_slice(rslice);
+            } else {
+                self.rdeps.push(rslice.to_vec());
+            }
         }
+        self.units.truncate(n);
+        self.rdeps.truncate(n);
 
-        Ok(Self {
-            root_unit: scratch.root_unit,
-            opt_level: config.opt_level.clone(),
-            linker: config.linker.clone(),
-            panic_abort: config.panic_abort,
-            units,
-            rdeps,
-            wave_units: scratch.wave_units.clone(),
-            wave_ranges: scratch.wave_ranges.clone(),
-            key_index: scratch.key_index.clone(),
-        })
+        self.root_unit = scratch.root_unit;
+        self.opt_level.clear();
+        self.opt_level.push_str(&config.opt_level);
+        match (&mut self.linker, config.linker.as_deref()) {
+            (Some(dst), Some(src)) => {
+                dst.clear();
+                dst.push_str(src);
+            }
+            (slot, Some(src)) => *slot = Some(String::from(src)),
+            (slot, None) => *slot = None,
+        }
+        self.panic_abort = config.panic_abort;
+        self.wave_units.clear();
+        self.wave_units.extend_from_slice(&scratch.wave_units);
+        self.wave_ranges.clear();
+        self.wave_ranges.extend_from_slice(&scratch.wave_ranges);
+        self.key_index.clear();
+        self.key_index.extend_from_slice(&scratch.key_index);
+        Ok(())
+    }
+
+    /// Plans a complete [`BuildGraph`] reusing planner buffers in `scratch`.
+    pub fn plan_with_scratch(
+        lockfile: &Lockfile<'_>,
+        packages: &[PackageSourceInput],
+        config: &BuildPlanConfig,
+        scratch: &mut CargoPlanScratch,
+    ) -> Result<Self, CargoGraphError> {
+        let mut graph = Self {
+            root_unit: UnitId(0),
+            opt_level: String::new(),
+            linker: None,
+            panic_abort: false,
+            units: Vec::new(),
+            rdeps: Vec::new(),
+            wave_units: Vec::new(),
+            wave_ranges: Vec::new(),
+            key_index: Vec::new(),
+        };
+        graph.plan_into(lockfile, packages, config, scratch)?;
+        Ok(graph)
     }
 
     /// Returns the root compilation unit ID for this planned build.
@@ -3167,6 +3288,39 @@ impl BuildGraph {
     /// from `previous`, with zero heap allocations once `out` has capacity.
     pub fn cache_misses_against_into(&self, previous: &BuildGraph, out: &mut Vec<UnitId>) {
         out.clear();
+        let n = self.units.len();
+        if n == 0 {
+            return;
+        }
+        if previous.key_index.is_empty() {
+            out.extend_from_slice(&self.wave_units);
+            return;
+        }
+        if n <= MAX_GRAPH_UNITS {
+            // Both `key_index` slices are sorted ascending by 32-byte cache key: merge in O(N+M).
+            let mut hit_bits = [0u64; MAX_GRAPH_UNITS / 64];
+            let a = &self.key_index;
+            let b = &previous.key_index;
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < a.len() && j < b.len() {
+                match a[i].0.cmp(&b[j].0) {
+                    core::cmp::Ordering::Less => i += 1,
+                    core::cmp::Ordering::Greater => j += 1,
+                    core::cmp::Ordering::Equal => {
+                        let idx = a[i].1.index();
+                        hit_bits[idx >> 6] |= 1u64 << (idx & 63);
+                        i += 1;
+                    }
+                }
+            }
+            for &uid in &self.wave_units {
+                let idx = uid.index();
+                if (hit_bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                    out.push(uid);
+                }
+            }
+            return;
+        }
         for &uid in &self.wave_units {
             if previous
                 .find_unit_by_key(&self.units[uid.index()].cache_key)
@@ -4689,7 +4843,10 @@ fn parse_toml_i64(tok: &str, line: usize) -> Result<i64, CargoGraphError> {
         acc = acc
             .checked_mul(10)
             .and_then(|v| v.checked_add(digit))
-            .ok_or_else(|| err.clone())?;
+            .ok_or(CargoGraphError::ParseError {
+                line,
+                message: "unsupported or malformed TOML scalar value",
+            })?;
         if acc > max_allowed {
             return Err(err);
         }

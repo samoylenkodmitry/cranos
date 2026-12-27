@@ -928,24 +928,55 @@ impl Keys {
         let mut found: Vec<Main> = Vec::new();
         for Attempt { door, key, .. } in core::mem::take(&mut self.old) {
             let password = key?;
-            let keys: Option<Vec<MainKey>> = door
-                .keys
-                .iter()
-                .map(|closed| closed.open(&password))
-                .collect();
-            // CranOS prepares the systems again.
-            let programs = keys
-                .into_iter()
-                .flatten()
-                .zip(&door.keys)
-                .filter(|(_, closed)| closed.kind == Kind::Programs);
-            for (key, _) in programs {
-                if !self.knows(&key.id) && found.iter().all(|main| main.key.id != key.id) {
-                    found.push(Main {
-                        kind: Kind::Programs,
-                        retired: true,
-                        key: Arc::new(key),
-                    });
+            const STACK_DOOR_KEYS: usize = 16;
+            if door.keys.len() <= STACK_DOOR_KEYS {
+                let mut opened: [Option<MainKey>; STACK_DOOR_KEYS] =
+                    [const { None }; STACK_DOOR_KEYS];
+                let mut all_ok = true;
+                for (i, closed) in door.keys.iter().enumerate() {
+                    match closed.open(&password) {
+                        Some(k) => opened[i] = Some(k),
+                        None => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    for (slot, closed) in opened.iter_mut().zip(&door.keys) {
+                        if closed.kind == Kind::Programs
+                            && let Some(key) = slot.take()
+                            && !self.knows(&key.id)
+                            && found.iter().all(|main| main.key.id != key.id)
+                        {
+                            found.push(Main {
+                                kind: Kind::Programs,
+                                retired: true,
+                                key: Arc::new(key),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let keys: Option<Vec<MainKey>> = door
+                    .keys
+                    .iter()
+                    .map(|closed| closed.open(&password))
+                    .collect();
+                // CranOS prepares the systems again.
+                let programs = keys
+                    .into_iter()
+                    .flatten()
+                    .zip(&door.keys)
+                    .filter(|(_, closed)| closed.kind == Kind::Programs);
+                for (key, _) in programs {
+                    if !self.knows(&key.id) && found.iter().all(|main| main.key.id != key.id) {
+                        found.push(Main {
+                            kind: Kind::Programs,
+                            retired: true,
+                            key: Arc::new(key),
+                        });
+                    }
                 }
             }
         }
@@ -957,7 +988,11 @@ impl Keys {
         let cur_table = self.table.as_ref()?;
         let table = match self.lock() {
             Some(lock) => {
-                let present = cur_table.doors.iter().find(|door| door.lock == lock).cloned();
+                let present = cur_table
+                    .doors
+                    .iter()
+                    .find(|door| door.lock == lock)
+                    .cloned();
                 let (Some(mut door), Some(password)) = (present, &self.password) else {
                     self.old_end = Some(Older::Locked);
                     return None;
@@ -1109,22 +1144,31 @@ impl Keys {
         if !self.is_ready() {
             return Err(BUSY.into());
         }
-        let mut wide = self.table.clone().ok_or(UNREADABLE)?;
-        let (mut fresh, mut new_password) = (Vec::new(), None);
-        match key {
-            Some(key) => {
+        let next_door_and_pw = match key {
+            Some(_) => {
+                if self.next.as_ref().and_then(|n| n.key.as_ref()).is_none() {
+                    return Err(BUSY.into());
+                }
                 let next = self.next.take().ok_or(BUSY)?;
                 let password = next.key.ok_or(BUSY)?;
+                Some((next.door, password))
+            }
+            None => None,
+        };
+        let mut wide = self.table.clone().ok_or(UNREADABLE)?;
+        let (mut fresh, mut new_password) = (Vec::new(), None);
+        match (key, next_door_and_pw) {
+            (Some(key), Some((next_door, password))) => {
                 fresh = self.fresh(random);
                 let mut door = Door {
                     lock: key.id(),
-                    ..next.door
+                    ..next_door
                 };
                 door.fill_iter(&password, self.ring.iter().chain(&fresh));
                 wide.put(door);
                 new_password = Some(password);
             }
-            None => {
+            (None, _) => {
                 let programs = self.ring.iter().filter(|main| main.kind == Kind::Programs);
                 for main in programs {
                     if !wide.lies_open(&main.key.id) {
@@ -1132,6 +1176,7 @@ impl Keys {
                     }
                 }
             }
+            _ => unreachable!(),
         }
         self.write_table(wide, out)?;
         self.unused.extend(fresh.iter().map(|main| main.key.id));
@@ -1152,7 +1197,7 @@ impl Keys {
         match key {
             Some(_) => self.ring.extend(fresh),
             None => {
-                self.ring = self.open_keys();
+                Self::fill_open_keys(self.table.as_ref(), &mut self.ring);
                 // The next start of the computer makes a key for the systems.
                 self.problem = None;
             }

@@ -12,7 +12,6 @@
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -26,9 +25,12 @@ use cranos_runtime::app_config_bridge_hotpath::{
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     InstallerCatalogRowSpec, write_api_http_err_into, write_image_path_into, write_images_dir_into,
     write_install_complete_notice_into, write_install_folder_path_into,
-    write_installer_catalog_row_into, write_installer_found_status_into,
-    write_installing_status_into, write_joined2_into, write_joined_slice_into,
-    write_prefixed_str_into, write_suffixed_str_into, write_wrapped_str_into,
+    write_installer_catalog_row_into, write_installer_found_status_into, write_joined2_into,
+    write_joined_slice_into, write_prefixed_str_into, write_suffixed_str_into,
+    write_wrapped_str_into,
+};
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
+    TopAurSlots, write_installing_status_for_target_into,
 };
 use cranos_runtime::app_model::{ContainerProfile, ContainerTarget, add_app_to_container};
 use cranos_runtime::home_volume::{HomeVolumePlan, plan_home_volumes};
@@ -419,76 +421,96 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     last_ui_tick: (0, 0, 0, 0),
 });
 
+struct FeaturedSpec {
+    name: &'static str,
+    version: &'static str,
+    repo: &'static str,
+    source: PackageSource,
+    description: &'static str,
+    votes: u32,
+}
+
+const FEATURED_SPECS: [FeaturedSpec; 8] = [
+    FeaturedSpec {
+        name: "keepassxc",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "Cross-platform password manager (supports Chrome KeePassXC-Browser plugin in shared container)",
+        votes: 0,
+    },
+    FeaturedSpec {
+        name: "keepassxc-git",
+        version: "aur",
+        repo: "aur",
+        source: PackageSource::Aur,
+        description: "KeePassXC password manager built from AUR git",
+        votes: 120,
+    },
+    FeaturedSpec {
+        name: "firefox",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "Fast, private web browser with GPU acceleration",
+        votes: 0,
+    },
+    FeaturedSpec {
+        name: "vlc",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "Multi-format video and audio player",
+        votes: 0,
+    },
+    FeaturedSpec {
+        name: "gimp",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "GNU Image Manipulation Program",
+        votes: 0,
+    },
+    FeaturedSpec {
+        name: "obsidian",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "Markdown knowledge base and notes",
+        votes: 0,
+    },
+    FeaturedSpec {
+        name: "libreoffice-fresh",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "Full office productivity suite",
+        votes: 0,
+    },
+    FeaturedSpec {
+        name: "telegram-desktop",
+        version: "extra",
+        repo: "extra",
+        source: PackageSource::Official,
+        description: "Official Telegram messaging app",
+        votes: 0,
+    },
+];
+
 /// Curated daily-driver packages shown before any live search query is typed.
 pub fn featured_packages() -> Vec<PackageSearchHit> {
-    vec![
-        PackageSearchHit {
-            name: String::from("keepassxc"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from(
-                "Cross-platform password manager (supports Chrome KeePassXC-Browser plugin in shared container)",
-            ),
-            votes: 0,
-        },
-        PackageSearchHit {
-            name: String::from("keepassxc-git"),
-            version: String::from("aur"),
-            repo: String::from("aur"),
-            source: PackageSource::Aur,
-            description: String::from("KeePassXC password manager built from AUR git"),
-            votes: 120,
-        },
-        PackageSearchHit {
-            name: String::from("firefox"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from("Fast, private web browser with GPU acceleration"),
-            votes: 0,
-        },
-        PackageSearchHit {
-            name: String::from("vlc"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from("Multi-format video and audio player"),
-            votes: 0,
-        },
-        PackageSearchHit {
-            name: String::from("gimp"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from("GNU Image Manipulation Program"),
-            votes: 0,
-        },
-        PackageSearchHit {
-            name: String::from("obsidian"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from("Markdown knowledge base and notes"),
-            votes: 0,
-        },
-        PackageSearchHit {
-            name: String::from("libreoffice-fresh"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from("Full office productivity suite"),
-            votes: 0,
-        },
-        PackageSearchHit {
-            name: String::from("telegram-desktop"),
-            version: String::from("extra"),
-            repo: String::from("extra"),
-            source: PackageSource::Official,
-            description: String::from("Official Telegram messaging app"),
-            votes: 0,
-        },
-    ]
+    let mut out = Vec::with_capacity(FEATURED_SPECS.len());
+    for spec in &FEATURED_SPECS {
+        out.push(PackageSearchHit {
+            name: String::from(spec.name),
+            version: String::from(spec.version),
+            repo: String::from(spec.repo),
+            source: spec.source,
+            description: String::from(spec.description),
+            votes: spec.votes,
+        });
+    }
+    out
 }
 
 pub fn valid_package_name(name: &str) -> bool {
@@ -652,25 +674,19 @@ fn answer_status_clients() {
         core::mem::take(&mut st.status_clients)
     };
     let mut buf = String::with_capacity(1024 + state.results.len() * 192);
-    let mut shared_state = Some(state);
-    let total = clients.len();
-    for (idx, (client, found)) in clients.drain(..).enumerate() {
+    let mut status_scratch = String::new();
+    let mut err_scratch = String::new();
+    for (client, found) in clients.drain(..) {
         buf.clear();
-        let is_last = idx + 1 == total;
         match found {
-            Some(found) => {
-                let base = if is_last {
-                    shared_state.take().expect("last status client state present")
-                } else {
-                    shared_state.as_ref().expect("status client state present").clone()
-                };
-                let merged = found.shown_in(base);
-                write_snapshot_json_into(&mut buf, &merged);
-            }
-            None => write_snapshot_json_into(
+            Some(found) => write_snapshot_json_with_found_into(
                 &mut buf,
-                shared_state.as_ref().expect("status client state present"),
+                &state,
+                &found,
+                &mut status_scratch,
+                &mut err_scratch,
             ),
+            None => write_snapshot_json_into(&mut buf, &state),
         }
         buf.push('\n');
         client.answer(&buf);
@@ -682,31 +698,6 @@ struct Found {
     query: String,
     hits: Vec<PackageSearchHit>,
     errors: Vec<String>,
-}
-
-impl Found {
-    fn shown_in(self, mut s: InstallerSnapshot) -> InstallerSnapshot {
-        s.searching = false;
-        if self.query.is_empty() {
-            s.results = featured_packages();
-            s.error = None;
-            s.status = String::from("Showing featured Arch & AUR packages");
-        } else {
-            let mut status = String::with_capacity(40 + self.query.len());
-            write_installer_found_status_into(&mut status, self.hits.len(), &self.query);
-            s.status = status;
-            s.results = self.hits;
-            s.error = (!self.errors.is_empty()).then(|| {
-                let mut joined = String::with_capacity(
-                    self.errors.iter().map(String::len).sum::<usize>() + self.errors.len() * 2,
-                );
-                write_joined_slice_into(&mut joined, &self.errors, "; ");
-                joined
-            });
-        }
-        s.query = self.query;
-        s
-    }
 }
 
 /// `None`: the look at this image did not end yet.
@@ -934,7 +925,33 @@ pub fn snapshot() -> InstallerSnapshot {
 
 pub fn select_package(name: &str, source: PackageSource) {
     let mut st = STATE.lock();
-    if st.search.select(name, source, featured_packages, |h, n, s| h.name == n && h.source == s) {
+    if st.search.results.is_empty() && st.search.query.is_empty() {
+        let Some(spec) = FEATURED_SPECS
+            .iter()
+            .find(|s| s.name == name && s.source == source)
+        else {
+            return;
+        };
+        let single = [PackageSearchHit {
+            name: String::from(spec.name),
+            version: String::new(),
+            repo: String::new(),
+            source: spec.source,
+            description: String::new(),
+            votes: 0,
+        }];
+        if st
+            .search
+            .select_ref(name, source, &single, |h, n, s| h.name == n && h.source == s)
+        {
+            st.package_selected();
+        }
+        return;
+    }
+    if st
+        .search
+        .select_ref(name, source, &[], |h, n, s| h.name == n && h.source == s)
+    {
         st.package_selected();
     }
 }
@@ -1095,22 +1112,24 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
 
     match aur_res {
         Ok(resp) if resp.status == 200 => {
-            let mut aur_hits: Vec<PackageSearchHit> = Vec::with_capacity(48);
+            let mut top_aur: TopAurSlots<12> = TopAurSlots::new();
             scan_aur_rpc_results(&resp.body, 48, |name, ver, desc, votes| {
                 if hits.iter().any(|h| h.name == name) {
                     return;
                 }
-                aur_hits.push(PackageSearchHit {
-                    name: String::from(name),
-                    version: String::from(ver),
+                top_aur.push(name, ver, desc, votes);
+            });
+            hits.reserve(top_aur.len());
+            top_aur.drain_each(|hit| {
+                hits.push(PackageSearchHit {
+                    name: hit.name,
+                    version: hit.version,
                     repo: String::from("aur"),
                     source: PackageSource::Aur,
-                    description: String::from(desc),
-                    votes,
+                    description: hit.description,
+                    votes: hit.votes,
                 });
             });
-            aur_hits.sort_by(|a, b| b.votes.cmp(&a.votes));
-            hits.extend(aur_hits.into_iter().take(12));
         }
         Ok(resp) => {
             let mut err = String::with_capacity(20);
@@ -1341,18 +1360,21 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
         0
     };
 
-    let place = target.as_ref().map_or_else(
-        || String::from("new isolated container"),
-        |t| {
-            let mut s = String::with_capacity(image.len() + t.label.len() + 10);
-            write_joined2_into(&mut s, &image, ".img of '", &t.label);
-            s.push('\'');
-            s
-        },
+    let again = if aur && in_use {
+        " It builds the AUR packages of this container again."
+    } else {
+        ""
+    };
+    let target_pair = target.as_ref().map(|t| (image.as_str(), t.label.as_str()));
+    let place_len = target_pair.map_or(22, |(img, lbl)| img.len() + lbl.len() + 10);
+    let mut msg = String::with_capacity(40 + opts.package.len() + place_len + again.len());
+    write_installing_status_for_target_into(
+        &mut msg,
+        &opts.package,
+        opts.source.label(),
+        target_pair,
+        again,
     );
-    let again = if aur && in_use { " It builds the AUR packages of this container again." } else { "" };
-    let mut msg = String::with_capacity(40 + opts.package.len() + place.len() + again.len());
-    write_installing_status_into(&mut msg, &opts.package, opts.source.label(), &place, again);
     let package = opts.package.clone();
     let started_ns = crate::cpu::now_nanos();
     let active = Arc::new(ActiveInstall {
@@ -1403,20 +1425,26 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
             return Ok(msg);
         }
         let res = st.lifecycle.request_cancel(job_id)?;
-        if let CancelDecision::StopBuilder { ref package, .. } = res {
+        let stop_msg = if let CancelDecision::StopBuilder { ref package, .. } = res {
             let mut status = String::with_capacity(28 + package.len());
             write_wrapped_str_into(&mut status, "Cancelling install of '", package, "'...");
-            st.search.status = status;
+            st.search.status = status.clone();
             st.search.error = None;
-        }
-        res
+            Some(status)
+        } else {
+            None
+        };
+        (res, stop_msg)
     };
     match decision {
-        CancelDecision::StopBuilder {
-            job_id,
-            package,
-            payload,
-        } => {
+        (
+            CancelDecision::StopBuilder {
+                job_id,
+                package: _,
+                payload,
+            },
+            stop_msg,
+        ) => {
             let session_id = if payload.session_id != 0 {
                 payload.session_id
             } else if BUILDER_JOB.load(Ordering::Acquire) == job_id {
@@ -1427,11 +1455,9 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
             if session_id != 0 {
                 crate::tools::close_guest(session_id, true);
             }
-            let mut msg = String::with_capacity(28 + package.len());
-            write_wrapped_str_into(&mut msg, "Cancelling install of '", &package, "'...");
-            Ok(msg)
+            Ok(stop_msg.expect("stop_msg populated for StopBuilder"))
         }
-        CancelDecision::AlreadyCancelling { package, .. } => {
+        (CancelDecision::AlreadyCancelling { package, .. }, _) => {
             let mut msg = String::with_capacity(36 + package.len());
             write_wrapped_str_into(&mut msg, "Already cancelling install of '", &package, "'...");
             Ok(msg)
@@ -1812,6 +1838,98 @@ fn answer(client: HttpClient, started: Result<String, String>) {
             write_json_err_message_line(&mut body, &error);
             client.answer_status("400 Bad Request", &body);
         }
+    }
+}
+
+fn write_snapshot_json_with_found_into(
+    out: &mut String,
+    s: &InstallerSnapshot,
+    found: &Found,
+    status_scratch: &mut String,
+    err_scratch: &mut String,
+) {
+    let active_install = s.active_install.as_ref().map(|a| ActiveInstallView {
+        job_id: a.job_id,
+        package: &a.package,
+        stage: a.stage,
+        item_count: a.item_count,
+        elapsed_secs: a.elapsed_secs,
+        can_cancel: a.can_cancel,
+        description: &a.description,
+    });
+    if found.query.is_empty() {
+        write_installer_snapshot_json(
+            out,
+            InstallerSnapshotView {
+                query: "",
+                searching: false,
+                status: "Showing featured Arch & AUR packages",
+                error: None,
+                selected_pkg: s.selected_pkg.as_deref(),
+                target_container: s.target_container.as_deref(),
+                asks_target: s.asks_target,
+                web: s.web,
+                gpu: s.gpu,
+                audio: s.audio,
+                persistent_home: s.persistent_home,
+                auto_clipboard: s.auto_clipboard,
+                installing: s.installing.as_deref(),
+                builder_available: s.builder_available,
+                builder_notice: s.builder_notice.as_deref(),
+                builder_caps: &s.builder_caps,
+                home_notice: s.home_notice.as_deref(),
+                install_block_reason: s.install_block_reason.as_deref(),
+                active_install,
+                results: FEATURED_SPECS.iter().map(|spec| InstallerHitView {
+                    name: spec.name,
+                    version: spec.version,
+                    repo: spec.repo,
+                    source: spec.source.as_str(),
+                    description: spec.description,
+                    votes: spec.votes,
+                }),
+            },
+        );
+    } else {
+        write_installer_found_status_into(status_scratch, found.hits.len(), &found.query);
+        let error = if found.errors.is_empty() {
+            None
+        } else {
+            write_joined_slice_into(err_scratch, &found.errors, "; ");
+            Some(err_scratch.as_str())
+        };
+        write_installer_snapshot_json(
+            out,
+            InstallerSnapshotView {
+                query: &found.query,
+                searching: false,
+                status: status_scratch,
+                error,
+                selected_pkg: s.selected_pkg.as_deref(),
+                target_container: s.target_container.as_deref(),
+                asks_target: s.asks_target,
+                web: s.web,
+                gpu: s.gpu,
+                audio: s.audio,
+                persistent_home: s.persistent_home,
+                auto_clipboard: s.auto_clipboard,
+                installing: s.installing.as_deref(),
+                builder_available: s.builder_available,
+                builder_notice: s.builder_notice.as_deref(),
+                builder_caps: &s.builder_caps,
+                home_notice: s.home_notice.as_deref(),
+                install_block_reason: s.install_block_reason.as_deref(),
+                active_install,
+                results: found.hits.iter().map(|h| InstallerHitView {
+                    name: &h.name,
+                    version: &h.version,
+                    repo: &h.repo,
+                    source: h.source.as_str(),
+                    description: &h.description,
+                    votes: h.votes,
+                }),
+            },
+        );
     }
 }
 

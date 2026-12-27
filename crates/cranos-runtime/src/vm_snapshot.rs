@@ -1753,18 +1753,19 @@ pub fn verify_disk_chunk(desc: &SnapshotChunkDesc, bytes: &[u8]) -> Result<(), &
     Ok(())
 }
 
-/// Packages a complete `CRANDSK2` container image in memory from a manifest and raw chunk slices.
-pub fn encode_disk_snapshot(
+/// Packages a complete `CRANDSK2` container image directly into `out`, reusing both `out` and
+/// `offsets_scratch` for zero steady-state allocations across repeated snapshots.
+pub fn encode_disk_snapshot_into(
     m: &SnapshotManifest,
     chunk_payloads: &[&[u8]],
-) -> Result<Vec<u8>, &'static str> {
+    out: &mut Vec<u8>,
+    offsets_scratch: &mut Vec<u64>,
+) -> Result<(), &'static str> {
     if chunk_payloads.len() != m.chunks.len() {
         return Err("disk snapshot payload count mismatch");
     }
-    let mut out = Vec::new();
-    let mut offsets = Vec::new();
-    encode_disk_header_into(m, &mut out, &mut offsets)?;
-    if let Some((&last_off, last_desc)) = offsets.last().zip(m.chunks.last()) {
+    encode_disk_header_into(m, out, offsets_scratch)?;
+    if let Some((&last_off, last_desc)) = offsets_scratch.last().zip(m.chunks.last()) {
         let last_padded =
             (last_desc.byte_len as usize).div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
         if let Some(total) = (last_off as usize).checked_add(last_padded) {
@@ -1773,7 +1774,7 @@ pub fn encode_disk_snapshot(
     }
     for (idx, (desc, payload)) in m.chunks.iter().zip(chunk_payloads.iter()).enumerate() {
         verify_disk_chunk(desc, payload)?;
-        let expected_off = offsets[idx] as usize;
+        let expected_off = offsets_scratch[idx] as usize;
         if out.len() < expected_off {
             out.resize(expected_off, 0);
         }
@@ -1781,6 +1782,17 @@ pub fn encode_disk_snapshot(
         let pad = out.len().div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
         out.resize(pad, 0);
     }
+    Ok(())
+}
+
+/// Packages a complete `CRANDSK2` container image in memory from a manifest and raw chunk slices.
+pub fn encode_disk_snapshot(
+    m: &SnapshotManifest,
+    chunk_payloads: &[&[u8]],
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    encode_disk_snapshot_into(m, chunk_payloads, &mut out, &mut offsets)?;
     Ok(out)
 }
 
@@ -2084,13 +2096,52 @@ impl SnapshotStoreIndex {
         debug_assert!(n <= PLANNER_STACK_LIMIT);
         let mut metas = [SlotPlanMeta::default(); PLANNER_STACK_LIMIT];
         let mut key_hashes = [0u64; PLANNER_STACK_LIMIT];
-        let has_notes = !self.notes.is_empty();
-        let has_held = !self.held.is_empty();
+        let notes_len = self.notes.len();
+        let held_len = self.held.len();
+        let mut note_hashes = [0u64; PLANNER_STACK_LIMIT];
+        let use_note_hashes = notes_len > 0 && notes_len <= PLANNER_STACK_LIMIT;
+        if use_note_hashes {
+            for (h, note) in note_hashes[..notes_len].iter_mut().zip(&self.notes) {
+                *h = fnv1a_64(note.key.as_bytes());
+            }
+        }
+        let mut held_hashes = [0u64; PLANNER_STACK_LIMIT];
+        let use_held_hashes = held_len > 0 && held_len <= PLANNER_STACK_LIMIT;
+        if use_held_hashes {
+            for (h, key) in held_hashes[..held_len].iter_mut().zip(&self.held) {
+                *h = fnv1a_64(key.as_bytes());
+            }
+        }
         for (i, slot) in self.slots.iter().enumerate() {
-            let note = if has_notes {
+            let kh = fnv1a_64(slot.app_key.as_bytes());
+            key_hashes[i] = kh;
+            let note = if use_note_hashes {
+                let mut found = None;
+                for (ni, &nh) in note_hashes[..notes_len].iter().enumerate() {
+                    if nh == kh && self.notes[ni].key == slot.app_key {
+                        found = Some(&self.notes[ni]);
+                        break;
+                    }
+                }
+                found
+            } else if notes_len > 0 {
                 self.note(&slot.app_key)
             } else {
                 None
+            };
+            let is_held = if use_held_hashes {
+                let mut found = false;
+                for (hi, &hh) in held_hashes[..held_len].iter().enumerate() {
+                    if hh == kh && self.held[hi] == slot.app_key {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            } else if held_len > 0 {
+                self.is_held(&slot.app_key)
+            } else {
+                false
             };
             let is_prepared = note.is_some_and(|n| n.prepared);
             let used = note.map_or(0, |n| n.used);
@@ -2107,7 +2158,6 @@ impl SnapshotStoreIndex {
                     slot.generation,
                 )
             };
-            key_hashes[i] = fnv1a_64(slot.app_key.as_bytes());
             metas[i] = SlotPlanMeta {
                 offset: slot.offset,
                 end_no_reserve: slot
@@ -2122,7 +2172,7 @@ impl SnapshotStoreIndex {
                 used,
                 has_note: note.is_some(),
                 is_prepared,
-                is_held: has_held && self.is_held(&slot.app_key),
+                is_held,
                 is_base: slot.app_key.starts_with("base:"),
                 is_old_image_base: is_image_base(slot),
                 is_linux_base: slot.app_key == crate::linux_base::KEY,
@@ -2168,20 +2218,45 @@ impl SnapshotStoreIndex {
         (alive, key_mask)
     }
 
-    fn commit_evictions_into(
+    fn commit_evictions_opt(
         &mut self,
         metas: &[SlotPlanMeta],
         replace_key: Option<&str>,
         replace_mask: u64,
         evicted: &[usize],
-        removed_out: &mut Vec<String>,
+        removed_out: Option<&mut Vec<String>>,
     ) {
-        removed_out.clear();
-        removed_out.reserve(evicted.len());
         let mut remove_mask = replace_mask;
         for &idx in evicted {
             remove_mask |= metas[idx].same_key_mask;
-            removed_out.push(core::mem::take(&mut self.slots[idx].app_key));
+        }
+        // Update `held` and `notes` directly from `self.slots` before mutating or moving keys out,
+        // so callers that do not need `removed_out` (`place_beside`) perform zero heap allocations.
+        if replace_key.is_some() || !evicted.is_empty() {
+            if !self.held.is_empty() {
+                let slots = &self.slots;
+                self.held.retain(|held| {
+                    replace_key != Some(held.as_str())
+                        && !evicted.iter().any(|&idx| slots[idx].app_key == *held)
+                });
+            }
+            for note in &mut self.notes {
+                if note.prepared
+                    && (replace_key == Some(note.key.as_str())
+                        || evicted
+                            .iter()
+                            .any(|&idx| self.slots[idx].app_key == note.key))
+                {
+                    note.prepared = false;
+                }
+            }
+        }
+        if let Some(out) = removed_out {
+            out.clear();
+            out.reserve(evicted.len());
+            for &idx in evicted {
+                out.push(core::mem::take(&mut self.slots[idx].app_key));
+            }
         }
         if remove_mask != 0 {
             let mut slot_idx = 0usize;
@@ -2190,21 +2265,6 @@ impl SnapshotStoreIndex {
                 slot_idx += 1;
                 keep
             });
-        }
-        if replace_key.is_some() || !removed_out.is_empty() {
-            if !self.held.is_empty() {
-                self.held.retain(|held| {
-                    replace_key != Some(held.as_str()) && !removed_out.iter().any(|ev| ev == held)
-                });
-            }
-            for note in &mut self.notes {
-                if note.prepared
-                    && (replace_key == Some(note.key.as_str())
-                        || removed_out.iter().any(|ev| ev == &note.key))
-                {
-                    note.prepared = false;
-                }
-            }
         }
         if let Some(key) = replace_key
             && !self.clean.is_empty()
@@ -2303,12 +2363,12 @@ impl SnapshotStoreIndex {
                 1,
                 |m| !m.is_held && (linux || !m.is_linux_base) && (persons || m.rank.0 < 2),
             ) {
-                self.commit_evictions_into(
+                self.commit_evictions_opt(
                     &metas[..n],
                     Some(key),
                     replace_mask,
                     &evicted[..evicted_len],
-                    removed_out,
+                    Some(removed_out),
                 );
                 return Some(at);
             }
@@ -2379,16 +2439,17 @@ impl SnapshotStoreIndex {
         None
     }
 
-    /// Like [`Self::make_room`] for a prepared program. It gets free space or the place of prepared
-    /// programs with an earlier use. Everything else stays, also the copy of a person of this `version`.
-    /// Without a place the index does not change.
-    pub fn make_room_for_prepared(
+    /// Variant of [`Self::make_room_for_prepared`] writing evicted keys into caller-owned
+    /// `removed_out` after clearing it.
+    pub fn make_room_for_prepared_into(
         &mut self,
         capacity_bytes: u64,
         need_bytes: u64,
         key: &str,
         version: u64,
-    ) -> Option<(u64, Vec<String>)> {
+        removed_out: &mut Vec<String>,
+    ) -> Option<u64> {
+        removed_out.clear();
         if self.has_version(key, version) && !self.is_prepared(key) {
             return None;
         }
@@ -2406,39 +2467,61 @@ impl SnapshotStoreIndex {
                 0,
                 |m| m.is_prepared && m.has_note && m.used < used,
             )?;
-            let mut removed = Vec::new();
-            self.commit_evictions_into(
+            self.commit_evictions_opt(
                 &metas[..n],
                 Some(key),
                 replace_mask,
                 &evicted[..evicted_len],
-                &mut removed,
+                Some(removed_out),
             );
-            return Some((at, removed));
+            return Some(at);
         }
         let used = self.note(key).map_or(0, |note| note.used);
         let mut next = self.clone();
         next.replace(key);
-        let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+        let (at, removed) = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
             index.is_prepared(&slot.app_key)
                 && index
                     .note(&slot.app_key)
                     .is_some_and(|note| note.used < used)
         })?;
         *self = next;
-        Some(place)
+        *removed_out = removed;
+        Some(at)
     }
 
-    /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
-    /// place of prepared programs. `keeps_old`: the older copy of the system stays until
-    /// [`Self::add_copy`]. Without a place the index does not change.
-    pub fn make_room_for_system(
+    /// Like [`Self::make_room`] for a prepared program. It gets free space or the place of prepared
+    /// programs with an earlier use. Everything else stays, also the copy of a person of this `version`.
+    /// Without a place the index does not change.
+    pub fn make_room_for_prepared(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+        version: u64,
+    ) -> Option<(u64, Vec<String>)> {
+        let mut removed = Vec::new();
+        let at = self.make_room_for_prepared_into(
+            capacity_bytes,
+            need_bytes,
+            key,
+            version,
+            &mut removed,
+        )?;
+        Some((at, removed))
+    }
+
+    /// Variant of [`Self::make_room_for_system`] writing evicted keys into caller-owned
+    /// `removed_out` after clearing it.
+    pub fn make_room_for_system_into(
         &mut self,
         capacity_bytes: u64,
         need_bytes: u64,
         key: &str,
         keeps_old: bool,
-    ) -> Option<(u64, Vec<String>)> {
+        removed_out: &mut Vec<String>,
+    ) -> Option<u64> {
+        removed_out.clear();
         if self.slots.len() <= PLANNER_STACK_LIMIT {
             let (metas, n, all_mask) = self.build_plan_metas();
             let (alive, replace_mask, clean_len) = match keeps_old {
@@ -2457,27 +2540,48 @@ impl SnapshotStoreIndex {
                 0,
                 |m| m.is_prepared,
             )?;
-            let mut removed = Vec::new();
-            self.commit_evictions_into(
+            self.commit_evictions_opt(
                 &metas[..n],
                 (!keeps_old).then_some(key),
                 replace_mask,
                 &evicted[..evicted_len],
-                &mut removed,
+                Some(removed_out),
             );
             self.note_system(key);
-            return Some((at, removed));
+            return Some(at);
         }
         let mut next = self.clone();
         if !keeps_old {
             next.replace(key);
         }
-        let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+        let (at, removed) = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
             index.is_prepared(&slot.app_key)
         })?;
         next.note_system(key);
         *self = next;
-        Some(place)
+        *removed_out = removed;
+        Some(at)
+    }
+
+    /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
+    /// place of prepared programs. `keeps_old`: the older copy of the system stays until
+    /// [`Self::add_copy`]. Without a place the index does not change.
+    pub fn make_room_for_system(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+        keeps_old: bool,
+    ) -> Option<(u64, Vec<String>)> {
+        let mut removed = Vec::new();
+        let at = self.make_room_for_system_into(
+            capacity_bytes,
+            need_bytes,
+            key,
+            keeps_old,
+            &mut removed,
+        )?;
+        Some((at, removed))
     }
 
     // The number of marks after `Self::note_system`.
@@ -2573,14 +2677,7 @@ impl SnapshotStoreIndex {
                 0,
                 |m| (m.same_key_mask & key_mask) == 0 && m.is_prepared,
             )?;
-            let mut discarded = Vec::new();
-            self.commit_evictions_into(
-                &metas[..n],
-                None,
-                0,
-                &evicted[..evicted_len],
-                &mut discarded,
-            );
+            self.commit_evictions_opt(&metas[..n], None, 0, &evicted[..evicted_len], None);
             return Some(place);
         }
         let mut next = self.clone();
@@ -3026,7 +3123,11 @@ fn write_slot_slice(
     Ok(())
 }
 
-fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static str> {
+fn rd_slot_into(
+    bytes: &[u8],
+    pos: &mut usize,
+    dst: &mut SnapshotStoreSlot,
+) -> Result<(), &'static str> {
     let len = rd_u16(bytes, pos)? as usize;
     if len == 0 || len > MAX_KEY || bytes.len() < *pos + slot_bytes(len) - 2 {
         return Err("invalid snapshot store slot");
@@ -3035,21 +3136,26 @@ fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static 
     *pos += len;
     let rec = &bytes[*pos..*pos + 49];
     *pos += 49;
-    Ok(SnapshotStoreSlot {
-        app_key: String::from(key),
-        offset: le_u64(&rec[0..8]),
-        byte_len: le_u64(&rec[8..16]),
-        image_size: le_u64(&rec[16..24]),
-        home_write_seq: le_u64(&rec[24..32]),
-        generation: le_u64(&rec[32..40]),
-        mem_mib: le_u32(&rec[40..44]),
-        chunk_count: le_u32(&rec[44..48]),
-        vcpu_count: rec[48],
-    })
+    dst.app_key.clear();
+    dst.app_key.push_str(key);
+    dst.offset = le_u64(&rec[0..8]);
+    dst.byte_len = le_u64(&rec[8..16]);
+    dst.image_size = le_u64(&rec[16..24]);
+    dst.home_write_seq = le_u64(&rec[24..32]);
+    dst.generation = le_u64(&rec[32..40]);
+    dst.mem_mib = le_u32(&rec[40..44]);
+    dst.chunk_count = le_u32(&rec[44..48]);
+    dst.vcpu_count = rec[48];
+    Ok(())
 }
 
-// Validates and appends later entries stored before the index notes, returning the note slice.
-fn append_later_slots<'a>(rest: &'a [u8], slots: &mut Vec<SnapshotStoreSlot>) -> Option<&'a [u8]> {
+// Validates and appends later entries stored before the index notes into `slots` starting at
+// `*slot_len` (reusing existing slot `app_key` capacities), returning the note slice.
+fn append_later_slots_reusing<'a>(
+    rest: &'a [u8],
+    slots: &mut Vec<SnapshotStoreSlot>,
+    slot_len: &mut usize,
+) -> Option<&'a [u8]> {
     let (rest, len) = rest.split_last_chunk()?;
     let (notes, later) =
         rest.split_at_checked(rest.len().checked_sub(u16::from_le_bytes(*len).into())?)?;
@@ -3066,27 +3172,75 @@ fn append_later_slots<'a>(rest: &'a [u8], slots: &mut Vec<SnapshotStoreSlot>) ->
         pos += slot_bytes(len) - 2;
         count += 1;
     }
-    let room = MAX_SNAPSHOT_STORE_SLOTS.saturating_sub(slots.len());
-    slots.reserve(count.min(room));
+    let target_total = (*slot_len + count).min(MAX_SNAPSHOT_STORE_SLOTS);
+    if slots.capacity() < target_total {
+        slots.reserve(target_total - slots.len());
+    }
     let mut pos = 0usize;
-    while pos < later.len() && slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
-        slots.push(rd_slot(later, &mut pos).ok()?);
+    while pos < later.len() && *slot_len < MAX_SNAPSHOT_STORE_SLOTS {
+        if let Some(dst) = slots.get_mut(*slot_len) {
+            rd_slot_into(later, &mut pos, dst).ok()?;
+        } else {
+            let mut slot = SnapshotStoreSlot::default();
+            rd_slot_into(later, &mut pos, &mut slot).ok()?;
+            slots.push(slot);
+        }
+        *slot_len += 1;
     }
     Some(notes)
 }
 
-/// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
-pub fn encode_store_index(
+/// Encodes one 4096-byte `CRANIDX1` bank directly into `page` reusing `notes_scratch` with zero
+/// steady-state heap allocations and without returning a 4 KiB array by value.
+pub fn encode_store_index_into(
     idx: &SnapshotStoreIndex,
-) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
+    page: &mut [u8; SNAPSHOT_STORE_INDEX_BYTES],
+    notes_scratch: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     if idx.slots.len() > MAX_SNAPSHOT_STORE_SLOTS {
         return Err("too many snapshot store slots");
     }
     let (first, later) = idx.slots.split_at(idx.slots.len().min(OLD_STORE_SLOTS));
-    let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
     let body_end = SNAPSHOT_STORE_INDEX_BYTES - 32;
-    let mut pos = 0usize;
 
+    let mut head_end = 24usize;
+    for slot in first {
+        if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
+            return Err("invalid snapshot store slot key");
+        }
+        head_end = head_end
+            .checked_add(slot_bytes(slot.app_key.len()))
+            .filter(|&n| n <= body_end)
+            .ok_or("snapshot store index exceeds 4 KiB")?;
+    }
+    let clean_count = if idx.wiping || !idx.clean.is_empty() {
+        let c = idx.clean.len().min(MAX_CLEAN_MARKS);
+        let clean_bytes = CLEAN_MAGIC.len() + 2 + c * 8;
+        head_end = head_end
+            .checked_add(clean_bytes)
+            .filter(|&n| n <= body_end)
+            .ok_or("snapshot store index exceeds 4 KiB")?;
+        Some(c)
+    } else {
+        None
+    };
+
+    let mut tail_payload_len = 0usize;
+    for slot in later {
+        if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
+            return Err("invalid snapshot store slot key");
+        }
+        tail_payload_len = tail_payload_len
+            .checked_add(slot_bytes(slot.app_key.len()))
+            .ok_or("snapshot store index exceeds 4 KiB")?;
+    }
+    let tail_total = tail_payload_len + 2;
+    let at = body_end
+        .checked_sub(tail_total)
+        .filter(|&at| at >= head_end)
+        .ok_or("snapshot store index exceeds 4 KiB")?;
+
+    let mut pos = 0usize;
     page[pos..pos + 8].copy_from_slice(SNAPSHOT_STORE_INDEX_MAGIC);
     page[pos + 8..pos + 12].copy_from_slice(&1u32.to_le_bytes());
     page[pos + 12..pos + 16].copy_from_slice(&(first.len() as u32).to_le_bytes());
@@ -3099,13 +3253,9 @@ pub fn encode_store_index(
 
     // An older CranOS ignores the bytes behind the entries and does not write them again. The wipe then
     // begins anew.
-    if idx.wiping || !idx.clean.is_empty() {
-        let count = idx.clean.len().min(MAX_CLEAN_MARKS);
+    if let Some(count) = clean_count {
         let clean_bytes = CLEAN_MAGIC.len() + 2 + count * 8;
-        let dst = page
-            .get_mut(pos..pos + clean_bytes)
-            .filter(|_| pos + clean_bytes <= body_end)
-            .ok_or("snapshot store index exceeds 4 KiB")?;
+        let dst = &mut page[pos..pos + clean_bytes];
         dst[..CLEAN_MAGIC.len()].copy_from_slice(CLEAN_MAGIC);
         dst[CLEAN_MAGIC.len()] = u8::from(idx.wiping);
         dst[CLEAN_MAGIC.len() + 1] = count as u8;
@@ -3120,37 +3270,52 @@ pub fn encode_store_index(
         pos += clean_bytes;
     }
 
-    let mut tail_payload_len = 0usize;
-    for slot in later {
-        if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
-            return Err("invalid snapshot store slot key");
-        }
-        tail_payload_len = tail_payload_len
-            .checked_add(slot_bytes(slot.app_key.len()))
-            .ok_or("snapshot store index exceeds 4 KiB")?;
+    let gap_start = if !idx.notes.is_empty() {
+        program_note::encode_into(&idx.notes, at - pos, notes_scratch);
+        page[pos..pos + notes_scratch.len()].copy_from_slice(notes_scratch);
+        pos + notes_scratch.len()
+    } else {
+        pos
+    };
+    if gap_start < at {
+        page[gap_start..at].fill(0);
     }
-    let tail_total = tail_payload_len + 2;
-    let at = body_end
-        .checked_sub(tail_total)
-        .filter(|&at| at >= pos)
-        .ok_or("snapshot store index exceeds 4 KiB")?;
+
     let mut tail_pos = at;
     for slot in later {
         write_slot_slice(&mut page[..body_end - 2], &mut tail_pos, slot)?;
     }
     page[body_end - 2..body_end].copy_from_slice(&(tail_payload_len as u16).to_le_bytes());
 
-    if !idx.notes.is_empty() {
-        let encoded_notes = program_note::encode(&idx.notes, at - pos);
-        page[pos..pos + encoded_notes.len()].copy_from_slice(&encoded_notes);
-    }
     let digest = Sha256::digest(&page[..body_end]);
     page[body_end..].copy_from_slice(&digest);
+    Ok(())
+}
+
+/// Encodes one bank reusing caller-provided `notes_scratch` for zero steady-state allocations.
+pub fn encode_store_index_with_scratch(
+    idx: &SnapshotStoreIndex,
+    notes_scratch: &mut Vec<u8>,
+) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
+    let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
+    encode_store_index_into(idx, &mut page, notes_scratch)?;
     Ok(page)
 }
 
-/// Verifies and decodes one 4096-byte `CRANIDX1` bank.
-pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static str> {
+/// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
+pub fn encode_store_index(
+    idx: &SnapshotStoreIndex,
+) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
+    let mut notes_scratch = Vec::new();
+    encode_store_index_with_scratch(idx, &mut notes_scratch)
+}
+
+/// Verifies and decodes one 4096-byte `CRANIDX1` bank directly into `out`, reusing existing slot,
+/// clean-mark, and note capacities for zero steady-state heap allocations.
+pub fn decode_store_index_into(
+    bytes: &[u8],
+    out: &mut SnapshotStoreIndex,
+) -> Result<(), &'static str> {
     if bytes.len() < SNAPSHOT_STORE_INDEX_BYTES {
         return Err("snapshot store index too short");
     }
@@ -3171,34 +3336,53 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
         return Err("too many snapshot store slots");
     }
     let seq = rd_u64(page, &mut pos)?;
-    let mut slots = (0..count)
-        .map(|_| rd_slot(page, &mut pos))
-        .collect::<Result<Vec<_>, _>>()?;
+    if out.slots.capacity() < count {
+        out.slots.reserve(count - out.slots.len());
+    }
+    let mut slot_len = 0usize;
+    for _ in 0..count {
+        if let Some(dst) = out.slots.get_mut(slot_len) {
+            rd_slot_into(page, &mut pos, dst)?;
+        } else {
+            let mut slot = SnapshotStoreSlot::default();
+            rd_slot_into(page, &mut pos, &mut slot)?;
+            out.slots.push(slot);
+        }
+        slot_len += 1;
+    }
     // The notes of an older CranOS can reach the end of the page. Then no later entries stand there.
     let rest = &page[pos..];
-    let rest = append_later_slots(rest, &mut slots).unwrap_or(rest);
-    let (wiping, clean, notes) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
-    slots.truncate(MAX_SNAPSHOT_STORE_SLOTS);
-    Ok(SnapshotStoreIndex {
-        seq,
-        slots,
-        clean,
-        wiping,
-        notes: program_note::decode(notes),
-        held: Vec::new(),
-    })
+    let rest = append_later_slots_reusing(rest, &mut out.slots, &mut slot_len).unwrap_or(rest);
+    out.slots.truncate(slot_len.min(MAX_SNAPSHOT_STORE_SLOTS));
+    let (wiping, notes) = clean_marks_into(rest, &mut out.clean).unwrap_or_else(|| {
+        out.clean.clear();
+        (false, rest)
+    });
+    out.seq = seq;
+    out.wiping = wiping;
+    program_note::decode_into(notes, &mut out.notes);
+    out.held.clear();
+    Ok(())
 }
 
-// Reads the marks at the start of `rest` and returns the bytes behind them.
-fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>, &[u8])> {
+/// Verifies and decodes one 4096-byte `CRANIDX1` bank.
+pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static str> {
+    let mut out = SnapshotStoreIndex::default();
+    decode_store_index_into(bytes, &mut out)?;
+    Ok(out)
+}
+
+// Reads the marks at the start of `rest` into `marks_out` and returns `(wiping, remaining)`.
+fn clean_marks_into<'a>(rest: &'a [u8], marks_out: &mut Vec<u64>) -> Option<(bool, &'a [u8])> {
     let (head, rest) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
     let count = head[1] as usize;
     let (marks_raw, rest) = rest.split_at_checked(count * 8)?;
-    let mut marks = Vec::with_capacity(count);
+    marks_out.clear();
+    marks_out.reserve(count);
     for chunk in marks_raw.as_chunks::<8>().0 {
-        marks.push(le_u64(chunk));
+        marks_out.push(le_u64(chunk));
     }
-    Some((head[0] != 0, marks, rest))
+    Some((head[0] != 0, rest))
 }
 
 /// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must

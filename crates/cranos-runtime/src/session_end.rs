@@ -13,7 +13,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
+
+use crate::openai_sse::push_u64_dec;
 
 const SECOND: u64 = 1_000_000_000;
 /// From here on the panel says that a guest writes slowly, and a click allows the next step.
@@ -856,12 +857,11 @@ impl SessionEnd {
             Outcome::Cancelled => "cancelled",
             Outcome::OutOfTime(_) => "out_of_time",
         };
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"active\":{},\"outcome\":\"{}\",\"waiting_for\":[",
-            self.is_active(),
-            outcome
-        );
+        out.push_str("{\"ok\":true,\"active\":");
+        out.push_str(if self.is_active() { "true" } else { "false" });
+        out.push_str(",\"outcome\":\"");
+        out.push_str(outcome);
+        out.push_str("\",\"waiting_for\":[");
         match &self.outcome {
             Outcome::None => {
                 if let Some(run) = &self.run {
@@ -889,9 +889,7 @@ impl SessionEnd {
         }
         out.push_str("],\"gives_up_in_s\":");
         match self.gives_up_ns(now) {
-            Some(left) => {
-                let _ = write!(out, "{}", left.div_ceil(SECOND));
-            }
+            Some(left) => push_u64_dec(out, left.div_ceil(SECOND)),
             None => out.push_str("null"),
         }
         out.push_str("}\n");
@@ -980,15 +978,17 @@ impl Run {
         } else {
             "restart"
         };
-        let open = self.open();
         let mut out = String::with_capacity(96);
-        let _ = write!(out, "The computer did not {what}. ");
+        out.push_str("The computer did not ");
+        out.push_str(what);
+        out.push_str(". ");
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => out.push_str(why),
             (Phase::Disks { .. }, Disks::Held(holds)) => {
                 match holds.iter().find(|hold| !matches!(hold, Hold::Copy(_))) {
                     Some(hold) => hold.write_what(&mut out),
                     None => {
+                        let open = self.open();
                         out.push_str("CranOS still saves ");
                         push_joined_names(&mut out, &open);
                         out.push('.');
@@ -996,6 +996,7 @@ impl Run {
                 }
             }
             _ => {
+                let open = self.open();
                 push_joined_names(&mut out, &open);
                 out.push_str(if open.len() > 1 {
                     " still run."
@@ -1277,7 +1278,10 @@ fn push_joined_names(out: &mut String, names: &[String]) {
             out.push_str(other);
         }
         [one, rest @ ..] => {
-            let _ = write!(out, "{one} and {} more programs", rest.len());
+            out.push_str(one);
+            out.push_str(" and ");
+            push_u64_dec(out, rest.len() as u64);
+            out.push_str(" more programs");
         }
     }
 }
@@ -1332,7 +1336,12 @@ fn write_json_escaped_chars(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = c as usize;
+                let esc = [b'\\', b'u', b'0', b'0', HEX[code >> 4], HEX[code & 0x0F]];
+                if let Ok(s) = core::str::from_utf8(&esc) {
+                    out.push_str(s);
+                }
             }
             c => out.push(c),
         }

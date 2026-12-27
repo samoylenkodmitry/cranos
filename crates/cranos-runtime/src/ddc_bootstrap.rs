@@ -501,13 +501,13 @@ pub fn build_minimal_static_seed_elf(code: &[u8], entry_vaddr: u64) -> Vec<u8> {
     buf
 }
 
-/// Audits a minimal Stage-0 bootstrap seed candidate fail-closed against size (`<= 64 KiB`),
-/// static ELF64, zero dynamic imports (`PT_DYNAMIC`/`PT_INTERP`/`ET_DYN` forbidden), `W^X`,
-/// binary digest, and reproducible source-to-machine-bytes transcript invariants.
-pub fn audit_minimal_seed(
+/// Audits a Stage-0 minimal bootstrap seed into caller-owned `out`, reusing `seed_name` and
+/// `origin_lineage` capacities with zero steady-state heap allocations.
+pub fn audit_minimal_seed_into(
     spec: &MinimalSeedSpec,
     build_transcript: &[u8],
-) -> Result<SeedAuditReport, DdcError> {
+    out: &mut SeedAuditReport,
+) -> Result<(), DdcError> {
     validate_text("seed_name", &spec.seed_name)?;
     validate_text("origin_lineage", &spec.origin_lineage)?;
     validate_non_zero_hash("source_sha256", spec.source_sha256)?;
@@ -588,18 +588,40 @@ pub fn audit_minimal_seed(
         }
     }
 
-    // `elf::validate_summary` already enforces W^X and segment bounds; return verified report.
-    Ok(SeedAuditReport {
-        seed_name: spec.seed_name.clone(),
-        origin_lineage: spec.origin_lineage.clone(),
+    out.seed_name.clear();
+    out.seed_name.push_str(&spec.seed_name);
+    out.origin_lineage.clear();
+    out.origin_lineage.push_str(&spec.origin_lineage);
+    out.isa_subset = spec.isa_subset;
+    out.binary_bytes_len = spec.binary_bytes.len();
+    out.load_segment_count = img.load_segment_count;
+    out.entry_vaddr = img.entry;
+    out.source_sha256 = spec.source_sha256;
+    out.binary_sha256 = actual_binary_sha256;
+    out.transcript_sha256 = actual_transcript;
+    Ok(())
+}
+
+/// Audits a Stage-0 minimal bootstrap seed against size ceiling (`<= 64 KiB`),
+/// static ELF64, zero dynamic imports (`PT_DYNAMIC`/`PT_INTERP`/`ET_DYN` forbidden), `W^X`,
+/// binary digest, and reproducible source-to-machine-bytes transcript invariants.
+pub fn audit_minimal_seed(
+    spec: &MinimalSeedSpec,
+    build_transcript: &[u8],
+) -> Result<SeedAuditReport, DdcError> {
+    let mut report = SeedAuditReport {
+        seed_name: String::new(),
+        origin_lineage: String::new(),
         isa_subset: spec.isa_subset,
-        binary_bytes_len: spec.binary_bytes.len(),
-        load_segment_count: img.load_segment_count,
-        entry_vaddr: img.entry,
-        source_sha256: spec.source_sha256,
-        binary_sha256: actual_binary_sha256,
-        transcript_sha256: actual_transcript,
-    })
+        binary_bytes_len: 0,
+        load_segment_count: 0,
+        entry_vaddr: 0,
+        source_sha256: [0; 32],
+        binary_sha256: [0; 32],
+        transcript_sha256: [0; 32],
+    };
+    audit_minimal_seed_into(spec, build_transcript, &mut report)?;
+    Ok(report)
 }
 
 /// Evaluates Wheeler's Diverse Double-Compilation (DDC) proof on `run`.
@@ -936,29 +958,51 @@ impl DdcCertificateLedger {
         }
 
         let cert_seq = self.total_recorded.saturating_add(1);
-        let cert = DdcCertificate {
-            cert_seq,
-            timestamp_ns,
-            seed_trusted_name: run.seed_trusted.name.clone(),
-            seed_untrusted_name: run.seed_untrusted.name.clone(),
-            seed_trusted_lineage: run.seed_trusted.origin_lineage.clone(),
-            seed_untrusted_lineage: run.seed_untrusted.origin_lineage.clone(),
-            stage0_binary_sha256: chain.stage0_seed_sha256,
-            source_tree_sha256: run.source_tree_sha256,
-            stage1_trusted_sha256: run.stage1_trusted.compiler_sha256,
-            stage1_untrusted_sha256: run.stage1_untrusted.compiler_sha256,
-            converged_compiler_sha256,
-            production_compiler_sha256: chain.production_compiler_sha256,
-            corpus_digest,
-            proof_digest,
-            chain_digest: chain.chain_digest,
-            stage1_diverged,
-        };
-
         if self.certificates.len() == MAX_DDC_CERTIFICATES {
-            self.certificates.remove(0);
+            self.certificates.rotate_left(1);
+            let slot = self.certificates.last_mut().expect("non-empty ring");
+            slot.cert_seq = cert_seq;
+            slot.timestamp_ns = timestamp_ns;
+            slot.seed_trusted_name.clear();
+            slot.seed_trusted_name.push_str(&run.seed_trusted.name);
+            slot.seed_untrusted_name.clear();
+            slot.seed_untrusted_name.push_str(&run.seed_untrusted.name);
+            slot.seed_trusted_lineage.clear();
+            slot.seed_trusted_lineage
+                .push_str(&run.seed_trusted.origin_lineage);
+            slot.seed_untrusted_lineage.clear();
+            slot.seed_untrusted_lineage
+                .push_str(&run.seed_untrusted.origin_lineage);
+            slot.stage0_binary_sha256 = chain.stage0_seed_sha256;
+            slot.source_tree_sha256 = run.source_tree_sha256;
+            slot.stage1_trusted_sha256 = run.stage1_trusted.compiler_sha256;
+            slot.stage1_untrusted_sha256 = run.stage1_untrusted.compiler_sha256;
+            slot.converged_compiler_sha256 = converged_compiler_sha256;
+            slot.production_compiler_sha256 = chain.production_compiler_sha256;
+            slot.corpus_digest = corpus_digest;
+            slot.proof_digest = proof_digest;
+            slot.chain_digest = chain.chain_digest;
+            slot.stage1_diverged = stage1_diverged;
+        } else {
+            self.certificates.push(DdcCertificate {
+                cert_seq,
+                timestamp_ns,
+                seed_trusted_name: run.seed_trusted.name.clone(),
+                seed_untrusted_name: run.seed_untrusted.name.clone(),
+                seed_trusted_lineage: run.seed_trusted.origin_lineage.clone(),
+                seed_untrusted_lineage: run.seed_untrusted.origin_lineage.clone(),
+                stage0_binary_sha256: chain.stage0_seed_sha256,
+                source_tree_sha256: run.source_tree_sha256,
+                stage1_trusted_sha256: run.stage1_trusted.compiler_sha256,
+                stage1_untrusted_sha256: run.stage1_untrusted.compiler_sha256,
+                converged_compiler_sha256,
+                production_compiler_sha256: chain.production_compiler_sha256,
+                corpus_digest,
+                proof_digest,
+                chain_digest: chain.chain_digest,
+                stage1_diverged,
+            });
         }
-        self.certificates.push(cert);
         self.total_recorded = cert_seq;
         self.generation = self.generation.saturating_add(1);
         Ok(self.certificates.last().expect("certificate pushed"))

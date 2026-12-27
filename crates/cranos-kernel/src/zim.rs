@@ -15,6 +15,7 @@ use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
     zim_article_json_capacity, zim_catalog_json_capacity, zim_catalog_text_capacity,
     zim_hits_json_capacity, zim_hits_text_capacity,
 };
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::zim_dir_entry_redirect_target;
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
     ZimClusterSpanError, parse_zim_cluster_header, validate_zim_cluster_span, visit_zim_mime_list,
     write_prefixed_debug_err_into, write_zim_cluster_too_large_into,
@@ -607,7 +608,7 @@ impl OpenZim {
                 let take = sl.len().min(max_bytes);
                 Ok(sl[..take].to_vec())
             }
-            None => Ok(self.blob_scratch.clone()),
+            None => Ok(core::mem::take(&mut self.blob_scratch)),
         }
     }
 
@@ -677,15 +678,9 @@ impl OpenZim {
     ) -> Result<zim_core::DirEntryRef<'a>, String> {
         for _ in 0..MAX_REDIRECT_HOPS {
             let len = self.read_entry_raw(idx, raw)?;
-            // Parse once first just to check redirect target index so `raw` can be overwritten on next hop.
-            let target_opt = match zim_core::parse_dir_entry(&raw[..len])
-                .map_err(String::from)?
-                .kind
+            if let Some(target_idx) =
+                zim_dir_entry_redirect_target(&raw[..len]).map_err(String::from)?
             {
-                DirEntryKind::Redirect { target_idx } => Some(target_idx),
-                DirEntryKind::Content { .. } => None,
-            };
-            if let Some(target_idx) = target_opt {
                 idx = target_idx;
             } else {
                 return zim_core::parse_dir_entry(&raw[..len]).map_err(String::from);
@@ -694,10 +689,10 @@ impl OpenZim {
         Err(String::from("ZIM redirect loop"))
     }
 
-    fn search_title_prefix(&mut self, query: &str, limit: usize) -> Vec<ZimSearchHit> {
+    fn search_title_prefix_into(&mut self, query: &str, limit: usize, hits: &mut Vec<ZimSearchHit>) {
         let q = query.trim();
-        if q.is_empty() {
-            return Vec::new();
+        if q.is_empty() || limit == 0 {
+            return;
         }
         let mut query_scratch = core::mem::take(&mut self.query_scratch);
         let qv = query_scratch.prepare(q);
@@ -707,12 +702,17 @@ impl OpenZim {
         let has_v1 = self.title_listing_blob.is_some();
         let total = self.title_entry_count();
         let cns = self.content_ns;
-        let mut hits: Vec<ZimSearchHit> = Vec::with_capacity(limit);
+        let base_len = hits.len();
+        let target_len = base_len.saturating_add(limit);
+        hits.reserve(limit);
         let mut raw_buf = [0u8; MAX_DIR_ENTRY_READ];
         let mut slug_buf = core::mem::take(&mut self.slug_scratch);
 
         // Direct slug check on urlPtrPos (handles "Rust (programming language)" -> "Rust_(programming_language)").
         for &v in variants {
+            if hits.len() >= target_len {
+                break;
+            }
             let slug: &str = if v.as_bytes().contains(&b' ') {
                 zim_core::replace_spaces_into(v, &mut slug_buf);
                 &slug_buf
@@ -722,7 +722,7 @@ impl OpenZim {
             if let Some(uidx) = self.find_url_exact_with_buf(cns, slug, &mut raw_buf)
                 && let Ok(len) = self.read_entry_raw(uidx, &mut raw_buf)
                 && let Ok(e) = zim_core::parse_dir_entry(&raw_buf[..len])
-                && !hits
+                && !hits[base_len..]
                     .iter()
                     .any(|h| zim_core::path_matches_ns_url(&h.path, e.ns, e.url))
             {
@@ -745,7 +745,7 @@ impl OpenZim {
         // When titleOrdered/v1 is present, all variants fold to `q_lower`, so one binary search suffices.
         let search_count = if has_v1 { 1 } else { variants.len() };
         for &v in &variants[..search_count] {
-            if hits.len() >= limit {
+            if hits.len() >= target_len {
                 break;
             }
             let target = if has_v1 { q_lower } else { v };
@@ -777,7 +777,7 @@ impl OpenZim {
                 .saturating_add((limit * 4).clamp(24, 64) as u32)
                 .min(total);
             for i in lo..scan_end {
-                if hits.len() >= limit {
+                if hits.len() >= target_len {
                     break;
                 }
                 let Ok(uidx) = self.read_title_ptr(i) else {
@@ -799,7 +799,7 @@ impl OpenZim {
                     }
                     continue;
                 }
-                if hits
+                if hits[base_len..]
                     .iter()
                     .any(|h| zim_core::path_matches_ns_url(&h.path, e.ns, e.url))
                 {
@@ -824,18 +824,24 @@ impl OpenZim {
             }
         }
         self.query_scratch = query_scratch;
-        hits.truncate(limit);
-        hits
+        hits.truncate(target_len);
     }
 
-    fn search_xapian(&mut self, query: &str, fulltext: bool, limit: usize) -> Vec<ZimSearchHit> {
+    fn search_xapian_into(
+        &mut self,
+        query: &str,
+        fulltext: bool,
+        limit: usize,
+        dedup_from: Option<usize>,
+        out: &mut Vec<ZimSearchHit>,
+    ) {
         let loc = if fulltext {
             self.fulltext_xapian_loc
         } else {
             self.title_xapian_loc
         };
         let Some((boff, blen)) = loc else {
-            return Vec::new();
+            return;
         };
         let slot = if fulltext {
             &mut self.fulltext_xapian
@@ -849,7 +855,7 @@ impl OpenZim {
                 Ok(idx) => *slot = Some(idx),
                 Err(e) => {
                     kprintln!("[zim] Xapian open failed for {}: {}", self.filename, e);
-                    return Vec::new();
+                    return;
                 }
             }
         }
@@ -862,10 +868,21 @@ impl OpenZim {
         } else {
             "xapian-title"
         };
-        let mut out = Vec::with_capacity(raw_hits.len());
+        let target_len = dedup_from.unwrap_or(out.len()).saturating_add(limit);
+        out.reserve(raw_hits.len().min(target_len.saturating_sub(out.len())));
         let mut raw_buf = [0u8; MAX_DIR_ENTRY_READ];
         for (path, score) in raw_hits {
+            if out.len() >= target_len {
+                break;
+            }
             let (ns, url) = zim_core::split_ns_path(&path, self.content_ns);
+            if let Some(start) = dedup_from
+                && out[start..]
+                    .iter()
+                    .any(|o| zim_core::path_matches_ns_url(&o.path, ns, url.as_bytes()))
+            {
+                continue;
+            }
             let title = if let Some(u) = self.find_url_exact_with_buf(ns, url, &mut raw_buf)
                 && let Ok(len) = self.read_entry_raw(u, &mut raw_buf)
                 && let Ok(e) = zim_core::parse_dir_entry(&raw_buf[..len])
@@ -897,42 +914,45 @@ impl OpenZim {
                 source: src_tag,
             });
         }
-        out
     }
 
-    fn search(&mut self, query: &str, mode: ZimSearchMode, limit: usize) -> Vec<ZimSearchHit> {
+    fn search_into(
+        &mut self,
+        query: &str,
+        mode: ZimSearchMode,
+        limit: usize,
+        out: &mut Vec<ZimSearchHit>,
+    ) {
         let lim = limit.clamp(1, 25);
+        let start = out.len();
         match mode {
-            ZimSearchMode::Prefix => self.search_title_prefix(query, lim),
+            ZimSearchMode::Prefix => self.search_title_prefix_into(query, lim, out),
             ZimSearchMode::Fulltext => {
-                let mut h = self.search_xapian(query, true, lim);
-                if h.is_empty() {
-                    h = self.search_xapian(query, false, lim);
+                self.search_xapian_into(query, true, lim, None, out);
+                if out.len() == start {
+                    self.search_xapian_into(query, false, lim, None, out);
                 }
-                if h.is_empty() {
-                    h = self.search_title_prefix(query, lim);
+                if out.len() == start {
+                    self.search_title_prefix_into(query, lim, out);
                 }
-                h
             }
             ZimSearchMode::Auto => {
                 if self.title_xapian_loc.is_none() {
-                    return self.search_title_prefix(query, lim);
+                    self.search_title_prefix_into(query, lim, out);
+                    return;
                 }
                 // "auto" / "title": combine exact/prefix title lookup with Xapian title B-tree.
-                let mut out = self.search_title_prefix(query, lim.min(4));
-                let x_hits = self.search_xapian(query, false, lim);
-                for xh in x_hits {
-                    if !out.iter().any(|o| o.path == xh.path) {
-                        out.push(xh);
-                    }
-                    if out.len() >= lim {
-                        break;
-                    }
-                }
-                out.truncate(lim);
-                out
+                self.search_title_prefix_into(query, lim.min(4), out);
+                self.search_xapian_into(query, false, lim, Some(start), out);
+                out.truncate(start + lim);
             }
         }
+    }
+
+    fn search(&mut self, query: &str, mode: ZimSearchMode, limit: usize) -> Vec<ZimSearchHit> {
+        let mut out = Vec::with_capacity(limit.clamp(1, 25));
+        self.search_into(query, mode, limit, &mut out);
+        out
     }
 
     fn read_article(
@@ -1300,12 +1320,13 @@ fn search_in_catalog(
         let mut top = [0usize; 5];
         let picked_len = select_top_zim_archives_by(cat, &mut top, catalog_entry_view);
         let per = (lim / picked_len.max(1)).max(2);
-        let mut all_hits = Vec::with_capacity(lim);
+        let mut all_hits = Vec::with_capacity(picked_len.saturating_mul(per));
         for &idx in &top[..picked_len] {
             let z = &cat[idx];
-            if let Ok(mut h) = with_open_zim(z, |oz| Ok(oz.search(q, m, per))) {
-                all_hits.append(&mut h);
-            }
+            let _ = with_open_zim(z, |oz| {
+                oz.search_into(q, m, per, &mut all_hits);
+                Ok(())
+            });
         }
         all_hits.sort_by(|a, b| {
             b.score

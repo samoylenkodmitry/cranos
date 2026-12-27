@@ -971,7 +971,7 @@ impl WorkspaceGraph {
             scratch.sort_buf.extend_from_slice(&node.features);
             scratch
                 .sort_buf
-                .sort_by(|&a, &b| scratch.arena.get(a).cmp(scratch.arena.get(b)));
+                .sort_unstable_by(|&a, &b| scratch.arena.get(a).cmp(scratch.arena.get(b)));
             let mut unified_features = Vec::with_capacity(scratch.sort_buf.len());
             for &sym in &scratch.sort_buf {
                 unified_features.push(String::from(scratch.arena.get(sym)));
@@ -981,7 +981,7 @@ impl WorkspaceGraph {
             scratch.sort_buf.extend_from_slice(&node.opt_deps);
             scratch
                 .sort_buf
-                .sort_by(|&a, &b| scratch.arena.get(a).cmp(scratch.arena.get(b)));
+                .sort_unstable_by(|&a, &b| scratch.arena.get(a).cmp(scratch.arena.get(b)));
             let mut active_optional_deps = Vec::with_capacity(scratch.sort_buf.len());
             for &sym in &scratch.sort_buf {
                 active_optional_deps.push(String::from(scratch.arena.get(sym)));
@@ -991,7 +991,7 @@ impl WorkspaceGraph {
             scratch.edge_sort_buf.extend_from_slice(&node.edges);
             scratch
                 .edge_sort_buf
-                .sort_by(|&(a_sym, a_dst), &(b_sym, b_dst)| {
+                .sort_unstable_by(|&(a_sym, a_dst), &(b_sym, b_dst)| {
                     scratch
                         .arena
                         .get(a_sym)
@@ -999,14 +999,8 @@ impl WorkspaceGraph {
                         .then_with(|| {
                             let na = &scratch.nodes[a_dst as usize];
                             let nb = &scratch.nodes[b_dst as usize];
-                            specs[na.pkg_idx as usize]
-                                .expect("bounded package index")
-                                .id
-                                .cmp(
-                                    &specs[nb.pkg_idx as usize]
-                                        .expect("bounded package index")
-                                        .id,
-                                )
+                            na.pkg_idx
+                                .cmp(&nb.pkg_idx)
                                 .then(na.plane.cmp(&nb.plane))
                                 .then(na.is_build_script.cmp(&nb.is_build_script))
                         })
@@ -1764,6 +1758,9 @@ pub struct PlanScratch {
     fingerprints: Vec<ArtifactFingerprint>,
     feat_sort: Vec<u32>,
     dep_sort: Vec<(u32, u32)>,
+    dep_starts: Vec<usize>,
+    dep_indices: Vec<usize>,
+    dep_order: Vec<(usize, usize)>,
     planned_units: Vec<PlannedUnitRef>,
 }
 
@@ -1782,6 +1779,9 @@ impl PlanScratch {
             fingerprints: Vec::new(),
             feat_sort: Vec::new(),
             dep_sort: Vec::new(),
+            dep_starts: Vec::new(),
+            dep_indices: Vec::new(),
+            dep_order: Vec::new(),
             planned_units: Vec::new(),
         }
     }
@@ -1929,19 +1929,12 @@ impl PlanScratch {
         for w in 0..wave_count {
             let st = self.wave_offsets[w];
             let en = self.wave_offsets[w + 1];
-            self.order_indices[st..en].sort_by(|&ia, &ib| {
+            self.order_indices[st..en].sort_unstable_by(|&ia, &ib| {
                 let na = &resolve.nodes[ia];
                 let nb = &resolve.nodes[ib];
-                let pa = &specs[na.pkg_idx as usize]
-                    .expect("bounded package index")
-                    .id;
-                let pb = &specs[nb.pkg_idx as usize]
-                    .expect("bounded package index")
-                    .id;
                 plane_sort_rank(na.plane)
                     .cmp(&plane_sort_rank(nb.plane))
-                    .then(pa.name.cmp(&pb.name))
-                    .then(pa.version.cmp(&pb.version))
+                    .then(na.pkg_idx.cmp(&nb.pkg_idx))
                     .then(na.is_build_script.cmp(&nb.is_build_script))
             });
         }
@@ -1975,7 +1968,7 @@ impl PlanScratch {
             self.feat_sort.extend_from_slice(&node.features);
             if self.feat_sort.len() > 1 {
                 self.feat_sort
-                    .sort_by(|&a, &b| resolve.arena.get(a).cmp(resolve.arena.get(b)));
+                    .sort_unstable_by(|&a, &b| resolve.arena.get(a).cmp(resolve.arena.get(b)));
             }
 
             self.dep_sort.clear();
@@ -1983,29 +1976,31 @@ impl PlanScratch {
             if self.dep_sort.len() > 1 {
                 let fps_slice = &self.fingerprints;
                 let nodes_slice = &resolve.nodes;
-                self.dep_sort.sort_by(|&(al_a, dst_a), &(al_b, dst_b)| {
-                    let da = &nodes_slice[dst_a as usize];
-                    let db = &nodes_slice[dst_b as usize];
-                    let pa = specs[da.pkg_idx as usize]
-                        .expect("bounded package index")
-                        .id
-                        .name
-                        .as_str();
-                    let pb = specs[db.pkg_idx as usize]
-                        .expect("bounded package index")
-                        .id
-                        .name
-                        .as_str();
-                    cmp_dep_label_parts(
-                        resolve.arena.get(al_a),
-                        pa,
-                        da.plane.as_str(),
-                        resolve.arena.get(al_b),
-                        pb,
-                        db.plane.as_str(),
-                    )
-                    .then_with(|| fps_slice[dst_a as usize].cmp(&fps_slice[dst_b as usize]))
-                });
+                self.dep_sort
+                    .sort_unstable_by(|&(al_a, dst_a), &(al_b, dst_b)| {
+                        let da = &nodes_slice[dst_a as usize];
+                        let db = &nodes_slice[dst_b as usize];
+                        let pa = specs[da.pkg_idx as usize]
+                            .expect("bounded package index")
+                            .id
+                            .name
+                            .as_str();
+                        let pb = specs[db.pkg_idx as usize]
+                            .expect("bounded package index")
+                            .id
+                            .name
+                            .as_str();
+                        cmp_dep_label_parts(
+                            resolve.arena.get(al_a),
+                            pa,
+                            da.plane.as_str(),
+                            resolve.arena.get(al_b),
+                            pb,
+                            db.plane.as_str(),
+                        )
+                        .then_with(|| fps_slice[dst_a as usize].cmp(&fps_slice[dst_b as usize]))
+                        .then_with(|| dst_a.cmp(&dst_b))
+                    });
             }
 
             let mut h = Sha256::new();
@@ -2090,15 +2085,285 @@ impl PlanScratch {
             plan_sha256: ph.finalize().into(),
         })
     }
+
+    fn schedule_resolved_units(
+        &mut self,
+        units: &[(&BuildUnitKey, &ResolvedUnit)],
+    ) -> Result<usize, BuildGraphError> {
+        let n = units.len();
+        self.in_deg.clear();
+        self.rev_offsets.clear();
+        self.rev_offsets.resize(n + 1, 0);
+        self.dep_starts.clear();
+        self.dep_indices.clear();
+        self.waves_of.clear();
+        self.waves_of.resize(n, 0);
+        self.queue.clear();
+
+        for (i, (_, unit)) in units.iter().enumerate() {
+            self.dep_starts.push(self.dep_indices.len());
+            self.in_deg.push(unit.deps.len());
+            if unit.deps.is_empty() {
+                self.queue.push_back(i);
+            }
+            for (_, dep_key) in &unit.deps {
+                let Ok(dep_idx) = units.binary_search_by_key(&dep_key, |(k, _)| *k) else {
+                    return Err(BuildGraphError::DependencyCycle(vec![String::from(
+                        "unresolved dependency in wave scheduler",
+                    )]));
+                };
+                self.rev_offsets[dep_idx + 1] += 1;
+                self.dep_indices.push(dep_idx);
+            }
+        }
+        self.dep_starts.push(self.dep_indices.len());
+
+        for i in 0..n {
+            self.rev_offsets[i + 1] += self.rev_offsets[i];
+        }
+        let total_rev = self.rev_offsets[n];
+        self.rev_cursor.clear();
+        self.rev_cursor.extend_from_slice(&self.rev_offsets[..n]);
+        self.rev_targets.clear();
+        self.rev_targets.resize(total_rev, 0);
+        for i in 0..n {
+            for &dep_idx in &self.dep_indices[self.dep_starts[i]..self.dep_starts[i + 1]] {
+                let pos = self.rev_cursor[dep_idx];
+                self.rev_cursor[dep_idx] = pos + 1;
+                self.rev_targets[pos] = i;
+            }
+        }
+
+        let mut processed = 0usize;
+        let mut max_wave = 0usize;
+        while let Some(u) = self.queue.pop_front() {
+            processed += 1;
+            let next_wave = self.waves_of[u] + 1;
+            let st = self.rev_offsets[u];
+            let en = self.rev_offsets[u + 1];
+            for &consumer in &self.rev_targets[st..en] {
+                if next_wave > self.waves_of[consumer] {
+                    self.waves_of[consumer] = next_wave;
+                }
+                self.in_deg[consumer] -= 1;
+                if self.in_deg[consumer] == 0 {
+                    if self.waves_of[consumer] > max_wave {
+                        max_wave = self.waves_of[consumer];
+                    }
+                    self.queue.push_back(consumer);
+                }
+            }
+        }
+        if processed != n {
+            return Err(BuildGraphError::DependencyCycle(vec![String::from(
+                "unresolved cycle in wave scheduler",
+            )]));
+        }
+
+        let wave_count = max_wave + 1;
+        self.wave_offsets.clear();
+        self.wave_offsets.resize(wave_count + 1, 0);
+        for &w in &self.waves_of {
+            self.wave_offsets[w + 1] += 1;
+        }
+        for w in 0..wave_count {
+            self.wave_offsets[w + 1] += self.wave_offsets[w];
+        }
+        self.order_indices.clear();
+        self.order_indices.resize(n, 0);
+        self.rev_cursor.clear();
+        self.rev_cursor
+            .extend_from_slice(&self.wave_offsets[..wave_count]);
+        for (i, &w) in self.waves_of.iter().enumerate() {
+            let pos = self.rev_cursor[w];
+            self.rev_cursor[w] = pos + 1;
+            self.order_indices[pos] = i;
+        }
+
+        for w in 0..wave_count {
+            let st = self.wave_offsets[w];
+            let en = self.wave_offsets[w + 1];
+            self.order_indices[st..en].sort_unstable_by(|&ia, &ib| {
+                let ka = units[ia].0;
+                let kb = units[ib].0;
+                plane_sort_rank(ka.plane)
+                    .cmp(&plane_sort_rank(kb.plane))
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+
+        self.fingerprints.clear();
+        self.fingerprints.resize(n, ArtifactFingerprint([0; 32]));
+        Ok(wave_count)
+    }
+
+    /// Computes wave schedule, deterministic content-addressed SHA-256 fingerprints, and verified
+    /// incremental cache hits directly from an already-resolved [`ResolvedBuildGraph`] with zero
+    /// steady-state heap allocations (for graphs up to 256 units once `self` is warmed).
+    pub fn plan_resolved_graph(
+        &mut self,
+        graph: &ResolvedBuildGraph,
+        env: &BuildEnvironment,
+        cache: Option<&IncrementalArtifactCache>,
+        build_script_outputs: &BTreeMap<PackageId, SandboxBuildDirectives>,
+    ) -> Result<PlannedWaveSummary, BuildGraphError> {
+        let n = graph.units.len();
+        if n == 0 {
+            self.planned_units.clear();
+            return Ok(PlannedWaveSummary {
+                waves: 0,
+                units_planned: 0,
+                cache_hits: 0,
+                rebuilds: 0,
+                plan_sha256: compute_plan_digest(&[]),
+            });
+        }
+
+        const STACK_UNITS: usize = 256;
+        if n <= STACK_UNITS {
+            let mut iter = graph.units.iter();
+            let first = iter.next().expect("n > 0");
+            let mut dense = [first; STACK_UNITS];
+            for (slot, pair) in dense[1..n].iter_mut().zip(iter) {
+                *slot = pair;
+            }
+            self.plan_resolved_slice(&dense[..n], env, cache, build_script_outputs)
+        } else {
+            let mut heap_units: Vec<(&BuildUnitKey, &ResolvedUnit)> = Vec::with_capacity(n);
+            heap_units.extend(graph.units.iter());
+            self.plan_resolved_slice(&heap_units, env, cache, build_script_outputs)
+        }
+    }
+
+    fn plan_resolved_slice(
+        &mut self,
+        units: &[(&BuildUnitKey, &ResolvedUnit)],
+        env: &BuildEnvironment,
+        cache: Option<&IncrementalArtifactCache>,
+        build_script_outputs: &BTreeMap<PackageId, SandboxBuildDirectives>,
+    ) -> Result<PlannedWaveSummary, BuildGraphError> {
+        let n = units.len();
+        let wave_count = self.schedule_resolved_units(units)?;
+        self.planned_units.clear();
+        let mut cache_hits = 0usize;
+        let mut rebuilds = 0usize;
+
+        let mut ph = Sha256::new();
+        ph.update(b"CRANOS_BUILD_PLAN_V1");
+        ph.update((n as u32).to_le_bytes());
+
+        for idx_in_order in 0..n {
+            let idx = self.order_indices[idx_in_order];
+            let (key, unit) = units[idx];
+            let triple = env.triple_for(key.plane);
+            let rustflags = env.rustflags_for(key.plane);
+            let bs_sha = if !key.is_build_script && !build_script_outputs.is_empty() {
+                build_script_outputs
+                    .get(&key.package)
+                    .map(SandboxBuildDirectives::canonical_sha256)
+            } else {
+                None
+            };
+
+            self.dep_order.clear();
+            let dep_st = self.dep_starts[idx];
+            let dep_en = self.dep_starts[idx + 1];
+            for (local_i, &dep_idx) in self.dep_indices[dep_st..dep_en].iter().enumerate() {
+                self.dep_order.push((local_i, dep_idx));
+            }
+            if self.dep_order.len() > 1 {
+                let fps_slice = &self.fingerprints;
+                self.dep_order.sort_unstable_by(|&(la, da), &(lb, db)| {
+                    let (alias_a, key_a) = &unit.deps[la];
+                    let (alias_b, key_b) = &unit.deps[lb];
+                    cmp_dep_label_parts(
+                        alias_a,
+                        &key_a.package.name,
+                        key_a.plane.as_str(),
+                        alias_b,
+                        &key_b.package.name,
+                        key_b.plane.as_str(),
+                    )
+                    .then_with(|| fps_slice[da].cmp(&fps_slice[db]))
+                    .then_with(|| da.cmp(&db))
+                });
+            }
+
+            let mut h = Sha256::new();
+            hash_unit_header(
+                &mut h,
+                &key.package,
+                key.plane,
+                key.is_build_script,
+                triple,
+                unit.source_tree_sha256,
+            );
+            hash_str_list(&mut h, &unit.unified_features);
+            hash_unit_env_deps_len(&mut h, rustflags, env, self.dep_order.len());
+            for &(local_i, dep_idx) in &self.dep_order {
+                let (alias, dep_key) = &unit.deps[local_i];
+                let dplane = dep_key.plane.as_str();
+                let total_len = alias.len() + 1 + dep_key.package.name.len() + 1 + dplane.len();
+                h.update((total_len as u32).to_le_bytes());
+                h.update(alias.as_bytes());
+                h.update(b":");
+                h.update(dep_key.package.name.as_bytes());
+                h.update(b"@");
+                h.update(dplane.as_bytes());
+                h.update(self.fingerprints[dep_idx].0);
+            }
+            hash_unit_bs_sha(&mut h, bs_sha);
+
+            let fp = ArtifactFingerprint(h.finalize().into());
+            self.fingerprints[idx] = fp;
+
+            let hit = match cache {
+                Some(c) => c.get_verified(fp)?.is_some(),
+                None => false,
+            };
+            if hit {
+                cache_hits += 1;
+            } else {
+                rebuilds += 1;
+            }
+
+            let wave = self.waves_of[idx];
+            hash_plan_entry(
+                &mut ph,
+                wave,
+                &key.package,
+                key.plane,
+                key.is_build_script,
+                fp,
+            );
+            self.planned_units.push(PlannedUnitRef {
+                wave,
+                pkg_idx: idx as u16,
+                plane: key.plane,
+                is_build_script: key.is_build_script,
+                fingerprint: fp,
+                cache_hit: hit,
+            });
+        }
+
+        Ok(PlannedWaveSummary {
+            waves: wave_count,
+            units_planned: n,
+            cache_hits,
+            rebuilds,
+            plan_sha256: ph.finalize().into(),
+        })
+    }
 }
 
 /// Computes parallel execution waves and deterministic content-addressed fingerprints across
-/// every unit in `graph`, checking `cache` for clean incremental hits without stale mismatches.
-pub fn plan_execution_waves(
+/// every unit in `graph`, reusing `scratch` to avoid repeated graph-scheduler allocations.
+pub fn plan_execution_waves_with_scratch(
     graph: &ResolvedBuildGraph,
     env: &BuildEnvironment,
     cache: Option<&IncrementalArtifactCache>,
     build_script_outputs: &BTreeMap<PackageId, SandboxBuildDirectives>,
+    scratch: &mut PlanScratch,
 ) -> Result<ExecutionPlan, BuildGraphError> {
     let n = graph.units.len();
     if n == 0 {
@@ -2112,112 +2377,19 @@ pub fn plan_execution_waves(
     }
 
     let units: Vec<(&BuildUnitKey, &ResolvedUnit)> = graph.units.iter().collect();
-    let total_edges: usize = units.iter().map(|(_, u)| u.deps.len()).sum();
-    let mut in_deg = Vec::with_capacity(n);
-    let mut rev_offsets = vec![0usize; n + 1];
-    let mut dep_starts = Vec::with_capacity(n + 1);
-    let mut dep_indices = Vec::with_capacity(total_edges);
-    let mut waves_of = vec![0usize; n];
-    let mut queue = VecDeque::with_capacity(n);
+    let wave_count = scratch.schedule_resolved_units(&units)?;
 
-    for (i, (_, unit)) in units.iter().enumerate() {
-        dep_starts.push(dep_indices.len());
-        in_deg.push(unit.deps.len());
-        if unit.deps.is_empty() {
-            queue.push_back(i);
-        }
-        for (_, dep_key) in &unit.deps {
-            let Ok(dep_idx) = units.binary_search_by_key(&dep_key, |(k, _)| *k) else {
-                return Err(BuildGraphError::DependencyCycle(vec![String::from(
-                    "unresolved dependency in wave scheduler",
-                )]));
-            };
-            rev_offsets[dep_idx + 1] += 1;
-            dep_indices.push(dep_idx);
-        }
-    }
-    dep_starts.push(dep_indices.len());
-
-    for i in 0..n {
-        rev_offsets[i + 1] += rev_offsets[i];
-    }
-    let total_rev = rev_offsets[n];
-    let mut cursor = rev_offsets[..n].to_vec();
-    let mut rev_targets = vec![0usize; total_rev];
-    for i in 0..n {
-        for &dep_idx in &dep_indices[dep_starts[i]..dep_starts[i + 1]] {
-            let pos = cursor[dep_idx];
-            cursor[dep_idx] = pos + 1;
-            rev_targets[pos] = i;
-        }
-    }
-
-    let mut processed = 0usize;
-    let mut max_wave = 0usize;
-    while let Some(u) = queue.pop_front() {
-        processed += 1;
-        let next_wave = waves_of[u] + 1;
-        let st = rev_offsets[u];
-        let en = rev_offsets[u + 1];
-        for &consumer in &rev_targets[st..en] {
-            if next_wave > waves_of[consumer] {
-                waves_of[consumer] = next_wave;
-            }
-            in_deg[consumer] -= 1;
-            if in_deg[consumer] == 0 {
-                if waves_of[consumer] > max_wave {
-                    max_wave = waves_of[consumer];
-                }
-                queue.push_back(consumer);
-            }
-        }
-    }
-    if processed != n {
-        return Err(BuildGraphError::DependencyCycle(vec![String::from(
-            "unresolved cycle in wave scheduler",
-        )]));
-    }
-
-    let wave_count = max_wave + 1;
-    let mut wave_offsets = vec![0usize; wave_count + 1];
-    for &w in &waves_of {
-        wave_offsets[w + 1] += 1;
-    }
-    for w in 0..wave_count {
-        wave_offsets[w + 1] += wave_offsets[w];
-    }
-    let mut order_indices = vec![0usize; n];
-    cursor.clear();
-    cursor.extend_from_slice(&wave_offsets[..wave_count]);
-    for (i, &w) in waves_of.iter().enumerate() {
-        let pos = cursor[w];
-        cursor[w] = pos + 1;
-        order_indices[pos] = i;
-    }
-
-    let mut fingerprints = vec![ArtifactFingerprint([0; 32]); n];
     let mut waves = Vec::with_capacity(wave_count);
     let mut build_order = Vec::with_capacity(n);
-    let mut dep_order: Vec<(usize, usize)> = Vec::new();
     let mut cache_hits = 0usize;
     let mut rebuilds = 0usize;
 
     for wave_idx in 0..wave_count {
-        let st = wave_offsets[wave_idx];
-        let en = wave_offsets[wave_idx + 1];
-        let bucket = &mut order_indices[st..en];
-        bucket.sort_by(|&ia, &ib| {
-            let ka = units[ia].0;
-            let kb = units[ib].0;
-            plane_sort_rank(ka.plane)
-                .cmp(&plane_sort_rank(kb.plane))
-                .then(ka.package.name.cmp(&kb.package.name))
-                .then(ka.package.version.cmp(&kb.package.version))
-                .then(ka.is_build_script.cmp(&kb.is_build_script))
-        });
-
-        let mut planned_units = Vec::with_capacity(bucket.len());
-        for &idx in &*bucket {
+        let st = scratch.wave_offsets[wave_idx];
+        let en = scratch.wave_offsets[wave_idx + 1];
+        let mut planned_units = Vec::with_capacity(en - st);
+        for pos in st..en {
+            let idx = scratch.order_indices[pos];
             let (key, unit) = units[idx];
             let triple = env.triple_for(key.plane);
             let rustflags = env.rustflags_for(key.plane);
@@ -2229,13 +2401,15 @@ pub fn plan_execution_waves(
                 None
             };
 
-            let dep_idxs = &dep_indices[dep_starts[idx]..dep_starts[idx + 1]];
-            dep_order.clear();
-            for (local_i, &dep_idx) in dep_idxs.iter().enumerate() {
-                dep_order.push((local_i, dep_idx));
+            let dep_st = scratch.dep_starts[idx];
+            let dep_en = scratch.dep_starts[idx + 1];
+            scratch.dep_order.clear();
+            for (local_i, &dep_idx) in scratch.dep_indices[dep_st..dep_en].iter().enumerate() {
+                scratch.dep_order.push((local_i, dep_idx));
             }
-            if dep_order.len() > 1 {
-                dep_order.sort_unstable_by(|&(la, da), &(lb, db)| {
+            if scratch.dep_order.len() > 1 {
+                let fps_slice = &scratch.fingerprints;
+                scratch.dep_order.sort_unstable_by(|&(la, da), &(lb, db)| {
                     let (alias_a, key_a) = &unit.deps[la];
                     let (alias_b, key_b) = &unit.deps[lb];
                     cmp_dep_label_parts(
@@ -2246,14 +2420,15 @@ pub fn plan_execution_waves(
                         &key_b.package.name,
                         key_b.plane.as_str(),
                     )
-                    .then_with(|| fingerprints[da].cmp(&fingerprints[db]))
+                    .then_with(|| fps_slice[da].cmp(&fps_slice[db]))
+                    .then_with(|| da.cmp(&db))
                 });
             }
             let mut dep_fps: Vec<(String, ArtifactFingerprint)> =
-                Vec::with_capacity(dep_order.len());
-            for &(local_i, dep_idx) in &dep_order {
+                Vec::with_capacity(scratch.dep_order.len());
+            for &(local_i, dep_idx) in &scratch.dep_order {
                 let (alias, dep_key) = &unit.deps[local_i];
-                let dfp = fingerprints[dep_idx];
+                let dfp = scratch.fingerprints[dep_idx];
                 let plane_s = dep_key.plane.as_str();
                 let mut label = String::with_capacity(
                     alias.len() + 2 + dep_key.package.name.len() + plane_s.len(),
@@ -2267,7 +2442,7 @@ pub fn plan_execution_waves(
             }
 
             let fp = compute_unit_fingerprint(unit, triple, rustflags, env, &dep_fps, bs_sha);
-            fingerprints[idx] = fp;
+            scratch.fingerprints[idx] = fp;
 
             let hit = match cache {
                 Some(c) => c.get_verified(fp)?.is_some(),
@@ -2307,6 +2482,18 @@ pub fn plan_execution_waves(
         rebuilds,
         plan_sha256,
     })
+}
+
+/// Computes parallel execution waves and deterministic content-addressed fingerprints across
+/// every unit in `graph`, checking `cache` for clean incremental hits without stale mismatches.
+pub fn plan_execution_waves(
+    graph: &ResolvedBuildGraph,
+    env: &BuildEnvironment,
+    cache: Option<&IncrementalArtifactCache>,
+    build_script_outputs: &BTreeMap<PackageId, SandboxBuildDirectives>,
+) -> Result<ExecutionPlan, BuildGraphError> {
+    let mut scratch = PlanScratch::new();
+    plan_execution_waves_with_scratch(graph, env, cache, build_script_outputs, &mut scratch)
 }
 
 /// Content-addressed artifact stored in [`IncrementalArtifactCache`].
@@ -2429,6 +2616,7 @@ impl IncrementalArtifactCache {
             slot.artifact.payload = payload;
             slot.last_touch_seq = seq;
             self.lru_queue.push_back((seq, fp));
+            self.prune_stale_lru_front();
             return Ok(());
         }
 
@@ -2491,6 +2679,23 @@ impl IncrementalArtifactCache {
             return true;
         }
         false
+    }
+
+    fn prune_stale_lru_front(&mut self) {
+        if self.lru_queue.len() <= self.max_entries.saturating_mul(4) {
+            return;
+        }
+        while let Some(&(seq, fp)) = self.lru_queue.front() {
+            let stale = match self.entries.get(&fp) {
+                Some(slot) => slot.last_touch_seq != seq,
+                None => true,
+            };
+            if stale {
+                let _ = self.lru_queue.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     fn evict_oldest_unpinned(&mut self) -> bool {

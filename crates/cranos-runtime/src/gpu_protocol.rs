@@ -506,7 +506,7 @@ impl FrameRef<'_> {
     }
 }
 
-/// Fixed-capacity stack frame used by zero-allocation NVENC service command queues.
+// Fixed-capacity stack frame used by zero-allocation NVENC service command queues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InlineWireFrame {
     pub header: FrameHeader,
@@ -558,7 +558,7 @@ impl InlineWireFrame {
     }
 }
 
-/// Bounded free-list of cleared `Vec<u8>` buffers for zero-allocation steady-state NVENC bitstreams.
+// Bounded free-list of cleared `Vec<u8>` buffers for zero-allocation steady-state NVENC bitstreams.
 pub(crate) struct BitstreamPool {
     bufs: Vec<Vec<u8>>,
     max_keep: usize,
@@ -633,7 +633,7 @@ pub(crate) fn drain_inline_frames_into(
     written
 }
 
-/// Contiguous byte FIFO retaining its backing allocation across steady-state drain cycles.
+// Contiguous byte FIFO retaining its backing allocation across steady-state drain cycles.
 pub(crate) struct ByteStream {
     buf: Vec<u8>,
     head: usize,
@@ -757,6 +757,20 @@ pub fn write_request_chunks(
     chunks: &[&[u8]],
 ) -> Result<(), String> {
     write_frame_chunks(dst, opcode, 0, client_generation, seq, chunks)
+}
+
+/// Encodes a wire frame directly from borrowed payload slices into a reusable `Vec<u8>` without
+/// allocating an intermediate [`Frame`], clearing `dst` first.
+pub fn write_frame_chunks_into_vec(
+    dst: &mut Vec<u8>,
+    opcode: Opcode,
+    status_or_flags: u32,
+    client_generation: u32,
+    seq: u64,
+    chunks: &[&[u8]],
+) -> Result<(), String> {
+    dst.clear();
+    write_frame_chunks_vec(dst, opcode, status_or_flags, client_generation, seq, chunks)
 }
 
 pub(crate) fn write_frame_chunks_vec(
@@ -1482,6 +1496,184 @@ impl Frame {
     ) -> Result<Self, String> {
         pack_nvenc_free_host_slot(client_generation, seq, slot_id, slot_generation)
             .map(InlineWireFrame::into_frame)
+    }
+
+    /// Encodes `OP_SUBMIT_CMD` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_submit_cmd_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        ctx_id: u32,
+        cmd_bytes: &[u8],
+    ) -> Result<(), String> {
+        let hdr = pack_submit_cmd_hdr(ctx_id, cmd_bytes)?;
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::SubmitCmd,
+            0,
+            client_generation,
+            seq,
+            &[&hdr, cmd_bytes],
+        )
+    }
+
+    /// Encodes `OP_SUBMIT_FENCED` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_submit_fenced_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        ctx_id: u32,
+        ring_idx: u32,
+        fence_id: u64,
+        command: &[u8],
+    ) -> Result<(), String> {
+        validate_submit_fenced(ctx_id, fence_id, command)?;
+        let prefix = pack_fence_prefix(ctx_id, 0, ring_idx, fence_id);
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::SubmitFenced,
+            0,
+            client_generation,
+            seq,
+            &[&prefix, command],
+        )
+    }
+
+    /// Encodes `OP_CREATE_FENCE` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_create_fence_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        ctx_id: u32,
+        flags: u32,
+        ring_idx: u32,
+        fence_id: u64,
+    ) -> Result<(), String> {
+        let prefix = pack_fence_prefix(ctx_id, flags, ring_idx, fence_id);
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::CreateFence,
+            0,
+            client_generation,
+            seq,
+            &[&prefix],
+        )
+    }
+
+    /// Encodes `OP_POLL_FENCES` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_poll_fences_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+    ) -> Result<(), String> {
+        write_frame_chunks_into_vec(dst, Opcode::PollFences, 0, client_generation, seq, &[])
+    }
+
+    /// Encodes `OP_DISPLAY_COPY` directly into `dst` without allocating an intermediate [`Frame`].
+    #[expect(clippy::too_many_arguments)]
+    pub fn write_display_copy_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        res_handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        create_seq: u64,
+    ) -> Result<(), String> {
+        let payload = pack_display_copy(res_handle, width, height, pitch, create_seq);
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::DisplayCopy,
+            0,
+            client_generation,
+            seq,
+            &[&payload],
+        )
+    }
+
+    /// Encodes `OP_CREATE_BLOB` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_create_blob_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        req: CreateBlobReq,
+    ) -> Result<(), String> {
+        let payload = pack_create_blob(req)?;
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::CreateBlob,
+            0,
+            client_generation,
+            seq,
+            &[&payload],
+        )
+    }
+
+    /// Encodes `OP_MAP_BLOB` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_map_blob_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        res_handle: u32,
+        pin_id: u64,
+    ) -> Result<(), String> {
+        let payload = pack_map_blob(res_handle, pin_id)?;
+        write_frame_chunks_into_vec(dst, Opcode::MapBlob, 0, client_generation, seq, &[&payload])
+    }
+
+    /// Encodes `OP_UNMAP_BLOB` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_unmap_blob_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        res_handle: u32,
+    ) -> Result<(), String> {
+        let payload = res_handle.to_le_bytes();
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::UnmapBlob,
+            0,
+            client_generation,
+            seq,
+            &[&payload],
+        )
+    }
+
+    /// Encodes `OP_UNREF_RESOURCE` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_unref_resource_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        res_handle: u32,
+    ) -> Result<(), String> {
+        let payload = res_handle.to_le_bytes();
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::UnrefResource,
+            0,
+            client_generation,
+            seq,
+            &[&payload],
+        )
+    }
+
+    /// Encodes `OP_CONFIRM_REVOCATION` directly into `dst` without allocating an intermediate [`Frame`].
+    pub fn write_confirm_revocation_into(
+        dst: &mut Vec<u8>,
+        client_generation: u32,
+        seq: u64,
+        pin_id: u64,
+    ) -> Result<(), String> {
+        let payload = pack_confirm_revocation(pin_id)?;
+        write_frame_chunks_into_vec(
+            dst,
+            Opcode::ConfirmRevocation,
+            0,
+            client_generation,
+            seq,
+            &[&payload],
+        )
     }
 
     /// Encodes this frame into `dst`, reusing `dst`'s existing vector allocation.
@@ -2481,15 +2673,24 @@ fn validate_pfn_iter_into(
     }
 
     if !in_order_disjoint {
-        scratch.clear();
-        if scratch.capacity() < spans.len() {
-            scratch.reserve(spans.len() - scratch.len());
-        }
-        for s in spans.iter() {
-            scratch.push((s.host_hpa, s.host_hpa + s.byte_len()));
-        }
-        scratch.sort_unstable_by_key(|&(start, _)| start);
-        for pair in scratch.windows(2) {
+        let mut stack = [(0u64, 0u64); 32];
+        let slice: &mut [(u64, u64)] = if spans.len() <= stack.len() {
+            for (dst, s) in stack.iter_mut().zip(spans.iter()) {
+                *dst = (s.host_hpa, s.host_hpa + s.byte_len());
+            }
+            &mut stack[..spans.len()]
+        } else {
+            scratch.clear();
+            if scratch.capacity() < spans.len() {
+                scratch.reserve(spans.len() - scratch.len());
+            }
+            for s in spans.iter() {
+                scratch.push((s.host_hpa, s.host_hpa + s.byte_len()));
+            }
+            scratch.as_mut_slice()
+        };
+        slice.sort_unstable_by_key(|&(start, _)| start);
+        for pair in slice.windows(2) {
             let (s0, e0) = pair[0];
             let (s1, e1) = pair[1];
             if s1 < e0 {
@@ -2641,7 +2842,7 @@ fn check_ranges_disjoint_out_of_order(
     ranges: &[Range<u64>],
     on_alias: impl FnOnce(u64, u64, u64, u64) -> String,
 ) -> Result<(), String> {
-    let mut stack = [(0u64, 0u64); 16];
+    let mut stack = [(0u64, 0u64); 32];
     let mut heap = Vec::new();
     let slice: &mut [(u64, u64)] = if ranges.len() <= stack.len() {
         for (dst, r) in stack.iter_mut().zip(ranges.iter()) {
@@ -2785,6 +2986,10 @@ struct GrantedPageSpan {
 #[derive(Clone, Debug, Default)]
 pub struct GrantedBlobPageTable {
     entries: BTreeMap<u64, GrantedPageSpan>,
+    active_count: usize,
+    pending_unmap_count: usize,
+    quarantined_count: usize,
+    host_count: usize,
 }
 
 #[cold]
@@ -2828,52 +3033,27 @@ impl GrantedBlobPageTable {
     pub const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            active_count: 0,
+            pending_unmap_count: 0,
+            quarantined_count: 0,
+            host_count: 0,
         }
     }
 
-    /// Validates `runs` against `regions`, confines every translated host physical page strictly
-    /// within `trusted_backing_bounds`, rejects any overlap with still-granted / pending-unmap /
-    /// quarantined pages of ANY client, and records ownership under `(grant, resource_id,
-    /// mapping_generation)`.
-    #[expect(clippy::too_many_arguments)]
-    pub fn grant_blob_spans(
+    fn commit_validated_blob_spans(
         &mut self,
-        regions: &ServiceBackingRegions,
         grant: ClientGrant,
         resource_id: u32,
         mapping_generation: u64,
-        trusted_backing_bounds: Range<u64>,
-        app_guest_gpa: u64,
-        expected_size: u64,
-        cache_mode: BlobCacheMode,
-        runs: &[PfnRun],
-    ) -> Result<Vec<NptSpan>, String> {
-        if resource_id == 0 || mapping_generation == 0 {
-            return Err(String::from(
-                "blob page grant requires non-zero resource_id and mapping_generation",
-            ));
-        }
-        if trusted_backing_bounds.start >= trusted_backing_bounds.end
-            || !trusted_backing_bounds.start.is_multiple_of(PAGE_4K)
-            || !trusted_backing_bounds.end.is_multiple_of(PAGE_4K)
-            || trusted_backing_bounds.end > MAX_PHYS_ADDR
-        {
-            return Err(String::from("invalid trusted per-allocation backing range"));
-        }
-        let spans = validate_pfn_runs_to_spans(
-            regions,
-            app_guest_gpa,
-            expected_size,
-            cache_mode,
-            runs,
-        )?;
+        trusted_backing_bounds: &Range<u64>,
+        spans: &[NptSpan],
+    ) -> Result<(), String> {
         if self.entries.len().saturating_add(spans.len()) > MAX_GRANTED_PAGE_SPANS {
             return Err(err_table_limit());
         }
-        for span in &spans {
+        for span in spans {
             let host_end = span.host_hpa + span.byte_len();
-            if span.host_hpa < trusted_backing_bounds.start
-                || host_end > trusted_backing_bounds.end
+            if span.host_hpa < trusted_backing_bounds.start || host_end > trusted_backing_bounds.end
             {
                 let mut msg = String::with_capacity(112);
                 msg.push_str("blob host range ");
@@ -2898,7 +3078,8 @@ impl GrantedBlobPageTable {
                 ));
             }
         }
-        for span in &spans {
+        let is_host = grant.client_generation >= HOST_CARD_GEN as u64;
+        for span in spans {
             self.entries.insert(
                 span.host_hpa,
                 GrantedPageSpan {
@@ -2910,11 +3091,140 @@ impl GrantedBlobPageTable {
                     state: PageGrantState::Active,
                 },
             );
+            self.active_count += 1;
+            if is_host {
+                self.host_count += 1;
+            }
         }
+        Ok(())
+    }
+
+    fn validate_blob_grant_args(
+        resource_id: u32,
+        mapping_generation: u64,
+        trusted_backing_bounds: &Range<u64>,
+    ) -> Result<(), String> {
+        if resource_id == 0 || mapping_generation == 0 {
+            return Err(String::from(
+                "blob page grant requires non-zero resource_id and mapping_generation",
+            ));
+        }
+        if trusted_backing_bounds.start >= trusted_backing_bounds.end
+            || !trusted_backing_bounds.start.is_multiple_of(PAGE_4K)
+            || !trusted_backing_bounds.end.is_multiple_of(PAGE_4K)
+            || trusted_backing_bounds.end > MAX_PHYS_ADDR
+        {
+            return Err(String::from("invalid trusted per-allocation backing range"));
+        }
+        Ok(())
+    }
+
+    /// Validates `runs` into caller-owned `spans_out` and `scratch` (avoiding per-grant span/scratch
+    /// vector allocations) and records ownership under `(grant, resource_id, mapping_generation)`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn grant_blob_spans_into(
+        &mut self,
+        regions: &ServiceBackingRegions,
+        grant: ClientGrant,
+        resource_id: u32,
+        mapping_generation: u64,
+        trusted_backing_bounds: Range<u64>,
+        app_guest_gpa: u64,
+        expected_size: u64,
+        cache_mode: BlobCacheMode,
+        runs: &[PfnRun],
+        spans_out: &mut Vec<NptSpan>,
+        scratch: &mut Vec<(u64, u64)>,
+    ) -> Result<(), String> {
+        Self::validate_blob_grant_args(resource_id, mapping_generation, &trusted_backing_bounds)?;
+        validate_pfn_runs_into(
+            regions,
+            app_guest_gpa,
+            expected_size,
+            cache_mode,
+            runs,
+            spans_out,
+            scratch,
+        )?;
+        self.commit_validated_blob_spans(
+            grant,
+            resource_id,
+            mapping_generation,
+            &trusted_backing_bounds,
+            spans_out,
+        )
+    }
+
+    /// Validates borrowed `MAP_BLOB` chunks directly into `spans_out` and records ownership without
+    /// allocating an intermediate `Vec<PfnRun>` or scratch buffer.
+    #[expect(clippy::too_many_arguments)]
+    pub fn grant_blob_chunks_into(
+        &mut self,
+        regions: &ServiceBackingRegions,
+        grant: ClientGrant,
+        resource_id: u32,
+        mapping_generation: u64,
+        trusted_backing_bounds: Range<u64>,
+        app_guest_gpa: u64,
+        expected_size: u64,
+        resp: &MapBlobRespRef<'_>,
+        spans_out: &mut Vec<NptSpan>,
+        scratch: &mut Vec<(u64, u64)>,
+    ) -> Result<(), String> {
+        Self::validate_blob_grant_args(resource_id, mapping_generation, &trusted_backing_bounds)?;
+        validate_pfn_chunks_into(
+            regions,
+            app_guest_gpa,
+            expected_size,
+            resp,
+            spans_out,
+            scratch,
+        )?;
+        self.commit_validated_blob_spans(
+            grant,
+            resource_id,
+            mapping_generation,
+            &trusted_backing_bounds,
+            spans_out,
+        )
+    }
+
+    /// Validates `runs` against `regions`, confines every translated host physical page strictly
+    /// within `trusted_backing_bounds`, rejects any overlap with still-granted / pending-unmap /
+    /// quarantined pages of ANY client, and records ownership under `(grant, resource_id,
+    /// mapping_generation)`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn grant_blob_spans(
+        &mut self,
+        regions: &ServiceBackingRegions,
+        grant: ClientGrant,
+        resource_id: u32,
+        mapping_generation: u64,
+        trusted_backing_bounds: Range<u64>,
+        app_guest_gpa: u64,
+        expected_size: u64,
+        cache_mode: BlobCacheMode,
+        runs: &[PfnRun],
+    ) -> Result<Vec<NptSpan>, String> {
+        let mut spans = Vec::new();
+        let mut scratch = Vec::new();
+        self.grant_blob_spans_into(
+            regions,
+            grant,
+            resource_id,
+            mapping_generation,
+            trusted_backing_bounds,
+            app_guest_gpa,
+            expected_size,
+            cache_mode,
+            runs,
+            &mut spans,
+            &mut scratch,
+        )?;
         Ok(spans)
     }
 
-    /// Match both sides of one installed translation to its still-active pin.
+    // Match both sides of one installed translation to its still-active pin.
     pub(crate) fn live_pin(&self, grant: ClientGrant, gpa: u64, hpa: u64, len: u64) -> Option<u64> {
         let (_, span) = self.entries.range(..=hpa).next_back()?;
         (span.state == PageGrantState::Active
@@ -2987,12 +3297,32 @@ impl GrantedBlobPageTable {
                     grant,
                     resource_id,
                     mapping_generation: slot_generation,
-                    host_range: range.clone(),
+                    host_range: range.start..range.end,
                     state: PageGrantState::Active,
                 },
             );
+            self.active_count += 1;
+            self.host_count += 1;
         }
         Ok(())
+    }
+
+    fn dec_state_counters(
+        state: PageGrantState,
+        is_host: bool,
+        active_count: &mut usize,
+        pending_unmap_count: &mut usize,
+        quarantined_count: &mut usize,
+        host_count: &mut usize,
+    ) {
+        match state {
+            PageGrantState::Active => *active_count -= 1,
+            PageGrantState::PendingUnmapAck(_) => *pending_unmap_count -= 1,
+            PageGrantState::Quarantined => *quarantined_count -= 1,
+        }
+        if is_host {
+            *host_count -= 1;
+        }
     }
 
     /// Releases reserved host-RAM spans for one host NVENC slot after `FREE_HOST_SLOT` succeeds.
@@ -3006,27 +3336,58 @@ impl GrantedBlobPageTable {
             return 0;
         };
         let before = self.entries.len();
+        let active_count = &mut self.active_count;
+        let pending_unmap_count = &mut self.pending_unmap_count;
+        let quarantined_count = &mut self.quarantined_count;
+        let host_count = &mut self.host_count;
         self.entries.retain(|_, e| {
-            !(e.grant == grant
+            let drop_entry = e.grant == grant
                 && e.resource_id == resource_id
-                && e.mapping_generation == slot_generation)
+                && e.mapping_generation == slot_generation;
+            if drop_entry {
+                Self::dec_state_counters(
+                    e.state,
+                    e.grant.client_generation >= HOST_CARD_GEN as u64,
+                    active_count,
+                    pending_unmap_count,
+                    quarantined_count,
+                    host_count,
+                );
+            }
+            !drop_entry
         });
         before - self.entries.len()
     }
 
     /// Releases every reserved host NVENC span on GPU-service VM loss before memory reclamation.
     pub fn release_all_host_spans(&mut self) -> usize {
+        if self.host_count == 0 {
+            return 0;
+        }
         let before = self.entries.len();
-        self.entries
-            .retain(|_, e| e.grant.client_generation < HOST_CARD_GEN as u64);
+        let active_count = &mut self.active_count;
+        let pending_unmap_count = &mut self.pending_unmap_count;
+        let quarantined_count = &mut self.quarantined_count;
+        let host_count = &mut self.host_count;
+        self.entries.retain(|_, e| {
+            let is_host = e.grant.client_generation >= HOST_CARD_GEN as u64;
+            if is_host {
+                Self::dec_state_counters(
+                    e.state,
+                    true,
+                    active_count,
+                    pending_unmap_count,
+                    quarantined_count,
+                    host_count,
+                );
+            }
+            !is_host
+        });
         before - self.entries.len()
     }
 
-    pub fn host_span_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|e| e.grant.client_generation >= HOST_CARD_GEN as u64)
-            .count()
+    pub const fn host_span_count(&self) -> usize {
+        self.host_count
     }
 
     /// Marks all active host ranges of `(grant, resource_id, mapping_generation)` as pending
@@ -3050,6 +3411,8 @@ impl GrantedBlobPageTable {
                 transitioned += 1;
             }
         }
+        self.active_count -= transitioned;
+        self.pending_unmap_count += transitioned;
         transitioned
     }
 
@@ -3062,20 +3425,44 @@ impl GrantedBlobPageTable {
                 transitioned += 1;
             }
         }
+        self.active_count -= transitioned;
+        self.pending_unmap_count += transitioned;
         transitioned
     }
 
     /// Releases host ranges bound to `revocation_id` ONLY after NPT unmap + TLB flush is confirmed.
     pub fn confirm_unmap_ack(&mut self, revocation_id: RevocationId) -> usize {
+        if self.pending_unmap_count == 0 {
+            return 0;
+        }
         let before = self.entries.len();
-        self.entries
-            .retain(|_, e| e.state != PageGrantState::PendingUnmapAck(revocation_id));
+        let active_count = &mut self.active_count;
+        let pending_unmap_count = &mut self.pending_unmap_count;
+        let quarantined_count = &mut self.quarantined_count;
+        let host_count = &mut self.host_count;
+        self.entries.retain(|_, e| {
+            let drop_entry = e.state == PageGrantState::PendingUnmapAck(revocation_id);
+            if drop_entry {
+                Self::dec_state_counters(
+                    e.state,
+                    e.grant.client_generation >= HOST_CARD_GEN as u64,
+                    active_count,
+                    pending_unmap_count,
+                    quarantined_count,
+                    host_count,
+                );
+            }
+            !drop_entry
+        });
         before - self.entries.len()
     }
 
     /// Permanently quarantines host ranges whose unmap/TLB flush or worker reap could not be
     /// confirmed, blocking reuse by any client forever.
     pub fn quarantine_unmap(&mut self, revocation_id: RevocationId) -> usize {
+        if self.pending_unmap_count == 0 {
+            return 0;
+        }
         let mut quarantined = 0usize;
         for entry in self.entries.values_mut() {
             if entry.state == PageGrantState::PendingUnmapAck(revocation_id) {
@@ -3083,28 +3470,21 @@ impl GrantedBlobPageTable {
                 quarantined += 1;
             }
         }
+        self.pending_unmap_count -= quarantined;
+        self.quarantined_count += quarantined;
         quarantined
     }
 
-    pub fn active_span_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|e| e.state == PageGrantState::Active)
-            .count()
+    pub const fn active_span_count(&self) -> usize {
+        self.active_count
     }
 
-    pub fn pending_unmap_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|e| matches!(e.state, PageGrantState::PendingUnmapAck(_)))
-            .count()
+    pub const fn pending_unmap_count(&self) -> usize {
+        self.pending_unmap_count
     }
 
-    pub fn quarantined_span_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|e| e.state == PageGrantState::Quarantined)
-            .count()
+    pub const fn quarantined_span_count(&self) -> usize {
+        self.quarantined_count
     }
 }
 
@@ -3307,7 +3687,13 @@ impl FenceSubmissionLedger {
 
     /// A rejected submission cannot retire earlier work on the same queue.
     pub fn cancel_submit(&mut self, grant: ClientGrant, service_fence_id: u64) {
-        self.inflight.retain(|f| f.grant != grant || f.service_fence_id != service_fence_id);
+        if let Ok(idx) = self
+            .inflight
+            .binary_search_by_key(&service_fence_id, |f| f.service_fence_id)
+            && self.inflight[idx].grant == grant
+        {
+            self.inflight.remove(idx);
+        }
     }
 
     /// Retires in-flight fences on the currently active `(grant, ctx_id, ring_idx)` with
@@ -3326,27 +3712,30 @@ impl FenceSubmissionLedger {
         let Some(ctx_generation) = self.active_ctx_generation(grant, ctx_id) else {
             return 0;
         };
-        let exact_submitted = self.inflight.iter().any(|f| {
-            f.grant == grant
-                && f.ctx_id == ctx_id
-                && f.ctx_generation == ctx_generation
-                && f.ring_idx == ring_idx
-                && f.service_fence_id == completed_service_fence_id
-        });
-        if !exact_submitted {
+        let Ok(found_idx) = self
+            .inflight
+            .binary_search_by_key(&completed_service_fence_id, |f| f.service_fence_id)
+        else {
+            return 0;
+        };
+        let target = self.inflight[found_idx];
+        if target.grant != grant
+            || target.ctx_id != ctx_id
+            || target.ctx_generation != ctx_generation
+            || target.ring_idx != ring_idx
+        {
             return 0;
         }
 
         let mut retired = 0usize;
         let mut q_idx = self.completed.iter().position(|q| q.grant == grant);
         let mut write = 0usize;
-        for read in 0..self.inflight.len() {
+        for read in 0..=found_idx {
             let item = self.inflight[read];
             if item.grant == grant
                 && item.ctx_id == ctx_id
                 && item.ctx_generation == ctx_generation
                 && item.ring_idx == ring_idx
-                && item.service_fence_id <= completed_service_fence_id
             {
                 retired += 1;
                 let entry = CompletedFence {
@@ -3377,7 +3766,12 @@ impl FenceSubmissionLedger {
                 write += 1;
             }
         }
-        self.inflight.truncate(write);
+        let tail_start = found_idx + 1;
+        let tail_len = self.inflight.len() - tail_start;
+        if tail_len > 0 && write != tail_start {
+            self.inflight.copy_within(tail_start.., write);
+        }
+        self.inflight.truncate(write + tail_len);
         retired
     }
 
@@ -3410,12 +3804,12 @@ impl FenceSubmissionLedger {
             .find(|q| q.grant == grant)
             .is_some_and(|q| {
                 q.entries.iter().rev().any(|c| {
-                    c.ctx_id == ctx_id
+                    c.guest_fence_id == guest_fence_id
+                        && c.ctx_id == ctx_id
                         && c.ctx_generation == ctx_generation
                         && c.ring_idx == ring_idx
                         && c.resource_id == resource_id
                         && c.mapping_generation == current_mapping_generation
-                        && c.guest_fence_id == guest_fence_id
                 })
             });
         if matched {

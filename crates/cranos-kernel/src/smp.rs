@@ -597,13 +597,35 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 if let Some(ref l) = lapic {
                     l.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
                 }
-                // Reconcile P-state/boost immediately before returning to idle sleep so a
-                // dedicated AP whose POLICY_EPOCH advanced while reserved never stays at P0.
+                // Reconcile P-state/boost immediately before waiting for release so a
+                // dedicated AP whose POLICY_EPOCH advanced while reserved enters sleep at idle P-state.
                 crate::power::apply_current_core_policy();
                 let _ = slot.gate.mark_ap_done();
+                let mut release_spins = 0u32;
                 while !slot.gate.is_releasing() {
-                    core::hint::spin_loop();
+                    if WARM_PARK_REQUEST.load(Ordering::Acquire) {
+                        park_for_warm_handoff();
+                    }
+                    if release_spins < 64 {
+                        release_spins += 1;
+                        core::hint::spin_loop();
+                    } else {
+                        // Dekker SeqCst pair with `release_dedicated_ap_handle`: sleep in CC6/HLT
+                        // instead of busy-spinning while waiting for BSP to reap this slot, and
+                        // reconcile P-state/boost on any wakeup (e.g. `wake_reserved_dedicated_aps`).
+                        AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
+                        core::sync::atomic::fence(Ordering::SeqCst);
+                        if !slot.gate.is_releasing() && !WARM_PARK_REQUEST.load(Ordering::SeqCst) {
+                            enter_deep_idle_sti();
+                        }
+                        AP_IN_CC6[primary_slot].store(false, Ordering::Release);
+                        crate::power::apply_current_core_policy();
+                    }
                 }
+                // Reconcile P-state/boost again AFTER observing release: BSP is single-threaded
+                // and blocked inside `release_dedicated_ap_handle()` until `acknowledge_handback()`,
+                // closing the race where `power::tick()` dropped P0 -> P2 while this AP was reserved.
+                crate::power::apply_current_core_policy();
                 // Snapshot DISPATCH.epoch BEFORE acknowledging handback so BSP cannot
                 // include this AP in a new `parallel_run` or dedicated launch first.
                 last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
@@ -1481,7 +1503,16 @@ pub fn release_dedicated_ap_handle(handle: ApHandle) {
         core::hint::spin_loop();
     }
     if gate.begin_release() {
+        // Dekker SeqCst pair with `ap_entry`'s handback sleep wait so an AP that entered
+        // CC6/HLT after `mark_ap_done()` wakes immediately to complete handback.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        wake_sleeping_ap(handle.slot);
+        let mut spins = 0u32;
         while gate.is_reserved() {
+            spins = spins.wrapping_add(1);
+            if (spins & 0x3FFF) == 0 {
+                wake_sleeping_ap(handle.slot);
+            }
             core::hint::spin_loop();
         }
     }

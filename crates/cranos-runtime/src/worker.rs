@@ -78,6 +78,7 @@ pub const SYS_ENVIRON: u64 = 26;
 pub const SYS_RANDOM: u64 = 27;
 pub const SYS_READDIR: u64 = 28;
 pub const SYS_SERVICE_IPC: u64 = 29;
+pub const SYS_UI_IPC: u64 = 30;
 
 /// Open flags (`SYS_OPEN` `rdx`).
 pub const O_RDONLY: u64 = 0;

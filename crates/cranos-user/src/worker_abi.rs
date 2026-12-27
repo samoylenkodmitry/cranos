@@ -469,3 +469,16 @@ pub fn service_ipc_call(
     service_ipc_call_borrowed(req_id, req, tx_scratch, rx_scratch)
         .map(|outcome| outcome.map(|resp| resp.to_owned()))
 }
+
+/// Sends one versioned `cranos-abi` Ring-3 UI/shader session IPC frame over `SYS_UI_IPC`.
+pub fn ui_ipc(req: &[u8], out: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_UI_IPC,
+            req.as_ptr() as u64,
+            req.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }
+}

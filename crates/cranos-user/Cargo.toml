@@ -32,6 +32,11 @@ name = "music"
 path = "src/bin/music.rs"
 required-features = ["desktop"]
 
+[[bin]]
+name = "liquid_ui"
+path = "src/bin/liquid_ui.rs"
+required-features = ["desktop"]
+
 [dependencies]
 cranpose = { optional = true, git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "25e433196dbaa5f14fce56633a27d258fc149562", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers"] }
 cranpose-app-shell = { optional = true, git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "25e433196dbaa5f14fce56633a27d258fc149562", default-features = false }
